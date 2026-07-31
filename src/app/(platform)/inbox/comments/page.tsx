@@ -1,0 +1,3427 @@
+"use client";
+
+import React, {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  collection,
+  onSnapshot,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from "firebase/firestore";
+import {
+  getFunctions,
+  httpsCallableFromURL,
+} from "firebase/functions";
+import {
+  Activity,
+  Copy,
+  EllipsisVertical,
+  ExternalLink,
+  File,
+  FileText,
+  Filter,
+  FolderOpen,
+  LoaderCircle,
+  LockKeyhole,
+  MessageCircle,
+  MoreHorizontal,
+  RefreshCw,
+  Reply,
+  Rows3,
+  Search,
+  Sparkles,
+  Star,
+  UserRound,
+  Workflow,
+  X,
+} from "lucide-react";
+
+import { auth, db } from "@/lib/firebaseClient";
+import type {
+  RedditCommentItem,
+  RedditPostItem,
+} from "./RedditCommentPanel";
+
+const SYNC_REDDIT_COMMENTS_URL =
+  "https://syncredditcommentsfromzernio-d75swaux4a-ew.a.run.app";
+
+type PostStatus =
+  | "Monitoring"
+  | "Resolved"
+  | "Draft";
+
+type PostRecord = RedditPostItem & {
+  firestoreId: string;
+  zernioPostId: string;
+  accountId: string;
+  createdAtMillis: number;
+  authorAvatarUrl?: string;
+  preview: string;
+  commentCount: number;
+  potentialRelationships: number;
+  needsReplyCount: number;
+  savedRelationships: number;
+  status: PostStatus;
+};
+
+type LiveCommentItem = RedditCommentItem & {
+  depth?: number;
+  isTopLevel?: boolean;
+};
+
+type MainTab =
+  | "activity"
+  | "posts"
+  | "notes"
+  | "tasks"
+  | "files"
+  | "comments";
+
+type SyncResponse = {
+  success?: boolean;
+  postsFound?: number;
+  postsSynced?: number;
+  commentsSynced?: number;
+  failedPosts?: Array<{
+    postId?: string;
+    accountId?: string;
+    subreddit?: string | null;
+    error?: string;
+  }>;
+};
+
+type MainTabDefinition = {
+  id: MainTab;
+  label: string;
+  icon: React.ComponentType<{
+    className?: string;
+    strokeWidth?: number;
+  }>;
+  count?: number;
+};
+
+const MAIN_TABS: MainTabDefinition[] = [
+  {
+    id: "activity",
+    label: "Activity",
+    icon: Activity,
+  },
+  {
+    id: "posts",
+    label: "Posts",
+    icon: MessageCircle,
+  },
+  {
+    id: "notes",
+    label: "Notes",
+    icon: FileText,
+    count: 0,
+  },
+  {
+    id: "tasks",
+    label: "Tasks",
+    icon: Rows3,
+    count: 0,
+  },
+  {
+    id: "files",
+    label: "Files",
+    icon: FolderOpen,
+  },
+  {
+    id: "comments",
+    label: "Comments",
+    icon: MessageCircle,
+  },
+];
+
+
+function readString(value: unknown) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function readNumber(value: unknown) {
+  if (typeof value === "number") {
+    return Number.isFinite(value)
+      ? value
+      : 0;
+  }
+
+  if (
+    typeof value === "string" &&
+    value.trim()
+  ) {
+    const parsed = Number(value);
+
+    return Number.isFinite(parsed)
+      ? parsed
+      : 0;
+  }
+
+  return 0;
+}
+
+function readBoolean(value: unknown) {
+  if (typeof value === "boolean") {
+    return value;
+  }
+
+  const normalized =
+    readString(value).toLowerCase();
+
+  if (
+    normalized === "true" ||
+    normalized === "yes" ||
+    normalized === "1"
+  ) {
+    return true;
+  }
+
+  if (
+    normalized === "false" ||
+    normalized === "no" ||
+    normalized === "0"
+  ) {
+    return false;
+  }
+
+  return undefined;
+}
+
+function readNestedValue(
+  value: unknown,
+  paths: ReadonlyArray<
+    ReadonlyArray<string>
+  >,
+) {
+  if (
+    !value ||
+    typeof value !== "object"
+  ) {
+    return undefined;
+  }
+
+  for (const path of paths) {
+    let current: unknown = value;
+
+    for (const key of path) {
+      if (
+        !current ||
+        typeof current !== "object"
+      ) {
+        current = undefined;
+        break;
+      }
+
+      current = (
+        current as Record<
+          string,
+          unknown
+        >
+      )[key];
+    }
+
+    if (
+      current !== undefined &&
+      current !== null
+    ) {
+      return current;
+    }
+  }
+
+  return undefined;
+}
+
+function readNestedString(
+  value: unknown,
+  paths: ReadonlyArray<
+    ReadonlyArray<string>
+  >,
+) {
+  if (
+    !value ||
+    typeof value !== "object"
+  ) {
+    return "";
+  }
+
+  for (const path of paths) {
+    let current: unknown = value;
+
+    for (const key of path) {
+      if (
+        !current ||
+        typeof current !== "object"
+      ) {
+        current = undefined;
+        break;
+      }
+
+      current = (
+        current as Record<
+          string,
+          unknown
+        >
+      )[key];
+    }
+
+    const result =
+      readString(current);
+
+    if (result) {
+      return result;
+    }
+  }
+
+  return "";
+}
+
+function readNestedNumber(
+  value: unknown,
+  paths: ReadonlyArray<
+    ReadonlyArray<string>
+  >,
+) {
+  return readNumber(
+    readNestedValue(
+      value,
+      paths,
+    ),
+  );
+}
+
+function toMillis(value: unknown) {
+  if (!value) {
+    return 0;
+  }
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "number") {
+    return value <
+      10_000_000_000
+      ? value * 1000
+      : value;
+  }
+
+  if (typeof value === "string") {
+    const numeric = Number(value);
+
+    if (
+      Number.isFinite(numeric) &&
+      value.trim() !== ""
+    ) {
+      return numeric <
+        10_000_000_000
+        ? numeric * 1000
+        : numeric;
+    }
+
+    const parsed =
+      Date.parse(value);
+
+    return Number.isNaN(parsed)
+      ? 0
+      : parsed;
+  }
+
+  if (typeof value === "object") {
+    const timestamp =
+      value as {
+        seconds?: number;
+        _seconds?: number;
+        toMillis?: () => number;
+        toDate?: () => Date;
+      };
+
+    if (
+      typeof timestamp.toMillis ===
+      "function"
+    ) {
+      return timestamp.toMillis();
+    }
+
+    if (
+      typeof timestamp.toDate ===
+      "function"
+    ) {
+      return timestamp
+        .toDate()
+        .getTime();
+    }
+
+    const seconds =
+      timestamp.seconds ??
+      timestamp._seconds;
+
+    if (
+      typeof seconds === "number"
+    ) {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function formatRelativeTime(
+  timestamp: number,
+) {
+  if (!timestamp) {
+    return "Not available";
+  }
+
+  const difference =
+    Date.now() - timestamp;
+
+  if (difference < 0) {
+    return "Just now";
+  }
+
+  const minutes =
+    Math.floor(
+      difference / 60_000,
+    );
+
+  const hours =
+    Math.floor(
+      difference / 3_600_000,
+    );
+
+  const days =
+    Math.floor(
+      difference / 86_400_000,
+    );
+
+  if (minutes < 1) {
+    return "Just now";
+  }
+
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
+
+  if (hours < 24) {
+    return `${hours}h ago`;
+  }
+
+  if (days < 7) {
+    return `${days}d ago`;
+  }
+
+  if (days < 30) {
+    return `${Math.floor(
+      days / 7,
+    )}w ago`;
+  }
+
+  if (days < 365) {
+    return `${Math.floor(
+      days / 30,
+    )}mo ago`;
+  }
+
+  return `${Math.floor(
+    days / 365,
+  )}y ago`;
+}
+
+function normalizeSubreddit(
+  value: string,
+) {
+  const subreddit = value
+    .replace(/^\/?r\//i, "")
+    .replace(/^r\//i, "")
+    .trim();
+
+  return subreddit
+    ? `r/${subreddit}`
+    : "Reddit";
+}
+
+function normalizeRedditUsername(
+  value: string,
+) {
+  return value
+    .replace(/^\/?u\//i, "")
+    .replace(/^u\//i, "")
+    .trim();
+}
+
+function normalizeAvatarUrl(
+  value: string,
+) {
+  const cleaned = value
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!cleaned) {
+    return "";
+  }
+
+  if (
+    cleaned.startsWith("//")
+  ) {
+    return `https:${cleaned}`;
+  }
+
+  if (
+    /^http:\/\//i.test(cleaned)
+  ) {
+    return cleaned.replace(
+      /^http:\/\//i,
+      "https://",
+    );
+  }
+
+  return cleaned;
+}
+
+function normalizeRedditPermalink(
+  value: string,
+  subreddit: string,
+  postId: string,
+) {
+  const permalink =
+    value.trim();
+
+  if (
+    /^https?:\/\//i.test(
+      permalink,
+    )
+  ) {
+    return permalink;
+  }
+
+  if (
+    permalink.startsWith("/")
+  ) {
+    return `https://www.reddit.com${permalink}`;
+  }
+
+  const cleanSubreddit =
+    subreddit.replace(/^r\//i, "");
+
+  if (
+    cleanSubreddit &&
+    postId
+  ) {
+    return `https://www.reddit.com/r/${encodeURIComponent(
+      cleanSubreddit,
+    )}/comments/${encodeURIComponent(
+      postId,
+    )}/`;
+  }
+
+  return "https://www.reddit.com/";
+}
+
+function getPostBody(
+  data: DocumentData,
+) {
+  return (
+    readNestedString(data, [
+      ["body"],
+      ["selftext"],
+      ["text"],
+      ["content"],
+      ["message"],
+      ["post", "body"],
+      ["post", "selftext"],
+      ["post", "text"],
+      ["post", "content"],
+    ]) ||
+    ""
+  );
+}
+
+function getPostTitle(
+  data: DocumentData,
+  body: string,
+) {
+  const stored =
+    readNestedString(data, [
+      ["title"],
+      ["postTitle"],
+      ["post_title"],
+      ["subject"],
+      ["post", "title"],
+      ["post", "subject"],
+    ]);
+
+  if (stored) {
+    return stored;
+  }
+
+  const firstLine =
+    body
+      .split(/\r?\n/)
+      .map((line) =>
+        line.trim(),
+      )
+      .find(Boolean) || "";
+
+  return (
+    firstLine.slice(0, 140) ||
+    "Untitled Reddit post"
+  );
+}
+
+function getPostAuthor(
+  data: DocumentData,
+) {
+  return normalizeRedditUsername(
+    readNestedString(data, [
+      ["author"],
+      ["authorName"],
+      ["author_name"],
+      ["username"],
+      ["userName"],
+      ["user_name"],
+      ["postAuthor"],
+      ["post_author"],
+      ["author", "name"],
+      ["author", "username"],
+      ["user", "name"],
+      ["user", "username"],
+      ["post", "author"],
+      ["post", "authorName"],
+      ["post", "author", "name"],
+      ["post", "author", "username"],
+    ]) ||
+      "unknown",
+  );
+}
+
+function getPostAuthorAvatar(
+  data: DocumentData,
+) {
+  const avatar =
+    readNestedString(data, [
+      ["authorAvatarUrl"],
+      ["authorAvatar"],
+      ["author_avatar_url"],
+      ["author_avatar"],
+      ["avatarUrl"],
+      ["avatar"],
+      ["author", "avatarUrl"],
+      ["author", "avatar"],
+      ["author", "iconImg"],
+      ["user", "avatarUrl"],
+      ["user", "avatar"],
+      ["post", "authorAvatarUrl"],
+      ["post", "author", "avatarUrl"],
+      ["post", "author", "avatar"],
+    ]);
+
+  return (
+    normalizeAvatarUrl(
+      avatar,
+    ) || undefined
+  );
+}
+
+function getPostCreatedAt(
+  data: DocumentData,
+) {
+  return (
+    toMillis(
+      readNestedValue(data, [
+        ["createdAt"],
+        ["createdTime"],
+        ["created_at"],
+        ["createdUtc"],
+        ["created_utc"],
+        ["publishedAt"],
+        ["published_at"],
+        ["postedAt"],
+        ["posted_at"],
+        ["timestamp"],
+        ["post", "createdAt"],
+        ["post", "createdTime"],
+        ["post", "created_utc"],
+      ]),
+    ) ||
+    toMillis(data.syncedAt)
+  );
+}
+
+function getCommentBody(
+  data: DocumentData,
+) {
+  return (
+    readNestedString(data, [
+      ["body"],
+      ["message"],
+      ["text"],
+      ["content"],
+      ["comment"],
+      ["commentBody"],
+      ["comment_body"],
+    ]) ||
+    ""
+  );
+}
+
+function getCommentAuthor(
+  data: DocumentData,
+) {
+  return normalizeRedditUsername(
+    readNestedString(data, [
+      ["username"],
+      ["from", "username"],
+      ["from", "name"],
+      ["author", "username"],
+      ["author", "name"],
+      ["user", "username"],
+      ["user", "name"],
+      ["authorName"],
+      ["author_name"],
+      ["fromName"],
+      ["from_name"],
+      ["author"],
+      ["from"],
+    ]) ||
+      "unknown",
+  );
+}
+
+function getCommentAvatar(
+  data: DocumentData,
+) {
+  const avatar =
+    readNestedString(data, [
+      ["authorAvatarUrl"],
+      ["authorAvatar"],
+      ["author_avatar_url"],
+      ["avatarUrl"],
+      ["avatar"],
+      ["author", "avatarUrl"],
+      ["author", "avatar"],
+      ["from", "picture"],
+      ["from", "avatarUrl"],
+      ["from", "avatar"],
+      ["user", "avatarUrl"],
+      ["user", "avatar"],
+    ]);
+
+  return (
+    normalizeAvatarUrl(
+      avatar,
+    ) || undefined
+  );
+}
+
+function getCommentCreatedAt(
+  data: DocumentData,
+) {
+  return (
+    toMillis(
+      readNestedValue(data, [
+        ["createdAt"],
+        ["createdTime"],
+        ["created_at"],
+        ["createdUtc"],
+        ["created_utc"],
+        ["publishedAt"],
+        ["published_at"],
+        ["sentAt"],
+        ["sent_at"],
+        ["timestamp"],
+      ]),
+    ) ||
+    toMillis(data.syncedAt)
+  );
+}
+
+function getStoredPostStatus(
+  data: DocumentData,
+): PostStatus | undefined {
+  const status =
+    readNestedString(data, [
+      ["status"],
+      ["monitoringStatus"],
+      ["monitoring_status"],
+      ["relationshipStatus"],
+    ]).toLowerCase();
+
+  if (
+    status === "monitoring" ||
+    status === "active"
+  ) {
+    return "Monitoring";
+  }
+
+  if (
+    status === "resolved" ||
+    status === "closed"
+  ) {
+    return "Resolved";
+  }
+
+  if (status === "draft") {
+    return "Draft";
+  }
+
+  return undefined;
+}
+
+function isRedditSystemUser(
+  username: string,
+) {
+  const normalized =
+    username.toLowerCase();
+
+  return (
+    normalized ===
+      "automoderator" ||
+    normalized === "reddit" ||
+    normalized ===
+      "redditadmin" ||
+    normalized ===
+      "[deleted]" ||
+    normalized ===
+      "reddit-care-resources"
+  );
+}
+
+function classifyCommentIntent(
+  body: string,
+  username: string,
+  postAuthor: string,
+): {
+  intent:
+    | "Interested"
+    | "Beta tester"
+    | "Research feedback"
+    | "Question"
+    | "Low intent";
+  intentScore: number;
+} {
+  const text =
+    body.toLowerCase();
+
+  if (
+    !body ||
+    isRedditSystemUser(
+      username,
+    ) ||
+    username.toLowerCase() ===
+      postAuthor.toLowerCase()
+  ) {
+    return {
+      intent: "Low intent",
+      intentScore: 0.2,
+    };
+  }
+
+  if (
+    /beta test|beta tester|test (?:it|this|the app|the product)|try (?:it|this|the app|the product)|early access|happy to help test|would love to test/.test(
+      text,
+    )
+  ) {
+    return {
+      intent: "Beta tester",
+      intentScore: 0.97,
+    };
+  }
+
+  if (
+    /would (?:use|try|buy|pay)|i(?:'|’)m interested|interested in|would love|send me|tell me more|need this|want this|sign me up|book a demo|how much|pricing|price|pay for/.test(
+      text,
+    )
+  ) {
+    return {
+      intent: "Interested",
+      intentScore: 0.94,
+    };
+  }
+
+  if (
+    /\?|how (?:does|would|can)|what (?:does|would|is|are)|why (?:does|would|is)|could (?:this|it|you)|do you/.test(
+      text,
+    )
+  ) {
+    return {
+      intent: "Question",
+      intentScore: 0.88,
+    };
+  }
+
+  if (
+    /feedback|in my experience|we use|i use|our clients|our customers|the problem|pain point|struggle|difficult|mess|issue|works for us|doesn(?:'|’)t work/.test(
+      text,
+    )
+  ) {
+    return {
+      intent:
+        "Research feedback",
+      intentScore: 0.84,
+    };
+  }
+
+  return {
+    intent: "Low intent",
+    intentScore: 0.48,
+  };
+}
+
+function isPotentialComment(
+  comment: LiveCommentItem,
+  postAuthor: string,
+) {
+  const username =
+    comment.username.toLowerCase();
+
+  return (
+    username !==
+      postAuthor.toLowerCase() &&
+    !isRedditSystemUser(
+      username,
+    ) &&
+    comment.intent !==
+      "Low intent"
+  );
+}
+
+function mapPostDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): PostRecord {
+  const data =
+    snapshot.data();
+
+  const body =
+    getPostBody(data);
+
+  const title =
+    getPostTitle(
+      data,
+      body,
+    );
+
+  const zernioPostId =
+    readNestedString(data, [
+      ["zernioPostId"],
+      ["id"],
+      ["postId"],
+      ["post_id"],
+      ["post", "id"],
+    ]) ||
+    snapshot.id;
+
+  const accountId =
+    readNestedString(data, [
+      ["zernioAccountId"],
+      ["accountId"],
+      ["account_id"],
+      ["post", "accountId"],
+    ]);
+
+  const subreddit =
+    normalizeSubreddit(
+      readNestedString(data, [
+        ["subreddit"],
+        ["subredditName"],
+        ["subreddit_name"],
+        ["community"],
+        ["communityName"],
+        ["post", "subreddit"],
+      ]),
+    );
+
+  const permalink =
+    normalizeRedditPermalink(
+      readNestedString(data, [
+        ["permalink"],
+        ["url"],
+        ["postUrl"],
+        ["post_url"],
+        ["redditUrl"],
+        ["reddit_url"],
+        ["post", "permalink"],
+        ["post", "url"],
+      ]),
+      subreddit,
+      zernioPostId,
+    );
+
+  const commentCount =
+    Math.max(
+      readNestedNumber(data, [
+        ["syncedCommentCount"],
+      ]),
+      readNestedNumber(data, [
+        ["reportedCommentCount"],
+      ]),
+      readNestedNumber(data, [
+        ["commentCount"],
+        ["commentsCount"],
+        ["numComments"],
+        ["num_comments"],
+        ["post", "commentCount"],
+      ]),
+    );
+
+  const storedPotential =
+    readNestedNumber(data, [
+      ["potentialRelationships"],
+      ["potentialRelationshipCount"],
+      ["potentialPeople"],
+      ["potential_people"],
+    ]);
+
+  const storedNeedsReply =
+    readNestedNumber(data, [
+      ["needsReplyCount"],
+      ["needReplyCount"],
+      ["unansweredCount"],
+      ["unanswered_count"],
+    ]);
+
+  const storedSaved =
+    readNestedNumber(data, [
+      ["savedRelationships"],
+      ["savedRelationshipCount"],
+      ["savedPeople"],
+      ["saved_people"],
+    ]);
+
+  const createdAt =
+    getPostCreatedAt(data);
+
+  return {
+    id: snapshot.id,
+    firestoreId:
+      snapshot.id,
+    zernioPostId,
+    accountId,
+    createdAtMillis:
+      createdAt,
+    subreddit,
+    title,
+    body,
+    preview:
+      body.replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240) ||
+      title,
+    author:
+      getPostAuthor(data),
+    authorAvatarUrl:
+      getPostAuthorAvatar(data),
+    createdAtLabel:
+      formatRelativeTime(
+        createdAt,
+      ),
+    score:
+      readNestedNumber(data, [
+        ["score"],
+        ["ups"],
+        ["upvotes"],
+        ["likeCount"],
+        ["like_count"],
+        ["post", "score"],
+      ]),
+    permalink,
+    commentCount,
+    potentialRelationships:
+      storedPotential,
+    needsReplyCount:
+      storedNeedsReply,
+    savedRelationships:
+      storedSaved,
+    status:
+      getStoredPostStatus(
+        data,
+      ) ||
+      (commentCount > 0
+        ? "Monitoring"
+        : "Draft"),
+  };
+}
+
+function mapCommentDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+  post: PostRecord,
+): LiveCommentItem {
+  const data =
+    snapshot.data();
+
+  const body =
+    getCommentBody(data);
+
+  const username =
+    getCommentAuthor(data);
+
+  const classification =
+    classifyCommentIntent(
+      body,
+      username,
+      post.author,
+    );
+
+  const zernioCommentId =
+    readNestedString(data, [
+      ["zernioCommentId"],
+      ["id"],
+      ["commentId"],
+      ["comment_id"],
+    ]) ||
+    snapshot.id;
+
+  const parentId =
+    readNestedString(data, [
+      ["parentId"],
+      ["parent_id"],
+      ["parentCommentId"],
+      ["parent_comment_id"],
+    ]);
+
+  return {
+    id: zernioCommentId,
+    postId: post.id,
+    parentId:
+      parentId || undefined,
+    username,
+    avatarUrl:
+      getCommentAvatar(data),
+    body,
+    createdAtLabel:
+      formatRelativeTime(
+        getCommentCreatedAt(
+          data,
+        ),
+      ),
+    score:
+      readNestedNumber(data, [
+        ["score"],
+        ["ups"],
+        ["upvotes"],
+        ["likeCount"],
+        ["like_count"],
+      ]),
+    intent:
+      classification.intent,
+    intentScore:
+      classification.intentScore,
+    needsReply: false,
+    depth:
+      readNestedNumber(data, [
+        ["depth"],
+      ]),
+    isTopLevel:
+      readBoolean(
+        readNestedValue(data, [
+          ["isTopLevel"],
+          ["is_top_level"],
+        ]),
+      ) ??
+      !parentId,
+  };
+}
+
+function enrichCommentsWithReplyState(
+  comments: LiveCommentItem[],
+  postAuthor: string,
+) {
+  const repliedParentIds =
+    new Set<string>();
+
+  for (const comment of comments) {
+    if (
+      comment.parentId &&
+      comment.username
+        .toLowerCase() ===
+        postAuthor.toLowerCase()
+    ) {
+      repliedParentIds.add(
+        comment.parentId,
+      );
+    }
+  }
+
+  return comments.map(
+    (comment) => ({
+      ...comment,
+      needsReply:
+        isPotentialComment(
+          comment,
+          postAuthor,
+        ) &&
+        !repliedParentIds.has(
+          comment.id,
+        ),
+    }),
+  );
+}
+
+function getRedditFallbackAvatar(
+  username: string,
+) {
+  let hash = 0;
+
+  for (
+    const character
+    of username
+  ) {
+    hash =
+      (
+        hash * 31 +
+        character.charCodeAt(0)
+      ) >>>
+      0;
+  }
+
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function IconButton({
+  children,
+  label,
+  className = "",
+  onClick,
+}: {
+  children:
+    React.ReactNode;
+  label: string;
+  className?: string;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      className={`inline-flex h-8 w-8 items-center justify-center rounded-[8px] text-[#64676c] transition hover:bg-black/[0.045] ${className}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function HeaderButton({
+  children,
+  icon,
+  onClick,
+  disabled = false,
+}: {
+  children:
+    React.ReactNode;
+  icon:
+    React.ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {icon}
+      {children}
+    </button>
+  );
+}
+
+function CountBadge({
+  count,
+}: {
+  count: number;
+}) {
+  return (
+    <span className="ml-[2px] inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#f0f1f2] px-[4px] text-[10px] font-[500] text-[#7a7d82]">
+      {count}
+    </span>
+  );
+}
+
+function RedditProfileAvatar({
+  username,
+  avatarUrl,
+}: {
+  username: string;
+  avatarUrl?: string;
+}) {
+  const [
+    imageFailed,
+    setImageFailed,
+  ] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [avatarUrl]);
+
+  const resolvedAvatarUrl =
+    avatarUrl &&
+    !imageFailed
+      ? avatarUrl
+      : getRedditFallbackAvatar(
+          username,
+        );
+
+  return (
+    <div className="h-[34px] w-[34px] shrink-0 overflow-hidden rounded-full bg-[#f0f1f2]">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={resolvedAvatarUrl}
+        alt={`u/${username} Reddit profile`}
+        className="h-full w-full object-cover"
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        decoding="async"
+        onError={() =>
+          setImageFailed(true)
+        }
+      />
+    </div>
+  );
+}
+
+function PostRow({
+  post,
+  selected,
+  onSelect,
+}: {
+  post: PostRecord;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={`flex min-h-[112px] w-full items-start gap-[11px] border-b border-[#ececee] px-[20px] py-[15px] text-left transition ${
+        selected
+          ? "bg-[#fafafa]"
+          : "bg-white hover:bg-[#fbfbfb]"
+      }`}
+    >
+      <RedditProfileAvatar
+        username={post.author}
+        avatarUrl={
+          post.authorAvatarUrl
+        }
+      />
+
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 items-start justify-between gap-[14px]">
+          <div className="min-w-0">
+            <p className="line-clamp-2 text-[13px] font-[600] leading-[18px] text-[#2a2b2e]">
+              {post.title}
+            </p>
+            <p className="mt-0.5 truncate text-[11.5px] leading-[17px] text-[#7b7e83]">
+              {post.subreddit}
+              {" · "}
+              u/{post.author}
+            </p>
+          </div>
+
+          <span className="shrink-0 pt-[1px] text-[11.5px] text-[#94979c]">
+            {
+              post.createdAtLabel
+            }
+          </span>
+        </div>
+
+        <p className="mt-[4px] line-clamp-1 text-[12.5px] leading-[18px] text-[#56595e]">
+          {post.preview}
+        </p>
+
+        <div className="mt-[7px] flex flex-wrap items-center gap-[5px]">
+          <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-white px-[7px] text-[11px] font-[500] text-[#4f5257] ring-1 ring-inset ring-black/[0.06]">
+            <MessageCircle className="h-[12px] w-[12px]" />
+            {post.commentCount}
+            {" comments"}
+          </span>
+
+          {post.potentialRelationships >
+          0 ? (
+            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f0eeff] px-[7px] text-[11px] font-[500] text-[#6046a5]">
+              <Sparkles className="h-[11px] w-[11px]" />
+              {
+                post.potentialRelationships
+              }
+              {" potential"}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    </button>
+  );
+}
+
+type ActivityMenuState = {
+  commentId: string;
+  top: number;
+  right: number;
+} | null;
+
+function PersonAvatar({
+  username,
+  avatarUrl,
+  size = 18,
+}: {
+  username: string;
+  avatarUrl?: string;
+  size?: number;
+}) {
+  const [imageFailed, setImageFailed] =
+    useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [avatarUrl]);
+
+  const resolvedAvatarUrl =
+    avatarUrl && !imageFailed
+      ? avatarUrl
+      : getRedditFallbackAvatar(
+          username || "reddit",
+        );
+
+  return (
+    <div
+      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#ececef] text-[9px] font-[500] uppercase text-white"
+      style={{
+        width: size,
+        height: size,
+      }}
+    >
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={resolvedAvatarUrl}
+        alt={`u/${username} avatar`}
+        className="h-full w-full object-cover"
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        decoding="async"
+        onError={() =>
+          setImageFailed(true)
+        }
+      />
+    </div>
+  );
+}
+
+function SectionHeader({
+  title,
+  action,
+}: {
+  title: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="mt-2 flex h-[30px] w-full items-center justify-between gap-1.5">
+      <div className="min-w-0 flex-1 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/50">
+        {title}
+      </div>
+      {action ? (
+        <div className="shrink-0">
+          {action}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function EmptySection({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return (
+    <p className="text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/30">
+      {children}
+    </p>
+  );
+}
+
+function intentTone(
+  intent?: RedditCommentItem["intent"],
+) {
+  if (intent === "Interested") {
+    return "bg-[#edf4b2] text-[#5f691d]";
+  }
+
+  if (intent === "Beta tester") {
+    return "bg-[#eee7ff] text-[#6046a5]";
+  }
+
+  if (
+    intent === "Research feedback"
+  ) {
+    return "bg-[#e8f0ff] text-[#47618d]";
+  }
+
+  if (intent === "Question") {
+    return "bg-[#fff0b9] text-[#755d16]";
+  }
+
+  return "bg-black/[0.04] text-black/55";
+}
+
+function activityVerb(
+  intent?: RedditCommentItem["intent"],
+) {
+  if (intent === "Interested") {
+    return "showed interest";
+  }
+
+  if (intent === "Beta tester") {
+    return "offered to test the product";
+  }
+
+  if (
+    intent === "Research feedback"
+  ) {
+    return "shared research feedback";
+  }
+
+  if (intent === "Question") {
+    return "asked a question";
+  }
+
+  return "commented on the post";
+}
+
+function ActivityItem({
+  comment,
+  isLast,
+  ownUsername,
+  ownAvatarUrl,
+  onOpenMenu,
+  onReply,
+}: {
+  comment: RedditCommentItem;
+  isLast: boolean;
+  ownUsername: string;
+  ownAvatarUrl?: string;
+  onOpenMenu: (
+    event: React.MouseEvent<HTMLButtonElement>,
+    commentId: string,
+  ) => void;
+  onReply: (
+    comment: RedditCommentItem,
+  ) => void;
+}) {
+  const isOwnComment =
+    /^you$/i.test(
+      comment.username,
+    ) ||
+    comment.username.toLowerCase() ===
+      ownUsername.toLowerCase();
+
+  return (
+    <article className="mx-1.5 grid grid-cols-[24px_minmax(0,1fr)] gap-1.5">
+      <div className="flex flex-col items-center">
+        <div className="flex h-7 w-6 items-center justify-center">
+          <PersonAvatar
+            username={
+              isOwnComment
+                ? ownUsername
+                : comment.username
+            }
+            avatarUrl={
+              isOwnComment
+                ? ownAvatarUrl
+                : comment.avatarUrl
+            }
+            size={18}
+          />
+        </div>
+
+        {!isLast ? (
+          <div className="w-px flex-1 origin-center scale-x-50 rounded-full bg-black/25" />
+        ) : null}
+      </div>
+
+      <div className="group/activityparent min-w-0 pb-[13px]">
+        <div className="flex w-full items-start justify-between">
+          <button
+            type="button"
+            onClick={() =>
+              onReply(comment)
+            }
+            className="min-w-0 flex-1 pt-[5px] pr-3 pb-[3px] text-left"
+          >
+            <span className="block min-w-0 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/75">
+              <span className="font-[500] text-black/[0.85]">
+                {isOwnComment
+                  ? "You"
+                  : `u/${comment.username}`}
+              </span>{" "}
+              <span>
+                {isOwnComment
+                  ? "replied"
+                  : activityVerb(
+                      comment.intent,
+                    )}
+              </span>{" "}
+              <span className="text-black/50">
+                · {comment.createdAtLabel}
+              </span>
+            </span>
+          </button>
+
+          <div className="flex h-7 w-6 shrink-0 items-center justify-center opacity-0 transition group-hover/activityparent:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              aria-label="Comment actions"
+              onClick={(event) =>
+                onOpenMenu(
+                  event,
+                  comment.id,
+                )
+              }
+              className="grid h-6 w-6 place-items-center rounded-[6px] text-black/60 hover:bg-black/[0.04]"
+            >
+              <MoreHorizontal className="h-[16px] w-[16px]" />
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() =>
+            onReply(comment)
+          }
+          className="block w-full min-w-0 pb-[2px] text-left"
+        >
+          <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[1.6] tracking-[0] text-black/[0.85]">
+            {comment.body}
+          </p>
+        </button>
+
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {comment.intent &&
+          comment.intent !==
+            "Low intent" ? (
+            <span
+              className={`inline-flex h-[20px] items-center gap-1 rounded-[6px] px-[7px] text-[10.5px] font-[500] ${intentTone(
+                comment.intent,
+              )}`}
+            >
+              <Sparkles className="h-[10px] w-[10px]" />
+              {comment.intent}
+            </span>
+          ) : null}
+
+          {comment.needsReply ? (
+            <span className="inline-flex h-[20px] items-center rounded-[6px] bg-[#fff4e5] px-[7px] text-[10.5px] font-[500] text-[#8a6124]">
+              Needs reply
+            </span>
+          ) : null}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function EmbeddedCommentsPanel({
+  post,
+  comments,
+}: {
+  post: PostRecord;
+  comments: LiveCommentItem[];
+}) {
+  const replyInputRef =
+    useRef<HTMLTextAreaElement | null>(
+      null,
+    );
+
+  const [replyText, setReplyText] =
+    useState("");
+
+  const [replyTarget, setReplyTarget] =
+    useState<RedditCommentItem | null>(
+      null,
+    );
+
+  const [replyCopied, setReplyCopied] =
+    useState(false);
+
+  const [showAllComments, setShowAllComments] =
+    useState(false);
+
+  const [activityMenu, setActivityMenu] =
+    useState<ActivityMenuState>(null);
+
+  useEffect(() => {
+    setReplyText("");
+    setReplyTarget(null);
+    setReplyCopied(false);
+    setShowAllComments(false);
+    setActivityMenu(null);
+  }, [post.id]);
+
+  useEffect(() => {
+    const handleKeyDown = (
+      event: KeyboardEvent,
+    ) => {
+      if (event.key === "Escape") {
+        setActivityMenu(null);
+      }
+    };
+
+    const handlePointerDown = () =>
+      setActivityMenu(null);
+
+    window.addEventListener(
+      "keydown",
+      handleKeyDown,
+    );
+
+    window.addEventListener(
+      "pointerdown",
+      handlePointerDown,
+    );
+
+    return () => {
+      window.removeEventListener(
+        "keydown",
+        handleKeyDown,
+      );
+
+      window.removeEventListener(
+        "pointerdown",
+        handlePointerDown,
+      );
+    };
+  }, []);
+
+  const potentialComments =
+    useMemo(
+      () =>
+        comments.filter(
+          (comment) =>
+            comment.intent &&
+            comment.intent !==
+              "Low intent" &&
+            !/^automoderator$/i.test(
+              comment.username,
+            ),
+        ),
+      [comments],
+    );
+
+  const needsReplyComments =
+    useMemo(
+      () =>
+        comments.filter(
+          (comment) =>
+            comment.needsReply,
+        ),
+      [comments],
+    );
+
+  const visibleActivity = useMemo(() => {
+    if (showAllComments) {
+      return comments;
+    }
+
+    const relevant = comments.filter(
+      (comment) =>
+        !/^automoderator$/i.test(
+          comment.username,
+        ) &&
+        (comment.intent !==
+          "Low intent" ||
+          comment.needsReply ||
+          /^(you|elisabethbuilds)$/i.test(
+            comment.username,
+          )),
+    );
+
+    return relevant.length > 0
+      ? relevant
+      : comments.slice(0, 5);
+  }, [
+    comments,
+    showAllComments,
+  ]);
+
+  const strongestNames = useMemo(
+    () =>
+      potentialComments
+        .slice(0, 3)
+        .map(
+          (comment) =>
+            `u/${comment.username}`,
+        ),
+    [potentialComments],
+  );
+
+  const postSummary = useMemo(() => {
+    const opening = `This post received ${comments.length} ${
+      comments.length === 1
+        ? "comment"
+        : "comments"
+    }.`;
+
+    const relationshipSentence =
+      potentialComments.length > 0
+        ? ` ${potentialComments.length} ${
+            potentialComments.length === 1
+              ? "commenter shows"
+              : "commenters show"
+          } potential relationship value${
+            strongestNames.length > 0
+              ? `, including ${strongestNames.join(
+                  ", ",
+                )}`
+              : ""
+          }.`
+        : " No clear relationship opportunities have been detected yet.";
+
+    const replySentence =
+      needsReplyComments.length > 0
+        ? ` ${needsReplyComments.length} ${
+            needsReplyComments.length === 1
+              ? "comment still needs"
+              : "comments still need"
+          } a reply.`
+        : " There are no outstanding replies.";
+
+    return `${opening}${relationshipSentence}${replySentence}`;
+  }, [
+    comments.length,
+    needsReplyComments.length,
+    potentialComments.length,
+    strongestNames,
+  ]);
+
+  const copyFullThread = async () => {
+    const transcript = [
+      `${post.title}\n${post.body}`,
+      ...comments.map(
+        (comment) =>
+          `u/${comment.username} · ${comment.createdAtLabel}\n${comment.body}`,
+      ),
+    ].join("\n\n");
+
+    await navigator.clipboard.writeText(
+      transcript,
+    );
+  };
+
+  const submitReply = async (
+    event: FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+
+    const cleanedReply =
+      replyText.trim();
+
+    if (!cleanedReply) {
+      return;
+    }
+
+    await navigator.clipboard.writeText(
+      cleanedReply,
+    );
+
+    setReplyCopied(true);
+
+    window.open(
+      post.permalink,
+      "_blank",
+      "noopener,noreferrer",
+    );
+  };
+
+  const copyComment = async (
+    comment: RedditCommentItem,
+  ) => {
+    await navigator.clipboard.writeText(
+      comment.body,
+    );
+
+    setActivityMenu(null);
+  };
+
+  const activeMenuComment =
+    activityMenu
+      ? comments.find(
+          (comment) =>
+            comment.id ===
+            activityMenu.commentId,
+        )
+      : undefined;
+
+  const handleOpenActivityMenu = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    commentId: string,
+  ) => {
+    event.stopPropagation();
+
+    const rect =
+      event.currentTarget.getBoundingClientRect();
+
+    setActivityMenu({
+      commentId,
+      top: rect.bottom + 6,
+      right: Math.max(
+        12,
+        window.innerWidth -
+          rect.right,
+      ),
+    });
+  };
+
+  const focusReply = (
+    comment: RedditCommentItem,
+  ) => {
+    setReplyTarget(comment);
+    setReplyCopied(false);
+
+    window.requestAnimationFrame(
+      () =>
+        replyInputRef.current?.focus(),
+    );
+  };
+
+  return (
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-white">
+
+      <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 pb-[132px] pt-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+        <div className="mx-auto flex min-h-0 w-full max-w-[732px] flex-col">
+          <div className="mb-6 max-w-full px-1.5">
+            <div className="min-w-0 pt-[7px]">
+              <h2 className="break-words text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/[0.85]">
+                {post.title}
+              </h2>
+
+              <p className="mt-1 text-[12px] font-[425] text-black/45">
+                {normalizeSubreddit(
+                  post.subreddit,
+                )}{" "}
+                · u/{post.author}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex grow flex-col gap-[18px] px-1.5 pb-2">
+            <section>
+              <SectionHeader title="Post summary" />
+              <p className="select-text text-[15px] font-[425] leading-[1.6] text-black/[0.85]">
+                {postSummary}
+              </p>
+            </section>
+
+            <section>
+              <SectionHeader title="Original post" />
+              <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[1.6] text-black/[0.85]">
+                {post.body ||
+                  "This Reddit post has no text body."}
+              </p>
+            </section>
+
+            <section>
+              <SectionHeader
+                title="Potential relationships"
+                action={
+                  potentialComments.length > 0 ? (
+                    <span className="text-[12px] font-[425] text-black/45">
+                      {
+                        potentialComments.length
+                      }{" "}
+                      found
+                    </span>
+                  ) : null
+                }
+              />
+
+              {potentialComments.length ===
+              0 ? (
+                <EmptySection>
+                  No potential relationships detected
+                </EmptySection>
+              ) : (
+                <div className="space-y-2">
+                  {potentialComments
+                    .slice(0, 3)
+                    .map(
+                      (comment) => (
+                        <button
+                          key={comment.id}
+                          type="button"
+                          onClick={() =>
+                            focusReply(
+                              comment,
+                            )
+                          }
+                          className="flex w-full items-center gap-2 rounded-[7px] py-1 text-left hover:bg-black/[0.025]"
+                        >
+                          <PersonAvatar
+                            username={
+                              comment.username
+                            }
+                            avatarUrl={
+                              comment.avatarUrl
+                            }
+                            size={20}
+                          />
+
+                          <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-black/[0.82]">
+                            u/
+                            {
+                              comment.username
+                            }
+                          </span>
+
+                          <span
+                            className={`inline-flex h-[20px] items-center rounded-[6px] px-[7px] text-[10.5px] font-[500] ${intentTone(
+                              comment.intent,
+                            )}`}
+                          >
+                            {comment.intent}
+                          </span>
+                        </button>
+                      ),
+                    )}
+                </div>
+              )}
+            </section>
+
+            <section>
+              <SectionHeader
+                title="Open follow-ups"
+                action={
+                  needsReplyComments.length > 0 ? (
+                    <span className="text-[12px] font-[425] text-black/45">
+                      {
+                        needsReplyComments.length
+                      }{" "}
+                      open
+                    </span>
+                  ) : null
+                }
+              />
+
+              {needsReplyComments.length ===
+              0 ? (
+                <EmptySection>
+                  No open follow-ups
+                </EmptySection>
+              ) : (
+                <div className="space-y-1.5">
+                  {needsReplyComments
+                    .slice(0, 3)
+                    .map(
+                      (comment) => (
+                        <button
+                          key={comment.id}
+                          type="button"
+                          onClick={() =>
+                            focusReply(
+                              comment,
+                            )
+                          }
+                          className="flex w-full items-center justify-between gap-3 rounded-[7px] py-1 text-left hover:bg-black/[0.025]"
+                        >
+                          <span className="truncate text-[13px] font-[425] text-black/[0.78]">
+                            Reply to u/
+                            {
+                              comment.username
+                            }
+                          </span>
+
+                          <span className="shrink-0 text-[12px] text-black/45">
+                            {
+                              comment.createdAtLabel
+                            }
+                          </span>
+                        </button>
+                      ),
+                    )}
+                </div>
+              )}
+            </section>
+
+            <section>
+              <SectionHeader
+                title="Activity"
+                action={
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShowAllComments(
+                        (current) =>
+                          !current,
+                      )
+                    }
+                    className="text-[12px] font-[425] text-black/55 hover:text-black/80"
+                  >
+                    {showAllComments
+                      ? "Show relevant only"
+                      : `View all ${comments.length}`}
+                  </button>
+                }
+              />
+
+              <div className="pt-0.5">
+                {visibleActivity.length >
+                0 ? (
+                  visibleActivity.map(
+                    (
+                      comment,
+                      index,
+                    ) => (
+                      <ActivityItem
+                        key={
+                          comment.id
+                        }
+                        comment={
+                          comment
+                        }
+                        isLast={
+                          index ===
+                          visibleActivity.length -
+                            1
+                        }
+                        ownUsername={
+                          post.author
+                        }
+                        ownAvatarUrl={
+                          post.authorAvatarUrl
+                        }
+                        onOpenMenu={
+                          handleOpenActivityMenu
+                        }
+                        onReply={
+                          focusReply
+                        }
+                      />
+                    ),
+                  )
+                ) : (
+                  <EmptySection>
+                    No comments yet
+                  </EmptySection>
+                )}
+              </div>
+
+              
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-4 pb-2 pt-8">
+        <div className="pointer-events-auto mx-auto w-full max-w-[732px] px-1.5">
+          <form
+            onSubmit={submitReply}
+            className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-white px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
+          >
+            <div className="mb-1 flex items-center justify-between gap-3">
+              <span className="inline-flex max-w-[260px] items-center gap-1 rounded-[5px] bg-black/[0.035] px-[6px] py-[2px] text-[11px] font-[425] text-black/50">
+                <MessageCircle className="h-[11px] w-[11px]" />
+
+                <span className="truncate">
+                  {replyCopied
+                    ? "Copied — paste it on Reddit"
+                    : replyTarget
+                      ? `Replying to u/${replyTarget.username}`
+                      : normalizeSubreddit(
+                          post.subreddit,
+                        )}
+                </span>
+              </span>
+
+              {replyTarget ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTarget(null);
+                    setReplyCopied(false);
+                  }}
+                  className="grid h-5 w-5 place-items-center rounded-[5px] text-black/40 hover:bg-black/[0.04] hover:text-black/70"
+                  aria-label="Clear reply target"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+
+            <textarea
+              ref={replyInputRef}
+              value={replyText}
+              onChange={(event) => {
+                setReplyText(
+                  event.target.value,
+                );
+                setReplyCopied(false);
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.key ===
+                    "Enter" &&
+                  !event.shiftKey
+                ) {
+                  event.preventDefault();
+                  event.currentTarget.form?.requestSubmit();
+                }
+              }}
+              rows={1}
+              placeholder="Write a Reddit reply"
+              className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30"
+            />
+
+            <div className="flex h-7 items-center justify-between gap-3">
+              <span className="truncate text-[11px] font-[425] text-black/35">
+                The reply is copied and Reddit opens in a new tab.
+              </span>
+
+              <button
+                type="submit"
+                aria-label="Copy reply and open Reddit"
+                disabled={!replyText.trim()}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-[#6250EE] px-2.5 text-[11.5px] font-[500] text-white transition enabled:hover:bg-[#5745dc] disabled:cursor-default disabled:bg-black/[0.05] disabled:text-black/20"
+              >
+                <Copy className="h-[13px] w-[13px]" />
+                Copy & open Reddit
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      {activityMenu &&
+      activeMenuComment ? (
+        <div
+          className="fixed z-[1000001] w-[190px] rounded-[9px] border border-black/[0.10] bg-white p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.14)]"
+          style={{
+            top: activityMenu.top,
+            right: activityMenu.right,
+          }}
+          onPointerDown={(event) =>
+            event.stopPropagation()
+          }
+        >
+          <button
+            type="button"
+            onClick={() => {
+              focusReply(
+                activeMenuComment,
+              );
+              setActivityMenu(null);
+            }}
+            className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
+          >
+            <Reply className="h-[13px] w-[13px]" />
+            Reply
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void copyComment(
+                activeMenuComment,
+              )
+            }
+            className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
+          >
+            <Copy className="h-[13px] w-[13px]" />
+            Copy comment
+          </button>
+
+          <a
+            href={post.permalink}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() =>
+              setActivityMenu(null)
+            }
+            className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
+          >
+            <ExternalLink className="h-[13px] w-[13px]" />
+            Open Reddit
+          </a>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function EmptyTab({
+  label,
+}: {
+  label: string;
+}) {
+  return (
+    <div className="flex h-full min-h-[500px] items-center justify-center bg-white">
+      <div className="text-center">
+        <div className="mx-auto flex h-[42px] w-[42px] items-center justify-center rounded-[12px] border border-[#e5e6e8] bg-[#fafafa] text-[#85888d]">
+          <File
+            className="h-[18px] w-[18px]"
+            strokeWidth={1.6}
+          />
+        </div>
+
+        <p className="mt-[10px] text-[13px] font-[500] text-[#404247]">
+          No{" "}
+          {label.toLowerCase()}{" "}
+          yet
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function LoadingPosts() {
+  return (
+    <div className="flex h-full min-h-[300px] items-center justify-center">
+      <div className="flex items-center gap-[8px] text-[12.5px] text-[#777a80]">
+        <LoaderCircle className="h-[16px] w-[16px] animate-spin" />
+        Loading Reddit posts…
+      </div>
+    </div>
+  );
+}
+
+export default function CommentsRecordPage() {
+  const [
+    activeTab,
+    setActiveTab,
+  ] =
+    useState<MainTab>(
+      "comments",
+    );
+
+  const [
+    currentUserId,
+    setCurrentUserId,
+  ] =
+    useState<
+      string | null
+    >(null);
+
+  const [
+    authReady,
+    setAuthReady,
+  ] = useState(false);
+
+  const [
+    basePosts,
+    setBasePosts,
+  ] =
+    useState<PostRecord[]>(
+      [],
+    );
+
+  const [
+    commentsByPost,
+    setCommentsByPost,
+  ] =
+    useState<
+      Record<
+        string,
+        LiveCommentItem[]
+      >
+    >({});
+
+  const [
+    selectedPostId,
+    setSelectedPostId,
+  ] = useState("");
+
+  const [
+    starred,
+    setStarred,
+  ] = useState(false);
+
+  const [
+    filtersOpen,
+    setFiltersOpen,
+  ] = useState(false);
+
+  const [
+    searchQuery,
+    setSearchQuery,
+  ] = useState("");
+
+  const [
+    rightPanelWidth,
+    setRightPanelWidth,
+  ] = useState(1050);
+
+
+
+
+  const [
+    syncing,
+    setSyncing,
+  ] = useState(false);
+
+  const [
+    syncError,
+    setSyncError,
+  ] = useState("");
+
+  const [
+    loadError,
+    setLoadError,
+  ] = useState("");
+
+  const [
+    syncResult,
+    setSyncResult,
+  ] =
+    useState<SyncResponse | null>(
+      null,
+    );
+
+  const autoSyncedUidRef =
+    useRef<string | null>(
+      null,
+    );
+
+  useEffect(() => {
+    return auth.onAuthStateChanged(
+      (user) => {
+        setCurrentUserId(
+          user?.uid ?? null,
+        );
+        setAuthReady(true);
+
+        if (!user) {
+          setBasePosts([]);
+          setCommentsByPost(
+            {},
+          );
+          setSelectedPostId(
+            "",
+          );
+        }
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!currentUserId) {
+      return;
+    }
+
+    setLoadError("");
+
+    const postsReference =
+      collection(
+        db,
+        "users",
+        currentUserId,
+        "redditCommentPosts",
+      );
+
+    return onSnapshot(
+      postsReference,
+      (snapshot) => {
+        const nextPosts =
+          snapshot.docs
+            .map(
+              mapPostDocument,
+            )
+            .sort(
+              (first, second) =>
+                second.createdAtMillis -
+                first.createdAtMillis,
+            );
+
+        setBasePosts(
+          nextPosts,
+        );
+      },
+      (error) => {
+        console.error(
+          "Reddit comment posts could not be loaded",
+          error,
+        );
+
+        setLoadError(
+          error.message ||
+            "Could not load Reddit posts from Firestore.",
+        );
+      },
+    );
+  }, [currentUserId]);
+
+  const postIdsKey =
+    useMemo(
+      () =>
+        basePosts
+          .map(
+            (post) =>
+              post.firestoreId,
+          )
+          .sort()
+          .join("|"),
+      [basePosts],
+    );
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      basePosts.length === 0
+    ) {
+      setCommentsByPost(
+        {},
+      );
+      return;
+    }
+
+    const unsubscribes =
+      basePosts.map(
+        (post) => {
+          const commentsReference =
+            collection(
+              db,
+              "users",
+              currentUserId,
+              "redditCommentPosts",
+              post.firestoreId,
+              "comments",
+            );
+
+          return onSnapshot(
+            commentsReference,
+            (snapshot) => {
+              const mapped =
+                snapshot.docs.map(
+                  (commentSnapshot) =>
+                    mapCommentDocument(
+                      commentSnapshot,
+                      post,
+                    ),
+                );
+
+              const enriched =
+                enrichCommentsWithReplyState(
+                  mapped,
+                  post.author,
+                );
+
+              setCommentsByPost(
+                (current) => ({
+                  ...current,
+                  [post.id]:
+                    enriched,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `Comments could not be loaded for ${post.title}`,
+                error,
+              );
+            },
+          );
+        },
+      );
+
+    return () => {
+      unsubscribes.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+    // postIdsKey intentionally tracks only collection membership.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    currentUserId,
+    postIdsKey,
+  ]);
+
+  const posts =
+    useMemo<PostRecord[]>(
+      () =>
+        basePosts.map(
+          (post): PostRecord => {
+            const hasLoadedComments =
+              Object.prototype.hasOwnProperty.call(
+                commentsByPost,
+                post.id,
+              );
+
+            const comments =
+              commentsByPost[
+                post.id
+              ] || [];
+
+            if (!hasLoadedComments) {
+              return post;
+            }
+
+            const potentialUsernames =
+              new Set(
+                comments
+                  .filter(
+                    (comment) =>
+                      isPotentialComment(
+                        comment,
+                        post.author,
+                      ),
+                  )
+                  .map(
+                    (comment) =>
+                      comment.username.toLowerCase(),
+                  ),
+              );
+
+            const needsReplyCount =
+              comments.filter(
+                (comment) =>
+                  comment.needsReply,
+              ).length;
+
+            const status: PostStatus =
+              post.status ===
+              "Draft"
+                ? "Draft"
+                : needsReplyCount >
+                    0
+                  ? "Monitoring"
+                  : "Resolved";
+
+            return {
+              ...post,
+              commentCount:
+                comments.length,
+              potentialRelationships:
+                potentialUsernames.size,
+              needsReplyCount,
+              status,
+            };
+          },
+        ),
+      [
+        basePosts,
+        commentsByPost,
+      ],
+    );
+
+  useEffect(() => {
+    if (
+      posts.length === 0
+    ) {
+      setSelectedPostId(
+        "",
+      );
+      return;
+    }
+
+    const stillExists =
+      posts.some(
+        (post) =>
+          post.id ===
+          selectedPostId,
+      );
+
+    if (!stillExists) {
+      setSelectedPostId(
+        posts[0].id,
+      );
+    }
+  }, [
+    posts,
+    selectedPostId,
+  ]);
+
+  const selectedPost =
+    posts.find(
+      (post) =>
+        post.id ===
+        selectedPostId,
+    ) ||
+    posts[0] ||
+    null;
+
+  const selectedComments =
+    useMemo(
+      () =>
+        selectedPost
+          ? commentsByPost[
+              selectedPost.id
+            ] || []
+          : [],
+      [
+        commentsByPost,
+        selectedPost,
+      ],
+    );
+
+  const filteredPosts =
+    useMemo(() => {
+      const query =
+        searchQuery
+          .trim()
+          .toLowerCase();
+
+      if (!query) {
+        return posts;
+      }
+
+      return posts.filter(
+        (post) =>
+          [
+            post.title,
+            post.preview,
+            post.subreddit,
+            post.author,
+          ]
+            .join(" ")
+            .toLowerCase()
+            .includes(query),
+      );
+    }, [
+      posts,
+      searchQuery,
+    ]);
+
+  const synchronizeComments =
+    useCallback(
+      async () => {
+        const user =
+          auth.currentUser;
+
+        if (!user) {
+          setSyncError(
+            "You must be signed in before Reddit comments can be synchronized.",
+          );
+          return;
+        }
+
+        setSyncing(true);
+        setSyncError("");
+        setSyncResult(null);
+
+        try {
+          const functions =
+            getFunctions(
+              auth.app,
+              "europe-west1",
+            );
+
+          const synchronize =
+            httpsCallableFromURL<
+              {
+                accountId?: string;
+              },
+              SyncResponse
+            >(
+              functions,
+              SYNC_REDDIT_COMMENTS_URL,
+              {
+                timeout:
+                  900_000,
+              },
+            );
+
+          const result =
+            await synchronize(
+              {},
+            );
+
+          setSyncResult(
+            result.data,
+          );
+        } catch (error) {
+          console.error(
+            "Reddit comments could not be synchronized",
+            error,
+          );
+
+          const message =
+            error instanceof Error
+              ? error.message
+              : "Could not synchronize Reddit comments.";
+
+          setSyncError(
+            message,
+          );
+        } finally {
+          setSyncing(false);
+        }
+      },
+      [],
+    );
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      autoSyncedUidRef.current ===
+        currentUserId
+    ) {
+      return;
+    }
+
+    autoSyncedUidRef.current =
+      currentUserId;
+
+    void synchronizeComments();
+  }, [
+    currentUserId,
+    synchronizeComments,
+  ]);
+
+  const handleRightPanelResize =
+    (
+      event:
+        React.PointerEvent<HTMLDivElement>,
+    ) => {
+      event.preventDefault();
+
+      const startX =
+        event.clientX;
+
+      const startWidth =
+        rightPanelWidth;
+
+      const availableWidth =
+        event.currentTarget
+          .parentElement
+          ?.getBoundingClientRect()
+          .width ??
+        window.innerWidth;
+
+      const handlePointerMove =
+        (
+          moveEvent:
+            PointerEvent,
+        ) => {
+          const minimumWidth =
+            320;
+
+          const maximumWidth =
+            Math.max(
+              minimumWidth,
+              Math.min(
+                1220,
+                availableWidth -
+                  320,
+              ),
+            );
+
+          const nextWidth =
+            startWidth +
+            (
+              startX -
+              moveEvent.clientX
+            );
+
+          setRightPanelWidth(
+            Math.min(
+              maximumWidth,
+              Math.max(
+                minimumWidth,
+                nextWidth,
+              ),
+            ),
+          );
+        };
+
+      const stopResizing =
+        () => {
+          document.body.style.cursor =
+            "";
+
+          document.body.style.userSelect =
+            "";
+
+          window.removeEventListener(
+            "pointermove",
+            handlePointerMove,
+          );
+
+          window.removeEventListener(
+            "pointerup",
+            stopResizing,
+          );
+
+          window.removeEventListener(
+            "pointercancel",
+            stopResizing,
+          );
+        };
+
+      document.body.style.cursor =
+        "col-resize";
+
+      document.body.style.userSelect =
+        "none";
+
+      window.addEventListener(
+        "pointermove",
+        handlePointerMove,
+      );
+
+      window.addEventListener(
+        "pointerup",
+        stopResizing,
+      );
+
+      window.addEventListener(
+        "pointercancel",
+        stopResizing,
+      );
+    };
+
+  const pageTitle =
+    selectedPost?.title ||
+    "Reddit comments";
+
+  return (
+    <main
+      className="h-[100dvh] overflow-hidden bg-white text-[#282a2e]"
+      style={{
+        fontFamily:
+          "Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+      }}
+    >
+      <div className="flex h-full min-h-0 flex-col overflow-hidden pt-[48px] md:pt-0">
+        <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ebebed] px-[20px]">
+          <div className="flex min-w-0 items-center gap-[9px] text-[12.5px]">
+            <div className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] bg-[#6250EE] text-white">
+              <MessageCircle
+                className="h-[12px] w-[12px]"
+                strokeWidth={2}
+              />
+            </div>
+
+            <span className="font-[500] text-[#55585d]">
+              Comments
+            </span>
+
+            <span className="text-[#a0a2a6]">
+              /
+            </span>
+
+            <span className="max-w-[520px] truncate font-[600] text-[#2c2e32]">
+              {pageTitle}
+            </span>
+
+            {selectedPost ? (
+              <button
+                type="button"
+                aria-label="Favorite post"
+                onClick={() =>
+                  setStarred(
+                    (value) =>
+                      !value,
+                  )
+                }
+                className="ml-[1px] flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#8c8f94] hover:bg-black/[0.04]"
+              >
+                <Star
+                  className={`h-[14px] w-[14px] ${
+                    starred
+                      ? "fill-[#f1bc3f] text-[#f1bc3f]"
+                      : ""
+                  }`}
+                  strokeWidth={1.7}
+                />
+              </button>
+            ) : null}
+          </div>
+
+          <IconButton label="More post actions">
+            <EllipsisVertical
+              className="h-[15px] w-[15px]"
+              strokeWidth={1.7}
+            />
+          </IconButton>
+        </header>
+
+        <section className="flex h-[58px] shrink-0 items-center justify-between border-b border-[#ebebed] px-[20px]">
+          {selectedPost ? (
+            <>
+              <div className="flex min-w-0 items-center gap-[12px]">
+                <RedditProfileAvatar
+                  username={
+                    selectedPost.author
+                  }
+                  avatarUrl={
+                    selectedPost.authorAvatarUrl
+                  }
+                />
+
+                <div className="min-w-0">
+                  <h1 className="max-w-[720px] truncate text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
+                    {
+                      selectedPost.title
+                    }
+                  </h1>
+
+                  <p className="truncate text-[11.5px] text-[#878a8f]">
+                    {
+                      selectedPost.subreddit
+                    }
+                    {" · "}
+                    u/
+                    {
+                      selectedPost.author
+                    }
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-[8px]">
+                <HeaderButton
+                  icon={
+                    <Workflow
+                      className="h-[15px] w-[15px]"
+                      strokeWidth={1.7}
+                    />
+                  }
+                >
+                  Run workflow
+                </HeaderButton>
+
+                <a
+                  href={
+                    selectedPost.permalink
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#fafafa]"
+                >
+                  <ExternalLink
+                    className="h-[15px] w-[15px]"
+                    strokeWidth={1.7}
+                  />
+                  Open Reddit
+                </a>
+              </div>
+            </>
+          ) : (
+            <div className="flex w-full items-center justify-between">
+              <div>
+                <h1 className="text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
+                  Reddit comments
+                </h1>
+
+                <p className="text-[11.5px] text-[#878a8f]">
+                  Synchronize posts and
+                  comments from your
+                  connected Reddit
+                  account.
+                </p>
+              </div>
+
+              <HeaderButton
+                onClick={() =>
+                  void synchronizeComments()
+                }
+                disabled={syncing}
+                icon={
+                  syncing ? (
+                    <LoaderCircle
+                      className="h-[15px] w-[15px] animate-spin"
+                      strokeWidth={1.8}
+                    />
+                  ) : (
+                    <RefreshCw
+                      className="h-[15px] w-[15px]"
+                      strokeWidth={1.8}
+                    />
+                  )
+                }
+              >
+                {syncing
+                  ? "Synchronizing"
+                  : "Sync Reddit"}
+              </HeaderButton>
+            </div>
+          )}
+        </section>
+
+        {selectedPost ? (
+          <section className="flex min-h-[44px] shrink-0 items-center gap-[8px] border-b border-[#ebebed] px-[20px]">
+            <span className="inline-flex h-[22px] items-center gap-[5px] px-[2px] text-[11px] font-[500] text-[#6f7277]">
+              <Sparkles
+                className="h-[12px] w-[12px]"
+                strokeWidth={2}
+              />
+              {
+                selectedPost.potentialRelationships
+              }
+              {
+                " potential relationships detected"
+              }
+            </span>
+
+            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f6f7f7] px-[7px] text-[11px] font-[500] text-[#686b70]">
+              <MessageCircle
+                className="h-[12px] w-[12px]"
+                strokeWidth={1.7}
+              />
+              {
+                selectedPost.commentCount
+              }
+              {" comments"}
+            </span>
+
+            {selectedPost.needsReplyCount >
+            0 ? (
+              <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#fff4e5] px-[7px] text-[11px] font-[500] text-[#8a6124]">
+                {
+                  selectedPost.needsReplyCount
+                }
+                {" need replies"}
+              </span>
+            ) : null}
+          </section>
+        ) : null}
+
+        {syncError ||
+        loadError ||
+        syncResult ? (
+          <div
+            className={`flex min-h-[36px] shrink-0 items-center justify-between border-b px-[20px] text-[11.5px] ${
+              syncError ||
+              loadError
+                ? "border-[#f0d8d8] bg-[#fff7f7] text-[#8d3f3f]"
+                : "border-[#dfeadf] bg-[#f6fbf6] text-[#4d744f]"
+            }`}
+          >
+            <span className="truncate">
+              {syncError ||
+                loadError ||
+                `Synced ${
+                  syncResult?.postsSynced ??
+                  0
+                } posts and ${
+                  syncResult?.commentsSynced ??
+                  0
+                } comments.`}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSyncError("");
+                setLoadError("");
+                setSyncResult(
+                  null,
+                );
+              }}
+              className="ml-[10px] flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[6px] hover:bg-black/[0.04]"
+              aria-label="Dismiss status"
+            >
+              <X className="h-[13px] w-[13px]" />
+            </button>
+          </div>
+        ) : null}
+
+        <div
+          className="relative flex min-h-0 flex-1 flex-col"
+          style={
+            {
+              "--right-panel-width": `${rightPanelWidth}px`,
+            } as React.CSSProperties
+          }
+        >
+          <div
+            onPointerDown={
+              handleRightPanelResize
+            }
+            role="separator"
+            aria-label="Resize details panel"
+            aria-orientation="vertical"
+            className="group absolute bottom-0 top-0 z-30 hidden w-[9px] cursor-col-resize touch-none xl:block"
+            style={{
+              right:
+                "calc(var(--right-panel-width) - 4px)",
+            }}
+          >
+            <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition group-hover:bg-[#b9bbc0]" />
+          </div>
+
+          <div className="grid h-[44px] shrink-0 grid-cols-1 border-b border-[#ebebed] xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
+            <div className="relative hidden min-w-0 items-center gap-[8px] overflow-x-auto px-[14px] xl:flex">
+              <div className="relative shrink-0">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-[13px] w-[13px] -translate-y-1/2 text-[#9a9da2]" />
+
+                <input
+                  value={searchQuery}
+                  onChange={(event) =>
+                    setSearchQuery(
+                      event.target.value,
+                    )
+                  }
+                  placeholder="Search posts"
+                  className="h-[34px] w-[210px] rounded-[9px] border border-[#e4e5e7] bg-white pl-9 pr-3 text-[12.5px] text-[#33353a] outline-none placeholder:text-[#a0a3a8] focus:border-[#cfd1d5]"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() =>
+                  void synchronizeComments()
+                }
+                className="inline-flex h-[34px] shrink-0 items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353a] hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {syncing ? (
+                  <LoaderCircle
+                    className="h-[14px] w-[14px] animate-spin"
+                    strokeWidth={1.8}
+                  />
+                ) : (
+                  <RefreshCw
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                  />
+                )}
+
+                {syncing
+                  ? "Syncing"
+                  : "Refresh"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setFiltersOpen(
+                    (value) => !value,
+                  )
+                }
+                className="inline-flex h-[34px] shrink-0 items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353a] hover:bg-[#fafafa]"
+              >
+                <Filter
+                  className="h-[14px] w-[14px]"
+                  strokeWidth={1.8}
+                />
+                Filters
+              </button>
+
+              {filtersOpen ? (
+                <div className="absolute left-[14px] top-[42px] z-20 w-[250px] rounded-[10px] border border-[#dedfe2] bg-white p-[8px] shadow-[0_12px_35px_rgba(0,0,0,0.12)]">
+                  <div className="flex items-center justify-between px-[7px] py-[4px]">
+                    <span className="text-[12px] font-[600] text-[#34363b]">
+                      Filter posts
+                    </span>
+
+                    <IconButton
+                      label="Close filters"
+                      className="h-6 w-6"
+                      onClick={() =>
+                        setFiltersOpen(false)
+                      }
+                    >
+                      <X className="h-[13px] w-[13px]" />
+                    </IconButton>
+                  </div>
+
+                  {[
+                    "Potential relationships",
+                    "Needs reply",
+                    "Subreddit",
+                    "Date posted",
+                  ].map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      className="flex h-[32px] w-full items-center rounded-[7px] px-[8px] text-left text-[12px] text-[#55585d] hover:bg-[#f6f6f7]"
+                    >
+                      {item}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            <nav className="hidden min-w-0 items-end overflow-x-auto border-l border-[#ebebed] px-[10px] xl:flex">
+              {MAIN_TABS.map(
+                (tab) => {
+                  const TabIcon =
+                    tab.icon;
+
+                  const active =
+                    activeTab ===
+                    tab.id;
+
+                  const count =
+                    tab.id ===
+                    "posts"
+                      ? posts.length
+                      : tab.id ===
+                          "comments"
+                        ? selectedComments.length
+                        : tab.count;
+
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() =>
+                        setActiveTab(
+                          tab.id,
+                        )
+                      }
+                      className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
+                        active
+                          ? "text-[#2f3135]"
+                          : "text-[#777a80] hover:text-[#4a4d52]"
+                      }`}
+                    >
+                      <TabIcon
+                        className="h-[14px] w-[14px]"
+                        strokeWidth={1.7}
+                      />
+
+                      {tab.label}
+
+                      {typeof count ===
+                      "number" ? (
+                        <CountBadge
+                          count={count}
+                        />
+                      ) : null}
+
+                      {active ? (
+                        <span className="absolute inset-x-[6px] bottom-0 h-px bg-black" />
+                      ) : null}
+                    </button>
+                  );
+                },
+              )}
+            </nav>
+          </div>
+
+          <div className="grid min-h-0 flex-1 overflow-hidden grid-cols-1 xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
+            <section className="min-h-0 overflow-hidden bg-white">
+              <div className="flex h-full min-h-0 flex-col">
+                  <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y">
+                    {!authReady ? (
+                      <LoadingPosts />
+                    ) : !currentUserId ? (
+                      <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
+                        <div className="text-center">
+                          <UserRound className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
+                          <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
+                            Sign in to
+                            load Reddit
+                            comments
+                          </p>
+                        </div>
+                      </div>
+                    ) : filteredPosts.length ===
+                      0 ? (
+                      <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
+                        <div className="text-center">
+                          {syncing ? (
+                            <LoaderCircle className="mx-auto h-[22px] w-[22px] animate-spin text-[#a2a5aa]" />
+                          ) : (
+                            <MessageCircle className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
+                          )}
+
+                          <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
+                            {syncing
+                              ? "Synchronizing Reddit comments"
+                              : searchQuery
+                                  .trim()
+                                ? "No matching Reddit posts"
+                                : "No Reddit posts found"}
+                          </p>
+
+                          {!syncing &&
+                          !searchQuery.trim() ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void synchronizeComments()
+                              }
+                              className="mt-[10px] inline-flex h-[32px] items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-white px-[10px] text-[12px] font-[500] text-[#33353a] hover:bg-[#fafafa]"
+                            >
+                              <RefreshCw className="h-[13px] w-[13px]" />
+                              Sync
+                              Reddit
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : (
+                      filteredPosts.map(
+                        (
+                          post,
+                        ) => (
+                          <PostRow
+                            key={
+                              post.id
+                            }
+                            post={
+                              post
+                            }
+                            selected={
+                              selectedPost?.id ===
+                              post.id
+                            }
+                            onSelect={() => {
+                              setSelectedPostId(
+                                post.id,
+                              );
+                            }}
+                          />
+                        ),
+                      )
+                    )}
+                  </div>
+                </div>
+            </section>
+
+            <aside className="hidden min-h-0 overflow-hidden border-l border-black/[0.07] bg-[#fff] xl:block">
+              {activeTab ===
+              "comments" ? (
+                selectedPost ? (
+                  <EmbeddedCommentsPanel
+                    post={selectedPost}
+                    comments={selectedComments}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center px-[28px] text-center">
+                    <div>
+                      <MessageCircle className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
+                      <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
+                        Select a Reddit post
+                      </p>
+                      <p className="mt-[3px] text-[11.5px] leading-[17px] text-[#92959a]">
+                        Its comments and relationship signals will appear here.
+                      </p>
+                    </div>
+                  </div>
+                )
+              ) : (
+                <EmptyTab
+                  label={
+                    MAIN_TABS.find(
+                      (
+                        tab,
+                      ) =>
+                        tab.id ===
+                        activeTab,
+                    )?.label ||
+                    "Items"
+                  }
+                />
+              )}
+            </aside>
+          </div>
+        </div>
+      </div>
+
+
+    </main>
+  );
+}

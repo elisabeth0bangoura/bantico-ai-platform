@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3259" height="1557" viewBox="0 0 3259 1557">
+  <defs>
+    <filter id="Rectangle_7" x="264" y="0" width="2732" height="744" filterUnits="userSpaceOnUse">
+      <feOffset dx="-20" dy="-50" input="SourceAlpha"/>
+      <feGaussianBlur stdDeviation="30" result="blur"/>
+      <feFlood flood-color="#aaa" flood-opacity="0.161"/>
+      <feComposite operator="in" in2="blur"/>
+      <feComposite in="SourceGraphic"/>
+    </filter>
+    <filter id="Rectangle_6" x="108" y="372" width="3043" height="744" filterUnits="userSpaceOnUse">
+      <feOffset dx="-20" dy="-50" input="SourceAlpha"/>
+      <feGaussianBlur stdDeviation="30" result="blur-2"/>
+      <feFlood flood-color="#aaa" flood-opacity="0.161"/>
+      <feComposite operator="in" in2="blur-2"/>
+      <feComposite in="SourceGraphic"/>
+    </filter>
+    <filter id="Rectangle_5" x="0" y="813" width="3259" height="744" filterUnits="userSpaceOnUse">
+      <feOffset dx="-20" dy="10" input="SourceAlpha"/>
+      <feGaussianBlur stdDeviation="30" result="blur-3"/>
+      <feFlood flood-color="#aaa" flood-opacity="0.161"/>
+      <feComposite operator="in" in2="blur-3"/>
+      <feComposite in="SourceGraphic"/>
+    </filter>
+  </defs>
+  <g id="Calendar" transform="translate(-15825 -6276)">
+    <g transform="matrix(1, 0, 0, 1, 15825, 6276)" filter="url(#Rectangle_7)">
+      <g id="Rectangle_7-2" data-name="Rectangle 7" transform="translate(374 140)" fill="#fff" stroke="#efeef3" stroke-width="1">
+        <rect width="2552" height="564" rx="78" stroke="none"/>
+        <rect x="0.5" y="0.5" width="2551" height="563" rx="77.5" fill="none"/>
+      </g>
+    </g>
+    <ellipse id="Ellipse_2" data-name="Ellipse 2" cx="142" cy="139.5" rx="142" ry="139.5" transform="translate(16336 6559)" fill="#cec6e5"/>
+    <rect id="Rectangle_10" data-name="Rectangle 10" width="1050" height="91" rx="45.5" transform="translate(16700 6719)" fill="#ebebeb"/>
+    <g transform="matrix(1, 0, 0, 1, 15825, 6276)" filter="url(#Rectangle_6)">
+      <g id="Rectangle_6-2" data-name="Rectangle 6" transform="translate(218 512)" fill="#fff" stroke="#efeef3" stroke-width="1">
+        <rect width="2863" height="564" rx="78" stroke="none"/>
+        <rect x="0.5" y="0.5" width="2862" height="563" rx="77.5" fill="none"/>
+      </g>
+    </g>
+    <ellipse id="Ellipse_1" data-name="Ellipse 1" cx="142" cy="139.5" rx="142" ry="139.5" transform="translate(16237 6932)" fill="#fafaba"/>
+    <g transform="matrix(1, 0, 0, 1, 15825, 6276)" filter="url(#Rectangle_5)">
+      <g id="Rectangle_5-2" data-name="Rectangle 5" transform="translate(110 893)" fill="#fff" stroke="#eaeaeb" stroke-width="1">
+        <rect width="3079" height="564" rx="78" stroke="none"/>
+        <rect x="0.5" y="0.5" width="3078" height="563" rx="77.5" fill="none"/>
+      </g>
+    </g>
+    <rect id="Rectangle_8" data-name="Rectangle 8" width="2100" height="91" rx="45.5" transform="translate(16595 6980)" fill="#ebebeb"/>
+    <rect id="Rectangle_9" data-name="Rectangle 9" width="1695" height="91" rx="45.5" transform="translate(16700 6559)" fill="#ebebeb"/>
+    <g id="tornado" transform="translate(16521.588 7655.343) rotate(180)">
+      <path id="Path_1" data-name="Path 1" d="M201.894,4H3" transform="translate(-2.413 138.229)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/>
+      <path id="Path_3" data-name="Path 3" d="M119.5,12H9" transform="translate(58.686 193.463)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/>
+      <path id="Path_4" data-name="Path 4" d="M148.092,16H10" transform="translate(-3.059 250.458)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/>
+    </g>
+    <text id="From_SendHug_AI" data-name="From SendHug AI" transform="translate(16624 7424)" font-size="125" font-family="HelveticaNeue-Medium, Helvetica Neue" font-weight="500"><tspan x="0" y="0">From SendHug AI</tspan></text>
+    <text id="Here_are_your_action_points_" data-name="Here are your action points…" transform="translate(16624 7570)" fill="#898989" font-size="106" font-family="HelveticaNeue, Helvetica Neue"><tspan x="0" y="0">Here are your action points…</tspan></text>
+    <g id="Ellipse_3" data-name="Ellipse 3" transform="translate(18852 7071)" fill="#fff" stroke="#ebebeb" stroke-width="5">
+      <ellipse cx="105.5" cy="103" rx="105.5" ry="103" stroke="none"/>
+      <ellipse cx="105.5" cy="103" rx="103" ry="100.5" fill="none"/>
+    </g>
+    <ellipse id="Ellipse_4" data-name="Ellipse 4" cx="83" cy="84" rx="83" ry="84" transform="translate(18875 7090)" fill="#ff6f6f"/>
+  </g>
+</svg>

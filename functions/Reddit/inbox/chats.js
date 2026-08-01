@@ -25,6 +25,7 @@ const {
   onCall,
 } = require("firebase-functions/v2/https");
 
+
 if (getApps().length === 0) {
   initializeApp();
 }

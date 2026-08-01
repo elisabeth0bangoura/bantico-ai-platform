@@ -33,12 +33,18 @@ import {
   Users,
   X,
   Eye,
+  ListPlus,
+  BookmarkPlus,
+  Trash2,
 } from "lucide-react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
   collection,
+  deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
+  writeBatch,
   type DocumentData,
 } from "firebase/firestore";
 
@@ -67,6 +73,8 @@ type SidebarItem = {
   exact?: boolean;
   count?: number;
   children?: SidebarSubItem[];
+  trackedSearchDocumentId?: string;
+  trackedSearchCanonicalId?: string;
 };
 
 type SidebarSection = {
@@ -130,6 +138,27 @@ type ListDoc = {
   status?: string;
 };
 
+type TrackedSearchDoc = {
+  id: string;
+  searchId?: string;
+  name?: string;
+  sidebarLabel?: string;
+  title?: string;
+  label?: string;
+  query?: string;
+  route?: string;
+  type?: string;
+  sidebarSection?: string;
+  showInSidebar?: boolean;
+  isActive?: boolean;
+  status?: string;
+  unreadCount?: number;
+  resultCount?: number;
+  peopleCount?: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
 type ScopedHrefInput = {
   ownerUidForReads?: string | null;
   workspaceId?: string | null;
@@ -157,18 +186,11 @@ const SIDEBAR_SECTIONS: SidebarSection[] = [
         href: "/discover",
         icon: Search,
       },
-      {
-        label: "Opportunity feed",
-        href: "/alerts",
-        icon: Target,
-        exact: true,
-      },
-      {
-        label: "Keyword trackers",
-        href: "/monitoring/keywords",
-        icon: Search,
-      },
     ],
+  },
+  {
+    label: "Opportunity feed",
+    items: [],
   },
   {
     label: "Conversations",
@@ -201,7 +223,7 @@ const SIDEBAR_SECTIONS: SidebarSection[] = [
        {
         label: "Watchlists",
         href: "/watchlists",
-        icon: Eye,
+        icon: BookmarkPlus,
       },
       
       {
@@ -401,6 +423,68 @@ function getListIcon(list: ListDoc): LucideIcon {
     : NotebookPen;
 }
 
+function getTimestampMilliseconds(value: unknown) {
+  if (!value) return 0;
+
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "toMillis" in value &&
+    typeof (value as { toMillis?: unknown }).toMillis === "function"
+  ) {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isVisibleTrackedSearch(search: TrackedSearchDoc) {
+  const status = normalizeStatusKey(search.status);
+
+  return (
+    search.showInSidebar !== false &&
+    status !== "deleted" &&
+    status !== "archived"
+  );
+}
+
+function createTrackedSearchFallbackLabel(query: string) {
+  const cleaned = safeString(query)
+    .replace(/^find\s+(?:me\s+)?/i, "")
+    .replace(
+      /^(?:reddit\s+)?(?:posts|people|users|conversations)\s+(?:where|who|showing|about|for)?\s*/i,
+      "",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return "Tracked search";
+  if (cleaned.length <= 42) return cleaned;
+
+  return `${cleaned.slice(0, 39).trimEnd()}…`;
+}
+
+function getTrackedSearchDisplayName(search: TrackedSearchDoc) {
+  return (
+    safeString(search.sidebarLabel) ||
+    safeString(search.name) ||
+    safeString(search.title) ||
+    safeString(search.label) ||
+    createTrackedSearchFallbackLabel(search.query || "")
+  );
+}
+
+function getTrackedSearchHref(search: TrackedSearchDoc) {
+  return `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
+    cleanId(search.searchId) || cleanId(search.id),
+  )}`;
+}
+
 function findSelectedProject(projects: ProjectDoc[], projectId: string) {
   const safeProjectId = cleanId(projectId);
 
@@ -479,13 +563,14 @@ function applyCanonicalScopeParams(
 }
 
 function buildScopedHref(path: string, scope: ScopedHrefInput) {
-  const params = new URLSearchParams();
+  const [pathname, existingQuery = ""] = path.split("?");
+  const params = new URLSearchParams(existingQuery);
 
   applyCanonicalScopeParams(params, scope);
 
   const queryString = params.toString();
 
-  return queryString ? `${path}?${queryString}` : path;
+  return queryString ? `${pathname}?${queryString}` : pathname;
 }
 
 function persistSelectedProjectNow({
@@ -687,18 +772,33 @@ function LightfieldSidebarLink({
   active,
   collapsed,
   onClick,
+  trackedSearchMenuOpen = false,
+  deletingTrackedSearch = false,
+  onToggleTrackedSearchMenu,
+  onDeleteTrackedSearch,
 }: {
   item: SidebarItem;
   href: string;
   active?: boolean;
   collapsed?: boolean;
   onClick?: () => void;
+  trackedSearchMenuOpen?: boolean;
+  deletingTrackedSearch?: boolean;
+  onToggleTrackedSearchMenu?: () => void;
+  onDeleteTrackedSearch?: () => void;
 }) {
   const Icon = item.icon;
+  const hasTrackedSearchMenu = Boolean(
+    item.trackedSearchDocumentId && !collapsed && onToggleTrackedSearchMenu,
+  );
 
   const className = [
     "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
-    collapsed ? "justify-center px-0" : "justify-between px-2",
+    collapsed
+      ? "justify-center px-0"
+      : hasTrackedSearchMenu
+        ? "justify-between py-0 pl-2 pr-[34px]"
+        : "justify-between px-2",
     active
       ? "bg-black/[0.055] text-[#272727]"
       : "text-[#404040] hover:bg-black/[0.045]",
@@ -724,7 +824,12 @@ function LightfieldSidebarLink({
       </span>
 
       {!collapsed && item.count ? (
-        <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]">
+        <span
+          className={[
+            "flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]",
+            hasTrackedSearchMenu ? "mr-[2px]" : "",
+          ].join(" ")}
+        >
           {item.count}
         </span>
       ) : null}
@@ -742,6 +847,64 @@ function LightfieldSidebarLink({
       >
         {content}
       </button>
+    );
+  }
+
+  if (hasTrackedSearchMenu) {
+    return (
+      <div
+        className="group/tracked-search relative"
+        data-tracked-search-menu
+      >
+        <Link
+          href={href}
+          aria-current={active ? "page" : undefined}
+          className={className}
+        >
+          {content}
+        </Link>
+
+        <button
+          type="button"
+          aria-label={`More options for ${item.label}`}
+          aria-expanded={trackedSearchMenuOpen}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onToggleTrackedSearchMenu?.();
+          }}
+          className={[
+            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
+            trackedSearchMenuOpen
+              ? "bg-black/[0.055] opacity-100"
+              : "opacity-0 group-hover/tracked-search:opacity-100",
+          ].join(" ")}
+        >
+          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
+        </button>
+
+        {trackedSearchMenuOpen ? (
+          <div
+            role="menu"
+            className="absolute right-[2px] top-[31px] z-[120] w-[188px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deletingTrackedSearch}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onDeleteTrackedSearch?.();
+              }}
+              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
+            >
+              <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
+              <span>{deletingTrackedSearch ? "Deleting…" : "Delete saved search"}</span>
+            </button>
+          </div>
+        ) : null}
+      </div>
     );
   }
 
@@ -764,6 +927,10 @@ function LightfieldSidebarGroup({
   collapsed,
   open,
   onToggle,
+  trackedSearchMenuOpen,
+  deletingTrackedSearch,
+  onToggleTrackedSearchMenu,
+  onDeleteTrackedSearch,
 }: {
   item: SidebarItem;
   pathname: string;
@@ -771,6 +938,10 @@ function LightfieldSidebarGroup({
   collapsed?: boolean;
   open: boolean;
   onToggle: () => void;
+  trackedSearchMenuOpen?: boolean;
+  deletingTrackedSearch?: boolean;
+  onToggleTrackedSearchMenu?: () => void;
+  onDeleteTrackedSearch?: () => void;
 }) {
   const itemActive = isSidebarItemActive(pathname, item);
   const hasChildren = Boolean(item.children?.length);
@@ -782,6 +953,10 @@ function LightfieldSidebarGroup({
         href={buildScopedHref(item.href, currentScopeForLinks)}
         active={itemActive}
         collapsed={collapsed}
+        trackedSearchMenuOpen={trackedSearchMenuOpen}
+        deletingTrackedSearch={deletingTrackedSearch}
+        onToggleTrackedSearchMenu={onToggleTrackedSearchMenu}
+        onDeleteTrackedSearch={onDeleteTrackedSearch}
       />
     );
   }
@@ -899,7 +1074,7 @@ function NotificationsPopover({
         "Bantico found 4 high-intent Reddit opportunities. 3 people need replies and 2 useful details were captured.",
       time: "Just now",
       unread: true,
-      href: "/alerts",
+      href: "/opportunity-feed/alerts",
     },
   ]);
 
@@ -1775,6 +1950,9 @@ function DesktopSidebar() {
   const [business, setBusiness] = useState<BusinessDoc | null>(null);
   const [projects, setProjects] = useState<ProjectDoc[]>([]);
   const [lists, setLists] = useState<ListDoc[]>([]);
+  const [trackedSearches, setTrackedSearches] = useState<TrackedSearchDoc[]>([]);
+  const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
+  const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
 
   normalizeRole(scope?.workspaceRole || scope?.role);
 
@@ -1814,15 +1992,43 @@ function DesktopSidebar() {
       icon: getListIcon(list),
     }));
 
-    return SIDEBAR_SECTIONS.map((section) => {
-      if (section.label !== "Relationships") return section;
+    const trackedSearchItems: SidebarItem[] = trackedSearches.map(
+      (trackedSearch) => {
+        const unreadCount = Number(trackedSearch.unreadCount);
 
-      return {
-        ...section,
-        items: [...section.items, ...relationshipListItems],
-      };
+        return {
+          label: getTrackedSearchDisplayName(trackedSearch),
+          href: getTrackedSearchHref(trackedSearch),
+          icon: BookmarkPlus,
+          trackedSearchDocumentId: cleanId(trackedSearch.id),
+          trackedSearchCanonicalId:
+            cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id),
+          count:
+            Number.isFinite(unreadCount) && unreadCount > 0
+              ? unreadCount
+              : undefined,
+        };
+      },
+    );
+
+    return SIDEBAR_SECTIONS.map((section) => {
+      if (section.label === "Opportunity feed") {
+        return {
+          ...section,
+          items: [...section.items, ...trackedSearchItems],
+        };
+      }
+
+      if (section.label === "Relationships") {
+        return {
+          ...section,
+          items: [...section.items, ...relationshipListItems],
+        };
+      }
+
+      return section;
     });
-  }, [lists]);
+  }, [lists, trackedSearches]);
 
   const createListHref = buildScopedHref(
     "/lists/new",
@@ -1842,6 +2048,48 @@ function DesktopSidebar() {
   }, []);
 
   useEffect(() => {
+    const uid = cleanId(currentUser?.uid);
+
+    if (!uid) {
+      setTrackedSearches([]);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      collection(db, "users", uid, "trackedSearches"),
+      (snapshot) => {
+        const nextTrackedSearches = snapshot.docs
+          .map(
+            (trackedSearchDoc) =>
+              ({
+                id: trackedSearchDoc.id,
+                ...(trackedSearchDoc.data() as DocumentData),
+              }) as TrackedSearchDoc,
+          )
+          .filter(isVisibleTrackedSearch)
+          .sort((first, second) => {
+            const firstTimestamp =
+              getTimestampMilliseconds(first.updatedAt) ||
+              getTimestampMilliseconds(first.createdAt);
+            const secondTimestamp =
+              getTimestampMilliseconds(second.updatedAt) ||
+              getTimestampMilliseconds(second.createdAt);
+
+            return secondTimestamp - firstTimestamp;
+          });
+
+        setTrackedSearches(nextTrackedSearches);
+      },
+      (error) => {
+        console.error("Failed to fetch tracked searches for sidebar:", error);
+        setTrackedSearches([]);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       const target = event.target as Node;
 
@@ -1857,6 +2105,10 @@ function DesktopSidebar() {
       }
 
       const element = event.target as Element | null;
+
+      if (!element?.closest("[data-tracked-search-menu]")) {
+        setOpenTrackedSearchMenuId(null);
+      }
 
       const clickedNotificationTrigger = Boolean(
         element?.closest("[data-notifications-trigger]"),
@@ -1877,6 +2129,7 @@ function DesktopSidebar() {
         setRelationshipCreateMenuOpen(false);
         setNotificationsOpen(false);
         setRoadmapOpen(false);
+        setOpenTrackedSearchMenuId(null);
       }
     }
 
@@ -2109,6 +2362,74 @@ function DesktopSidebar() {
 
   function goToDiscover() {
     router.push(buildScopedHref("/discover", currentScopeForLinks));
+  }
+
+  async function deleteTrackedSearch(item: SidebarItem) {
+    const uid = cleanId(currentUser?.uid);
+    const trackedSearchDocumentId = cleanId(item.trackedSearchDocumentId);
+
+    if (!uid || !trackedSearchDocumentId || deletingTrackedSearchId) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Delete “${item.label}”? This also removes its saved opportunity results.`,
+    );
+
+    if (!confirmed) return;
+
+    setDeletingTrackedSearchId(trackedSearchDocumentId);
+
+    try {
+      const trackedSearchRef = doc(
+        db,
+        "users",
+        uid,
+        "trackedSearches",
+        trackedSearchDocumentId,
+      );
+
+      const resultsSnapshot = await getDocs(
+        collection(trackedSearchRef, "results"),
+      );
+
+      const resultReferences = resultsSnapshot.docs.map(
+        (resultDocument) => resultDocument.ref,
+      );
+
+      for (let index = 0; index < resultReferences.length; index += 400) {
+        const batch = writeBatch(db);
+
+        resultReferences
+          .slice(index, index + 400)
+          .forEach((resultReference) => batch.delete(resultReference));
+
+        await batch.commit();
+      }
+
+      await deleteDoc(trackedSearchRef);
+      setOpenTrackedSearchMenuId(null);
+
+      const selectedTrackedSearchId =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("trackedSearchId")
+          : null;
+
+      const canonicalId = cleanId(item.trackedSearchCanonicalId);
+
+      if (
+        selectedTrackedSearchId &&
+        (selectedTrackedSearchId === trackedSearchDocumentId ||
+          selectedTrackedSearchId === canonicalId)
+      ) {
+        router.push(buildScopedHref("/discover", currentScopeForLinks));
+      }
+    } catch (error) {
+      console.error("Failed to delete tracked search:", error);
+      window.alert("The saved search could not be deleted. Please try again.");
+    } finally {
+      setDeletingTrackedSearchId(null);
+    }
   }
 
   if (collapsed) {
@@ -2412,17 +2733,46 @@ function DesktopSidebar() {
             />
 
             <nav className="space-y-[1px]" aria-label={section.label}>
-              {section.items.map((item) => (
-                <LightfieldSidebarGroup
-                  key={`${section.label}-${item.label}`}
-                  item={item}
-                  pathname={pathname}
-                  currentScopeForLinks={currentScopeForLinks}
-                  collapsed={collapsed}
-                  open={true}
-                  onToggle={() => undefined}
-                />
-              ))}
+              {section.items.map((item) => {
+                const trackedSearchDocumentId = cleanId(
+                  item.trackedSearchDocumentId,
+                );
+
+                return (
+                  <LightfieldSidebarGroup
+                    key={`${section.label}-${item.label}`}
+                    item={item}
+                    pathname={pathname}
+                    currentScopeForLinks={currentScopeForLinks}
+                    collapsed={collapsed}
+                    open={true}
+                    onToggle={() => undefined}
+                    trackedSearchMenuOpen={
+                      Boolean(trackedSearchDocumentId) &&
+                      openTrackedSearchMenuId === trackedSearchDocumentId
+                    }
+                    deletingTrackedSearch={
+                      Boolean(trackedSearchDocumentId) &&
+                      deletingTrackedSearchId === trackedSearchDocumentId
+                    }
+                    onToggleTrackedSearchMenu={
+                      trackedSearchDocumentId
+                        ? () =>
+                            setOpenTrackedSearchMenuId((current) =>
+                              current === trackedSearchDocumentId
+                                ? null
+                                : trackedSearchDocumentId,
+                            )
+                        : undefined
+                    }
+                    onDeleteTrackedSearch={
+                      trackedSearchDocumentId
+                        ? () => deleteTrackedSearch(item)
+                        : undefined
+                    }
+                  />
+                );
+              })}
             </nav>
           </React.Fragment>
         ))}

@@ -62,7 +62,27 @@ const {
 } = require("./Reddit/inbox/comments");
 
 
+
+const {
+  searchRedditPostsFromZernio,
+    enrichRedditProfiles,
+} = require("./Reddit/search/searchRedditPosts");
+
+
+
+const {
+refreshTrackedRedditSearchesHourly
+} = require("./Reddit/find-opportunity/trackedSearchesHourly");
+
+
+
+
+
+
 module.exports = {
+  refreshTrackedRedditSearchesHourly,
+  enrichRedditProfiles,
+  searchRedditPostsFromZernio,
 syncRedditCommentsFromZernio,
 syncRedditChatsFromZernio,
 generateOverviewVisibility,

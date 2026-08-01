@@ -130,14 +130,25 @@ const STAGE_RANK: Record<Stage, number> = {
 };
 
 const STAGE_PILL_STYLES: Record<Stage, string> = {
-  Contacted: "bg-[#f0f1f2] text-[#686b70]",
-  Replied: "bg-[#f3f7fd] text-[#3e6590]",
-  Interested: "bg-[#fff8ef] text-[#9a5a1f]",
-  Qualified: "bg-[#fffbea] text-[#846c16]",
-  "Call booked": "bg-[#eee7ff] text-[#6046a5]",
-  Customer: "bg-[#f2f8f4] text-[#3f754e]",
-  Unqualified: "bg-[#fff5f5] text-[#9b3a3a]",
+  Contacted: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+  Replied: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
+  Interested: "border-[#ead8c6] bg-[#fbf4ec] text-[#80511c]",
+  Qualified: "border-[#e7ddba] bg-[#fbf8eb] text-[#806b30]",
+  "Call booked": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
+  Customer: "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
+  Unqualified: "border-[#e7cbc7] bg-[#fbf1ef] text-[#702617]",
 };
+
+const TAG_PILL_STYLES = [
+  "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
+  "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
+  "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
+  "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
+  "border-[#ddd8bd] bg-[#f7f5ec] text-[#61592e]",
+] as const;
+
+const NEUTRAL_TAG_PILL_STYLE =
+  "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]";
 
 const INITIAL_PEOPLE: Person[] = [];
 
@@ -974,6 +985,52 @@ function HeaderCell({
   );
 }
 
+function getTagPillStyle(tag: string) {
+  let hash = 0;
+
+  for (const character of tag) {
+    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  }
+
+  return TAG_PILL_STYLES[hash % TAG_PILL_STYLES.length];
+}
+
+function StagePill({ stage }: { stage: Stage }) {
+  return (
+    <span
+      className={[
+        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        STAGE_PILL_STYLES[stage],
+      ].join(" ")}
+      style={{ borderRadius: 6 }}
+      title={stage}
+    >
+      <span className="min-w-0 truncate leading-5">{stage}</span>
+    </span>
+  );
+}
+
+function TagPill({
+  tag,
+  neutral = false,
+}: {
+  tag: string;
+  neutral?: boolean;
+}) {
+  return (
+    <span
+      className={[
+        "inline-flex h-6 max-w-[132px] min-w-0 shrink-0 items-center justify-center gap-[4px] truncate border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        neutral ? NEUTRAL_TAG_PILL_STYLE : getTagPillStyle(tag),
+      ].join(" ")}
+      style={{ borderRadius: 6 }}
+      title={tag}
+    >
+      <span className="min-w-0 truncate leading-5">{tag}</span>
+    </span>
+  );
+}
+
 function TextEditor({
   value,
   onSave,
@@ -1101,16 +1158,16 @@ function PersonHoverCard({
       </div>
 
         <div className="border-y border-[#ececef] bg-[#FAFAFA] px-[12px] py-[9px]">
-          <div
-            ref={(node) => forceRounded(node, "7px")}
-            className={`inline-flex h-[24px] max-w-full items-center px-[8px] text-[12px] font-[500] leading-none shadow-none ring-0 outline-none ${STAGE_PILL_STYLES[person.stage]}`}
-            style={{ borderRadius: "7px" }}
-          >
-            
-            <span className="truncate">
-              {person.stage}
-              {person.tags.length ? ` · ${person.tags.join(", ")}` : ""}
-            </span>
+          <div className="flex min-w-0 flex-wrap items-center gap-[6px]">
+            <StagePill stage={person.stage} />
+
+            {person.tags.slice(0, 2).map((tag) => (
+              <TagPill key={tag} tag={tag} />
+            ))}
+
+            {person.tags.length > 2 ? (
+              <TagPill tag={`+${person.tags.length - 2}`} neutral />
+            ) : null}
           </div>
         </div>
 
@@ -1971,12 +2028,7 @@ export default function PeoplePage() {
                         className="flex w-full items-center truncate border-0 bg-transparent p-0 text-left shadow-none ring-0 outline-none"
                         title="Double-click to edit"
                       >
-                        <span
-                          className={`inline-flex h-[24px] max-w-full items-center truncate px-[8px] text-[12px] font-[500] leading-none ${STAGE_PILL_STYLES[person.stage]}`}
-                          style={{ borderRadius: 6 }}
-                        >
-                          {person.stage}
-                        </span>
+                        <StagePill stage={person.stage} />
                       </button>
                     )}
                   </td>
@@ -2012,22 +2064,14 @@ export default function PeoplePage() {
                         title="Double-click to edit tags"
                       >
                         {person.tags.length ? (
-                          person.tags.slice(0, 2).map((tag) => (
-                            <span
-                              key={tag}
-                              className="inline-flex h-[23px] max-w-[110px] shrink-0 items-center truncate bg-[#f0f1f2] px-[7px] text-[12px] font-[500] text-[#62656a]"
-                              style={{ borderRadius: 6 }}
-                            >
-                              {tag}
-                            </span>
-                          ))
+                          person.tags
+                            .slice(0, 2)
+                            .map((tag) => <TagPill key={tag} tag={tag} />)
                         ) : (
                           <span className="text-[13px] text-[#9a9ca0]">—</span>
                         )}
                         {person.tags.length > 2 ? (
-                          <span className="text-[12px] text-[#8a8c90]">
-                            +{person.tags.length - 2}
-                          </span>
+                          <TagPill tag={`+${person.tags.length - 2}`} neutral />
                         ) : null}
                       </button>
                     )}

@@ -54,7 +54,16 @@ const SEARCH_RESULT_LIMIT = 50;
 const MAX_CANDIDATES_FOR_RANKING = 80;
 const RUN_LEASE_MS = 20 * 60 * 1000;
 const OVERLAP_WINDOW_MS = 15 * 60 * 1000;
-const FIRST_RUN_LOOKBACK_MS = 60 * 60 * 1000;
+const DEFAULT_LOOKBACK_DAYS = 30;
+const MAX_LOOKBACK_DAYS = 90;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FIRST_RUN_LOOKBACK_MS =
+  DEFAULT_LOOKBACK_DAYS * DAY_MS;
+const COMMENT_SOURCE_POST_LIMIT = 12;
+const COMMENTS_PER_POST_LIMIT = 25;
+const COMMENT_FETCH_CONCURRENCY = 4;
+const COMMENT_RESULT_LIMIT = 10;
+const MIN_COMMENT_LENGTH = 16;
 
 function sleep(milliseconds) {
   return new Promise((resolve) => {
@@ -92,6 +101,31 @@ function readNumber(value) {
   return Number.isFinite(number)
     ? number
     : null;
+}
+
+function normalizeCreatedUtc(value) {
+  const parsed = Number(value);
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+
+  return parsed > 10_000_000_000
+    ? Math.floor(parsed / 1000)
+    : Math.floor(parsed);
+}
+
+function normalizeLookbackDays(value) {
+  const parsed = Number(value);
+
+  if (!Number.isInteger(parsed)) {
+    return DEFAULT_LOOKBACK_DAYS;
+  }
+
+  return Math.min(
+    Math.max(parsed, 1),
+    MAX_LOOKBACK_DAYS,
+  );
 }
 
 function timestampToMillis(value) {
@@ -669,6 +703,203 @@ async function rankRedditPostsByIntent(
     });
 }
 
+async function rankRedditCommentsByIntent(
+  userQuery,
+  comments,
+  openAiApiKey,
+) {
+  if (!Array.isArray(comments) || comments.length === 0) {
+    return [];
+  }
+
+  const candidates = comments
+    .slice(0, MAX_CANDIDATES_FOR_RANKING)
+    .map((comment, index) => ({
+      candidateId: `comment_${index}`,
+      comment,
+    }));
+
+  const batches = [];
+
+  for (
+    let index = 0;
+    index < candidates.length;
+    index += 20
+  ) {
+    batches.push(
+      candidates.slice(index, index + 20),
+    );
+  }
+
+  const rankedBatches = await Promise.all(
+    batches.map(async (batch) => {
+      const parsed = await openAiJsonRequest({
+        apiKey: openAiApiKey,
+        description: "OpenAI Reddit comment relevance ranking",
+        body: {
+          model: "gpt-5-mini",
+          store: false,
+          input: [
+            {
+              role: "system",
+              content: [
+                {
+                  type: "input_text",
+                  text: [
+                    "You are a strict relevance filter for Reddit comment discovery.",
+                    "Judge each COMMENT against the user's ORIGINAL request.",
+                    "Use the comment author's own words as the primary evidence.",
+                    "The parent post is context only and must not make an unrelated comment relevant.",
+                    "A matching comment should express the need, problem, question, intent, or situation requested by the user.",
+                    "Exclude promotional offers, advertisements, generic advice, jokes, simple agreement, bots, and unrelated replies.",
+                    "Use 90-100 for exact matches, 75-89 for strong matches, 40-74 for partial matches, and 0-39 for irrelevant comments.",
+                    "Set matchesIntent to true only when the score is at least 75.",
+                    "Keep reasons short and factual.",
+                  ].join(" "),
+                },
+              ],
+            },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "input_text",
+                  text: JSON.stringify({
+                    originalRequest: userQuery,
+                    candidates: batch.map(
+                      ({ candidateId, comment }) => ({
+                        candidateId,
+                        commentText:
+                          (comment.selftext || "").slice(0, 1600),
+                        author: comment.author || null,
+                        subreddit: comment.subreddit || null,
+                        parentPostTitle:
+                          comment.parentPostTitle || "",
+                        parentPostText:
+                          (comment.parentPostText || "").slice(0, 800),
+                      }),
+                    ),
+                  }),
+                },
+              ],
+            },
+          ],
+          text: {
+            format: {
+              type: "json_schema",
+              name: "reddit_comment_relevance",
+              strict: true,
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  results: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      additionalProperties: false,
+                      properties: {
+                        candidateId: {
+                          type: "string",
+                        },
+                        score: {
+                          type: "integer",
+                          minimum: 0,
+                          maximum: 100,
+                        },
+                        matchesIntent: {
+                          type: "boolean",
+                        },
+                        reason: {
+                          type: "string",
+                        },
+                      },
+                      required: [
+                        "candidateId",
+                        "score",
+                        "matchesIntent",
+                        "reason",
+                      ],
+                    },
+                  },
+                },
+                required: ["results"],
+              },
+            },
+          },
+        },
+      });
+
+      return Array.isArray(parsed?.results)
+        ? parsed.results
+        : [];
+    }),
+  );
+
+  const scoreMap = new Map();
+
+  rankedBatches
+    .flat()
+    .forEach((result) => {
+      const score = Number(result?.score);
+
+      if (
+        typeof result?.candidateId !== "string" ||
+        !Number.isFinite(score)
+      ) {
+        return;
+      }
+
+      scoreMap.set(result.candidateId, {
+        score: Math.max(
+          0,
+          Math.min(100, score),
+        ),
+        matchesIntent:
+          result.matchesIntent === true,
+        reason: readString(result.reason),
+      });
+    });
+
+  return candidates
+    .map(({ candidateId, comment }) => {
+      const ranking = scoreMap.get(candidateId);
+
+      if (!ranking) {
+        return null;
+      }
+
+      return {
+        ...comment,
+        relevanceScore: ranking.score,
+        relevanceReason: ranking.reason,
+        matchesOriginalIntent:
+          ranking.matchesIntent &&
+          ranking.score >= 75,
+      };
+    })
+    .filter(
+      (comment) =>
+        comment &&
+        comment.matchesOriginalIntent === true &&
+        comment.relevanceScore >= 75,
+    )
+    .sort((first, second) => {
+      const relevanceDifference =
+        second.relevanceScore -
+        first.relevanceScore;
+
+      if (relevanceDifference !== 0) {
+        return relevanceDifference;
+      }
+
+      return (
+        (second.createdUtc || 0) -
+        (first.createdUtc || 0)
+      );
+    });
+}
+
 async function searchZernioPosts({
   apiKey,
   accountId,
@@ -694,6 +925,35 @@ async function searchZernioPosts({
 
   return zernioGet(
     `/reddit/search?${params.toString()}`,
+    apiKey,
+  );
+}
+
+async function getZernioPostComments({
+  apiKey,
+  accountId,
+  post,
+}) {
+  const postId =
+    post.zernioPostId ||
+    post.id ||
+    post.fullname;
+
+  if (!postId) {
+    return { comments: [] };
+  }
+
+  const params = new URLSearchParams({
+    accountId,
+    limit: String(COMMENTS_PER_POST_LIMIT),
+  });
+
+  if (post.subreddit) {
+    params.set("subreddit", post.subreddit);
+  }
+
+  return zernioGet(
+    `/inbox/comments/${encodeURIComponent(postId)}?${params.toString()}`,
     apiKey,
   );
 }
@@ -784,6 +1044,235 @@ async function mapWithConcurrency(
   );
 
   return results;
+}
+
+function flattenCommentTree(comments, depth = 0) {
+  if (!Array.isArray(comments) || depth > 2) {
+    return [];
+  }
+
+  return comments.flatMap((comment) => {
+    if (!comment || typeof comment !== "object") {
+      return [];
+    }
+
+    return [
+      comment,
+      ...flattenCommentTree(
+        comment.replies,
+        depth + 1,
+      ),
+    ];
+  });
+}
+
+function normalizeComment(comment, parentPost) {
+  const id =
+    comment?.id ||
+    comment?.cid ||
+    comment?.fullname ||
+    comment?.url;
+
+  const message =
+    typeof comment?.message === "string"
+      ? comment.message.trim()
+      : typeof comment?.body === "string"
+        ? comment.body.trim()
+        : typeof comment?.text === "string"
+          ? comment.text.trim()
+          : "";
+
+  const author = normalizeRedditUsername(
+    comment?.from?.username ||
+    comment?.from?.name ||
+    comment?.author,
+  );
+
+  const createdUtc = normalizeCreatedUtc(
+    comment?.createdTime ??
+    comment?.createdUtc ??
+    comment?.created_utc ??
+    comment?.created,
+  );
+
+  if (
+    !id ||
+    !author ||
+    !createdUtc ||
+    comment?.from?.isOwner === true ||
+    message.length < MIN_COMMENT_LENGTH ||
+    message === "[deleted]" ||
+    message === "[removed]"
+  ) {
+    return null;
+  }
+
+  const parentPostUrl =
+    getAbsoluteRedditUrl(parentPost);
+
+  const directUrl =
+    typeof comment?.url === "string" &&
+    comment.url.trim()
+      ? comment.url.trim()
+      : parentPostUrl;
+
+  return {
+    id: String(id),
+    fullname:
+      typeof comment?.fullname === "string"
+        ? comment.fullname
+        : null,
+    contentType: "comment",
+    provider: "zernio",
+    platform: "reddit",
+    zernioCommentId: String(id),
+    zernioPostId: parentPost.zernioPostId,
+    title:
+      parentPost.title ||
+      "Reddit discussion",
+    selftext: message,
+    author,
+    authorDisplayName:
+      typeof comment?.from?.name === "string"
+        ? comment.from.name
+        : author,
+    authorAvatarUrl:
+      typeof comment?.from?.picture === "string"
+        ? comment.from.picture
+        : null,
+    subreddit:
+      parentPost.subreddit || null,
+    permalink: directUrl,
+    url: directUrl,
+    score:
+      Number.isFinite(Number(comment?.likeCount))
+        ? Number(comment.likeCount)
+        : Number.isFinite(Number(comment?.score))
+          ? Number(comment.score)
+          : 0,
+    numComments:
+      Number.isFinite(Number(comment?.replyCount))
+        ? Number(comment.replyCount)
+        : Array.isArray(comment?.replies)
+          ? comment.replies.length
+          : 0,
+    createdUtc,
+    canReply:
+      comment?.canReply !== false,
+    parentCommentId:
+      typeof comment?.parentId === "string"
+        ? comment.parentId
+        : null,
+    parentPostId: parentPost.id,
+    parentPostTitle:
+      parentPost.title ||
+      "Reddit discussion",
+    parentPostText:
+      parentPost.selftext || "",
+    parentPostUrl,
+    parentPostAuthor:
+      parentPost.author || null,
+    matchedQueries:
+      parentPost.matchedQueries || [],
+  };
+}
+
+async function collectRecentComments({
+  apiKey,
+  accountId,
+  posts,
+  cutoffCreatedUtc,
+}) {
+  const sourcePosts = posts
+    .filter(
+      (post) =>
+        (post.numComments || 0) > 0,
+    )
+    .sort((first, second) => {
+      const dateDifference =
+        (second.createdUtc || 0) -
+        (first.createdUtc || 0);
+
+      if (dateDifference !== 0) {
+        return dateDifference;
+      }
+
+      return (
+        (second.numComments || 0) -
+        (first.numComments || 0)
+      );
+    })
+    .slice(0, COMMENT_SOURCE_POST_LIMIT);
+
+  const groups = await mapWithConcurrency(
+    sourcePosts,
+    COMMENT_FETCH_CONCURRENCY,
+    async (post) => {
+      try {
+        const response =
+          await getZernioPostComments({
+            apiKey,
+            accountId,
+            post,
+          });
+
+        const rawComments =
+          Array.isArray(response?.comments)
+            ? response.comments
+            : Array.isArray(response?.data)
+              ? response.data
+              : [];
+
+        return flattenCommentTree(rawComments)
+          .map((comment) =>
+            normalizeComment(
+              comment,
+              post,
+            ),
+          )
+          .filter(Boolean)
+          .filter(
+            (comment) =>
+              comment.createdUtc >=
+              cutoffCreatedUtc,
+          );
+      } catch (error) {
+        logger.warn(
+          "Could not fetch comments for an hourly tracked Reddit result",
+          {
+            postId:
+              post.zernioPostId ||
+              post.id,
+            subreddit:
+              post.subreddit || null,
+            error:
+              getErrorMessage(error),
+          },
+        );
+
+        return [];
+      }
+    },
+  );
+
+  const commentMap = new Map();
+
+  groups
+    .flat()
+    .forEach((comment) => {
+      const key =
+        comment.zernioCommentId ||
+        comment.id ||
+        comment.url;
+
+      if (!key || commentMap.has(key)) {
+        return;
+      }
+
+      commentMap.set(key, comment);
+    });
+
+  return [...commentMap.values()];
 }
 
 async function hydrateTrackedSearch(
@@ -903,6 +1392,9 @@ async function acquireRunLease(
 }
 
 function getLookbackStartMs(data) {
+  const oldestAllowedMs =
+    Date.now() - MAX_LOOKBACK_DAYS * DAY_MS;
+
   const lastSuccessfulRunAtMs =
     timestampToMillis(
       data.lastSuccessfulRunAt ||
@@ -911,7 +1403,7 @@ function getLookbackStartMs(data) {
 
   if (lastSuccessfulRunAtMs) {
     return Math.max(
-      0,
+      oldestAllowedMs,
       lastSuccessfulRunAtMs -
         OVERLAP_WINDOW_MS,
     );
@@ -923,12 +1415,15 @@ function getLookbackStartMs(data) {
 
   if (trackedAtMs) {
     return Math.max(
-      0,
+      oldestAllowedMs,
       trackedAtMs - 5 * 60 * 1000,
     );
   }
 
-  return Date.now() - FIRST_RUN_LOOKBACK_MS;
+  return Math.max(
+    oldestAllowedMs,
+    Date.now() - FIRST_RUN_LOOKBACK_MS,
+  );
 }
 
 async function getNewRankedPosts({
@@ -1002,7 +1497,15 @@ async function getNewRankedPosts({
     getLookbackStartMs(trackedSearchData) /
     1000;
 
+  const commentParentCutoffSeconds =
+    (Date.now() -
+      normalizeLookbackDays(
+        trackedSearchData.lookbackDays,
+      ) * DAY_MS) /
+    1000;
+
   const postMap = new Map();
+  const commentSourcePostMap = new Map();
 
   responses.forEach(
     (response, responseIndex) => {
@@ -1015,17 +1518,52 @@ async function getNewRankedPosts({
           ? response.data
           : [];
 
-      rawItems
+      const normalizedPosts = rawItems
         .map(normalizePost)
-        .filter(Boolean)
+        .filter(Boolean);
+
+      normalizedPosts
         .filter((post) => {
-          if (!post.createdUtc) {
-            return true;
-          }
+          const createdUtc = Number(post.createdUtc);
 
           return (
-            post.createdUtc >=
-            lookbackStartSeconds
+            Number.isFinite(createdUtc) &&
+            createdUtc >= commentParentCutoffSeconds
+          );
+        })
+        .forEach((post) => {
+          const key =
+            post.zernioPostId ||
+            post.permalink ||
+            post.url;
+
+          if (!commentSourcePostMap.has(key)) {
+            commentSourcePostMap.set(key, {
+              ...post,
+              matchedQueries: [generatedQuery],
+            });
+            return;
+          }
+
+          const existing =
+            commentSourcePostMap.get(key);
+
+          existing.matchedQueries = [
+            ...new Set([
+              ...(existing.matchedQueries || []),
+              generatedQuery,
+            ]),
+          ];
+        });
+
+      // Keep the original hourly post filter unchanged.
+      normalizedPosts
+        .filter((post) => {
+          const createdUtc = Number(post.createdUtc);
+
+          return (
+            Number.isFinite(createdUtc) &&
+            createdUtc >= lookbackStartSeconds
           );
         })
         .forEach((post) => {
@@ -1077,6 +1615,23 @@ async function getNewRankedPosts({
     openAiApiKey,
   );
 
+  // Comments are discovered and ranked separately, so they cannot
+  // replace or change the existing hourly post results.
+  const candidateComments =
+    await collectRecentComments({
+      apiKey,
+      accountId,
+      posts: [...commentSourcePostMap.values()],
+      cutoffCreatedUtc: lookbackStartSeconds,
+    });
+
+  const rankedComments =
+    await rankRedditCommentsByIntent(
+      query,
+      candidateComments,
+      openAiApiKey,
+    );
+
   return {
     accountId,
     query,
@@ -1085,7 +1640,13 @@ async function getNewRankedPosts({
     limit,
     generatedQueries,
     candidateCount: candidates.length,
+    commentCandidateCount:
+      candidateComments.length,
     posts: rankedPosts.slice(0, limit),
+    comments: rankedComments.slice(
+      0,
+      COMMENT_RESULT_LIMIT,
+    ),
   };
 }
 
@@ -1098,15 +1659,27 @@ async function saveNewTrackedSearchResults({
   const trackedSearchRef =
     trackedSearchSnapshot.ref;
 
-  const resultEntries = searchRun.posts.map(
+  const searchItems = [
+    ...searchRun.posts,
+    ...(searchRun.comments || []),
+  ];
+
+  const resultEntries = searchItems.map(
     (post) => {
+      const contentType =
+        post.contentType === "comment"
+          ? "comment"
+          : "post";
+
       const sourceId =
+        post.zernioCommentId ||
         post.zernioPostId ||
         post.id ||
         post.permalink ||
         post.url;
 
       const documentId = createDocumentId(
+        contentType,
         sourceId,
       );
 
@@ -1163,6 +1736,11 @@ async function saveNewTrackedSearchResults({
     0;
 
   for (const { post, ref } of newEntries) {
+    const contentType =
+      post.contentType === "comment"
+        ? "comment"
+        : "post";
+
     const redditUsername =
       normalizeRedditUsername(post.author);
 
@@ -1178,7 +1756,7 @@ async function saveNewTrackedSearchResults({
       {
         provider: "zernio",
         platform: "reddit",
-        contentType: "post",
+        contentType,
         trackedSearchId:
           trackedSearchSnapshot.id,
         searchId,
@@ -1192,7 +1770,11 @@ async function saveNewTrackedSearchResults({
           post.matchedQueries || [],
         personKey: redditUsername
           ? `reddit:${redditUsername.toLowerCase()}`
-          : `reddit-post:${post.zernioPostId}`,
+          : `reddit-${contentType}:${
+              post.zernioCommentId ||
+              post.zernioPostId ||
+              post.id
+            }`,
         redditUsername:
           redditUsername || null,
         authorDisplayName:
@@ -1200,14 +1782,39 @@ async function saveNewTrackedSearchResults({
         authorProfileUrl: redditUsername
           ? `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`
           : null,
-        authorAvatarUrl: null,
+        authorAvatarUrl:
+          post.authorAvatarUrl || null,
         title: post.title || "",
         text: post.selftext || "",
         subreddit: post.subreddit || null,
         postUrl,
         permalink: post.permalink || null,
-        zernioPostId: post.zernioPostId,
-        redditPostId: post.id,
+        zernioPostId:
+          post.zernioPostId || null,
+        zernioCommentId:
+          post.zernioCommentId || null,
+        redditPostId:
+          contentType === "comment"
+            ? post.parentPostId ||
+              post.zernioPostId ||
+              null
+            : post.id,
+        redditCommentId:
+          contentType === "comment"
+            ? post.id
+            : null,
+        parentPostId:
+          post.parentPostId || null,
+        parentPostTitle:
+          post.parentPostTitle || null,
+        parentPostUrl:
+          post.parentPostUrl || null,
+        parentCommentId:
+          post.parentCommentId || null,
+        canReply:
+          contentType === "comment"
+            ? post.canReply !== false
+            : null,
         redditScore: post.score || 0,
         commentCount: post.numComments || 0,
         createdUtc: post.createdUtc || null,
@@ -1247,8 +1854,15 @@ async function saveNewTrackedSearchResults({
       FieldValue.serverTimestamp(),
     lastRunCandidateCount:
       searchRun.candidateCount,
+    lastRunCommentCandidateCount:
+      searchRun.commentCandidateCount || 0,
     lastRunMatchedCount:
+      searchRun.posts.length +
+      (searchRun.comments?.length || 0),
+    lastRunPostMatchedCount:
       searchRun.posts.length,
+    lastRunCommentMatchedCount:
+      searchRun.comments?.length || 0,
     lastRunNewResultCount:
       newEntries.length,
     lastRunError:
@@ -1282,7 +1896,13 @@ async function saveNewTrackedSearchResults({
   await bulkWriter.close();
 
   return {
-    matchedCount: searchRun.posts.length,
+    matchedCount:
+      searchRun.posts.length +
+      (searchRun.comments?.length || 0),
+    postMatchedCount:
+      searchRun.posts.length,
+    commentMatchedCount:
+      searchRun.comments?.length || 0,
     newResultCount: newEntries.length,
   };
 }
@@ -1389,6 +2009,10 @@ async function runTrackedSearch({
           searchRun.candidateCount,
         matchedCount:
           saveResult.matchedCount,
+        postMatchedCount:
+          saveResult.postMatchedCount,
+        commentMatchedCount:
+          saveResult.commentMatchedCount,
         newResultCount:
           saveResult.newResultCount,
       },

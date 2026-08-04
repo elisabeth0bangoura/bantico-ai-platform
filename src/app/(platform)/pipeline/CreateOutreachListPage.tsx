@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   Briefcase,
@@ -34,8 +34,8 @@ import {
 } from "firebase/firestore";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
+import { onAuthStateChanged, type User } from "firebase/auth";
+import { auth, db } from "@/lib/firebaseClient";
 
 type PipelineStage = {
   name: string;
@@ -54,36 +54,200 @@ type OutreachTemplate = {
   previewImage: string;
 };
 
-type ScopedHrefInput = {
-  ownerUidForReads?: string | null;
-  workspaceId?: string | null;
-  businessId?: string | null;
-  projectId?: string | null;
-};
 
-const TAG_COLORS = [
-  "#EFBBA7",
-  "#A7DDEE",
-  "#B2E4B8",
-  "#BDE4DD",
-  "#ECAFC6",
-  "#CBB0E0",
+const LIGHTFIELD_COLORS = {
+  purple: {
+    backgroundColor: "#F0EAF8",
+    borderColor: "#D8D0E5",
+    color: "#4B3476",
+  },
+  indigo: {
+    backgroundColor: "#ECEEF8",
+    borderColor: "#D0D2E1",
+    color: "#2E3B7A",
+  },
+  blue: {
+    backgroundColor: "#E9F1F9",
+    borderColor: "#CEDBE8",
+    color: "#28547A",
+  },
+  salmon: {
+    backgroundColor: "#F8EAE6",
+    borderColor: "#E6CEC7",
+    color: "#7B2F21",
+  },
+  green: {
+    backgroundColor: "#EAF3E8",
+    borderColor: "#CEDFCB",
+    color: "#2E642F",
+  },
+  orange: {
+    backgroundColor: "#F8F1E5",
+    borderColor: "#E3D7C5",
+    color: "#80531E",
+  },
+  olive: {
+    backgroundColor: "#F6F2E8",
+    borderColor: "#E2DBCB",
+    color: "#6B5C2A",
+  },
+  teal: {
+    backgroundColor: "#E8F3F2",
+    borderColor: "#CDE0DE",
+    color: "#2D6662",
+  },
+  pink: {
+    backgroundColor: "#F8EAF0",
+    borderColor: "#E7D0DB",
+    color: "#7A3655",
+  },
+  neutral: {
+    backgroundColor: "#FAFAFA",
+    borderColor: "#DCDCDC",
+    color: "#2F2F2F",
+  },
+} as const;
+
+const PILL_PALETTE = [
+  LIGHTFIELD_COLORS.purple,
+  LIGHTFIELD_COLORS.indigo,
+  LIGHTFIELD_COLORS.blue,
+  LIGHTFIELD_COLORS.salmon,
+  LIGHTFIELD_COLORS.green,
+  LIGHTFIELD_COLORS.orange,
+  LIGHTFIELD_COLORS.olive,
+  LIGHTFIELD_COLORS.teal,
+  LIGHTFIELD_COLORS.pink,
+  LIGHTFIELD_COLORS.neutral,
 ] as const;
 
-const USE_CASES: { label: string; icon: LucideIcon; color: string }[] = [
-  { label: "Sales", icon: Briefcase, color: TAG_COLORS[5] },
-  { label: "Investing", icon: TrendingUp, color: TAG_COLORS[0] },
-  { label: "Recruiting", icon: Search, color: TAG_COLORS[2] },
-  { label: "Marketing", icon: Megaphone, color: TAG_COLORS[1] },
-  { label: "Customer Success", icon: Handshake, color: TAG_COLORS[2] },
-  { label: "Fundraising", icon: Landmark, color: TAG_COLORS[5] },
-  { label: "Finance", icon: DollarSign, color: TAG_COLORS[0] },
-  { label: "HR", icon: Users, color: TAG_COLORS[3] },
-  { label: "Operations", icon: Settings2, color: TAG_COLORS[1] },
-  { label: "PR", icon: Newspaper, color: TAG_COLORS[2] },
-  { label: "Startups", icon: Rocket, color: TAG_COLORS[5] },
-  { label: "Venture Capital", icon: Building2, color: TAG_COLORS[0] },
-  { label: "Content", icon: PenTool, color: TAG_COLORS[4] },
+const PILL_STYLES_BY_LABEL: Record<string, React.CSSProperties> = {
+  "Professional Services": LIGHTFIELD_COLORS.purple,
+  CRM: LIGHTFIELD_COLORS.purple,
+  Fundraising: LIGHTFIELD_COLORS.purple,
+  Startups: LIGHTFIELD_COLORS.purple,
+
+  "Business Services": LIGHTFIELD_COLORS.indigo,
+  Jewelry: LIGHTFIELD_COLORS.indigo,
+  Supplements: LIGHTFIELD_COLORS.indigo,
+  Packaging: LIGHTFIELD_COLORS.indigo,
+  Advertising: LIGHTFIELD_COLORS.indigo,
+  HR: LIGHTFIELD_COLORS.indigo,
+  VC: LIGHTFIELD_COLORS.indigo,
+  LinkedIn: LIGHTFIELD_COLORS.indigo,
+  "Venture Capital": LIGHTFIELD_COLORS.indigo,
+
+  Software: LIGHTFIELD_COLORS.blue,
+  Retail: LIGHTFIELD_COLORS.blue,
+  "Consumer Packaged Goods": LIGHTFIELD_COLORS.blue,
+  "Aviation Services": LIGHTFIELD_COLORS.blue,
+  "Marketing Services": LIGHTFIELD_COLORS.blue,
+  "Sales Technology": LIGHTFIELD_COLORS.blue,
+  Marketing: LIGHTFIELD_COLORS.blue,
+  Operations: LIGHTFIELD_COLORS.blue,
+  Other: LIGHTFIELD_COLORS.blue,
+
+  "Sales Automation": LIGHTFIELD_COLORS.salmon,
+  "Personal Care": LIGHTFIELD_COLORS.salmon,
+  Fashion: LIGHTFIELD_COLORS.salmon,
+  Skincare: LIGHTFIELD_COLORS.salmon,
+  "Food And Beverage": LIGHTFIELD_COLORS.salmon,
+  Hospitality: LIGHTFIELD_COLORS.salmon,
+  Analytics: LIGHTFIELD_COLORS.salmon,
+  Sales: LIGHTFIELD_COLORS.salmon,
+  Recruiting: LIGHTFIELD_COLORS.salmon,
+  Referral: LIGHTFIELD_COLORS.salmon,
+  High: LIGHTFIELD_COLORS.salmon,
+
+  Beauty: LIGHTFIELD_COLORS.green,
+  "E-commerce": LIGHTFIELD_COLORS.green,
+  "Customer Success": LIGHTFIELD_COLORS.green,
+  Partnerships: LIGHTFIELD_COLORS.green,
+  Website: LIGHTFIELD_COLORS.green,
+  Low: LIGHTFIELD_COLORS.green,
+
+  "Artificial Intelligence": LIGHTFIELD_COLORS.orange,
+  "Manufacturing (craft/ceramics)": LIGHTFIELD_COLORS.orange,
+  "Financial Technology": LIGHTFIELD_COLORS.orange,
+  Investing: LIGHTFIELD_COLORS.orange,
+  Finance: LIGHTFIELD_COLORS.orange,
+  PR: LIGHTFIELD_COLORS.orange,
+  "Cold Outreach": LIGHTFIELD_COLORS.orange,
+  Email: LIGHTFIELD_COLORS.orange,
+
+  Cosmetics: LIGHTFIELD_COLORS.olive,
+  "Luxury Goods": LIGHTFIELD_COLORS.olive,
+  "Handmade Ceramics": LIGHTFIELD_COLORS.olive,
+  "Retail (e-commerce)": LIGHTFIELD_COLORS.olive,
+  "Health & Wellness": LIGHTFIELD_COLORS.olive,
+  Catering: LIGHTFIELD_COLORS.olive,
+  Media: LIGHTFIELD_COLORS.olive,
+  FinTech: LIGHTFIELD_COLORS.olive,
+  "Marketing Technology": LIGHTFIELD_COLORS.olive,
+  Medium: LIGHTFIELD_COLORS.olive,
+
+  Agency: LIGHTFIELD_COLORS.teal,
+  Content: LIGHTFIELD_COLORS.pink,
+
+  "Apparel And Fashion": LIGHTFIELD_COLORS.neutral,
+  "Design Services": LIGHTFIELD_COLORS.neutral,
+  "Enterprise Software": LIGHTFIELD_COLORS.neutral,
+};
+
+function getTagPaletteIndex(label: string) {
+  let hash = 0;
+
+  for (let charIndex = 0; charIndex < label.length; charIndex += 1) {
+    hash = (hash * 31 + label.charCodeAt(charIndex)) >>> 0;
+  }
+
+  return hash % PILL_PALETTE.length;
+}
+
+function getTagPillStyle(
+  label: string,
+  _index = 0,
+): React.CSSProperties {
+  return (
+    PILL_STYLES_BY_LABEL[label] ||
+    PILL_PALETTE[getTagPaletteIndex(label)]
+  );
+}
+
+const USE_CASES: {
+  label: string;
+  icon: LucideIcon;
+  style: React.CSSProperties;
+}[] = [
+  { label: "Sales", icon: Briefcase, style: getTagPillStyle("Sales") },
+  { label: "Investing", icon: TrendingUp, style: getTagPillStyle("Investing") },
+  { label: "Recruiting", icon: Search, style: getTagPillStyle("Recruiting") },
+  { label: "Marketing", icon: Megaphone, style: getTagPillStyle("Marketing") },
+  {
+    label: "Customer Success",
+    icon: Handshake,
+    style: getTagPillStyle("Customer Success"),
+  },
+  {
+    label: "Fundraising",
+    icon: Landmark,
+    style: getTagPillStyle("Fundraising"),
+  },
+  { label: "Finance", icon: DollarSign, style: getTagPillStyle("Finance") },
+  { label: "HR", icon: Users, style: getTagPillStyle("HR") },
+  {
+    label: "Operations",
+    icon: Settings2,
+    style: getTagPillStyle("Operations"),
+  },
+  { label: "PR", icon: Newspaper, style: getTagPillStyle("PR") },
+  { label: "Startups", icon: Rocket, style: getTagPillStyle("Startups") },
+  {
+    label: "Venture Capital",
+    icon: Building2,
+    style: getTagPillStyle("Venture Capital"),
+  },
+  { label: "Content", icon: PenTool, style: getTagPillStyle("Content") },
 ];
 
 const TEMPLATES: OutreachTemplate[] = [
@@ -97,17 +261,21 @@ const TEMPLATES: OutreachTemplate[] = [
     tags: ["Sales", "CRM"],
     previewImage: "/Bantico_Sales_Outreach.svg",
     stages: [
-      { name: "Prospecting", dot: "#D1D5DB" },
-      { name: "Qualification", dot: "#8BCB9A" },
-      { name: "Meeting", dot: "#E59B5A" },
-      { name: "Proposal", dot: "#5BBCE0" },
-      { name: "Negotiation", dot: "#8B5CF6" },
+      { name: "Lead", dot: "#D4D4D8" },
+      { name: "Qualification", dot: "#D4D4D8" },
+      { name: "Demo", dot: "#D89A4A" },
+      { name: "Trial", dot: "#F2B51D" },
+      { name: "Proposal", dot: "#34B75B" },
+      { name: "Won", dot: "#4593E6" },
+      { name: "Lost", dot: "#E65036" },
     ],
     previewCards: [
       ["OpenAI", "Stripe"],
       ["Dropbox", "Linear"],
-      ["Miro", "Klarna"],
+      ["Miro"],
+      ["Klarna"],
       ["Retool"],
+      [],
       [],
     ],
   },
@@ -122,10 +290,10 @@ const TEMPLATES: OutreachTemplate[] = [
     previewImage: "/Press_Outreach.svg",
     stages: [
       { name: "Targets", dot: "#D1D5DB" },
-      { name: "Contacted", dot: "#8BCB9A" },
-      { name: "Interested", dot: "#E59B5A" },
-      { name: "Drafting", dot: "#5BBCE0" },
-      { name: "Published", dot: "#4F3BF4" },
+      { name: "Contacted", dot: "#79B985" },
+      { name: "Interested", dot: "#D89A4A" },
+      { name: "Drafting", dot: "#5BA6D6" },
+      { name: "Published", dot: "#7C6BFF" },
     ],
     previewCards: [
       ["TechCrunch", "Forbes"],
@@ -146,10 +314,10 @@ const TEMPLATES: OutreachTemplate[] = [
     previewImage: "/Investor_outreach.svg",
     stages: [
       { name: "Researching", dot: "#D1D5DB" },
-      { name: "Intro requested", dot: "#8BCB9A" },
-      { name: "First meeting", dot: "#E59B5A" },
-      { name: "Follow-up", dot: "#5BBCE0" },
-      { name: "Committed", dot: "#4F3BF4" },
+      { name: "Intro requested", dot: "#79B985" },
+      { name: "First meeting", dot: "#D89A4A" },
+      { name: "Follow-up", dot: "#5BA6D6" },
+      { name: "Committed", dot: "#7C6BFF" },
       { name: "Passed", dot: "#A1A1AA" },
     ],
     previewCards: [
@@ -172,9 +340,9 @@ const TEMPLATES: OutreachTemplate[] = [
     previewImage: "/Recruiting_Outreach.svg",
     stages: [
       { name: "Sourced", dot: "#D1D5DB" },
-      { name: "Screening", dot: "#8BCB9A" },
-      { name: "Interview", dot: "#E59B5A" },
-      { name: "Offer", dot: "#4F3BF4" },
+      { name: "Screening", dot: "#79B985" },
+      { name: "Interview", dot: "#D89A4A" },
+      { name: "Offer", dot: "#7C6BFF" },
       { name: "Hired", dot: "#10B981" },
     ],
     previewCards: [
@@ -196,10 +364,10 @@ const TEMPLATES: OutreachTemplate[] = [
     previewImage: "/Customer_success_Outreach.svg",
     stages: [
       { name: "Onboarding", dot: "#D1D5DB" },
-      { name: "Healthy", dot: "#8BCB9A" },
-      { name: "At risk", dot: "#E59B5A" },
-      { name: "Renewal", dot: "#5BBCE0" },
-      { name: "Expansion", dot: "#4F3BF4" },
+      { name: "Healthy", dot: "#79B985" },
+      { name: "At risk", dot: "#D89A4A" },
+      { name: "Renewal", dot: "#5BA6D6" },
+      { name: "Expansion", dot: "#7C6BFF" },
       { name: "Churned", dot: "#A1A1AA" },
     ],
     previewCards: [
@@ -222,11 +390,11 @@ const TEMPLATES: OutreachTemplate[] = [
     previewImage: "/Content_Cocreation_Outreach.svg",
     stages: [
       { name: "Ideas", dot: "#D1D5DB" },
-      { name: "Outreach", dot: "#8BCB9A" },
-      { name: "Scheduled", dot: "#E59B5A" },
-      { name: "Drafting", dot: "#5BBCE0" },
-      { name: "Review", dot: "#C084FC" },
-      { name: "Published", dot: "#4F3BF4" },
+      { name: "Outreach", dot: "#79B985" },
+      { name: "Scheduled", dot: "#D89A4A" },
+      { name: "Drafting", dot: "#5BA6D6" },
+      { name: "Review", dot: "#A78BFA" },
+      { name: "Published", dot: "#7C6BFF" },
       { name: "Repurposed", dot: "#10B981" },
     ],
     previewCards: [
@@ -276,63 +444,28 @@ function slugifyFirebaseId(value: string) {
   return slug || `item_${Date.now()}`;
 }
 
-function applyCanonicalScopeParams(
-  params: URLSearchParams,
-  scope: ScopedHrefInput,
-) {
-  const ownerUidForReads = cleanId(scope.ownerUidForReads);
-  const workspaceId = cleanId(scope.workspaceId) || ownerUidForReads;
-  const businessId = cleanId(scope.businessId) || ownerUidForReads;
-  const projectId = cleanId(scope.projectId);
-
-  if (ownerUidForReads) {
-    params.set("ownerUid", ownerUidForReads);
-    params.set("ownerUidForReads", ownerUidForReads);
-  }
-
-  if (workspaceId) params.set("workspaceId", workspaceId);
-  if (businessId) params.set("businessId", businessId);
-
-  if (projectId) {
-    params.set("projectId", projectId);
-    params.set("projectIdForReads", projectId);
-  }
-}
-
-function buildScopedHrefWithParams(
+function buildHrefWithParams(
   path: string,
-  scope: ScopedHrefInput,
-  paramsToSet: Record<string, string | null | undefined> = {},
+  paramsToSet: Record<
+    string,
+    string | null | undefined
+  > = {},
 ) {
   const params = new URLSearchParams();
 
-  applyCanonicalScopeParams(params, scope);
-
-  Object.entries(paramsToSet).forEach(([key, value]) => {
-    if (!value) params.delete(key);
-    else params.set(key, value);
-  });
+  Object.entries(paramsToSet).forEach(
+    ([key, value]) => {
+      if (value) {
+        params.set(key, value);
+      }
+    },
+  );
 
   const queryString = params.toString();
 
-  return queryString ? `${path}?${queryString}` : path;
-}
-
-function getTagColor(label: string, index = 0) {
-  let hash = index;
-
-  for (let charIndex = 0; charIndex < label.length; charIndex += 1) {
-    hash = (hash * 31 + label.charCodeAt(charIndex)) >>> 0;
-  }
-
-  return TAG_COLORS[hash % TAG_COLORS.length];
-}
-
-function getTagPillStyle(label: string, index = 0): React.CSSProperties {
-  return {
-    backgroundColor: getTagColor(label, index),
-    color: "#3D3935",
-  };
+  return queryString
+    ? `${path}?${queryString}`
+    : path;
 }
 
 type PreviewLead = {
@@ -344,23 +477,23 @@ type PreviewLead = {
   contactName: string;
   source: string;
   priority: string;
-  priorityColor: string;
+  priorityStyle: React.CSSProperties;
   confidence: number;
   note?: string;
 };
 
 const SOURCE_TAG_STYLES: Record<string, React.CSSProperties> = {
-  LinkedIn: { backgroundColor: TAG_COLORS[5], color: "#3D3935" },
-  Email: { backgroundColor: TAG_COLORS[0], color: "#3D3935" },
-  Referral: { backgroundColor: TAG_COLORS[4], color: "#3D3935" },
-  Website: { backgroundColor: TAG_COLORS[2], color: "#3D3935" },
-  Other: { backgroundColor: TAG_COLORS[3], color: "#3D3935" },
+  LinkedIn: getTagPillStyle("LinkedIn"),
+  Email: getTagPillStyle("Email"),
+  Referral: getTagPillStyle("Referral"),
+  Website: getTagPillStyle("Website"),
+  Other: getTagPillStyle("Other"),
 };
 
-const PRIORITY_COLORS: Record<string, string> = {
-  Low: "#B2E4B8",
-  Medium: "#BDE4DD",
-  High: "#ECAFC6",
+const PRIORITY_PILL_STYLES: Record<string, React.CSSProperties> = {
+  Low: getTagPillStyle("Low"),
+  Medium: getTagPillStyle("Medium"),
+  High: getTagPillStyle("High"),
 };
 
 const PREVIEW_DOMAINS: Record<string, string> = {
@@ -421,7 +554,7 @@ function StageCountBadge({ count }: { count: number }) {
   return (
     <span
       title={`${count} pipeline ${count === 1 ? "stage" : "stages"}`}
-      className="rounded-[7px] bg-[#F5F5F5] px-2 py-1 text-[11px] font-semibold text-[#999]"
+      className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]"
     >
       +{count}
     </span>
@@ -495,7 +628,7 @@ function PreviewConfidenceDots({ value }: { value?: number | null }) {
           key={dot}
           className={[
             "h-1.5 w-1.5 rounded-full",
-            dot <= confidence ? "bg-[#8677FF]" : "bg-[#D8D8DE]",
+            dot <= confidence ? "bg-[#7C6BFF]" : "bg-[#D8D8DE]",
           ].join(" ")}
         />
       ))}
@@ -530,7 +663,9 @@ function getPreviewLead(
       PREVIEW_PEOPLE[(stageIndex + itemIndex) % PREVIEW_PEOPLE.length],
     source,
     priority,
-    priorityColor: PRIORITY_COLORS[priority] || TAG_COLORS[0],
+    priorityStyle:
+      PRIORITY_PILL_STYLES[priority] ||
+      getTagPillStyle(priority, stageIndex + itemIndex),
     confidence: Math.min(5, Math.max(1, stageIndex + itemIndex + 1)),
     note:
       card === "High risk"
@@ -603,15 +738,15 @@ function PreviewLeadCard({ lead }: { lead: PreviewLead }) {
         <div className="flex items-center justify-between gap-2 pt-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span
-              className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold"
+              className="inline-flex h-[22px] items-center rounded-[6px] border px-2 text-[11px] font-medium"
               style={SOURCE_TAG_STYLES[lead.source] || SOURCE_TAG_STYLES.Other}
             >
               {lead.source}
             </span>
 
             <span
-              className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold text-[#3D3935]"
-              style={{ backgroundColor: lead.priorityColor }}
+              className="inline-flex h-[22px] items-center rounded-[6px] border px-2 text-[11px] font-medium"
+              style={lead.priorityStyle}
             >
               {lead.priority}
             </span>
@@ -691,7 +826,7 @@ function FullPipelinePreview({ template }: { template: OutreachTemplate }) {
           </span>
         </div>
 
-        <span className="rounded-[7px] bg-[#8677FF] px-2 py-1 text-[12px] font-normal text-white">
+        <span className="rounded-[7px] border border-[#D8D0E5] bg-[#F0EAF8] px-2 py-1 text-[12px] font-medium text-[#4B3476]">
           Preview
         </span>
       </div>
@@ -762,10 +897,18 @@ function FullPipelinePreview({ template }: { template: OutreachTemplate }) {
   );
 }
 
-export default function CreateOutreachListPage() {
+export default function CreateOutreachListPage({
+  onClose,
+}: {
+  onClose?: () => void;
+}) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const scope = useBanticoScope() as any;
+
+  const [currentUser, setCurrentUser] =
+    useState<User | null>(null);
+  const [storedProjectId, setStoredProjectId] =
+    useState("");
 
   const [screen, setScreen] = useState<"templates" | "preview" | "name">(
     "templates",
@@ -783,43 +926,50 @@ export default function CreateOutreachListPage() {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
 
-  const ownerUidForReads = cleanId(
-    scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      searchParams.get("ownerUidForReads") ||
-      searchParams.get("ownerUid"),
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      (user) => {
+        setCurrentUser(user);
+
+        if (
+          !user ||
+          typeof window === "undefined"
+        ) {
+          setStoredProjectId("");
+          return;
+        }
+
+        setStoredProjectId(
+          cleanId(
+            window.localStorage.getItem(
+              "bantico:selectedProjectId",
+            ) ||
+              window.localStorage.getItem(
+                "selectedProjectId",
+              ) ||
+              window.localStorage.getItem(
+                "projectId",
+              ),
+          ),
+        );
+      },
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  const workspaceReadId = cleanId(
+    currentUser?.uid,
   );
 
-  const workspaceId = cleanId(
-    scope?.workspaceId || searchParams.get("workspaceId") || ownerUidForReads,
-  );
-
-  const businessId = cleanId(
-    scope?.businessId || searchParams.get("businessId") || ownerUidForReads,
-  );
+  const workspaceId = workspaceReadId;
+  const businessId = workspaceReadId;
 
   const projectId = cleanId(
-    scope?.projectIdForReads ||
-      scope?.projectId ||
-      searchParams.get("projectIdForReads") ||
-      searchParams.get("projectId"),
-  );
-
-  const workspaceReadId =
-    ownerUidForReads ||
-    businessId ||
-    workspaceId ||
-    cleanId(scope?.uid) ||
-    cleanId(searchParams.get("businessId"));
-
-  const currentScopeForLinks = useMemo<ScopedHrefInput>(
-    () => ({
-      ownerUidForReads: workspaceReadId,
-      workspaceId: workspaceId || workspaceReadId,
-      businessId: businessId || workspaceReadId,
-      projectId,
-    }),
-    [workspaceReadId, workspaceId, businessId, projectId],
+    searchParams.get("projectIdForReads") ||
+      searchParams.get("projectId") ||
+      storedProjectId,
   );
 
   const filteredTemplates = useMemo(() => {
@@ -843,9 +993,13 @@ export default function CreateOutreachListPage() {
   }, [query, selectedUseCases]);
 
   function closeModal() {
-    const fallbackHref = buildScopedHrefWithParams(
+    if (onClose) {
+      onClose();
+      return;
+    }
+
+    const fallbackHref = buildHrefWithParams(
       "/outreach",
-      currentScopeForLinks,
       {
         outreachListId: "sales",
         view: "detail",
@@ -864,31 +1018,6 @@ export default function CreateOutreachListPage() {
     setSelectedTemplate(template);
     setListName(template.name);
     setStages(template.stages);
-    setError("");
-    setScreen("name");
-  }
-
-  function startFromScratch() {
-    const scratch: OutreachTemplate = {
-      id: "scratch",
-      emoji: "🎯",
-      name: "New outreach list",
-      description: "Start with a clean pipeline and customize the stages.",
-      useCases: [],
-      tags: ["Custom"],
-      previewImage: "/Bantico_Custom_Outreach.svg",
-      stages: [
-        { name: "Prospecting", dot: "#D1D5DB" },
-        { name: "Reached out", dot: "#8BCB9A" },
-        { name: "Replied", dot: "#E59B5A" },
-        { name: "Booked", dot: "#4F3BF4" },
-      ],
-      previewCards: [[], [], [], []],
-    };
-
-    setSelectedTemplate(scratch);
-    setListName("");
-    setStages(scratch.stages);
     setError("");
     setScreen("name");
   }
@@ -913,7 +1042,7 @@ export default function CreateOutreachListPage() {
       ...previous,
       {
         name,
-        dot: "#94A3B8",
+        dot: "#D4D4D8",
       },
     ]);
 
@@ -929,7 +1058,7 @@ export default function CreateOutreachListPage() {
     }
 
     if (!workspaceReadId) {
-      setError("Missing workspace. Refresh and try again.");
+      setError("You must be signed in to create a list.");
       return;
     }
 
@@ -1063,7 +1192,7 @@ export default function CreateOutreachListPage() {
       await batch.commit();
 
       router.push(
-        buildScopedHrefWithParams("/outreach", currentScopeForLinks, {
+        buildHrefWithParams("/outreach", {
           outreachListId: listRef.id,
           view: "detail",
         }),
@@ -1140,11 +1269,11 @@ export default function CreateOutreachListPage() {
                       className="flex h-9 w-full items-center gap-2 rounded-[8px] px-1.5 text-left transition-colors hover:bg-[#FBFBFB]"
                     >
                       <span
-                        className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[7px]"
-                        style={{ backgroundColor: item.color }}
+                        className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[7px] border"
+                        style={item.style}
                       >
                         <Icon
-                          className="h-[13px] w-[13px] text-[#3D3935]"
+                          className="h-[13px] w-[13px] text-current"
                           strokeWidth={2.1}
                         />
                       </span>
@@ -1157,7 +1286,7 @@ export default function CreateOutreachListPage() {
                         className={[
                           "flex h-[19px] w-[19px] items-center justify-center rounded-[6px] border text-white transition-colors",
                           active
-                            ? "border-[#4F3BF4] bg-[#4F3BF4]"
+                            ? "border-[#7C6BFF] bg-[#7C6BFF]"
                             : "border-[#E2E2E2] bg-white",
                         ].join(" ")}
                       >
@@ -1225,7 +1354,7 @@ export default function CreateOutreachListPage() {
                             {template.tags.map((tag, tagIndex) => (
                               <span
                                 key={tag}
-                                className="rounded-[5px] px-2 py-0.5 text-[12px] font-medium"
+                                className="inline-flex h-[24px] items-center rounded-[7px] border px-2.5 text-[12px] font-medium"
                                 style={getTagPillStyle(tag, tagIndex)}
                               >
                                 {tag}
@@ -1236,10 +1365,10 @@ export default function CreateOutreachListPage() {
 
                         <div className="hidden items-center gap-1 text-[#999] lg:flex">
                           <StageCountBadge count={template.stages.length} />
-                          <span className="rounded-[7px] bg-[#F5F5F5] px-2 py-1 text-[11px] font-semibold">
+                          <span className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]">
                             ▦
                           </span>
-                          <span className="rounded-[7px] bg-[#F5F5F5] px-2 py-1 text-[11px] font-semibold">
+                          <span className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]">
                             ▣
                           </span>
                         </div>
@@ -1249,34 +1378,14 @@ export default function CreateOutreachListPage() {
                 </div>
               </div>
 
-              <div className="flex h-[48px] items-center justify-between border-t border-[#EDEDED] bg-white px-4">
-                <div className="flex items-center gap-2 text-[13px] font-medium text-[#777]">
-                  <span className="rounded-[6px] border border-[#E5E5E5] px-1.5 py-0.5">
-                    ↑
-                  </span>
-                  <span className="rounded-[6px] border border-[#E5E5E5] px-1.5 py-0.5">
-                    ↓
-                  </span>
-                  Navigate
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={startFromScratch}
-                    className="h-8 rounded-[8px] bg-white px-3 text-[13px] font-semibold text-[#333] shadow-[0_1px_3px_rgba(0,0,0,0.08)] ring-1 ring-[#E6E6E6] hover:bg-[#F7F7F7]"
-                  >
-                    Start from Scratch ↵
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setScreen("preview")}
-                    className="h-8 rounded-[8px] bg-[#8677FF] px-3 text-[13px] font-semibold text-white shadow-[0_1px_3px_rgba(0,0,0,0.12)] hover:bg-[#5B48F5]"
-                  >
-                    Preview template ↵
-                  </button>
-                </div>
+              <div className="flex h-[48px] items-center justify-end border-t border-[#EDEDED] bg-white px-4">
+                <button
+                  type="button"
+                  onClick={() => setScreen("preview")}
+                  className="inline-flex h-9 items-center rounded-[10px] border border-[#E7E7EC] bg-white px-3.5 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all hover:border-[#D9D9E3] hover:bg-[#FCFCFD]"
+                >
+                  Preview template
+                </button>
               </div>
             </>
           ) : null}
@@ -1367,9 +1476,9 @@ export default function CreateOutreachListPage() {
                 <button
                   type="button"
                   onClick={() => startNaming(selectedTemplate)}
-                  className="h-8 rounded-[8px] bg-[#8677FF] px-3 text-[13px] font-semibold text-white hover:bg-[#5B48F5]"
+                  className="h-8 rounded-[8px] border border-[#E7E7EC] bg-white px-3 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-colors hover:border-[#D9D9E3] hover:bg-[#FCFCFD]"
                 >
-                  Use this template ↵
+                  Use this template
                 </button>
               </div>
             </>
@@ -1398,7 +1507,7 @@ export default function CreateOutreachListPage() {
 
               <div className="mx-auto flex w-full max-w-[620px] flex-1 flex-col justify-center px-8 py-10">
                 <div className="mb-7">
-                  <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-[14px] bg-[#F5F3FF] text-[22px]">
+                  <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-[14px] bg-[#F0EAF8] text-[22px]">
                     {selectedTemplate.emoji}
                   </div>
 
@@ -1425,7 +1534,7 @@ export default function CreateOutreachListPage() {
                         if (event.key === "Enter") void createList();
                       }}
                       placeholder="Investor search"
-                      className="h-11 w-full rounded-[11px] border border-[#E5E5E5] bg-white px-3 text-[15px] font-medium text-[#111] outline-none placeholder:text-[#B4B4B4] focus:border-[#4F3BF4] focus:ring-2 focus:ring-[#DAD9FC]"
+                      className="h-11 w-full rounded-[11px] border border-[#E5E5E5] bg-white px-3 text-[15px] font-medium text-[#111] outline-none placeholder:text-[#B4B4B4] focus:border-[#7C6BFF] focus:ring-2 focus:ring-[#E7E2F4]"
                     />
                   </div>
 
@@ -1438,7 +1547,7 @@ export default function CreateOutreachListPage() {
                       {stages.map((stage, index) => (
                         <span
                           key={`${stage.name}-${index}`}
-                          className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-[#E5E5E5] bg-white px-3 text-[13px] font-medium text-[#333]"
+                          className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-[#DCDCDC] bg-[#FAFAFA] px-3 text-[13px] font-medium text-[#333]"
                         >
                           <span
                             className="h-2 w-2 rounded-full"
@@ -1476,7 +1585,7 @@ export default function CreateOutreachListPage() {
                           }
                         }}
                         placeholder="Add stage"
-                        className="h-9 flex-1 rounded-[10px] border border-[#E5E5E5] px-3 text-[13px] font-medium text-[#111] outline-none placeholder:text-[#B4B4B4] focus:border-[#4F3BF4]"
+                        className="h-9 flex-1 rounded-[10px] border border-[#E5E5E5] px-3 text-[13px] font-medium text-[#111] outline-none placeholder:text-[#B4B4B4] focus:border-[#7C6BFF]"
                       />
 
                       <button
@@ -1501,7 +1610,7 @@ export default function CreateOutreachListPage() {
                 <button
                   type="button"
                   onClick={closeModal}
-                  className="h-9 rounded-[8px] px-3.5 text-[13px] font-semibold text-[#666] hover:bg-[#F7F7F7]"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#E7E7EC] bg-white px-3.5 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all hover:border-[#D9D9E3] hover:bg-[#FCFCFD]"
                 >
                   Cancel
                 </button>
@@ -1510,9 +1619,9 @@ export default function CreateOutreachListPage() {
                   type="button"
                   disabled={!listName.trim() || creating}
                   onClick={() => void createList()}
-                  className="h-9 rounded-[8px] bg-[#8677FF] px-4 text-[13px] font-semibold text-white hover:bg-[#5B48F5] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#E7E7EC] bg-white px-4 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all hover:border-[#D9D9E3] hover:bg-[#FCFCFD] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {creating ? "Creating…" : "Create list"}
+                  <span>{creating ? "Creating…" : "Create list"}</span>
                 </button>
               </div>
             </>

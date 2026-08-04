@@ -18,7 +18,6 @@ import {
 } from "framer-motion";
 import { Activity, Code2 } from "lucide-react";
 import type { Timeline } from "@/components/Home/Top_Stats/page";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import {
   BuyerHoverTooltip,
   VisitorHoverTooltip,
@@ -40,20 +39,6 @@ export type ProjectAwareProps = {
   canAccessProject?: boolean;
 };
 
-type BanticoScopeLike = ProjectAwareProps & {
-  uid?: string | null;
-  userId?: string | null;
-  authUid?: string | null;
-
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-};
-
 type ResolvedChartScope = {
   ownerUidForReads: string | null;
   workspaceIdForReads: string | null;
@@ -64,7 +49,6 @@ type ResolvedChartScope = {
   workspaceRole: string | null;
   canAccessProject: boolean;
   hasScopeSignal: boolean;
-  rawScope: BanticoScopeLike;
 };
 
 export type FirestoreVisitor = {
@@ -352,75 +336,40 @@ function isProjectAllowed({
 }
 
 function useResolvedChartScope(input: ProjectAwareProps): ResolvedChartScope {
-  const rawScope = useBanticoScope() as BanticoScopeLike;
-
   return useMemo(() => {
     const ownerUidForReads =
       firstCleanString(
         input.ownerUidForReads,
-        rawScope.ownerUidForReads,
         input.ownerUid,
-        rawScope.ownerUid,
         input.businessIdForReads,
-        rawScope.businessIdForReads,
         input.businessId,
-        rawScope.businessId,
         input.workspaceIdForReads,
-        rawScope.workspaceIdForReads,
-        input.workspaceId,
-        rawScope.workspaceId,
-        rawScope.selectedWorkspaceId,
-        rawScope.currentWorkspaceId,
-        rawScope.activeWorkspaceId
+        input.workspaceId
       ) || null;
 
     const workspaceIdForReads =
       firstCleanString(
         input.workspaceIdForReads,
-        rawScope.workspaceIdForReads,
         input.workspaceId,
-        rawScope.workspaceId,
-        rawScope.selectedWorkspaceId,
-        rawScope.currentWorkspaceId,
-        rawScope.activeWorkspaceId,
         ownerUidForReads
       ) || null;
 
     const businessIdForReads =
       firstCleanString(
         input.businessIdForReads,
-        rawScope.businessIdForReads,
         input.businessId,
-        rawScope.businessId,
         ownerUidForReads
       ) || null;
 
-    const projectIds = uniqueStrings([
-      ...normalizeProjectIds(input.projectIds),
-      ...normalizeProjectIds(rawScope.projectIds),
-    ]);
+    const projectIds = normalizeProjectIds(input.projectIds);
 
-    const accessScope =
-      firstCleanString(input.accessScope, rawScope.accessScope) || null;
+    const accessScope = firstCleanString(input.accessScope) || null;
 
     const workspaceRole =
-      firstCleanString(
-        input.workspaceRole,
-        input.role,
-        rawScope.workspaceRole,
-        rawScope.role
-      ) || null;
+      firstCleanString(input.workspaceRole, input.role) || null;
 
     const projectIdForReads =
-      firstCleanString(
-        input.projectIdForReads,
-        input.projectId,
-        rawScope.projectIdForReads,
-        rawScope.projectId,
-        rawScope.currentProjectId,
-        rawScope.selectedProjectId,
-        rawScope.activeProjectId
-      ) || null;
+      firstCleanString(input.projectIdForReads, input.projectId) || null;
 
     const hasScopeSignal = Boolean(
       ownerUidForReads ||
@@ -438,7 +387,7 @@ function useResolvedChartScope(input: ProjectAwareProps): ResolvedChartScope {
     });
 
     const canAccessProject =
-      input.canAccessProject === false || rawScope.canAccessProject === false
+      input.canAccessProject === false
         ? false
         : hasScopeSignal
           ? Boolean(ownerUidForReads && projectIdForReads && allowedByProjectList)
@@ -454,28 +403,8 @@ function useResolvedChartScope(input: ProjectAwareProps): ResolvedChartScope {
       workspaceRole,
       canAccessProject,
       hasScopeSignal,
-      rawScope,
     };
   }, [
-    rawScope.ownerUidForReads,
-    rawScope.ownerUid,
-    rawScope.businessIdForReads,
-    rawScope.businessId,
-    rawScope.workspaceIdForReads,
-    rawScope.workspaceId,
-    rawScope.selectedWorkspaceId,
-    rawScope.currentWorkspaceId,
-    rawScope.activeWorkspaceId,
-    rawScope.projectIdForReads,
-    rawScope.projectId,
-    rawScope.currentProjectId,
-    rawScope.selectedProjectId,
-    rawScope.activeProjectId,
-    rawScope.projectIds,
-    rawScope.accessScope,
-    rawScope.workspaceRole,
-    rawScope.role,
-    rawScope.canAccessProject,
     input.ownerUidForReads,
     input.ownerUid,
     input.businessIdForReads,

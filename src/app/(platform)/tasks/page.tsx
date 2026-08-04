@@ -39,7 +39,6 @@ import {
 } from "firebase/firestore";
 import { useSearchParams } from "next/navigation";
 import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import DeleteTaskButton from "./DeleteTaskButton";
 
 type RecordItem = {
@@ -2156,20 +2155,18 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
 }
 
 export default function TasksPage() {
-  const scope = useBanticoScope() as any;
+
   const searchParams = useSearchParams();
 
   const ownerUidForReads =
-    scope?.ownerUidForReads ||
-    scope?.ownerUid ||
+
     searchParams.get("ownerUidForReads") ||
     searchParams.get("ownerUid") ||
     searchParams.get("businessId") ||
     "";
 
   const projectId =
-    scope?.projectId ||
-    scope?.workspaceId ||
+
     searchParams.get("workspaceId") ||
     searchParams.get("projectId") ||
     searchParams.get("ProjectsID") ||

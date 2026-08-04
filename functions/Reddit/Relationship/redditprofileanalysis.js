@@ -1,0 +1,1889 @@
+"use strict";
+
+const crypto = require("crypto");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
+const { logger } = require("firebase-functions");
+const admin = require("firebase-admin");
+
+if (!admin.apps.length) admin.initializeApp();
+
+const db = admin.firestore();
+const FieldValue = admin.firestore.FieldValue;
+
+const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+
+const ZERNIO_BASE_URL = "https://zernio.com/api/v1";
+const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
+const MAX_PEOPLE = 250;
+const PROFILE_CONCURRENCY = 3;
+const STORED_COMMENT_POST_CONCURRENCY = 10;
+const SEARCH_POST_LIMIT = 35;
+const LIVE_COMMENT_POST_LIMIT = 2;
+const CHAT_MESSAGE_LIMIT = 50;
+const SOURCE_DOCUMENT_CONCURRENCY = 8;
+
+const ALLOWED_ROLES = new Set([
+  "Founder",
+  "Agency owner",
+  "Business owner",
+  "Developer",
+  "Designer",
+  "Freelancer",
+  "Marketer",
+  "Investor",
+  "Sales",
+  "Recruiter",
+  "Product manager",
+  "Consultant",
+  "Creator",
+  "Student",
+  "Potential customer",
+  "Customer",
+  "Beta tester",
+  "Research contact",
+  "Potential partner",
+  "Community member",
+  "Other professional",
+  "Unknown",
+]);
+
+function cleanString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeUsername(value) {
+  return cleanString(value).replace(/^u\//i, "").trim();
+}
+
+function errorMessage(error) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+function readMessageText(value, depth = 0) {
+  if (typeof value === "string") return value.trim();
+  if (!value || typeof value !== "object" || depth > 4) return "";
+
+  const directText =
+    cleanString(value.message) ||
+    cleanString(value.text) ||
+    cleanString(value.body) ||
+    cleanString(value.value) ||
+    cleanString(value.preview) ||
+    cleanString(value.caption);
+
+  if (directText) return directText;
+
+  for (const key of [
+    "content",
+    "payload",
+    "data",
+    "message",
+    "event",
+  ]) {
+    const nestedText = readMessageText(value[key], depth + 1);
+    if (nestedText) return nestedText;
+  }
+
+  return "";
+}
+
+function toMillis(value) {
+  if (!value) return 0;
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "object") {
+    if (typeof value.toMillis === "function") return value.toMillis();
+    const seconds = value.seconds ?? value._seconds;
+    if (typeof seconds === "number") return seconds * 1000;
+  }
+  return 0;
+}
+
+function isGenericWhoTheyAre(value) {
+  const normalized = cleanString(value).replace(/\s+/g, " ").toLowerCase();
+  return (
+    !normalized ||
+    normalized === "unknown" ||
+    normalized === "other professional" ||
+    normalized === "no public role found" ||
+    normalized === "profile not analyzed yet" ||
+    normalized === "not identified yet" ||
+    normalized === "reddit user" ||
+    normalized.startsWith("reddit user ")
+  );
+}
+
+function profileDocumentId(username) {
+  return crypto
+    .createHash("sha256")
+    .update(normalizeUsername(username).toLowerCase())
+    .digest("hex");
+}
+
+async function zernioGet(path, apiKey) {
+  const response = await fetch(`${ZERNIO_BASE_URL}${path}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+  });
+
+  const text = await response.text();
+  let payload = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = text;
+  }
+
+  if (!response.ok) {
+    const detail =
+      cleanString(payload?.error) ||
+      cleanString(payload?.message) ||
+      cleanString(text) ||
+      `HTTP ${response.status}`;
+    throw new Error(`Zernio ${response.status}: ${detail}`);
+  }
+
+  return payload;
+}
+
+async function getConnectedRedditAccount(uid, apiKey) {
+  const accountIds = new Set();
+  const userRef = db.collection("users").doc(uid);
+
+  // Reuse the same account IDs already saved by the working Zernio chat/comment sync.
+  const [syncSnapshot, chatsSnapshot] = await Promise.all([
+    userRef.collection("integrationSyncs").get(),
+    userRef.collection("redditChats").limit(250).get(),
+  ]);
+
+  for (const document of syncSnapshot.docs) {
+    const data = document.data() || {};
+    if (cleanString(data.provider).toLowerCase() !== "zernio") continue;
+    if (cleanString(data.platform).toLowerCase() !== "reddit") continue;
+
+    const requestedAccountId = cleanString(data.requestedAccountId);
+    if (requestedAccountId) accountIds.add(requestedAccountId);
+
+    if (Array.isArray(data.accountIds)) {
+      data.accountIds
+        .map(cleanString)
+        .filter(Boolean)
+        .forEach((accountId) => accountIds.add(accountId));
+    }
+  }
+
+  for (const document of chatsSnapshot.docs) {
+    const data = document.data() || {};
+    const accountId = cleanString(data.zernioAccountId || data.accountId);
+    if (accountId) accountIds.add(accountId);
+  }
+
+  const storedAccountId = [...accountIds][0];
+  if (storedAccountId) {
+    return {
+      accountId: storedAccountId,
+      username: "",
+      profileUrl: null,
+    };
+  }
+
+  // Fallback only when Firestore has no account ID yet.
+  const payload = await zernioGet(
+    "/accounts?platform=reddit&status=connected&includeOverLimit=true",
+    apiKey,
+  );
+
+  const accounts = Array.isArray(payload?.accounts)
+    ? payload.accounts
+    : Array.isArray(payload?.data?.accounts)
+      ? payload.data.accounts
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload)
+          ? payload
+          : [];
+
+  const account = accounts.find(
+    (item) => cleanString(item?.platform).toLowerCase() === "reddit",
+  );
+
+  const accountId = cleanString(
+    account?._id || account?.id || account?.accountId,
+  );
+
+  if (!accountId) {
+    throw new HttpsError(
+      "failed-precondition",
+      "No Reddit account ID was found in Firestore or returned by Zernio.",
+    );
+  }
+
+  return {
+    accountId,
+    username: normalizeUsername(account?.username || account?.displayName),
+    profileUrl: cleanString(account?.profileUrl) || null,
+  };
+}
+
+function extractArray(payload, keys) {
+  for (const keyPath of keys) {
+    let current = payload;
+    for (const key of keyPath) {
+      if (!current || typeof current !== "object") {
+        current = undefined;
+        break;
+      }
+      current = current[key];
+    }
+    if (Array.isArray(current)) return current;
+  }
+  return [];
+}
+
+function normalizePost(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw.data && typeof raw.data === "object" ? raw.data : raw;
+
+  const id = cleanString(
+    data.id || data.name || data.fullname || data.postId || data.zernioPostId,
+  );
+  const rawAuthor =
+    data.author && typeof data.author === "object"
+      ? data.author.name || data.author.username || data.author.displayName
+      : data.author;
+  const author = normalizeUsername(
+    rawAuthor || data.username || data.userName || data.authorName,
+  );
+  const title = cleanString(data.title || data.headline);
+  const body = cleanString(
+    data.selftext || data.body || data.text || data.content || data.message,
+  );
+  const subreddit = cleanString(data.subreddit || data.community);
+  const permalink = cleanString(data.permalink || data.url || data.link);
+  const createdUtc =
+    Number(data.createdUtc || data.created_utc || data.createdAt || data.timestamp) ||
+    null;
+
+  if (!id && !title && !body) return null;
+
+  return {
+    id: id || crypto.createHash("sha1").update(`${author}:${title}:${body}`).digest("hex"),
+    author,
+    title,
+    body,
+    subreddit,
+    permalink,
+    createdUtc,
+    authorProfile:
+      data.authorProfile && typeof data.authorProfile === "object"
+        ? data.authorProfile
+        : null,
+    authorAvatarUrl: cleanString(
+      data.authorAvatarUrl || data.authorIconImg || data.authorSnoovatarImg,
+    ),
+  };
+}
+
+
+async function searchPostsByAuthor({
+  apiKey,
+  accountId,
+  username,
+}) {
+  const expected =
+    normalizeUsername(username).toLowerCase();
+
+  const collectedPosts = new Map();
+  const searchQueries = [
+    `author:${username}`,
+    username,
+  ];
+
+  for (const query of searchQueries) {
+    try {
+      const params = new URLSearchParams({
+        accountId,
+        q: query,
+        restrict_sr: "0",
+        sort: "new",
+        limit: String(SEARCH_POST_LIMIT),
+      });
+
+      const payload = await zernioGet(
+        `/reddit/search?${params.toString()}`,
+        apiKey,
+      );
+
+      const rawPosts = extractArray(payload, [
+        ["items"],
+        ["posts"],
+        ["data"],
+        ["data", "items"],
+        ["data", "posts"],
+        ["results"],
+      ]);
+
+      for (const post of rawPosts
+        .map(normalizePost)
+        .filter(Boolean)) {
+        if (
+          normalizeUsername(post.author).toLowerCase() !==
+          expected
+        ) {
+          continue;
+        }
+
+        collectedPosts.set(post.id, post);
+      }
+
+      if (collectedPosts.size >= SEARCH_POST_LIMIT) {
+        break;
+      }
+    } catch (error) {
+      logger.warn("Zernio author post search failed", {
+        username,
+        query,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  return [...collectedPosts.values()]
+    .sort(
+      (first, second) =>
+        Number(second.createdUtc || 0) -
+        Number(first.createdUtc || 0),
+    )
+    .slice(0, SEARCH_POST_LIMIT);
+}
+
+function flattenComments(value, output = []) {
+  if (Array.isArray(value)) {
+    value.forEach((item) => flattenComments(item, output));
+    return output;
+  }
+  if (!value || typeof value !== "object") return output;
+
+  const body = cleanString(
+    value.body || value.text || value.content || value.message,
+  );
+  const author = normalizeUsername(
+    value.author || value.username || value.userName || value.name,
+  );
+  const id = cleanString(
+    value.id || value.commentId || value.fullname || value.name,
+  );
+
+  if (body && author) {
+    output.push({
+      id: id || crypto.createHash("sha1").update(`${author}:${body}`).digest("hex"),
+      author,
+      body,
+      subreddit: cleanString(value.subreddit),
+      permalink: cleanString(value.permalink || value.url),
+      createdUtc:
+        Number(value.createdUtc || value.created_utc || value.createdAt || value.timestamp) ||
+        null,
+    });
+  }
+
+  for (const key of ["comments", "items", "children", "replies", "data"]) {
+    if (value[key] && value[key] !== value) flattenComments(value[key], output);
+  }
+  return output;
+}
+
+async function fetchLiveCommentsForPosts({ apiKey, accountId, username, posts }) {
+  const expected = normalizeUsername(username).toLowerCase();
+  const evidence = [];
+
+  for (const post of posts.slice(0, LIVE_COMMENT_POST_LIMIT)) {
+    if (!post.id) continue;
+    const params = new URLSearchParams({
+      accountId,
+      limit: "100",
+    });
+    if (post.subreddit) params.set("subreddit", post.subreddit);
+
+    try {
+      const payload = await zernioGet(
+        `/inbox/comments/${encodeURIComponent(post.id)}?${params.toString()}`,
+        apiKey,
+      );
+      const comments = flattenComments(payload);
+      for (const comment of comments) {
+        if (comment.author.toLowerCase() === expected) evidence.push(comment);
+      }
+    } catch (error) {
+      logger.warn("Zernio comment fetch failed during profile analysis", {
+        username,
+        postId: post.id,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  return evidence;
+}
+
+async function mapWithConcurrency(values, concurrency, mapper) {
+  const results = new Array(values.length);
+  let index = 0;
+
+  async function worker() {
+    while (true) {
+      const current = index++;
+      if (current >= values.length) return;
+      results[current] = await mapper(values[current], current);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, () => worker()),
+  );
+  return results;
+}
+
+async function loadPeople(uid) {
+  const userRef = db.collection("users").doc(uid);
+  const [chats, relationships] = await Promise.all([
+    userRef.collection("redditChats").get(),
+    userRef.collection("relationships").get(),
+  ]);
+
+  const people = new Map();
+
+  function add(username, source, documentSnapshot) {
+    const normalized = normalizeUsername(username);
+    if (!normalized || /^\[?deleted\]?$/i.test(normalized)) return;
+    if (/^(reddit|redditadmin|automoderator)$/i.test(normalized)) return;
+
+    const key = normalized.toLowerCase();
+    const existing = people.get(key) || {
+      username: normalized,
+      sources: [],
+      chatDocuments: [],
+      relationshipDocuments: [],
+    };
+
+    if (!existing.sources.includes(source)) existing.sources.push(source);
+
+    if (source === "redditChats") {
+      existing.chatDocuments.push({
+        id: documentSnapshot.id,
+        ref: documentSnapshot.ref,
+        data: documentSnapshot.data() || {},
+      });
+    } else if (source === "relationships") {
+      existing.relationshipDocuments.push({
+        id: documentSnapshot.id,
+        ref: documentSnapshot.ref,
+        data: documentSnapshot.data() || {},
+      });
+    }
+
+    people.set(key, existing);
+  }
+
+  chats.docs.forEach((doc) => {
+    const data = doc.data() || {};
+    add(
+      data.participantName || data.participantId || data.redditUsername,
+      "redditChats",
+      doc,
+    );
+  });
+
+  relationships.docs.forEach((doc) => {
+    const data = doc.data() || {};
+    add(
+      data.redditUsername || data.username || data.personName || data.displayName,
+      "relationships",
+      doc,
+    );
+  });
+
+  return [...people.values()];
+}
+
+function readStoredPersonContext(data) {
+  const contexts = [];
+  const candidates = [
+    data.aiRelationshipAnalysis?.analysis?.whoTheyAre,
+    data.aiRelationshipAnalysis?.analysis?.summary,
+    data.aiRelationshipAnalysis?.analysis?.relationshipSummary,
+    data.aiRelationshipAnalysis?.whoTheyAre,
+    data.relationshipAnalysis?.whoTheyAre,
+    data.relationshipAnalysis?.summary,
+    data.relationshipSummary,
+    data.profileSummary,
+    data.whoTheyAre,
+    data.personType,
+    data.bio,
+  ];
+
+  for (const candidate of candidates) {
+    const text = cleanString(candidate);
+    if (!text) continue;
+    if (!contexts.includes(text)) contexts.push(text);
+  }
+
+  return contexts.slice(0, 8);
+}
+
+function readSenderUsername(data) {
+  const candidates = [
+    data.senderUsername,
+    data.senderName,
+    data.authorUsername,
+    data.authorName,
+    data.fromUsername,
+    data.fromName,
+    data.sender,
+    data.author,
+    data.from,
+    data.user,
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") {
+      const username = normalizeUsername(candidate);
+      if (username) return username;
+      continue;
+    }
+
+    if (candidate && typeof candidate === "object") {
+      const username = normalizeUsername(
+        candidate.username ||
+          candidate.name ||
+          candidate.displayName ||
+          candidate.handle,
+      );
+      if (username) return username;
+    }
+  }
+
+  return "";
+}
+
+function readMessageDirection(data, username, connectedUsername) {
+  const exactDirection = (
+    cleanString(data.direction) ||
+    cleanString(data.messageDirection)
+  ).toLowerCase();
+
+  if (
+    ["incoming", "inbound", "received", "receive"].includes(
+      exactDirection,
+    )
+  ) {
+    return "incoming";
+  }
+
+  if (
+    ["outgoing", "outbound", "sent", "send"].includes(
+      exactDirection,
+    )
+  ) {
+    return "outgoing";
+  }
+
+  if (
+    data.isIncoming === true ||
+    data.incoming === true ||
+    data.isMine === false ||
+    data.fromMe === false ||
+    data.sentByMe === false
+  ) {
+    return "incoming";
+  }
+
+  if (
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true ||
+    data.sentByMe === true ||
+    data.isOutgoing === true
+  ) {
+    return "outgoing";
+  }
+
+  const sender = readSenderUsername(data).toLowerCase();
+  const contactUsername = normalizeUsername(username).toLowerCase();
+  const accountUsername =
+    normalizeUsername(connectedUsername).toLowerCase();
+
+  if (sender && contactUsername && sender === contactUsername) {
+    return "incoming";
+  }
+
+  if (sender && accountUsername && sender === accountUsername) {
+    return "outgoing";
+  }
+
+  // senderType === "user" is intentionally not treated as outgoing. In many
+  // stored message formats it means a normal platform user, including the
+  // external Reddit contact.
+  return "unknown";
+}
+
+async function loadConversationEvidence({ person, connectedUsername }) {
+  const messages = [];
+  const storedContext = [];
+
+  for (const source of [
+    ...(person.chatDocuments || []),
+    ...(person.relationshipDocuments || []),
+  ]) {
+    for (const context of readStoredPersonContext(source.data || {})) {
+      if (!storedContext.includes(context)) storedContext.push(context);
+    }
+  }
+
+  await mapWithConcurrency(
+    (person.chatDocuments || []).slice(0, 5),
+    Math.min(5, Math.max(1, (person.chatDocuments || []).length)),
+    async (chatDocument) => {
+      try {
+        const snapshot = await chatDocument.ref.collection("messages").get();
+        const chatMessages = snapshot.docs
+          .map((messageDocument) => {
+            const data = messageDocument.data() || {};
+            const text =
+              readMessageText(data) ||
+              readMessageText(data.message) ||
+              cleanString(data.preview);
+            if (!text) return null;
+
+            return {
+              id: messageDocument.id,
+              direction: readMessageDirection(
+                data,
+                person.username,
+                connectedUsername,
+              ),
+              text: text.slice(0, 2400),
+              createdAt:
+                toMillis(data.createdAt) ||
+                toMillis(data.sentAt) ||
+                toMillis(data.timestamp) ||
+                toMillis(data.messageCreatedAt) ||
+                null,
+              chatDocumentId: chatDocument.id,
+            };
+          })
+          .filter(Boolean);
+
+        if (chatMessages.length === 0) {
+          const fallbackText =
+            readMessageText(chatDocument.data?.lastMessage) ||
+            cleanString(chatDocument.data?.preview);
+          if (fallbackText) {
+            chatMessages.push({
+              id: `${chatDocument.id}:lastMessage`,
+              direction: readMessageDirection(
+                chatDocument.data || {},
+                person.username,
+                connectedUsername,
+              ),
+              text: fallbackText.slice(0, 2400),
+              createdAt:
+                toMillis(chatDocument.data?.lastMessageAt) ||
+                toMillis(chatDocument.data?.updatedAt) ||
+                null,
+              chatDocumentId: chatDocument.id,
+            });
+          }
+        }
+
+        messages.push(...chatMessages);
+      } catch (error) {
+        logger.warn("Reddit chat messages could not be loaded for profile analysis", {
+          username: person.username,
+          chatDocumentId: chatDocument.id,
+          error: errorMessage(error),
+        });
+      }
+    },
+  );
+
+  const deduplicatedMessages = new Map();
+  for (const message of messages) {
+    const key = `${message.direction}:${message.text}`;
+    const existing = deduplicatedMessages.get(key);
+    if (!existing || Number(message.createdAt || 0) > Number(existing.createdAt || 0)) {
+      deduplicatedMessages.set(key, message);
+    }
+  }
+
+  return {
+    messages: [...deduplicatedMessages.values()]
+      .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))
+      .slice(-CHAT_MESSAGE_LIMIT),
+    storedContext: storedContext.slice(0, 12),
+  };
+}
+
+async function loadStoredZernioCommentsByAuthor(uid) {
+  const userRef = db.collection("users").doc(uid);
+  const postSnapshot = await userRef.collection("redditCommentPosts").get();
+  const commentsByAuthor = new Map();
+
+  await mapWithConcurrency(
+    postSnapshot.docs,
+    STORED_COMMENT_POST_CONCURRENCY,
+    async (postDoc) => {
+      const commentsSnapshot = await postDoc.ref.collection("comments").get();
+      for (const commentDoc of commentsSnapshot.docs) {
+        const data = commentDoc.data() || {};
+        const author = normalizeUsername(
+          typeof data.author === "object"
+            ? data.author?.name ||
+                data.author?.username ||
+                data.author?.displayName
+            : data.author ||
+                data.username ||
+                data.userName ||
+                data.name,
+        );
+        const body = readMessageText(data);
+        if (!author || !body) continue;
+
+        const key = author.toLowerCase();
+        const list = commentsByAuthor.get(key) || [];
+        list.push({
+          id: cleanString(data.id || data.commentId || data.zernioCommentId) || commentDoc.id,
+          author,
+          body,
+          subreddit: cleanString(data.subreddit),
+          permalink: cleanString(data.permalink || data.url),
+          createdUtc:
+            Number(data.createdUtc || data.created_utc || data.createdAt || data.timestamp) ||
+            null,
+          provider: "zernio_firestore_sync",
+        });
+        commentsByAuthor.set(key, list);
+      }
+    },
+  );
+
+  for (const [key, comments] of commentsByAuthor) {
+    comments.sort((a, b) => Number(b.createdUtc || 0) - Number(a.createdUtc || 0));
+    commentsByAuthor.set(key, comments.slice(0, 25));
+  }
+
+  return commentsByAuthor;
+}
+
+function buildProfileMetadata(username, posts) {
+  const post = posts.find((item) => item.authorProfile || item.authorAvatarUrl);
+  const zernioProfile = post?.authorProfile || {};
+
+  return {
+    username,
+    displayName:
+      cleanString(zernioProfile.displayName || zernioProfile.name) ||
+      username,
+    profileUrl:
+      cleanString(zernioProfile.profileUrl || zernioProfile.url) ||
+      `https://www.reddit.com/user/${encodeURIComponent(username)}`,
+    avatarUrl:
+      cleanString(
+        zernioProfile.avatarUrl ||
+          zernioProfile.iconImg ||
+          post?.authorAvatarUrl,
+      ) ||
+      null,
+    publicDescription:
+      cleanString(
+        zernioProfile.publicDescription ||
+          zernioProfile.description ||
+          zernioProfile.bio,
+      ) ||
+      null,
+    createdUtc: null,
+    totalKarma: null,
+    source: "zernio",
+  };
+}
+
+function compactEvidence(posts, comments, conversation = {}) {
+  const evidence = [];
+
+  for (const post of posts.slice(0, 20)) {
+    const title = cleanString(post.title);
+    const body = cleanString(post.body);
+    const text = [title, body].filter(Boolean).join("\n\n").slice(0, 2200);
+    if (!text) continue;
+
+    evidence.push({
+      type: "public_post",
+      postId: post.id || null,
+      title: title || null,
+      text,
+      subreddit: post.subreddit || null,
+      permalink: post.permalink || null,
+      createdUtc: post.createdUtc || null,
+    });
+  }
+
+  for (const comment of comments.slice(0, 25)) {
+    const body = cleanString(comment.body);
+    if (!body) continue;
+
+    evidence.push({
+      type: "public_comment",
+      commentId: comment.id || null,
+      text: body.slice(0, 1800),
+      subreddit: comment.subreddit || null,
+      permalink: comment.permalink || null,
+      createdUtc: comment.createdUtc || null,
+    });
+  }
+
+  for (const message of (conversation.messages || []).slice(-CHAT_MESSAGE_LIMIT)) {
+    if (!cleanString(message.text)) continue;
+    evidence.push({
+      type: "chat_message",
+      direction: message.direction || "unknown",
+      text: cleanString(message.text).slice(0, 2400),
+      createdAt: message.createdAt || null,
+      chatDocumentId: message.chatDocumentId || null,
+    });
+  }
+
+  for (const context of (conversation.storedContext || []).slice(0, 10)) {
+    const text = cleanString(context);
+    if (!text) continue;
+    evidence.push({
+      type: "existing_crm_context",
+      text: text.slice(0, 1800),
+    });
+  }
+
+  return evidence.slice(0, 55);
+}
+
+function extractOpenAIText(payload) {
+  if (typeof payload?.output_text === "string") return payload.output_text;
+  const parts = [];
+  for (const item of Array.isArray(payload?.output) ? payload.output : []) {
+    for (const content of Array.isArray(item?.content) ? item.content : []) {
+      if (typeof content?.text === "string") parts.push(content.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function parseJsonObject(text) {
+  const cleaned = cleanString(text)
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+async function analyzeWithOpenAI({ apiKey, username, profile, evidence }) {
+  const response = await fetch(OPENAI_RESPONSES_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-5-mini",
+      input: [
+        {
+          role: "system",
+          content: [
+            {
+              type: "input_text",
+              text: [
+                "Analyze the Reddit contact from the supplied public posts, direct chat messages, and existing CRM context.",
+                "The goal is to help a CRM user quickly understand who this person is in a useful relationship context, what they appear to do professionally, what they are working on, what they care about, what goals or problems they mention, and why the relationship may matter.",
+                "Treat incoming chat messages as statements made by the contact.",
+                "Outgoing messages must never be used to infer the contact's profession, company, identity, occupation, or personal facts.",
+                "However, outgoing messages may be used together with the contact's replies to identify the business, product, service, market, or professional topics actively discussed in the relationship.",
+                "When the chat only shows that the person is evaluating an offer, asking for pricing, deliverables, examples, or a demo, classify them as Potential customer rather than inventing a professional role.",
+                "When they explicitly agree to test a product, Beta tester may be the best label. When they offer research feedback, Research contact may be best. When they discuss collaboration, Potential partner may be best.",
+                "Do not infer private identity, protected traits, location, employer, income, health, politics, religion, or other sensitive facts unless the user states them directly and they are clearly relevant to their professional context.",
+                "Do not present guesses as facts. When evidence is weak, use Unknown, empty arrays, an empty potentialReasonToContact, and a low confidence score.",
+                "whoTheyAre must be exactly one of: Founder, Agency owner, Business owner, Developer, Designer, Freelancer, Marketer, Investor, Sales, Recruiter, Product manager, Consultant, Creator, Student, Potential customer, Customer, Beta tester, Research contact, Potential partner, Community member, Other professional, Unknown.",
+                "summary must be concise, evidence-based, and written as a useful CRM profile summary.",
+                "Generate zero to three concise business-category tags.",
+                "Tags may describe either: (a) the contact's own professional domain, company, product, market, or area of work; or (b) the business, product, service, or market topics actively discussed in the relationship.",
+                "For relationship-topic tags, outgoing messages may establish the offered product or service only when the contact's incoming reply clearly engages with that topic, such as asking for deliverables, pricing, examples, a demo, implementation details, or next steps.",
+                "Do not use outgoing messages to claim that the contact works in that field. Keep whoTheyAre and the profile summary evidence-based.",
+                "Do not use a fixed taxonomy. Choose the most natural reusable business labels supported by the complete conversation and public evidence.",
+                "Tags must not repeat whoTheyAre and must not describe relationship status, buying intent, conversation actions, or CRM workflow. Do not use tags such as Potential Customer, Replied, Asked About Pricing, Follow Up, Interested, or Website Shared.",
+                "Example: if the CRM user offers UGC-style TikTok and Instagram campaign services and the contact asks for exact deliverables and examples, valid topical tags include Social Media Marketing, UGC Content, and TikTok Marketing, while whoTheyAre remains Potential customer.",
+                "Use public posts and public comments as strong evidence for contact-domain tags. Use the complete direct-message exchange for relationship-topic tags.",
+                "Do not return an empty tags array when the conversation clearly contains a business, product, service, or market topic that the contact actively engaged with.",
+                "Keep every tag short, reusable across contacts, and written in Title Case. Return an empty tags array when the evidence does not support an industry or business category.",
+                "Return JSON only and follow the schema exactly.",
+              ].join(" "),
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: JSON.stringify({ username, profile, evidence }),
+            },
+          ],
+        },
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "reddit_profile_analysis",
+          strict: true,
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              whoTheyAre: { type: "string" },
+              personType: { type: "string" },
+              summary: { type: "string" },
+              tags: {
+                type: "array",
+                maxItems: 3,
+                items: { type: "string" },
+              },
+              currentlyWorkingOn: {
+                type: "array",
+                maxItems: 5,
+                items: { type: "string" },
+              },
+              interests: {
+                type: "array",
+                maxItems: 6,
+                items: { type: "string" },
+              },
+              currentGoals: {
+                type: "array",
+                maxItems: 5,
+                items: { type: "string" },
+              },
+              painPoints: {
+                type: "array",
+                maxItems: 5,
+                items: { type: "string" },
+              },
+              potentialReasonToContact: { type: "string" },
+              confidence: { type: "number", minimum: 0, maximum: 1 },
+              evidence: {
+                type: "array",
+                maxItems: 5,
+                items: { type: "string" },
+              },
+            },
+            required: [
+              "whoTheyAre",
+              "personType",
+              "summary",
+              "tags",
+              "currentlyWorkingOn",
+              "interests",
+              "currentGoals",
+              "painPoints",
+              "potentialReasonToContact",
+              "confidence",
+              "evidence",
+            ],
+          },
+        },
+      },
+    }),
+  });
+
+  const body = await response.text();
+  let payload;
+  try {
+    payload = body ? JSON.parse(body) : {};
+  } catch {
+    payload = {};
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `OpenAI ${response.status}: ${cleanString(payload?.error?.message) || body || "Request failed"}`,
+    );
+  }
+
+  const result = parseJsonObject(extractOpenAIText(payload));
+  const role = ALLOWED_ROLES.has(result.whoTheyAre) ? result.whoTheyAre : "Unknown";
+  const normalizeList = (value, maxItems) =>
+    Array.isArray(value)
+      ? value.map(cleanString).filter(Boolean).slice(0, maxItems)
+      : [];
+
+  const normalizeTags = (value) => {
+    if (!Array.isArray(value)) return [];
+
+    const tags = [];
+    const seen = new Set();
+
+    for (const item of value) {
+      const tag = cleanString(item).replace(/\s+/g, " ").slice(0, 60);
+      const key = tag.toLowerCase();
+
+      if (!tag || seen.has(key)) continue;
+
+      seen.add(key);
+      tags.push(tag);
+
+      if (tags.length === 3) break;
+    }
+
+    return tags;
+  };
+
+  return {
+    whoTheyAre: role,
+    personType:
+      cleanString(result.personType) || role.toLowerCase().replace(/\s+/g, "_"),
+    summary: cleanString(result.summary).slice(0, 900),
+    tags: normalizeTags(result.tags),
+    currentlyWorkingOn: normalizeList(result.currentlyWorkingOn, 5),
+    interests: normalizeList(result.interests, 6),
+    currentGoals: normalizeList(result.currentGoals, 5),
+    painPoints: normalizeList(result.painPoints, 5),
+    potentialReasonToContact: cleanString(result.potentialReasonToContact).slice(0, 500),
+    confidence: Math.max(0, Math.min(1, Number(result.confidence) || 0)),
+    evidence: normalizeList(result.evidence, 5),
+  };
+}
+
+async function generateConversationTopicTags({
+  apiKey,
+  username,
+  evidence,
+}) {
+  const conversationEvidence = evidence.filter(
+    (item) =>
+      item?.type === "chat_message" ||
+      item?.type === "existing_crm_context",
+  );
+
+  if (conversationEvidence.length === 0) {
+    return [];
+  }
+
+  const response = await fetch(OPENAI_RESPONSES_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-5-mini",
+      input: [
+        {
+          role: "system",
+          content: [
+            {
+              type: "input_text",
+              text: [
+                "Generate zero to three concise Title Case business-category tags for a CRM relationship.",
+                "Use the complete direct-message exchange and existing CRM context, including saved relationship summaries and prior conversation analysis.",
+                "A saved relationship summary may be used to recover the business or service topic when the raw message subcollection is unavailable.",
+                "Outgoing messages may identify the product, service, market, or business topic being offered only when the contact's reply or saved relationship context clearly shows engagement with it.",
+                "Do not infer that the contact works in the discussed field.",
+                "Do not create role, stage, intent, action, or workflow tags.",
+                "Do not use tags such as Potential Customer, Interested, Replied, Asked About Pricing, Follow Up, or Website Shared.",
+                "Return an empty array only when no business, product, service, market, or professional topic is present.",
+                "Return JSON only.",
+              ].join(" "),
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: JSON.stringify({
+                username,
+                evidence: conversationEvidence,
+              }),
+            },
+          ],
+        },
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "conversation_topic_tags",
+          strict: true,
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              tags: {
+                type: "array",
+                maxItems: 3,
+                items: {
+                  type: "string",
+                },
+              },
+            },
+            required: ["tags"],
+          },
+        },
+      },
+    }),
+  });
+
+  const body = await response.text();
+  let payload = {};
+
+  try {
+    payload = body ? JSON.parse(body) : {};
+  } catch {
+    payload = {};
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `OpenAI ${response.status}: ${
+        cleanString(payload?.error?.message) ||
+        body ||
+        "Conversation tag request failed"
+      }`,
+    );
+  }
+
+  const result = parseJsonObject(
+    extractOpenAIText(payload),
+  );
+
+  const tags = [];
+  const seen = new Set();
+
+  for (const item of Array.isArray(result.tags) ? result.tags : []) {
+    const tag = cleanString(item)
+      .replace(/\s+/g, " ")
+      .slice(0, 60);
+
+    const key = tag.toLowerCase();
+
+    if (!tag || seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    tags.push(tag);
+
+    if (tags.length === 3) {
+      break;
+    }
+  }
+
+  return tags;
+}
+
+async function saveProfileResult({
+  uid,
+  username,
+  profile,
+  posts,
+  comments,
+  conversation,
+  analysis,
+  status,
+  error,
+}) {
+  const ref = db
+    .collection("users")
+    .doc(uid)
+    .collection("redditProfiles")
+    .doc(profileDocumentId(username));
+
+  const analysisTags =
+    Array.isArray(analysis?.tags)
+      ? analysis.tags
+          .map(cleanString)
+          .filter(Boolean)
+          .slice(0, 3)
+      : [];
+
+  const profilePatch = {
+    platform: "reddit",
+    provider: "zernio",
+    username,
+    profile,
+    recentPosts:
+      posts.slice(0, 20),
+    recentComments:
+      comments.slice(0, 25),
+    recentChatMessages:
+      (
+        conversation?.messages ||
+        []
+      ).slice(
+        -CHAT_MESSAGE_LIMIT,
+      ),
+    recentPostCount:
+      posts.length,
+    recentCommentCount:
+      comments.length,
+    recentChatMessageCount:
+      (
+        conversation?.messages ||
+        []
+      ).length,
+    storedContextCount:
+      (
+        conversation?.storedContext ||
+        []
+      ).length,
+    whoTheyAre:
+      analysis?.whoTheyAre ||
+      "No public role found",
+    personType:
+      analysis?.personType ||
+      "unknown",
+    profileSummary:
+      analysis?.summary || "",
+    currentlyWorkingOn:
+      analysis
+        ?.currentlyWorkingOn ||
+      [],
+    interests:
+      analysis?.interests || [],
+    currentGoals:
+      analysis?.currentGoals || [],
+    painPoints:
+      analysis?.painPoints || [],
+    potentialReasonToContact:
+      analysis
+        ?.potentialReasonToContact ||
+      "",
+    profileEvidence:
+      analysis?.evidence || [],
+    profileConfidence:
+      analysis?.confidence || 0,
+    analysisStatus: status,
+    analysisError:
+      error || null,
+    updatedAt:
+      FieldValue
+        .serverTimestamp(),
+  };
+
+  if (analysis) {
+    const {
+      tags: ignoredTags,
+      ...analysisWithoutTags
+    } = analysis;
+
+    void ignoredTags;
+
+    profilePatch.aiProfileAnalysis = {
+      provider: "openai",
+      model: "gpt-5-mini",
+      evidenceProvider:
+        "zernio_posts_and_reddit_chat",
+      analysis:
+        analysisTags.length > 0
+          ? {
+              ...analysisWithoutTags,
+              tags: analysisTags,
+            }
+          : analysisWithoutTags,
+      analyzedAt:
+        FieldValue
+          .serverTimestamp(),
+    };
+  }
+
+  // Critical: an empty profile result must never erase tags generated from
+  // the actual relationship conversation.
+  if (analysisTags.length > 0) {
+    profilePatch.tags =
+      analysisTags;
+    profilePatch.industryTags =
+      analysisTags;
+  }
+
+  await ref.set(
+    profilePatch,
+    {
+      merge: true,
+    },
+  );
+}
+
+async function saveAnalysisToPersonSources(
+  person,
+  analysis,
+) {
+  if (!analysis) return;
+
+  const hasUsefulRole =
+    analysis.whoTheyAre !==
+    "Unknown";
+
+  const tags =
+    Array.isArray(analysis.tags)
+      ? analysis.tags
+          .map(cleanString)
+          .filter(Boolean)
+          .slice(0, 3)
+      : [];
+
+  if (
+    !hasUsefulRole &&
+    tags.length === 0
+  ) {
+    return;
+  }
+
+  const sourceDocuments = [
+    ...(
+      person.chatDocuments ||
+      []
+    ),
+    ...(
+      person.relationshipDocuments ||
+      []
+    ),
+  ];
+
+  await mapWithConcurrency(
+    sourceDocuments,
+    SOURCE_DOCUMENT_CONCURRENCY,
+    async (sourceDocument) => {
+      try {
+        const currentData =
+          sourceDocument.data ||
+          {};
+
+        const currentAiRelationship =
+          currentData
+            .aiRelationshipAnalysis &&
+          typeof currentData
+            .aiRelationshipAnalysis ===
+            "object"
+            ? currentData
+                .aiRelationshipAnalysis
+            : {};
+
+        const currentRelationshipAnalysis =
+          currentAiRelationship
+            .analysis &&
+          typeof currentAiRelationship
+            .analysis === "object"
+            ? currentAiRelationship
+                .analysis
+            : {};
+
+        const currentProfileAnalysis =
+          currentData
+            .profileAnalysis &&
+          typeof currentData
+            .profileAnalysis ===
+            "object"
+            ? currentData
+                .profileAnalysis
+            : {};
+
+        const profileAnalysisPatch = {
+          ...currentProfileAnalysis,
+          ...(hasUsefulRole
+            ? {
+                whoTheyAre:
+                  analysis.whoTheyAre,
+                personType:
+                  analysis.personType,
+              }
+            : {}),
+          summary:
+            analysis.summary,
+          confidence:
+            analysis.confidence,
+          evidence:
+            analysis.evidence,
+          analyzedAt:
+            FieldValue
+              .serverTimestamp(),
+        };
+
+        const relationshipAnalysisPatch = {
+          ...currentRelationshipAnalysis,
+          ...(hasUsefulRole &&
+          isGenericWhoTheyAre(
+            currentRelationshipAnalysis
+              .whoTheyAre,
+          )
+            ? {
+                whoTheyAre:
+                  analysis.whoTheyAre,
+                personType:
+                  analysis.personType,
+              }
+            : {}),
+        };
+
+        const patch = {
+          profileAnalysis:
+            profileAnalysisPatch,
+          profileAnalysisUpdatedAt:
+            FieldValue
+              .serverTimestamp(),
+        };
+
+        if (hasUsefulRole) {
+          patch.whoTheyAre =
+            analysis.whoTheyAre;
+          patch.personType =
+            analysis.personType;
+        }
+
+        // Critical: only non-empty new tags are allowed to replace existing
+        // conversation-derived tags.
+        if (tags.length > 0) {
+          patch.tags = tags;
+          patch.industryTags =
+            tags;
+          profileAnalysisPatch.tags =
+            tags;
+          relationshipAnalysisPatch.tags =
+            tags;
+        }
+
+        patch.aiRelationshipAnalysis = {
+          ...currentAiRelationship,
+          analysis:
+            relationshipAnalysisPatch,
+        };
+
+        await sourceDocument.ref.set(
+          patch,
+          {
+            merge: true,
+          },
+        );
+      } catch (error) {
+        logger.warn(
+          "Profile analysis could not be copied to relationship source",
+          {
+            username:
+              person.username,
+            documentId:
+              sourceDocument.id,
+            error:
+              errorMessage(error),
+          },
+        );
+      }
+    },
+  );
+}
+
+const analyzeAllRedditPeopleProfiles = onCall(
+  {
+    region: "europe-west1",
+    timeoutSeconds: 540,
+    memory: "2GiB",
+    maxInstances: 5,
+    secrets: [ZERNIO_API_KEY, OPENAI_API_KEY],
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "You must be signed in.");
+    }
+
+    const uid = request.auth.uid;
+    const zernioApiKey = ZERNIO_API_KEY.value();
+    const openAiApiKey = OPENAI_API_KEY.value();
+    if (!zernioApiKey) {
+      throw new HttpsError("failed-precondition", "ZERNIO_API_KEY is missing.");
+    }
+    if (!openAiApiKey) {
+      throw new HttpsError("failed-precondition", "OPENAI_API_KEY is missing.");
+    }
+
+    const requestedLimit = Number(request.data?.limit);
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.max(1, Math.min(MAX_PEOPLE, Math.floor(requestedLimit)))
+      : MAX_PEOPLE;
+
+    // The exported function name remains unchanged. Passing a username analyzes
+    // only that person; omitting it preserves the existing analyze-all behavior.
+    const requestedUsername = normalizeUsername(request.data?.username);
+
+    const syncRef = db
+      .collection("users")
+      .doc(uid)
+      .collection("integrationSyncs")
+      .doc("redditProfileAnalysis");
+
+    await syncRef.set(
+      {
+        status: "running",
+        provider: "zernio",
+        platform: "reddit",
+        mode: requestedUsername ? "single_person" : "all_people",
+        requestedUsername: requestedUsername || null,
+        startedAt: FieldValue.serverTimestamp(),
+        completedAt: null,
+        processedCount: 0,
+        analyzedCount: 0,
+        noPublicEvidenceCount: 0,
+        failedCount: 0,
+        failures: [],
+      },
+      { merge: true },
+    );
+
+    const account = await getConnectedRedditAccount(uid, zernioApiKey);
+    const allPeople = await loadPeople(uid);
+    const requestedPerson = requestedUsername
+      ? allPeople.find(
+          (person) =>
+            normalizeUsername(person.username).toLowerCase() ===
+            requestedUsername.toLowerCase(),
+        )
+      : null;
+    const people = requestedUsername
+      ? [
+          requestedPerson || {
+            username: requestedUsername,
+            sources: ["request"],
+            chatDocuments: [],
+            relationshipDocuments: [],
+          },
+        ]
+      : allPeople.slice(0, limit);
+
+    const storedCommentsByAuthor =
+      await loadStoredZernioCommentsByAuthor(uid);
+
+    let processedCount = 0;
+    let analyzedCount = 0;
+    let noPublicEvidenceCount = 0;
+    let failedCount = 0;
+    const failures = [];
+
+    const profiles = await mapWithConcurrency(
+      people,
+      PROFILE_CONCURRENCY,
+      async (person) => {
+        const username = normalizeUsername(person.username);
+
+        try {
+          const [posts, conversation] = await Promise.all([
+            searchPostsByAuthor({
+              apiKey: zernioApiKey,
+              accountId: account.accountId,
+              username,
+            }),
+            loadConversationEvidence({
+              person,
+              connectedUsername: account.username,
+            }),
+          ]);
+
+          const storedComments =
+            storedCommentsByAuthor.get(
+              username.toLowerCase(),
+            ) || [];
+
+          const liveComments =
+            posts.length > 0
+              ? await fetchLiveCommentsForPosts({
+                  apiKey: zernioApiKey,
+                  accountId: account.accountId,
+                  username,
+                  posts,
+                })
+              : [];
+
+          const commentsById = new Map();
+
+          for (const comment of [
+            ...storedComments,
+            ...liveComments,
+          ]) {
+            const key =
+              cleanString(comment.id) ||
+              crypto
+                .createHash("sha1")
+                .update(
+                  `${username}:${cleanString(comment.body)}`,
+                )
+                .digest("hex");
+
+            if (!commentsById.has(key)) {
+              commentsById.set(key, comment);
+            }
+          }
+
+          const comments = [...commentsById.values()]
+            .sort(
+              (first, second) =>
+                Number(second.createdUtc || 0) -
+                Number(first.createdUtc || 0),
+            )
+            .slice(0, 25);
+
+          const profile =
+            buildProfileMetadata(username, posts);
+
+          const evidence =
+            compactEvidence(
+              posts,
+              comments,
+              conversation,
+            );
+
+          if (evidence.length === 0) {
+            await saveProfileResult({
+              uid,
+              username,
+              profile,
+              posts,
+              comments,
+              conversation,
+              analysis: null,
+              status: "no_public_evidence",
+              error: null,
+            });
+
+            noPublicEvidenceCount += 1;
+            return {
+              username,
+              status: "no_public_evidence",
+              whoTheyAre: "No public role found",
+              personType: "unknown",
+              summary: "",
+              tags: [],
+              currentlyWorkingOn: [],
+              interests: [],
+              currentGoals: [],
+              painPoints: [],
+              potentialReasonToContact: "",
+              confidence: 0,
+              recentPostCount: posts.length,
+              recentCommentCount: comments.length,
+              recentChatMessageCount: conversation.messages.length,
+            };
+          }
+
+          const analysis = await analyzeWithOpenAI({
+            apiKey: openAiApiKey,
+            username,
+            profile,
+            evidence,
+          });
+
+          const hasConversationEvidence =
+            conversation.messages.length > 0 ||
+            conversation.storedContext.length > 0;
+
+          if (
+            analysis.tags.length === 0 &&
+            hasConversationEvidence
+          ) {
+            try {
+              const conversationTags =
+                await generateConversationTopicTags({
+                  apiKey: openAiApiKey,
+                  username,
+                  evidence,
+                });
+
+              if (conversationTags.length > 0) {
+                analysis.tags = conversationTags;
+              }
+            } catch (error) {
+              logger.warn(
+                "Conversation topic tag generation failed",
+                {
+                  username,
+                  chatMessageCount:
+                    conversation.messages.length,
+                  storedContextCount:
+                    conversation.storedContext.length,
+                  error: errorMessage(error),
+                },
+              );
+            }
+          }
+
+          // A useful summary can still exist when the exact professional role is
+          // Unknown, so do not discard the full analysis solely because of the role.
+          const status = analysis.summary ? "analyzed" : "no_public_evidence";
+
+          await saveProfileResult({
+            uid,
+            username,
+            profile,
+            posts,
+            comments,
+            conversation,
+            analysis,
+            status,
+            error: null,
+          });
+
+          if (status === "analyzed") {
+            await saveAnalysisToPersonSources(person, analysis);
+            analyzedCount += 1;
+          }
+          else noPublicEvidenceCount += 1;
+
+          return {
+            username,
+            status,
+            whoTheyAre:
+              status === "analyzed" ? analysis.whoTheyAre : "No public role found",
+            personType: analysis.personType,
+            summary: analysis.summary,
+            tags: analysis.tags,
+            currentlyWorkingOn: analysis.currentlyWorkingOn,
+            interests: analysis.interests,
+            currentGoals: analysis.currentGoals,
+            painPoints: analysis.painPoints,
+            potentialReasonToContact: analysis.potentialReasonToContact,
+            evidence: analysis.evidence,
+            confidence: analysis.confidence,
+            recentPostCount: posts.length,
+            recentCommentCount: comments.length,
+            recentChatMessageCount:
+              conversation.messages.length,
+            storedContextCount:
+              conversation.storedContext.length,
+            conversationEvidenceCount:
+              conversation.messages.length +
+              conversation.storedContext.length,
+            tagGenerationAttempted:
+              hasConversationEvidence,
+            tagCount: analysis.tags.length,
+            tagSource:
+              analysis.tags.length > 0
+                ? posts.length > 0 || comments.length > 0
+                  ? "public_and_conversation_evidence"
+                  : "conversation_evidence"
+                : "none",
+          };
+        } catch (error) {
+          const message = errorMessage(error);
+          failedCount += 1;
+          failures.push({ username, error: message });
+
+          await saveProfileResult({
+            uid,
+            username,
+            profile: {
+              username,
+              displayName: username,
+              profileUrl: `https://www.reddit.com/user/${encodeURIComponent(username)}`,
+              avatarUrl: null,
+              publicDescription: null,
+              source: "zernio",
+            },
+            posts: [],
+            comments: [],
+            conversation: { messages: [], storedContext: [] },
+            analysis: null,
+            status: "failed",
+            error: message,
+          });
+
+          logger.error("Reddit profile analysis failed", {
+            uid,
+            username,
+            error: message,
+          });
+
+          return {
+            username,
+            status: "failed",
+            whoTheyAre: "No public role found",
+            personType: "unknown",
+            summary: "",
+            tags: [],
+            confidence: 0,
+            recentPostCount: 0,
+            error: message,
+          };
+        } finally {
+          processedCount += 1;
+
+          if (processedCount % 5 === 0 || processedCount === people.length) {
+            await syncRef.set(
+              {
+                accountId: account.accountId,
+                processedCount,
+                analyzedCount,
+                noPublicEvidenceCount,
+                failedCount,
+                failures: failures.slice(0, 100),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+          }
+        }
+      },
+    );
+
+    await syncRef.set(
+      {
+        status: failedCount > 0 ? "completed_with_errors" : "completed",
+        accountId: account.accountId,
+        connectedRedditUsername: account.username || null,
+        totalPeopleFound: people.length,
+        processedCount,
+        analyzedCount,
+        noPublicEvidenceCount,
+        failedCount,
+        failures: failures.slice(0, 100),
+        completedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    return {
+      success: true,
+      mode: requestedUsername ? "single_person" : "all_people",
+      requestedUsername: requestedUsername || null,
+      totalPeopleFound: people.length,
+      processedCount,
+      analyzedCount,
+      noPublicEvidenceCount,
+      failedCount,
+      truncated: !requestedUsername && people.length >= limit,
+      profiles,
+    };
+  },
+);
+
+module.exports = {
+  analyzeAllRedditPeopleProfiles,
+};

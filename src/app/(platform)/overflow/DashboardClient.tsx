@@ -25,7 +25,6 @@ import {
 import { getAuth, onAuthStateChanged, type User } from "firebase/auth";
 
 import { app } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import VisitorsChartView from "./Chart_Dashboard/VisitorsChartView";
 import TopStats, { type DashboardTopStat } from "@/components/Home/Top_Stats/page";
 
@@ -265,6 +264,73 @@ function cleanId(value: unknown): string {
   } catch {
     return raw;
   }
+}
+
+type StoredDashboardScope = {
+  ownerUidForReads: string;
+  workspaceId: string;
+  businessId: string;
+  projectId: string;
+};
+
+function readStoredDashboardScope(user: User | null): StoredDashboardScope {
+  const authenticatedUid = cleanId(user?.uid);
+
+  if (typeof window === "undefined") {
+    return {
+      ownerUidForReads: authenticatedUid,
+      workspaceId: authenticatedUid,
+      businessId: authenticatedUid,
+      projectId: "",
+    };
+  }
+
+  const ownerUidForReads =
+    cleanId(window.localStorage.getItem("ownerUidForReads")) ||
+    cleanId(window.localStorage.getItem("ownerUid")) ||
+    cleanId(window.localStorage.getItem("bantico:ownerUid")) ||
+    authenticatedUid;
+
+  const workspaceId =
+    cleanId(window.localStorage.getItem("workspaceId")) ||
+    cleanId(window.localStorage.getItem("selectedWorkspaceId")) ||
+    cleanId(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
+    cleanId(window.localStorage.getItem("bantico:workspaceId")) ||
+    ownerUidForReads;
+
+  const businessId =
+    cleanId(window.localStorage.getItem("businessId")) ||
+    workspaceId ||
+    ownerUidForReads;
+
+  const projectId =
+    cleanId(window.localStorage.getItem("projectIdForReads")) ||
+    cleanId(window.localStorage.getItem("projectId")) ||
+    cleanId(window.localStorage.getItem("selectedProjectId")) ||
+    cleanId(window.localStorage.getItem("currentProjectId")) ||
+    cleanId(window.localStorage.getItem("activeProjectId")) ||
+    cleanId(window.localStorage.getItem("bantico:selectedProjectId")) ||
+    cleanId(
+      workspaceId
+        ? window.localStorage.getItem(
+            `bantico:${workspaceId}:selectedProjectId`,
+          )
+        : "",
+    ) ||
+    cleanId(
+      ownerUidForReads
+        ? window.localStorage.getItem(
+            `bantico:${ownerUidForReads}:selectedProjectId`,
+          )
+        : "",
+    );
+
+  return {
+    ownerUidForReads,
+    workspaceId,
+    businessId,
+    projectId,
+  };
 }
 
 function getDisplayName(user: User) {
@@ -1016,53 +1082,21 @@ function AiOverviewDashboard({
 }
 
 function DashboardClientContent() {
-  const banticoScope = useBanticoScope();
-
-  const {
-    ownerUidForReads: scopeOwnerUidForReads,
-    ownerUid: scopeOwnerUid,
-    workspaceId: scopeWorkspaceId,
-    businessId: scopeBusinessId,
-    projectIdForReads: scopeProjectIdForReads,
-    projectId: scopeProjectId,
-    loading: scopeLoading,
-    isReady: scopeReady,
-  } = banticoScope;
-
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const lastReadableScopeRef = useRef("");
-
-  const ownerUidForReads =
-    cleanId(scopeOwnerUidForReads) ||
-    cleanId(scopeOwnerUid) ||
-    cleanId(scopeBusinessId) ||
-    cleanId(scopeWorkspaceId);
-
-  const currentWorkspaceId =
-    cleanId(scopeWorkspaceId) || cleanId(scopeBusinessId) || ownerUidForReads;
-
-  const businessId =
-    cleanId(scopeBusinessId) || currentWorkspaceId || ownerUidForReads;
-
-  const currentProjectId =
-    cleanId(scopeProjectIdForReads) || cleanId(scopeProjectId);
-
-  const readableScopeKey = `${ownerUidForReads || "no-owner"}:${
-    currentProjectId || "no-project"
-  }`;
-
-  const hasReadableScope = Boolean(
-    user && scopeReady && ownerUidForReads && currentProjectId,
-  );
-
-  const hasEverHadReadableScope = Boolean(lastReadableScopeRef.current);
+  const [storedScope, setStoredScope] = useState<StoredDashboardScope>({
+    ownerUidForReads: "",
+    workspaceId: "",
+    businessId: "",
+    projectId: "",
+  });
 
   useEffect(() => {
     const auth = getAuth(app);
 
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
+      setStoredScope(readStoredDashboardScope(nextUser));
       setAuthReady(true);
     });
 
@@ -1070,32 +1104,67 @@ function DashboardClientContent() {
   }, []);
 
   useEffect(() => {
-    if (!hasReadableScope) return;
-    lastReadableScopeRef.current = readableScopeKey;
-  }, [hasReadableScope, readableScopeKey]);
+    if (!authReady) return;
 
-  const shouldShowInitialLoader =
-    !hasEverHadReadableScope &&
-    (!authReady ||
-      scopeLoading ||
-      !scopeReady ||
-      (Boolean(user) && !hasReadableScope));
+    const refreshStoredScope = () => {
+      setStoredScope(readStoredDashboardScope(user));
+    };
 
-  if (shouldShowInitialLoader) return <DashboardScopeLoader />;
-  if (!user && authReady) return <DashboardScopeLoader />;
+    refreshStoredScope();
 
-  const pageReady = Boolean(hasReadableScope);
+    window.addEventListener("storage", refreshStoredScope);
+    window.addEventListener("bantico:project-changed", refreshStoredScope);
+    window.addEventListener(
+      "bantico:selected-project-change",
+      refreshStoredScope,
+    );
+    window.addEventListener(
+      "bantico:selectedProjectChanged",
+      refreshStoredScope,
+    );
+
+    return () => {
+      window.removeEventListener("storage", refreshStoredScope);
+      window.removeEventListener("bantico:project-changed", refreshStoredScope);
+      window.removeEventListener(
+        "bantico:selected-project-change",
+        refreshStoredScope,
+      );
+      window.removeEventListener(
+        "bantico:selectedProjectChanged",
+        refreshStoredScope,
+      );
+    };
+  }, [authReady, user]);
+
+  if (!authReady) return <DashboardScopeLoader />;
+  if (!user) return <DashboardScopeLoader />;
+
+  const ownerUidForReads =
+    storedScope.ownerUidForReads || cleanId(user.uid);
+  const currentWorkspaceId =
+    storedScope.workspaceId || ownerUidForReads;
+  const businessId =
+    storedScope.businessId || currentWorkspaceId || ownerUidForReads;
+  const currentProjectId = storedScope.projectId;
+
+  const pageReady = Boolean(
+    ownerUidForReads &&
+      currentWorkspaceId &&
+      businessId &&
+      currentProjectId,
+  );
 
   return (
     <section
       className="relative h-full min-h-0 bg-white"
-      data-workspace-id={currentWorkspaceId || ""}
-      data-business-id={businessId || ""}
-      data-owner-uid-for-reads={ownerUidForReads || ""}
-      data-project-id={currentProjectId || ""}
-      data-project-id-for-reads={currentProjectId || ""}
+      data-workspace-id={currentWorkspaceId}
+      data-business-id={businessId}
+      data-owner-uid-for-reads={ownerUidForReads}
+      data-project-id={currentProjectId}
+      data-project-id-for-reads={currentProjectId}
     >
-      {pageReady && user ? (
+      {pageReady ? (
         <AiOverviewDashboard
           user={user}
           ownerUidForReads={ownerUidForReads}

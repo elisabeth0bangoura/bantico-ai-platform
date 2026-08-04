@@ -4,7 +4,6 @@
 
 import React, { useMemo, useEffect, useState } from "react";
 import type { Timeline } from "@/components/Home/Top_Stats/page";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import VisitorsChartView, {
   type BucketConfig,
   type FirestoreVisitor,
@@ -35,24 +34,6 @@ type ChartsProps = ProjectAwareProps & {
   timeline?: Timeline | null;
 };
 
-type BanticoScopeLike = ProjectAwareProps & {
-  uid?: string | null;
-  userId?: string | null;
-  authUid?: string | null;
-
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-
-  setRightPanelContext?: (value: Record<string, unknown>) => void;
-  setRightPanelScope?: (value: Record<string, unknown>) => void;
-  setPanelContext?: (value: Record<string, unknown>) => void;
-};
-
 type ResolvedDemoScope = {
   ownerUidForReads: string;
   workspaceIdForReads: string;
@@ -62,7 +43,6 @@ type ResolvedDemoScope = {
   accessScope: AccessScope;
   workspaceRole: string;
   canAccessProject: boolean;
-  rawScope: BanticoScopeLike;
 };
 
 function cleanString(value: unknown) {
@@ -129,40 +109,21 @@ function normalizeProjectIds(value: unknown) {
 }
 
 function useResolvedDemoScope(input: ProjectAwareProps): ResolvedDemoScope {
-  const rawScope = useBanticoScope() as BanticoScopeLike;
-
   const ownerUidForReads =
     firstCleanString(
       input.ownerUidForReads,
-      rawScope.ownerUidForReads,
       input.ownerUid,
-      rawScope.ownerUid,
       input.businessIdForReads,
-      rawScope.businessIdForReads,
       input.businessId,
-      rawScope.businessId,
       input.workspaceIdForReads,
-      rawScope.workspaceIdForReads,
       input.workspaceId,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
-      rawScope.authUid,
-      rawScope.uid,
-      rawScope.userId,
       "demo-owner"
     ) || "demo-owner";
 
   const workspaceIdForReads =
     firstCleanString(
       input.workspaceIdForReads,
-      rawScope.workspaceIdForReads,
       input.workspaceId,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
       ownerUidForReads,
       "demo-workspace"
     ) || "demo-workspace";
@@ -170,27 +131,17 @@ function useResolvedDemoScope(input: ProjectAwareProps): ResolvedDemoScope {
   const businessIdForReads =
     firstCleanString(
       input.businessIdForReads,
-      rawScope.businessIdForReads,
       input.businessId,
-      rawScope.businessId,
       ownerUidForReads,
       "demo-business"
     ) || "demo-business";
 
-  const projectIds = uniqueStrings([
-    ...normalizeProjectIds(input.projectIds),
-    ...normalizeProjectIds(rawScope.projectIds),
-  ]);
+  const projectIds = normalizeProjectIds(input.projectIds);
 
   const projectIdForReads =
     firstCleanString(
       input.projectIdForReads,
       input.projectId,
-      rawScope.projectIdForReads,
-      rawScope.projectId,
-      rawScope.currentProjectId,
-      rawScope.selectedProjectId,
-      rawScope.activeProjectId,
       projectIds[0],
       "demo-project"
     ) || "demo-project";
@@ -202,18 +153,15 @@ function useResolvedDemoScope(input: ProjectAwareProps): ResolvedDemoScope {
     projectIdForReads,
     projectIds: projectIds.length ? projectIds : [projectIdForReads],
     accessScope:
-      (firstCleanString(input.accessScope, rawScope.accessScope) as AccessScope) ||
+      (firstCleanString(input.accessScope) as AccessScope) ||
       "all_projects",
     workspaceRole:
       firstCleanString(
         input.workspaceRole,
         input.role,
-        rawScope.workspaceRole,
-        rawScope.role,
         "owner"
       ) || "owner",
-    canAccessProject: true,
-    rawScope,
+    canAccessProject: input.canAccessProject !== false,
   };
 }
 
@@ -227,7 +175,6 @@ function useRightPanelContextBridge(scope: ResolvedDemoScope) {
     accessScope,
     workspaceRole,
     canAccessProject,
-    rawScope,
   } = scope;
 
   const context = useMemo(
@@ -262,20 +209,6 @@ function useRightPanelContextBridge(scope: ResolvedDemoScope) {
   );
 
   useEffect(() => {
-    const setters = [
-      rawScope?.setRightPanelContext,
-      rawScope?.setRightPanelScope,
-      rawScope?.setPanelContext,
-    ];
-
-    setters.forEach((setter) => {
-      if (typeof setter !== "function") return;
-
-      try {
-        setter(context);
-      } catch {}
-    });
-
     if (typeof window === "undefined") return;
 
     window.dispatchEvent(
@@ -286,12 +219,7 @@ function useRightPanelContextBridge(scope: ResolvedDemoScope) {
         },
       })
     );
-  }, [
-    rawScope?.setRightPanelContext,
-    rawScope?.setRightPanelScope,
-    rawScope?.setPanelContext,
-    context,
-  ]);
+  }, [context]);
 }
 
 function formatHour(d: Date) {

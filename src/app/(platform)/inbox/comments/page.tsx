@@ -1228,7 +1228,7 @@ function HeaderButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
+      className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-[#FAFAFA] px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.025] disabled:cursor-not-allowed disabled:opacity-50"
     >
       {icon}
       {children}
@@ -1303,10 +1303,10 @@ function PostRow({
     <button
       type="button"
       onClick={onSelect}
-      className={`flex min-h-[112px] w-full items-start gap-[11px] border-b border-[#ececee] px-[20px] py-[15px] text-left transition ${
+      className={`flex min-h-[104px] w-full items-start gap-[11px] border-b border-[#ececee] px-[18px] py-[14px] text-left transition ${
         selected
-          ? "bg-[#fafafa]"
-          : "bg-white hover:bg-[#fbfbfb]"
+          ? "bg-[#F4F4F3]"
+          : "bg-[#FAFAFA] hover:bg-[#F4F4F3]/55"
       }`}
     >
       <RedditProfileAvatar
@@ -1341,7 +1341,7 @@ function PostRow({
         </p>
 
         <div className="mt-[7px] flex flex-wrap items-center gap-[5px]">
-          <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-white px-[7px] text-[11px] font-[500] text-[#4f5257] ring-1 ring-inset ring-black/[0.06]">
+          <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#FAFAFA] px-[7px] text-[11px] font-[500] text-[#4f5257] ring-1 ring-inset ring-black/[0.06]">
             <MessageCircle className="h-[12px] w-[12px]" />
             {post.commentCount}
             {" comments"}
@@ -1497,6 +1497,283 @@ function activityVerb(
   return "commented on the post";
 }
 
+
+function decodeRedditMarkdownEntities(value: string) {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'");
+}
+
+function renderRedditInlineMarkdown(
+  value: string,
+  keyPrefix: string,
+): React.ReactNode[] {
+  const tokenPattern = /(\[[^\]\n]+\]\((?:https?:\/\/|\/)[^)\n]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_)/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let tokenIndex = 0;
+
+  for (const match of value.matchAll(tokenPattern)) {
+    const index = match.index ?? 0;
+    const token = match[0];
+
+    if (index > lastIndex) {
+      nodes.push(value.slice(lastIndex, index));
+    }
+
+    const key = `${keyPrefix}-${tokenIndex}`;
+
+    if (token.startsWith("[")) {
+      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+
+      if (linkMatch) {
+        const [, label, href] = linkMatch;
+
+        nodes.push(
+          <a
+            key={key}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(event) => event.stopPropagation()}
+            className="font-[500] text-[#3f6fae] underline decoration-[#3f6fae]/35 underline-offset-[2px] hover:decoration-[#3f6fae]"
+          >
+            {renderRedditInlineMarkdown(label, `${key}-label`)}
+          </a>,
+        );
+      } else {
+        nodes.push(token);
+      }
+    } else if (
+      (token.startsWith("**") && token.endsWith("**")) ||
+      (token.startsWith("__") && token.endsWith("__"))
+    ) {
+      nodes.push(
+        <strong key={key} className="font-[650] text-black/[0.9]">
+          {renderRedditInlineMarkdown(token.slice(2, -2), `${key}-strong`)}
+        </strong>,
+      );
+    } else if (token.startsWith("~~") && token.endsWith("~~")) {
+      nodes.push(
+        <del key={key} className="text-black/55">
+          {renderRedditInlineMarkdown(token.slice(2, -2), `${key}-strike`)}
+        </del>,
+      );
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code
+          key={key}
+          className="rounded-[4px] bg-black/[0.055] px-[4px] py-[1px] font-mono text-[0.88em] text-black/[0.78]"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (
+      (token.startsWith("*") && token.endsWith("*")) ||
+      (token.startsWith("_") && token.endsWith("_"))
+    ) {
+      nodes.push(
+        <em key={key} className="italic">
+          {renderRedditInlineMarkdown(token.slice(1, -1), `${key}-em`)}
+        </em>,
+      );
+    } else {
+      nodes.push(token);
+    }
+
+    lastIndex = index + token.length;
+    tokenIndex += 1;
+  }
+
+  if (lastIndex < value.length) {
+    nodes.push(value.slice(lastIndex));
+  }
+
+  return nodes;
+}
+
+function renderRedditInlineLines(
+  lines: string[],
+  keyPrefix: string,
+) {
+  return lines.map((line, index) => (
+    <React.Fragment key={`${keyPrefix}-line-${index}`}>
+      {index > 0 ? <br /> : null}
+      {renderRedditInlineMarkdown(line, `${keyPrefix}-${index}`)}
+    </React.Fragment>
+  ));
+}
+
+function RedditMarkdown({
+  value,
+  className = "",
+}: {
+  value: string;
+  className?: string;
+}) {
+  const source = decodeRedditMarkdownEntities(value || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+
+  if (!source) return null;
+
+  const lines = source.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let index = 0;
+  let blockIndex = 0;
+
+  const isBlockStart = (line: string) =>
+    /^\s*$/.test(line) ||
+    /^\s{0,3}#{1,6}\s+/.test(line) ||
+    /^\s{0,3}>\s?/.test(line) ||
+    /^\s{0,3}[-+*]\s+/.test(line) ||
+    /^\s{0,3}\d+[.)]\s+/.test(line) ||
+    /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
+
+  while (index < lines.length) {
+    const current = lines[index];
+
+    if (!current.trim()) {
+      index += 1;
+      continue;
+    }
+
+    const key = `reddit-markdown-${blockIndex}`;
+    const heading = current.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+
+    if (heading) {
+      const level = heading[1].length;
+      const headingClass =
+        level <= 2
+          ? "text-[18px] font-[650] leading-[1.35]"
+          : "text-[15px] font-[650] leading-[1.45]";
+
+      blocks.push(
+        <div
+          key={key}
+          className={`mb-2 mt-3 first:mt-0 ${headingClass} text-black/[0.9]`}
+        >
+          {renderRedditInlineMarkdown(heading[2], `${key}-heading`)}
+        </div>,
+      );
+      index += 1;
+      blockIndex += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(current)) {
+      blocks.push(
+        <div key={key} className="my-3 h-px bg-black/[0.09]" />,
+      );
+      index += 1;
+      blockIndex += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}>\s?/.test(current)) {
+      const quoteLines: string[] = [];
+
+      while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
+        quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
+        index += 1;
+      }
+
+      blocks.push(
+        <blockquote
+          key={key}
+          className="mb-3 border-l-2 border-black/[0.14] pl-3 text-black/65 last:mb-0"
+        >
+          {renderRedditInlineLines(quoteLines, `${key}-quote`)}
+        </blockquote>,
+      );
+      blockIndex += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}[-+*]\s+/.test(current)) {
+      const items: string[] = [];
+
+      while (index < lines.length && /^\s{0,3}[-+*]\s+/.test(lines[index])) {
+        items.push(lines[index].replace(/^\s{0,3}[-+*]\s+/, ""));
+        index += 1;
+      }
+
+      blocks.push(
+        <ul
+          key={key}
+          className="mb-3 list-disc space-y-1 pl-[22px] marker:text-black/45 last:mb-0"
+        >
+          {items.map((item, itemIndex) => (
+            <li key={`${key}-item-${itemIndex}`} className="pl-1">
+              {renderRedditInlineMarkdown(item, `${key}-item-${itemIndex}`)}
+            </li>
+          ))}
+        </ul>,
+      );
+      blockIndex += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}\d+[.)]\s+/.test(current)) {
+      const items: string[] = [];
+
+      while (
+        index < lines.length &&
+        /^\s{0,3}\d+[.)]\s+/.test(lines[index])
+      ) {
+        items.push(lines[index].replace(/^\s{0,3}\d+[.)]\s+/, ""));
+        index += 1;
+      }
+
+      blocks.push(
+        <ol
+          key={key}
+          className="mb-3 list-decimal space-y-1 pl-[24px] marker:text-black/55 last:mb-0"
+        >
+          {items.map((item, itemIndex) => (
+            <li key={`${key}-item-${itemIndex}`} className="pl-1">
+              {renderRedditInlineMarkdown(item, `${key}-item-${itemIndex}`)}
+            </li>
+          ))}
+        </ol>,
+      );
+      blockIndex += 1;
+      continue;
+    }
+
+    const paragraphLines = [current];
+    index += 1;
+
+    while (
+      index < lines.length &&
+      lines[index].trim() &&
+      !isBlockStart(lines[index])
+    ) {
+      paragraphLines.push(lines[index]);
+      index += 1;
+    }
+
+    blocks.push(
+      <p key={key} className="mb-3 last:mb-0">
+        {renderRedditInlineLines(paragraphLines, `${key}-paragraph`)}
+      </p>,
+    );
+    blockIndex += 1;
+  }
+
+  return (
+    <div
+      className={`select-text break-words text-[15px] font-[425] leading-[1.6] tracking-[0] text-black/[0.85] ${className}`}
+    >
+      {blocks}
+    </div>
+  );
+}
+
 function ActivityItem({
   comment,
   isLast,
@@ -1593,17 +1870,20 @@ function ActivityItem({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            onReply(comment)
-          }
-          className="block w-full min-w-0 pb-[2px] text-left"
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onReply(comment)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              onReply(comment);
+            }
+          }}
+          className="block w-full min-w-0 cursor-pointer pb-[2px] text-left outline-none"
         >
-          <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[1.6] tracking-[0] text-black/[0.85]">
-            {comment.body}
-          </p>
-        </button>
+          <RedditMarkdown value={comment.body} />
+        </div>
 
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {comment.intent &&
@@ -1894,7 +2174,7 @@ function EmbeddedCommentsPanel({
   };
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-white">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden !bg-[#FAFAFA]">
 
       <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 pb-[132px] pt-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
         <div className="mx-auto flex min-h-0 w-full max-w-[732px] flex-col">
@@ -1923,10 +2203,12 @@ function EmbeddedCommentsPanel({
 
             <section>
               <SectionHeader title="Original post" />
-              <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[1.6] text-black/[0.85]">
-                {post.body ||
-                  "This Reddit post has no text body."}
-              </p>
+              <RedditMarkdown
+                value={
+                  post.body ||
+                  "This Reddit post has no text body."
+                }
+              />
             </section>
 
             <section>
@@ -2124,7 +2406,7 @@ function EmbeddedCommentsPanel({
         <div className="pointer-events-auto mx-auto w-full max-w-[732px] px-1.5">
           <form
             onSubmit={submitReply}
-            className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-white px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
+            className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-[#fff] px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
           >
             <div className="mb-1 flex items-center justify-between gap-3">
               <span className="inline-flex max-w-[260px] items-center gap-1 rounded-[5px] bg-black/[0.035] px-[6px] py-[2px] text-[11px] font-[425] text-black/50">
@@ -2177,7 +2459,7 @@ function EmbeddedCommentsPanel({
               }}
               rows={1}
               placeholder="Write a Reddit reply"
-              className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30"
+              className="block h-[30px] max-h-[120px] w-full resize-none  px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30"
             />
 
             <div className="flex h-7 items-center justify-between gap-3">
@@ -2202,7 +2484,7 @@ function EmbeddedCommentsPanel({
       {activityMenu &&
       activeMenuComment ? (
         <div
-          className="fixed z-[1000001] w-[190px] rounded-[9px] border border-black/[0.10] bg-white p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.14)]"
+          className="fixed z-[1000001] w-[190px] rounded-[9px] border border-black/[0.10] bg-[#FAFAFA] p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.14)]"
           style={{
             top: activityMenu.top,
             right: activityMenu.right,
@@ -2262,9 +2544,9 @@ function EmptyTab({
   label: string;
 }) {
   return (
-    <div className="flex h-full min-h-[500px] items-center justify-center bg-white">
+    <div className="flex h-full min-h-[500px] items-center justify-center bg-[#FAFAFA]">
       <div className="text-center">
-        <div className="mx-auto flex h-[42px] w-[42px] items-center justify-center rounded-[12px] border border-[#e5e6e8] bg-[#fafafa] text-[#85888d]">
+        <div className="mx-auto flex h-[42px] w-[42px] items-center justify-center rounded-[12px] border border-[#e5e6e8] bg-[#FAFAFA] text-[#85888d]">
           <File
             className="h-[18px] w-[18px]"
             strokeWidth={1.6}
@@ -2883,7 +3165,7 @@ export default function CommentsRecordPage() {
 
   return (
     <main
-      className="h-[100dvh] overflow-hidden bg-white text-[#282a2e]"
+      className="h-[100dvh] overflow-hidden bg-[#FAFAFA] text-[#282a2e]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
@@ -2994,7 +3276,7 @@ export default function CommentsRecordPage() {
                   }
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#fafafa]"
+                  className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-[#FAFAFA] px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.025]"
                 >
                   <ExternalLink
                     className="h-[15px] w-[15px]"
@@ -3061,7 +3343,7 @@ export default function CommentsRecordPage() {
               }
             </span>
 
-            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f6f7f7] px-[7px] text-[11px] font-[500] text-[#686b70]">
+            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#FAFAFA] px-[7px] ring-1 ring-inset ring-black/[0.055] text-[11px] font-[500] text-[#686b70]">
               <MessageCircle
                 className="h-[12px] w-[12px]"
                 strokeWidth={1.7}
@@ -3149,8 +3431,8 @@ export default function CommentsRecordPage() {
           </div>
 
           <div className="grid h-[44px] shrink-0 grid-cols-1 border-b border-[#ebebed] xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
-            <div className="relative hidden min-w-0 items-center gap-[8px] overflow-x-auto px-[14px] xl:flex">
-              <div className="relative shrink-0">
+            <div className="relative flex min-w-0 items-center gap-[8px] overflow-visible px-[12px]">
+              <div className="relative min-w-0 flex-1">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-[13px] w-[13px] -translate-y-1/2 text-[#9a9da2]" />
 
                 <input
@@ -3161,7 +3443,7 @@ export default function CommentsRecordPage() {
                     )
                   }
                   placeholder="Search posts"
-                  className="h-[34px] w-[210px] rounded-[9px] border border-[#e4e5e7] bg-white pl-9 pr-3 text-[12.5px] text-[#33353a] outline-none placeholder:text-[#a0a3a8] focus:border-[#cfd1d5]"
+                  className="h-[32px] w-full rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] pl-9 pr-3 text-[12px] text-[#33353a] outline-none placeholder:text-[#a0a3a8] focus:border-[#cfd1d5]"
                 />
               </div>
 
@@ -3171,23 +3453,23 @@ export default function CommentsRecordPage() {
                 onClick={() =>
                   void synchronizeComments()
                 }
-                className="inline-flex h-[34px] shrink-0 items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353a] hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-[32px] shrink-0 items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {syncing ? (
                   <LoaderCircle
-                    className="h-[14px] w-[14px] animate-spin"
+                    className="h-[13px] w-[13px] animate-spin"
                     strokeWidth={1.8}
                   />
                 ) : (
                   <RefreshCw
-                    className="h-[14px] w-[14px]"
+                    className="h-[13px] w-[13px]"
                     strokeWidth={1.8}
                   />
                 )}
 
                 {syncing
                   ? "Syncing"
-                  : "Refresh"}
+                  : "Sync"}
               </button>
 
               <button
@@ -3197,31 +3479,32 @@ export default function CommentsRecordPage() {
                     (value) => !value,
                   )
                 }
-                className="inline-flex h-[34px] shrink-0 items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353a] hover:bg-[#fafafa]"
+                className="inline-flex h-[32px] shrink-0 items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025]"
               >
                 <Filter
-                  className="h-[14px] w-[14px]"
+                  className="h-[13px] w-[13px]"
                   strokeWidth={1.8}
                 />
                 Filters
               </button>
 
               {filtersOpen ? (
-                <div className="absolute left-[14px] top-[42px] z-20 w-[250px] rounded-[10px] border border-[#dedfe2] bg-white p-[8px] shadow-[0_12px_35px_rgba(0,0,0,0.12)]">
+                <div className="absolute right-[12px] top-[39px] z-40 w-[230px] rounded-[10px] border border-[#dedfe2] bg-[#FAFAFA] p-[8px] shadow-[0_12px_35px_rgba(0,0,0,0.12)]">
                   <div className="flex items-center justify-between px-[7px] py-[4px]">
                     <span className="text-[12px] font-[600] text-[#34363b]">
                       Filter posts
                     </span>
 
-                    <IconButton
-                      label="Close filters"
-                      className="h-6 w-6"
+                    <button
+                      type="button"
                       onClick={() =>
                         setFiltersOpen(false)
                       }
+                      className="grid h-6 w-6 place-items-center rounded-[6px] hover:bg-black/[0.04]"
+                      aria-label="Close filters"
                     >
                       <X className="h-[13px] w-[13px]" />
-                    </IconButton>
+                    </button>
                   </div>
 
                   {[
@@ -3301,9 +3584,9 @@ export default function CommentsRecordPage() {
           </div>
 
           <div className="grid min-h-0 flex-1 overflow-hidden grid-cols-1 xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
-            <section className="min-h-0 overflow-hidden bg-white">
+            <section className="min-h-0 overflow-hidden bg-[#FAFAFA]">
               <div className="flex h-full min-h-0 flex-col">
-                  <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y">
+                  <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                     {!authReady ? (
                       <LoadingPosts />
                     ) : !currentUserId ? (
@@ -3343,7 +3626,7 @@ export default function CommentsRecordPage() {
                               onClick={() =>
                                 void synchronizeComments()
                               }
-                              className="mt-[10px] inline-flex h-[32px] items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-white px-[10px] text-[12px] font-[500] text-[#33353a] hover:bg-[#fafafa]"
+                              className="mt-[10px] inline-flex h-[32px] items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[10px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025]"
                             >
                               <RefreshCw className="h-[13px] w-[13px]" />
                               Sync
@@ -3381,7 +3664,7 @@ export default function CommentsRecordPage() {
                 </div>
             </section>
 
-            <aside className="hidden min-h-0 overflow-hidden border-l border-black/[0.07] bg-[#fff] xl:block">
+            <aside className="hidden min-h-0 overflow-hidden border-l border-black/[0.07] !bg-[#FAFAFA] xl:block">
               {activeTab ===
               "comments" ? (
                 selectedPost ? (

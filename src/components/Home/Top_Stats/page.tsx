@@ -4,7 +4,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { collection, onSnapshot } from "firebase/firestore";
 import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import { useAutoSyncStripe } from "@/hooks/useAutoSyncStripe";
 import { useAutoSyncRevenueCat } from "@/hooks/useAutoSyncRevenueCat";
 
@@ -129,29 +128,6 @@ type HeaderProps = {
   embedded?: boolean;
 };
 
-type BanticoScopeLike = HeaderProps & {
-  uid?: string | null;
-  userId?: string | null;
-  authUid?: string | null;
-
-  loading?: boolean;
-  isLoading?: boolean;
-  scopeLoading?: boolean;
-  isReady?: boolean;
-
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-
-  setRightPanelContext?: (value: Record<string, unknown>) => void;
-  setRightPanelScope?: (value: Record<string, unknown>) => void;
-  setPanelContext?: (value: Record<string, unknown>) => void;
-};
-
 type ResolvedHeaderScope = {
   uid: string | null;
   ownerUidForReads: string | null;
@@ -164,7 +140,6 @@ type ResolvedHeaderScope = {
   canAccessProject: boolean;
   isResolvingProject: boolean;
   projectError: string | null;
-  rawScope: BanticoScopeLike;
 };
 
 type PaymentSyncScope = {
@@ -348,71 +323,44 @@ function canReadProject({
 }
 
 function useResolvedHeaderScope(input: HeaderProps): ResolvedHeaderScope {
-  const rawScope = (useBanticoScope() ?? {}) as BanticoScopeLike;
   const uid = useUid();
 
   const ownerUidForReads =
     firstCleanString(
       input.ownerUidForReads,
-      rawScope.ownerUidForReads,
       input.ownerUid,
-      rawScope.ownerUid,
       input.businessIdForReads,
-      rawScope.businessIdForReads,
       input.businessId,
-      rawScope.businessId,
       input.workspaceIdForReads,
-      rawScope.workspaceIdForReads,
       input.workspaceId,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
       uid
     ) || null;
 
   const workspaceIdForReads =
     firstCleanString(
       input.workspaceIdForReads,
-      rawScope.workspaceIdForReads,
       input.workspaceId,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
       ownerUidForReads
     ) || null;
 
   const businessIdForReads =
     firstCleanString(
       input.businessIdForReads,
-      rawScope.businessIdForReads,
       input.businessId,
-      rawScope.businessId,
+      workspaceIdForReads,
       ownerUidForReads
     ) || null;
 
   const projectIds = useMemo(
-    () =>
-      uniqueStrings([
-        ...normalizeProjectIds(input.projectIds),
-        ...normalizeProjectIds(rawScope.projectIds),
-      ]),
-    [input.projectIds, rawScope.projectIds]
+    () => normalizeProjectIds(input.projectIds),
+    [input.projectIds]
   );
 
   const accessScope =
-    (firstCleanString(input.accessScope, rawScope.accessScope) as
-      | AccessScope
-      | "") || null;
+    (firstCleanString(input.accessScope) as AccessScope | "") || null;
 
   const workspaceRole =
-    firstCleanString(
-      input.workspaceRole,
-      input.role,
-      rawScope.workspaceRole,
-      rawScope.role
-    ) || null;
+    firstCleanString(input.workspaceRole, input.role) || null;
 
   const projectIdForReads =
     firstCleanString(
@@ -421,11 +369,6 @@ function useResolvedHeaderScope(input: HeaderProps): ResolvedHeaderScope {
       input.selectedProjectId,
       input.currentProjectId,
       input.activeProjectId,
-      rawScope.projectIdForReads,
-      rawScope.projectId,
-      rawScope.currentProjectId,
-      rawScope.selectedProjectId,
-      rawScope.activeProjectId,
       projectIds[0]
     ) || null;
 
@@ -435,17 +378,10 @@ function useResolvedHeaderScope(input: HeaderProps): ResolvedHeaderScope {
     projectIds,
   });
 
-  const scopeStillResolving = Boolean(
-    rawScope.loading ||
-      rawScope.isLoading ||
-      rawScope.scopeLoading ||
-      rawScope.isReady === false
-  );
-
-  const isResolvingProject = !uid || scopeStillResolving;
+  const isResolvingProject = !uid;
 
   const canAccessResolvedProject =
-    input.canAccessProject === false || rawScope.canAccessProject === false
+    input.canAccessProject === false
       ? false
       : Boolean(ownerUidForReads && projectIdForReads && allowedByProjectList);
 
@@ -469,7 +405,6 @@ function useResolvedHeaderScope(input: HeaderProps): ResolvedHeaderScope {
     canAccessProject: canAccessResolvedProject,
     isResolvingProject,
     projectError,
-    rawScope,
   };
 }
 
@@ -483,12 +418,7 @@ function useRightPanelContextBridge(scope: ResolvedHeaderScope) {
     accessScope,
     workspaceRole,
     canAccessProject,
-    rawScope,
   } = scope;
-
-  const setRightPanelContext = rawScope?.setRightPanelContext;
-  const setRightPanelScope = rawScope?.setRightPanelScope;
-  const setPanelContext = rawScope?.setPanelContext;
 
   const context = useMemo(
     () => ({
@@ -522,18 +452,6 @@ function useRightPanelContextBridge(scope: ResolvedHeaderScope) {
   );
 
   useEffect(() => {
-    const applySetter = (maybeSetter: unknown) => {
-      if (typeof maybeSetter !== "function") return;
-
-      try {
-        (maybeSetter as (value: Record<string, unknown>) => void)(context);
-      } catch {}
-    };
-
-    applySetter(setRightPanelContext);
-    applySetter(setRightPanelScope);
-    applySetter(setPanelContext);
-
     if (typeof window === "undefined") return;
 
     window.dispatchEvent(
@@ -544,7 +462,7 @@ function useRightPanelContextBridge(scope: ResolvedHeaderScope) {
         },
       })
     );
-  }, [setRightPanelContext, setRightPanelScope, setPanelContext, context]);
+  }, [context]);
 }
 
 function useStripePayments(

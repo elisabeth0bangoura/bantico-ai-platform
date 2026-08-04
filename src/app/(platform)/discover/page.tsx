@@ -2,6 +2,7 @@
 
 import type { ComponentType, FormEvent } from "react";
 import { useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
@@ -55,6 +56,14 @@ type RedditPost = {
   score: number;
   numComments: number;
   createdUtc: number | null;
+  contentType?: "post" | "comment";
+  zernioCommentId?: string | null;
+  parentPostId?: string | null;
+  parentPostTitle?: string | null;
+  parentPostText?: string | null;
+  parentPostUrl?: string | null;
+  parentPostAuthor?: string | null;
+  canReply?: boolean;
   subredditIconUrl?: string | null;
   subredditIconImg?: string | null;
   communityIcon?: string | null;
@@ -109,6 +118,37 @@ type RedditSearchResponse = {
   };
 };
 
+type DiscoverResultView = "people" | "posts";
+
+function inferDiscoverResultView(value: string): DiscoverResultView {
+  const normalized = value
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+
+  if (!normalized) return "posts";
+
+  const explicitlyRequestsContent =
+    /\b(?:find|show|give|list|surface|return|search(?:\s+for)?)\s+(?:me\s+)?(?:reddit\s+)?(?:posts?|comments?|threads?|conversations?|discussions?|replies|content|mentions?)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:posts?|comments?|threads?|conversations?|discussions?|replies)\s+(?:where|that|which|about|from|by|showing|mentioning)\b/i.test(
+      normalized,
+    );
+
+  if (explicitlyRequestsContent) return "posts";
+
+  const explicitlyRequestsPeople =
+    /\b(?:people|persons?|users?|profiles?|accounts?|authors?|freelancers?|founders?|customers?|clients?|leads?|prospects?|candidates?|creators?|professionals?|developers?|designers?|marketers?|consultants?|contractors?|owners?|buyers?|sellers?|agencies?|businesses?|companies?|brands?|startups?|teams?)\b/i.test(
+      normalized,
+    ) ||
+    /^(?:find|show|give|list|surface|return)\s+(?:me\s+)?(?:someone|anyone|who)\b/i.test(
+      normalized,
+    );
+
+  return explicitlyRequestsPeople ? "people" : "posts";
+}
+
 type RedditProfileEnrichmentItem = {
   username: string | null;
   status:
@@ -161,8 +201,20 @@ function createTrackedSearchName(value: string) {
 }
 
 function createTrackedResultDocumentId(post: RedditPost) {
+  const contentType =
+    post.contentType === "comment"
+      ? "comment"
+      : "post";
+
   return encodeURIComponent(
-    String(post.id || post.fullname || post.permalink || post.url || "result"),
+    `${contentType}:${String(
+      post.zernioCommentId ||
+      post.id ||
+      post.fullname ||
+      post.permalink ||
+      post.url ||
+      "result",
+    )}`,
   );
 }
 
@@ -182,7 +234,21 @@ function buildTrackedResultData({
     searchQuery,
     platform: "reddit",
     source: "discover",
-    postId: post.id,
+    contentType:
+      post.contentType === "comment"
+        ? "comment"
+        : "post",
+    postId:
+      post.contentType === "comment"
+        ? post.parentPostId || post.id
+        : post.id,
+    commentId:
+      post.contentType === "comment"
+        ? post.zernioCommentId || post.id
+        : null,
+    parentPostId: post.parentPostId || null,
+    parentPostTitle: post.parentPostTitle || null,
+    parentPostUrl: post.parentPostUrl || null,
     fullname: post.fullname || null,
     personKey: post.author
       ? `reddit:${post.author.toLowerCase()}`
@@ -234,6 +300,30 @@ function buildTrackedResultData({
   };
 }
 
+function sanitizeUserFacingErrorMessage(
+  message: unknown,
+  fallback: string,
+) {
+  if (typeof message !== "string" || !message.trim()) {
+    return fallback;
+  }
+
+  const normalized = message.trim();
+
+  // Never expose internal providers, infrastructure, function names, or deployment details.
+  if (
+    /zernio/i.test(normalized) ||
+    /a\.run\.app/i.test(normalized) ||
+    /cloud run/i.test(normalized) ||
+    /firebase function/i.test(normalized) ||
+    /deploy(?:ed|ing|ment)?/i.test(normalized)
+  ) {
+    return fallback;
+  }
+
+  return normalized;
+}
+
 function getCallableErrorMessage(payload: unknown, fallback: string) {
   if (!payload || typeof payload !== "object") return fallback;
 
@@ -242,7 +332,10 @@ function getCallableErrorMessage(payload: unknown, fallback: string) {
     message?: string;
   };
 
-  return value.error?.message || value.message || fallback;
+  return sanitizeUserFacingErrorMessage(
+    value.error?.message || value.message,
+    fallback,
+  );
 }
 
 async function resolveZernioAccountId(uid: string) {
@@ -294,7 +387,7 @@ async function resolveZernioAccountId(uid: string) {
   }
 
   throw new Error(
-    "No connected Zernio Reddit account was found. Connect Reddit first, then try the search again.",
+    "No connected Reddit account was found. Connect Reddit first, then try the search again.",
   );
 }
 
@@ -308,18 +401,24 @@ function getRedditPostUrl(post: RedditPost) {
   return post.url || "https://www.reddit.com";
 }
 
-function formatRedditDate(createdUtc: number | null) {
+function formatRedditRelativeTime(createdUtc: number | null) {
   if (!createdUtc) return "";
 
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(new Date(createdUtc * 1000));
+  const difference = Math.max(0, Date.now() - createdUtc * 1000);
+  const minutes = Math.floor(difference / 60_000);
+  const hours = Math.floor(difference / 3_600_000);
+  const days = Math.floor(difference / 86_400_000);
+
+  if (minutes < 1) return "Now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (hours < 24) return `${hours}h ago`;
+  if (days < 7) return `${days} ${days === 1 ? "day" : "days"} ago`;
+
+  return `${Math.floor(days / 7)}w ago`;
 }
 
 const suggestedSearches = [
-  "Find Reddit posts where founders are asking how to get customers",
+  "Find Reddit conversations where founders are asking how to get customers",
   "Find people asking for a CRM or outreach tool recommendation",
   "Find freelancers who need help finding clients",
   "Find conversations showing strong buying intent",
@@ -1174,6 +1273,67 @@ async function enrichRedditProfilesInBackground({
 }
 
 
+
+type RelationshipListOption = {
+  id: string;
+  name: string;
+};
+
+function createRelationshipDocumentId(post: RedditPost) {
+  const username = post.author?.replace(/^u\//i, "").trim().toLowerCase();
+
+  if (!username) return null;
+
+  return encodeURIComponent(`reddit:${username}`);
+}
+
+function buildRelationshipProfileData(
+  post: RedditPost,
+  listIds: string[],
+  isNewRelationship: boolean,
+) {
+  const username = post.author?.replace(/^u\//i, "").trim() || "";
+  const displayName =
+    post.authorDisplayName ||
+    post.authorProfile?.displayName ||
+    post.authorProfile?.title ||
+    username;
+  const profileUrl =
+    post.authorProfileUrl ||
+    post.authorProfile?.profileUrl ||
+    `https://www.reddit.com/user/${encodeURIComponent(username)}`;
+  const avatarUrl =
+    getPostAvatarCandidate(post) ||
+    getRedditDefaultAvatar(username);
+
+  return {
+    personKey: `reddit:${username.toLowerCase()}`,
+    platform: "reddit",
+    source: "discover",
+    redditUsername: username,
+    username,
+    personName: displayName,
+    displayName,
+    profileUrl,
+    avatarUrl,
+    authorAvatarUrl: avatarUrl,
+    bio: post.authorProfile?.publicDescription?.trim() || null,
+    totalKarma: Number.isFinite(Number(post.authorProfile?.totalKarma))
+      ? Number(post.authorProfile?.totalKarma)
+      : null,
+    listIds,
+    stage: "New",
+    status: "active",
+    updatedAt: serverTimestamp(),
+    ...(isNewRelationship
+      ? {
+          createdAt: serverTimestamp(),
+          addedAt: serverTimestamp(),
+        }
+      : {}),
+  };
+}
+
 function emitRedditProfileAction(
   action: "add_relationship" | "add_watchlist" | "add_list",
   post: RedditPost,
@@ -1211,7 +1371,137 @@ function RedditProfileHoverCard({
   const [relationshipAdded, setRelationshipAdded] = useState(false);
   const [watching, setWatching] = useState(false);
   const [showLists, setShowLists] = useState(false);
-  const [selectedList, setSelectedList] = useState<string | null>(null);
+  const [lists, setLists] = useState<RelationshipListOption[]>([]);
+  const [selectedListIds, setSelectedListIds] = useState<string[]>([]);
+  const [isLoadingLists, setIsLoadingLists] = useState(false);
+  const [savingListId, setSavingListId] = useState<string | null>(null);
+  const [isSavingRelationship, setIsSavingRelationship] = useState(false);
+  const [isSavingWatchlist, setIsSavingWatchlist] = useState(false);
+  const [showNewListInput, setShowNewListInput] = useState(false);
+  const [newListName, setNewListName] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const relationshipDocumentId = createRelationshipDocumentId(post);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const userId = auth.currentUser?.uid;
+    const resolvedRelationshipDocumentId = relationshipDocumentId;
+
+    if (!userId) {
+      setActionError("You must be signed in to save relationships.");
+      return;
+    }
+
+    if (!resolvedRelationshipDocumentId) {
+      setActionError("This Reddit profile cannot be saved.");
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadRelationshipState(
+      resolvedUserId: string,
+      resolvedDocumentId: string,
+    ) {
+      setIsLoadingLists(true);
+      setActionError(null);
+
+      try {
+        const relationshipRef = doc(
+          db,
+          "users",
+          resolvedUserId,
+          "relationships",
+          resolvedDocumentId,
+        );
+        const watchlistRef = doc(
+          db,
+          "users",
+          resolvedUserId,
+          "relationshipWatchlist",
+          resolvedDocumentId,
+        );
+
+        const [listsSnapshot, relationshipSnapshot, watchlistSnapshot] =
+          await Promise.all([
+            getDocs(
+              collection(
+                db,
+                "users",
+                resolvedUserId,
+                "relationshipLists",
+              ),
+            ),
+            getDoc(relationshipRef),
+            getDoc(watchlistRef),
+          ]);
+
+        if (cancelled) return;
+
+        const loadedLists = listsSnapshot.docs
+          .map((listDocument) => {
+            const data = listDocument.data() as Record<string, unknown>;
+            const name =
+              readStoredString(data.name) ||
+              readStoredString(data.title) ||
+              readStoredString(data.label);
+
+            return name
+              ? {
+                  id: listDocument.id,
+                  name,
+                }
+              : null;
+          })
+          .filter(
+            (
+              list,
+            ): list is RelationshipListOption => Boolean(list),
+          )
+          .sort((first, second) =>
+            first.name.localeCompare(second.name),
+          );
+
+        const relationshipData = relationshipSnapshot.exists()
+          ? relationshipSnapshot.data()
+          : null;
+        const storedListIds = Array.isArray(relationshipData?.listIds)
+          ? relationshipData.listIds.filter(
+              (value): value is string =>
+                typeof value === "string" && Boolean(value.trim()),
+            )
+          : [];
+
+        setLists(loadedLists);
+        setSelectedListIds(storedListIds);
+        setRelationshipAdded(relationshipSnapshot.exists());
+        setWatching(watchlistSnapshot.exists());
+      } catch (error) {
+        if (!cancelled) {
+          setActionError(
+            error instanceof Error
+              ? error.message
+              : "Could not load relationship lists.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingLists(false);
+        }
+      }
+    }
+
+    void loadRelationshipState(
+      userId,
+      resolvedRelationshipDocumentId,
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, relationshipDocumentId]);
 
   if (!open) return null;
 
@@ -1229,24 +1519,359 @@ function RedditProfileHoverCard({
       ? `https://www.reddit.com/user/${encodeURIComponent(post.author)}`
       : "https://www.reddit.com");
 
-  function addToRelationship() {
-    setRelationshipAdded(true);
-    emitRedditProfileAction("add_relationship", post);
+  function openRelationshipListPicker() {
+    if (!relationshipDocumentId) {
+      setActionError("This Reddit profile cannot be saved.");
+      return;
+    }
+
+    setActionError(null);
+    setShowLists((current) => !current);
   }
 
-  function toggleWatchlist() {
-    setWatching((current) => {
-      const next = !current;
-      if (next) emitRedditProfileAction("add_watchlist", post);
-      return next;
-    });
+  async function saveRelationshipToAllRelationships() {
+    const currentUser = auth.currentUser;
+
+    if (
+      !currentUser ||
+      !relationshipDocumentId ||
+      isSavingRelationship
+    ) {
+      if (!currentUser) {
+        setActionError("You must be signed in to save relationships.");
+      }
+      return;
+    }
+
+    setIsSavingRelationship(true);
+    setActionError(null);
+
+    try {
+      const relationshipRef = doc(
+        db,
+        "users",
+        currentUser.uid,
+        "relationships",
+        relationshipDocumentId,
+      );
+      const batch = writeBatch(db);
+
+      batch.set(
+        relationshipRef,
+        buildRelationshipProfileData(
+          post,
+          selectedListIds,
+          !relationshipAdded,
+        ),
+        { merge: true },
+      );
+
+      await batch.commit();
+
+      setRelationshipAdded(true);
+      setShowLists(false);
+      emitRedditProfileAction("add_relationship", post, "All relationships");
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not save this relationship.",
+      );
+    } finally {
+      setIsSavingRelationship(false);
+    }
   }
 
-  function chooseList(listName: string) {
-    setSelectedList(listName);
-    setShowLists(false);
-    emitRedditProfileAction("add_list", post, listName);
+  async function addRelationshipOrOpenListPicker() {
+    if (!relationshipDocumentId) {
+      setActionError("This Reddit profile cannot be saved.");
+      return;
+    }
+
+    if (!relationshipAdded && !isLoadingLists && lists.length === 0) {
+      await saveRelationshipToAllRelationships();
+      return;
+    }
+
+    openRelationshipListPicker();
   }
+
+  async function toggleRelationshipList(list: RelationshipListOption) {
+    const currentUser = auth.currentUser;
+
+    if (!currentUser || !relationshipDocumentId || savingListId) {
+      if (!currentUser) {
+        setActionError("You must be signed in to save relationships.");
+      }
+      return;
+    }
+
+    const wasSelected = selectedListIds.includes(list.id);
+    const nextListIds = wasSelected
+      ? selectedListIds.filter((listId) => listId !== list.id)
+      : [...selectedListIds, list.id];
+
+    setSavingListId(list.id);
+    setActionError(null);
+
+    try {
+      const relationshipRef = doc(
+        db,
+        "users",
+        currentUser.uid,
+        "relationships",
+        relationshipDocumentId,
+      );
+      const memberRef = doc(
+        db,
+        "users",
+        currentUser.uid,
+        "relationshipLists",
+        list.id,
+        "members",
+        relationshipDocumentId,
+      );
+      const batch = writeBatch(db);
+
+      batch.set(
+        relationshipRef,
+        buildRelationshipProfileData(
+          post,
+          nextListIds,
+          !relationshipAdded,
+        ),
+        { merge: true },
+      );
+
+      if (wasSelected) {
+        batch.delete(memberRef);
+      } else {
+        batch.set(
+          memberRef,
+          {
+            relationshipId: relationshipDocumentId,
+            personKey: post.author
+              ? `reddit:${post.author.toLowerCase()}`
+              : null,
+            redditUsername: post.author || null,
+            addedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+
+      await batch.commit();
+
+      setSelectedListIds(nextListIds);
+      setRelationshipAdded(true);
+
+      emitRedditProfileAction(
+        wasSelected ? "add_relationship" : "add_list",
+        post,
+        list.name,
+      );
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not update this relationship.",
+      );
+    } finally {
+      setSavingListId(null);
+    }
+  }
+
+  async function createNewRelationshipList() {
+    const currentUser = auth.currentUser;
+    const cleanedName = newListName.trim();
+
+    if (
+      !currentUser ||
+      !relationshipDocumentId ||
+      !cleanedName ||
+      savingListId
+    ) {
+      if (!currentUser) {
+        setActionError("You must be signed in to create a list.");
+      }
+      return;
+    }
+
+    const duplicate = lists.find(
+      (list) =>
+        list.name.toLowerCase() === cleanedName.toLowerCase(),
+    );
+
+    if (duplicate) {
+      setNewListName("");
+      setShowNewListInput(false);
+
+      if (!selectedListIds.includes(duplicate.id)) {
+        await toggleRelationshipList(duplicate);
+      }
+
+      return;
+    }
+
+    const newListRef = doc(
+      collection(
+        db,
+        "users",
+        currentUser.uid,
+        "relationshipLists",
+      ),
+    );
+    const nextListIds = [...selectedListIds, newListRef.id];
+
+    setSavingListId(newListRef.id);
+    setActionError(null);
+
+    try {
+      const relationshipRef = doc(
+        db,
+        "users",
+        currentUser.uid,
+        "relationships",
+        relationshipDocumentId,
+      );
+      const memberRef = doc(
+        newListRef,
+        "members",
+        relationshipDocumentId,
+      );
+      const batch = writeBatch(db);
+
+      batch.set(newListRef, {
+        name: cleanedName,
+        normalizedName: cleanedName.toLowerCase(),
+        type: "relationship",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      batch.set(
+        relationshipRef,
+        buildRelationshipProfileData(
+          post,
+          nextListIds,
+          !relationshipAdded,
+        ),
+        { merge: true },
+      );
+
+      batch.set(memberRef, {
+        relationshipId: relationshipDocumentId,
+        personKey: post.author
+          ? `reddit:${post.author.toLowerCase()}`
+          : null,
+        redditUsername: post.author || null,
+        addedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await batch.commit();
+
+      setLists((current) =>
+        [...current, { id: newListRef.id, name: cleanedName }].sort(
+          (first, second) =>
+            first.name.localeCompare(second.name),
+        ),
+      );
+      setSelectedListIds(nextListIds);
+      setRelationshipAdded(true);
+      setNewListName("");
+      setShowNewListInput(false);
+
+      emitRedditProfileAction("add_list", post, cleanedName);
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not create this list.",
+      );
+    } finally {
+      setSavingListId(null);
+    }
+  }
+
+  async function toggleWatchlist() {
+    const currentUser = auth.currentUser;
+
+    if (
+      !currentUser ||
+      !relationshipDocumentId ||
+      isSavingWatchlist
+    ) {
+      if (!currentUser) {
+        setActionError("You must be signed in to use the watchlist.");
+      }
+      return;
+    }
+
+    const nextWatching = !watching;
+    const watchlistRef = doc(
+      db,
+      "users",
+      currentUser.uid,
+      "relationshipWatchlist",
+      relationshipDocumentId,
+    );
+    const batch = writeBatch(db);
+
+    setIsSavingWatchlist(true);
+    setActionError(null);
+
+    try {
+      if (nextWatching) {
+        batch.set(
+          watchlistRef,
+          {
+            relationshipId: relationshipDocumentId,
+            personKey: post.author
+              ? `reddit:${post.author.toLowerCase()}`
+              : null,
+            platform: "reddit",
+            redditUsername: post.author || null,
+            displayName:
+              post.authorDisplayName ||
+              post.authorProfile?.displayName ||
+              post.author ||
+              null,
+            profileUrl,
+            avatarUrl:
+              getPostAvatarCandidate(post) ||
+              getRedditDefaultAvatar(post.author || "reddit"),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+      } else {
+        batch.delete(watchlistRef);
+      }
+
+      await batch.commit();
+
+      setWatching(nextWatching);
+
+      if (nextWatching) {
+        emitRedditProfileAction("add_watchlist", post);
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not update the watchlist.",
+      );
+    } finally {
+      setIsSavingWatchlist(false);
+    }
+  }
+
+  const selectedListNames = lists
+    .filter((list) => selectedListIds.includes(list.id))
+    .map((list) => list.name);
 
   return (
     <div
@@ -1254,7 +1879,7 @@ function RedditProfileHoverCard({
       aria-label={`${username} profile actions`}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
-      className="absolute left-[-8px] top-[27px] z-[70] w-[318px] rounded-[12px] border border-black/[0.08] bg-white p-[14px] shadow-[0_18px_45px_rgba(0,0,0,0.14),0_3px_12px_rgba(0,0,0,0.07)]"
+      className="absolute left-[-8px] top-[27px] z-[70] w-[318px] overflow-visible rounded-[12px] border border-black/[0.08] bg-white p-[14px] shadow-[0_18px_45px_rgba(0,0,0,0.14),0_3px_12px_rgba(0,0,0,0.07)]"
     >
       <div className="flex items-start gap-[10px]">
         <RedditAuthorAvatar post={post} size={42} />
@@ -1297,33 +1922,58 @@ function RedditProfileHoverCard({
       <div className="mt-[13px] flex flex-wrap items-center gap-[6px]">
         <button
           type="button"
-          onClick={addToRelationship}
+          onClick={() => void addRelationshipOrOpenListPicker()}
+          disabled={isLoadingLists || isSavingRelationship}
           className={cn(
-            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors",
+            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-70",
             relationshipAdded
               ? "border-[#d8eadf] bg-[#edf8f1] text-[#37704b]"
-              : "border-[#dddddd] bg-white text-[#414141] hover:bg-[#f7f7f7]",
+              : showLists
+                ? "border-[#d9d3fb] bg-[#f5f2ff] text-[#6651a6]"
+                : "border-[#dddddd] bg-white text-[#414141] hover:bg-[#f7f7f7]",
           )}
         >
-          {relationshipAdded ? (
+          {isSavingRelationship ? (
+            <LoaderCircle
+              className="h-[14px] w-[14px] animate-spin"
+              strokeWidth={1.8}
+            />
+          ) : relationshipAdded ? (
             <Check className="h-[14px] w-[14px]" strokeWidth={2} />
           ) : (
             <UserPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
           )}
-          {relationshipAdded ? "Added" : "Add relationship"}
+          {isSavingRelationship
+            ? "Saving…"
+            : relationshipAdded
+              ? "Added"
+              : "Add relationship"}
+          <ChevronRight
+            className={cn(
+              "h-[12px] w-[12px] transition-transform",
+              showLists && "rotate-90",
+            )}
+            strokeWidth={1.8}
+          />
         </button>
 
         <button
           type="button"
-          onClick={toggleWatchlist}
+          onClick={() => void toggleWatchlist()}
+          disabled={isSavingWatchlist}
           className={cn(
-            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors",
+            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-70",
             watching
               ? "border-[#ddd8fa] bg-[#f3f0ff] text-[#6952ad]"
               : "border-[#dddddd] bg-white text-[#414141] hover:bg-[#f7f7f7]",
           )}
         >
-          {watching ? (
+          {isSavingWatchlist ? (
+            <LoaderCircle
+              className="h-[14px] w-[14px] animate-spin"
+              strokeWidth={1.8}
+            />
+          ) : watching ? (
             <Check className="h-[14px] w-[14px]" strokeWidth={2} />
           ) : (
             <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
@@ -1331,45 +1981,150 @@ function RedditProfileHoverCard({
           {watching ? "Watching" : "Watchlist"}
         </button>
 
-        <button
-          type="button"
-          onClick={() => setShowLists((current) => !current)}
-          className="inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border border-[#dddddd] bg-white px-[9px] text-[12px] font-medium text-[#414141] transition-colors hover:bg-[#f7f7f7]"
-        >
-          {selectedList ? (
-            <Check className="h-[14px] w-[14px]" strokeWidth={2} />
-          ) : (
-            <ListPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-          )}
-          <span className="max-w-[92px] truncate">
-            {selectedList || "Add to list"}
-          </span>
-        </button>
-      </div>
-
-      {showLists ? (
-        <div className="mt-[7px] rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-[4px]">
-          {["Potential", "Warm leads", "Research later"].map((listName) => (
-            <button
-              key={listName}
-              type="button"
-              onClick={() => chooseList(listName)}
-              className="flex h-[29px] w-full items-center justify-between rounded-[5px] px-[8px] text-left text-[12px] text-[#484848] hover:bg-white"
-            >
-              <span>{listName}</span>
-              {selectedList === listName ? (
-                <Check className="h-[13px] w-[13px] text-[#6651a6]" strokeWidth={2} />
-              ) : null}
-            </button>
-          ))}
+        {relationshipAdded ? (
           <button
             type="button"
-            onClick={() => chooseList("New list")}
-            className="flex h-[29px] w-full items-center gap-[6px] rounded-[5px] px-[8px] text-left text-[12px] font-medium text-[#555555] hover:bg-white"
+            onClick={openRelationshipListPicker}
+            className="inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border border-[#dddddd] bg-white px-[9px] text-[12px] font-medium text-[#414141] transition-colors hover:bg-[#f7f7f7]"
           >
-            <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
-            Create new list
+            <ListPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            <span className="max-w-[108px] truncate">
+              {selectedListNames.length === 0
+                ? "Add to list"
+                : selectedListNames.length === 1
+                  ? selectedListNames[0]
+                  : `${selectedListNames.length} lists`}
+            </span>
           </button>
+        ) : null}
+      </div>
+
+      {actionError ? (
+        <p className="mt-[8px] rounded-[6px] bg-red-50 px-[8px] py-[6px] text-[11px] leading-[16px] text-red-700">
+          {actionError}
+        </p>
+      ) : null}
+
+      {showLists ? (
+        <div className="mt-[8px] w-full rounded-[9px] border border-black/[0.09] bg-white p-[5px] shadow-[0_8px_22px_rgba(0,0,0,0.09)]">
+          <div className="flex h-[31px] items-center justify-between px-[7px]">
+            <span className="text-[12px] font-semibold text-[#3f3f3f]">
+              Add to list
+            </span>
+            {relationshipAdded ? (
+              <span className="text-[10px] text-[#999999]">
+                {selectedListIds.length} selected
+              </span>
+            ) : (
+              <span className="text-[10px] text-[#999999]">
+                Choose a list
+              </span>
+            )}
+          </div>
+
+          <div className="max-h-[188px] overflow-y-auto">
+            {isLoadingLists ? (
+              <div className="flex h-[64px] items-center justify-center text-[#8b8b8b]">
+                <LoaderCircle
+                  className="h-[15px] w-[15px] animate-spin"
+                  strokeWidth={1.8}
+                />
+              </div>
+            ) : lists.length ? (
+              lists.map((list) => {
+                const selected = selectedListIds.includes(list.id);
+                const saving = savingListId === list.id;
+
+                return (
+                  <button
+                    key={list.id}
+                    type="button"
+                    disabled={Boolean(savingListId)}
+                    onClick={() => void toggleRelationshipList(list)}
+                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[7px] text-left text-[12px] text-[#484848] transition-colors hover:bg-[#f5f5f5] disabled:cursor-default disabled:opacity-70"
+                  >
+                    <span
+                      className={cn(
+                        "flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[3px] border",
+                        selected
+                          ? "border-[#8172f4] bg-[#8172f4] text-white"
+                          : "border-[#d5d5d5] bg-white",
+                      )}
+                    >
+                      {saving ? (
+                        <LoaderCircle
+                          className="h-[10px] w-[10px] animate-spin"
+                          strokeWidth={2}
+                        />
+                      ) : selected ? (
+                        <Check
+                          className="h-[10px] w-[10px]"
+                          strokeWidth={2.4}
+                        />
+                      ) : null}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {list.name}
+                    </span>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="px-[8px] py-[12px] text-[11px] leading-[16px] text-[#8b8b8b]">
+                This person is saved in All relationships. Create a list to organize them further.
+              </div>
+            )}
+          </div>
+
+          <div className="mt-[4px] border-t border-[#eeeeee] pt-[4px]">
+            {showNewListInput ? (
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void createNewRelationshipList();
+                }}
+                className="flex items-center gap-[5px] px-[3px] py-[2px]"
+              >
+                <input
+                  autoFocus
+                  value={newListName}
+                  onChange={(event) => setNewListName(event.target.value)}
+                  placeholder="List name"
+                  className="h-[29px] min-w-0 flex-1 rounded-[6px] border border-[#dddddd] bg-white px-[7px] text-[12px] text-[#383838] outline-none focus:border-[#9b8ff4]"
+                />
+                <button
+                  type="submit"
+                  disabled={!newListName.trim() || Boolean(savingListId)}
+                  className="flex h-[29px] w-[29px] shrink-0 items-center justify-center rounded-[6px] bg-[#8172f4] text-white disabled:cursor-default disabled:bg-[#d8d3f7]"
+                  aria-label="Create relationship list"
+                >
+                  {savingListId ? (
+                    <LoaderCircle
+                      className="h-[13px] w-[13px] animate-spin"
+                      strokeWidth={1.8}
+                    />
+                  ) : (
+                    <Check
+                      className="h-[13px] w-[13px]"
+                      strokeWidth={2}
+                    />
+                  )}
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setNewListName("");
+                  setShowNewListInput(true);
+                }}
+                className="flex h-[31px] w-full items-center gap-[7px] rounded-[6px] px-[7px] text-left text-[12px] font-medium text-[#4f4f4f] hover:bg-[#f5f5f5]"
+              >
+                <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
+                Create new list
+              </button>
+            )}
+          </div>
         </div>
       ) : null}
 
@@ -1408,14 +2163,22 @@ function renderInlineRedditMarkdown(value: string) {
 function StreamingText({
   text,
   startDelay = 0,
+  animate = true,
 }: {
   text: string;
   startDelay?: number;
+  animate?: boolean;
 }) {
-  const [visibleText, setVisibleText] = useState("");
-  const [isTyping, setIsTyping] = useState(true);
+  const [visibleText, setVisibleText] = useState(animate ? "" : text);
+  const [isTyping, setIsTyping] = useState(animate && Boolean(text));
 
   useEffect(() => {
+    if (!animate) {
+      setVisibleText(text);
+      setIsTyping(false);
+      return;
+    }
+
     setVisibleText("");
     setIsTyping(true);
 
@@ -1445,7 +2208,7 @@ function StreamingText({
       window.clearTimeout(timeoutId);
       if (intervalId) window.clearInterval(intervalId);
     };
-  }, [startDelay, text]);
+  }, [animate, startDelay, text]);
 
   const lines = visibleText.split("\n");
 
@@ -1498,14 +2261,37 @@ function StreamingText({
   );
 }
 
+function RedditContentTypeBadge({
+  contentType,
+}: {
+  contentType: "post" | "comment";
+}) {
+  const isComment = contentType === "comment";
+
+  return (
+    <span
+      className={cn(
+        "mx-[5px] inline-flex h-[19px] translate-y-[-1px] items-center rounded-[5px] border-[0.5px] px-[6px] text-[10.5px] font-[600] leading-none",
+        isComment
+          ? "border-[#cfe6d2] bg-[#eef8ef] text-[#2f6f3a]"
+          : "border-[#d5e3f1] bg-[#f1f7fd] text-[#3e6590]",
+      )}
+    >
+      {isComment ? "Comment" : "Post"}
+    </span>
+  );
+}
+
 function RedditTimelinePost({
   post,
   index,
+  animate = true,
 }: {
   post: RedditPost;
   index: number;
+  animate?: boolean;
 }) {
-  const [isVisible, setIsVisible] = useState(index === 0);
+  const [isVisible, setIsVisible] = useState(!animate || index === 0);
   const [isProfileCardOpen, setIsProfileCardOpen] = useState(false);
   const profileCloseTimerRef = useRef<number | null>(null);
 
@@ -1529,17 +2315,19 @@ function RedditTimelinePost({
   }
 
   useEffect(() => {
-    if (index === 0) {
+    if (!animate || index === 0) {
       setIsVisible(true);
       return;
     }
+
+    setIsVisible(false);
 
     const timeoutId = window.setTimeout(() => {
       setIsVisible(true);
     }, index * 260);
 
     return () => window.clearTimeout(timeoutId);
-  }, [index, post.id]);
+  }, [animate, index, post.id]);
 
   useEffect(() => {
     return () => {
@@ -1553,7 +2341,17 @@ function RedditTimelinePost({
 
   const author = post.author ? `u/${post.author}` : "Reddit user";
   const subreddit = `r/${post.subreddit || "reddit"}`;
-  const body = post.selftext?.trim() || "This post does not include any additional text.";
+  const isComment = post.contentType === "comment";
+  const contentType = isComment ? "comment" : "post";
+  const discussionTitle =
+    post.parentPostTitle ||
+    post.title ||
+    "Untitled Reddit discussion";
+  const body =
+    post.selftext?.trim() ||
+    (isComment
+      ? "This comment does not include any additional text."
+      : "This post does not include any additional text.");
 
   return (
     <article className="mx-[6px] mb-[22px] grid grid-cols-[24px_minmax(0,1fr)] gap-[6px] last:mb-0">
@@ -1590,36 +2388,45 @@ function RedditTimelinePost({
               className="rounded-[3px] font-semibold text-[#1f1f1f] outline-none hover:underline focus-visible:ring-2 focus-visible:ring-[#9a8cff]/40"
             >
               {author}
-            </button>{" "}
-            <span>posted</span>{" "}
+            </button>
+
+            <RedditContentTypeBadge contentType={contentType} />
+
+            <span>{isComment ? "commented on" : "posted"}</span>{" "}
             <a
               href={getRedditPostUrl(post)}
               target="_blank"
               rel="noreferrer"
               className="font-medium text-[#282828] hover:text-[#111111] hover:underline"
             >
-              {post.title || "Untitled Reddit post"}
+              {discussionTitle}
             </a>{" "}
             <span className="text-[14px] text-[#8a8a8a]">
               in {subreddit}
-              {post.createdUtc ? ` · ${formatRedditDate(post.createdUtc)}` : ""}
+              {post.createdUtc
+                ? ` · ${formatRedditRelativeTime(post.createdUtc)}`
+                : ""}
             </span>
           </p>
 
-          <a
-            href={getRedditPostUrl(post)}
-            target="_blank"
-            rel="noreferrer"
-            aria-label="Open Reddit post"
-            className="mt-[1px] flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[#8a8a8a] opacity-0 transition-opacity hover:bg-black/[0.045] hover:text-[#303030] group-hover:opacity-100"
-          >
-            <ExternalLink className="h-[14px] w-[14px]" strokeWidth={1.7} />
-          </a>
+          <div className="flex shrink-0 items-center gap-[9px] pt-[1px]">
+            <RelevanceScoreLines score={post.relevanceScore} />
+
+            <a
+              href={getRedditPostUrl(post)}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={isComment ? "Open Reddit comment" : "Open Reddit post"}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[#8a8a8a] opacity-0 transition-opacity hover:bg-black/[0.045] hover:text-[#303030] group-hover:opacity-100"
+            >
+              <ExternalLink className="h-[14px] w-[14px]" strokeWidth={1.7} />
+            </a>
+          </div>
         </div>
 
         <div className="min-w-0 pb-[13px]">
           <div className="select-text text-[15px] font-normal leading-[24px] tracking-[0em] text-[#303030]">
-            <StreamingText text={body} startDelay={120} />
+            <StreamingText text={body} startDelay={120} animate={animate} />
           </div>
         </div>
 
@@ -1627,12 +2434,437 @@ function RedditTimelinePost({
           <span>↑ {post.score}</span>
           <span className="flex items-center gap-1">
             <MessageSquareText className="h-[13px] w-[13px]" strokeWidth={1.7} />
-            {post.numComments} {post.numComments === 1 ? "comment" : "comments"}
+            {post.numComments}{" "}
+            {isComment
+              ? post.numComments === 1
+                ? "reply"
+                : "replies"
+              : post.numComments === 1
+                ? "comment"
+                : "comments"}
           </span>
           <span className="text-[#a5a5a5]">Reddit</span>
         </div>
       </div>
     </article>
+  );
+}
+
+
+type RedditAuthorResultGroup = {
+  id: string;
+  authorLabel: string;
+  results: RedditPost[];
+};
+
+function groupRedditResultsByAuthor(
+  results: RedditPost[],
+): RedditAuthorResultGroup[] {
+  const groups = new Map<string, RedditAuthorResultGroup>();
+  const orderedGroups: RedditAuthorResultGroup[] = [];
+
+  results.forEach((result, index) => {
+    const normalizedAuthor = result.author
+      ?.replace(/^u\//i, "")
+      .trim()
+      .toLowerCase();
+    const groupId = normalizedAuthor
+      ? `author:${normalizedAuthor}`
+      : `result:${result.contentType || "post"}:${result.id}:${index}`;
+
+    let group = groups.get(groupId);
+
+    if (!group) {
+      group = {
+        id: groupId,
+        authorLabel: result.author
+          ? `u/${result.author.replace(/^u\//i, "")}`
+          : "Reddit user",
+        results: [],
+      };
+
+      groups.set(groupId, group);
+      orderedGroups.push(group);
+    }
+
+    group.results.push(result);
+  });
+
+  return orderedGroups;
+}
+
+function RedditAuthorResultGroup({
+  group,
+  index,
+  animate = true,
+}: {
+  group: RedditAuthorResultGroup;
+  index: number;
+  animate?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const hiddenResultCount = Math.max(0, group.results.length - 1);
+  const visibleResults = expanded
+    ? group.results
+    : group.results.slice(0, 1);
+
+  return (
+    <section>
+      {visibleResults.map((post, resultIndex) => (
+        <RedditTimelinePost
+          key={`${group.id}:${post.contentType || "post"}:${post.id}:${post.subreddit || "reddit"}:${resultIndex}`}
+          post={post}
+          index={index + resultIndex}
+          animate={animate}
+        />
+      ))}
+
+      {hiddenResultCount > 0 ? (
+        <div className="-mt-[12px] mb-[20px] ml-[36px]">
+          <button
+            type="button"
+            onClick={() => setExpanded((current) => !current)}
+            className="inline-flex h-[30px] items-center gap-[6px] rounded-[7px] border border-[#e1e1e1] bg-white px-[9px] text-[12px] font-[500] text-[#5f6165] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:bg-[#f7f7f7] hover:text-[#303236]"
+          >
+            <ChevronRight
+              className={cn(
+                "h-[13px] w-[13px] transition-transform",
+                expanded && "rotate-90",
+              )}
+              strokeWidth={1.8}
+            />
+            {expanded
+              ? `Hide additional results from ${group.authorLabel}`
+              : `Show ${hiddenResultCount} more ${
+                  hiddenResultCount === 1 ? "result" : "results"
+                } from ${group.authorLabel}`}
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function getStrongestAuthorResult(results: RedditPost[]) {
+  return [...results].sort((first, second) => {
+    const relevanceDifference =
+      Number(second.relevanceScore || 0) -
+      Number(first.relevanceScore || 0);
+
+    if (relevanceDifference !== 0) return relevanceDifference;
+
+    const dateDifference =
+      Number(second.createdUtc || 0) -
+      Number(first.createdUtc || 0);
+
+    if (dateDifference !== 0) return dateDifference;
+
+    return Number(second.score || 0) - Number(first.score || 0);
+  })[0];
+}
+
+function RelevanceScoreLines({
+  score,
+}: {
+  score?: number | null;
+}) {
+  const numericScore = Number(score);
+
+  if (!Number.isFinite(numericScore)) return null;
+
+  const normalizedScore = Math.max(0, Math.min(100, Math.round(numericScore)));
+  const activeLineCount = normalizedScore > 0
+    ? Math.max(1, Math.ceil(normalizedScore / 10))
+    : 0;
+
+  return (
+    <div
+      className="inline-flex items-center gap-[7px]"
+      aria-label={`Relevance score ${normalizedScore} percent`}
+      title={`Relevance score: ${normalizedScore}%`}
+    >
+      <div className="flex items-center gap-[2px]" aria-hidden="true">
+        {Array.from({ length: 10 }).map((_, lineIndex) => (
+          <span
+            key={lineIndex}
+            className={cn(
+              "h-[12px] w-[2px] rounded-full",
+              lineIndex < activeLineCount
+                ? "bg-[#67C467]"
+                : "bg-[#67C467]/20",
+            )}
+          />
+        ))}
+      </div>
+
+      <span className="text-[11px] font-[500] tabular-nums text-[#6f7377]">
+        {normalizedScore}%
+      </span>
+    </div>
+  );
+}
+
+function RedditPersonResultCard({
+  group,
+  index,
+  animate = true,
+}: {
+  group: RedditAuthorResultGroup;
+  index: number;
+  animate?: boolean;
+}) {
+  const post = getStrongestAuthorResult(group.results);
+  const [isVisible, setIsVisible] = useState(!animate || index === 0);
+  const [isProfileCardOpen, setIsProfileCardOpen] = useState(false);
+  const profileCloseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!animate || index === 0) {
+      setIsVisible(true);
+      return;
+    }
+
+    setIsVisible(false);
+
+    const timeoutId = window.setTimeout(() => {
+      setIsVisible(true);
+    }, index * 180);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [animate, index, group.id]);
+
+  useEffect(() => {
+    return () => {
+      if (profileCloseTimerRef.current) {
+        window.clearTimeout(profileCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  if (!post || !isVisible) return null;
+
+  function openProfileCard() {
+    if (profileCloseTimerRef.current) {
+      window.clearTimeout(profileCloseTimerRef.current);
+      profileCloseTimerRef.current = null;
+    }
+
+    setIsProfileCardOpen(true);
+  }
+
+  function closeProfileCardSoon() {
+    if (profileCloseTimerRef.current) {
+      window.clearTimeout(profileCloseTimerRef.current);
+    }
+
+    profileCloseTimerRef.current = window.setTimeout(() => {
+      setIsProfileCardOpen(false);
+      profileCloseTimerRef.current = null;
+    }, 150);
+  }
+
+  const normalizedUsername = post.author?.replace(/^u\//i, "").trim() || "";
+  const username = normalizedUsername ? `u/${normalizedUsername}` : "Reddit user";
+  const displayName =
+    post.authorDisplayName ||
+    post.authorProfile?.displayName ||
+    post.authorProfile?.title ||
+    null;
+  const description = post.authorProfile?.publicDescription?.trim() || null;
+  const profileUrl =
+    post.authorProfileUrl ||
+    post.authorProfile?.profileUrl ||
+    (normalizedUsername
+      ? `https://www.reddit.com/user/${encodeURIComponent(normalizedUsername)}`
+      : "https://www.reddit.com");
+  const isComment = post.contentType === "comment";
+  const evidenceTitle =
+    post.parentPostTitle ||
+    post.title ||
+    "Reddit conversation";
+  const evidenceText =
+    post.selftext?.trim() ||
+    (isComment
+      ? "This comment does not include any additional text."
+      : "This post does not include any additional text.");
+  const evidenceLabel = isComment ? "Matching comment" : "Matching post";
+  const matchCount = group.results.length;
+  const relevanceReason = post.relevanceReason?.trim() || null;
+
+  return (
+    <article className="mx-[6px] mb-[14px] rounded-[14px] p-[15px]">
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex min-w-0 items-start gap-[11px]">
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              aria-label={`Open ${username} profile actions`}
+              onMouseEnter={openProfileCard}
+              onMouseLeave={closeProfileCardSoon}
+              onFocus={openProfileCard}
+              onBlur={closeProfileCardSoon}
+              className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[#9a8cff]/50"
+            >
+              <RedditAuthorAvatar post={post} size={42} />
+            </button>
+
+            <RedditProfileHoverCard
+              post={post}
+              open={isProfileCardOpen}
+              onEnter={openProfileCard}
+              onLeave={closeProfileCardSoon}
+            />
+          </div>
+
+          <div className="min-w-0 pt-[1px]">
+            <button
+              type="button"
+              onMouseEnter={openProfileCard}
+              onMouseLeave={closeProfileCardSoon}
+              onFocus={openProfileCard}
+              onBlur={closeProfileCardSoon}
+              className="block max-w-full truncate rounded-[3px] text-left text-[15px] font-semibold leading-[20px] text-[#202124] outline-none hover:underline focus-visible:ring-2 focus-visible:ring-[#9a8cff]/40"
+            >
+              {username}
+            </button>
+
+            {displayName && displayName !== username ? (
+              <div className="mt-[1px] truncate text-[12px] leading-[17px] text-[#777777]">
+                {displayName}
+              </div>
+            ) : null}
+
+            <div className="mt-[3px] flex flex-wrap items-center gap-x-[7px] text-[11px] leading-[16px] text-[#999999]">
+              <span>Reddit profile</span>
+              <span>·</span>
+              <span>
+                {matchCount} matching {matchCount === 1 ? "conversation" : "conversations"}
+              </span>
+              {Number.isFinite(Number(post.authorProfile?.totalKarma)) ? (
+                <>
+                  <span>·</span>
+                  <span>{Number(post.authorProfile?.totalKarma).toLocaleString()} karma</span>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-[10px]">
+          <RelevanceScoreLines score={post.relevanceScore} />
+
+          <a
+            href={profileUrl}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={`Open ${username} on Reddit`}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#303030]"
+          >
+            <ExternalLink className="h-[14px] w-[14px]" strokeWidth={1.7} />
+          </a>
+        </div>
+      </div>
+
+      {description ? (
+        <p className="mt-[11px] line-clamp-2 text-[12px] leading-[18px] text-[#5f6165]">
+          {description}
+        </p>
+      ) : null}
+
+      {relevanceReason ? (
+        <div className="mt-[12px] rounded-[9px] bg-[#f6f6f6] px-[11px] py-[9px] text-[12px] leading-[18px] text-[#505257]">
+          <span className="font-semibold text-[#303236]">Why this person matched: </span>
+          {relevanceReason}
+        </div>
+      ) : null}
+
+      <div className="mt-[12px] rounded-[10px] bg-[#fcfcfc] px-[12px] py-[10px]">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[10.5px] font-semibold uppercase tracking-[0.045em] text-[#969696]">
+            {evidenceLabel}
+          </span>
+          <span className="text-[11px] text-[#9a9a9a]">
+            r/{post.subreddit || "reddit"}
+            {post.createdUtc ? ` · ${formatRedditRelativeTime(post.createdUtc)}` : ""}
+          </span>
+        </div>
+
+        <a
+          href={getRedditPostUrl(post)}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-[5px] block text-[13px] font-semibold leading-[18px] text-[#2c2d30] hover:underline"
+        >
+          {evidenceTitle}
+        </a>
+
+        <p className="mt-[5px] line-clamp-3 text-[12px] leading-[18px] text-[#66686c]">
+          {evidenceText}
+        </p>
+      </div>
+    </article>
+  );
+}
+
+function SavedSearchSkeleton() {
+  const bodyLineWidths = [
+    ["w-[92%]", "w-[84%]", "w-[76%]"],
+    ["w-[88%]", "w-[95%]", "w-[64%]"],
+    ["w-[94%]", "w-[81%]", "w-[70%]"],
+    ["w-[86%]", "w-[91%]", "w-[58%]"],
+  ];
+
+  return (
+    <div
+      role="status"
+      aria-label="Loading saved Discover search"
+      className="animate-pulse"
+    >
+      <span className="sr-only">Loading saved search</span>
+
+      <div className="ml-auto h-[38px] w-[64%] max-w-[470px] rounded-[12px] bg-[#e9e9e9]" />
+
+      <div className="mt-[24px] px-[6px]">
+        <div className="h-[12px] w-[92px] rounded-full bg-[#e5e5e5]" />
+      </div>
+
+      <div className="mt-[24px] space-y-[30px]">
+        {bodyLineWidths.map((lineWidths, index) => (
+          <div
+            key={index}
+            className="mx-[6px] grid grid-cols-[24px_minmax(0,1fr)] gap-[6px]"
+          >
+            <div className="mt-[2px] h-[18px] w-[18px] rounded-full bg-[#dedede]" />
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-[7px]">
+                <div className="h-[12px] w-[116px] rounded-full bg-[#dfdfdf]" />
+                <div className="h-[18px] w-[38px] rounded-[5px] bg-[#e8e8e8]" />
+                <div className="h-[12px] w-[48%] rounded-full bg-[#e4e4e4]" />
+              </div>
+
+              <div className="mt-[19px] space-y-[10px]">
+                {lineWidths.map((widthClass, lineIndex) => (
+                  <div
+                    key={lineIndex}
+                    className={cn(
+                      "h-[11px] rounded-full bg-[#e7e7e7]",
+                      widthClass,
+                    )}
+                  />
+                ))}
+              </div>
+
+              <div className="mt-[18px] flex items-center gap-[14px]">
+                <div className="h-[9px] w-[28px] rounded-full bg-[#e9e9e9]" />
+                <div className="h-[9px] w-[68px] rounded-full bg-[#e9e9e9]" />
+                <div className="h-[9px] w-[38px] rounded-full bg-[#ececec]" />
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -1790,10 +3022,16 @@ function AttentionMiniCard({
 }
 
 export default function DiscoverPage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const savedSearchIdFromUrl = searchParams.get("searchId")?.trim() || "";
+
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<string[]>([]);
   const [posts, setPosts] = useState<RedditPost[]>([]);
   const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingSavedSearch, setIsLoadingSavedSearch] = useState(false);
+  const [animateCurrentResults, setAnimateCurrentResults] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [currentSearchId, setCurrentSearchId] = useState<string | null>(null);
   const [currentSearchQuery, setCurrentSearchQuery] = useState("");
@@ -1807,9 +3045,179 @@ export default function DiscoverPage() {
   const [attentionError, setAttentionError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const activeSearchIdRef = useRef(0);
+  const loadedSavedSearchIdRef = useRef<string | null>(null);
 
-  const canSubmit = query.trim().length > 0 && !isSearching;
-  const isChatEmpty = messages.length === 0;
+  const canSubmit =
+    query.trim().length > 0 &&
+    !isSearching &&
+    !isLoadingSavedSearch;
+  const isChatEmpty =
+    messages.length === 0 &&
+    posts.length === 0 &&
+    !savedSearchIdFromUrl &&
+    !isLoadingSavedSearch;
+  const groupedPosts = groupRedditResultsByAuthor(posts);
+  const currentResultView = inferDiscoverResultView(
+    currentSearchQuery || messages[messages.length - 1] || "",
+  );
+  const visibleResultCount =
+    currentResultView === "people"
+      ? groupedPosts.length
+      : posts.length;
+
+  function replaceDiscoverSearchId(searchId: string | null) {
+    if (typeof window === "undefined") return;
+
+    const params = new URLSearchParams(window.location.search);
+
+    if (searchId) {
+      params.set("searchId", searchId);
+    } else {
+      params.delete("searchId");
+    }
+
+    params.delete("newSearch");
+
+    const queryString = params.toString();
+    const href = queryString
+      ? `${window.location.pathname}?${queryString}`
+      : window.location.pathname;
+
+    router.replace(href, { scroll: false });
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSavedSearch(uid: string, searchId: string) {
+      if (loadedSavedSearchIdRef.current === searchId) return;
+
+      const loadId = activeSearchIdRef.current + 1;
+      activeSearchIdRef.current = loadId;
+      loadedSavedSearchIdRef.current = searchId;
+
+      setIsLoadingSavedSearch(true);
+      setIsSearching(false);
+      setAnimateCurrentResults(false);
+      setSearchError(null);
+      setTrackSearchError(null);
+
+      // Keep the currently visible saved search on screen while the next one
+      // loads. Clearing these here makes Discover briefly render its empty
+      // home state between saved searches.
+
+      try {
+        const searchRef = doc(
+          db,
+          "users",
+          uid,
+          "redditSearches",
+          searchId,
+        );
+
+        const [searchSnapshot, resultSnapshot, trackedSnapshot] =
+          await Promise.all([
+            getDoc(searchRef),
+            getDocs(collection(searchRef, "posts")),
+            getDoc(
+              doc(db, "users", uid, "trackedSearches", searchId),
+            ),
+          ]);
+
+        if (cancelled || activeSearchIdRef.current !== loadId) return;
+
+        if (!searchSnapshot.exists()) {
+          throw new Error("This saved Discover search no longer exists.");
+        }
+
+        const searchData = searchSnapshot.data();
+        const savedQuery =
+          typeof searchData.query === "string"
+            ? searchData.query.trim()
+            : "";
+
+        const savedPosts = resultSnapshot.docs
+          .map((resultDocument) => ({
+            id: resultDocument.id,
+            ...(resultDocument.data() as Omit<RedditPost, "id">),
+          }))
+          .filter((post) => Boolean(post.id))
+          .sort((first, second) => {
+            const relevanceDifference =
+              Number(second.relevanceScore || 0) -
+              Number(first.relevanceScore || 0);
+
+            if (relevanceDifference !== 0) {
+              return relevanceDifference;
+            }
+
+            const queryDifference =
+              (second.matchedQueries?.length || 0) -
+              (first.matchedQueries?.length || 0);
+
+            if (queryDifference !== 0) {
+              return queryDifference;
+            }
+
+            const scoreDifference =
+              Number(second.score || 0) - Number(first.score || 0);
+
+            if (scoreDifference !== 0) {
+              return scoreDifference;
+            }
+
+            return Number(second.createdUtc || 0) - Number(first.createdUtc || 0);
+          });
+
+        setQuery("");
+        setMessages(savedQuery ? [savedQuery] : []);
+        setPosts(savedPosts);
+        setCurrentSearchId(searchId);
+        setCurrentSearchQuery(savedQuery);
+        setIsSearchTracked(
+          trackedSnapshot.exists() &&
+            trackedSnapshot.data().isActive !== false,
+        );
+      } catch (error) {
+        if (cancelled || activeSearchIdRef.current !== loadId) return;
+
+        // Preserve the previously visible search when the new saved search
+        // cannot be loaded. This prevents a second flash back to the empty
+        // Discover screen and leaves the user with useful context.
+        loadedSavedSearchIdRef.current = null;
+        setSearchError(
+          error instanceof Error
+            ? error.message
+            : "Could not load this saved Discover search.",
+        );
+      } finally {
+        if (!cancelled && activeSearchIdRef.current === loadId) {
+          setIsLoadingSavedSearch(false);
+        }
+      }
+    }
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!savedSearchIdFromUrl) {
+        loadedSavedSearchIdRef.current = null;
+        setIsLoadingSavedSearch(false);
+        return;
+      }
+
+      if (!user) {
+        setSearchError("You must be signed in to open a saved search.");
+        setIsLoadingSavedSearch(false);
+        return;
+      }
+
+      void loadSavedSearch(user.uid, savedSearchIdFromUrl);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [savedSearchIdFromUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1873,6 +3281,9 @@ export default function DiscoverPage() {
 
   function createNewSearch() {
     activeSearchIdRef.current += 1;
+    loadedSavedSearchIdRef.current = null;
+    replaceDiscoverSearchId(null);
+    setAnimateCurrentResults(false);
     setQuery("");
     setMessages([]);
     setPosts([]);
@@ -1953,6 +3364,7 @@ export default function DiscoverPage() {
           .toLowerCase(),
         platform: "reddit",
         source: "discover",
+        resultView: currentResultView,
         type: "opportunity_feed",
         sidebarSection: "opportunity_feed",
         showInSidebar: true,
@@ -2039,7 +3451,7 @@ export default function DiscoverPage() {
 
     const cleanedQuery = query.trim();
 
-    if (!cleanedQuery || isSearching) return;
+    if (!cleanedQuery || isSearching || isLoadingSavedSearch) return;
 
     const currentUser = auth.currentUser;
 
@@ -2052,7 +3464,11 @@ export default function DiscoverPage() {
       activeSearchIdRef.current + 1;
     activeSearchIdRef.current = activeSearchId;
 
-    setMessages((current) => [...current, cleanedQuery]);
+    // Each Discover search is its own saved session, not another message
+    // appended to the previous search.
+    setMessages([cleanedQuery]);
+    loadedSavedSearchIdRef.current = null;
+    setAnimateCurrentResults(true);
     setQuery("");
     setPosts([]);
     setSearchError(null);
@@ -2099,7 +3515,10 @@ export default function DiscoverPage() {
 
       if (!response.ok) {
         throw new Error(
-          getCallableErrorMessage(payload, "Reddit search failed."),
+          getCallableErrorMessage(
+            payload,
+            "We couldn't complete the Reddit search. Please try again.",
+          ),
         );
       }
 
@@ -2121,6 +3540,8 @@ export default function DiscoverPage() {
       setPosts(immediatePosts);
       setCurrentSearchId(result.searchId);
       setCurrentSearchQuery(result.query || cleanedQuery);
+      loadedSavedSearchIdRef.current = result.searchId;
+      replaceDiscoverSearchId(result.searchId);
 
       const trackedSearchRef = doc(
         db,
@@ -2207,12 +3628,16 @@ export default function DiscoverPage() {
         error instanceof DOMException &&
         error.name === "AbortError";
 
+      const fallbackMessage =
+        "We couldn't complete the Reddit search. Please try again.";
+
       setSearchError(
         isAbortError
-          ? "The search took too long and was stopped. Please try again after deploying the faster backend."
-          : error instanceof Error
-            ? error.message
-            : "Could not search Reddit posts.",
+          ? "The search took too long. Please try again."
+          : sanitizeUserFacingErrorMessage(
+              error instanceof Error ? error.message : null,
+              fallbackMessage,
+            ),
       );
     } finally {
       window.clearTimeout(searchTimeoutId);
@@ -2514,6 +3939,9 @@ export default function DiscoverPage() {
         ) : (
           <div className="relative flex min-h-full w-full flex-col items-center px-5 sm:px-8">
             <div className="w-full max-w-[732px] flex-1 py-[36px]">
+              {isLoadingSavedSearch ? (
+                <SavedSearchSkeleton />
+              ) : (
               <div className="flex flex-col">
                 {messages.map((message, index) => (
                   <div
@@ -2527,7 +3955,9 @@ export default function DiscoverPage() {
                 {isSearching ? (
                   <div className="flex items-center gap-2 py-3 text-[14px] text-[#777777]">
                     <LoaderCircle className="h-4 w-4 animate-spin" />
-                    Searching Reddit posts…
+                    {currentResultView === "people"
+                      ? "Finding matching people on Reddit…"
+                      : "Searching Reddit posts and comments…"}
                   </div>
                 ) : null}
 
@@ -2537,9 +3967,11 @@ export default function DiscoverPage() {
                   </div>
                 ) : null}
 
-                {!isSearching && !searchError && messages.length > 0 && posts.length === 0 ? (
+                {!isSearching && !isLoadingSavedSearch && !searchError && messages.length > 0 && posts.length === 0 ? (
                   <div className="rounded-[12px] border border-[#e7e7e7] bg-white px-4 py-4 text-[14px] text-[#666666]">
-                    No matching Reddit posts were found. Try a shorter keyword or phrase.
+                    {currentResultView === "people"
+                      ? "No matching people were found. Try a shorter or broader description."
+                      : "No matching Reddit posts or comments were found. Try a shorter keyword or phrase."}
                   </div>
                 ) : null}
 
@@ -2547,7 +3979,13 @@ export default function DiscoverPage() {
                   <div className="mt-[14px]">
                     <div className="mb-[12px] flex min-h-[30px] items-center justify-between gap-3 px-[6px]">
                       <div className="text-[13px] font-normal leading-[18px] text-[#777777]">
-                        {posts.length} {posts.length === 1 ? "post" : "posts"} found
+                        {currentResultView === "people"
+                          ? `${visibleResultCount} ${
+                              visibleResultCount === 1 ? "person" : "people"
+                            } found`
+                          : `${visibleResultCount} ${
+                              visibleResultCount === 1 ? "result" : "results"
+                            } found`}
                       </div>
 
                     
@@ -2560,17 +3998,28 @@ export default function DiscoverPage() {
                     ) : null}
 
                     <div>
-                      {posts.map((post, index) => (
-                        <RedditTimelinePost
-                          key={`${messages[messages.length - 1] || "search"}-${post.id}`}
-                          post={post}
-                          index={index}
-                        />
-                      ))}
+                      {currentResultView === "people"
+                        ? groupedPosts.map((group, index) => (
+                            <RedditPersonResultCard
+                              key={`${messages[messages.length - 1] || "search"}-${group.id}`}
+                              group={group}
+                              index={index}
+                              animate={animateCurrentResults}
+                            />
+                          ))
+                        : groupedPosts.map((group, index) => (
+                            <RedditAuthorResultGroup
+                              key={`${messages[messages.length - 1] || "search"}-${group.id}`}
+                              group={group}
+                              index={index}
+                              animate={animateCurrentResults}
+                            />
+                          ))}
                     </div>
                   </div>
                 ) : null}
               </div>
+              )}
             </div>
 
             <div className="sticky bottom-0 z-20 w-full bg-gradient-to-t from-[#FAFAFA] via-[#FAFAFA] to-transparent px-0 pb-[10px] pt-6">

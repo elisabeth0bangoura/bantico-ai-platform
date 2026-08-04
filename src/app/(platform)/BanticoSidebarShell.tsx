@@ -3,9 +3,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
-  Bell,
   Building,
   ChevronDown,
   ChevronLeft,
@@ -14,6 +13,7 @@ import {
   CircleHelp,
   ContactRound,
   Inbox,
+  History,
   LayoutDashboard,
   Lightbulb,
   ListTodo,
@@ -26,8 +26,8 @@ import {
   Plus,
   Plug,
   Search,
+  SquarePen,
   Send,
-  Target,
   ThumbsUp,
   type LucideIcon,
   Users,
@@ -43,20 +43,23 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  limit,
   onSnapshot,
+  query as firestoreQuery,
+  updateDoc,
+  where,
   writeBatch,
   type DocumentData,
 } from "firebase/firestore";
 
+
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
-import { Comment } from "reicon-react";
+import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
+import SidebarNotifications from "./SidebarNotifications";
+import { Comment, LinkSquare } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
-
-type WorkspaceRole = "owner" | "admin" | "member" | "client";
-type AccessScope = "all_projects" | "specific_projects" | string;
 
 type SidebarSubItem = {
   label: string;
@@ -64,6 +67,8 @@ type SidebarSubItem = {
   icon?: LucideIcon;
   exact?: boolean;
   count?: number;
+  discoverSearchId?: string;
+  trackedSearchId?: string;
 };
 
 type SidebarItem = {
@@ -75,6 +80,7 @@ type SidebarItem = {
   children?: SidebarSubItem[];
   trackedSearchDocumentId?: string;
   trackedSearchCanonicalId?: string;
+  discoverSearchId?: string;
 };
 
 type SidebarSection = {
@@ -159,15 +165,33 @@ type TrackedSearchDoc = {
   updatedAt?: unknown;
 };
 
-type ScopedHrefInput = {
-  ownerUidForReads?: string | null;
-  workspaceId?: string | null;
-  businessId?: string | null;
-  projectId?: string | null;
+type DiscoverHistoryDoc = {
+  id: string;
+  name?: string;
+  sidebarLabel?: string;
+  title?: string;
+  label?: string;
+  query?: string;
+  status?: string;
+  resultCount?: number;
+  searchedAt?: unknown;
+  requestedAt?: unknown;
+  updatedAt?: unknown;
+};
+
+type PipelinePostingDoc = {
+  id: string;
+  trackedSearchId?: string;
+  resultId?: string;
+  status?: string;
+  platform?: string;
+  postedAt?: unknown;
+  startedAt?: unknown;
+  updatedAt?: unknown;
 };
 
 const SIDEBAR_SECTIONS: SidebarSection[] = [
-  {
+  /*{
     label: "Workspace",
     items: [
       {
@@ -177,20 +201,24 @@ const SIDEBAR_SECTIONS: SidebarSection[] = [
         exact: true,
       },
     ],
-  },
+  },*/
   {
     label: "Find",
-    items: [
-      {
-        label: "Discover",
-        href: "/discover",
-        icon: Search,
-      },
-    ],
+    items: [],
   },
   {
     label: "Opportunity feed",
     items: [],
+  },
+  {
+    label: "Pipeline",
+    items: [
+      {
+        label: "Opportunities",
+        href: "/pipeline",
+        icon: LinkSquare,
+      },
+    ],
   },
   {
     label: "Conversations",
@@ -296,19 +324,6 @@ function normalizeStatusKey(value: unknown) {
     .replace(/^_+|_+$/g, "");
 }
 
-function normalizeRole(value: unknown): WorkspaceRole {
-  const role = cleanId(value).toLowerCase();
-
-  if (role === "owner") return "owner";
-  if (role === "admin") return "admin";
-  if (role === "member") return "member";
-
-  if (role === "client" || role === "read_only") {
-    return "client";
-  }
-
-  return "owner";
-}
 
 function normalizeDomain(domain: string) {
   return domain
@@ -479,10 +494,29 @@ function getTrackedSearchDisplayName(search: TrackedSearchDoc) {
   );
 }
 
+function getDiscoverHistoryDisplayName(search: DiscoverHistoryDoc) {
+  const displayName =
+    safeString(search.name) ||
+    safeString(search.sidebarLabel) ||
+    safeString(search.title) ||
+    safeString(search.label) ||
+    safeString(search.query);
+
+  if (!displayName) return "Untitled search";
+  if (displayName.length <= 46) return displayName;
+
+  return `${displayName.slice(0, 43).trimEnd()}…`;
+}
+
 function getTrackedSearchHref(search: TrackedSearchDoc) {
   return `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
     cleanId(search.searchId) || cleanId(search.id),
   )}`;
+}
+
+function getTrackedSearchIdFromHref(href: string) {
+  const [, queryString = ""] = href.split("?");
+  return cleanId(new URLSearchParams(queryString).get("trackedSearchId"));
 }
 
 function findSelectedProject(projects: ProjectDoc[], projectId: string) {
@@ -509,143 +543,6 @@ function isProjectSelected(project: ProjectDoc, selectedProjectId: string) {
   if (!safeSelectedProjectId) return false;
 
   return getProjectAliasIds(project).includes(safeSelectedProjectId);
-}
-
-function applyCanonicalScopeParams(
-  params: URLSearchParams,
-  scope: ScopedHrefInput,
-) {
-  const ownerUidForReads = cleanId(scope.ownerUidForReads);
-  const workspaceId = cleanId(scope.workspaceId) || ownerUidForReads;
-  const businessId = cleanId(scope.businessId) || ownerUidForReads;
-  const projectId = cleanId(scope.projectId);
-
-  params.delete("workspace");
-  params.delete("activeWorkspaceId");
-  params.delete("selectedWorkspaceId");
-  params.delete("currentWorkspaceId");
-  params.delete("wid");
-
-  params.delete("project");
-  params.delete("pid");
-  params.delete("project_id");
-  params.delete("activeProjectId");
-  params.delete("selectedProjectId");
-  params.delete("currentProjectId");
-
-  if (ownerUidForReads) {
-    params.set("ownerUid", ownerUidForReads);
-    params.set("ownerUidForReads", ownerUidForReads);
-  } else {
-    params.delete("ownerUid");
-    params.delete("ownerUidForReads");
-  }
-
-  if (workspaceId) {
-    params.set("workspaceId", workspaceId);
-  } else {
-    params.delete("workspaceId");
-  }
-
-  if (businessId) {
-    params.set("businessId", businessId);
-  } else {
-    params.delete("businessId");
-  }
-
-  if (projectId) {
-    params.set("projectId", projectId);
-    params.set("projectIdForReads", projectId);
-  } else {
-    params.delete("projectId");
-    params.delete("projectIdForReads");
-  }
-}
-
-function buildScopedHref(path: string, scope: ScopedHrefInput) {
-  const [pathname, existingQuery = ""] = path.split("?");
-  const params = new URLSearchParams(existingQuery);
-
-  applyCanonicalScopeParams(params, scope);
-
-  const queryString = params.toString();
-
-  return queryString ? `${pathname}?${queryString}` : pathname;
-}
-
-function persistSelectedProjectNow({
-  ownerUidForReads,
-  workspaceId,
-  businessId,
-  projectId,
-}: {
-  ownerUidForReads: string;
-  workspaceId: string;
-  businessId: string;
-  projectId: string;
-}) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.localStorage.setItem("ownerUid", ownerUidForReads);
-    window.localStorage.setItem("ownerUidForReads", ownerUidForReads);
-    window.localStorage.setItem("workspaceId", workspaceId);
-    window.localStorage.setItem("selectedWorkspaceId", workspaceId);
-    window.localStorage.setItem("businessId", businessId);
-    window.localStorage.setItem("bantico:selectedWorkspaceId", workspaceId);
-    window.localStorage.setItem("bantico:workspaceId", workspaceId);
-    window.localStorage.setItem("bantico:ownerUid", ownerUidForReads);
-
-    window.localStorage.setItem("projectId", projectId);
-    window.localStorage.setItem("projectIdForReads", projectId);
-    window.localStorage.setItem("selectedProjectId", projectId);
-    window.localStorage.setItem("currentProjectId", projectId);
-    window.localStorage.setItem("activeProjectId", projectId);
-    window.localStorage.setItem("bantico:selectedProjectId", projectId);
-
-    window.localStorage.setItem(
-      `bantico:${workspaceId}:selectedProjectId`,
-      projectId,
-    );
-
-    window.localStorage.setItem(
-      `bantico:${ownerUidForReads}:selectedProjectId`,
-      projectId,
-    );
-
-    window.dispatchEvent(
-      new CustomEvent("bantico:project-changed", {
-        detail: {
-          projectId,
-          ownerUidForReads,
-          workspaceId,
-          businessId,
-        },
-      }),
-    );
-
-    window.dispatchEvent(
-      new CustomEvent("bantico:selected-project-change", {
-        detail: {
-          projectId,
-          ownerUidForReads,
-          workspaceId,
-          businessId,
-        },
-      }),
-    );
-
-    window.dispatchEvent(
-      new CustomEvent("bantico:selectedProjectChanged", {
-        detail: {
-          projectId,
-          ownerUidForReads,
-          workspaceId,
-          businessId,
-        },
-      }),
-    );
-  } catch {}
 }
 
 function getShellTopPx() {
@@ -676,38 +573,47 @@ function useShellTopPx() {
 
   useEffect(() => {
     let frame = 0;
+    const banner = document.querySelector(
+      ".top-level-banners",
+    );
 
     const measure = () => {
       window.cancelAnimationFrame(frame);
 
       frame = window.requestAnimationFrame(() => {
-        setTopPx(getShellTopPx());
+        const nextTopPx = getShellTopPx();
+
+        setTopPx((currentTopPx) =>
+          currentTopPx === nextTopPx
+            ? currentTopPx
+            : nextTopPx,
+        );
       });
     };
 
     measure();
 
     window.addEventListener("resize", measure);
-    window.addEventListener("orientationchange", measure);
+    window.addEventListener(
+      "orientationchange",
+      measure,
+    );
 
-    const resizeObserver = new ResizeObserver(measure);
-    const mutationObserver = new MutationObserver(measure);
+    const bannerResizeObserver =
+      banner instanceof HTMLElement
+        ? new ResizeObserver(measure)
+        : null;
 
-    resizeObserver.observe(document.body);
-
-    mutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "style", "hidden"],
-    });
+    bannerResizeObserver?.observe(banner as HTMLElement);
 
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", measure);
-      window.removeEventListener("orientationchange", measure);
-      resizeObserver.disconnect();
-      mutationObserver.disconnect();
+      window.removeEventListener(
+        "orientationchange",
+        measure,
+      );
+      bannerResizeObserver?.disconnect();
     };
   }, []);
 
@@ -776,6 +682,18 @@ function LightfieldSidebarLink({
   deletingTrackedSearch = false,
   onToggleTrackedSearchMenu,
   onDeleteTrackedSearch,
+  discoverSearchMenuOpen = false,
+  deletingDiscoverSearch = false,
+  renamingDiscoverSearch = false,
+  editingDiscoverSearch = false,
+  renameDiscoverValue = "",
+  renameDiscoverError = null,
+  onRenameDiscoverValueChange,
+  onCommitDiscoverSearchRename,
+  onCancelDiscoverSearchRename,
+  onToggleDiscoverSearchMenu,
+  onRenameDiscoverSearch,
+  onDeleteDiscoverSearch,
 }: {
   item: SidebarItem;
   href: string;
@@ -786,21 +704,37 @@ function LightfieldSidebarLink({
   deletingTrackedSearch?: boolean;
   onToggleTrackedSearchMenu?: () => void;
   onDeleteTrackedSearch?: () => void;
+  discoverSearchMenuOpen?: boolean;
+  deletingDiscoverSearch?: boolean;
+  renamingDiscoverSearch?: boolean;
+  editingDiscoverSearch?: boolean;
+  renameDiscoverValue?: string;
+  renameDiscoverError?: string | null;
+  onRenameDiscoverValueChange?: (value: string) => void;
+  onCommitDiscoverSearchRename?: () => void;
+  onCancelDiscoverSearchRename?: () => void;
+  onToggleDiscoverSearchMenu?: () => void;
+  onRenameDiscoverSearch?: () => void;
+  onDeleteDiscoverSearch?: () => void;
 }) {
   const Icon = item.icon;
   const hasTrackedSearchMenu = Boolean(
     item.trackedSearchDocumentId && !collapsed && onToggleTrackedSearchMenu,
   );
+  const hasDiscoverSearchMenu = Boolean(
+    item.discoverSearchId && !collapsed && onToggleDiscoverSearchMenu,
+  );
+  const hasActionMenu = hasTrackedSearchMenu || hasDiscoverSearchMenu;
 
   const className = [
     "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
     collapsed
       ? "justify-center px-0"
-      : hasTrackedSearchMenu
+      : hasActionMenu
         ? "justify-between py-0 pl-2 pr-[34px]"
         : "justify-between px-2",
     active
-      ? "bg-black/[0.055] text-[#272727]"
+      ? "bg-[#e7e7e5] text-[#272727]"
       : "text-[#404040] hover:bg-black/[0.045]",
   ].join(" ");
 
@@ -827,7 +761,7 @@ function LightfieldSidebarLink({
         <span
           className={[
             "flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]",
-            hasTrackedSearchMenu ? "mr-[2px]" : "",
+            hasActionMenu ? "mr-[2px]" : "",
           ].join(" ")}
         >
           {item.count}
@@ -847,6 +781,137 @@ function LightfieldSidebarLink({
       >
         {content}
       </button>
+    );
+  }
+
+  if (hasDiscoverSearchMenu) {
+    if (editingDiscoverSearch) {
+      return (
+        <div
+          className="relative"
+          data-discover-search-menu
+          data-discover-search-renaming
+        >
+          <div
+            className={[
+              "flex h-[30px] w-full items-center gap-2 rounded-[6px] bg-white px-2 shadow-[0_0_0_1px_rgba(0,0,0,0.13),0_1px_2px_rgba(0,0,0,0.04)]",
+              renameDiscoverError ? "shadow-[0_0_0_1px_#d92d20]" : "",
+            ].join(" ")}
+          >
+            <Icon
+              className="h-[16px] w-[16px] shrink-0 text-[#555555]"
+              strokeWidth={1.75}
+            />
+
+            <input
+              autoFocus
+              value={renameDiscoverValue}
+              disabled={renamingDiscoverSearch}
+              aria-label={`Rename ${item.label}`}
+              aria-invalid={Boolean(renameDiscoverError)}
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) =>
+                onRenameDiscoverValueChange?.(event.target.value)
+              }
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  onCommitDiscoverSearchRename?.();
+                }
+
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  onCancelDiscoverSearchRename?.();
+                }
+              }}
+              onBlur={() => {
+                if (!renamingDiscoverSearch) {
+                  onCommitDiscoverSearchRename?.();
+                }
+              }}
+              className="min-w-0 flex-1 bg-transparent text-[13px] font-[450] text-[#272727] outline-none placeholder:text-[#9a9a9a] disabled:cursor-wait disabled:opacity-60"
+            />
+          </div>
+
+          {renameDiscoverError ? (
+            <div className="mt-[3px] px-2 text-[10.5px] leading-[14px] text-[#b42318]">
+              {renameDiscoverError}
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className="group/discover-history relative"
+        data-discover-search-menu
+      >
+        <Link
+          href={href}
+          aria-current={active ? "page" : undefined}
+          className={className}
+        >
+          {content}
+        </Link>
+
+        <button
+          type="button"
+          aria-label={`More options for ${item.label}`}
+          aria-expanded={discoverSearchMenuOpen}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onToggleDiscoverSearchMenu?.();
+          }}
+          className={[
+            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
+            discoverSearchMenuOpen
+              ? "bg-black/[0.055] opacity-100"
+              : "opacity-0 group-hover/discover-history:opacity-100",
+          ].join(" ")}
+        >
+          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
+        </button>
+
+        {discoverSearchMenuOpen ? (
+          <div
+            role="menu"
+            className="absolute right-[2px] top-[31px] z-[130] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={renamingDiscoverSearch}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onRenameDiscoverSearch?.();
+              }}
+              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
+            >
+              <SquarePen className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
+              <span>{renamingDiscoverSearch ? "Renaming…" : "Rename"}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deletingDiscoverSearch}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onDeleteDiscoverSearch?.();
+              }}
+              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
+            >
+              <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
+              <span>{deletingDiscoverSearch ? "Deleting…" : "Delete"}</span>
+            </button>
+          </div>
+        ) : null}
+      </div>
     );
   }
 
@@ -923,7 +988,8 @@ function LightfieldSidebarLink({
 function LightfieldSidebarGroup({
   item,
   pathname,
-  currentScopeForLinks,
+  currentDiscoverSearchId,
+  currentTrackedSearchId,
   collapsed,
   open,
   onToggle,
@@ -931,10 +997,23 @@ function LightfieldSidebarGroup({
   deletingTrackedSearch,
   onToggleTrackedSearchMenu,
   onDeleteTrackedSearch,
+  openDiscoverSearchMenuId,
+  deletingDiscoverSearchId,
+  renamingDiscoverSearchId,
+  editingDiscoverSearchId,
+  renameDiscoverValue,
+  renameDiscoverError,
+  onRenameDiscoverValueChange,
+  onCommitDiscoverSearchRename,
+  onCancelDiscoverSearchRename,
+  onToggleDiscoverSearchMenu,
+  onRenameDiscoverSearch,
+  onDeleteDiscoverSearch,
 }: {
   item: SidebarItem;
   pathname: string;
-  currentScopeForLinks: ScopedHrefInput;
+  currentDiscoverSearchId?: string;
+  currentTrackedSearchId?: string;
   collapsed?: boolean;
   open: boolean;
   onToggle: () => void;
@@ -942,21 +1021,101 @@ function LightfieldSidebarGroup({
   deletingTrackedSearch?: boolean;
   onToggleTrackedSearchMenu?: () => void;
   onDeleteTrackedSearch?: () => void;
+  openDiscoverSearchMenuId?: string | null;
+  deletingDiscoverSearchId?: string | null;
+  renamingDiscoverSearchId?: string | null;
+  editingDiscoverSearchId?: string | null;
+  renameDiscoverValue?: string;
+  renameDiscoverError?: string | null;
+  onRenameDiscoverValueChange?: (value: string) => void;
+  onCommitDiscoverSearchRename?: () => void;
+  onCancelDiscoverSearchRename?: () => void;
+  onToggleDiscoverSearchMenu?: (child: SidebarSubItem) => void;
+  onRenameDiscoverSearch?: (child: SidebarSubItem) => void;
+  onDeleteDiscoverSearch?: (child: SidebarSubItem) => void;
 }) {
-  const itemActive = isSidebarItemActive(pathname, item);
+  const discoverSearchId = cleanId(item.discoverSearchId);
+  const trackedSearchDocumentId = cleanId(item.trackedSearchDocumentId);
+  const trackedSearchCanonicalId = cleanId(item.trackedSearchCanonicalId);
+  const trackedSearchHrefId = getTrackedSearchIdFromHref(item.href);
+
+  const isOpportunityFeedRoute =
+    pathname === "/opportunity-feed/alerts" ||
+    /^\/opportunity-feed\/[^/]+$/.test(pathname);
+
+  const trackedSearchAliases = new Set(
+    [
+      trackedSearchDocumentId,
+      trackedSearchCanonicalId,
+      trackedSearchHrefId,
+    ].filter(Boolean),
+  );
+
+  const isTrackedSearchActive = Boolean(
+    currentTrackedSearchId &&
+      isOpportunityFeedRoute &&
+      trackedSearchAliases.has(currentTrackedSearchId),
+  );
+
+  const itemActive = discoverSearchId
+    ? pathname === "/discover" &&
+      currentDiscoverSearchId === discoverSearchId
+    : trackedSearchAliases.size > 0
+      ? isTrackedSearchActive
+      : isSidebarItemActive(pathname, item);
   const hasChildren = Boolean(item.children?.length);
 
   if (!hasChildren) {
     return (
       <LightfieldSidebarLink
         item={item}
-        href={buildScopedHref(item.href, currentScopeForLinks)}
+        href={item.href}
         active={itemActive}
         collapsed={collapsed}
         trackedSearchMenuOpen={trackedSearchMenuOpen}
         deletingTrackedSearch={deletingTrackedSearch}
         onToggleTrackedSearchMenu={onToggleTrackedSearchMenu}
         onDeleteTrackedSearch={onDeleteTrackedSearch}
+        discoverSearchMenuOpen={
+          Boolean(discoverSearchId) &&
+          openDiscoverSearchMenuId === discoverSearchId
+        }
+        deletingDiscoverSearch={
+          Boolean(discoverSearchId) &&
+          deletingDiscoverSearchId === discoverSearchId
+        }
+        renamingDiscoverSearch={
+          Boolean(discoverSearchId) &&
+          renamingDiscoverSearchId === discoverSearchId
+        }
+        editingDiscoverSearch={
+          Boolean(discoverSearchId) &&
+          editingDiscoverSearchId === discoverSearchId
+        }
+        renameDiscoverValue={renameDiscoverValue}
+        renameDiscoverError={
+          editingDiscoverSearchId === discoverSearchId
+            ? renameDiscoverError
+            : null
+        }
+        onRenameDiscoverValueChange={onRenameDiscoverValueChange}
+        onCommitDiscoverSearchRename={onCommitDiscoverSearchRename}
+        onCancelDiscoverSearchRename={onCancelDiscoverSearchRename}
+        onToggleDiscoverSearchMenu={
+          discoverSearchId
+            ? () => onToggleDiscoverSearchMenu?.(item)
+            : undefined
+        }
+        onRenameDiscoverSearch={
+          discoverSearchId
+            ? () => onRenameDiscoverSearch?.(item)
+            : undefined
+        }
+        onDeleteDiscoverSearch={
+          discoverSearchId
+            ? () => onDeleteDiscoverSearch?.(item)
+            : undefined
+        }
       />
     );
   }
@@ -966,7 +1125,7 @@ function LightfieldSidebarGroup({
       <div className="relative">
         <LightfieldSidebarLink
           item={item}
-          href={buildScopedHref(item.href, currentScopeForLinks)}
+          href={item.href}
           active={itemActive}
           collapsed={collapsed}
         />
@@ -1003,25 +1162,36 @@ function LightfieldSidebarGroup({
           }}
         >
           <div className="min-h-0 overflow-hidden">
-            <div className="mt-[2px] space-y-[1px] pb-[3px] pl-[28px]">
+            <div className="mt-[2px] space-y-[1px] pb-[3px] pl-0">
               {item.children?.map((child) => {
                 const ChildIcon = child.icon;
-                const childActive = isSidebarHrefActive(
-                  pathname,
-                  child.href,
-                  child.exact,
+                const discoverSearchId = cleanId(child.discoverSearchId);
+                const pipelineTrackedSearchId = cleanId(
+                  child.trackedSearchId,
                 );
+                const hasDiscoverSearchMenu = Boolean(discoverSearchId);
+                const discoverSearchMenuOpen =
+                  hasDiscoverSearchMenu &&
+                  openDiscoverSearchMenuId === discoverSearchId;
+                const childActive = discoverSearchId
+                  ? pathname === "/discover" &&
+                    currentDiscoverSearchId === discoverSearchId
+                  : pipelineTrackedSearchId
+                    ? pathname === "/pipeline/opportunities" &&
+                      currentTrackedSearchId === pipelineTrackedSearchId
+                    : isSidebarHrefActive(
+                        pathname,
+                        child.href,
+                        child.exact,
+                      );
 
-                return (
+                const childLink = (
                   <Link
-                    key={child.label}
-                    href={buildScopedHref(
-                      child.href,
-                      currentScopeForLinks,
-                    )}
+                    href={child.href}
                     aria-current={childActive ? "page" : undefined}
                     className={[
-                      "group flex h-[28px] w-full items-center gap-[7px] rounded-[6px] px-[7px] text-[12.5px] font-[430] transition-colors duration-100",
+                      "group flex h-[28px] w-full items-center gap-[7px] rounded-[6px] py-0 pl-[7px] text-[12.5px] font-[430] transition-colors duration-100",
+                      hasDiscoverSearchMenu ? "pr-[34px]" : "pr-[7px]",
                       childActive
                         ? "bg-black/[0.05] text-[#303030]"
                         : "text-[#686868] hover:bg-black/[0.04] hover:text-[#3f3f3f]",
@@ -1047,164 +1217,102 @@ function LightfieldSidebarGroup({
                     ) : null}
                   </Link>
                 );
+
+                if (!hasDiscoverSearchMenu) {
+                  return (
+                    <React.Fragment key={`${child.label}-${child.href}`}>
+                      {childLink}
+                    </React.Fragment>
+                  );
+                }
+
+                return (
+                  <div
+                    key={discoverSearchId}
+                    className="group/discover-history relative"
+                    data-discover-search-menu
+                  >
+                    {childLink}
+
+                    <button
+                      type="button"
+                      aria-label={`More options for ${child.label}`}
+                      aria-expanded={discoverSearchMenuOpen}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onToggleDiscoverSearchMenu?.(child);
+                      }}
+                      className={[
+                        "absolute right-[4px] top-[2px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
+                        discoverSearchMenuOpen
+                          ? "bg-black/[0.055] opacity-100"
+                          : "opacity-0 group-hover/discover-history:opacity-100",
+                      ].join(" ")}
+                    >
+                      <MoreHorizontal
+                        className="h-[15px] w-[15px]"
+                        strokeWidth={1.8}
+                      />
+                    </button>
+
+                    {discoverSearchMenuOpen ? (
+                      <div
+                        role="menu"
+                        className="absolute right-[2px] top-[29px] z-[130] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={renamingDiscoverSearchId === discoverSearchId}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onRenameDiscoverSearch?.(child);
+                          }}
+                          className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
+                        >
+                          <SquarePen
+                            className="h-[14px] w-[14px] shrink-0 text-[#67696d]"
+                            strokeWidth={1.75}
+                          />
+                          <span>
+                            {renamingDiscoverSearchId === discoverSearchId
+                              ? "Renaming…"
+                              : "Rename"}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={deletingDiscoverSearchId === discoverSearchId}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onDeleteDiscoverSearch?.(child);
+                          }}
+                          className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
+                        >
+                          <Trash2
+                            className="h-[14px] w-[14px] shrink-0"
+                            strokeWidth={1.75}
+                          />
+                          <span>
+                            {deletingDiscoverSearchId === discoverSearchId
+                              ? "Deleting…"
+                              : "Delete"}
+                          </span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
               })}
             </div>
           </div>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function NotificationsPopover({
-  open,
-  onClose,
-  top,
-  currentScopeForLinks,
-}: {
-  open: boolean;
-  onClose: () => void;
-  top: number;
-  currentScopeForLinks: ScopedHrefInput;
-}) {
-  const [notifications, setNotifications] = useState([
-    {
-      id: "new-opportunities",
-      title:
-        "Bantico found 4 high-intent Reddit opportunities. 3 people need replies and 2 useful details were captured.",
-      time: "Just now",
-      unread: true,
-      href: "/opportunity-feed/alerts",
-    },
-  ]);
-
-  if (!open) return null;
-
-  const unreadCount = notifications.filter(
-    (notification) => notification.unread,
-  ).length;
-
-  return (
-    <div
-      data-notifications-popover
-      role="dialog"
-      aria-label="Notifications"
-      className="fixed z-[2147483646] w-[400px] overflow-hidden rounded-[8px] bg-white text-[#262626] shadow-[0_0_0_0.5px_rgba(0,0,0,0.12),0_6px_18px_rgba(0,0,0,0.06)]"
-      style={{
-        left: "252px",
-        top,
-        transformOrigin: "0px 0%",
-        animationDuration: "150ms",
-        animationTimingFunction: "ease",
-        willChange: "opacity, transform",
-      }}
-    >
-      <div className="flex h-[540px] w-full flex-col">
-        <div className="flex h-[44px] shrink-0 items-center justify-between px-[12px]">
-          <div className="text-[13px] font-[500] text-[#262626]">
-            Notifications
-          </div>
-
-          <button
-            type="button"
-            aria-label="Close notifications"
-            onClick={onClose}
-            className="flex h-[24px] w-[24px] items-center justify-center rounded-[6px] border border-transparent bg-transparent text-[#262626] outline-none hover:bg-black/[0.04]"
-          >
-            <X className="h-[18px] w-[18px]" strokeWidth={1.8} />
-          </button>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-[4px]">
-          {notifications.length > 0 ? (
-            notifications.map((notification) => (
-              <Link
-                key={notification.id}
-                href={buildScopedHref(notification.href, currentScopeForLinks)}
-                onClick={() => {
-                  setNotifications((current) =>
-                    current.map((item) =>
-                      item.id === notification.id
-                        ? { ...item, unread: false }
-                        : item,
-                    ),
-                  );
-
-                  onClose();
-                }}
-                className="flex min-h-[48px] w-full cursor-pointer items-center gap-[8px] rounded-[6px] bg-transparent p-[8px] text-left transition-colors hover:bg-black/[0.04]"
-              >
-                <div className="relative flex min-h-[32px] w-[32px] shrink-0 items-center justify-center">
-                  <div className="flex h-[24px] w-[24px] items-center justify-center rounded-[4px] bg-white text-[#262626]">
-                    <ContactRound
-                      className="h-[18px] w-[18px]"
-                      strokeWidth={1.8}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex min-w-0 flex-1 items-center">
-                  <div className="flex min-w-0 w-full items-start">
-                    <div
-                      className="min-w-0 flex-1 line-clamp-2 text-[13px] font-[425] leading-[18px] text-[#262626]"
-                      title={notification.title}
-                    >
-                      {notification.title}
-                    </div>
-
-                    <div className="ml-[4px] flex shrink-0 items-center justify-end">
-                      <div className="flex min-w-[60px] shrink-0 items-center justify-end gap-[4px] text-[12px] font-[500] text-[#5f8fd8]">
-                        {notification.unread ? (
-                          <span
-                            aria-hidden="true"
-                            className="h-[6px] w-[6px] rounded-full bg-[#5f8fd8]"
-                          />
-                        ) : null}
-
-                        <span>{notification.time}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </Link>
-            ))
-          ) : (
-            <div className="flex h-full flex-col items-center justify-center px-[24px] text-center">
-              <Bell
-                className="h-[34px] w-[34px] text-[#b8b8b8]"
-                strokeWidth={1.5}
-              />
-
-              <div className="mt-[12px] text-[13px] font-[500] text-[#404040]">
-                No notifications
-              </div>
-
-              <div className="mt-[5px] max-w-[250px] text-[12px] leading-[18px] text-[#8a8a8a]">
-                New opportunities, replies, captured details, and overdue
-                follow-ups will appear here.
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center justify-end gap-[6px] p-[12px]">
-          <button
-            type="button"
-            disabled={unreadCount === 0}
-            onClick={() =>
-              setNotifications((current) =>
-                current.map((notification) => ({
-                  ...notification,
-                  unread: false,
-                })),
-              )
-            }
-            className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-transparent px-[7px] py-[2px] text-[12px] font-[500] text-[#262626] outline-none hover:bg-black/[0.04] disabled:cursor-default disabled:text-[#a6a6a6] disabled:hover:bg-transparent"
-          >
-            Mark all as read
-          </button>
-        </div>
-      </div>
     </div>
   );
 }
@@ -1569,7 +1677,7 @@ function RoadmapPanel({
                 <div className="mt-[26px] space-y-[8px]">
                   <div className="flex min-h-[28px] items-start">
                     <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <Target className="h-[15px] w-[15px]" strokeWidth={1.7} />
+                      <LinkSquare className="h-[15px] w-[15px]" strokeWidth={1.7} />
                       Status
                     </div>
                     <div className="flex min-h-[28px] min-w-0 flex-1 items-center text-[13px] text-[#303236]">
@@ -1929,63 +2037,59 @@ function RoadmapPanel({
   );
 }
 
+
+
+
 function DesktopSidebar() {
   const router = useRouter();
   const pathname = usePathname() || "/overflow";
-  const scope = useBanticoScope() as any;
+  const searchParams = useSearchParams();
+  const currentDiscoverSearchId =
+    cleanId(searchParams.get("searchId"));
+  const currentTrackedSearchId =
+    cleanId(searchParams.get("trackedSearchId"));
   const shellTopPx = useShellTopPx();
 
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
-  const notificationsTriggerRef = useRef<HTMLDivElement | null>(null);
   const relationshipCreateMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [pipelineCreateModalOpen, setPipelineCreateModalOpen] =
+    useState(false);
   const [relationshipCreateMenuOpen, setRelationshipCreateMenuOpen] =
     useState(false);
-  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [roadmapOpen, setRoadmapOpen] = useState(false);
-  const [notificationsTop, setNotificationsTop] = useState(76);
   const [collapsed, setCollapsed] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState("");
   const [business, setBusiness] = useState<BusinessDoc | null>(null);
   const [projects, setProjects] = useState<ProjectDoc[]>([]);
   const [lists, setLists] = useState<ListDoc[]>([]);
   const [trackedSearches, setTrackedSearches] = useState<TrackedSearchDoc[]>([]);
+  const [pipelinePostings, setPipelinePostings] = useState<PipelinePostingDoc[]>([]);
+  const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
+  const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
+  const [deletingDiscoverSearchId, setDeletingDiscoverSearchId] = useState<string | null>(null);
+  const [renamingDiscoverSearchId, setRenamingDiscoverSearchId] = useState<string | null>(null);
+  const [editingDiscoverSearchId, setEditingDiscoverSearchId] = useState<string | null>(null);
+  const [renameDiscoverValue, setRenameDiscoverValue] = useState("");
+  const [renameDiscoverError, setRenameDiscoverError] = useState<string | null>(null);
 
-  normalizeRole(scope?.workspaceRole || scope?.role);
-
-  const ownerUidForReads = cleanId(scope?.ownerUidForReads || scope?.ownerUid);
-
-  const workspaceId = cleanId(scope?.workspaceId);
-  const businessId = cleanId(scope?.businessId);
-  const projectIdForReads = cleanId(scope?.projectIdForReads);
-  const projectId = cleanId(scope?.projectId);
-
-  const accessScope: AccessScope = scope?.accessScope || "all_projects";
-
-  const projectIds = Array.isArray(scope?.projectIds) ? scope.projectIds : [];
-
-  const workspaceReadId =
-    ownerUidForReads || businessId || workspaceId || cleanId(scope?.uid);
-
-  const activeWorkspaceId = workspaceId || businessId || ownerUidForReads;
-
-  const effectiveProjectId = projectIdForReads || projectId;
-
-  const currentScopeForLinks = useMemo<ScopedHrefInput>(
-    () => ({
-      ownerUidForReads: workspaceReadId,
-      workspaceId: activeWorkspaceId || workspaceReadId,
-      businessId: businessId || workspaceReadId,
-      projectId: effectiveProjectId,
-    }),
-    [workspaceReadId, activeWorkspaceId, businessId, effectiveProjectId],
-  );
-
+  const workspaceReadId = cleanId(currentUser?.uid);
+  const effectiveProjectId = cleanId(selectedProjectId);
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
+    const discoverHistoryItems: SidebarItem[] = discoverHistory.map(
+      (savedSearch) => ({
+        label: getDiscoverHistoryDisplayName(savedSearch),
+        href: `/discover?searchId=${encodeURIComponent(savedSearch.id)}`,
+        icon: History,
+        discoverSearchId: savedSearch.id,
+      }),
+    );
+
     const relationshipListItems: SidebarItem[] = lists.map((list) => ({
       label: getListDisplayName(list),
       href: `/lists/${encodeURIComponent(list.id)}`,
@@ -2011,11 +2115,140 @@ function DesktopSidebar() {
       },
     );
 
+    const trackedSearchByAlias = new Map<string, TrackedSearchDoc>();
+
+    trackedSearches.forEach((trackedSearch) => {
+      const aliases = [
+        cleanId(trackedSearch.id),
+        cleanId(trackedSearch.searchId),
+      ].filter(Boolean);
+
+      aliases.forEach((alias) => {
+        trackedSearchByAlias.set(alias, trackedSearch);
+      });
+    });
+
+    const pipelineResultsByTrackedSearch = new Map<
+      string,
+      Set<string>
+    >();
+
+    pipelinePostings.forEach((posting) => {
+      if (normalizeStatusKey(posting.status) !== "posted") {
+        return;
+      }
+
+      const postingTrackedSearchId =
+        cleanId(posting.trackedSearchId);
+      const trackedSearch =
+        trackedSearchByAlias.get(postingTrackedSearchId);
+
+      if (!trackedSearch) {
+        return;
+      }
+
+      const canonicalTrackedSearchId =
+        cleanId(trackedSearch.searchId) ||
+        cleanId(trackedSearch.id);
+
+      if (!canonicalTrackedSearchId) {
+        return;
+      }
+
+      const resultKey =
+        cleanId(posting.resultId) ||
+        cleanId(posting.id);
+
+      if (!resultKey) {
+        return;
+      }
+
+      const currentResults =
+        pipelineResultsByTrackedSearch.get(
+          canonicalTrackedSearchId,
+        ) || new Set<string>();
+
+      currentResults.add(resultKey);
+
+      pipelineResultsByTrackedSearch.set(
+        canonicalTrackedSearchId,
+        currentResults,
+      );
+    });
+
+    const pipelineOpportunityChildren: SidebarSubItem[] =
+      trackedSearches.flatMap((trackedSearch) => {
+        const canonicalTrackedSearchId =
+          cleanId(trackedSearch.searchId) ||
+          cleanId(trackedSearch.id);
+        const contactedResults =
+          pipelineResultsByTrackedSearch.get(
+            canonicalTrackedSearchId,
+          );
+
+        if (
+          !canonicalTrackedSearchId ||
+          !contactedResults ||
+          contactedResults.size === 0
+        ) {
+          return [];
+        }
+
+        return [
+          {
+            label:
+              getTrackedSearchDisplayName(trackedSearch),
+            href:
+              `/pipeline/opportunities?trackedSearchId=${encodeURIComponent(
+                canonicalTrackedSearchId,
+              )}`,
+            icon: LinkSquare,
+            trackedSearchId:
+              canonicalTrackedSearchId,
+            count:
+              contactedResults.size,
+          },
+        ];
+      });
+
+    const pipelineOpportunityCount =
+      pipelineOpportunityChildren.reduce(
+        (total, child) =>
+          total + (Number(child.count) || 0),
+        0,
+      );
+
     return SIDEBAR_SECTIONS.map((section) => {
+      if (section.label === "Find") {
+        return {
+          ...section,
+          items: discoverHistoryItems,
+        };
+      }
+
       if (section.label === "Opportunity feed") {
         return {
           ...section,
           items: [...section.items, ...trackedSearchItems],
+        };
+      }
+
+      if (section.label === "Pipeline") {
+        return {
+          ...section,
+          items: section.items.map((item) =>
+            item.label === "Opportunities"
+              ? {
+                  ...item,
+                  count:
+                    pipelineOpportunityCount > 0
+                      ? pipelineOpportunityCount
+                      : undefined,
+                  children:
+                    pipelineOpportunityChildren,
+                }
+              : item,
+          ),
         };
       }
 
@@ -2028,20 +2261,34 @@ function DesktopSidebar() {
 
       return section;
     });
-  }, [lists, trackedSearches]);
+  }, [
+    lists,
+    trackedSearches,
+    pipelinePostings,
+    discoverHistory,
+  ]);
 
-  const createListHref = buildScopedHref(
-    "/lists/new",
-    currentScopeForLinks,
-  );
-
-  const createPipelineHref = `${createListHref}${
-    createListHref.includes("?") ? "&" : "?"
-  }type=pipeline`;
+  const createListHref = "/lists/new";
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
+
+      if (!user || typeof window === "undefined") {
+        setSelectedProjectId("");
+        return;
+      }
+
+      const storedProjectId =
+        window.localStorage.getItem(
+          "bantico:selectedProjectId",
+        ) ||
+        window.localStorage.getItem(
+          "selectedProjectId",
+        ) ||
+        "";
+
+      setSelectedProjectId(cleanId(storedProjectId));
     });
 
     return () => unsubscribe();
@@ -2056,14 +2303,22 @@ function DesktopSidebar() {
     }
 
     const unsubscribe = onSnapshot(
-      collection(db, "users", uid, "trackedSearches"),
+      firestoreQuery(
+        collection(
+          db,
+          "users",
+          uid,
+          "trackedSearches",
+        ),
+        limit(100),
+      ),
       (snapshot) => {
         const nextTrackedSearches = snapshot.docs
           .map(
             (trackedSearchDoc) =>
               ({
-                id: trackedSearchDoc.id,
                 ...(trackedSearchDoc.data() as DocumentData),
+                id: trackedSearchDoc.id,
               }) as TrackedSearchDoc,
           )
           .filter(isVisibleTrackedSearch)
@@ -2083,6 +2338,128 @@ function DesktopSidebar() {
       (error) => {
         console.error("Failed to fetch tracked searches for sidebar:", error);
         setTrackedSearches([]);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    const uid = cleanId(currentUser?.uid);
+
+    if (!uid) {
+      setPipelinePostings([]);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      firestoreQuery(
+        collection(
+          db,
+          "users",
+          uid,
+          "redditCommentPosts",
+        ),
+        where("status", "==", "posted"),
+        limit(250),
+      ),
+      (snapshot) => {
+        const nextPipelinePostings = snapshot.docs
+          .map(
+            (postingDocument) =>
+              ({
+                id: postingDocument.id,
+                ...(postingDocument.data() as DocumentData),
+              }) as PipelinePostingDoc,
+          )
+          .filter(
+            (posting) =>
+              normalizeStatusKey(posting.status) ===
+                "posted" &&
+              Boolean(cleanId(posting.trackedSearchId)),
+          )
+          .sort((first, second) => {
+            const firstTimestamp =
+              getTimestampMilliseconds(first.postedAt) ||
+              getTimestampMilliseconds(first.updatedAt) ||
+              getTimestampMilliseconds(first.startedAt);
+            const secondTimestamp =
+              getTimestampMilliseconds(second.postedAt) ||
+              getTimestampMilliseconds(second.updatedAt) ||
+              getTimestampMilliseconds(second.startedAt);
+
+            return secondTimestamp - firstTimestamp;
+          });
+
+        setPipelinePostings(nextPipelinePostings);
+      },
+      (error) => {
+        console.error(
+          "Failed to fetch contacted opportunities for sidebar:",
+          error,
+        );
+        setPipelinePostings([]);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    const uid = cleanId(currentUser?.uid);
+
+    if (!uid) {
+      setDiscoverHistory([]);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      firestoreQuery(
+        collection(
+          db,
+          "users",
+          uid,
+          "redditSearches",
+        ),
+        where("status", "==", "completed"),
+        limit(25),
+      ),
+      (snapshot) => {
+        const nextHistory = snapshot.docs
+          .map(
+            (searchDocument) =>
+              ({
+                id: searchDocument.id,
+                ...(searchDocument.data() as DocumentData),
+              }) as DiscoverHistoryDoc,
+          )
+          .filter((savedSearch) => {
+            const status = normalizeStatusKey(savedSearch.status);
+
+            return (
+              safeString(savedSearch.query).length > 0 &&
+              status === "completed"
+            );
+          })
+          .sort((first, second) => {
+            const firstTimestamp =
+              getTimestampMilliseconds(first.updatedAt) ||
+              getTimestampMilliseconds(first.searchedAt) ||
+              getTimestampMilliseconds(first.requestedAt);
+            const secondTimestamp =
+              getTimestampMilliseconds(second.updatedAt) ||
+              getTimestampMilliseconds(second.searchedAt) ||
+              getTimestampMilliseconds(second.requestedAt);
+
+            return secondTimestamp - firstTimestamp;
+          })
+          .slice(0, 5);
+
+        setDiscoverHistory(nextHistory);
+      },
+      (error) => {
+        console.error("Failed to fetch Discover history:", error);
+        setDiscoverHistory([]);
       },
     );
 
@@ -2110,26 +2487,21 @@ function DesktopSidebar() {
         setOpenTrackedSearchMenuId(null);
       }
 
-      const clickedNotificationTrigger = Boolean(
-        element?.closest("[data-notifications-trigger]"),
-      );
-
-      const clickedNotificationPanel = Boolean(
-        element?.closest("[data-notifications-popover]"),
-      );
-
-      if (!clickedNotificationTrigger && !clickedNotificationPanel) {
-        setNotificationsOpen(false);
+      if (!element?.closest("[data-discover-search-menu]")) {
+        setOpenDiscoverSearchMenuId(null);
       }
+
     }
 
     function handleEscape(event: KeyboardEvent) {
       if (event.key === "Escape") {
         setAccountMenuOpen(false);
+        setPipelineCreateModalOpen(false);
         setRelationshipCreateMenuOpen(false);
-        setNotificationsOpen(false);
         setRoadmapOpen(false);
         setOpenTrackedSearchMenuId(null);
+        setOpenDiscoverSearchMenuId(null);
+        cancelDiscoverSearchRename();
       }
     }
 
@@ -2168,10 +2540,16 @@ function DesktopSidebar() {
       return;
     }
 
-    const allowedSet = new Set(projectIds.map(cleanId).filter(Boolean));
-
     const unsubscribe = onSnapshot(
-      collection(db, "businesses", workspaceReadId, "Projects"),
+      firestoreQuery(
+        collection(
+          db,
+          "businesses",
+          workspaceReadId,
+          "Projects",
+        ),
+        limit(100),
+      ),
       (snap) => {
         const nextProjects = snap.docs
           .map((projectDoc) => {
@@ -2181,15 +2559,6 @@ function DesktopSidebar() {
             } as ProjectDoc;
           })
           .filter(isActiveProject)
-          .filter((project) => {
-            if (accessScope !== "specific_projects") {
-              return true;
-            }
-
-            return getProjectAliasIds(project).some((aliasId) =>
-              allowedSet.has(aliasId),
-            );
-          })
           .sort((a, b) =>
             getProjectDisplayName(a).localeCompare(getProjectDisplayName(b)),
           );
@@ -2203,7 +2572,7 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [workspaceReadId, accessScope, projectIds.join("|")]);
+  }, [workspaceReadId]);
 
   useEffect(() => {
     if (!workspaceReadId) {
@@ -2212,7 +2581,15 @@ function DesktopSidebar() {
     }
 
     const unsubscribe = onSnapshot(
-      collection(db, "businesses", workspaceReadId, "Lists"),
+      firestoreQuery(
+        collection(
+          db,
+          "businesses",
+          workspaceReadId,
+          "Lists",
+        ),
+        limit(100),
+      ),
       (snap) => {
         const nextLists = snap.docs
           .map((listDoc) => ({
@@ -2313,55 +2690,163 @@ function DesktopSidebar() {
 
     if (!nextProjectId) return;
 
-    const nextOwnerUid = workspaceReadId;
-    const nextWorkspaceId = activeWorkspaceId || workspaceReadId;
-    const nextBusinessId = businessId || workspaceReadId;
-
-    if (!nextOwnerUid || !nextWorkspaceId || !nextBusinessId) {
-      return;
-    }
-
     setAccountMenuOpen(false);
+    setSelectedProjectId(nextProjectId);
 
-    persistSelectedProjectNow({
-      ownerUidForReads: nextOwnerUid,
-      workspaceId: nextWorkspaceId,
-      businessId: nextBusinessId,
-      projectId: nextProjectId,
-    });
-
-    if (typeof scope?.setScope === "function") {
-      scope.setScope(
-        {
-          ownerUidForReads: nextOwnerUid,
-          ownerUid: nextOwnerUid,
-          workspaceId: nextWorkspaceId,
-          businessId: nextBusinessId,
-          projectIdForReads: nextProjectId,
-          projectId: nextProjectId,
-        },
-        {
-          replaceUrl: false,
-          persist: true,
-        },
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(
+        "bantico:selectedProjectId",
+        nextProjectId,
+      );
+      window.localStorage.setItem(
+        "selectedProjectId",
+        nextProjectId,
       );
     }
-
-    router.replace(
-      buildScopedHref(pathname || "/overflow", {
-        ownerUidForReads: nextOwnerUid,
-        workspaceId: nextWorkspaceId,
-        businessId: nextBusinessId,
-        projectId: nextProjectId,
-      }),
-      {
-        scroll: false,
-      },
-    );
   }
 
   function goToDiscover() {
-    router.push(buildScopedHref("/discover", currentScopeForLinks));
+    router.push("/discover");
+  }
+
+  function createNewDiscover() {
+    const href = "/discover";
+
+    // A full navigation resets the Discover page's local search state,
+    // even when the user is already on /discover.
+    if (typeof window !== "undefined") {
+      window.location.assign(href);
+      return;
+    }
+
+    router.push(href);
+  }
+
+  function openRenameDiscoverSearch(child: SidebarSubItem) {
+    const discoverSearchId = cleanId(child.discoverSearchId);
+
+    if (!discoverSearchId || renamingDiscoverSearchId) {
+      return;
+    }
+
+    setOpenDiscoverSearchMenuId(null);
+    setRenameDiscoverError(null);
+    setRenameDiscoverValue(child.label);
+    setEditingDiscoverSearchId(discoverSearchId);
+  }
+
+  function cancelDiscoverSearchRename() {
+    if (renamingDiscoverSearchId) return;
+
+    setEditingDiscoverSearchId(null);
+    setRenameDiscoverValue("");
+    setRenameDiscoverError(null);
+  }
+
+  async function saveDiscoverSearchRename() {
+    const uid = cleanId(currentUser?.uid);
+    const discoverSearchId = cleanId(editingDiscoverSearchId);
+    const cleanedName = renameDiscoverValue.trim().replace(/\s+/g, " ");
+    const currentSearch = discoverHistory.find(
+      (savedSearch) => cleanId(savedSearch.id) === discoverSearchId,
+    );
+    const currentName = currentSearch
+      ? getDiscoverHistoryDisplayName(currentSearch)
+      : "";
+
+    if (!uid || !discoverSearchId || renamingDiscoverSearchId) {
+      return;
+    }
+
+    if (!cleanedName) {
+      setRenameDiscoverError("Enter a name for this search.");
+      return;
+    }
+
+    if (cleanedName === currentName.trim()) {
+      cancelDiscoverSearchRename();
+      return;
+    }
+
+    setRenamingDiscoverSearchId(discoverSearchId);
+    setRenameDiscoverError(null);
+
+    try {
+      await updateDoc(
+        doc(db, "users", uid, "redditSearches", discoverSearchId),
+        { name: cleanedName },
+      );
+
+      setEditingDiscoverSearchId(null);
+      setRenameDiscoverValue("");
+      setOpenDiscoverSearchMenuId(null);
+    } catch (error) {
+      console.error("Failed to rename Discover search:", error);
+      setRenameDiscoverError(
+        "The search could not be renamed. Please try again.",
+      );
+    } finally {
+      setRenamingDiscoverSearchId(null);
+    }
+  }
+
+  async function deleteDiscoverSearch(child: SidebarSubItem) {
+    const uid = cleanId(currentUser?.uid);
+    const discoverSearchId = cleanId(child.discoverSearchId);
+
+    if (!uid || !discoverSearchId || deletingDiscoverSearchId) {
+      return;
+    }
+
+    const previousDiscoverHistory = discoverHistory;
+
+    // Remove it from the sidebar immediately. Firestore remains the source of
+    // truth and the item is restored only if the delete request fails.
+    setOpenDiscoverSearchMenuId(null);
+    setDeletingDiscoverSearchId(discoverSearchId);
+    setDiscoverHistory((current) =>
+      current.filter(
+        (savedSearch) => cleanId(savedSearch.id) !== discoverSearchId,
+      ),
+    );
+
+    try {
+      const searchRef = doc(
+        db,
+        "users",
+        uid,
+        "redditSearches",
+        discoverSearchId,
+      );
+
+      const postsSnapshot = await getDocs(collection(searchRef, "posts"));
+      const postReferences = postsSnapshot.docs.map(
+        (postDocument) => postDocument.ref,
+      );
+
+      for (let index = 0; index < postReferences.length; index += 400) {
+        const batch = writeBatch(db);
+
+        postReferences
+          .slice(index, index + 400)
+          .forEach((postReference) => batch.delete(postReference));
+
+        await batch.commit();
+      }
+
+      await deleteDoc(searchRef);
+
+      if (currentDiscoverSearchId === discoverSearchId) {
+        router.replace("/discover", {
+          scroll: false,
+        });
+      }
+    } catch (error) {
+      console.error("Failed to delete Discover search:", error);
+      setDiscoverHistory(previousDiscoverHistory);
+    } finally {
+      setDeletingDiscoverSearchId(null);
+    }
   }
 
   async function deleteTrackedSearch(item: SidebarItem) {
@@ -2372,13 +2857,17 @@ function DesktopSidebar() {
       return;
     }
 
-    const confirmed = window.confirm(
-      `Delete “${item.label}”? This also removes its saved opportunity results.`,
-    );
+    const previousTrackedSearches = trackedSearches;
 
-    if (!confirmed) return;
-
+    // Keep deletion instant and quiet instead of showing a browser dialog.
+    setOpenTrackedSearchMenuId(null);
     setDeletingTrackedSearchId(trackedSearchDocumentId);
+    setTrackedSearches((current) =>
+      current.filter(
+        (trackedSearch) =>
+          cleanId(trackedSearch.id) !== trackedSearchDocumentId,
+      ),
+    );
 
     try {
       const trackedSearchRef = doc(
@@ -2408,7 +2897,6 @@ function DesktopSidebar() {
       }
 
       await deleteDoc(trackedSearchRef);
-      setOpenTrackedSearchMenuId(null);
 
       const selectedTrackedSearchId =
         typeof window !== "undefined"
@@ -2422,11 +2910,13 @@ function DesktopSidebar() {
         (selectedTrackedSearchId === trackedSearchDocumentId ||
           selectedTrackedSearchId === canonicalId)
       ) {
-        router.push(buildScopedHref("/discover", currentScopeForLinks));
+        router.replace("/discover", {
+          scroll: false,
+        });
       }
     } catch (error) {
       console.error("Failed to delete tracked search:", error);
-      window.alert("The saved search could not be deleted. Please try again.");
+      setTrackedSearches(previousTrackedSearches);
     } finally {
       setDeletingTrackedSearchId(null);
     }
@@ -2440,7 +2930,7 @@ function DesktopSidebar() {
           bottom: 0,
           width: "48px",
         }}
-        className="fixed left-0 z-[60] hidden border-r border-[#f3f3f3] bg-[#FAFAFA] md:block"
+        className="fixed left-0 z-[60] hidden border-r border-[#f3f3f3] bg-[#F4F4F3] md:block"
       >
         <button
           type="button"
@@ -2456,13 +2946,14 @@ function DesktopSidebar() {
   }
 
   return (
-    <aside
-      style={{
+    <>
+      <aside
+        style={{
         top: `${shellTopPx}px`,
         bottom: 0,
         width: "250px",
       }}
-      className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-[#FAFAFA] transition-[width] duration-150 md:flex"
+      className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-[#F4F4F3] transition-[width] duration-150 md:flex"
     >
       <div
         ref={accountMenuRef}
@@ -2525,38 +3016,6 @@ function DesktopSidebar() {
             >
               <Search className="h-[15px] w-[15px]" strokeWidth={1.8} />
             </button>
-
-            <div ref={notificationsTriggerRef} data-notifications-trigger>
-              <button
-                type="button"
-                onClick={() => {
-                  const rect =
-                    notificationsTriggerRef.current?.getBoundingClientRect();
-
-                  setNotificationsTop(
-                    Math.max(
-                      shellTopPx + 8,
-                      Math.min(
-                        window.innerHeight - 528,
-                        rect?.bottom ?? shellTopPx + 44,
-                      ),
-                    ),
-                  );
-
-                  setNotificationsOpen((current) => !current);
-                  setAccountMenuOpen(false);
-                }}
-                aria-label="Notifications"
-                title="Notifications"
-                className={[
-                  "relative flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#3f3f3f] hover:bg-black/[0.05]",
-                  notificationsOpen ? "bg-black/[0.05]" : "",
-                ].join(" ")}
-              >
-                <Bell className="h-[15px] w-[15px]" strokeWidth={1.8} />
-                <span className="absolute right-[4px] top-[4px] h-[5px] w-[5px] rounded-full bg-[#6f63e8]" />
-              </button>
-            </div>
 
             <button
               type="button"
@@ -2639,7 +3098,7 @@ function DesktopSidebar() {
               <ProjectDropdownRow
                 label={selectedProjectName}
                 active
-                href={buildScopedHref("/projects", currentScopeForLinks)}
+                href="/projects"
                 onClick={() => setAccountMenuOpen(false)}
               />
             )}
@@ -2649,13 +3108,13 @@ function DesktopSidebar() {
 
           <ProjectDropdownRow
             label="All projects"
-            href={buildScopedHref("/projects", currentScopeForLinks)}
+            href="/projects"
             onClick={() => setAccountMenuOpen(false)}
           />
 
           <ProjectDropdownRow
             label="Settings"
-            href={buildScopedHref("/settings", currentScopeForLinks)}
+            href="/settings"
             onClick={() => setAccountMenuOpen(false)}
           />
 
@@ -2674,6 +3133,13 @@ function DesktopSidebar() {
         </div>
       </div>
 
+      <SidebarNotifications
+        collapsed={collapsed}
+        shellTopPx={shellTopPx}
+        userId={currentUser?.uid}
+        onTriggerClick={() => setAccountMenuOpen(false)}
+      />
+
       <div className="min-h-0 flex-1 overflow-y-auto px-[8px] pb-4">
         {sidebarSections.map((section) => (
           <React.Fragment key={section.label}>
@@ -2681,14 +3147,44 @@ function DesktopSidebar() {
               label={section.label}
               collapsed={collapsed}
               action={
-                section.label === "Relationships" ? (
+                section.label === "Find" ? (
+                  <button
+                    type="button"
+                    onClick={createNewDiscover}
+                    aria-label="Create new Discover search"
+                    title="New Discover"
+                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                  >
+                    <SquarePen
+                      className="h-[13px] w-[13px]"
+                      strokeWidth={1.8}
+                    />
+                  </button>
+                ) : section.label === "Pipeline" ? (
+                  <button
+                    type="button"
+                    aria-label="Create pipeline"
+                    title="New pipeline"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setPipelineCreateModalOpen(true);
+                    }}
+                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                  >
+                    <Plus
+                      className="h-[13px] w-[13px]"
+                      strokeWidth={1.8}
+                    />
+                  </button>
+                ) : section.label === "Relationships" ? (
                   <div
                     ref={relationshipCreateMenuRef}
                     className="relative"
                   >
                     <button
                       type="button"
-                      aria-label="Create relationship list or pipeline"
+                      aria-label="Create relationship list"
                       aria-expanded={relationshipCreateMenuOpen}
                       onClick={(event) => {
                         event.preventDefault();
@@ -2714,17 +3210,6 @@ function DesktopSidebar() {
                           Create list
                         </Link>
 
-                        <Link
-                          href={createPipelineHref}
-                          onClick={() => setRelationshipCreateMenuOpen(false)}
-                          className="flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-[13px] font-[450] text-[#303236] hover:bg-black/[0.04]"
-                        >
-                          <Send
-                            className="h-[14px] w-[14px] text-[#6f7175]"
-                            strokeWidth={1.75}
-                          />
-                          Create pipeline
-                        </Link>
                       </div>
                     ) : null}
                   </div>
@@ -2743,7 +3228,8 @@ function DesktopSidebar() {
                     key={`${section.label}-${item.label}`}
                     item={item}
                     pathname={pathname}
-                    currentScopeForLinks={currentScopeForLinks}
+                    currentDiscoverSearchId={currentDiscoverSearchId}
+                    currentTrackedSearchId={currentTrackedSearchId}
                     collapsed={collapsed}
                     open={true}
                     onToggle={() => undefined}
@@ -2769,6 +3255,37 @@ function DesktopSidebar() {
                       trackedSearchDocumentId
                         ? () => deleteTrackedSearch(item)
                         : undefined
+                    }
+                    openDiscoverSearchMenuId={openDiscoverSearchMenuId}
+                    deletingDiscoverSearchId={deletingDiscoverSearchId}
+                    renamingDiscoverSearchId={renamingDiscoverSearchId}
+                    editingDiscoverSearchId={editingDiscoverSearchId}
+                    renameDiscoverValue={renameDiscoverValue}
+                    renameDiscoverError={renameDiscoverError}
+                    onRenameDiscoverValueChange={(value) => {
+                      setRenameDiscoverValue(value);
+                      if (renameDiscoverError) setRenameDiscoverError(null);
+                    }}
+                    onCommitDiscoverSearchRename={() =>
+                      void saveDiscoverSearchRename()
+                    }
+                    onCancelDiscoverSearchRename={cancelDiscoverSearchRename}
+                    onToggleDiscoverSearchMenu={(child) => {
+                      const discoverSearchId = cleanId(child.discoverSearchId);
+
+                      if (!discoverSearchId) return;
+
+                      setOpenDiscoverSearchMenuId((current) =>
+                        current === discoverSearchId
+                          ? null
+                          : discoverSearchId,
+                      );
+                    }}
+                    onRenameDiscoverSearch={(child) =>
+                      openRenameDiscoverSearch(child)
+                    }
+                    onDeleteDiscoverSearch={(child) =>
+                      void deleteDiscoverSearch(child)
                     }
                   />
                 );
@@ -2825,19 +3342,20 @@ function DesktopSidebar() {
 
       <RoadmapPanel open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
 
-      <NotificationsPopover
-        open={notificationsOpen}
-        onClose={() => setNotificationsOpen(false)}
-        top={notificationsTop}
-        currentScopeForLinks={currentScopeForLinks}
-      />
-    </aside>
+      </aside>
+
+      {pipelineCreateModalOpen ? (
+        <CreateOutreachListPage
+          onClose={() => setPipelineCreateModalOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
 function MobileTopShell() {
   return (
-    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-[#FAFAFA] px-3 md:hidden">
+    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-[#F4F4F3] px-3 md:hidden">
       <div className="flex items-center gap-2">
         <BanticoLogoMark />
 
@@ -2848,7 +3366,7 @@ function MobileTopShell() {
 
       <Link
         href="/discover"
-        className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-[#FAFAFA] px-2.5 text-[12px] font-medium text-[#303030]"
+        className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-[#F4F4F3] px-2.5 text-[12px] font-medium text-[#303030]"
       >
         <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />
         Discover

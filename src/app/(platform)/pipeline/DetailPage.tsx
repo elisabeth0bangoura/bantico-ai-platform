@@ -10,16 +10,19 @@ import React, {
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
+  Building2,
   Calendar,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Copy,
   Filter,
   GamepadDirectional,
   Globe2,
   GripVertical,
+  History,
   Mail,
   MoreHorizontal,
   Plus,
@@ -28,30 +31,47 @@ import {
   StickyNote,
   Trash2,
   UserRound,
+  DollarSign,
+  CalendarCheck2,
   X,
 } from "lucide-react";
 import {
-  addDoc,
   collection,
   deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
-  orderBy,
-  query,
   serverTimestamp,
   setDoc,
   updateDoc,
   writeBatch,
 } from "firebase/firestore";
 import { useRouter, useSearchParams } from "next/navigation";
-import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
-import AddLeadModal from "./AddLeadModal";
-import OutreachCommentRightPanel from "./OutreachCommentRightPanel";
+import { onAuthStateChanged, type User } from "firebase/auth";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { auth, db } from "@/lib/firebaseClient";
+import AddLeadModal, {
+  type OpportunityRelationshipOption,
+} from "./AddLeadModal";
+
+type EnrichedRedditProfile = {
+  username?: string | null;
+  status?: string | null;
+  authorAvatarUrl?: string | null;
+  authorSnoovatarImg?: string | null;
+  authorIconImg?: string | null;
+};
+
+type EnrichRedditProfilesResponse = {
+  success?: boolean;
+  profiles?: EnrichedRedditProfile[];
+};
+
+const REDDIT_PROFILE_BATCH_SIZE = 12;
 
 type Stage = string;
 
-type Source = "LinkedIn" | "Email" | "Referral" | "Website" | "Other";
+type Source = "Reddit" | "LinkedIn" | "Email" | "Referral" | "Website" | "Other";
 
 type ContactType = "Lead" | "Prospect" | "Client" | "Partner" | "Churned";
 
@@ -78,13 +98,37 @@ type OutreachLead = {
   closeLostReason?: string;
   source: Source;
   stage: Stage;
-  lastContacted: string | null;
+  lastContacted: unknown;
+  nextInteraction?: unknown;
+  nextInteractionAt?: unknown;
+  nextContactAt?: unknown;
+  nextActionAt?: unknown;
+  followUpAt?: unknown;
+  followUpDate?: unknown;
   notes: string;
   assignedTo: string;
   createdAt: unknown;
   pipelineOrder?: number | null;
   order?: number | null;
   updatedAt?: unknown;
+  redditUsername?: string;
+  avatarUrl?: string;
+  personKey?: string;
+  pipelineId?: string;
+  trackedSearchId?: string;
+  opportunityResultId?: string;
+  relationshipId?: string | null;
+  conversationId?: string | null;
+  profileUrl?: string;
+  opportunityName?: string;
+  originalPostUrl?: string;
+  latestEvidenceUrl?: string;
+  latestEvidenceTitle?: string;
+  nextStep?: string;
+  intent?: string;
+  matchScore?: number | null;
+  contactedAt?: unknown;
+  lastInteractionAt?: unknown;
 };
 
 type Template = {
@@ -166,73 +210,90 @@ type LeadDragTarget = {
   index: number;
 };
 
-type PriorityFilter = "All" | "Low" | "Medium" | "High";
-type ConfidenceFilter = "All" | "High" | "Medium" | "Low" | "None";
+type AccountFilter = "All" | string;
 type OwnerFilter = "All" | string;
-type SortMode = "Last contacted" | "Company" | "Contract value" | "Confidence";
+type StageFilter = "All" | string;
+type RelativeDateFilter =
+  | "All"
+  | "1 day ago"
+  | "3 days ago"
+  | "1 week ago"
+  | "1 month ago"
+  | "3 months ago"
+  | "6 months ago"
+  | "1 year ago";
+
+type AccountFilterOption = {
+  name: string;
+  website?: string;
+};
+
+type SortMode =
+  | "Last contacted"
+  | "Company"
+  | "Contract value"
+  | "Confidence";
 type CalculationMode =
   | "none"
-  | "count"
+  | "ownerCount"
+  | "unassignedCount"
+  | "latestInteraction"
+  | "oldestInteraction"
   | "sumContractValue"
-  | "averageConfidence"
-  | "highestValue";
+  | "averageContractValue"
+  | "highestValue"
+  | "earliestCloseDate"
+  | "latestCloseDate"
+  // Legacy values kept so existing Firestore documents still render.
+  | "count"
+  | "averageConfidence";
+
+type CalculationSubmenu =
+  | "owner"
+  | "lastInteraction"
+  | "dealValue"
+  | "closeDate"
+  | null;
 
 const STAGES: { name: Stage; dot: string; bg: string }[] = [
-  { name: "Prospecting", dot: "#94A3B8", bg: "#F8FAFC" },
-  { name: "Reached Out", dot: "#F59E0B", bg: "#FFFBEB" },
-  { name: "Replied", dot: "#4F3BF4", bg: "#F5F3FF" },
-  { name: "Call Booked", dot: "#10B981", bg: "#ECFDF5" },
-  { name: "Converted", dot: "#8B5CF6", bg: "#F5F3FF" },
+  { name: "New", dot: "#D4D4D8", bg: "#FAFAFA" },
+  { name: "Contacted", dot: "#8B9CF6", bg: "#F5F7FF" },
+  { name: "Replied", dot: "#D89A4A", bg: "#FFF8EE" },
+  { name: "Interested", dot: "#F2B51D", bg: "#FFFBEB" },
+  { name: "Qualified", dot: "#34B75B", bg: "#F0FDF4" },
+  { name: "Customer", dot: "#4593E6", bg: "#EFF6FF" },
+  { name: "Unqualified", dot: "#E65036", bg: "#FEF2F2" },
 ];
 
-const PIPELINE_COLUMNS: PipelineStageColumn[] = [
-  {
-    id: "prospecting",
-    label: "Prospecting",
-    dot: "#94A3B8",
-    stages: ["Prospecting"],
-    defaultStage: "Prospecting",
-  },
-  {
-    id: "reached_out",
-    label: "Reached Out",
-    dot: "#F59E0B",
-    stages: ["Reached Out"],
-    defaultStage: "Reached Out",
-  },
-  {
-    id: "replied",
-    label: "Replied",
-    dot: "#4F3BF4",
-    stages: ["Replied"],
-    defaultStage: "Replied",
-  },
-  {
-    id: "booked_converted",
-    label: "Booked / Converted",
-    dot: "#10B981",
-    stages: ["Call Booked", "Converted"],
-    defaultStage: "Call Booked",
-  },
-];
+const PIPELINE_COLUMNS: PipelineStageColumn[] = STAGES.map((stage) => ({
+  id: stage.name.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+  label: stage.name,
+  dot: stage.dot,
+  stages: [stage.name],
+  defaultStage: stage.name,
+}));
 
 const STAGE_DOT_COLORS = [
+  "#D4D4D8",
+  "#D4D4D8",
+  "#D89A4A",
+  "#F2B51D",
+  "#34B75B",
+  "#4593E6",
+  "#E65036",
   "#94A3B8",
-  "#F59E0B",
-  "#4F3BF4",
-  "#10B981",
-  "#8B5CF6",
-  "#FFE2E3",
-  "#D9EAFF",
-  "#D4F7E1",
 ] as const;
 
+const DEFAULT_PIPELINE_ID = "Oppertunity";
+const DEFAULT_PIPELINE_COLLECTION = "Pipelines";
+const TRACKED_PIPELINE_COLLECTION = "pipelines";
+
 const DEFAULT_OUTREACH_LIST: OutreachListDoc = {
-  id: "sales",
-  name: "Sales",
-  emoji: "📌",
-  templateId: "sales",
-  templateName: "Sales",
+  id: DEFAULT_PIPELINE_ID,
+  name: "Opportunities",
+  emoji: "🔗",
+  templateId: "opportunities",
+  templateName: "Opportunities",
   stages: PIPELINE_COLUMNS.map((column, index) => ({
     id: column.id,
     name: column.label,
@@ -244,6 +305,244 @@ const DEFAULT_OUTREACH_LIST: OutreachListDoc = {
 
 function cleanText(value: unknown) {
   return String(value ?? "").trim();
+}
+
+function readNestedText(
+  value: unknown,
+  paths: ReadonlyArray<ReadonlyArray<string>>,
+) {
+  if (!value || typeof value !== "object") return "";
+
+  for (const path of paths) {
+    let current: unknown = value;
+
+    for (const key of path) {
+      if (!current || typeof current !== "object") {
+        current = undefined;
+        break;
+      }
+
+      current = (current as Record<string, unknown>)[key];
+    }
+
+    const result = cleanText(current);
+    if (result) return result;
+  }
+
+  return "";
+}
+
+function normalizeRelationshipUsername(value: unknown) {
+  return cleanText(value).replace(/^u\//i, "").trim();
+}
+
+function normalizeRelationshipAvatarUrl(value: string) {
+  const cleaned = value
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!cleaned) return "";
+  if (cleaned.startsWith("//")) return `https:${cleaned}`;
+  if (/^http:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  return cleaned;
+}
+
+function splitIntoBatches<T>(items: T[], batchSize: number) {
+  const batches: T[][] = [];
+
+  for (let index = 0; index < items.length; index += batchSize) {
+    batches.push(items.slice(index, index + batchSize));
+  }
+
+  return batches;
+}
+
+function getEnrichedProfileAvatar(profile: EnrichedRedditProfile) {
+  return normalizeRelationshipAvatarUrl(
+    cleanText(profile.authorSnoovatarImg) ||
+      cleanText(profile.authorAvatarUrl) ||
+      cleanText(profile.authorIconImg),
+  );
+}
+
+function getRedditFallbackAvatar(username: string) {
+  let hash = 0;
+
+  for (const character of username) {
+    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  }
+
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function getRelationshipAvatar(data: Record<string, unknown>) {
+  const avatar = readNestedText(data, [
+    ["participantPicture"],
+    ["participantAvatar"],
+    ["participantAvatarUrl"],
+    ["participantImage"],
+    ["participantImageUrl"],
+    ["participantPhoto"],
+    ["participantPhotoUrl"],
+    ["participantProfilePicture"],
+    ["participantIcon"],
+    ["participant_picture"],
+    ["participant_avatar"],
+    ["participant_avatar_url"],
+    ["participant_image_url"],
+    ["participant_profile_picture"],
+    ["avatar"],
+    ["avatarUrl"],
+    ["avatar_url"],
+    ["authorAvatarUrl"],
+    ["author_avatar_url"],
+    ["profilePicture"],
+    ["profilePictureUrl"],
+    ["profile_picture"],
+    ["profile_picture_url"],
+    ["iconImg"],
+    ["icon_img"],
+    ["snoovatarImg"],
+    ["snoovatar_img"],
+    ["participant", "picture"],
+    ["participant", "pictureUrl"],
+    ["participant", "picture_url"],
+    ["participant", "avatar"],
+    ["participant", "avatarUrl"],
+    ["participant", "avatar_url"],
+    ["participant", "image"],
+    ["participant", "imageUrl"],
+    ["participant", "photo"],
+    ["participant", "photoUrl"],
+    ["participant", "profilePicture"],
+    ["participant", "profilePictureUrl"],
+    ["participant", "iconImg"],
+    ["participant", "icon_img"],
+    ["user", "avatar"],
+    ["user", "avatarUrl"],
+    ["user", "avatar_url"],
+    ["user", "profilePicture"],
+    ["user", "profilePictureUrl"],
+    ["user", "iconImg"],
+    ["profile", "avatar"],
+    ["profile", "avatarUrl"],
+    ["profile", "avatar_url"],
+    ["profile", "profilePicture"],
+    ["profile", "profilePictureUrl"],
+    ["profile", "iconImg"],
+  ]);
+
+  return normalizeRelationshipAvatarUrl(avatar);
+}
+
+function isSelectableRedditRelationship(username: string) {
+  const normalized = username.toLowerCase();
+
+  return Boolean(username) &&
+    normalized !== "reddit" &&
+    normalized !== "redditadmin" &&
+    normalized !== "automoderator" &&
+    normalized !== "[deleted]" &&
+    !normalized.startsWith("#");
+}
+
+function mapRelationshipOption(
+  documentId: string,
+  data: Record<string, unknown>,
+  documentType: "relationship" | "reddit_chat",
+): OpportunityRelationshipOption | null {
+  const username = normalizeRelationshipUsername(
+    cleanText(data.redditUsername) ||
+      cleanText(data.username) ||
+      cleanText(data.author) ||
+      cleanText(data.personName) ||
+      cleanText(data.displayName) ||
+      cleanText(data.participantName) ||
+      cleanText(data.participantId),
+  );
+
+  if (!isSelectableRedditRelationship(username)) return null;
+
+  const personKey =
+    cleanText(data.personKey) ||
+    `reddit:${username.toLowerCase()}`;
+  const profileUrl =
+    cleanText(data.profileUrl) ||
+    cleanText(data.redditProfileUrl) ||
+    `https://www.reddit.com/user/${encodeURIComponent(username)}`;
+  const subtitle =
+    cleanText(data.whoTheyAre) ||
+    cleanText(data.who_they_are) ||
+    cleanText(data.role) ||
+    cleanText(data.jobTitle) ||
+    cleanText(data.bio) ||
+    cleanText(data.description) ||
+    (documentType === "relationship"
+      ? "Saved Reddit relationship"
+      : "Reddit conversation");
+
+  return {
+    id: personKey,
+    name: `u/${username}`,
+    redditUsername: username,
+    personKey,
+    relationshipId:
+      documentType === "relationship"
+        ? documentId
+        : cleanText(data.relationshipId) || null,
+    conversationId:
+      documentType === "reddit_chat"
+        ? documentId
+        : cleanText(data.conversationId) ||
+          cleanText(data.redditChatId) ||
+          null,
+    subtitle,
+    avatarUrl: getRelationshipAvatar(data) || getRedditFallbackAvatar(username),
+    email: cleanText(data.email) || undefined,
+    website: profileUrl,
+    profileUrl,
+    source: "Reddit",
+  };
+}
+
+function mergeRelationshipOptions(
+  chatRelationships: OpportunityRelationshipOption[],
+  savedRelationships: OpportunityRelationshipOption[],
+) {
+  const relationshipMap = new Map<string, OpportunityRelationshipOption>();
+
+  for (const relationship of chatRelationships) {
+    relationshipMap.set(relationship.personKey, relationship);
+  }
+
+  for (const relationship of savedRelationships) {
+    const existing = relationshipMap.get(relationship.personKey);
+
+    relationshipMap.set(relationship.personKey, {
+      ...existing,
+      ...relationship,
+      relationshipId:
+        relationship.relationshipId || existing?.relationshipId || null,
+      conversationId:
+        existing?.conversationId || relationship.conversationId || null,
+      avatarUrl: relationship.avatarUrl || existing?.avatarUrl,
+      subtitle:
+        relationship.subtitle ||
+        existing?.subtitle ||
+        "Reddit relationship",
+      email: relationship.email || existing?.email,
+      website: relationship.website || existing?.website,
+      profileUrl: relationship.profileUrl || existing?.profileUrl,
+    });
+  }
+
+  return Array.from(relationshipMap.values()).sort((first, second) =>
+    first.name.localeCompare(second.name),
+  );
 }
 
 function getLeadOrderValue(lead: OutreachLead, fallbackIndex: number) {
@@ -283,7 +582,7 @@ function getOutreachListTitle(list: OutreachListDoc | null, fallbackId = "sales"
     cleanText(list?.name) ||
     cleanText(list?.title) ||
     cleanText(list?.listName) ||
-    (fallbackId === "sales" ? "Sales" : "Outreach")
+    (fallbackId ? "Pipeline" : "Opportunities")
   );
 }
 
@@ -342,121 +641,190 @@ function buildPipelineColumnsFromList(list: OutreachListDoc | null) {
   }));
 }
 
+function getPipelineCollectionName(pipelineId: string) {
+  return pipelineId === DEFAULT_PIPELINE_ID
+    ? DEFAULT_PIPELINE_COLLECTION
+    : TRACKED_PIPELINE_COLLECTION;
+}
+
+function removeUndefinedFields<T extends Record<string, unknown>>(value: T) {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, fieldValue]) => fieldValue !== undefined),
+  ) as T;
+}
+
 function getLeadCollectionRef(
   ownerUidForReads: string,
-  projectId: string,
-  outreachListId: string,
+  _projectId: string,
+  pipelineId: string,
 ) {
   return collection(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
-    projectId,
-    "OutreachLists",
-    outreachListId,
-    "Leads",
+    getPipelineCollectionName(pipelineId),
+    pipelineId,
+    "people",
   );
 }
 
 function getLeadDocRef(
   ownerUidForReads: string,
-  projectId: string,
-  outreachListId: string,
+  _projectId: string,
+  pipelineId: string,
   leadId: string,
 ) {
   return doc(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
-    projectId,
-    "OutreachLists",
-    outreachListId,
-    "Leads",
+    getPipelineCollectionName(pipelineId),
+    pipelineId,
+    "people",
     leadId,
   );
 }
 
-function getOutreachListCollectionRef(ownerUidForReads: string, projectId: string) {
+function getOutreachListCollectionRef(
+  ownerUidForReads: string,
+  _projectId: string,
+) {
   return collection(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
-    projectId,
-    "OutreachLists",
+    "pipelines",
   );
 }
 
 function getOutreachListDocRef(
   ownerUidForReads: string,
-  projectId: string,
-  outreachListId: string,
+  _projectId: string,
+  pipelineId: string,
 ) {
   return doc(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
+    getPipelineCollectionName(pipelineId),
+    pipelineId,
+  );
+}
+
+async function ensurePipelineDocument(
+  ownerUidForReads: string,
+  projectId: string,
+  pipelineId: string,
+) {
+  if (!ownerUidForReads || !pipelineId) return;
+
+  const pipelineRef = getOutreachListDocRef(
+    ownerUidForReads,
     projectId,
-    "OutreachLists",
-    outreachListId,
+    pipelineId,
+  );
+  const pipelineSnapshot = await getDoc(pipelineRef);
+
+  if (pipelineSnapshot.exists()) return;
+
+  const isDefaultPipeline = pipelineId === DEFAULT_PIPELINE_ID;
+  const pipelineName = isDefaultPipeline ? "Opportunities" : "Pipeline";
+  const now = serverTimestamp();
+
+  await setDoc(
+    pipelineRef,
+    {
+      id: pipelineId,
+      pipelineId,
+      trackedSearchId: pipelineId,
+      name: pipelineName,
+      title: pipelineName,
+      listName: pipelineName,
+      emoji: isDefaultPipeline ? "🔗" : "📌",
+      type: isDefaultPipeline ? "default" : "pipeline",
+      source: isDefaultPipeline ? "manual" : "opportunity_feed",
+      templateId: isDefaultPipeline ? "opportunities" : "custom",
+      templateName: pipelineName,
+      defaultView: "pipeline",
+      stages: normalizeStageDocs(DEFAULT_OUTREACH_LIST),
+      active: true,
+      archived: false,
+      deleted: false,
+      ownerUid: ownerUidForReads,
+      ownerUidForReads,
+      businessId: ownerUidForReads,
+      workspaceId: ownerUidForReads,
+      projectId,
+      firestorePath: isDefaultPipeline
+        ? `users/${ownerUidForReads}/Pipelines/Oppertunity`
+        : `users/${ownerUidForReads}/pipelines/${pipelineId}`,
+      createdAt: now,
+      updatedAt: now,
+    },
+    { merge: true },
   );
 }
 
 function getListIntegrationsCollectionRef(
   ownerUidForReads: string,
-  projectId: string,
-  outreachListId: string,
+  _projectId: string,
+  pipelineId: string,
 ) {
   return collection(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
-    projectId,
-    "OutreachLists",
-    outreachListId,
-    "Integrations",
+    getPipelineCollectionName(pipelineId),
+    pipelineId,
+    "integrations",
   );
 }
 
 function getListIntegrationDocRef(
   ownerUidForReads: string,
-  projectId: string,
-  outreachListId: string,
+  _projectId: string,
+  pipelineId: string,
   integrationId: string,
 ) {
   return doc(
     db,
-    "businesses",
+    "users",
     ownerUidForReads,
-    "Projects",
-    projectId,
-    "OutreachLists",
-    outreachListId,
-    "Integrations",
+    getPipelineCollectionName(pipelineId),
+    pipelineId,
+    "integrations",
     integrationId,
   );
 }
 
-function getSafeListActionName(title: string, fallback = "Outreach list") {
+function getSafeListActionName(title: string, fallback = "Pipeline") {
   return cleanText(title) || fallback;
 }
 
 
 
 
-const SOURCES: Source[] = ["LinkedIn", "Email", "Referral", "Website", "Other"];
-const PRIORITY_FILTERS: PriorityFilter[] = ["All", "High", "Medium", "Low"];
-const CONFIDENCE_FILTERS: ConfidenceFilter[] = [
-  "All",
-  "High",
-  "Medium",
-  "Low",
-  "None",
+const SOURCES: Source[] = [
+  "LinkedIn",
+  "Email",
+  "Referral",
+  "Website",
+  "Other",
 ];
+
+const RELATIVE_DATE_FILTERS: Exclude<
+  RelativeDateFilter,
+  "All"
+>[] = [
+  "1 day ago",
+  "3 days ago",
+  "1 week ago",
+  "1 month ago",
+  "3 months ago",
+  "6 months ago",
+  "1 year ago",
+];
+
 const SORT_MODES: SortMode[] = [
   "Last contacted",
   "Company",
@@ -464,62 +832,202 @@ const SORT_MODES: SortMode[] = [
   "Confidence",
 ];
 
-const CALCULATION_OPTIONS: Array<{
-  mode: Exclude<CalculationMode, "none">;
-  label: string;
-  description: string;
-}> = [
-  {
-    mode: "count",
-    label: "Count leads",
-    description: "Number of cards in this stage",
-  },
-  {
-    mode: "sumContractValue",
-    label: "Sum contract value",
-    description: "Total estimated value",
-  },
-  {
-    mode: "averageConfidence",
-    label: "Average confidence",
-    description: "Average close confidence",
-  },
-  {
-    mode: "highestValue",
-    label: "Highest value",
-    description: "Largest deal in this stage",
-  },
-];
-
 const TAG_COLORS = [
-  "#FFE7C2",
-  "#D9EAFF",
-  "#D4F7E1",
-  "#D5F4F6",
-  "#FFE2E3",
-  "#F1DCFF",
-  "#FFF4B8",
-  "#F1F3F5",
+  "#F8EFE3", // warm sand
+  "#EDF3F8", // dusty blue
+  "#EDF6EC", // muted sage
+  "#EAF5F4", // pale teal
+  "#FBEDE9", // soft peach
+  "#F1EFFB", // pale lavender
+  "#F7F2E5", // light ochre
+  "#F4F4F5", // neutral gray
 ] as const;
 
 const TAG_TEXT_COLORS = [
-  "#AD4E0B",
-  "#155CBD",
-  "#087D47",
-  "#0C7E88",
-  "#A91C24",
-  "#842BB2",
-  "#8B6500",
-  "#343A40",
+  "#875C2C",
+  "#315B7D",
+  "#3E6B3A",
+  "#356B68",
+  "#8A493D",
+  "#5E4E9D",
+  "#735F2E",
+  "#4A4A4F",
 ] as const;
 
+const TAG_BORDER_COLORS = [
+  "#EADBC6",
+  "#D7E3EC",
+  "#D8E8D5",
+  "#D1E6E4",
+  "#F0D6CF",
+  "#DDD8F2",
+  "#E9DEC1",
+  "#E2E2E4",
+] as const;
+
+function getTagPaletteStyle(colorIndex: number): React.CSSProperties {
+  const safeIndex =
+    ((colorIndex % TAG_COLORS.length) + TAG_COLORS.length) % TAG_COLORS.length;
+
+  return {
+    backgroundColor: TAG_COLORS[safeIndex],
+    color: TAG_TEXT_COLORS[safeIndex],
+    border: `1px solid ${TAG_BORDER_COLORS[safeIndex]}`,
+  };
+}
+
 const SOURCE_TAG_STYLES: Record<Source, React.CSSProperties> = {
-  LinkedIn: { backgroundColor: TAG_COLORS[5], color: TAG_TEXT_COLORS[5] },
-  Email: { backgroundColor: TAG_COLORS[0], color: TAG_TEXT_COLORS[0] },
-  Referral: { backgroundColor: TAG_COLORS[4], color: TAG_TEXT_COLORS[4] },
-  Website: { backgroundColor: TAG_COLORS[2], color: TAG_TEXT_COLORS[2] },
-  Other: { backgroundColor: TAG_COLORS[3], color: TAG_TEXT_COLORS[3] },
+  Reddit: getTagPaletteStyle(4),
+  LinkedIn: getTagPaletteStyle(5),
+  Email: getTagPaletteStyle(0),
+  Referral: getTagPaletteStyle(4),
+  Website: getTagPaletteStyle(2),
+  Other: getTagPaletteStyle(3),
 };
+
+function normalizePipelineStage(value: unknown): Stage {
+  const normalized = cleanText(value).toLowerCase();
+
+  const stageMap: Record<string, Stage> = {
+    new: "New",
+    lead: "New",
+    contacted: "Contacted",
+    qualification: "Qualified",
+    qualified: "Qualified",
+    replied: "Replied",
+    response: "Replied",
+    interested: "Interested",
+    demo: "Interested",
+    trial: "Interested",
+    proposal: "Interested",
+    customer: "Customer",
+    won: "Customer",
+    unqualified: "Unqualified",
+    lost: "Unqualified",
+  };
+
+  return stageMap[normalized] || "New";
+}
+
+function getPipelinePersonName(
+  data: Record<string, unknown>,
+  fallbackId: string,
+) {
+  const username = (
+    cleanText(data.redditUsername) ||
+    cleanText(data.username) ||
+    cleanText(data.author) ||
+    cleanText(data.displayName) ||
+    cleanText(data.personKey).replace(/^reddit:/i, "") ||
+    fallbackId
+  ).replace(/^u\//i, "");
+
+  return username;
+}
+
+function mapPipelinePersonDocument(
+  id: string,
+  rawData: Record<string, unknown>,
+): OutreachLead {
+  const redditUsername = getPipelinePersonName(rawData, id);
+  const profileUrl =
+    cleanText(rawData.profileUrl) ||
+    `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`;
+  const originalPostUrl =
+    cleanText(rawData.originalPostUrl) ||
+    cleanText(rawData.latestEvidenceUrl) ||
+    cleanText(rawData.postUrl);
+  const nextStep =
+    cleanText(rawData.nextStep) ||
+    cleanText(rawData.recommendedAction) ||
+    "Wait for a response";
+  const score = Number(
+    rawData.matchScore ??
+      rawData.score ??
+      rawData.relevanceScore ??
+      0,
+  );
+
+  return {
+    id,
+    name: redditUsername,
+    company: `u/${redditUsername}`,
+    website: originalPostUrl || profileUrl,
+    email: cleanText(rawData.email) || undefined,
+    location:
+      cleanText(rawData.subreddit) ||
+      cleanText(rawData.location) ||
+      "Reddit",
+    type: "Lead",
+    status: nextStep,
+    revenue: nextStep,
+    payment: "—",
+    fit: Number.isFinite(score) ? score : null,
+    contactName: `u/${redditUsername}`,
+    priority:
+      cleanText(rawData.intent) ||
+      cleanText(rawData.intentLabel) ||
+      undefined,
+    contractValue: "",
+    projectedCloseDate: null,
+    closeLostReason:
+      cleanText(rawData.opportunityName) ||
+      cleanText(rawData.latestEvidenceTitle) ||
+      cleanText(rawData.postTitle) ||
+      "",
+    source: "Reddit",
+    stage: normalizePipelineStage(rawData.stage),
+    lastContacted:
+      rawData.contactedAt ||
+      rawData.lastInteractionAt ||
+      rawData.updatedAt ||
+      rawData.createdAt ||
+      null,
+    nextInteraction:
+      rawData.followUpAt ||
+      rawData.nextInteractionAt ||
+      null,
+    notes:
+      cleanText(rawData.lastOutreachText) ||
+      cleanText(rawData.notes),
+    assignedTo: "",
+    createdAt: rawData.createdAt || rawData.contactedAt || null,
+    pipelineOrder:
+      typeof rawData.pipelineOrder === "number"
+        ? rawData.pipelineOrder
+        : typeof rawData.order === "number"
+          ? rawData.order
+          : null,
+    updatedAt: rawData.updatedAt || null,
+    redditUsername,
+    avatarUrl:
+      cleanText(rawData.avatarUrl) ||
+      cleanText(rawData.authorAvatarUrl),
+    personKey:
+      cleanText(rawData.personKey) ||
+      `reddit:${redditUsername.toLowerCase()}`,
+    pipelineId:
+      cleanText(rawData.pipelineId) ||
+      cleanText(rawData.trackedSearchId),
+    trackedSearchId: cleanText(rawData.trackedSearchId),
+    opportunityResultId: cleanText(rawData.opportunityResultId),
+    relationshipId: cleanText(rawData.relationshipId) || null,
+    originalPostUrl,
+    latestEvidenceUrl:
+      cleanText(rawData.latestEvidenceUrl) ||
+      originalPostUrl,
+    latestEvidenceTitle:
+      cleanText(rawData.latestEvidenceTitle) ||
+      cleanText(rawData.postTitle),
+    nextStep,
+    intent:
+      cleanText(rawData.intent) ||
+      cleanText(rawData.intentLabel),
+    matchScore: Number.isFinite(score) ? score : null,
+    contactedAt: rawData.contactedAt,
+    lastInteractionAt: rawData.lastInteractionAt,
+  };
+}
 
 function getTagBackground(label: string, index = 0) {
   let hash = index;
@@ -538,12 +1046,7 @@ function getTagStyle(label: string, index = 0): React.CSSProperties {
     hash = (hash * 31 + label.charCodeAt(charIndex)) >>> 0;
   }
 
-  const colorIndex = hash % TAG_COLORS.length;
-
-  return {
-    backgroundColor: TAG_COLORS[colorIndex],
-    color: TAG_TEXT_COLORS[colorIndex],
-  };
+  return getTagPaletteStyle(hash % TAG_COLORS.length);
 }
 
 const USE_CASES = [
@@ -596,325 +1099,11 @@ const TEMPLATES: Template[] = [
     tag: "Investors",
   },
 ];
-const FAKE_CONTACTS: OutreachLead[] = [
-  {
-    id: "fake-apollo",
-    name: "Apollo",
-    company: "Apollo",
-    website: "apollo.io",
-    email: "growth@apollo.io",
-    location: "New York, US",
-    type: "Lead",
-    status: "Ready to contact",
-    revenue: "USD 2,400",
-    payment: "Unpaid",
-    fit: 74,
-    source: "Email",
-    stage: "Prospecting",
-    lastContacted: "2026-05-18",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Nina Torres",
-    priority: "Low",
-    priorityColor: "#FFE7C2",
-    contractValue: "2400",
-    projectedCloseDate: "2026-06-03",
-    closeConfidence: 1,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-clay",
-    name: "Clay",
-    company: "Clay",
-    website: "clay.com",
-    email: "hello@clay.com",
-    location: "Berlin, DE",
-    type: "Prospect",
-    status: "Needs contact",
-    revenue: "USD 3,800",
-    payment: "Draft",
-    fit: 68,
-    source: "Other",
-    stage: "Reached Out",
-    lastContacted: "2026-05-20",
-    notes: "",
-    assignedTo: "Elisabeth Bangoura",
-    contactName: "Maya Lee",
-    priority: "Medium",
-    priorityColor: "#D5F4F6",
-    contractValue: "3800",
-    projectedCloseDate: "2026-06-10",
-    closeConfidence: 3,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-smartlead",
-    name: "Smartlead",
-    company: "Smartlead",
-    website: "smartlead.ai",
-    email: "team@smartlead.ai",
-    location: "Bangalore, IN",
-    type: "Lead",
-    status: "Needs contact",
-    revenue: "USD 5,200",
-    payment: "Unpaid",
-    fit: 71,
-    source: "Email",
-    stage: "Scheduled",
-    lastContacted: "2026-05-22",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Rahul Mehta",
-    priority: "High",
-    priorityColor: "#FFE2E3",
-    contractValue: "5200",
-    projectedCloseDate: "2026-06-14",
-    closeConfidence: 4,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-outreach",
-    name: "Outreach.io",
-    company: "Outreach.io",
-    website: "outreach.io",
-    email: "sales@outreach.io",
-    location: "Dubai, AE",
-    type: "Prospect",
-    status: "Ready to contact",
-    revenue: "USD 4,600",
-    payment: "Draft",
-    fit: 82,
-    source: "LinkedIn",
-    stage: "Drafting",
-    lastContacted: "2026-05-24",
-    notes: "",
-    assignedTo: "Elisabeth Bangoura",
-    contactName: "Sofia Khan",
-    priority: "High",
-    priorityColor: "#FFE2E3",
-    contractValue: "4600",
-    projectedCloseDate: "2026-06-08",
-    closeConfidence: 4,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-close",
-    name: "Close CRM",
-    company: "Close CRM",
-    website: "close.com",
-    email: "hello@close.com",
-    location: "Hamburg, DE",
-    type: "Lead",
-    status: "Needs contact",
-    revenue: "USD 2,900",
-    payment: "Unpaid",
-    fit: 76,
-    source: "Email",
-    stage: "Review",
-    lastContacted: "2026-05-25",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Jonas Weber",
-    priority: "Medium",
-    priorityColor: "#D5F4F6",
-    contractValue: "2900",
-    projectedCloseDate: "2026-06-05",
-    closeConfidence: 2,
-    closeLostReason: "Timing not right",
-    createdAt: null,
-  },
-  {
-    id: "fake-zoom",
-    name: "Zoom",
-    company: "Zoom",
-    website: "zoom.us",
-    email: "partners@zoom.us",
-    location: "Tokyo, JP",
-    type: "Partner",
-    status: "Booked",
-    revenue: "USD 6,000",
-    payment: "—",
-    fit: null,
-    source: "Other",
-    stage: "Published",
-    lastContacted: "2026-05-23",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Kei Sato",
-    priority: "Medium",
-    priorityColor: "#D9EAFF",
-    contractValue: "6000",
-    projectedCloseDate: "2026-06-18",
-    closeConfidence: 5,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-activecampaign",
-    name: "ActiveCampaign",
-    company: "ActiveCampaign",
-    website: "activecampaign.com",
-    email: "sales@activecampaign.com",
-    location: "Dakar, SN",
-    type: "Prospect",
-    status: "AI draft ready",
-    revenue: "USD 3,100",
-    payment: "Draft",
-    fit: 78,
-    source: "LinkedIn",
-    stage: "Reached Out",
-    lastContacted: "2026-05-19",
-    notes: "",
-    assignedTo: "Elisabeth Bangoura",
-    contactName: "Awa Diallo",
-    priority: "Low",
-    priorityColor: "#D4F7E1",
-    contractValue: "3100",
-    projectedCloseDate: "2026-06-12",
-    closeConfidence: 2,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-lusha",
-    name: "Lusha",
-    company: "Lusha",
-    website: "lusha.com",
-    email: "hello@lusha.com",
-    location: "Milan, IT",
-    type: "Client",
-    status: "Replied",
-    revenue: "$900/mo",
-    payment: "Overdue",
-    fit: 79,
-    source: "Other",
-    stage: "Ideas",
-    lastContacted: "2026-05-17",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Marco Rossi",
-    priority: "Medium",
-    priorityColor: "#D5F4F6",
-    contractValue: "900",
-    projectedCloseDate: "2026-06-01",
-    closeConfidence: 3,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-notion",
-    name: "Notion",
-    company: "Notion",
-    website: "notion.so",
-    email: "team@notion.so",
-    location: "San Francisco, US",
-    type: "Client",
-    status: "Became client",
-    revenue: "$4,200/mo",
-    payment: "Paid",
-    fit: 92,
-    source: "LinkedIn",
-    stage: "Outreach",
-    lastContacted: "2026-05-26",
-    notes: "",
-    assignedTo: "Elisabeth Bangoura",
-    contactName: "Sophie Brown",
-    priority: "High",
-    priorityColor: "#FFE2E3",
-    contractValue: "4200",
-    projectedCloseDate: "2026-06-21",
-    closeConfidence: 5,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-instantly",
-    name: "Instantly",
-    company: "Instantly",
-    website: "instantly.ai",
-    email: "hello@instantly.ai",
-    location: "Lagos, NG",
-    type: "Client",
-    status: "AI reaching out",
-    revenue: "$3,500/mo",
-    payment: "Paid",
-    fit: 88,
-    source: "LinkedIn",
-    stage: "Scheduled",
-    lastContacted: "2026-05-21",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Tobi Ade",
-    priority: "High",
-    priorityColor: "#FFE2E3",
-    contractValue: "3500",
-    projectedCloseDate: "2026-06-09",
-    closeConfidence: 4,
-    closeLostReason: "",
-    createdAt: null,
-  },
-  {
-    id: "fake-lemlist",
-    name: "Lemlist",
-    company: "Lemlist",
-    website: "lemlist.com",
-    email: "team@lemlist.com",
-    location: "Paris, FR",
-    type: "Client",
-    status: "Became client",
-    revenue: "$1,800/mo",
-    payment: "Paid",
-    fit: 85,
-    source: "Other",
-    stage: "Drafting",
-    lastContacted: "2026-05-16",
-    notes: "",
-    assignedTo: "Elisabeth Bangoura",
-    contactName: "Claire Martin",
-    priority: "Low",
-    priorityColor: "#FFE7C2",
-    contractValue: "1800",
-    projectedCloseDate: "2026-06-07",
-    closeConfidence: 2,
-    closeLostReason: "Waiting for internal sign-off",
-    createdAt: null,
-  },
-  {
-    id: "fake-slack",
-    name: "Slack",
-    company: "Slack",
-    website: "slack.com",
-    email: "sales@slack.com",
-    location: "Seattle, US",
-    type: "Partner",
-    status: "Interested",
-    revenue: "USD 2,700",
-    payment: "Paid",
-    fit: null,
-    source: "Website",
-    stage: "Review",
-    lastContacted: "2026-05-27",
-    notes: "",
-    assignedTo: "Alex Smith",
-    contactName: "Emma Cole",
-    priority: "Medium",
-    priorityColor: "#F1DCFF",
-    contractValue: "2700",
-    projectedCloseDate: "2026-06-16",
-    closeConfidence: 3,
-    closeLostReason: "",
-    createdAt: null,
-  },
-];
+function formatDate(value: unknown) {
+  const timestamp = getUnknownDateMs(value);
+  if (!timestamp) return null;
 
-function formatDate(d: string | null) {
-  if (!d) return null;
-
-  return new Date(d).toLocaleDateString("en-GB", {
+  return new Date(timestamp).toLocaleDateString("en-GB", {
     day: "numeric",
     month: "short",
   });
@@ -934,15 +1123,11 @@ function formatCompactDate(d?: string | null) {
 }
 
 function getLeadDisplayRevenue(lead: OutreachLead) {
-  const revenue = cleanText(lead.revenue);
-  const contractValue = cleanText(lead.contractValue);
-
-  if (revenue && revenue !== "Revenue") return revenue;
-  if (!contractValue) return revenue || "Revenue";
-
-  return contractValue.toLowerCase().startsWith("usd")
-    ? contractValue
-    : `USD ${contractValue}`;
+  return (
+    cleanText(lead.nextStep) ||
+    cleanText(lead.status) ||
+    "Wait for a response"
+  );
 }
 
 function getLeadContractValueNumber(lead: OutreachLead) {
@@ -960,16 +1145,75 @@ function formatMoneyValue(value: number) {
 }
 
 function getCalculationLabel(mode: CalculationMode) {
-  if (mode === "count") return "Count";
-  if (mode === "sumContractValue") return "Total value";
-  if (mode === "averageConfidence") return "Avg confidence";
-  if (mode === "highestValue") return "Highest value";
+  if (mode === "ownerCount") return "Owner";
+  if (mode === "unassignedCount") return "Owner";
+  if (mode === "latestInteraction") return "Last interaction";
+  if (mode === "oldestInteraction") return "Last interaction";
+  if (mode === "sumContractValue") return "Deal value";
+  if (mode === "averageContractValue") return "Deal value";
+  if (mode === "highestValue") return "Deal value";
+  if (mode === "earliestCloseDate") return "Close date";
+  if (mode === "latestCloseDate") return "Close date";
 
-  return "Add calculation";
+  // Legacy saved modes.
+  if (mode === "count") return "Owner";
+  if (mode === "averageConfidence") return "Last interaction";
+
+  return "Deal value";
+}
+
+function formatCalculationDate(timestamp: number) {
+  if (!timestamp) return "—";
+
+  return new Date(timestamp).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+  });
 }
 
 function getCalculationResult(mode: CalculationMode, leads: OutreachLead[]) {
-  if (mode === "count") return String(leads.length);
+  if (mode === "ownerCount" || mode === "count") {
+    const owners = new Set(
+      leads
+        .map((lead) => getLeadOwnerName(lead))
+        .filter((owner) => owner && owner !== "Unassigned"),
+    );
+
+    const count = owners.size;
+    return `${count} ${count === 1 ? "owner" : "owners"}`;
+  }
+
+  if (mode === "unassignedCount") {
+    return String(
+      leads.filter(
+        (lead) => getLeadOwnerName(lead) === "Unassigned",
+      ).length,
+    );
+  }
+
+  if (
+    mode === "latestInteraction" ||
+    mode === "oldestInteraction" ||
+    mode === "averageConfidence"
+  ) {
+    const timestamps = leads
+      .map(
+        (lead) =>
+          getUnknownDateMs(lead.lastContacted) ||
+          getUnknownDateMs(lead.updatedAt) ||
+          getUnknownDateMs(lead.createdAt),
+      )
+      .filter((timestamp) => timestamp > 0);
+
+    if (timestamps.length === 0) return "—";
+
+    const timestamp =
+      mode === "oldestInteraction"
+        ? Math.min(...timestamps)
+        : Math.max(...timestamps);
+
+    return formatCalculationDate(timestamp);
+  }
 
   if (mode === "sumContractValue") {
     const total = leads.reduce(
@@ -980,16 +1224,18 @@ function getCalculationResult(mode: CalculationMode, leads: OutreachLead[]) {
     return formatMoneyValue(total);
   }
 
-  if (mode === "averageConfidence") {
+  if (mode === "averageContractValue") {
     const values = leads
-      .map((lead) => Math.max(0, Math.min(5, Number(lead.closeConfidence || 0))))
+      .map((lead) => getLeadContractValueNumber(lead))
       .filter((value) => value > 0);
 
-    if (values.length === 0) return "0/5";
+    if (values.length === 0) return formatMoneyValue(0);
 
-    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const average =
+      values.reduce((sum, value) => sum + value, 0) /
+      values.length;
 
-    return `${average.toFixed(1)}/5`;
+    return formatMoneyValue(average);
   }
 
   if (mode === "highestValue") {
@@ -1001,8 +1247,27 @@ function getCalculationResult(mode: CalculationMode, leads: OutreachLead[]) {
     return formatMoneyValue(highest);
   }
 
-  return "+ Add calculation";
+  if (
+    mode === "earliestCloseDate" ||
+    mode === "latestCloseDate"
+  ) {
+    const timestamps = leads
+      .map((lead) => getUnknownDateMs(lead.projectedCloseDate))
+      .filter((timestamp) => timestamp > 0);
+
+    if (timestamps.length === 0) return "—";
+
+    const timestamp =
+      mode === "latestCloseDate"
+        ? Math.max(...timestamps)
+        : Math.min(...timestamps);
+
+    return formatCalculationDate(timestamp);
+  }
+
+  return formatMoneyValue(0);
 }
+
 
 function getUnknownDateMs(value: unknown) {
   if (!value) return 0;
@@ -1040,7 +1305,9 @@ function getLeadLastContactedSortValue(lead: OutreachLead) {
   );
 }
 
-function getLeadOwnerName(lead: OutreachLead) {
+function getLeadOwnerName(
+  lead: OutreachLead,
+) {
   return (
     cleanText(lead.assignedTo) ||
     cleanText(lead.contactName) ||
@@ -1048,37 +1315,87 @@ function getLeadOwnerName(lead: OutreachLead) {
   );
 }
 
-function getLeadConfidenceBand(value?: number | null): ConfidenceFilter {
-  const confidence = Math.max(0, Math.min(5, Number(value || 0)));
-
-  if (!confidence) return "None";
-  if (confidence >= 4) return "High";
-  if (confidence >= 2) return "Medium";
-  return "Low";
+function getLeadAccountName(
+  lead: OutreachLead,
+) {
+  return (
+    cleanText(lead.company) ||
+    cleanText(lead.name) ||
+    "Unknown account"
+  );
 }
+
+function getLeadNextInteractionMs(
+  lead: OutreachLead,
+) {
+  return (
+    getUnknownDateMs(lead.nextInteraction) ||
+    getUnknownDateMs(
+      lead.nextInteractionAt,
+    ) ||
+    getUnknownDateMs(lead.nextContactAt) ||
+    getUnknownDateMs(lead.nextActionAt) ||
+    getUnknownDateMs(lead.followUpAt) ||
+    getUnknownDateMs(lead.followUpDate)
+  );
+}
+
+function getRelativeDateWindowMs(
+  filter: RelativeDateFilter,
+) {
+  const day = 24 * 60 * 60 * 1000;
+
+  if (filter === "1 day ago") return day;
+  if (filter === "3 days ago") {
+    return day * 3;
+  }
+  if (filter === "1 week ago") {
+    return day * 7;
+  }
+  if (filter === "1 month ago") {
+    return day * 30;
+  }
+  if (filter === "3 months ago") {
+    return day * 90;
+  }
+  if (filter === "6 months ago") {
+    return day * 180;
+  }
+  if (filter === "1 year ago") {
+    return day * 365;
+  }
+
+  return 0;
+}
+
+function matchesRelativeDateFilter(
+  timestamp: number,
+  filter: RelativeDateFilter,
+) {
+  if (filter === "All") return true;
+  if (!timestamp) return false;
+
+  const age = Date.now() - timestamp;
+  const windowMs =
+    getRelativeDateWindowMs(filter);
+
+  return age >= 0 && age <= windowMs;
+}
+
 
 function getPriorityStyle(lead: OutreachLead): React.CSSProperties {
   const priority = cleanText(lead.priority).toLowerCase();
 
   if (priority === "high") {
-    return {
-      backgroundColor: TAG_COLORS[4],
-      color: TAG_TEXT_COLORS[4],
-    };
+    return getTagPaletteStyle(4);
   }
 
   if (priority === "medium") {
-    return {
-      backgroundColor: TAG_COLORS[6],
-      color: TAG_TEXT_COLORS[6],
-    };
+    return getTagPaletteStyle(6);
   }
 
   if (priority === "low") {
-    return {
-      backgroundColor: TAG_COLORS[2],
-      color: TAG_TEXT_COLORS[2],
-    };
+    return getTagPaletteStyle(2);
   }
 
   return getTagStyle(cleanText(lead.priority) || "Priority", 0);
@@ -1553,8 +1870,8 @@ function LeadCardPreview({ lead }: { lead: OutreachLead }) {
 
       <div className="mt-3 space-y-2 text-[12px] font-medium text-[#4B4B55]">
         <div className="flex items-center gap-2">
-          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-[#DADADA] text-[9px] text-[#777]">
-            $
+          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-[#DADADA] text-[#777]">
+            <ArrowRight className="h-2.5 w-2.5" />
           </span>
           <span className="truncate">{getLeadDisplayRevenue(lead)}</span>
         </div>
@@ -1695,7 +2012,7 @@ function LeadCard({
       animate={{ opacity: isDragging ? 0.2 : 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.98 }}
       className={[
-        "group relative select-none rounded-[10px] border border-[#E9E9E9] bg-white p-[10px] shadow-[0_1px_2px_rgba(24,25,37,0.04)] transition-[border-color,box-shadow,opacity] hover:border-[#D9D9D9] hover:shadow-[0_3px_10px_rgba(24,25,37,0.07)]",
+        "group relative select-none rounded-[8px] border border-[#E2E2E2] bg-white p-[8px] shadow-[0_1px_2px_rgba(0,0,0,0.035)] transition-[border-color,box-shadow,opacity] hover:border-[#D5D5D5] hover:shadow-[0_2px_6px_rgba(0,0,0,0.055)]",
         isDragging ? "cursor-grabbing" : "cursor-grab",
       ].join(" ")}
       style={{ touchAction: "none" }}
@@ -1858,15 +2175,25 @@ function LeadCard({
 
       <div className="flex min-w-0 items-center gap-2 pr-14">
         <ContactLogo name={lead.name} website={lead.website} />
-        <span className="min-w-0 truncate text-[13px] font-medium leading-5 text-[#2F2F35] underline decoration-[#D8D8D8] underline-offset-[3px]">
+        <button
+          type="button"
+          data-no-card-drag
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onClick();
+          }}
+          className="min-w-0 truncate text-left text-[13px] font-medium leading-5 text-[#2F2F35] underline decoration-[#D8D8D8] underline-offset-[3px] hover:text-[#4F3BF4]"
+          title={`Open ${lead.company || lead.name}`}
+        >
           {lead.company || lead.name}
-        </span>
+        </button>
       </div>
 
       <div className="mt-3 space-y-2 text-[12px] font-medium text-[#4B4B55]">
         <div className="flex items-center gap-2">
-          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-[#DADADA] text-[9px] text-[#777]">
-            $
+          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-[#DADADA] text-[#777]">
+            <ArrowRight className="h-2.5 w-2.5" />
           </span>
           <span className="truncate">{getLeadDisplayRevenue(lead)}</span>
         </div>
@@ -1981,7 +2308,7 @@ function ListSettingsMenu({
   onDelete: () => void;
 }) {
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
-  const actionsDisabled = !listId || listId === "sales";
+  const actionsDisabled = !listId;
 
   return (
     <motion.div
@@ -2377,212 +2704,530 @@ function ListActionModal({
 }
 
 
+
 function FilterMenu({
-  activeSource,
-  activePriority,
-  activeConfidence,
+  activeAccount,
+  activeLastInteraction,
+  activeNextInteraction,
+  activeCreatedAt,
+  activeStage,
   activeOwner,
+  accountOptions,
+  stageOptions,
   ownerOptions,
   activeCount,
-  onSelectSource,
-  onSelectPriority,
-  onSelectConfidence,
+  onSelectAccount,
+  onSelectLastInteraction,
+  onSelectNextInteraction,
+  onSelectCreatedAt,
+  onSelectStage,
   onSelectOwner,
   onClear,
-  onClose,
 }: {
-  activeSource: Source | "All";
-  activePriority: PriorityFilter;
-  activeConfidence: ConfidenceFilter;
+  activeAccount: AccountFilter;
+  activeLastInteraction: RelativeDateFilter;
+  activeNextInteraction: RelativeDateFilter;
+  activeCreatedAt: RelativeDateFilter;
+  activeStage: StageFilter;
   activeOwner: OwnerFilter;
+  accountOptions: AccountFilterOption[];
+  stageOptions: string[];
   ownerOptions: string[];
   activeCount: number;
-  onSelectSource: (source: Source | "All") => void;
-  onSelectPriority: (priority: PriorityFilter) => void;
-  onSelectConfidence: (confidence: ConfidenceFilter) => void;
-  onSelectOwner: (owner: OwnerFilter) => void;
+  onSelectAccount: (
+    account: AccountFilter,
+  ) => void;
+  onSelectLastInteraction: (
+    filter: RelativeDateFilter,
+  ) => void;
+  onSelectNextInteraction: (
+    filter: RelativeDateFilter,
+  ) => void;
+  onSelectCreatedAt: (
+    filter: RelativeDateFilter,
+  ) => void;
+  onSelectStage: (
+    stage: StageFilter,
+  ) => void;
+  onSelectOwner: (
+    owner: OwnerFilter,
+  ) => void;
   onClear: () => void;
-  onClose: () => void;
 }) {
-  const sourceItems: Array<Source | "All"> = ["All", ...SOURCES];
-  const ownerItems: OwnerFilter[] = ["All", ...ownerOptions];
+  type FilterCategory =
+    | "account"
+    | "lastInteraction"
+    | "nextInteraction"
+    | "createdAt"
+    | "stage"
+    | "owner";
 
-  const activePillStyle: React.CSSProperties = {
-    backgroundColor: "#FFFFFF",
-    color: "#2F2F35",
-    border: "1.5px solid #E5E5E5",
-    boxShadow: "0 1px 0 rgba(24,25,37,0.015)",
-  };
+  const [searchQuery, setSearchQuery] =
+    useState("");
+  const [accountSearch, setAccountSearch] =
+    useState("");
+  const [openSubmenu, setOpenSubmenu] =
+    useState<FilterCategory | null>(null);
 
-  const inactiveAllPillStyle: React.CSSProperties = {
-    backgroundColor: "#F5F5F5",
-    color: "#555",
-    border: "1px solid transparent",
-  };
+  const categories = useMemo(
+    () => [
+      {
+        key: "account" as const,
+        label: "Account",
+        icon: Building2,
+        active: activeAccount !== "All",
+      },
+      {
+        key: "lastInteraction" as const,
+        label: "Last interaction",
+        icon: History,
+        active:
+          activeLastInteraction !== "All",
+      },
+      {
+        key: "nextInteraction" as const,
+        label: "Next interaction",
+        icon: ArrowRight,
+        active:
+          activeNextInteraction !== "All",
+      },
+      {
+        key: "createdAt" as const,
+        label: "Created at",
+        icon: Calendar,
+        active: activeCreatedAt !== "All",
+      },
+      {
+        key: "stage" as const,
+        label: "Stage",
+        icon: Circle,
+        active: activeStage !== "All",
+      },
+      {
+        key: "owner" as const,
+        label: "Owner",
+        icon: UserRound,
+        active: activeOwner !== "All",
+      },
+    ],
+    [
+      activeAccount,
+      activeCreatedAt,
+      activeLastInteraction,
+      activeNextInteraction,
+      activeOwner,
+      activeStage,
+    ],
+  );
 
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: -6, scale: 0.98 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -6, scale: 0.98 }}
-      transition={{ duration: 0.12 }}
-      className="absolute right-0 top-[34px] z-[140] w-[286px] overflow-hidden rounded-[12px] border border-[#E8E8E8] bg-white py-1.5 shadow-[0_14px_40px_rgba(24,25,37,0.12),0_1px_2px_rgba(24,25,37,0.06)]"
-    >
-      <div className="flex items-center justify-between px-3 pb-1.5 pt-1">
-        <div className="min-w-0">
-          <p className="text-[12px] font-semibold text-[#2F2F35]">Filters</p>
-          <p className="mt-0.5 text-[11px] font-medium text-[#999]">
-            {activeCount > 0 ? `${activeCount} active` : "Show matching leads"}
-          </p>
-        </div>
+  const normalizedSearch =
+    searchQuery.trim().toLowerCase();
 
-        <div className="flex items-center gap-1">
-          {activeCount > 0 ? (
-            <button
-              type="button"
-              onClick={onClear}
-              className="h-6 rounded-[6px] px-2 text-[11px] font-semibold text-[#8677FF] hover:bg-[#F5F3FF]"
-            >
-              Clear
-            </button>
+  const filteredCategories = useMemo(
+    () =>
+      normalizedSearch
+        ? categories.filter((category) =>
+            category.label
+              .toLowerCase()
+              .includes(normalizedSearch),
+          )
+        : categories,
+    [categories, normalizedSearch],
+  );
+
+  useEffect(() => {
+    if (
+      openSubmenu &&
+      !filteredCategories.some(
+        (category) =>
+          category.key === openSubmenu,
+      )
+    ) {
+      setOpenSubmenu(null);
+    }
+  }, [filteredCategories, openSubmenu]);
+
+  const activeCategoryIndex =
+    openSubmenu === null
+      ? -1
+      : categories.findIndex(
+          (category) =>
+            category.key === openSubmenu,
+        );
+
+  const submenuTop =
+    activeCategoryIndex < 0
+      ? 36
+      : 36 + activeCategoryIndex * 25;
+
+  const optionButtonClassName =
+    "group flex min-h-[28px] w-full items-center gap-2 rounded-[6px] px-2.5 py-1 text-left text-[12.5px] font-medium text-[#444] transition hover:bg-[#F5F5F6]";
+
+  const renderDateOptions = (
+    activeFilter: RelativeDateFilter,
+    onSelect: (
+      filter: RelativeDateFilter,
+    ) => void,
+  ) =>
+    RELATIVE_DATE_FILTERS.map((option) => {
+      const active =
+        activeFilter === option;
+
+      return (
+        <button
+          key={option}
+          type="button"
+          onClick={() =>
+            onSelect(
+              active ? "All" : option,
+            )
+          }
+          className={[
+            optionButtonClassName,
+            active
+              ? "bg-[#F5F5F6] text-[#222]"
+              : "",
+          ].join(" ")}
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {option}
+          </span>
+          {active ? (
+            <Check className="h-3.5 w-3.5 text-[#7C6BFF]" />
           ) : null}
+        </button>
+      );
+    });
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#999] hover:bg-[#F7F7F7] hover:text-[#111]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+  const renderSubmenu = () => {
+    if (openSubmenu === "account") {
+      const normalizedAccountSearch =
+        accountSearch
+          .trim()
+          .toLowerCase();
+
+      const visibleAccounts =
+        accountOptions.filter((account) =>
+          account.name
+            .toLowerCase()
+            .includes(
+              normalizedAccountSearch,
+            ),
+        );
+
+      return (
+        <>
+          <div className="border-b border-[#EFEFF2] px-2 py-1.5">
+            <input
+              autoFocus
+              value={accountSearch}
+              onChange={(event) =>
+                setAccountSearch(
+                  event.target.value,
+                )
+              }
+              placeholder="Search accounts..."
+              className="h-7 w-full border-0 bg-transparent px-1 text-[12px] text-[#333] outline-none placeholder:text-[#AAA]"
+            />
+          </div>
+
+          <div className="max-h-[440px] overflow-y-auto p-1">
+            {visibleAccounts.length ? (
+              visibleAccounts.map(
+                (account) => {
+                  const active =
+                    activeAccount ===
+                    account.name;
+
+                  return (
+                    <button
+                      key={account.name}
+                      type="button"
+                      onClick={() =>
+                        onSelectAccount(
+                          active
+                            ? "All"
+                            : account.name,
+                        )
+                      }
+                      className={[
+                        optionButtonClassName,
+                        active
+                          ? "bg-[#F5F5F6] text-[#222]"
+                          : "",
+                      ].join(" ")}
+                    >
+                      <ContactLogo
+                        name={account.name}
+                        website={
+                          account.website
+                        }
+                      />
+                      <span className="min-w-0 flex-1 truncate">
+                        {account.name}
+                      </span>
+                      {active ? (
+                        <Check className="h-3.5 w-3.5 text-[#7C6BFF]" />
+                      ) : null}
+                    </button>
+                  );
+                },
+              )
+            ) : (
+              <div className="px-2 py-5 text-[12px] text-[#999]">
+                No accounts found
+              </div>
+            )}
+          </div>
+        </>
+      );
+    }
+
+    if (
+      openSubmenu ===
+      "lastInteraction"
+    ) {
+      return (
+        <div className="p-1">
+          {renderDateOptions(
+            activeLastInteraction,
+            onSelectLastInteraction,
+          )}
         </div>
-      </div>
+      );
+    }
 
-      <div className="my-1 h-px bg-[#EFEFEF]" />
+    if (
+      openSubmenu ===
+      "nextInteraction"
+    ) {
+      return (
+        <div className="p-1">
+          {renderDateOptions(
+            activeNextInteraction,
+            onSelectNextInteraction,
+          )}
+        </div>
+      );
+    }
 
-      <div className="px-2 py-1">
-        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#B4B4B4]">
-          Source
-        </p>
+    if (openSubmenu === "createdAt") {
+      return (
+        <div className="p-1">
+          {renderDateOptions(
+            activeCreatedAt,
+            onSelectCreatedAt,
+          )}
+        </div>
+      );
+    }
 
-        <div className="flex flex-wrap gap-1.5">
-          {sourceItems.map((item) => {
-            const active = activeSource === item;
+    if (openSubmenu === "stage") {
+      return (
+        <div className="p-1">
+          {stageOptions.map((stage) => {
+            const active =
+              activeStage === stage;
 
             return (
               <button
-                key={item}
+                key={stage}
                 type="button"
-                onClick={() => onSelectSource(item)}
-                className="inline-flex h-[25px] items-center gap-1 rounded-[6px] px-2 text-[11px] font-semibold transition hover:opacity-90"
-                style={
-                  active
-                    ? activePillStyle
-                    : item === "All"
-                      ? inactiveAllPillStyle
-                      : SOURCE_TAG_STYLES[item]
+                onClick={() =>
+                  onSelectStage(
+                    active
+                      ? "All"
+                      : stage,
+                  )
                 }
-              >
-                {item}
-                {active ? <Check className="h-3 w-3" /> : null}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="my-1 h-px bg-[#EFEFEF]" />
-
-      <div className="px-2 py-1">
-        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#B4B4B4]">
-          Priority
-        </p>
-
-        <div className="grid grid-cols-4 gap-1">
-          {PRIORITY_FILTERS.map((priority, index) => {
-            const active = activePriority === priority;
-
-            return (
-              <button
-                key={priority}
-                type="button"
-                onClick={() => onSelectPriority(priority)}
-                className="flex h-[28px] items-center justify-center rounded-[7px] px-2 text-[11px] font-semibold transition hover:opacity-90"
-                style={
+                className={[
+                  optionButtonClassName,
                   active
-                    ? activePillStyle
-                    : priority === "All"
-                      ? inactiveAllPillStyle
-                      : getTagStyle(priority, index)
-                }
+                    ? "bg-[#F5F5F6] text-[#222]"
+                    : "",
+                ].join(" ")}
               >
-                {priority}
+                <span className="min-w-0 flex-1 truncate">
+                  {stage}
+                </span>
+                {active ? (
+                  <Check className="h-3.5 w-3.5 text-[#7C6BFF]" />
+                ) : null}
               </button>
             );
           })}
         </div>
-      </div>
+      );
+    }
 
-      <div className="my-1 h-px bg-[#EFEFEF]" />
-
-      <div className="px-2 py-1">
-        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#B4B4B4]">
-          Deal confidence
-        </p>
-
-        <div className="grid grid-cols-5 gap-1">
-          {CONFIDENCE_FILTERS.map((confidence) => {
-            const active = activeConfidence === confidence;
-
-            return (
-              <button
-                key={confidence}
-                type="button"
-                onClick={() => onSelectConfidence(confidence)}
-                className="flex h-[28px] items-center justify-center rounded-[7px] px-1.5 text-[11px] font-semibold transition hover:opacity-90"
-                style={active ? activePillStyle : inactiveAllPillStyle}
-              >
-                {confidence}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="my-1 h-px bg-[#EFEFEF]" />
-
-      <div className="px-2 py-1">
-        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#B4B4B4]">
-          Owner
-        </p>
-
-        <div className="hide-scrollbar max-h-[128px] overflow-y-auto">
-          {ownerItems.map((owner) => {
-            const active = activeOwner === owner;
+    if (openSubmenu === "owner") {
+      return (
+        <div className="max-h-[360px] overflow-y-auto p-1">
+          {ownerOptions.map((owner) => {
+            const active =
+              activeOwner === owner;
 
             return (
               <button
                 key={owner}
                 type="button"
-                onClick={() => onSelectOwner(owner)}
-                className="flex h-[32px] w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12px] font-medium transition hover:bg-[#F7F7F7]"
-                style={active ? activePillStyle : undefined}
+                onClick={() =>
+                  onSelectOwner(
+                    active
+                      ? "All"
+                      : owner,
+                  )
+                }
+                className={[
+                  optionButtonClassName,
+                  active
+                    ? "bg-[#F5F5F6] text-[#222]"
+                    : "",
+                ].join(" ")}
               >
-                <span
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
-                  style={{
-                    backgroundColor: "#F1F1F3",
-                    color: "#777",
-                  }}
-                >
-                  {owner === "All" ? "*" : owner.slice(0, 1).toUpperCase()}
+                <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[#F0F0F2] text-[9px] font-semibold text-[#777]">
+                  {owner
+                    .slice(0, 1)
+                    .toUpperCase()}
                 </span>
-                <span className="min-w-0 flex-1 truncate">{owner}</span>
-                {active ? <Check className="h-3.5 w-3.5 text-[#999]" /> : null}
+                <span className="min-w-0 flex-1 truncate">
+                  {owner}
+                </span>
+                {active ? (
+                  <Check className="h-3.5 w-3.5 text-[#7C6BFF]" />
+                ) : null}
               </button>
             );
           })}
         </div>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <motion.div
+      initial={{
+        opacity: 0,
+        y: -6,
+        scale: 0.98,
+      }}
+      animate={{
+        opacity: 1,
+        y: 0,
+        scale: 1,
+      }}
+      exit={{
+        opacity: 0,
+        y: -6,
+        scale: 0.98,
+      }}
+      transition={{ duration: 0.12 }}
+      onMouseLeave={() =>
+        setOpenSubmenu(null)
+      }
+      className="absolute left-0 top-[32px] z-[300] overflow-visible"
+    >
+      <div className="w-[196px] overflow-hidden rounded-[10px] border border-[#E5E5E8] bg-white shadow-[0_10px_28px_rgba(0,0,0,0.09),0_1px_2px_rgba(0,0,0,0.04)]">
+        <div className="border-b border-[#EFEFF2] px-2 py-1.5">
+          <input
+            value={searchQuery}
+            onChange={(event) =>
+              setSearchQuery(
+                event.target.value,
+              )
+            }
+            placeholder="Search filters..."
+            className="h-7 w-full border-0 bg-transparent px-1 text-[12px] text-[#333] outline-none placeholder:text-[#AAA]"
+          />
+        </div>
+
+        <div className="p-1">
+          {filteredCategories.length ? (
+            filteredCategories.map(
+              (category) => {
+                const Icon =
+                  category.icon;
+                const active =
+                  openSubmenu ===
+                  category.key;
+
+                return (
+                  <button
+                    key={category.key}
+                    type="button"
+                    onMouseEnter={() => {
+                      setOpenSubmenu(
+                        category.key,
+                      );
+
+                      if (
+                        category.key !==
+                        "account"
+                      ) {
+                        setAccountSearch(
+                          "",
+                        );
+                      }
+                    }}
+                    onFocus={() =>
+                      setOpenSubmenu(
+                        category.key,
+                      )
+                    }
+                    onClick={() =>
+                      setOpenSubmenu(
+                        category.key,
+                      )
+                    }
+                    className={[
+                      "flex h-[25px] w-full items-center gap-2 rounded-[6px] px-2 text-left transition",
+                      active
+                        ? "bg-[#F3F3F4]"
+                        : "hover:bg-[#F5F5F6]",
+                    ].join(" ")}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0 text-[#666]" />
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-[#3F3F44]">
+                      {category.label}
+                    </span>
+                    {category.active ? (
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#7C6BFF]" />
+                    ) : null}
+                    <ChevronRight className="h-3 w-3 shrink-0 text-[#A0A0A5]" />
+                  </button>
+                );
+              },
+            )
+          ) : (
+            <div className="px-2 py-5 text-[12px] text-[#999]">
+              No filters found
+            </div>
+          )}
+        </div>
+
+        {activeCount > 0 ? (
+          <div className="border-t border-[#EFEFF2] p-1">
+            <button
+              type="button"
+              onClick={onClear}
+              className="flex h-7 w-full items-center rounded-[6px] px-2 text-left text-[12px] font-medium text-[#666] hover:bg-[#F5F5F6] hover:text-[#333]"
+            >
+              Clear filters
+            </button>
+          </div>
+        ) : null}
       </div>
+
+      {openSubmenu ? (
+        <div
+          className="absolute left-[200px] w-[196px] overflow-hidden rounded-[9px] border border-[#E5E5E8] bg-white shadow-[0_10px_28px_rgba(0,0,0,0.09),0_1px_2px_rgba(0,0,0,0.04)]"
+          style={{ top: submenuTop }}
+        >
+          {renderSubmenu()}
+        </div>
+      ) : null}
     </motion.div>
   );
 }
@@ -2645,6 +3290,85 @@ function SortMenu({
 }
 
 
+function CalculationSubmenuItem({
+  label,
+  active,
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={[
+        "flex min-h-[32px] w-full items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[13px] font-medium text-[#555] hover:bg-[#F2F2F2] hover:text-[#333]",
+        active ? "bg-[#F2F2F2] text-[#333]" : "",
+      ].join(" ")}
+    >
+      <span className="truncate">{label}</span>
+      {active ? (
+        <Check className="h-3.5 w-3.5 text-[#555]" />
+      ) : null}
+    </button>
+  );
+}
+
+function CalculationSubmenuPanel({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="absolute left-[calc(100%+6px)] top-0 z-[95] w-[210px] rounded-[8px] border border-[#E3E3E3] bg-white p-1 shadow-[0_10px_28px_rgba(0,0,0,0.10),0_1px_2px_rgba(0,0,0,0.05)]">
+      {children}
+    </div>
+  );
+}
+
+function CalculationCategoryRow({
+  icon,
+  label,
+  active,
+  onOpen,
+  children,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  active: boolean;
+  onOpen: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="relative"
+      onMouseEnter={onOpen}
+    >
+      <button
+        type="button"
+        onClick={onOpen}
+        className={[
+          "flex min-h-[32px] w-full items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-left text-[13px] font-medium text-[#555] hover:bg-[#F2F2F2] hover:text-[#333]",
+          active ? "bg-[#F2F2F2] text-[#333]" : "",
+        ].join(" ")}
+      >
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[#666]">
+          {icon}
+        </span>
+        <span className="min-w-0 flex-1 truncate">
+          {label}
+        </span>
+        <ChevronRight className="ml-auto h-3 w-3 shrink-0 text-[#A0A0A0]" />
+      </button>
+
+      {active ? children : null}
+    </div>
+  );
+}
+
+
 function PipelineColumn({
   stage,
   pipelineColumns,
@@ -2681,6 +3405,8 @@ function PipelineColumn({
   onSelectCalculation: (stageId: string, mode: CalculationMode) => void;
 }) {
   const [calculationMenuOpen, setCalculationMenuOpen] = useState(false);
+  const [calculationSubmenu, setCalculationSubmenu] =
+    useState<CalculationSubmenu>(null);
   const calculationRef = useRef<HTMLDivElement>(null);
   const calculationResult = getCalculationResult(calculationMode, leads);
   const calculationLabel = getCalculationLabel(calculationMode);
@@ -2695,6 +3421,7 @@ function PipelineColumn({
 
       if (calculationRef.current && target && !calculationRef.current.contains(target)) {
         setCalculationMenuOpen(false);
+        setCalculationSubmenu(null);
       }
     }
 
@@ -2712,20 +3439,20 @@ function PipelineColumn({
       data-pipeline-label={stage.label}
       data-pipeline-default-stage={stage.defaultStage}
       className={[
-        "flex min-h-full min-w-0 flex-col border-r border-[#F2F2F2] px-3 py-3 transition-colors duration-150 last:border-r-0",
-        isDragOver ? "bg-[#FAFAFF] ring-1 ring-inset ring-[#DAD7FF]" : "bg-white",
+        "relative flex h-full w-[246px] shrink-0 flex-col overflow-x-hidden px-1.5 transition-colors duration-150",
+        isDragOver ? "bg-[#F7F7FF] ring-1 ring-inset ring-[#DAD7FF]" : "bg-[#FAFAFA]",
       ].join(" ")}
     >
-      <div className="mb-3 flex h-[28px] items-center justify-between px-1">
+      <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5 hover:bg-[#F5F5F5]">
         <div className="flex min-w-0 items-center gap-2">
           <span
-            className="h-[9px] w-[9px] shrink-0 rounded-full"
+            className="h-[12px] w-[12px] shrink-0 rounded-full border border-white shadow-[0_0_0_1px_rgba(0,0,0,0.10)]"
             style={{ backgroundColor: stage.dot }}
           />
-          <span className="truncate text-[13px] font-semibold text-[#2F2F35]">
+          <span className="truncate text-[12px] font-semibold text-[#343434]">
             {stage.label}
           </span>
-          <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-[#F2F2F2] px-1 text-[10px] font-semibold text-[#8A8A8F]">
+          <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#F2F2F2] px-1 text-[10px] font-semibold text-[#777]">
             {leads.length}
           </span>
         </div>
@@ -2745,13 +3472,13 @@ function PipelineColumn({
 
       <button
         onClick={() => onOpenAddLead(stage.defaultStage)}
-        className="mb-3 flex h-[32px] items-center gap-2 rounded-[8px] px-1 text-left text-[13px] font-medium text-[#777] hover:bg-[#F7F7F7] hover:text-[#333]"
+        className="mb-[7px] flex h-[32px] w-full items-center gap-2 rounded-[6px] border border-[#E2E2E2] bg-white px-3 text-left text-[12px] font-medium text-[#777] shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#D8D8D8] hover:bg-[#F8F8F8] hover:text-[#333]"
       >
-        <Plus className="h-3.5 w-3.5 text-[#9A9AA3]" />
-        Add to List
+        <Plus className="h-3.5 w-3.5 text-[#999]" />
+        Create opportunity
       </button>
 
-      <div className="flex flex-col gap-2 pb-4">
+      <div className="flex flex-col gap-[7px] pb-4">
         <AnimatePresence>
           {leads.map((lead) => (
             <LeadCard
@@ -2772,7 +3499,7 @@ function PipelineColumn({
 
       <div
         ref={calculationRef}
-        className="sticky bottom-0 mt-auto shrink-0 border-t border-[#F1F1F1] bg-white"
+        className="sticky bottom-0 mt-auto shrink-0 bg-[#FAFAFA]"
       >
         <div className="relative">
           <AnimatePresence>
@@ -2782,87 +3509,252 @@ function PipelineColumn({
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 6, scale: 0.98 }}
                 transition={{ duration: 0.12 }}
-                className="absolute bottom-[38px] left-1/2 z-[80] w-[224px] -translate-x-1/2 overflow-hidden rounded-[12px] border border-[#E8E8E8] bg-white py-1.5 shadow-[0_14px_40px_rgba(24,25,37,0.12),0_1px_2px_rgba(24,25,37,0.06)]"
+                className="absolute bottom-[38px] left-1/2 z-[90] w-[240px] -translate-x-1/2 overflow-visible rounded-[8px] border border-[#E3E3E3] bg-white p-1 shadow-[0_10px_28px_rgba(0,0,0,0.10),0_1px_2px_rgba(0,0,0,0.05)]"
+                onMouseLeave={() =>
+                  setCalculationSubmenu(null)
+                }
               >
-                <div className="px-3 pb-1.5 pt-1 text-[12px] font-semibold text-[#2F2F35]">
-                  Add calculation
-                </div>
-
-                {CALCULATION_OPTIONS.map((option) => {
-                  const active = calculationMode === option.mode;
-
-                  return (
-                    <button
-                      key={option.mode}
-                      type="button"
+                <CalculationCategoryRow
+                  icon={<UserRound className="h-4 w-4" />}
+                  label="Owner"
+                  active={calculationSubmenu === "owner"}
+                  onOpen={() => setCalculationSubmenu("owner")}
+                >
+                  <CalculationSubmenuPanel>
+                    <CalculationSubmenuItem
+                      label="Count unique owners"
+                      active={
+                        calculationMode === "ownerCount" ||
+                        calculationMode === "count"
+                      }
                       onClick={() => {
-                        onSelectCalculation(stage.id, option.mode);
+                        onSelectCalculation(
+                          stage.id,
+                          "ownerCount",
+                        );
                         setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
                       }}
-                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-[#F7F7F7]"
-                    >
-                      <span
-                        className={[
-                          "flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border text-[10px]",
-                          active
-                            ? "border-[#8677FF] bg-[#8677FF] text-white"
-                            : "border-[#E2E2E2] bg-white text-transparent",
-                        ].join(" ")}
-                      >
-                        ✓
-                      </span>
-
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[13px] font-medium text-[#2F2F35]">
-                          {option.label}
-                        </span>
-                        <span className="block truncate text-[11px] font-medium text-[#999]">
-                          {option.description}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-
-                {hasCalculation ? (
-                  <>
-                    <div className="my-1 h-px bg-[#EFEFEF]" />
-                    <button
-                      type="button"
+                    />
+                    <CalculationSubmenuItem
+                      label="Unassigned"
+                      active={
+                        calculationMode ===
+                        "unassignedCount"
+                      }
                       onClick={() => {
-                        onSelectCalculation(stage.id, "none");
+                        onSelectCalculation(
+                          stage.id,
+                          "unassignedCount",
+                        );
                         setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
                       }}
-                      className="flex h-[34px] w-full items-center gap-2.5 px-3 text-left text-[13px] font-medium text-[#D04545] hover:bg-[#FFF5F5]"
-                    >
-                      Clear calculation
-                    </button>
-                  </>
-                ) : null}
+                    />
+                  </CalculationSubmenuPanel>
+                </CalculationCategoryRow>
+
+                <CalculationCategoryRow
+                  icon={<History className="h-4 w-4" />}
+                  label="Last interaction"
+                  active={
+                    calculationSubmenu ===
+                    "lastInteraction"
+                  }
+                  onOpen={() =>
+                    setCalculationSubmenu(
+                      "lastInteraction",
+                    )
+                  }
+                >
+                  <CalculationSubmenuPanel>
+                    <CalculationSubmenuItem
+                      label="Most recent"
+                      active={
+                        calculationMode ===
+                          "latestInteraction" ||
+                        calculationMode ===
+                          "averageConfidence"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "latestInteraction",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                    <CalculationSubmenuItem
+                      label="Oldest"
+                      active={
+                        calculationMode ===
+                        "oldestInteraction"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "oldestInteraction",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                  </CalculationSubmenuPanel>
+                </CalculationCategoryRow>
+
+                <CalculationCategoryRow
+                  icon={<DollarSign className="h-4 w-4" />}
+                  label="Deal value"
+                  active={
+                    calculationSubmenu === "dealValue"
+                  }
+                  onOpen={() =>
+                    setCalculationSubmenu("dealValue")
+                  }
+                >
+                  <CalculationSubmenuPanel>
+                    <CalculationSubmenuItem
+                      label="Sum"
+                      active={
+                        calculationMode ===
+                        "sumContractValue"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "sumContractValue",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                    <CalculationSubmenuItem
+                      label="Average"
+                      active={
+                        calculationMode ===
+                        "averageContractValue"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "averageContractValue",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                    <CalculationSubmenuItem
+                      label="Highest"
+                      active={
+                        calculationMode ===
+                        "highestValue"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "highestValue",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                  </CalculationSubmenuPanel>
+                </CalculationCategoryRow>
+
+                <CalculationCategoryRow
+                  icon={
+                    <CalendarCheck2 className="h-4 w-4" />
+                  }
+                  label="Close date"
+                  active={
+                    calculationSubmenu === "closeDate"
+                  }
+                  onOpen={() =>
+                    setCalculationSubmenu("closeDate")
+                  }
+                >
+                  <CalculationSubmenuPanel>
+                    <CalculationSubmenuItem
+                      label="Earliest"
+                      active={
+                        calculationMode ===
+                        "earliestCloseDate"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "earliestCloseDate",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                    <CalculationSubmenuItem
+                      label="Latest"
+                      active={
+                        calculationMode ===
+                        "latestCloseDate"
+                      }
+                      onClick={() => {
+                        onSelectCalculation(
+                          stage.id,
+                          "latestCloseDate",
+                        );
+                        setCalculationMenuOpen(false);
+                        setCalculationSubmenu(null);
+                      }}
+                    />
+                  </CalculationSubmenuPanel>
+                </CalculationCategoryRow>
+
+                <div className="-mx-1 my-1 h-px bg-[#E7E7E7]" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectCalculation(stage.id, "none");
+                    setCalculationMenuOpen(false);
+                    setCalculationSubmenu(null);
+                  }}
+                  className="flex min-h-[32px] w-full items-center rounded-[6px] px-2.5 py-1.5 text-left text-[13px] font-medium text-[#555] hover:bg-[#F2F2F2] hover:text-[#333]"
+                >
+                  Clear
+                </button>
               </motion.div>
             ) : null}
           </AnimatePresence>
 
           <button
             type="button"
-            onClick={() => setCalculationMenuOpen((open) => !open)}
+            onClick={() => {
+              setCalculationMenuOpen((open) => {
+                const nextOpen = !open;
+
+                if (!nextOpen) {
+                  setCalculationSubmenu(null);
+                }
+
+                return nextOpen;
+              });
+            }}
             className={[
-              "flex h-[36px] w-full items-center justify-center gap-2 px-2 text-[12px] font-medium transition-colors",
-              hasCalculation
-                ? "text-[#666] hover:bg-[#FAFAFA] hover:text-[#181925]"
-                : "text-[#9A9AA3] hover:text-[#4F3BF4]",
+              "flex h-[36px] w-full items-center justify-center rounded-[6px] px-2 text-[12px] font-medium transition-colors hover:bg-[#F2F2F2] hover:text-[#343434]",
+              calculationMenuOpen
+                ? "bg-[#F2F2F2] text-[#555]"
+                : "text-[#8A8A8A]",
             ].join(" ")}
+            title={
+              hasCalculation
+                ? `${calculationLabel}: ${calculationResult}`
+                : "Add summary"
+            }
           >
-            {hasCalculation ? (
-              <>
-                <span className="truncate">{calculationLabel}</span>
-                <span className="truncate font-semibold text-[#181925]">
-                  {calculationResult}
-                </span>
-              </>
-            ) : (
-              "+ Add calculation"
-            )}
+            <span className="truncate">
+              {hasCalculation
+                ? `${calculationLabel} · ${calculationResult}`
+                : "+ Add summary"}
+            </span>
           </button>
         </div>
       </div>
@@ -2878,8 +3770,8 @@ function PipelineColumnShimmer({
   cardCount?: number;
 }) {
   return (
-    <div className="flex min-h-full min-w-0 flex-col border-r border-[#F2F2F2] bg-white px-3 py-3 last:border-r-0">
-      <div className="mb-3 flex h-[28px] items-center justify-between px-1">
+    <div className="flex h-full w-[246px] shrink-0 flex-col bg-[#FAFAFA] px-1.5">
+      <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <span
             className="h-[9px] w-[9px] shrink-0 rounded-full"
@@ -2903,9 +3795,9 @@ function PipelineColumnShimmer({
         </div>
       </div>
 
-      <div className="mb-3 flex h-[32px] items-center gap-2 rounded-[8px] px-1 text-[13px] font-medium text-[#B8B8BE]">
+      <div className="mb-[7px] flex h-[32px] items-center gap-2 rounded-[6px] border border-[#ECECEC] bg-white px-3 text-[12px] font-medium text-[#B8B8BE]">
         <Plus className="h-3.5 w-3.5 text-[#C9C9CF]" />
-        Add to List
+        Create opportunity
       </div>
 
       <div className="flex flex-col gap-2 pb-4">
@@ -2944,8 +3836,8 @@ function PipelineColumnShimmer({
         ))}
       </div>
 
-      <div className="sticky bottom-0 mt-auto flex h-[36px] shrink-0 items-center justify-center border-t border-[#F1F1F1] bg-white text-[12px] font-medium text-[#C0C0C6]">
-        + Add calculation
+      <div className="sticky bottom-0 mt-auto flex h-[36px] shrink-0 items-center justify-center bg-[#FAFAFA] px-2 text-[12px] font-medium text-[#C0C0C6]">
+        <span>+ Add summary</span>
       </div>
     </div>
   );
@@ -2953,29 +3845,40 @@ function PipelineColumnShimmer({
 
 const SETUP_KEY = "bantico:outreach:setup";
 
-export default function OutreachPage() {
-  const scope = useBanticoScope() as any;
+export default function DetailPage() {
   const searchParams = useSearchParams();
   const router = useRouter();
 
-  const ownerUidForReads =
-    scope?.ownerUidForReads ||
-    scope?.ownerUid ||
-    searchParams.get("ownerUidForReads") ||
-    searchParams.get("ownerUid") ||
-    "";
+  const [currentUser, setCurrentUser] =
+    useState<User | null>(auth.currentUser);
+  const [availablePipelines, setAvailablePipelines] =
+    useState<OutreachListDoc[]>([]);
+  const [pipelinesLoaded, setPipelinesLoaded] = useState(false);
 
+  useEffect(() => {
+    return onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+    });
+  }, []);
+
+  const ownerUidForReads = cleanText(currentUser?.uid);
+
+  const requestedPipelineId = cleanText(
+    searchParams.get("pipelineId") ||
+      searchParams.get("trackedSearchId") ||
+      searchParams.get("outreachListId") ||
+      searchParams.get("listId"),
+  );
+
+  // `/pipeline` is the built-in Opportunities pipeline. Tracked-search
+  // pipelines are selected only when their ID is present in the URL.
   const selectedOutreachListId =
-    cleanText(searchParams.get("outreachListId") || searchParams.get("listId")) ||
-    "sales";
+    requestedPipelineId || DEFAULT_PIPELINE_ID;
 
-  const projectId =
-    cleanText(
-      scope?.projectIdForReads ||
-        scope?.projectId ||
-        searchParams.get("projectIdForReads") ||
-        searchParams.get("projectId"),
-    ) || "";
+  // Kept as a compatibility argument for the existing helper signatures.
+  // Tracked pipelines remain under users/{uid}/pipelines. The built-in
+  // Opportunities pipeline is stored at users/{uid}/Pipelines/Oppertunity.
+  const projectId = "pipelines";
 
   const [leads, setLeads] = useState<OutreachLead[]>([]);
   const [outreachList, setOutreachList] =
@@ -2983,9 +3886,9 @@ export default function OutreachPage() {
   const [outreachListLoaded, setOutreachListLoaded] = useState(false);
   const [outreachListExists, setOutreachListExists] = useState(false);
   const [leadsLoaded, setLeadsLoaded] = useState(false);
-  const [demoContacts, setDemoContacts] =
-    useState<OutreachLead[]>(FAKE_CONTACTS);
-  const [selectedLead, setSelectedLead] = useState<OutreachLead | null>(null);
+  const [relationshipOptions, setRelationshipOptions] =
+    useState<OpportunityRelationshipOption[]>([]);
+  const [relationshipsLoaded, setRelationshipsLoaded] = useState(false);
   const [addLeadStage, setAddLeadStage] = useState<Stage | null>(null);
   const [showTemplates, setShowTemplates] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveLeadDrag | null>(null);
@@ -2993,11 +3896,23 @@ export default function OutreachPage() {
     useState<PipelineStageColumn | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [search, setSearch] = useState("");
-  const [sourceFilter, setSourceFilter] = useState<Source | "All">("All");
-  const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>("All");
-  const [confidenceFilter, setConfidenceFilter] =
-    useState<ConfidenceFilter>("All");
-  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("All");
+  const [searchExpanded, setSearchExpanded] = useState(false);
+  const [accountFilter, setAccountFilter] =
+    useState<AccountFilter>("All");
+  const [
+    lastInteractionFilter,
+    setLastInteractionFilter,
+  ] = useState<RelativeDateFilter>("All");
+  const [
+    nextInteractionFilter,
+    setNextInteractionFilter,
+  ] = useState<RelativeDateFilter>("All");
+  const [createdAtFilter, setCreatedAtFilter] =
+    useState<RelativeDateFilter>("All");
+  const [stageFilter, setStageFilter] =
+    useState<StageFilter>("All");
+  const [ownerFilter, setOwnerFilter] =
+    useState<OwnerFilter>("All");
   const [sortMode, setSortMode] = useState<SortMode>("Last contacted");
   const [filterMenuOpen, setFilterMenuOpen] = useState<"toolbar" | null>(
     null,
@@ -3019,18 +3934,227 @@ export default function OutreachPage() {
   const stageComposerRef = useRef<HTMLDivElement>(null);
   const toolbarFilterRef = useRef<HTMLDivElement>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
+  const enrichedRelationshipAvatarsRef = useRef<Record<string, string>>({});
+  const relationshipProfileRequestRef = useRef(0);
 
   useEffect(() => {
-    const done =
-      typeof window !== "undefined" && localStorage.getItem(SETUP_KEY);
+    enrichedRelationshipAvatarsRef.current = {};
+    relationshipProfileRequestRef.current += 1;
+    setRelationshipOptions([]);
+    setRelationshipsLoaded(false);
 
-    if (!done && selectedOutreachListId === "sales") {
-      setShowTemplates(true);
+    if (!ownerUidForReads) {
+      setRelationshipsLoaded(true);
       return;
     }
 
+    let cancelled = false;
+    let chatsReady = false;
+    let savedRelationshipsReady = false;
+    let chatRelationships: OpportunityRelationshipOption[] = [];
+    let savedRelationships: OpportunityRelationshipOption[] = [];
+
+    const publishRelationships = () => {
+      if (cancelled) return;
+
+      const mergedRelationships = mergeRelationshipOptions(
+        chatRelationships,
+        savedRelationships,
+      ).map((relationship) => {
+        const enrichedAvatar =
+          enrichedRelationshipAvatarsRef.current[
+            relationship.redditUsername.toLowerCase()
+          ];
+
+        return enrichedAvatar
+          ? { ...relationship, avatarUrl: enrichedAvatar }
+          : relationship;
+      });
+
+      setRelationshipOptions(mergedRelationships);
+
+      if (chatsReady && savedRelationshipsReady) {
+        setRelationshipsLoaded(true);
+      }
+    };
+
+    const chatsRef = collection(
+      db,
+      "users",
+      ownerUidForReads,
+      "redditChats",
+    );
+    const savedRelationshipsRef = collection(
+      db,
+      "users",
+      ownerUidForReads,
+      "relationships",
+    );
+
+    const unsubscribeChats = onSnapshot(
+      chatsRef,
+      (snapshot) => {
+        chatRelationships = snapshot.docs
+          .map((relationshipDocument) =>
+            mapRelationshipOption(
+              relationshipDocument.id,
+              relationshipDocument.data() as Record<string, unknown>,
+              "reddit_chat",
+            ),
+          )
+          .filter(
+            (
+              relationship,
+            ): relationship is OpportunityRelationshipOption =>
+              Boolean(relationship),
+          );
+        chatsReady = true;
+        publishRelationships();
+      },
+      () => {
+        chatRelationships = [];
+        chatsReady = true;
+        publishRelationships();
+      },
+    );
+
+    const unsubscribeSavedRelationships = onSnapshot(
+      savedRelationshipsRef,
+      (snapshot) => {
+        savedRelationships = snapshot.docs
+          .map((relationshipDocument) =>
+            mapRelationshipOption(
+              relationshipDocument.id,
+              relationshipDocument.data() as Record<string, unknown>,
+              "relationship",
+            ),
+          )
+          .filter(
+            (
+              relationship,
+            ): relationship is OpportunityRelationshipOption =>
+              Boolean(relationship),
+          );
+        savedRelationshipsReady = true;
+        publishRelationships();
+      },
+      () => {
+        savedRelationships = [];
+        savedRelationshipsReady = true;
+        publishRelationships();
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribeChats();
+      unsubscribeSavedRelationships();
+    };
+  }, [ownerUidForReads]);
+
+  const relationshipUsernamesKey = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          relationshipOptions
+            .map((relationship) =>
+              normalizeRelationshipUsername(relationship.redditUsername),
+            )
+            .filter(Boolean)
+            .map((username) => username.toLowerCase()),
+        ),
+      )
+        .sort()
+        .join("|"),
+    [relationshipOptions],
+  );
+
+  useEffect(() => {
+    if (!ownerUidForReads || !relationshipUsernamesKey) return;
+
+    const requestId = relationshipProfileRequestRef.current + 1;
+    relationshipProfileRequestRef.current = requestId;
+    let cancelled = false;
+
+    const usernames = relationshipUsernamesKey
+      .split("|")
+      .map((username) => username.trim())
+      .filter(Boolean);
+
+    const loadRedditProfileImages = async () => {
+      try {
+        const functions = getFunctions(auth.app, "europe-west1");
+        const enrichRedditProfiles = httpsCallable<
+          { usernames: string[] },
+          EnrichRedditProfilesResponse
+        >(functions, "enrichRedditProfiles", { timeout: 60_000 });
+
+        for (const usernameBatch of splitIntoBatches(
+          usernames,
+          REDDIT_PROFILE_BATCH_SIZE,
+        )) {
+          if (cancelled || relationshipProfileRequestRef.current !== requestId) {
+            return;
+          }
+
+          const result = await enrichRedditProfiles({
+            usernames: usernameBatch,
+          });
+
+          if (cancelled || relationshipProfileRequestRef.current !== requestId) {
+            return;
+          }
+
+          const profileImages = new Map<string, string>();
+
+          for (const profile of result.data.profiles || []) {
+            const username = normalizeRelationshipUsername(profile.username);
+            const avatarUrl = getEnrichedProfileAvatar(profile);
+
+            if (!username || !avatarUrl) continue;
+
+            profileImages.set(username.toLowerCase(), avatarUrl);
+            enrichedRelationshipAvatarsRef.current[username.toLowerCase()] =
+              avatarUrl;
+          }
+
+          if (profileImages.size === 0) continue;
+
+          setRelationshipOptions((currentRelationships) =>
+            currentRelationships.map((relationship) => {
+              const avatarUrl = profileImages.get(
+                relationship.redditUsername.toLowerCase(),
+              );
+
+              return avatarUrl
+                ? { ...relationship, avatarUrl }
+                : relationship;
+            }),
+          );
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error(
+            "Reddit relationship profile images could not be loaded",
+            error,
+          );
+        }
+      }
+    };
+
+    void loadRedditProfileImages();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerUidForReads, relationshipUsernamesKey]);
+
+  useEffect(() => {
+    // Pipelines are created automatically from tracked Opportunity Feed lists.
+    // Never show demo/template data automatically.
     setShowTemplates(false);
   }, [selectedOutreachListId]);
+
 
   useEffect(() => {
     function handlePointerDown(event: PointerEvent) {
@@ -3078,39 +4202,82 @@ export default function OutreachPage() {
   }, []);
 
   useEffect(() => {
+    setPipelinesLoaded(false);
+    setAvailablePipelines([]);
+
+    if (!ownerUidForReads) {
+      setPipelinesLoaded(true);
+      return;
+    }
+
+    const pipelinesRef = collection(
+      db,
+      "users",
+      ownerUidForReads,
+      "pipelines",
+    );
+
+    const unsubscribe = onSnapshot(
+      pipelinesRef,
+      (snapshot) => {
+        const pipelines = snapshot.docs
+          .map((pipelineDocument) => ({
+            id: pipelineDocument.id,
+            ...(pipelineDocument.data() as Omit<OutreachListDoc, "id">),
+          }))
+          .filter(
+            (pipeline) =>
+              pipeline.active !== false &&
+              !pipeline.archived &&
+              !pipeline.deleted,
+          )
+          .sort((first, second) =>
+            getOutreachListTitle(first, first.id).localeCompare(
+              getOutreachListTitle(second, second.id),
+            ),
+          );
+
+        setAvailablePipelines(pipelines);
+        setPipelinesLoaded(true);
+      },
+      () => {
+        setAvailablePipelines([]);
+        setPipelinesLoaded(true);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [ownerUidForReads]);
+
+  useEffect(() => {
+    if (!ownerUidForReads) return;
+
+    void ensurePipelineDocument(
+      ownerUidForReads,
+      projectId,
+      DEFAULT_PIPELINE_ID,
+    ).catch((error) => {
+      console.error("Default Opportunities pipeline could not be created", error);
+    });
+  }, [ownerUidForReads, projectId]);
+
+  useEffect(() => {
     setOutreachListLoaded(false);
     setOutreachListExists(false);
 
     if (!ownerUidForReads || !selectedOutreachListId) {
-      setOutreachList(DEFAULT_OUTREACH_LIST);
-      setOutreachListLoaded(true);
-      return;
-    }
-
-    if (selectedOutreachListId === "sales") {
-      setOutreachList(DEFAULT_OUTREACH_LIST);
-      setOutreachListExists(false);
-      setOutreachListLoaded(true);
-      return;
-    }
-
-    if (!projectId) {
       setOutreachList({
         ...DEFAULT_OUTREACH_LIST,
-        id: selectedOutreachListId,
-        name: "Outreach",
+        id: DEFAULT_PIPELINE_ID,
+        name: "Opportunities",
       });
-      setOutreachListLoaded(true);
+      setOutreachListLoaded(pipelinesLoaded);
       return;
     }
 
-    const listRef = doc(
-      db,
-      "businesses",
+    const listRef = getOutreachListDocRef(
       ownerUidForReads,
-      "Projects",
       projectId,
-      "OutreachLists",
       selectedOutreachListId,
     );
 
@@ -3124,7 +4291,10 @@ export default function OutreachPage() {
           setOutreachList({
             ...DEFAULT_OUTREACH_LIST,
             id: selectedOutreachListId,
-            name: "Outreach",
+            name:
+              selectedOutreachListId === DEFAULT_PIPELINE_ID
+                ? "Opportunities"
+                : "Pipeline",
           });
           return;
         }
@@ -3141,13 +4311,21 @@ export default function OutreachPage() {
         setOutreachList({
           ...DEFAULT_OUTREACH_LIST,
           id: selectedOutreachListId,
-          name: "Outreach",
+          name:
+            selectedOutreachListId === DEFAULT_PIPELINE_ID
+              ? "Opportunities"
+              : "Pipeline",
         });
       },
     );
 
     return () => unsubscribe();
-  }, [ownerUidForReads, projectId, selectedOutreachListId]);
+  }, [
+    ownerUidForReads,
+    pipelinesLoaded,
+    projectId,
+    selectedOutreachListId,
+  ]);
 
   useEffect(() => {
     setIntegrations([]);
@@ -3155,8 +4333,7 @@ export default function OutreachPage() {
     if (
       !ownerUidForReads ||
       !projectId ||
-      !selectedOutreachListId ||
-      selectedOutreachListId === "sales"
+      !selectedOutreachListId
     ) {
       return;
     }
@@ -3204,15 +4381,9 @@ export default function OutreachPage() {
 
   useEffect(() => {
     setLeadsLoaded(false);
+    setLeads([]);
 
-    if (!ownerUidForReads || !projectId || !selectedOutreachListId) {
-      setLeads([]);
-      setLeadsLoaded(true);
-      return;
-    }
-
-    if (selectedOutreachListId === "sales") {
-      setLeads([]);
+    if (!ownerUidForReads || !selectedOutreachListId) {
       setLeadsLoaded(true);
       return;
     }
@@ -3223,26 +4394,32 @@ export default function OutreachPage() {
       selectedOutreachListId,
     );
 
-    const q = query(leadCollectionRef, orderBy("createdAt", "desc"));
+    const unsubscribe = onSnapshot(
+      leadCollectionRef,
+      (snapshot) => {
+        const nextLeads = snapshot.docs
+          .map((personDocument) =>
+            mapPipelinePersonDocument(
+              personDocument.id,
+              personDocument.data() as Record<string, unknown>,
+            ),
+          )
+          .sort(
+            (first, second) =>
+              getLeadLastContactedSortValue(second) -
+              getLeadLastContactedSortValue(first),
+          );
 
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setLeads(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<OutreachLead, "id">),
-          }))
-        );
+        setLeads(nextLeads);
         setLeadsLoaded(true);
       },
       () => {
         setLeads([]);
         setLeadsLoaded(true);
-      }
+      },
     );
 
-    return () => unsub();
+    return () => unsubscribe();
   }, [ownerUidForReads, projectId, selectedOutreachListId]);
 
   function markSetupDone() {
@@ -3255,23 +4432,60 @@ export default function OutreachPage() {
 
   const handleAddLead = useCallback(
     async (_stage: Stage, data: Omit<OutreachLead, "id" | "createdAt">) => {
-      if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+      if (!ownerUidForReads || !projectId) {
+        throw new Error("You must be signed in before creating an opportunity.");
+      }
 
-      const leadCollectionRef = getLeadCollectionRef(
+      await ensurePipelineDocument(
         ownerUidForReads,
         projectId,
         selectedOutreachListId,
       );
 
-      await addDoc(leadCollectionRef, {
-        ...data,
-        outreachListId: selectedOutreachListId,
-        ownerUid: ownerUidForReads,
+      const redditUsername = cleanText(data.redditUsername).replace(/^u\//i, "");
+
+      if (!redditUsername) {
+        throw new Error("Choose a relationship from All Relationships.");
+      }
+
+      const personKey =
+        cleanText(data.personKey) ||
+        `reddit:${redditUsername.toLowerCase()}`;
+      const pipelinePersonId = encodeURIComponent(personKey);
+      const opportunityName = cleanText(data.name);
+      const leadDocRef = getLeadDocRef(
         ownerUidForReads,
         projectId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+        selectedOutreachListId,
+        pipelinePersonId,
+      );
+
+      await setDoc(
+        leadDocRef,
+        removeUndefinedFields({
+          ...data,
+          name: redditUsername,
+          displayName: `u/${redditUsername}`,
+          company: `u/${redditUsername}`,
+          contactName: `u/${redditUsername}`,
+          opportunityName,
+          redditUsername,
+          personKey,
+          relationshipId: cleanText(data.relationshipId) || null,
+          conversationId: cleanText(data.conversationId) || null,
+          profileUrl:
+            cleanText(data.profileUrl) ||
+            `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`,
+          pipelineId: selectedOutreachListId,
+          trackedSearchId: selectedOutreachListId,
+          ownerUid: ownerUidForReads,
+          source: data.source || "Reddit",
+          stage: normalizePipelineStage(data.stage),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        { merge: true },
+      );
     },
     [ownerUidForReads, projectId, selectedOutreachListId]
   );
@@ -3283,42 +4497,8 @@ export default function OutreachPage() {
     [pipelineColumns],
   );
 
-  useEffect(() => {
-    if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales") return;
-    if (!outreachListLoaded || !outreachListExists || !leadsLoaded) return;
-    if (leads.length > 0 || addLeadStage) return;
-
-    const autoOpenKey = `bantico:outreach:auto-add-lead:${ownerUidForReads}:${projectId}:${selectedOutreachListId}`;
-
-    try {
-      if (window.sessionStorage.getItem(autoOpenKey)) return;
-      window.sessionStorage.setItem(autoOpenKey, "1");
-    } catch {}
-
-    openAddLeadModal(pipelineColumns[0]?.defaultStage);
-  }, [
-    addLeadStage,
-    leads.length,
-    leadsLoaded,
-    openAddLeadModal,
-    outreachListExists,
-    outreachListLoaded,
-    ownerUidForReads,
-    pipelineColumns,
-    projectId,
-    selectedOutreachListId,
-  ]);
-
   const handleUpdateLead = useCallback(
     async (id: string, data: Partial<OutreachLead>) => {
-      if (id.startsWith("fake-")) {
-        setDemoContacts((previous) =>
-          previous.map((lead) => (lead.id === id ? { ...lead, ...data } : lead))
-        );
-        return;
-      }
-
       if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
 
       const leadDocRef = getLeadDocRef(
@@ -3335,11 +4515,6 @@ export default function OutreachPage() {
 
   const handleDeleteLead = useCallback(
     async (id: string) => {
-      if (id.startsWith("fake-")) {
-        setDemoContacts((previous) => previous.filter((lead) => lead.id !== id));
-        return;
-      }
-
       if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
 
       const leadDocRef = getLeadDocRef(
@@ -3361,55 +4536,126 @@ export default function OutreachPage() {
     [handleUpdateLead]
   );
 
-  const pipelineDemoContacts = useMemo(() => {
-    if (pipelineColumns.length === 0) return demoContacts;
+  const boardIsLoading =
+    !pipelinesLoaded ||
+    !outreachListLoaded ||
+    !leadsLoaded;
 
-    return demoContacts.map((lead, index) => {
-      const existingColumn = pipelineColumns.find((column) =>
-        column.stages.includes(lead.stage),
-      );
+  // Firebase is the only data source. An empty pipeline stays empty.
+  const displayContacts = boardIsLoading ? [] : leads;
 
-      if (existingColumn) return lead;
+  const accountOptions = useMemo<
+    AccountFilterOption[]
+  >(() => {
+    const accountMap = new Map<
+      string,
+      AccountFilterOption
+    >();
 
-      const targetColumn = pipelineColumns[index % pipelineColumns.length];
+    displayContacts.forEach((lead) => {
+      const name =
+        getLeadAccountName(lead);
 
-      return {
-        ...lead,
-        stage: targetColumn?.defaultStage || lead.stage,
-      };
+      if (
+        !name ||
+        name === "Unknown account"
+      ) {
+        return;
+      }
+
+      const existing =
+        accountMap.get(name);
+
+      accountMap.set(name, {
+        name,
+        website:
+          existing?.website ||
+          cleanText(lead.website) ||
+          undefined,
+      });
     });
-  }, [demoContacts, pipelineColumns]);
 
-  const boardIsLoading = !outreachListLoaded || !leadsLoaded;
-  const hasRealLeads = !boardIsLoading && leads.length > 0;
-  const displayContacts = boardIsLoading
-    ? []
-    : hasRealLeads
-      ? leads
-      : pipelineDemoContacts;
+    return Array.from(
+      accountMap.values(),
+    ).sort((first, second) =>
+      first.name.localeCompare(
+        second.name,
+      ),
+    );
+  }, [displayContacts]);
+
+  const stageOptions = useMemo(
+    () =>
+      pipelineColumns.map(
+        (column) => column.label,
+      ),
+    [pipelineColumns],
+  );
 
   const ownerOptions = useMemo(() => {
     return Array.from(
       new Set(
         displayContacts
-          .map((lead) => getLeadOwnerName(lead))
-          .filter((owner) => owner && owner !== "Unassigned"),
+          .map((lead) =>
+            getLeadOwnerName(lead),
+          )
+          .filter(
+            (owner) =>
+              owner &&
+              owner !== "Unassigned",
+          ),
       ),
-    ).sort((a, b) => a.localeCompare(b));
+    ).sort((a, b) =>
+      a.localeCompare(b),
+    );
   }, [displayContacts]);
 
   useEffect(() => {
-    if (ownerFilter === "All") return;
+    if (accountFilter === "All") {
+      return;
+    }
 
-    if (!ownerOptions.includes(ownerFilter)) {
+    if (
+      !accountOptions.some(
+        (account) =>
+          account.name ===
+          accountFilter,
+      )
+    ) {
+      setAccountFilter("All");
+    }
+  }, [accountFilter, accountOptions]);
+
+  useEffect(() => {
+    if (stageFilter === "All") {
+      return;
+    }
+
+    if (
+      !stageOptions.includes(stageFilter)
+    ) {
+      setStageFilter("All");
+    }
+  }, [stageFilter, stageOptions]);
+
+  useEffect(() => {
+    if (ownerFilter === "All") {
+      return;
+    }
+
+    if (
+      !ownerOptions.includes(ownerFilter)
+    ) {
       setOwnerFilter("All");
     }
   }, [ownerFilter, ownerOptions]);
 
   const activeFilterCount = [
-    sourceFilter !== "All",
-    priorityFilter !== "All",
-    confidenceFilter !== "All",
+    accountFilter !== "All",
+    lastInteractionFilter !== "All",
+    nextInteractionFilter !== "All",
+    createdAtFilter !== "All",
+    stageFilter !== "All",
     ownerFilter !== "All",
   ].filter(Boolean).length;
 
@@ -3421,79 +4667,160 @@ export default function OutreachPage() {
         : `${activeFilterCount} filters`;
 
   function clearFilters() {
-    setSourceFilter("All");
-    setPriorityFilter("All");
-    setConfidenceFilter("All");
+    setAccountFilter("All");
+    setLastInteractionFilter("All");
+    setNextInteractionFilter("All");
+    setCreatedAtFilter("All");
+    setStageFilter("All");
     setOwnerFilter("All");
   }
 
   const filteredContacts = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q =
+      search.trim().toLowerCase();
 
-    const nextContacts = displayContacts.filter((lead) => {
-      const matchesSource = sourceFilter === "All" || lead.source === sourceFilter;
-      const matchesPriority =
-        priorityFilter === "All" || cleanText(lead.priority) === priorityFilter;
-      const matchesConfidence =
-        confidenceFilter === "All" ||
-        getLeadConfidenceBand(lead.closeConfidence) === confidenceFilter;
-      const matchesOwner =
-        ownerFilter === "All" || getLeadOwnerName(lead) === ownerFilter;
+    const nextContacts =
+      displayContacts.filter((lead) => {
+        const matchesAccount =
+          accountFilter === "All" ||
+          getLeadAccountName(lead) ===
+            accountFilter;
 
-      const matchesSearch =
-        !q ||
-        [
-          lead.name,
-          lead.company,
-          lead.website,
-          lead.email,
-          lead.location,
-          lead.source,
-          lead.status,
-          lead.type,
-          lead.contactName,
-          lead.assignedTo,
-          lead.priority,
-          lead.closeLostReason,
-          lead.contractValue,
-          lead.projectedCloseDate,
-          lead.notes,
-        ]
-          .filter(Boolean)
-          .some((value) => String(value).toLowerCase().includes(q));
+        const matchesLastInteraction =
+          matchesRelativeDateFilter(
+            getLeadLastContactedSortValue(
+              lead,
+            ),
+            lastInteractionFilter,
+          );
 
-      return (
-        matchesSource &&
-        matchesPriority &&
-        matchesConfidence &&
-        matchesOwner &&
-        matchesSearch
-      );
-    });
+        const matchesNextInteraction =
+          matchesRelativeDateFilter(
+            getLeadNextInteractionMs(
+              lead,
+            ),
+            nextInteractionFilter,
+          );
 
-    return [...nextContacts].sort((a, b) => {
-      if (sortMode === "Company") {
-        return (a.company || a.name).localeCompare(b.company || b.name);
-      }
+        const matchesCreatedAt =
+          matchesRelativeDateFilter(
+            getUnknownDateMs(
+              lead.createdAt,
+            ),
+            createdAtFilter,
+          );
 
-      if (sortMode === "Contract value") {
-        return getLeadContractValueNumber(b) - getLeadContractValueNumber(a);
-      }
+        const matchesStage =
+          stageFilter === "All" ||
+          cleanText(lead.stage) ===
+            stageFilter;
 
-      if (sortMode === "Confidence") {
-        return Number(b.closeConfidence || 0) - Number(a.closeConfidence || 0);
-      }
+        const matchesOwner =
+          ownerFilter === "All" ||
+          getLeadOwnerName(lead) ===
+            ownerFilter;
 
-      return getLeadLastContactedSortValue(b) - getLeadLastContactedSortValue(a);
-    });
+        const matchesSearch =
+          !q ||
+          [
+            lead.name,
+            lead.company,
+            lead.website,
+            lead.email,
+            lead.location,
+            lead.source,
+            lead.status,
+            lead.type,
+            lead.contactName,
+            lead.assignedTo,
+            lead.priority,
+            lead.closeLostReason,
+            lead.contractValue,
+            lead.projectedCloseDate,
+            lead.nextInteraction,
+            lead.nextInteractionAt,
+            lead.nextContactAt,
+            lead.nextActionAt,
+            lead.followUpAt,
+            lead.followUpDate,
+            lead.stage,
+            lead.notes,
+          ]
+            .filter(Boolean)
+            .some((value) =>
+              String(value)
+                .toLowerCase()
+                .includes(q),
+            );
+
+        return (
+          matchesAccount &&
+          matchesLastInteraction &&
+          matchesNextInteraction &&
+          matchesCreatedAt &&
+          matchesStage &&
+          matchesOwner &&
+          matchesSearch
+        );
+      });
+
+    return [...nextContacts].sort(
+      (a, b) => {
+        if (sortMode === "Company") {
+          return (
+            a.company || a.name
+          ).localeCompare(
+            b.company || b.name,
+          );
+        }
+
+        if (
+          sortMode ===
+          "Contract value"
+        ) {
+          return (
+            getLeadContractValueNumber(
+              b,
+            ) -
+            getLeadContractValueNumber(
+              a,
+            )
+          );
+        }
+
+        if (
+          sortMode === "Confidence"
+        ) {
+          return (
+            Number(
+              b.closeConfidence || 0,
+            ) -
+            Number(
+              a.closeConfidence || 0,
+            )
+          );
+        }
+
+        return (
+          getLeadLastContactedSortValue(
+            b,
+          ) -
+          getLeadLastContactedSortValue(
+            a,
+          )
+        );
+      },
+    );
   }, [
-    confidenceFilter,
+    accountFilter,
+    createdAtFilter,
     displayContacts,
+    lastInteractionFilter,
+    nextInteractionFilter,
     ownerFilter,
-    priorityFilter,
     search,
     sortMode,
-    sourceFilter,
+    stageFilter,
   ]);
 
 
@@ -3591,7 +4918,6 @@ export default function OutreachPage() {
     (lead: OutreachLead, rect: DOMRect, point: DragPoint) => {
       const target = getDragTargetAtPoint(point, lead.id);
 
-      setSelectedLead(null);
       setListSettingsOpen(false);
       setStageComposerOpen(false);
       setFilterMenuOpen(null);
@@ -3683,19 +5009,13 @@ export default function OutreachPage() {
           return update ? { ...lead, ...update } : lead;
         });
 
-      if (leads.length > 0) {
-        setLeads((previous) => applyLocalUpdates(previous));
-      } else {
-        setDemoContacts((previous) => applyLocalUpdates(previous));
-      }
+      setLeads((previous) => applyLocalUpdates(previous));
 
-      if (!ownerUidForReads || !projectId || draggedLead.id.startsWith("fake-")) return;
+      if (!ownerUidForReads || !projectId) return;
 
       const batch = writeBatch(db);
 
       updates.forEach((update, id) => {
-        if (id.startsWith("fake-")) return;
-
         batch.update(
           getLeadDocRef(ownerUidForReads, projectId, selectedOutreachListId, id),
           {
@@ -3822,31 +5142,66 @@ export default function OutreachPage() {
     [activeDrag, dragOverColumn, dragOverIndex, filteredContacts],
   );
 
-  function buildCurrentOutreachHref(nextOutreachListId?: string | null) {
+  const handleOpenLead = useCallback(
+    (lead: OutreachLead) => {
+      const leadDocumentId = cleanText(lead.id);
+
+      if (!leadDocumentId) return;
+
+      const params = new URLSearchParams();
+      params.set("pipelineId", selectedOutreachListId);
+      params.set(
+        "pipelineCollection",
+        getPipelineCollectionName(selectedOutreachListId),
+      );
+
+      if (lead.personKey) {
+        params.set("personKey", lead.personKey);
+      }
+
+      if (lead.relationshipId) {
+        params.set("relationshipId", lead.relationshipId);
+      }
+
+      if (lead.conversationId) {
+        params.set("conversationId", lead.conversationId);
+      }
+
+      let routeDocumentId = leadDocumentId;
+
+      try {
+        routeDocumentId = decodeURIComponent(leadDocumentId);
+      } catch {
+        routeDocumentId = leadDocumentId;
+      }
+
+      router.push(
+        `/pipeline/${encodeURIComponent(routeDocumentId)}?${params.toString()}`,
+      );
+    },
+    [router, selectedOutreachListId],
+  );
+
+  function buildCurrentOutreachHref(nextPipelineId?: string | null) {
     const params = new URLSearchParams(searchParams.toString());
 
-    if (ownerUidForReads) {
-      params.set("ownerUid", ownerUidForReads);
-      params.set("ownerUidForReads", ownerUidForReads);
-    }
+    params.delete("projectId");
+    params.delete("projectIdForReads");
+    params.delete("outreachListId");
+    params.delete("listId");
+    params.delete("trackedSearchId");
 
-    if (projectId) {
-      params.set("projectId", projectId);
-      params.set("projectIdForReads", projectId);
-    }
-
-    if (nextOutreachListId) {
-      params.set("outreachListId", nextOutreachListId);
+    if (nextPipelineId) {
+      params.set("pipelineId", nextPipelineId);
       params.set("view", "detail");
     } else {
-      params.delete("outreachListId");
-      params.delete("listId");
+      params.delete("pipelineId");
       params.delete("view");
     }
 
     const queryString = params.toString();
 
-    return queryString ? `/outreach?${queryString}` : "/outreach";
+    return queryString ? `/pipeline?${queryString}` : "/pipeline";
   }
 
   function openListDialog(mode: ListDialogMode) {
@@ -3862,7 +5217,7 @@ export default function OutreachPage() {
     const emoji = cleanText(values.emoji) || "📌";
 
     if (!name || !ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales" || savingListSettings) return;
+    if (savingListSettings) return;
 
     setSavingListSettings(true);
 
@@ -3889,7 +5244,7 @@ export default function OutreachPage() {
 
   async function handleDuplicateList() {
     if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales" || duplicatingList) return;
+    if (duplicatingList) return;
 
     setDuplicatingList(true);
     setListSettingsOpen(false);
@@ -3907,7 +5262,7 @@ export default function OutreachPage() {
         title: duplicatedName,
         listName: duplicatedName,
         emoji: outreachListEmoji,
-        type: "outreach_list",
+        type: "pipeline",
         listType: "outreach",
         recordType: "companies",
         templateId: cleanText(outreachList.templateId) || "custom",
@@ -3925,7 +5280,7 @@ export default function OutreachPage() {
         businessId: ownerUidForReads,
         workspaceId: ownerUidForReads,
         projectId,
-        firestorePath: `businesses/${ownerUidForReads}/Projects/${projectId}/OutreachLists/${newListRef.id}`,
+        firestorePath: `users/${ownerUidForReads}/pipelines/${newListRef.id}`,
         active: true,
         archived: false,
         deleted: false,
@@ -3936,19 +5291,18 @@ export default function OutreachPage() {
       currentStages.forEach((stage) => {
         const stageRef = doc(
           db,
-          "businesses",
+          "users",
           ownerUidForReads,
-          "Projects",
-          projectId,
-          "OutreachLists",
+          "pipelines",
           newListRef.id,
-          "Stages",
+          "stages",
           stage.id,
         );
 
         batch.set(stageRef, {
           ...stage,
-          outreachListId: newListRef.id,
+          pipelineId: newListRef.id,
+          trackedSearchId: newListRef.id,
           ownerUid: ownerUidForReads,
           ownerUidForReads,
           projectId,
@@ -3983,7 +5337,7 @@ export default function OutreachPage() {
     webhookUrl: string;
   }) {
     if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales" || savingSlackIntegration) return;
+    if (savingSlackIntegration) return;
 
     setSavingSlackIntegration(true);
 
@@ -4028,7 +5382,7 @@ export default function OutreachPage() {
 
   async function handleDeleteList() {
     if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales" || deletingList) return;
+    if (deletingList) return;
 
     setDeletingList(true);
 
@@ -4077,7 +5431,6 @@ export default function OutreachPage() {
     }));
 
     if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
-    if (selectedOutreachListId === "sales") return;
 
     try {
       await setDoc(
@@ -4110,13 +5463,9 @@ export default function OutreachPage() {
         order: currentStages.length,
       };
 
-      const listRef = doc(
-        db,
-        "businesses",
+      const listRef = getOutreachListDocRef(
         ownerUidForReads,
-        "Projects",
         projectId,
-        "OutreachLists",
         selectedOutreachListId,
       );
 
@@ -4125,7 +5474,7 @@ export default function OutreachPage() {
         {
           name: outreachListTitle,
           emoji: outreachListEmoji,
-          type: "outreach_list",
+          type: "pipeline",
           active: true,
           archived: false,
           deleted: false,
@@ -4149,7 +5498,7 @@ export default function OutreachPage() {
   return (
     <div
       className={[
-        "bantico-campaigns-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F7F7F7] bg-white text-[var(--fg-3)] antialiased shadow-none",
+        "bantico-campaigns-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F0F0F0] bg-[#FAFAFA] text-[var(--fg-3)] antialiased shadow-none",
         "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       ].join(" ")}
       style={
@@ -4327,43 +5676,59 @@ export default function OutreachPage() {
           open={Boolean(addLeadStage)}
           stages={pipelineColumns}
           defaultStage={addLeadStage || pipelineColumns[0]?.defaultStage}
-          title="Add lead"
+          title="Create opportunity"
+          relationships={relationshipOptions}
+          relationshipsLoading={!relationshipsLoaded}
           onClose={() => setAddLeadStage(null)}
           onSave={handleAddLead}
         />
 
-        <div className="flex items-center justify-between border-b border-[#EBEBEB] bg-white px-6 py-3.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <GamepadDirectional
-              className="h-[18px] w-[18px] text-[#111]"
-              strokeWidth={2}
-            />
+        <div className="flex h-[44px] w-full items-center justify-between bg-[#FAFAFA] px-[10px] md:pl-[30px] md:pr-[14px]">
+          <div className="flex min-w-[140px] flex-1 items-center gap-1.5">
+            <button
+              type="button"
+              className="ml-[-8px] inline-flex h-6 min-w-0 items-center gap-1 rounded-[6px] border border-transparent bg-transparent px-1.5 text-[13px] font-medium text-[#333] hover:bg-[#F5F5F5]"
+            >
+              <svg
+                viewBox="0 0 64 64"
+                aria-hidden="true"
+                className="h-[18px] w-[18px] shrink-0 fill-current"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M32 46.9689C29.1398 48.8835 25.7003 50 22 50C12.0589 50 4 41.9411 4 32C4 22.0589 12.0589 14 22 14C25.7003 14 29.1398 15.1165 32 17.0311C34.8602 15.1165 38.2997 14 42 14C51.9411 14 60 22.0589 60 32C60 41.9411 51.9411 50 42 50C38.2997 50 34.8602 48.8835 32 46.9689ZM8 32C8 24.268 14.268 18 22 18C24.4686 18 26.7879 18.6389 28.8017 19.7604C25.8219 22.9721 24 27.2733 24 32C24 36.7267 25.8219 41.0279 28.8017 44.2396C26.7879 45.3611 24.4686 46 22 46C14.268 46 8 39.732 8 32ZM35.1983 19.7604C37.2121 18.6389 39.5314 18 42 18C49.732 18 56 24.268 56 32C56 39.732 49.732 46 42 46C39.5314 46 37.2121 45.3611 35.1983 44.2396C38.1781 41.0279 40 36.7267 40 32C40 27.2733 38.1781 22.9721 35.1983 19.7604ZM32 22.202C34.4744 24.7271 36 28.1854 36 32C36 35.8146 34.4744 39.2729 32 41.798C29.5256 39.2729 28 35.8146 28 32C28 28.1854 29.5256 24.7271 32 22.202Z"
+                />
+              </svg>
+              <span className="truncate">{outreachListTitle}</span>
+            </button>
 
-            <div className="min-w-0">
-              <h1 className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-[#111]">
-                <span>{outreachListEmoji}</span>
-                <span>{outreachListTitle}</span>
-              </h1>
-              <p className="mt-0.5 text-[12px] font-medium text-[#999]">
-                {filteredContacts.length} contacts
-              </p>
-            </div>
+            <button
+              type="button"
+              className="inline-flex h-6 max-w-[200px] items-center gap-1 rounded-[6px] border border-[#E1E1E1] bg-[#F1F1F1] px-1.5 text-[12px] font-medium text-[#333]"
+            >
+              <svg
+                viewBox="0 0 64 64"
+                aria-hidden="true"
+                className="h-[18px] w-[18px] shrink-0 fill-current"
+              >
+                <path d="M24 12C27.3137 12 30 14.6863 30 18V46C30 49.3137 27.3137 52 24 52H17C13.6863 52 11 49.3137 11 46V18C11 14.6863 13.6863 12 17 12H24ZM17 16C15.8954 16 15 16.8954 15 18V46C15 47.1046 15.8954 48 17 48H24C25.1046 48 26 47.1046 26 46V18C26 16.8954 25.1046 16 24 16H17Z" />
+                <path d="M48 12C51.3137 12 54 14.6863 54 18V32C54 35.3137 51.3137 38 48 38H41C37.6863 38 35 35.3137 35 32V18C35 14.6863 37.6863 12 41 12H48ZM41 16C39.8954 16 39 16.8954 39 18V32C39 33.1046 39.8954 34 41 34H48C49.1046 34 50 33.1046 50 32V18C50 16.8954 49.1046 16 48 16H41Z" />
+              </svg>
+              All
+            </button>
 
-          </div>
-
-          <div className="flex items-center gap-2">
             <div ref={stageComposerRef} className="relative">
               <button
                 type="button"
+                aria-label="Add stage"
                 onClick={() => {
                   setFilterMenuOpen(null);
                   setSortMenuOpen(false);
                   setStageComposerOpen((open) => !open);
                 }}
-                className="flex items-center gap-1.5 rounded-[8px] border border-[#EBEBEB] bg-white px-3 py-1.5 text-[12px] font-medium text-[#666] hover:bg-[#F7F7F7]"
+                className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#777] hover:bg-[#F1F1F1] hover:text-[#333]"
               >
-                <Plus className="h-3.5 w-3.5" />
-                Add stage
+                <Plus className="h-4 w-4" />
               </button>
 
               <AnimatePresence>
@@ -4373,9 +5738,9 @@ export default function OutreachPage() {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: -6, scale: 0.98 }}
                     transition={{ duration: 0.12 }}
-                    className="absolute right-0 top-[38px] z-[130] w-[250px] rounded-[12px] border border-[#E8E8E8] bg-white p-3 shadow-[0_14px_40px_rgba(24,25,37,0.12),0_1px_2px_rgba(24,25,37,0.06)]"
+                    className="absolute left-0 top-[32px] z-[130] w-[250px] rounded-[10px] border border-[#E3E3E3] bg-white p-3 shadow-[0_14px_40px_rgba(24,25,37,0.12),0_1px_2px_rgba(24,25,37,0.06)]"
                   >
-                    <p className="mb-2 text-[12px] font-semibold text-[#2F2F35]">
+                    <p className="mb-2 text-[12px] font-semibold text-[#333]">
                       New pipeline stage
                     </p>
                     <input
@@ -4394,13 +5759,13 @@ export default function OutreachPage() {
                         }
                       }}
                       placeholder="Due diligence"
-                      className="h-9 w-full rounded-[9px] border border-[#E5E5E5] px-2.5 text-[13px] font-medium text-[#111] outline-none placeholder:text-[#A8A8A8] focus:border-[#8677FF] focus:ring-2 focus:ring-[#DAD9FC]"
+                      className="h-8 w-full rounded-[6px] border border-[#E2E2E2] px-2.5 text-[12px] font-medium text-[#333] outline-none placeholder:text-[#AAA] focus:border-[#CFCFCF]"
                     />
                     <button
                       type="button"
                       disabled={!newStageName.trim() || creatingStage}
                       onClick={() => void handleCreateStage()}
-                      className="mt-2 h-8 w-full rounded-[8px] bg-[#8677FF] px-3 text-[12px] font-semibold text-white hover:bg-[#5B48F5] disabled:cursor-not-allowed disabled:opacity-40"
+                      className="mt-2 h-8 w-full rounded-[6px] border border-[#DEDEDE] bg-white px-3 text-[12px] font-medium text-[#333] hover:bg-[#F7F7F7] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       {creatingStage ? "Adding…" : "Add stage"}
                     </button>
@@ -4408,23 +5773,36 @@ export default function OutreachPage() {
                 )}
               </AnimatePresence>
             </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-transparent px-1.5 text-[12px] font-medium text-[#444] hover:bg-[#F3F3F3]"
+            >
+              <span className="text-[14px] leading-none">⇅</span>
+              Import / Export
+              <ChevronDown className="h-3 w-3" />
+            </button>
 
             <button
+              type="button"
               onClick={() => {
                 setFilterMenuOpen(null);
                 setSortMenuOpen(false);
                 setStageComposerOpen(false);
                 openAddLeadModal(pipelineColumns[0]?.defaultStage);
               }}
-              className="flex items-center gap-1.5 rounded-[8px] bg-[#8677FF] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#5B48F5] active:scale-[0.98]"
+              className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-[#DCDCDC] bg-white px-1.5 text-[12px] font-medium text-[#333] shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-[#F5F5F5]"
             >
-              <Plus className="h-3.5 w-3.5" />
-              Add Lead
+              <Plus className="h-4 w-4" />
+              <span className="hidden sm:inline">Create opportunity</span>
             </button>
 
             <div ref={listSettingsRef} className="relative">
               <button
                 type="button"
+                aria-label="More options"
                 onClick={() => {
                   setFilterMenuOpen(null);
                   setSortMenuOpen(false);
@@ -4432,8 +5810,8 @@ export default function OutreachPage() {
                   setListSettingsOpen((open) => !open);
                 }}
                 className={[
-                  "flex h-[30px] w-[30px] items-center justify-center rounded-[8px] text-[#777] hover:bg-[#F3F3F3] hover:text-[#181925]",
-                  listSettingsOpen ? "bg-[#F3F3F3] text-[#181925]" : "",
+                  "flex h-6 w-6 items-center justify-center rounded-[6px] text-[#777] hover:bg-[#F3F3F3] hover:text-[#333]",
+                  listSettingsOpen ? "bg-[#F1F1F1] text-[#333]" : "",
                 ].join(" ")}
               >
                 <MoreHorizontal className="h-4 w-4" />
@@ -4461,46 +5839,8 @@ export default function OutreachPage() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-b border-[#EBEBEB] bg-white px-6 py-2">
-          <div className="flex h-[32px] w-[310px] items-center gap-2 rounded-[8px] bg-[#F7F7F7] px-3">
-            <Search className="h-3.5 w-3.5 text-[#999]" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search contacts..."
-              className="h-full flex-1 bg-transparent text-[13px] font-medium text-[#111] outline-none placeholder:text-[#A8A8A8]"
-            />
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div ref={sortMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setFilterMenuOpen(null);
-                  setSortMenuOpen((open) => !open);
-                }}
-                className={[
-                  "flex items-center gap-1 rounded-[7px] px-2 py-1 text-[12px] font-medium text-[#666] hover:bg-[#F7F7F7]",
-                  sortMenuOpen ? "bg-[#F5F3FF] text-[#181925]" : "",
-                ].join(" ")}
-              >
-                <span className="text-[#999]">↕</span>
-                Sorted by {sortMode}
-                <ChevronDown className="h-3 w-3 text-[#999]" />
-              </button>
-
-              <AnimatePresence>
-                {sortMenuOpen ? (
-                  <SortMenu
-                    activeSort={sortMode}
-                    onSelectSort={setSortMode}
-                    onClose={() => setSortMenuOpen(false)}
-                  />
-                ) : null}
-              </AnimatePresence>
-            </div>
-
+        <div className="flex w-full items-start justify-between gap-3.5 border-y border-[#E5E5E5] bg-[#FAFAFA] px-[10px] py-2 md:pl-[30px] md:pr-[14px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <div ref={toolbarFilterRef} className="relative">
               <button
                 type="button"
@@ -4510,53 +5850,137 @@ export default function OutreachPage() {
                   )
                 }
                 className={[
-                  "flex items-center gap-1 rounded-[7px] px-2 py-1 text-[12px] font-medium text-[#666] hover:bg-[#F7F7F7]",
+                  "inline-flex h-6 items-center gap-1 rounded-[6px] border border-[#DEDEDE] bg-white px-1.5 text-[12px] font-medium text-[#444] hover:bg-[#F5F5F5]",
                   filterMenuOpen === "toolbar" || activeFilterCount > 0
-                    ? "bg-[#F5F3FF] text-[#181925]"
+                    ? "bg-[#F1F1F1] text-[#333]"
                     : "",
                 ].join(" ")}
               >
-                <Filter className="h-3 w-3 text-[#999]" />
+                <Filter className="h-3.5 w-3.5" />
                 {filterButtonLabel}
               </button>
 
               <AnimatePresence>
                 {filterMenuOpen === "toolbar" ? (
                   <FilterMenu
-                    activeSource={sourceFilter}
-                    activePriority={priorityFilter}
-                    activeConfidence={confidenceFilter}
-                    activeOwner={ownerFilter}
-                    ownerOptions={ownerOptions}
-                    activeCount={activeFilterCount}
-                    onSelectSource={setSourceFilter}
-                    onSelectPriority={setPriorityFilter}
-                    onSelectConfidence={setConfidenceFilter}
-                    onSelectOwner={setOwnerFilter}
+                    activeAccount={
+                      accountFilter
+                    }
+                    activeLastInteraction={
+                      lastInteractionFilter
+                    }
+                    activeNextInteraction={
+                      nextInteractionFilter
+                    }
+                    activeCreatedAt={
+                      createdAtFilter
+                    }
+                    activeStage={
+                      stageFilter
+                    }
+                    activeOwner={
+                      ownerFilter
+                    }
+                    accountOptions={
+                      accountOptions
+                    }
+                    stageOptions={
+                      stageOptions
+                    }
+                    ownerOptions={
+                      ownerOptions
+                    }
+                    activeCount={
+                      activeFilterCount
+                    }
+                    onSelectAccount={
+                      setAccountFilter
+                    }
+                    onSelectLastInteraction={
+                      setLastInteractionFilter
+                    }
+                    onSelectNextInteraction={
+                      setNextInteractionFilter
+                    }
+                    onSelectCreatedAt={
+                      setCreatedAtFilter
+                    }
+                    onSelectStage={
+                      setStageFilter
+                    }
+                    onSelectOwner={
+                      setOwnerFilter
+                    }
                     onClear={clearFilters}
-                    onClose={() => setFilterMenuOpen(null)}
                   />
                 ) : null}
               </AnimatePresence>
             </div>
+
+            <button
+              type="button"
+              aria-label="Find in view"
+              title="Find in view"
+              onClick={() => setSearchExpanded((open) => !open)}
+              className={[
+                "flex h-6 w-6 items-center justify-center rounded-[6px] border border-[#DEDEDE] bg-white text-[#555] hover:bg-[#F5F5F5]",
+                searchExpanded || search ? "bg-[#F1F1F1]" : "",
+              ].join(" ")}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+
+            {(searchExpanded || search) ? (
+              <div className="flex h-6 w-[210px] items-center rounded-[6px] border border-[#DEDEDE] bg-white px-2">
+                <input
+                  autoFocus={searchExpanded}
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setSearch("");
+                      setSearchExpanded(false);
+                    }
+                  }}
+                  placeholder="Search opportunities..."
+                  className="h-full w-full bg-transparent text-[12px] font-medium text-[#333] outline-none placeholder:text-[#AAA]"
+                />
+              </div>
+            ) : null}
+          </div>
+
+          <div ref={sortMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setFilterMenuOpen(null);
+                setSortMenuOpen((open) => !open);
+              }}
+              className={[
+                "inline-flex h-6 items-center gap-1 rounded-[6px] border border-[#DEDEDE] bg-white px-1.5 text-[12px] font-medium text-[#444] hover:bg-[#F5F5F5]",
+                sortMenuOpen ? "bg-[#F1F1F1] text-[#333]" : "",
+              ].join(" ")}
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Display
+            </button>
+
+            <AnimatePresence>
+              {sortMenuOpen ? (
+                <SortMenu
+                  activeSort={sortMode}
+                  onSelectSort={setSortMode}
+                  onClose={() => setSortMenuOpen(false)}
+                />
+              ) : null}
+            </AnimatePresence>
           </div>
         </div>
 
-        <div
-          className="hide-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-auto bg-white px-3 py-0"
-        >
+        <div className="hide-scrollbar relative min-h-0 flex-1 overflow-auto bg-[#FAFAFA]">
           <div
-            className="grid min-h-full"
-            style={{
-              gridTemplateColumns:
-                pipelineColumns.length <= 4
-                  ? `repeat(${pipelineColumns.length}, minmax(0, 1fr))`
-                  : `repeat(${pipelineColumns.length}, minmax(280px, 1fr))`,
-              minWidth:
-                pipelineColumns.length <= 4
-                  ? "100%"
-                  : `${pipelineColumns.length * 280}px`,
-            }}
+            className="inline-flex h-full min-h-full space-x-0 px-[4px] pb-0 pt-[6px] align-top md:pl-[24px] md:pr-[8px]"
+            style={{ minWidth: `${Math.max(1, pipelineColumns.length) * 246 + 32}px` }}
           >
             {boardIsLoading
               ? pipelineColumns.map((stage, index) => (
@@ -4581,7 +6005,7 @@ export default function OutreachPage() {
                     onDragStartLead={handleLeadDragStart}
                     onDragMoveLead={handleLeadDragMove}
                     onDragEndLead={handleLeadDragEnd}
-                    onSelectLead={setSelectedLead}
+                    onSelectLead={handleOpenLead}
                     onSelectCalculation={(stageId, mode) =>
                       void handleUpdateColumnCalculation(stageId, mode)
                     }
@@ -4628,17 +6052,6 @@ export default function OutreachPage() {
             />
           ) : null}
         </AnimatePresence>
-
-        <OutreachCommentRightPanel
-          open={Boolean(selectedLead)}
-          lead={selectedLead}
-          ownerUidForReads={ownerUidForReads}
-          outreachListId={selectedOutreachListId}
-          pipelineColumns={pipelineColumns}
-          onClose={() => setSelectedLead(null)}
-          onUpdate={(id, data) => void handleUpdateLead(id, data as Partial<OutreachLead>)}
-          onDelete={(id) => void handleDeleteLead(id)}
-        />
       </div>
     </div>
   );

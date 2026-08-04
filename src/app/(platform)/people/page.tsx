@@ -4,15 +4,23 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import {
   collection,
+  doc,
   getDocs,
   onSnapshot,
+  serverTimestamp,
+  writeBatch,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebaseClient";
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Building2,
   Check,
   ChevronDown,
@@ -20,6 +28,8 @@ import {
   Download,
   Filter,
   ExternalLink,
+  EyeOff,
+  GripVertical,
   FileText,
   Mail,
   MessageCircle,
@@ -28,6 +38,7 @@ import {
   Plus,
   Rows3,
   Search,
+  SlidersHorizontal,
   Star,
   Tag,
   UserRound,
@@ -37,6 +48,7 @@ import {
 } from "lucide-react";
 
 type Stage =
+  | "New"
   | "Contacted"
   | "Replied"
   | "Interested"
@@ -54,8 +66,22 @@ type Person = {
   tags: string[];
   nextStep: string;
   lastInteraction: string;
+  lastInteractionAtMs?: number;
+  addedAtMs?: number;
   source: string;
   lastMessage: string;
+  relationshipSummary?: string;
+  aiMessageCount?: number;
+  analysisLoading?: boolean;
+  analysisError?: string;
+};
+
+type RelationshipCandidate = Person & {
+  origin: "conversation" | "opportunity";
+  sourceDocumentId: string;
+  trackedSearchId?: string;
+  discoveredAtMs?: number;
+  contextLabel: string;
 };
 
 type ColumnKey =
@@ -65,6 +91,7 @@ type ColumnKey =
   | "tags"
   | "nextStep"
   | "lastInteraction"
+  | "addedAt"
   | "source";
 
 type EditableField =
@@ -79,6 +106,24 @@ type EditingCell = {
   field: EditableField | "stage" | "tags";
 } | null;
 
+type SortDirection = "asc" | "desc";
+
+type ColumnSortState = {
+  column: ColumnKey;
+  direction: SortDirection;
+} | null;
+
+type ColumnMenuState = {
+  column: ColumnKey;
+  top: number;
+  left: number;
+} | null;
+
+type AddColumnMenuState = {
+  top: number;
+  left: number;
+} | null;
+
 type PersonHoverCardState = {
   person: Person;
   top: number;
@@ -87,7 +132,61 @@ type PersonHoverCardState = {
 
 type PersonDetailFocus = "notes" | "tasks" | "comments";
 
-const COLUMN_STORAGE_KEY = "bantico:relationships-column-widths:v4";
+
+type AnalyzeAllRedditProfileItem = {
+  username: string;
+  status?: "analyzed" | "no_public_evidence" | "failed" | string;
+  whoTheyAre?: string;
+  personType?: string;
+  tags?: unknown;
+  industryTags?: unknown;
+  confidence?: number;
+  cached?: boolean;
+  error?: string;
+};
+
+type AnalyzeAllRedditPeopleProfilesResponse = {
+  success: boolean;
+  totalPeopleFound: number;
+  processedCount: number;
+  analyzedCount: number;
+  noPublicEvidenceCount: number;
+  failedCount: number;
+  truncated: boolean;
+  profiles: AnalyzeAllRedditProfileItem[];
+};
+
+const ANALYZE_ALL_REDDIT_PROFILES_FUNCTION =
+  "redditProfileFunctions-analyzeAllRedditPeopleProfiles";
+const PROFILE_ANALYSIS_LIMIT = 250;
+
+const COLUMN_STORAGE_KEY = "relationships-column-widths:v4";
+const COLUMN_ORDER_STORAGE_KEY = "relationships-column-order:v2";
+const HIDDEN_COLUMNS_STORAGE_KEY = "relationships-hidden-columns:v1";
+
+const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
+  "person",
+  "whoTheyAre",
+  "stage",
+  "tags",
+  "nextStep",
+  "lastInteraction",
+  "addedAt",
+  "source",
+];
+
+const DEFAULT_HIDDEN_COLUMNS: ColumnKey[] = [];
+
+const COLUMN_LABELS: Record<ColumnKey, string> = {
+  person: "Person",
+  whoTheyAre: "Who they are",
+  stage: "Stage",
+  tags: "Tags",
+  nextStep: "Next step",
+  lastInteraction: "Last interaction",
+  addedAt: "Added",
+  source: "Source",
+};
 
 const DEFAULT_COLUMN_WIDTHS: Record<ColumnKey, number> = {
   person: 250,
@@ -96,6 +195,7 @@ const DEFAULT_COLUMN_WIDTHS: Record<ColumnKey, number> = {
   tags: 250,
   nextStep: 255,
   lastInteraction: 190,
+  addedAt: 150,
   source: 170,
 };
 
@@ -106,10 +206,12 @@ const MIN_COLUMN_WIDTHS: Record<ColumnKey, number> = {
   tags: 190,
   nextStep: 180,
   lastInteraction: 160,
+  addedAt: 130,
   source: 140,
 };
 
 const STAGES: Stage[] = [
+  "New",
   "Contacted",
   "Replied",
   "Interested",
@@ -121,15 +223,17 @@ const STAGES: Stage[] = [
 
 const STAGE_RANK: Record<Stage, number> = {
   Unqualified: 0,
-  Contacted: 1,
-  Replied: 2,
-  Interested: 3,
-  Qualified: 4,
-  "Call booked": 5,
-  Customer: 6,
+  New: 1,
+  Contacted: 2,
+  Replied: 3,
+  Interested: 4,
+  Qualified: 5,
+  "Call booked": 6,
+  Customer: 7,
 };
 
 const STAGE_PILL_STYLES: Record<Stage, string> = {
+  New: "border-[#d8d3ff] bg-[#f5f3ff] text-[#5d4db3]",
   Contacted: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
   Replied: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
   Interested: "border-[#ead8c6] bg-[#fbf4ec] text-[#80511c]",
@@ -151,6 +255,191 @@ const NEUTRAL_TAG_PILL_STYLE =
   "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]";
 
 const INITIAL_PEOPLE: Person[] = [];
+const PEOPLE_SESSION_CACHE_PREFIX = "bantico:people-table:v2:";
+
+function loadCachedPeople(userId?: string | null): Person[] {
+  if (!userId || typeof window === "undefined") return [];
+
+  try {
+    const raw = window.sessionStorage.getItem(
+      `${PEOPLE_SESSION_CACHE_PREFIX}${userId}`,
+    );
+    if (!raw) return [];
+
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed
+      .filter(
+        (item): item is Person =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof item.id === "string" &&
+              typeof item.redditUsername === "string",
+          ),
+      )
+      .map((person) => ({
+        ...person,
+        tags: Array.isArray(person.tags)
+          ? person.tags.filter((tag): tag is string => typeof tag === "string")
+          : [],
+        lastInteractionAtMs:
+          typeof person.lastInteractionAtMs === "number" &&
+          Number.isFinite(person.lastInteractionAtMs)
+            ? person.lastInteractionAtMs
+            : 0,
+        addedAtMs:
+          typeof person.addedAtMs === "number" &&
+          Number.isFinite(person.addedAtMs)
+            ? person.addedAtMs
+            : 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedPeople(userId: string, people: Person[]) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      `${PEOPLE_SESSION_CACHE_PREFIX}${userId}`,
+      JSON.stringify(people),
+    );
+  } catch {
+    // The live Firestore table still works when browser storage is unavailable.
+  }
+}
+
+
+function escapeCsvCell(value: unknown) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+function downloadCsvFile(fileName: string, rows: unknown[][]) {
+  const csv = rows
+    .map((row) => row.map((value) => escapeCsvCell(value)).join(","))
+    .join("\r\n");
+  const blob = new Blob(["\uFEFF", csv], {
+    type: "text/csv;charset=utf-8",
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
+}
+
+function detectCsvDelimiter(value: string) {
+  const firstNonEmptyLine = value
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .find((line) => line.trim()) || "";
+  const candidates = [",", ";", "\t"] as const;
+  let selected: (typeof candidates)[number] = ",";
+  let highestCount = -1;
+
+  for (const candidate of candidates) {
+    let count = 0;
+    let insideQuotes = false;
+
+    for (let index = 0; index < firstNonEmptyLine.length; index += 1) {
+      const character = firstNonEmptyLine[index];
+
+      if (character === '"') {
+        if (insideQuotes && firstNonEmptyLine[index + 1] === '"') {
+          index += 1;
+        } else {
+          insideQuotes = !insideQuotes;
+        }
+      } else if (!insideQuotes && character === candidate) {
+        count += 1;
+      }
+    }
+
+    if (count > highestCount) {
+      highestCount = count;
+      selected = candidate;
+    }
+  }
+
+  return selected;
+}
+
+function parseCsv(value: string) {
+  const input = value.replace(/^\uFEFF/, "");
+  const delimiter = detectCsvDelimiter(input);
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let insideQuotes = false;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const character = input[index];
+
+    if (character === '"') {
+      if (insideQuotes && input[index + 1] === '"') {
+        field += '"';
+        index += 1;
+      } else {
+        insideQuotes = !insideQuotes;
+      }
+      continue;
+    }
+
+    if (!insideQuotes && character === delimiter) {
+      row.push(field.trim());
+      field = "";
+      continue;
+    }
+
+    if (!insideQuotes && (character === "\n" || character === "\r")) {
+      if (character === "\r" && input[index + 1] === "\n") index += 1;
+      row.push(field.trim());
+      field = "";
+
+      if (row.some((cell) => cell.trim())) rows.push(row);
+      row = [];
+      continue;
+    }
+
+    field += character;
+  }
+
+  row.push(field.trim());
+  if (row.some((cell) => cell.trim())) rows.push(row);
+
+  return rows;
+}
+
+function normalizeCsvHeader(value: string) {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^\uFEFF/, "")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function readCsvField(
+  row: string[],
+  headerIndexes: ReadonlyMap<string, number>,
+  aliases: string[],
+) {
+  for (const alias of aliases) {
+    const index = headerIndexes.get(normalizeCsvHeader(alias));
+    if (index !== undefined) return row[index]?.trim() || "";
+  }
+
+  return "";
+}
 
 function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -158,6 +447,62 @@ function readString(value: unknown) {
 
 function normalizeRedditUsername(value: string) {
   return value.replace(/^u\//i, "").trim();
+}
+
+
+function normalizeIdentityValue(value: unknown) {
+  return readString(value).replace(/\s+/g, " ");
+}
+
+function isPlaceholderWhoTheyAre(value: unknown) {
+  const normalized = normalizeIdentityValue(value).toLowerCase();
+
+  return (
+    !normalized ||
+    normalized === "—" ||
+    normalized === "unknown" ||
+    normalized === "unknown reddit user" ||
+    normalized === "reddit user" ||
+    normalized.startsWith("reddit user ") ||
+    normalized === "not identified yet" ||
+    normalized === "profile not analyzed yet" ||
+    normalized === "analyzing profile..." ||
+    normalized === "analyzing profile…" ||
+    normalized === "no public role found"
+  );
+}
+
+function toShortRoleLabel(value: unknown) {
+  const identity = normalizeIdentityValue(value);
+  const text = identity.toLowerCase();
+
+  if (isPlaceholderWhoTheyAre(identity)) return "—";
+
+  if (/potential customer|prospect|interested buyer|evaluating (?:the )?(?:offer|product|service)|asking about pricing|asking for pricing/.test(text)) return "Potential customer";
+  if (/beta tester|early tester|agreed to test|wants to test/.test(text)) return "Beta tester";
+  if (/research contact|research participant|user interview|giving feedback/.test(text)) return "Research contact";
+  if (/potential partner|partnership|collaborator|collaboration/.test(text)) return "Potential partner";
+  if (/community member/.test(text)) return "Community member";
+  if (/agency|studio|growth shop|marketing shop/.test(text)) return "Agency owner";
+  if (/founder|co[- ]?founder|startup|saas|building|builder|bootstrapped/.test(text)) return "Founder";
+  if (/business owner|small business|ecommerce|e-commerce|shopify|store owner/.test(text)) return "Business owner";
+  if (/developer|engineer|programmer|software|full[- ]?stack|frontend|backend/.test(text)) return "Developer";
+  if (/designer|ux|ui|product design|graphic/.test(text)) return "Designer";
+  if (/freelancer|independent consultant|contractor/.test(text)) return "Freelancer";
+  if (/marketer|marketing|growth|seo|content strategist/.test(text)) return "Marketer";
+  if (/investor|angel|vc|venture capitalist/.test(text)) return "Investor";
+  if (/sales|sdr|bdr|account executive|business development/.test(text)) return "Sales";
+  if (/recruiter|talent|hiring manager/.test(text)) return "Recruiter";
+  if (/product manager|product lead|head of product/.test(text)) return "Product manager";
+  if (/consultant|advisor/.test(text)) return "Consultant";
+  if (/creator|youtube|tiktok|newsletter|community/.test(text)) return "Creator";
+  if (/student|studying|university|college/.test(text)) return "Student";
+
+  return "—";
+}
+
+function resolveWhoTheyAreDisplay(value: unknown, _loading = false) {
+  return toShortRoleLabel(value);
 }
 
 function readNestedString(
@@ -290,9 +635,9 @@ function toMillis(value: unknown): number {
   return 0;
 }
 
-function formatRelativeTime(timestamp: number) {
-  if (!timestamp) return "—";
-  const difference = Math.max(0, Date.now() - timestamp);
+function formatRelativeTime(timestamp: number, now = Date.now()) {
+  if (!timestamp || !Number.isFinite(timestamp) || timestamp <= 0) return "—";
+  const difference = Math.max(0, now - timestamp);
   const minutes = Math.floor(difference / 60_000);
   const hours = Math.floor(difference / 3_600_000);
   const days = Math.floor(difference / 86_400_000);
@@ -304,6 +649,98 @@ function formatRelativeTime(timestamp: number) {
   return `${Math.floor(days / 7)}w ago`;
 }
 
+function readRealInteractionTimestamp(data: DocumentData) {
+  const lastMessageRecord =
+    data.lastMessage && typeof data.lastMessage === "object"
+      ? (data.lastMessage as Record<string, unknown>)
+      : undefined;
+  const messageRecord =
+    data.message && typeof data.message === "object"
+      ? (data.message as Record<string, unknown>)
+      : undefined;
+
+  // Only fields that explicitly represent a real message, comment, reply,
+  // mention, or interaction belong here. CRM created/updated/synced dates must
+  // never be used as a last-interaction fallback.
+  return (
+    toMillis(data.lastInteractionAt) ||
+    toMillis(data.lastInteractionAtMs) ||
+    toMillis(data.lastActivityAt) ||
+    toMillis(data.lastActivityAtMs) ||
+    toMillis(data.lastMessageAt) ||
+    toMillis(data.lastMessageTimestamp) ||
+    toMillis(data.latestMessageAt) ||
+    toMillis(data.latestMessageTimestamp) ||
+    toMillis(data.lastCommentAt) ||
+    toMillis(data.lastReplyAt) ||
+    toMillis(data.lastMentionAt) ||
+    toMillis(lastMessageRecord?.createdAt) ||
+    toMillis(lastMessageRecord?.sentAt) ||
+    toMillis(lastMessageRecord?.timestamp) ||
+    toMillis(lastMessageRecord?.messageCreatedAt) ||
+    toMillis(lastMessageRecord?.zernioCreatedAt) ||
+    toMillis(lastMessageRecord?.createdUtc) ||
+    toMillis(lastMessageRecord?.created_utc) ||
+    toMillis(messageRecord?.createdAt) ||
+    toMillis(messageRecord?.sentAt) ||
+    toMillis(messageRecord?.timestamp) ||
+    toMillis(messageRecord?.messageCreatedAt) ||
+    toMillis(messageRecord?.zernioCreatedAt) ||
+    toMillis(messageRecord?.createdUtc) ||
+    toMillis(messageRecord?.created_utc)
+  );
+}
+
+function getLastInteractionDisplay(person: Person, now = Date.now()) {
+  const timestamp = Number(person.lastInteractionAtMs || 0);
+  if (timestamp > 0) return formatRelativeTime(timestamp, now);
+  return "No interaction";
+}
+
+function getAddedDisplay(person: Person, now = Date.now()) {
+  const timestamp = Number(person.addedAtMs || 0);
+  if (timestamp > 0) return formatRelativeTime(timestamp, now);
+  return "—";
+}
+
+function readRelationshipAddedTimestamp(
+  data: DocumentData,
+  includeConversationCreatedAt = false,
+) {
+  const explicitlyAddedAt =
+    toMillis(data.addedAt) ||
+    toMillis(data.addedAtMs) ||
+    toMillis(data.relationshipAddedAt) ||
+    toMillis(data.addedToRelationshipsAt) ||
+    toMillis(data.savedAt) ||
+    toMillis(data.savedAtMs) ||
+    toMillis(data.relationshipCreatedAt) ||
+    toMillis(data.importedAt);
+
+  if (explicitlyAddedAt > 0) return explicitlyAddedAt;
+
+  // Older chat rows were placed in All relationships when their chat document
+  // was first created. Use that stable creation/first-seen time as the legacy
+  // list-entry timestamp. Never use updatedAt, syncedAt, or AI analysis dates.
+  if (includeConversationCreatedAt) {
+    return (
+      toMillis(data.firstSeenAt) ||
+      toMillis(data.firstSeenAtMs) ||
+      toMillis(data.conversationCreatedAt) ||
+      toMillis(data.threadCreatedAt) ||
+      toMillis(data.createdAt) ||
+      toMillis(data.createdAtMs) ||
+      toMillis(data.zernioCreatedAt) ||
+      toMillis(data.createdUtc) ||
+      toMillis(data.created_utc)
+    );
+  }
+
+  // A document in users/{uid}/relationships is itself the saved relationship.
+  // Its creation time is therefore a valid Added fallback for older records.
+  return toMillis(data.createdAt) || toMillis(data.createdAtMs);
+}
+
 function isOutgoingDirection(value: string) {
   return /outgoing|outbound|sent|self/i.test(value);
 }
@@ -312,6 +749,8 @@ function normalizeStage(value: unknown): Stage | undefined {
   const stored = readString(value).toLowerCase();
 
   const aliases: Record<string, Stage> = {
+    new: "New",
+    saved: "New",
     contacted: "Contacted",
     replied: "Replied",
     response: "Replied",
@@ -332,6 +771,10 @@ function normalizeStage(value: unknown): Stage | undefined {
 function readTags(data: DocumentData) {
   const candidates = [
     data.tags,
+    data.industryTags,
+    data.profileAnalysis?.tags,
+    data.aiProfileAnalysis?.analysis?.tags,
+    data.aiRelationshipAnalysis?.analysis?.tags,
     data.relationshipTags,
     data.labels,
     data.contactTags,
@@ -361,12 +804,52 @@ function readTags(data: DocumentData) {
   return [];
 }
 
+function normalizeAiTags(...values: unknown[]) {
+  for (const value of values) {
+    if (Array.isArray(value)) {
+      return Array.from(
+        new Set(
+          value
+            .map((item) => readString(item))
+            .map((tag) => tag.trim())
+            .filter(Boolean),
+        ),
+      ).slice(0, 3);
+    }
+
+    const text = readString(value);
+    if (text) {
+      return Array.from(
+        new Set(
+          text
+            .split(/[,|]/)
+            .map((tag) => tag.trim())
+            .filter(Boolean),
+        ),
+      ).slice(0, 3);
+    }
+  }
+
+  return [];
+}
+
+type StoredProfileAnalysis = {
+  role?: string;
+  tags: string[];
+};
+
 function deriveWhoTheyAre(
   data: DocumentData,
-  message: string,
-  outgoing: boolean,
+  _message = "",
+  _outgoing = false,
 ) {
-  const stored = readNestedString(data, [
+  const analyzed = readNestedString(data, [
+    ["aiRelationshipAnalysis", "analysis", "whoTheyAre"],
+    ["aiRelationshipAnalysis", "whoTheyAre"],
+    ["relationshipAnalysis", "whoTheyAre"],
+    ["profileAnalysis", "whoTheyAre"],
+    ["aiProfile", "whoTheyAre"],
+    ["aiProfileSummary", "whoTheyAre"],
     ["whoTheyAre"],
     ["who_they_are"],
     ["personType"],
@@ -399,146 +882,10 @@ function deriveWhoTheyAre(
     ["details", "jobTitle"],
   ]);
 
-  if (stored) return stored;
-
-  const profileText = [
-    readString(data.bio),
-    readString(data.about),
-    readString(data.description),
-    readString(data.profileDescription),
-    readString(data.participantBio),
-    readString(data.participantDescription),
-  ]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-
-  // Only inspect the message when it was written by the other person.
-  // Otherwise Bantico would classify the relationship from the user's own
-  // outreach copy, which caused almost everyone to become a potential customer.
-  const incomingMessage = outgoing ? "" : message.toLowerCase();
-  const context = `${profileText} ${incomingMessage}`.trim();
-
-  if (!context) return "Not identified yet";
-
-  if (
-    /\bagency owner\b|\b(?:i(?:'m| am)|as) (?:an? )?agency owner\b|\b(?:i|we) (?:own|run|founded|started) (?:an? )?(?:[a-z-]+ )?agency\b/.test(
-      context,
-    )
-  ) {
-    return "Agency owner";
-  }
-
-  if (
-    /\bco[- ]?founder\b|\b(?:i(?:'m| am)|as) (?:a )?founder\b|\b(?:i|we) (?:founded|started|am building|are building) (?:a |our )?(?:startup|company|business|saas|app)\b/.test(
-      context,
-    )
-  ) {
-    return "Founder";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?freelancer\b|\bi freelance\b|\bfreelance (?:designer|developer|marketer|writer|consultant)\b/.test(
-      context,
-    )
-  ) {
-    return "Freelancer";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:software engineer|software developer|full[- ]?stack developer|front[- ]?end developer|back[- ]?end developer|developer|programmer)\b|\bi (?:work|build) as (?:a )?(?:developer|engineer)\b/.test(
-      context,
-    )
-  ) {
-    return "Developer";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:product designer|ux designer|ui designer|graphic designer|designer)\b/.test(
-      context,
-    )
-  ) {
-    return "Designer";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:product manager|product lead|head of product)\b/.test(
-      context,
-    )
-  ) {
-    return "Product manager";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:consultant|advisor)\b|\bi work in consulting\b/.test(
-      context,
-    )
-  ) {
-    return "Consultant";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:marketer|growth marketer|growth lead|growth manager|seo specialist|content strategist|marketing manager)\b|\bi work in marketing\b/.test(
-      context,
-    )
-  ) {
-    return "Marketer";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:an? )?(?:sales rep|salesperson|account executive|business development manager|sdr|bdr)\b|\bi work in sales\b/.test(
-      context,
-    )
-  ) {
-    return "Sales";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:a )?(?:recruiter|talent partner|hiring manager)\b|\bi work in recruiting\b/.test(
-      context,
-    )
-  ) {
-    return "Recruiter";
-  }
-
-  if (
-    /\b(?:i(?:'m| am)|as) (?:an? )?(?:investor|angel investor|venture capitalist|vc)\b/.test(
-      context,
-    )
-  ) {
-    return "Investor";
-  }
-
-  return "Not identified yet";
+  return resolveWhoTheyAreDisplay(analyzed);
 }
 
-function deriveStage(
-  data: DocumentData,
-  message: string,
-  outgoing: boolean,
-): Stage {
-  const saved =
-    normalizeStage(data.stage) ||
-    normalizeStage(data.relationshipStage) ||
-    normalizeStage(data.salesStage) ||
-    normalizeStage(data.leadStage) ||
-    normalizeStage(data.relationshipType) ||
-    normalizeStage(data.leadType);
-  if (saved) return saved;
-
-  const paymentStatus = readString(data.paymentStatus).toLowerCase();
-  const confirmedCustomer =
-    data.isCustomer === true ||
-    data.customer === true ||
-    paymentStatus === "paid" ||
-    Boolean(data.customerSince) ||
-    Boolean(data.convertedAt);
-
-  if (confirmedCustomer) return "Customer";
-
-  // Never infer the lead's intent from a message sent by the current user.
-  if (outgoing) return "Contacted";
-
+function inferStageFromIncomingMessage(message: string): Stage {
   const text = message.toLowerCase();
 
   if (
@@ -576,62 +923,34 @@ function deriveStage(
   return "Replied";
 }
 
-function deriveTags(
+function deriveStage(
   data: DocumentData,
   message: string,
   outgoing: boolean,
+): Stage {
+  const paymentStatus = readString(data.paymentStatus).toLowerCase();
+  const confirmedCustomer =
+    data.isCustomer === true ||
+    data.customer === true ||
+    paymentStatus === "paid" ||
+    Boolean(data.customerSince) ||
+    Boolean(data.convertedAt);
+
+  if (confirmedCustomer) return "Customer";
+  if (!message || message === "No messages yet") return "New";
+  if (outgoing) return "Contacted";
+
+  return inferStageFromIncomingMessage(message);
+}
+
+function deriveTags(
+  data: DocumentData,
+  _message: string,
+  _outgoing: boolean,
 ) {
-  const stored = readTags(data);
-  if (stored.length) return stored;
-
-  // Tags describe signals from the other person. Do not infer them from the
-  // user's own outbound message.
-  if (outgoing) return [];
-
-  const text = message.toLowerCase();
-  const tags: string[] = [];
-
-  if (
-    /would love to (?:beta )?test|(?:i(?:'d| would)|we(?:'d| would)) (?:love|like|be happy) to (?:beta )?test|happy to (?:beta )?test|sign me up for (?:the )?beta|i can test (?:it|the product)|let me test/.test(
-      text,
-    )
-  ) {
-    tags.push("Beta tester");
-  }
-
-  if (
-    /happy to (?:share|give|provide) feedback|willing to (?:share|give|provide) feedback|open to (?:sharing|giving|providing) feedback|i can (?:share|give|provide) feedback|user research interview/.test(
-      text,
-    )
-  ) {
-    tags.push("Research contact");
-  }
-
-  if (
-    /would love to partner|open to (?:a )?partnership|interested in (?:a )?partnership|let'?s collaborate|happy to collaborate|potential partnership/.test(
-      text,
-    )
-  ) {
-    tags.push("Potential partner");
-  }
-
-  if (
-    /customer support|support request|technical issue|bug report|i found a bug|not working|doesn'?t work/.test(
-      text,
-    )
-  ) {
-    tags.push("Customer support");
-  }
-
-  if (/https?:\/\/\S+|\bwww\.\S+|\b[a-z0-9-]+\.(?:com|io|ai|co|net|org)\b/i.test(message)) {
-    tags.push("Website shared");
-  }
-
-  if (/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(message)) {
-    tags.push("Email shared");
-  }
-
-  return Array.from(new Set(tags));
+  // Industry/business tags are generated by the backend OpenAI analysis.
+  // Do not infer or hard-code tags from the last message in the frontend.
+  return readTags(data);
 }
 
 function deriveNextStep({
@@ -690,10 +1009,19 @@ function mapConversationDocument(
       readString(data.participantId) ||
       "Unknown Reddit user",
   );
-  const lastMessage =
+  const storedLastMessage =
     readMessageText(data.lastMessage) ||
-    readString(data.preview) ||
-    "No messages yet";
+    readString(data.preview);
+  const normalizedStoredLastMessage = storedLastMessage.toLowerCase();
+  const hasStoredInteractionMessage = Boolean(
+    storedLastMessage &&
+      ![
+        "no messages yet",
+        "added from discover",
+        "found in opportunity feed",
+      ].includes(normalizedStoredLastMessage),
+  );
+  const lastMessage = storedLastMessage || "No messages yet";
   const lastMessageRecord =
     data.lastMessage && typeof data.lastMessage === "object"
       ? (data.lastMessage as Record<string, unknown>)
@@ -703,14 +1031,22 @@ function mapConversationDocument(
     readString(data.lastMessageDirection) ||
     readString(data.direction);
   const outgoing = isOutgoingDirection(direction);
+
+  // A chat document existing is not itself an interaction. Read only explicit
+  // message/comment/reply timestamps. In particular, never fall back to the
+  // chat document's createdAt or syncedAt because those are often the time the
+  // integration refreshed and made every row incorrectly show "Now".
+  const explicitInteractionAt = readRealInteractionTimestamp(data);
   const lastActivityAt =
-    toMillis(data.lastMessageAt) ||
-    toMillis(data.lastMessageTimestamp) ||
-    toMillis(lastMessageRecord?.createdAt) ||
-    toMillis(lastMessageRecord?.sentAt) ||
-    toMillis(lastMessageRecord?.timestamp) ||
-    toMillis(data.createdAt);
+    hasStoredInteractionMessage || explicitInteractionAt > 0
+      ? explicitInteractionAt
+      : 0;
   const stage = deriveStage(data, lastMessage, outgoing);
+
+  // Existing chat relationships entered this table when Bantico first stored
+  // the chat. Prefer an explicit relationship-added timestamp; for legacy rows,
+  // use the stable chat creation/first-seen time. Never use sync/update times.
+  const addedAtMs = readRelationshipAddedTimestamp(data, true);
 
   return {
     id: snapshot.id,
@@ -725,30 +1061,365 @@ function mapConversationDocument(
       outgoing,
       lastActivityAt,
     }),
-    lastInteraction: formatRelativeTime(lastActivityAt),
+    lastInteraction:
+      lastActivityAt > 0 ? formatRelativeTime(lastActivityAt) : "No interaction",
+    lastInteractionAtMs: lastActivityAt,
+    addedAtMs,
     source: "Reddit",
     lastMessage,
   };
 }
 
 
+function mapSavedRelationshipDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): Person {
+  const data = snapshot.data();
+  const username = normalizeRedditUsername(
+    readString(data.redditUsername) ||
+      readString(data.username) ||
+      readString(data.personName) ||
+      readString(data.displayName) ||
+      "Unknown Reddit user",
+  );
+
+  const lastMessageRecord =
+    data.lastMessage && typeof data.lastMessage === "object"
+      ? (data.lastMessage as Record<string, unknown>)
+      : undefined;
+
+  const storedLastMessage =
+    readMessageText(data.lastMessage) ||
+    readString(data.lastMessageText) ||
+    readString(data.preview);
+  const normalizedStoredLastMessage = storedLastMessage.toLowerCase();
+  const hasMeaningfulStoredMessage = Boolean(
+    storedLastMessage &&
+      ![
+        "no messages yet",
+        "added from discover",
+        "found in opportunity feed",
+        "imported from csv",
+      ].includes(normalizedStoredLastMessage),
+  );
+  const relationshipOrigin = readString(data.relationshipOrigin).toLowerCase();
+  const hasConversationLink = Boolean(
+    readString(data.redditChatId) ||
+      readString(data.conversationId) ||
+      readString(data.chatId) ||
+      relationshipOrigin === "conversation",
+  );
+  const explicitInteractionAt = readRealInteractionTimestamp(data);
+
+  // Every timestamp accepted by readRealInteractionTimestamp is explicitly an
+  // interaction field. It therefore counts even when older documents do not
+  // contain a direction, interactionCount, or conversation link.
+  // Added/discovered/created/updated timestamps are intentionally excluded.
+  const lastActivityAt = explicitInteractionAt;
+
+  const stage =
+    normalizeStage(data.stage) ||
+    normalizeStage(data.relationshipStage) ||
+    "New";
+
+  const lastMessage =
+    readMessageText(data.lastMessage) ||
+    readString(data.bio) ||
+    "Added from Discover";
+
+  const whoTheyAre = deriveWhoTheyAre(data, "", false);
+  const addedAtMs = readRelationshipAddedTimestamp(data);
+
+  return {
+    id: snapshot.id,
+    redditUsername: username,
+    avatarUrl: extractStoredAvatarUrl(data),
+    whoTheyAre,
+    stage,
+    tags: readTags(data),
+    nextStep:
+      readString(data.nextStep) ||
+      readString(data.recommendedAction) ||
+      readString(data.nextAction) ||
+      "Review relationship",
+    lastInteraction:
+      lastActivityAt > 0 ? formatRelativeTime(lastActivityAt) : "No interaction",
+    lastInteractionAtMs: lastActivityAt,
+    addedAtMs,
+    source:
+      readString(data.platform).toLowerCase() === "reddit"
+        ? "Reddit"
+        : readString(data.source) || "Reddit",
+    lastMessage,
+  };
+}
+
+function mergeRelationshipPeople(
+  conversationPeople: Person[],
+  savedRelationshipPeople: Person[],
+) {
+  const peopleByUsername = new Map<string, Person>();
+
+  for (const person of savedRelationshipPeople) {
+    peopleByUsername.set(person.redditUsername.toLowerCase(), person);
+  }
+
+  for (const conversationPerson of conversationPeople) {
+    const key = conversationPerson.redditUsername.toLowerCase();
+    const savedPerson = peopleByUsername.get(key);
+
+    if (!savedPerson) {
+      peopleByUsername.set(key, conversationPerson);
+      continue;
+    }
+
+    peopleByUsername.set(key, {
+      ...savedPerson,
+      ...conversationPerson,
+      avatarUrl:
+        conversationPerson.avatarUrl ||
+        savedPerson.avatarUrl,
+      whoTheyAre:
+        !isPlaceholderWhoTheyAre(conversationPerson.whoTheyAre)
+          ? conversationPerson.whoTheyAre
+          : savedPerson.whoTheyAre,
+      tags: Array.from(
+        new Set([
+          ...savedPerson.tags,
+          ...conversationPerson.tags,
+        ]),
+      ),
+      lastInteractionAtMs: Math.max(
+        conversationPerson.lastInteractionAtMs || 0,
+        savedPerson.lastInteractionAtMs || 0,
+      ),
+      lastInteraction:
+        conversationPerson.lastInteractionAtMs || savedPerson.lastInteractionAtMs
+          ? formatRelativeTime(
+              Math.max(
+                conversationPerson.lastInteractionAtMs || 0,
+                savedPerson.lastInteractionAtMs || 0,
+              ),
+            )
+          : "No interaction",
+      addedAtMs:
+        savedPerson.addedAtMs ||
+        conversationPerson.addedAtMs ||
+        0,
+      lastMessage:
+        conversationPerson.lastMessage ||
+        savedPerson.lastMessage,
+    });
+  }
+
+  // Keep Firestore's stable insertion order here. Sorting this merged array by
+  // stage caused every async message-summary update to move complete rows around
+  // the table. Explicit user-selected sorting is handled later in the rows memo.
+  return [...peopleByUsername.values()].filter(
+    (person) => !isRedditSystemRelationship(person),
+  );
+}
+
+
+function preserveVisiblePeopleOrder(
+  nextPeople: Person[],
+  currentPeople: Person[],
+) {
+  if (currentPeople.length === 0) return nextPeople;
+
+  const nextByUsername = new Map(
+    nextPeople.map((person) => [
+      normalizeRedditUsername(person.redditUsername).toLowerCase(),
+      person,
+    ]),
+  );
+  const seen = new Set<string>();
+  const ordered: Person[] = [];
+
+  // Keep every existing person in exactly the same visible position while
+  // Firestore, message summaries, and AI profile enrichment update its fields.
+  for (const currentPerson of currentPeople) {
+    const key = normalizeRedditUsername(
+      currentPerson.redditUsername,
+    ).toLowerCase();
+    const nextPerson = nextByUsername.get(key);
+
+    if (!nextPerson || seen.has(key)) continue;
+    ordered.push(nextPerson);
+    seen.add(key);
+  }
+
+  // Newly discovered/saved people are appended once. They do not cause all
+  // existing rows to be rearranged.
+  for (const nextPerson of nextPeople) {
+    const key = normalizeRedditUsername(
+      nextPerson.redditUsername,
+    ).toLowerCase();
+
+    if (seen.has(key)) continue;
+    ordered.push(nextPerson);
+    seen.add(key);
+  }
+
+  return ordered;
+}
+
+
+function keepStableProfileRoles(
+  nextPeople: Person[],
+  currentPeople: Person[],
+  roleCache: ReadonlyMap<string, string>,
+  tagCache: ReadonlyMap<string, string[]>,
+) {
+  const currentByUsername = new Map(
+    currentPeople.map((person) => [
+      normalizeRedditUsername(person.redditUsername).toLowerCase(),
+      person,
+    ]),
+  );
+
+  return nextPeople.map((person) => {
+    const username = normalizeRedditUsername(
+      person.redditUsername,
+    ).toLowerCase();
+    const currentRole = currentByUsername.get(username)?.whoTheyAre;
+    const cachedRole = roleCache.get(username);
+
+    const stableRole =
+      cachedRole ||
+      (!isPlaceholderWhoTheyAre(person.whoTheyAre)
+        ? person.whoTheyAre
+        : "") ||
+      (!isPlaceholderWhoTheyAre(currentRole) ? currentRole : "") ||
+      "—";
+
+    const stableTags = tagCache.has(username)
+      ? [...(tagCache.get(username) || [])]
+      : person.tags;
+
+    if (
+      stableRole === person.whoTheyAre &&
+      (
+        stableTags.length === person.tags.length &&
+        stableTags.every((tag, index) => tag === person.tags[index])
+      )
+    ) {
+      return person;
+    }
+
+    return {
+      ...person,
+      whoTheyAre: stableRole,
+      tags: stableTags,
+    };
+  });
+}
+
+
+function arePeopleRowsEqual(first: Person[], second: Person[]) {
+  if (first === second) return true;
+  if (first.length !== second.length) return false;
+
+  return first.every((person, index) => {
+    const other = second[index];
+    if (!other) return false;
+
+    return (
+      person.id === other.id &&
+      person.redditUsername === other.redditUsername &&
+      person.avatarUrl === other.avatarUrl &&
+      person.whoTheyAre === other.whoTheyAre &&
+      person.stage === other.stage &&
+      (
+        person.tags.length === other.tags.length &&
+        person.tags.every((tag, tagIndex) => tag === other.tags[tagIndex])
+      ) &&
+      person.nextStep === other.nextStep &&
+      person.lastInteraction === other.lastInteraction &&
+      person.lastInteractionAtMs === other.lastInteractionAtMs &&
+      person.addedAtMs === other.addedAtMs &&
+      person.source === other.source &&
+      person.lastMessage === other.lastMessage &&
+      person.relationshipSummary === other.relationshipSummary &&
+      person.aiMessageCount === other.aiMessageCount &&
+      person.analysisLoading === other.analysisLoading &&
+      person.analysisError === other.analysisError
+    );
+  });
+}
+
+
+type ConversationMessageDirection = "incoming" | "outgoing" | "unknown";
+
+type ConversationMessage = {
+  text: string;
+  direction: ConversationMessageDirection;
+  timestamp: number;
+};
+
+type ConversationMessageSummary = {
+  messageCount: number;
+  incomingCount: number;
+  outgoingCount: number;
+  hasIncoming: boolean;
+  hasOutgoing: boolean;
+  latestText: string;
+  latestDirection: ConversationMessageDirection;
+  earliestAtMs: number;
+  latestAtMs: number;
+};
+
 function getMessageInteractionTimestamp(data: DocumentData) {
+  const nestedMessage =
+    data.message && typeof data.message === "object"
+      ? (data.message as Record<string, unknown>)
+      : undefined;
+
   return (
     toMillis(data.createdAt) ||
     toMillis(data.sentAt) ||
     toMillis(data.timestamp) ||
     toMillis(data.messageCreatedAt) ||
     toMillis(data.zernioCreatedAt) ||
+    toMillis(data.createdUtc) ||
+    toMillis(data.created_utc) ||
     toMillis(data.created_at) ||
     toMillis(data.sent_at) ||
-    toMillis(data.message_created_at)
+    toMillis(data.message_created_at) ||
+    toMillis(data.publishedAt) ||
+    toMillis(nestedMessage?.createdAt) ||
+    toMillis(nestedMessage?.sentAt) ||
+    toMillis(nestedMessage?.timestamp) ||
+    toMillis(nestedMessage?.messageCreatedAt) ||
+    toMillis(nestedMessage?.zernioCreatedAt) ||
+    toMillis(nestedMessage?.createdUtc) ||
+    toMillis(nestedMessage?.created_utc) ||
+    toMillis(nestedMessage?.created_at) ||
+    toMillis(nestedMessage?.sent_at)
   );
 }
 
-async function fetchLastInteractionFromSyncedZernioMessages(
+function readMessageDirection(data: DocumentData): ConversationMessageDirection {
+  const direction = (
+    readString(data.direction) ||
+    readString(data.messageDirection) ||
+    readString(data.type) ||
+    readString(data.senderType) ||
+    readString(data.authorType)
+  ).toLowerCase();
+
+  if (/outgoing|outbound|sent|self|me|user/.test(direction)) return "outgoing";
+  if (/incoming|inbound|received|them|participant|relationship/.test(direction)) {
+    return "incoming";
+  }
+
+  return "unknown";
+}
+
+async function fetchConversationMessageSummary(
   userId: string,
   conversationId: string,
-) {
+): Promise<ConversationMessageSummary> {
   const messagesReference = collection(
     db,
     "users",
@@ -759,13 +1430,101 @@ async function fetchLastInteractionFromSyncedZernioMessages(
   );
 
   const messagesSnapshot = await getDocs(messagesReference);
+  const messages: ConversationMessage[] = messagesSnapshot.docs
+    .map((messageSnapshot) => {
+      const data = messageSnapshot.data();
+      return {
+        text:
+          readMessageText(data) ||
+          readMessageText(data.message) ||
+          readString(data.text) ||
+          readString(data.body),
+        direction: readMessageDirection(data),
+        timestamp: getMessageInteractionTimestamp(data),
+      };
+    })
+    .filter((message) => message.text || message.timestamp)
+    .sort((first, second) => first.timestamp - second.timestamp);
 
-  return messagesSnapshot.docs.reduce((latestTimestamp, messageSnapshot) => {
-    return Math.max(
-      latestTimestamp,
-      getMessageInteractionTimestamp(messageSnapshot.data()),
-    );
-  }, 0);
+  const earliest = messages.find((message) => message.timestamp > 0);
+  const latest = [...messages]
+    .reverse()
+    .find((message) => message.timestamp > 0 || message.text);
+  const latestDirection: ConversationMessageDirection =
+    latest?.direction ?? "unknown";
+  const incomingCount = messages.filter(
+    (message) => message.direction === "incoming",
+  ).length;
+  const outgoingCount = messages.filter(
+    (message) => message.direction === "outgoing",
+  ).length;
+
+  return {
+    messageCount: messages.length,
+    incomingCount,
+    outgoingCount,
+    hasIncoming: incomingCount > 0,
+    hasOutgoing: outgoingCount > 0,
+    latestText: latest?.text || "",
+    latestDirection,
+    earliestAtMs: earliest?.timestamp || 0,
+    latestAtMs: latest?.timestamp || 0,
+  };
+}
+
+function applyConversationMessageSummary(
+  person: Person,
+  summary: ConversationMessageSummary,
+): Person {
+  if (summary.messageCount === 0) return person;
+
+  const ageDays = summary.latestAtMs
+    ? (Date.now() - summary.latestAtMs) / 86_400_000
+    : 0;
+  const latestWasOutgoing = summary.latestDirection === "outgoing";
+  const latestWasIncoming = summary.latestDirection === "incoming";
+  let stage: Stage = person.stage;
+  let nextStep = person.nextStep;
+
+  if (summary.hasIncoming) {
+    stage = latestWasIncoming
+      ? inferStageFromIncomingMessage(summary.latestText)
+      : "Replied";
+  } else if (summary.hasOutgoing) {
+    stage = "Contacted";
+  } else {
+    stage = "New";
+  }
+
+  if (latestWasIncoming) {
+    nextStep =
+      stage === "Interested"
+        ? "Reply with details"
+        : stage === "Qualified"
+          ? "Reply and schedule next step"
+          : "Reply";
+  } else if (latestWasOutgoing) {
+    nextStep = ageDays >= 3 ? "Follow up" : "Waiting for reply";
+  }
+
+  return {
+    ...person,
+    stage,
+    nextStep,
+    lastInteraction:
+      summary.latestAtMs > 0
+        ? formatRelativeTime(summary.latestAtMs)
+        : person.lastInteraction,
+    lastInteractionAtMs:
+      summary.latestAtMs > 0
+        ? summary.latestAtMs
+        : person.lastInteractionAtMs,
+    addedAtMs:
+      person.addedAtMs && person.addedAtMs > 0
+        ? person.addedAtMs
+        : summary.earliestAtMs || 0,
+    lastMessage: summary.latestText || person.lastMessage,
+  };
 }
 
 function loadColumnWidths(): Record<ColumnKey, number> {
@@ -784,6 +1543,102 @@ function loadColumnWidths(): Record<ColumnKey, number> {
   }
 }
 
+
+function loadColumnOrder(): ColumnKey[] {
+  if (typeof window === "undefined") return DEFAULT_COLUMN_ORDER;
+
+  try {
+    const value = window.localStorage.getItem(COLUMN_ORDER_STORAGE_KEY);
+    if (!value) return DEFAULT_COLUMN_ORDER;
+
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return DEFAULT_COLUMN_ORDER;
+
+    const validColumns = parsed.filter(
+      (column): column is ColumnKey =>
+        typeof column === "string" &&
+        DEFAULT_COLUMN_ORDER.includes(column as ColumnKey),
+    );
+    const uniqueColumns = Array.from(new Set(validColumns));
+
+    return [
+      ...uniqueColumns,
+      ...DEFAULT_COLUMN_ORDER.filter(
+        (column) => !uniqueColumns.includes(column),
+      ),
+    ];
+  } catch {
+    return DEFAULT_COLUMN_ORDER;
+  }
+}
+
+function loadHiddenColumns(): ColumnKey[] {
+  if (typeof window === "undefined") return DEFAULT_HIDDEN_COLUMNS;
+
+  try {
+    const value = window.localStorage.getItem(HIDDEN_COLUMNS_STORAGE_KEY);
+    if (!value) return DEFAULT_HIDDEN_COLUMNS;
+
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return DEFAULT_HIDDEN_COLUMNS;
+
+    return Array.from(
+      new Set(
+        parsed.filter(
+          (column): column is ColumnKey =>
+            typeof column === "string" &&
+            DEFAULT_COLUMN_ORDER.includes(column as ColumnKey) &&
+            column !== "person",
+        ),
+      ),
+    );
+  } catch {
+    return DEFAULT_HIDDEN_COLUMNS;
+  }
+}
+
+function reorderColumns(
+  currentOrder: ColumnKey[],
+  draggedColumn: ColumnKey,
+  targetColumn: ColumnKey,
+  side: "before" | "after",
+) {
+  const nextOrder = currentOrder.filter(
+    (column) => column !== draggedColumn,
+  );
+  const targetIndex = nextOrder.indexOf(targetColumn);
+
+  if (targetIndex === -1) return currentOrder;
+
+  nextOrder.splice(
+    side === "after" ? targetIndex + 1 : targetIndex,
+    0,
+    draggedColumn,
+  );
+
+  return nextOrder;
+}
+
+function getColumnIcon(column: ColumnKey) {
+  switch (column) {
+    case "person":
+      return <UserRound className="h-[14px] w-[14px]" />;
+    case "whoTheyAre":
+      return <UserRound className="h-[14px] w-[14px]" />;
+    case "stage":
+      return <Zap className="h-[14px] w-[14px]" />;
+    case "tags":
+      return <Tag className="h-[14px] w-[14px]" />;
+    case "nextStep":
+      return <Clock3 className="h-[14px] w-[14px]" />;
+    case "lastInteraction":
+      return <Mail className="h-[14px] w-[14px]" />;
+    case "addedAt":
+      return <Plus className="h-[14px] w-[14px]" />;
+    case "source":
+      return <Building2 className="h-[14px] w-[14px]" />;
+  }
+}
 
 function Checkbox({
   checked,
@@ -962,24 +1817,91 @@ function ResizeHandle({
 
 function HeaderCell({
   column,
-  icon,
-  label,
+  children,
+  isFirst,
+  isDragging,
+  sortDirection,
+  headerRef,
+  onPointerDown,
+  onOpenMenu,
   onResize,
   onReset,
 }: {
   column: ColumnKey;
-  icon: React.ReactNode;
-  label: string;
+  children: React.ReactNode;
+  isFirst: boolean;
+  isDragging: boolean;
+  sortDirection?: SortDirection;
+  headerRef: (node: HTMLTableCellElement | null) => void;
+  onPointerDown: (
+    column: ColumnKey,
+    event: React.PointerEvent<HTMLTableCellElement>,
+  ) => void;
+  onOpenMenu: (column: ColumnKey, anchor: HTMLButtonElement) => void;
   onResize: (column: ColumnKey, delta: number) => void;
   onReset: (column: ColumnKey) => void;
 }) {
   return (
-    <th className="relative h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d]">
+    <th
+      ref={headerRef}
+      data-column-key={column}
+      onPointerDown={(event) => onPointerDown(column, event)}
+      className={[
+        "group/header relative h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d] select-none transition-[opacity,background-color] duration-150",
+        isFirst ? "sticky left-0 z-50 shadow-[1px_0_0_#ececef]" : "z-40",
+        isDragging ? "bg-[#f4f2ff] opacity-35" : "",
+      ].join(" ")}
+      style={{
+        cursor: isDragging ? "grabbing" : "grab",
+        touchAction: "none",
+      }}
+    >
       <div className="flex min-w-0 items-center gap-[7px]">
-        <span className="shrink-0 text-[#8b8d91]">{icon}</span>
-        <span className="truncate">{label}</span>
-        <MoreHorizontal className="ml-auto h-[13px] w-[13px] shrink-0 text-[#a2a4a7]" />
+        {children}
+
+        {sortDirection === "asc" ? (
+          <ArrowUp
+            className="h-[13px] w-[13px] shrink-0 text-[#686a6f]"
+            strokeWidth={1.8}
+          />
+        ) : sortDirection === "desc" ? (
+          <ArrowDown
+            className="h-[13px] w-[13px] shrink-0 text-[#686a6f]"
+            strokeWidth={1.8}
+          />
+        ) : null}
+
+        <GripVertical
+          className="ml-auto h-[14px] w-[14px] shrink-0 text-[#92949a] opacity-0 transition-opacity duration-150 group-hover/header:opacity-100"
+          strokeWidth={1.8}
+        />
+
+        <button
+          type="button"
+          data-column-menu-trigger="true"
+          aria-label={`Open ${COLUMN_LABELS[column]} column menu`}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenMenu(column, event.currentTarget);
+          }}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+
+            if (event.detail === 0) {
+              onOpenMenu(column, event.currentTarget);
+            }
+          }}
+          className="relative z-[70] flex h-[24px] w-[24px] shrink-0 cursor-pointer touch-manipulation items-center justify-center rounded-[6px] text-[#a2a4a7] hover:bg-black/[0.045] hover:text-[#55575b] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#80acff]"
+          style={{ pointerEvents: "auto" }}
+        >
+          <MoreHorizontal className="pointer-events-none h-[14px] w-[14px]" />
+        </button>
       </div>
+
       <ResizeHandle column={column} onResize={onResize} onReset={onReset} />
     </th>
   );
@@ -1020,13 +1942,13 @@ function TagPill({
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-[132px] min-w-0 shrink-0 items-center justify-center gap-[4px] truncate border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-6 max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
         neutral ? NEUTRAL_TAG_PILL_STYLE : getTagPillStyle(tag),
       ].join(" ")}
       style={{ borderRadius: 6 }}
       title={tag}
     >
-      <span className="min-w-0 truncate leading-5">{tag}</span>
+      <span className="whitespace-nowrap leading-5">{tag}</span>
     </span>
   );
 }
@@ -1161,13 +2083,9 @@ function PersonHoverCard({
           <div className="flex min-w-0 flex-wrap items-center gap-[6px]">
             <StagePill stage={person.stage} />
 
-            {person.tags.slice(0, 2).map((tag) => (
+            {person.tags.map((tag) => (
               <TagPill key={tag} tag={tag} />
             ))}
-
-            {person.tags.length > 2 ? (
-              <TagPill tag={`+${person.tags.length - 2}`} neutral />
-            ) : null}
           </div>
         </div>
 
@@ -1245,104 +2163,496 @@ function PersonHoverCard({
 
 export default function PeoplePage() {
   const router = useRouter();
-  const [people, setPeople] = useState<Person[]>(INITIAL_PEOPLE);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [people, setPeople] = useState<Person[]>(() =>
+    loadCachedPeople(auth.currentUser?.uid),
+  );
+  const [authenticatedUserId, setAuthenticatedUserId] = useState<string | null>(
+    () => auth.currentUser?.uid ?? null,
+  );
+  const [authReady, setAuthReady] = useState(Boolean(auth.currentUser));
+  const [relationshipsLoading, setRelationshipsLoading] = useState(true);
   const [hydrated, setHydrated] = useState(false);
+  const [relativeTimeNow, setRelativeTimeNow] = useState(() => Date.now());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [stageFilters, setStageFilters] = useState<Stage[]>([]);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [openMenu, setOpenMenu] = useState<
     "view" | "filter" | "import" | null
   >(null);
   const [columnWidths, setColumnWidths] =
     useState<Record<ColumnKey, number>>(DEFAULT_COLUMN_WIDTHS);
+  const [columnOrder, setColumnOrder] =
+    useState<ColumnKey[]>(DEFAULT_COLUMN_ORDER);
+  const [hiddenColumns, setHiddenColumns] = useState<ColumnKey[]>([]);
+  const [sortState, setSortState] = useState<ColumnSortState>(null);
+  const [columnMenu, setColumnMenu] = useState<ColumnMenuState>(null);
+  const [addColumnMenu, setAddColumnMenu] =
+    useState<AddColumnMenuState>(null);
+  const [draggingColumn, setDraggingColumn] = useState<ColumnKey | null>(null);
+  const [columnDragMoved, setColumnDragMoved] = useState(false);
   const [editingCell, setEditingCell] = useState<EditingCell>(null);
   const [showNewPersonModal, setShowNewPersonModal] = useState(false);
-  const [newRedditUsername, setNewRedditUsername] = useState("");
-  const [newWhoTheyAre, setNewWhoTheyAre] = useState("");
-  const [newNextStep, setNewNextStep] = useState("");
+  const [conversationCandidates, setConversationCandidates] = useState<
+    RelationshipCandidate[]
+  >([]);
+  const [opportunityCandidates, setOpportunityCandidates] = useState<
+    RelationshipCandidate[]
+  >([]);
+  const [savedRelationshipUsernames, setSavedRelationshipUsernames] = useState<
+    Set<string>
+  >(new Set());
+  const [relationshipCandidateQuery, setRelationshipCandidateQuery] =
+    useState("");
+  const [relationshipCandidateSource, setRelationshipCandidateSource] =
+    useState<"all" | "conversation" | "opportunity">("all");
+  const [selectedRelationshipCandidate, setSelectedRelationshipCandidate] =
+    useState<RelationshipCandidate | null>(null);
+  const [relationshipCandidatesLoading, setRelationshipCandidatesLoading] =
+    useState(false);
+  const [relationshipCreating, setRelationshipCreating] = useState(false);
+  const [relationshipCandidateError, setRelationshipCandidateError] =
+    useState("");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const footerTrackRef = useRef<HTMLDivElement | null>(null);
+  const headerCellRefs = useRef<
+    Partial<Record<ColumnKey, HTMLTableCellElement | null>>
+  >({});
+  const dragPreviewRef = useRef<HTMLDivElement | null>(null);
+  const dropIndicatorRef = useRef<HTMLDivElement | null>(null);
+  const dragAnimationFrameRef = useRef<number | null>(null);
+  const columnOrderRef = useRef<ColumnKey[]>(DEFAULT_COLUMN_ORDER);
+  const latestPointerRef = useRef({ x: 0, y: 0 });
+  const columnDragRef = useRef<{
+    column: ColumnKey;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    pointerOffsetX: number;
+    headerTop: number;
+    headerWidth: number;
+    moved: boolean;
+  } | null>(null);
+  const dropTargetRef = useRef<{
+    column: ColumnKey;
+    side: "before" | "after";
+  } | null>(null);
   const [personHoverCard, setPersonHoverCard] =
     useState<PersonHoverCardState>(null);
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isAnalyzingProfilesRef = useRef(false);
+  const pendingProfileUsernamesRef = useRef<Set<string>>(new Set());
+  const cachedPeopleUserRef = useRef<string | null>(
+    auth.currentUser?.uid ?? null,
+  );
+  const latestSnapshotPeopleRef = useRef<Person[]>([]);
+  const visiblePeopleRef = useRef<Person[]>(people);
+  const analyzedRolesRef = useRef<Map<string, string>>(new Map());
+  const analyzedTagsRef = useRef<Map<string, string[]>>(new Map());
+
+  // Read this user's data directly from the existing Firebase Auth session.
+  const currentUserId = authenticatedUserId;
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
+    setColumnOrder(loadColumnOrder());
+    setHiddenColumns(loadHiddenColumns());
     setHydrated(true);
 
     return onAuthStateChanged(auth, (user) => {
-      setCurrentUserId(user?.uid ?? null);
-      if (!user) setPeople([]);
+      const nextUserId = user?.uid ?? null;
+
+      if (nextUserId && cachedPeopleUserRef.current !== nextUserId) {
+        const cachedPeople = loadCachedPeople(nextUserId);
+
+        cachedPeopleUserRef.current = nextUserId;
+        visiblePeopleRef.current = cachedPeople;
+        latestSnapshotPeopleRef.current = cachedPeople;
+        setPeople(cachedPeople);
+        setRelationshipsLoading(cachedPeople.length === 0);
+      } else if (!nextUserId) {
+        cachedPeopleUserRef.current = null;
+      }
+
+      setAuthenticatedUserId(nextUserId);
+      setAuthReady(true);
+
     });
   }, []);
 
   useEffect(() => {
-    if (!currentUserId) return;
+    const refreshRelativeTimes = () => setRelativeTimeNow(Date.now());
+    const intervalId = window.setInterval(refreshRelativeTimes, 30_000);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) refreshRelativeTimes();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || authenticatedUserId) return;
+
+    // Never leave the user on an empty data table when the session expired.
+    // Send them to login instead of presenting the existing relationships as deleted.
+    router.replace("/login");
+  }, [authReady, authenticatedUserId, router]);
+
+  useEffect(() => {
+    if (!currentUserId || relationshipsLoading) return;
+    saveCachedPeople(currentUserId, people);
+  }, [currentUserId, people, relationshipsLoading]);
+
+  useEffect(() => {
+    if (!currentUserId) {
+      if (visiblePeopleRef.current.length === 0) {
+        setRelationshipsLoading(true);
+      }
+      return;
+    }
 
     let cancelled = false;
-    let snapshotVersion = 0;
+    let chatSnapshotVersion = 0;
+    let chatsReady = false;
+    let relationshipsReady = false;
+    let profilesReady = false;
+    let messageSummariesReady = false;
+    let initialTablePublished = false;
+    let publishTimer: ReturnType<typeof setTimeout> | null = null;
+    let initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const relationshipsReference = collection(
+    let conversationPeople: Person[] = [];
+    let savedRelationshipPeople: Person[] = [];
+    let profileAnalysisByUsername = new Map<string, StoredProfileAnalysis>();
+    let previousSavedRelationshipUsernames: Set<string> | null = null;
+
+    // Keep already-rendered rows visible during reconnects and refreshes.
+    // Skeleton rows are only shown when this page has never displayed data.
+    setRelationshipsLoading(visiblePeopleRef.current.length === 0);
+
+    // The table only needs its two core Firestore collections before it can
+    // render. AI profiles and message summaries are optional enrichments and
+    // must never keep the entire page on skeleton loading.
+    const coreRelationshipSourcesReady = () =>
+      chatsReady && relationshipsReady;
+
+    const buildCompletePeople = () => {
+      const mergedPeople = mergeRelationshipPeople(
+        conversationPeople,
+        savedRelationshipPeople,
+      );
+
+      return mergedPeople.map((person) => {
+        const username = normalizeRedditUsername(
+          person.redditUsername,
+        ).toLowerCase();
+        const storedAnalysis = profileAnalysisByUsername.get(username);
+
+        if (!storedAnalysis) return person;
+
+        return {
+          ...person,
+          whoTheyAre: storedAnalysis.role || person.whoTheyAre,
+          // The profile analyzer is the source of truth for this column.
+          // Empty removes old workflow labels that are not industry tags.
+          tags: [...storedAnalysis.tags],
+        };
+      });
+    };
+
+    const commitCompletePeople = ({
+      forceVisible = false,
+    }: {
+      forceVisible?: boolean;
+    } = {}) => {
+      if (cancelled) return;
+
+      const nextPeople = buildCompletePeople();
+
+      // Always retain the newest combined Firestore state. While the profile
+      // analyzer is writing one document at a time, do not repaint those
+      // intermediate states into the table. They are committed once, together,
+      // when the analyzer finishes. The initial core relationship snapshot is
+      // still allowed through so the page never waits on AI before rendering.
+      latestSnapshotPeopleRef.current = nextPeople;
+
+      if (
+        isAnalyzingProfilesRef.current &&
+        !forceVisible &&
+        visiblePeopleRef.current.length > 0
+      ) {
+        return;
+      }
+
+      setPeople((current) => {
+        const orderedPeople = preserveVisiblePeopleOrder(
+          nextPeople,
+          current,
+        );
+        const stablePeople = keepStableProfileRoles(
+          orderedPeople,
+          current,
+          analyzedRolesRef.current,
+          analyzedTagsRef.current,
+        );
+
+        if (arePeopleRowsEqual(current, stablePeople)) {
+          visiblePeopleRef.current = current;
+          return current;
+        }
+
+        visiblePeopleRef.current = stablePeople;
+        return stablePeople;
+      });
+    };
+
+    const publishCompletedSnapshot = () => {
+      if (cancelled || !coreRelationshipSourcesReady()) return;
+
+      // Render as soon as chats and saved relationships are available. Profile
+      // analysis and message history continue in the background and update the
+      // already-visible rows when their snapshots arrive.
+      if (!initialTablePublished) {
+        initialTablePublished = true;
+
+        if (initialFallbackTimer) {
+          clearTimeout(initialFallbackTimer);
+          initialFallbackTimer = null;
+        }
+
+        commitCompletePeople({ forceVisible: true });
+        setRelationshipsLoading(false);
+        return;
+      }
+
+      // Firestore can emit several snapshots within milliseconds. Coalesce
+      // them so React repaints the table once instead of once per collection.
+      if (publishTimer) clearTimeout(publishTimer);
+
+      publishTimer = setTimeout(() => {
+        publishTimer = null;
+        commitCompletePeople();
+      }, 140);
+    };
+
+    const forceInitialPublishAfterTimeout = () => {
+      if (cancelled || initialTablePublished) return;
+
+      // Never leave the page loading because an optional enrichment is slow.
+      // Publish whatever core relationship data is available after the timeout.
+      if (!chatsReady && !relationshipsReady) return;
+
+      initialTablePublished = true;
+      commitCompletePeople({ forceVisible: true });
+      setRelationshipsLoading(false);
+    };
+
+    initialFallbackTimer = setTimeout(
+      forceInitialPublishAfterTimeout,
+      10_000,
+    );
+
+    const chatsReference = collection(
       db,
       "users",
       currentUserId,
       "redditChats",
     );
 
-    const unsubscribe = onSnapshot(
-      relationshipsReference,
-      (snapshot) => {
-        const version = ++snapshotVersion;
-        const basePeople = snapshot.docs
-          .map(mapConversationDocument)
-          .filter((person) => !isRedditSystemRelationship(person))
-          .sort((first, second) => {
-            const firstRank = STAGE_RANK[first.stage];
-            const secondRank = STAGE_RANK[second.stage];
-            return secondRank - firstRank;
-          });
+    const savedRelationshipsReference = collection(
+      db,
+      "users",
+      currentUserId,
+      "relationships",
+    );
 
-        setPeople(basePeople);
+    const redditProfilesReference = collection(
+      db,
+      "users",
+      currentUserId,
+      "redditProfiles",
+    );
+
+    const unsubscribeChats = onSnapshot(
+      chatsReference,
+      (snapshot) => {
+        const version = ++chatSnapshotVersion;
+        chatsReady = true;
+
+        const baseConversationPeople = snapshot.docs
+          .map(mapConversationDocument)
+          .filter((person) => !isRedditSystemRelationship(person));
+
+        conversationPeople = baseConversationPeople;
+        setConversationCandidates(
+          baseConversationPeople.map((person) => ({
+            ...person,
+            origin: "conversation" as const,
+            sourceDocumentId: person.id,
+            contextLabel: person.lastMessage || "Reddit conversation",
+          })),
+        );
+        messageSummariesReady = baseConversationPeople.length === 0;
+
+        // Show base relationship rows immediately. Their real message times are
+        // filled in below without blocking the entire table.
+        publishCompletedSnapshot();
+
+        if (messageSummariesReady) return;
 
         void Promise.all(
-          basePeople.map(async (person) => {
-            if (person.lastInteraction !== "—") return person;
-
+          baseConversationPeople.map(async (person) => {
             try {
-              const timestamp =
-                await fetchLastInteractionFromSyncedZernioMessages(
-                  currentUserId,
-                  person.id,
-                );
+              const summary = await fetchConversationMessageSummary(
+                currentUserId,
+                person.id,
+              );
 
-              return timestamp
-                ? {
-                    ...person,
-                    lastInteraction: formatRelativeTime(timestamp),
-                  }
-                : person;
+              return applyConversationMessageSummary(person, summary);
             } catch (error) {
               console.error(
-                `Last interaction could not be loaded for ${person.redditUsername}`,
+                `Message history could not be loaded for ${person.redditUsername}`,
                 error,
               );
               return person;
             }
           }),
-        ).then((peopleWithLastInteraction) => {
-          if (cancelled || version !== snapshotVersion) return;
-          setPeople(peopleWithLastInteraction);
+        ).then((peopleWithMessageHistory) => {
+          if (cancelled || version !== chatSnapshotVersion) return;
+
+          conversationPeople = peopleWithMessageHistory;
+          setConversationCandidates(
+            peopleWithMessageHistory.map((person) => ({
+              ...person,
+              origin: "conversation" as const,
+              sourceDocumentId: person.id,
+              contextLabel: person.lastMessage || "Reddit conversation",
+            })),
+          );
+          messageSummariesReady = true;
+          publishCompletedSnapshot();
         });
       },
       (error) => {
-        console.error("Relationships could not be loaded", error);
+        chatsReady = true;
+        messageSummariesReady = true;
+        setConversationCandidates([]);
+        publishCompletedSnapshot();
+        console.error("Reddit relationships could not be loaded", error);
+      },
+    );
+
+    const unsubscribeSavedRelationships = onSnapshot(
+      savedRelationshipsReference,
+      (snapshot) => {
+        relationshipsReady = true;
+        savedRelationshipPeople = snapshot.docs
+          .map(mapSavedRelationshipDocument)
+          .filter((person) => !isRedditSystemRelationship(person));
+
+        const nextSavedUsernames = new Set(
+          savedRelationshipPeople
+            .map((person) =>
+              normalizeRedditUsername(person.redditUsername).toLowerCase(),
+            )
+            .filter(Boolean),
+        );
+
+        setSavedRelationshipUsernames(nextSavedUsernames);
+
+        // The first Firestore snapshot is the existing relationship list and
+        // must never trigger a bulk re-analysis. Only usernames that appear in
+        // a later snapshot are newly added relationships.
+        if (previousSavedRelationshipUsernames !== null) {
+          for (const username of nextSavedUsernames) {
+            if (!previousSavedRelationshipUsernames.has(username)) {
+              void analyzeProfile(username, false);
+            }
+          }
+        }
+
+        previousSavedRelationshipUsernames = nextSavedUsernames;
+        publishCompletedSnapshot();
+      },
+      (error) => {
+        relationshipsReady = true;
+        previousSavedRelationshipUsernames = new Set();
+        setSavedRelationshipUsernames(new Set());
+        publishCompletedSnapshot();
+        console.error("Saved relationships could not be loaded", error);
+      },
+    );
+
+    const unsubscribeRedditProfiles = onSnapshot(
+      redditProfilesReference,
+      (snapshot) => {
+        profilesReady = true;
+        const nextAnalysis = new Map<string, StoredProfileAnalysis>();
+
+        for (const profileSnapshot of snapshot.docs) {
+          const data = profileSnapshot.data();
+          const username = normalizeRedditUsername(
+            readString(data.username) ||
+              readString(data.redditUsername) ||
+              readString(data.profile?.username),
+          ).toLowerCase();
+
+          const status = readString(data.analysisStatus).toLowerCase();
+          if (!username || status === "failed") continue;
+
+          const rawRole = readNestedString(data, [
+            ["whoTheyAre"],
+            ["personType"],
+            ["aiProfileAnalysis", "analysis", "whoTheyAre"],
+            ["aiProfileAnalysis", "analysis", "personType"],
+          ]);
+          const shortRole = toShortRoleLabel(rawRole);
+          const tags = normalizeAiTags(
+            data.tags,
+            data.industryTags,
+            data.aiProfileAnalysis?.analysis?.tags,
+            data.profileAnalysis?.tags,
+          );
+
+          nextAnalysis.set(username, {
+            role: shortRole !== "—" ? shortRole : undefined,
+            tags,
+          });
+
+          if (shortRole !== "—") {
+            analyzedRolesRef.current.set(username, shortRole);
+          }
+
+          analyzedTagsRef.current.set(username, tags);
+        }
+
+        profileAnalysisByUsername = nextAnalysis;
+        publishCompletedSnapshot();
+      },
+      (error) => {
+        profilesReady = true;
+        publishCompletedSnapshot();
+        console.error("Reddit profile analysis could not be loaded", error);
       },
     );
 
     return () => {
       cancelled = true;
-      unsubscribe();
+
+      if (publishTimer) clearTimeout(publishTimer);
+      if (initialFallbackTimer) clearTimeout(initialFallbackTimer);
+
+      unsubscribeChats();
+      unsubscribeSavedRelationships();
+      unsubscribeRedditProfiles();
     };
   }, [currentUserId]);
 
@@ -1354,20 +2664,172 @@ export default function PeoplePage() {
     );
   }, [columnWidths, hydrated]);
 
-  const rows = useMemo(() => {
-    const filtered =
-      stageFilters.length === 0
-        ? people
-        : people.filter((person) =>
-            stageFilters.includes(person.stage),
-          );
-
-    return [...filtered].sort(
-      (a, b) =>
-        STAGE_RANK[b.stage] -
-        STAGE_RANK[a.stage],
+  useEffect(() => {
+    if (!hydrated) return;
+    window.localStorage.setItem(
+      COLUMN_ORDER_STORAGE_KEY,
+      JSON.stringify(columnOrder),
     );
-  }, [people, stageFilters]);
+  }, [columnOrder, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    window.localStorage.setItem(
+      HIDDEN_COLUMNS_STORAGE_KEY,
+      JSON.stringify(hiddenColumns),
+    );
+  }, [hiddenColumns, hydrated]);
+
+  useEffect(() => {
+    columnOrderRef.current = columnOrder.filter(
+      (column) => !hiddenColumns.includes(column),
+    );
+  }, [columnOrder, hiddenColumns]);
+
+  const rows = useMemo(() => {
+    const normalizedSearchQuery = normalizeRedditUsername(searchQuery)
+      .toLowerCase();
+
+    const filtered = people.filter((person) => {
+      const matchesStage =
+        stageFilters.length === 0 ||
+        stageFilters.includes(person.stage);
+
+      if (!matchesStage) return false;
+      if (!normalizedSearchQuery) return true;
+
+      const searchableText = [
+        person.redditUsername,
+        `u/${person.redditUsername}`,
+        person.whoTheyAre,
+        person.stage,
+        person.tags.join(" "),
+        person.nextStep,
+        getLastInteractionDisplay(person, relativeTimeNow),
+        getAddedDisplay(person, relativeTimeNow),
+        person.source,
+        person.lastMessage,
+      ]
+        .join(" ")
+        .toLowerCase();
+
+      return searchableText.includes(normalizedSearchQuery);
+    });
+
+    // Without an explicit column sort, preserve the current visible order.
+    // Automatically sorting by stage made rows jump whenever async message
+    // summaries updated a person's stage.
+    if (!sortState) return filtered;
+
+    return [...filtered].sort((first, second) => {
+
+      const readSortValue = (person: Person) => {
+        switch (sortState.column) {
+          case "person":
+            return person.redditUsername;
+          case "whoTheyAre":
+            return resolveWhoTheyAreDisplay(person.whoTheyAre);
+          case "stage":
+            return STAGE_RANK[person.stage];
+          case "tags":
+            return person.tags.join(", ");
+          case "nextStep":
+            return person.nextStep;
+          case "lastInteraction":
+            return person.lastInteractionAtMs || 0;
+          case "addedAt":
+            return person.addedAtMs || 0;
+          case "source":
+            return person.source;
+        }
+      };
+
+      const firstValue = readSortValue(first);
+      const secondValue = readSortValue(second);
+      const direction = sortState.direction === "asc" ? 1 : -1;
+
+      if (typeof firstValue === "number" && typeof secondValue === "number") {
+        return (firstValue - secondValue) * direction;
+      }
+
+      return String(firstValue).localeCompare(String(secondValue), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      }) * direction;
+    });
+  }, [people, relativeTimeNow, searchQuery, sortState, stageFilters]);
+
+  const availableRelationshipCandidates = useMemo(() => {
+    const candidatesByUsername = new Map<string, RelationshipCandidate>();
+
+    for (const candidate of opportunityCandidates) {
+      const key = normalizeRedditUsername(candidate.redditUsername).toLowerCase();
+      if (!key || savedRelationshipUsernames.has(key)) continue;
+      candidatesByUsername.set(key, candidate);
+    }
+
+    for (const candidate of conversationCandidates) {
+      const key = normalizeRedditUsername(candidate.redditUsername).toLowerCase();
+      if (!key || savedRelationshipUsernames.has(key)) continue;
+
+      const opportunityCandidate = candidatesByUsername.get(key);
+      candidatesByUsername.set(key, {
+        ...candidate,
+        contextLabel: opportunityCandidate
+          ? "Conversation · Also found in opportunity feed"
+          : candidate.contextLabel,
+      });
+    }
+
+    const normalizedQuery = relationshipCandidateQuery.trim().toLowerCase();
+
+    return [...candidatesByUsername.values()]
+      .filter((candidate) => {
+        if (
+          relationshipCandidateSource !== "all" &&
+          candidate.origin !== relationshipCandidateSource
+        ) {
+          return false;
+        }
+
+        if (!normalizedQuery) return true;
+
+        return [
+          candidate.redditUsername,
+          candidate.whoTheyAre,
+          candidate.tags.join(" "),
+          candidate.contextLabel,
+          candidate.lastMessage,
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(normalizedQuery);
+      })
+      .sort((first, second) => {
+        if (first.origin !== second.origin) {
+          return first.origin === "conversation" ? -1 : 1;
+        }
+
+        return first.redditUsername.localeCompare(second.redditUsername, undefined, {
+          sensitivity: "base",
+          numeric: true,
+        });
+      });
+  }, [
+    conversationCandidates,
+    opportunityCandidates,
+    relationshipCandidateQuery,
+    relationshipCandidateSource,
+    savedRelationshipUsernames,
+  ]);
+
+  const visibleColumnOrder = useMemo<ColumnKey[]>(() => {
+    const visibleColumns = columnOrder.filter(
+      (column) => !hiddenColumns.includes(column),
+    );
+
+    return visibleColumns.length > 0 ? visibleColumns : ["person"];
+  }, [columnOrder, hiddenColumns]);
 
   const allVisibleSelected =
     rows.length > 0 && rows.every((person) => selectedIds.has(person.id));
@@ -1375,7 +2837,17 @@ export default function PeoplePage() {
     !allVisibleSelected && rows.some((person) => selectedIds.has(person.id));
 
   const totalTableWidth =
-    Object.values(columnWidths).reduce<number>((sum, width) => sum + width, 0) + 340;
+    visibleColumnOrder.reduce(
+      (sum, column) => sum + columnWidths[column],
+      0,
+    ) + 340;
+
+  const activeColumnMenuIndex = columnMenu
+    ? visibleColumnOrder.indexOf(columnMenu.column)
+    : -1;
+  const hiddenColumnItems = columnOrder.filter((column) =>
+    hiddenColumns.includes(column),
+  );
 
   function syncStickyFooter() {
     const scrollLeft = tableScrollRef.current?.scrollLeft ?? 0;
@@ -1387,7 +2859,7 @@ export default function PeoplePage() {
 
   useEffect(() => {
     syncStickyFooter();
-  }, [columnWidths]);
+  }, [columnWidths, visibleColumnOrder]);
 
   useEffect(() => {
     return () => {
@@ -1469,16 +2941,140 @@ export default function PeoplePage() {
 
     setPersonHoverCard(null);
 
-    const detailPath = `/records/people/${encodeURIComponent(person.id)}`;
+    const detailPath = `/people/${encodeURIComponent(person.id)}`;
     router.push(focus ? `${detailPath}?focus=${focus}` : detailPath);
   }
 
+
+
+  async function analyzeProfile(
+    requestedUsername: string,
+    forceRefresh = false,
+  ) {
+    const username = normalizeRedditUsername(requestedUsername).trim();
+    if (!auth.currentUser || !username) return;
+
+    const usernameKey = username.toLowerCase();
+
+    if (isAnalyzingProfilesRef.current) {
+      pendingProfileUsernamesRef.current.add(usernameKey);
+      return;
+    }
+
+    isAnalyzingProfilesRef.current = true;
+
+    try {
+      const functions = getFunctions(auth.app, "europe-west1");
+      const analyzeRedditProfile = httpsCallable<
+        {
+          forceRefresh: boolean;
+          limit: number;
+          username: string;
+        },
+        AnalyzeAllRedditPeopleProfilesResponse
+      >(
+        functions,
+        ANALYZE_ALL_REDDIT_PROFILES_FUNCTION,
+        { timeout: 540_000 },
+      );
+
+      const result = await analyzeRedditProfile({
+        forceRefresh,
+        limit: 1,
+        username,
+      });
+
+      if (!result.data?.success) {
+        throw new Error("Profile analysis did not return a successful result.");
+      }
+
+      const profiles = Array.isArray(result.data.profiles)
+        ? result.data.profiles
+        : [];
+
+      for (const profile of profiles) {
+        const analyzedUsername = normalizeRedditUsername(
+          profile.username || "",
+        ).toLowerCase();
+
+        if (!analyzedUsername || profile.status === "failed") continue;
+
+        const shortRole = toShortRoleLabel(
+          profile.whoTheyAre || profile.personType,
+        );
+        const tags = normalizeAiTags(
+          profile.tags,
+          profile.industryTags,
+        );
+
+        if (shortRole !== "—") {
+          analyzedRolesRef.current.set(analyzedUsername, shortRole);
+        }
+
+        analyzedTagsRef.current.set(analyzedUsername, tags);
+      }
+    } catch (error) {
+      console.error(`Reddit profile could not be analyzed for ${username}`, error);
+    } finally {
+      // A single-person analysis may have written its profile snapshot while
+      // the request was running. Apply that latest snapshot once. This can
+      // update only the newly added person; it no longer replaces the entire
+      // table after a bulk scan.
+      const latestPeople = latestSnapshotPeopleRef.current;
+
+      setPeople((current) => {
+        const sourcePeople = latestPeople.length ? latestPeople : current;
+        const orderedPeople = preserveVisiblePeopleOrder(
+          sourcePeople,
+          current,
+        );
+        const completedPeople = keepStableProfileRoles(
+          orderedPeople,
+          current,
+          analyzedRolesRef.current,
+          analyzedTagsRef.current,
+        );
+
+        if (arePeopleRowsEqual(current, completedPeople)) {
+          visiblePeopleRef.current = current;
+          return current;
+        }
+
+        visiblePeopleRef.current = completedPeople;
+        return completedPeople;
+      });
+
+      isAnalyzingProfilesRef.current = false;
+      setRelationshipsLoading(false);
+
+      const nextUsername = pendingProfileUsernamesRef.current.values().next()
+        .value as string | undefined;
+
+      if (nextUsername) {
+        pendingProfileUsernamesRef.current.delete(nextUsername);
+        window.setTimeout(() => {
+          void analyzeProfile(nextUsername, false);
+        }, 0);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (authenticatedUserId) return;
+
+    isAnalyzingProfilesRef.current = false;
+    pendingProfileUsernamesRef.current.clear();
+  }, [authenticatedUserId]);
+
   function updatePerson(id: string, patch: Partial<Person>) {
-    setPeople((current) =>
-      current.map((person) =>
+    setPeople((current) => {
+      const next = current.map((person) =>
         person.id === id ? { ...person, ...patch } : person,
-      ),
-    );
+      );
+
+      visiblePeopleRef.current = next;
+      return next;
+    });
   }
 
   function toggleRow(id: string) {
@@ -1521,6 +3117,416 @@ export default function PeoplePage() {
     }));
   }
 
+  function openColumnActionsMenu(
+    column: ColumnKey,
+    anchor: HTMLButtonElement,
+  ) {
+    const rectangle = anchor.getBoundingClientRect();
+    const menuWidth = 194;
+    const menuHeight = 238;
+    const viewportPadding = 8;
+    const gap = 5;
+
+    let left = rectangle.right - menuWidth;
+    left = Math.max(
+      viewportPadding,
+      Math.min(left, window.innerWidth - menuWidth - viewportPadding),
+    );
+
+    let top = rectangle.bottom + gap;
+
+    if (top + menuHeight > window.innerHeight - viewportPadding) {
+      top = rectangle.top - menuHeight - gap;
+    }
+
+    top = Math.max(
+      viewportPadding,
+      Math.min(top, window.innerHeight - menuHeight - viewportPadding),
+    );
+
+    setOpenMenu(null);
+    setAddColumnMenu(null);
+    setColumnMenu({ column, top, left });
+  }
+
+  function openAddColumnPicker(anchor: HTMLButtonElement) {
+    const rectangle = anchor.getBoundingClientRect();
+    const menuWidth = 220;
+    const menuHeight = Math.max(70, hiddenColumns.length * 34 + 46);
+    const viewportPadding = 8;
+    const gap = 5;
+
+    let left = rectangle.left;
+    left = Math.max(
+      viewportPadding,
+      Math.min(left, window.innerWidth - menuWidth - viewportPadding),
+    );
+
+    let top = rectangle.bottom + gap;
+
+    if (top + menuHeight > window.innerHeight - viewportPadding) {
+      top = rectangle.top - menuHeight - gap;
+    }
+
+    top = Math.max(
+      viewportPadding,
+      Math.min(top, window.innerHeight - menuHeight - viewportPadding),
+    );
+
+    setOpenMenu(null);
+    setColumnMenu(null);
+    setAddColumnMenu({ top, left });
+  }
+
+  function moveColumnOneStep(
+    column: ColumnKey,
+    direction: "left" | "right",
+  ) {
+    const currentIndex = visibleColumnOrder.indexOf(column);
+    const targetIndex =
+      direction === "left" ? currentIndex - 1 : currentIndex + 1;
+    const targetColumn = visibleColumnOrder[targetIndex];
+
+    if (!targetColumn) return;
+
+    setColumnOrder((currentOrder) => {
+      const nextOrder = [...currentOrder];
+      const columnIndex = nextOrder.indexOf(column);
+      const adjacentIndex = nextOrder.indexOf(targetColumn);
+
+      if (columnIndex === -1 || adjacentIndex === -1) return currentOrder;
+
+      [nextOrder[columnIndex], nextOrder[adjacentIndex]] = [
+        nextOrder[adjacentIndex],
+        nextOrder[columnIndex],
+      ];
+
+      return nextOrder;
+    });
+
+    setColumnMenu(null);
+  }
+
+  function hideColumn(column: ColumnKey) {
+    if (column === "person" || visibleColumnOrder.length <= 1) return;
+
+    setHiddenColumns((current) =>
+      current.includes(column) ? current : [...current, column],
+    );
+    setSortState((current) =>
+      current?.column === column ? null : current,
+    );
+    setColumnMenu(null);
+  }
+
+  function showColumn(column: ColumnKey) {
+    setHiddenColumns((current) =>
+      current.filter((hiddenColumn) => hiddenColumn !== column),
+    );
+    setAddColumnMenu(null);
+  }
+
+  function hideColumnDragVisuals() {
+    if (dragPreviewRef.current) {
+      dragPreviewRef.current.style.opacity = "0";
+      dragPreviewRef.current.style.transform =
+        "translate3d(-10000px, -10000px, 0)";
+    }
+
+    if (dropIndicatorRef.current) {
+      dropIndicatorRef.current.style.opacity = "0";
+      dropIndicatorRef.current.style.transform =
+        "translate3d(-10000px, -10000px, 0)";
+    }
+  }
+
+  function beginColumnDrag(
+    column: ColumnKey,
+    event: React.PointerEvent<HTMLTableCellElement>,
+  ) {
+    if (event.button !== 0) return;
+
+    const target = event.target as HTMLElement;
+    const interactiveTarget = target.closest(
+      "button, a, input, textarea, select, [role='separator']",
+    );
+
+    if (interactiveTarget) return;
+
+    event.preventDefault();
+    window.getSelection()?.removeAllRanges();
+
+    const rectangle = event.currentTarget.getBoundingClientRect();
+
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Window-level pointer listeners still keep the drag active.
+    }
+
+    latestPointerRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+    };
+    columnDragRef.current = {
+      column,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      pointerOffsetX: event.clientX - rectangle.left,
+      headerTop: rectangle.top,
+      headerWidth: rectangle.width,
+      moved: false,
+    };
+    dropTargetRef.current = null;
+
+    hideColumnDragVisuals();
+    setDraggingColumn(column);
+    setColumnDragMoved(false);
+    setPersonHoverCard(null);
+    setOpenMenu(null);
+    setColumnMenu(null);
+    setAddColumnMenu(null);
+
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "grabbing";
+  }
+
+  useEffect(() => {
+    const scheduleDragFrame = () => {
+      if (dragAnimationFrameRef.current !== null) return;
+
+      dragAnimationFrameRef.current = window.requestAnimationFrame(runDragFrame);
+    };
+
+    const runDragFrame = () => {
+      dragAnimationFrameRef.current = null;
+
+      const dragState = columnDragRef.current;
+      if (!dragState?.moved) return;
+
+      const pointer = latestPointerRef.current;
+      const scrollContainer = tableScrollRef.current;
+      let scrollVelocity = 0;
+
+      if (scrollContainer) {
+        const scrollRectangle = scrollContainer.getBoundingClientRect();
+        const edgeSize = 72;
+        const maximumSpeed = 24;
+
+        if (pointer.x < scrollRectangle.left + edgeSize) {
+          const intensity = Math.min(
+            1,
+            (scrollRectangle.left + edgeSize - pointer.x) / edgeSize,
+          );
+          scrollVelocity = -Math.ceil(maximumSpeed * intensity);
+        } else if (pointer.x > scrollRectangle.right - edgeSize) {
+          const intensity = Math.min(
+            1,
+            (pointer.x - (scrollRectangle.right - edgeSize)) / edgeSize,
+          );
+          scrollVelocity = Math.ceil(maximumSpeed * intensity);
+        }
+
+        if (scrollVelocity !== 0) {
+          const previousScrollLeft = scrollContainer.scrollLeft;
+          scrollContainer.scrollLeft += scrollVelocity;
+
+          if (scrollContainer.scrollLeft !== previousScrollLeft) {
+            const scrollLeft = scrollContainer.scrollLeft;
+            if (footerTrackRef.current) {
+              footerTrackRef.current.style.transform =
+                `translate3d(${-scrollLeft}px, 0, 0)`;
+            }
+          }
+        }
+      }
+
+      if (dragPreviewRef.current) {
+        const viewportPadding = 8;
+        const previewLeft = Math.max(
+          viewportPadding,
+          Math.min(
+            pointer.x - dragState.pointerOffsetX,
+            window.innerWidth - dragState.headerWidth - viewportPadding,
+          ),
+        );
+
+        dragPreviewRef.current.style.width = `${dragState.headerWidth}px`;
+        dragPreviewRef.current.style.opacity = "0.96";
+        dragPreviewRef.current.style.transform = `translate3d(${Math.round(
+          previewLeft,
+        )}px, ${Math.round(dragState.headerTop)}px, 0)`;
+      }
+
+      const candidates = columnOrderRef.current
+        .filter((column) => column !== dragState.column)
+        .map((column) => {
+          const element = headerCellRefs.current[column];
+          return element
+            ? { column, rectangle: element.getBoundingClientRect() }
+            : null;
+        })
+        .filter(
+          (
+            item,
+          ): item is {
+            column: ColumnKey;
+            rectangle: DOMRect;
+          } => Boolean(item),
+        )
+        .sort((first, second) => first.rectangle.left - second.rectangle.left);
+
+      let nextTarget: {
+        column: ColumnKey;
+        side: "before" | "after";
+      } | null = null;
+
+      if (candidates.length > 0) {
+        const firstCandidateAfterPointer = candidates.find(
+          (candidate) =>
+            pointer.x <
+            candidate.rectangle.left + candidate.rectangle.width / 2,
+        );
+
+        if (firstCandidateAfterPointer) {
+          nextTarget = {
+            column: firstCandidateAfterPointer.column,
+            side: "before",
+          };
+        } else {
+          nextTarget = {
+            column: candidates[candidates.length - 1].column,
+            side: "after",
+          };
+        }
+      }
+
+      dropTargetRef.current = nextTarget;
+
+      if (dropIndicatorRef.current && nextTarget) {
+        const targetElement = headerCellRefs.current[nextTarget.column];
+        const targetRectangle = targetElement?.getBoundingClientRect();
+
+        if (targetRectangle) {
+          const indicatorLeft =
+            nextTarget.side === "before"
+              ? targetRectangle.left
+              : targetRectangle.right;
+
+          dropIndicatorRef.current.style.height = `${targetRectangle.height}px`;
+          dropIndicatorRef.current.style.opacity = "1";
+          dropIndicatorRef.current.style.transform = `translate3d(${Math.round(
+            indicatorLeft - 1,
+          )}px, ${Math.round(targetRectangle.top)}px, 0)`;
+        }
+      } else if (dropIndicatorRef.current) {
+        dropIndicatorRef.current.style.opacity = "0";
+      }
+
+      if (scrollVelocity !== 0 && columnDragRef.current?.moved) {
+        scheduleDragFrame();
+      }
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      const dragState = columnDragRef.current;
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+
+      latestPointerRef.current = {
+        x: event.clientX,
+        y: event.clientY,
+      };
+
+      const movement = Math.hypot(
+        event.clientX - dragState.startX,
+        event.clientY - dragState.startY,
+      );
+
+      if (!dragState.moved && movement < 6) return;
+
+      if (!dragState.moved) {
+        dragState.moved = true;
+        setColumnDragMoved(true);
+      }
+
+      event.preventDefault();
+      scheduleDragFrame();
+    };
+
+    const finishColumnDrag = (commit: boolean) => {
+      const dragState = columnDragRef.current;
+      if (!dragState) return;
+
+      if (dragState.moved) {
+        runDragFrame();
+      }
+
+      const finalDropTarget = dropTargetRef.current;
+
+      if (commit && dragState.moved && finalDropTarget) {
+        setColumnOrder((currentOrder) =>
+          reorderColumns(
+            currentOrder,
+            dragState.column,
+            finalDropTarget.column,
+            finalDropTarget.side,
+          ),
+        );
+      }
+
+      if (dragAnimationFrameRef.current !== null) {
+        window.cancelAnimationFrame(dragAnimationFrameRef.current);
+        dragAnimationFrameRef.current = null;
+      }
+
+      columnDragRef.current = null;
+      dropTargetRef.current = null;
+      hideColumnDragVisuals();
+      setDraggingColumn(null);
+      setColumnDragMoved(false);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+
+    const handlePointerUp = (event: PointerEvent) => {
+      const dragState = columnDragRef.current;
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+      finishColumnDrag(true);
+    };
+
+    const handlePointerCancel = (event: PointerEvent) => {
+      const dragState = columnDragRef.current;
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+      finishColumnDrag(false);
+    };
+
+    const handleWindowBlur = () => finishColumnDrag(false);
+
+    window.addEventListener("pointermove", handlePointerMove, {
+      passive: false,
+    });
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    window.addEventListener("blur", handleWindowBlur);
+
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      window.removeEventListener("blur", handleWindowBlur);
+
+      if (dragAnimationFrameRef.current !== null) {
+        window.cancelAnimationFrame(dragAnimationFrameRef.current);
+      }
+
+      columnDragRef.current = null;
+      hideColumnDragVisuals();
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, []);
+
   function toggleStageFilter(stage: Stage) {
     setStageFilters((current) =>
       current.includes(stage)
@@ -1529,28 +3535,453 @@ export default function PeoplePage() {
     );
   }
 
-  function createPerson() {
-    const name = newRedditUsername.trim();
-
-    if (!name) return;
-
-    const person: Person = {
-      id: `person-${Date.now()}`,
-      redditUsername: name,
-      whoTheyAre: newWhoTheyAre.trim() || "Not identified yet",
-      stage: "Contacted",
-      tags: [],
-      nextStep: newNextStep.trim() || "Review relationship",
-      lastInteraction: "Now",
-      source: "Reddit",
-      lastMessage: "Added manually",
-    };
-
-    setPeople((current) => [person, ...current]);
-    setNewRedditUsername("");
-    setNewWhoTheyAre("");
-    setNewNextStep("");
+  function closeRelationshipPicker() {
+    if (relationshipCreating) return;
     setShowNewPersonModal(false);
+    setSelectedRelationshipCandidate(null);
+    setRelationshipCandidateQuery("");
+    setRelationshipCandidateSource("all");
+    setRelationshipCandidateError("");
+  }
+
+  async function loadOpportunityRelationshipCandidates() {
+    if (!authenticatedUserId) return;
+
+    setRelationshipCandidatesLoading(true);
+    setRelationshipCandidateError("");
+
+    try {
+      const trackedSearchSnapshot = await getDocs(
+        collection(db, "users", authenticatedUserId, "trackedSearches"),
+      );
+      const candidateBuckets = await Promise.all(
+        trackedSearchSnapshot.docs.map(async (trackedSearchDocument) => {
+          const trackedSearchData = trackedSearchDocument.data();
+          const trackedSearchStatus = readString(
+            trackedSearchData.status,
+          ).toLowerCase();
+
+          if (
+            trackedSearchStatus === "deleted" ||
+            trackedSearchStatus === "archived"
+          ) {
+            return [] as RelationshipCandidate[];
+          }
+
+          const trackedSearchName =
+            readString(trackedSearchData.sidebarLabel) ||
+            readString(trackedSearchData.name) ||
+            readString(trackedSearchData.title) ||
+            readString(trackedSearchData.query) ||
+            "Opportunity feed";
+          const resultSnapshot = await getDocs(
+            collection(
+              db,
+              "users",
+              authenticatedUserId,
+              "trackedSearches",
+              trackedSearchDocument.id,
+              "results",
+            ),
+          );
+
+          return resultSnapshot.docs
+            .map((resultDocument): RelationshipCandidate | null => {
+              const data = resultDocument.data();
+              const redditUsername = normalizeRedditUsername(
+                readString(data.redditUsername) ||
+                  readString(data.author) ||
+                  readString(data.username),
+              );
+
+              if (!redditUsername) return null;
+
+              const discoveredAt =
+                toMillis(data.createdUtc) ||
+                toMillis(data.savedAt) ||
+                toMillis(data.fetchedAt) ||
+                toMillis(data.updatedAt) ||
+                toMillis(data.createdAt);
+              const latestEvidence =
+                readString(data.title) ||
+                readString(data.text) ||
+                readString(data.relevanceReason) ||
+                "Found in opportunity feed";
+              const avatarUrl = normalizeAvatarUrl(
+                readNestedString(data, [
+                  ["authorAvatarUrl"],
+                  ["avatarUrl"],
+                  ["authorProfile", "avatarUrl"],
+                  ["authorProfile", "snoovatarImg"],
+                ]),
+              );
+              const person: RelationshipCandidate = {
+                id: `opportunity:${trackedSearchDocument.id}:${resultDocument.id}`,
+                redditUsername,
+                avatarUrl: avatarUrl || undefined,
+                whoTheyAre: deriveWhoTheyAre(data),
+                stage: "New",
+                tags: readTags(data),
+                nextStep:
+                  readString(data.nextStep) ||
+                  readString(data.recommendedAction) ||
+                  "Review this opportunity",
+                lastInteraction: "No interaction",
+                lastInteractionAtMs: 0,
+                addedAtMs: 0,
+                discoveredAtMs: discoveredAt,
+                source: "Reddit",
+                lastMessage: latestEvidence,
+                origin: "opportunity",
+                sourceDocumentId: resultDocument.id,
+                trackedSearchId: trackedSearchDocument.id,
+                contextLabel: trackedSearchName,
+              };
+
+              return isRedditSystemRelationship(person) ? null : person;
+            })
+            .filter(
+              (candidate): candidate is RelationshipCandidate =>
+                candidate !== null,
+            );
+        }),
+      );
+      const candidatesByUsername = new Map<string, RelationshipCandidate>();
+
+      for (const candidate of candidateBuckets.flat()) {
+        const key = normalizeRedditUsername(
+          candidate.redditUsername,
+        ).toLowerCase();
+        if (!key || candidatesByUsername.has(key)) continue;
+        candidatesByUsername.set(key, candidate);
+      }
+
+      setOpportunityCandidates([...candidatesByUsername.values()]);
+    } catch (error) {
+      console.error("Opportunity candidates could not be loaded", error);
+      setRelationshipCandidateError(
+        "People from the opportunity feed could not be loaded.",
+      );
+    } finally {
+      setRelationshipCandidatesLoading(false);
+    }
+  }
+
+  function openRelationshipPicker() {
+    setSelectedRelationshipCandidate(null);
+    setRelationshipCandidateQuery("");
+    setRelationshipCandidateSource("all");
+    setRelationshipCandidateError("");
+    setShowNewPersonModal(true);
+    void loadOpportunityRelationshipCandidates();
+  }
+
+  async function createRelationshipFromCandidate() {
+    if (
+      !authenticatedUserId ||
+      !selectedRelationshipCandidate ||
+      relationshipCreating
+    ) {
+      return;
+    }
+
+    const candidate = selectedRelationshipCandidate;
+    const relationshipDocumentId = encodeURIComponent(
+      `reddit:${normalizeRedditUsername(candidate.redditUsername).toLowerCase()}`,
+    );
+    const relationshipRef = doc(
+      db,
+      "users",
+      authenticatedUserId,
+      "relationships",
+      relationshipDocumentId,
+    );
+    const batch = writeBatch(db);
+
+    setRelationshipCreating(true);
+    setRelationshipCandidateError("");
+
+    try {
+      batch.set(
+        relationshipRef,
+        {
+          redditUsername: candidate.redditUsername,
+          username: candidate.redditUsername,
+          displayName: candidate.redditUsername,
+          avatarUrl: candidate.avatarUrl || "",
+          whoTheyAre: candidate.whoTheyAre,
+          role: candidate.whoTheyAre,
+          stage: candidate.stage,
+          tags: candidate.tags,
+          nextStep: candidate.nextStep,
+          source: "Reddit",
+          platform: "reddit",
+          lastMessage: candidate.lastMessage,
+          ...(candidate.lastInteractionAtMs && candidate.lastInteractionAtMs > 0
+            ? { lastInteractionAt: candidate.lastInteractionAtMs }
+            : {}),
+          relationshipOrigin: candidate.origin,
+          sourceDocumentId: candidate.sourceDocumentId,
+          ...(candidate.origin === "conversation"
+            ? { redditChatId: candidate.sourceDocumentId }
+            : {
+                trackedSearchId: candidate.trackedSearchId || "",
+                opportunityResultId: candidate.sourceDocumentId,
+                opportunityDiscoveredAt:
+                  candidate.discoveredAtMs || serverTimestamp(),
+              }),
+          createdAt: serverTimestamp(),
+          addedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      await batch.commit();
+      setShowNewPersonModal(false);
+      setSelectedRelationshipCandidate(null);
+      setRelationshipCandidateQuery("");
+      setRelationshipCandidateSource("all");
+    } catch (error) {
+      console.error("Relationship could not be created", error);
+      setRelationshipCandidateError(
+        "This relationship could not be created. Please try again.",
+      );
+    } finally {
+      setRelationshipCreating(false);
+    }
+  }
+
+
+  function getExportValue(person: Person, column: ColumnKey) {
+    switch (column) {
+      case "person":
+        return person.redditUsername;
+      case "whoTheyAre":
+        return person.whoTheyAre;
+      case "stage":
+        return person.stage;
+      case "tags":
+        return person.tags.join("; ");
+      case "nextStep":
+        return person.nextStep;
+      case "lastInteraction":
+        return getLastInteractionDisplay(person, relativeTimeNow);
+      case "addedAt":
+        return getAddedDisplay(person, relativeTimeNow);
+      case "source":
+        return person.source;
+    }
+  }
+
+  function exportCurrentView() {
+    downloadCsvFile("relationships-current-view.csv", [
+      visibleColumnOrder.map((column) => COLUMN_LABELS[column]),
+      ...rows.map((person) =>
+        visibleColumnOrder.map((column) => getExportValue(person, column)),
+      ),
+    ]);
+    setOpenMenu(null);
+  }
+
+  function downloadImportTemplate() {
+    const importTemplateColumns = DEFAULT_COLUMN_ORDER.filter(
+      (column) => column !== "addedAt",
+    );
+
+    downloadCsvFile("relationships-import-template.csv", [
+      importTemplateColumns.map((column) => COLUMN_LABELS[column]),
+      [
+        "example_user",
+        "Founder",
+        "New",
+        "SaaS; B2B",
+        "Review relationship",
+        "No interaction",
+        "Reddit",
+      ],
+    ]);
+    setOpenMenu(null);
+  }
+
+  async function persistImportedPeople(importedPeople: Person[]) {
+    if (!authenticatedUserId || importedPeople.length === 0) return;
+
+    for (let startIndex = 0; startIndex < importedPeople.length; startIndex += 400) {
+      const batch = writeBatch(db);
+      const chunk = importedPeople.slice(startIndex, startIndex + 400);
+
+      for (const person of chunk) {
+        const relationshipDocumentId = encodeURIComponent(
+          `reddit:${person.redditUsername.toLowerCase()}`,
+        );
+        const relationshipRef = doc(
+          db,
+          "users",
+          authenticatedUserId,
+          "relationships",
+          relationshipDocumentId,
+        );
+
+        batch.set(
+          relationshipRef,
+          {
+            redditUsername: person.redditUsername,
+            username: person.redditUsername,
+            displayName: person.redditUsername,
+            whoTheyAre: person.whoTheyAre,
+            role: person.whoTheyAre,
+            stage: person.stage,
+            tags: person.tags,
+            nextStep: person.nextStep,
+            source: person.source,
+            platform: person.source.toLowerCase(),
+            importedFromCsv: true,
+            createdAt: serverTimestamp(),
+            addedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+
+      await batch.commit();
+    }
+  }
+
+  async function importCsvFile(file: File) {
+    try {
+      const csvRows = parseCsv(await file.text());
+
+      if (csvRows.length < 2) {
+        window.alert("This CSV does not contain any relationship rows.");
+        return;
+      }
+
+      const headerIndexes = new Map(
+        csvRows[0].map((header, index) => [normalizeCsvHeader(header), index]),
+      );
+      const importedPeople = csvRows
+        .slice(1)
+        .map((row, index): Person | null => {
+          const redditUsername = normalizeRedditUsername(
+            readCsvField(row, headerIndexes, [
+              "Person",
+              "Reddit username",
+              "Reddit user",
+              "Username",
+              "Name",
+            ]),
+          );
+
+          if (!redditUsername) return null;
+
+          const importedStage = normalizeStage(
+            readCsvField(row, headerIndexes, ["Stage", "Status"]),
+          );
+          const tags = readCsvField(row, headerIndexes, ["Tags", "Labels"])
+            .split(/[;|,]/)
+            .map((tag) => tag.trim())
+            .filter(Boolean);
+
+          return {
+            id: `import-${Date.now()}-${index}-${redditUsername.toLowerCase()}`,
+            redditUsername,
+            whoTheyAre:
+              readCsvField(row, headerIndexes, [
+                "Who they are",
+                "Role",
+                "Job title",
+                "Person type",
+              ]) || "Profile not analyzed yet",
+            stage: importedStage || "New",
+            tags: Array.from(new Set(tags)),
+            nextStep:
+              readCsvField(row, headerIndexes, [
+                "Next step",
+                "Next action",
+                "Recommended action",
+              ]) || "Review relationship",
+            lastInteraction: "No interaction",
+            lastInteractionAtMs: 0,
+            addedAtMs: 0,
+            source:
+              readCsvField(row, headerIndexes, [
+                "Source",
+                "Platform",
+                "Channel",
+              ]) || "Reddit",
+            lastMessage:
+              readCsvField(row, headerIndexes, [
+                "Last message",
+                "Message",
+                "Notes",
+              ]) || "Imported from CSV",
+          };
+        })
+        .filter((person): person is Person => person !== null);
+
+      if (importedPeople.length === 0) {
+        window.alert(
+          'No relationships were imported. Add a "Person" or "Reddit username" column.',
+        );
+        return;
+      }
+
+      setPeople((current) => {
+        const byUsername = new Map(
+          current.map((person) => [
+            normalizeRedditUsername(person.redditUsername).toLowerCase(),
+            person,
+          ]),
+        );
+
+        for (const importedPerson of importedPeople) {
+          const key = importedPerson.redditUsername.toLowerCase();
+          const existing = byUsername.get(key);
+
+          byUsername.set(
+            key,
+            existing
+              ? {
+                  ...existing,
+                  ...importedPerson,
+                  id: existing.id,
+                  avatarUrl: existing.avatarUrl,
+                  relationshipSummary: existing.relationshipSummary,
+                  aiMessageCount: existing.aiMessageCount,
+                }
+              : importedPerson,
+          );
+        }
+
+        const importedKeys = new Set(
+          importedPeople.map((person) => person.redditUsername.toLowerCase()),
+        );
+        const next = [
+          ...Array.from(byUsername.values()).filter((person) =>
+            importedKeys.has(person.redditUsername.toLowerCase()),
+          ),
+          ...Array.from(byUsername.values()).filter(
+            (person) => !importedKeys.has(person.redditUsername.toLowerCase()),
+          ),
+        ];
+
+        visiblePeopleRef.current = next;
+        return next;
+      });
+
+      await persistImportedPeople(importedPeople);
+      window.alert(
+        `${importedPeople.length} relationship${importedPeople.length === 1 ? "" : "s"} imported successfully.`,
+      );
+    } catch (error) {
+      console.error("Relationships CSV could not be imported", error);
+      window.alert("The CSV could not be imported. Check the file and try again.");
+    } finally {
+      if (importFileInputRef.current) importFileInputRef.current.value = "";
+      setOpenMenu(null);
+    }
   }
 
   function renderEditableText(
@@ -1567,7 +3998,12 @@ export default function PeoplePage() {
         <TextEditor
           value={value}
           onSave={(nextValue) => {
-            updatePerson(person.id, { [field]: nextValue });
+            updatePerson(
+              person.id,
+              field === "lastInteraction"
+                ? { lastInteraction: nextValue, lastInteractionAtMs: 0 }
+                : { [field]: nextValue },
+            );
             setEditingCell(null);
           }}
         />
@@ -1593,6 +4029,318 @@ export default function PeoplePage() {
     );
   }
 
+  function renderHeader(column: ColumnKey, isFirst: boolean) {
+    return (
+      <HeaderCell
+        key={column}
+        column={column}
+        isFirst={isFirst}
+        isDragging={draggingColumn === column && columnDragMoved}
+        headerRef={(node) => {
+          headerCellRefs.current[column] = node;
+        }}
+        onPointerDown={beginColumnDrag}
+        onOpenMenu={openColumnActionsMenu}
+        sortDirection={
+          sortState?.column === column ? sortState.direction : undefined
+        }
+        onResize={resizeColumn}
+        onReset={resetColumn}
+      >
+        {column === "person" ? (
+          <>
+            <Checkbox
+              checked={allVisibleSelected}
+              indeterminate={someVisibleSelected}
+              label="Select all relationships"
+              onChange={toggleAllVisible}
+            />
+            <span className="min-w-0 flex-1 truncate">Person</span>
+            <button
+              type="button"
+              aria-label="Add relationship"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                setShowNewPersonModal(true);
+              }}
+              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#a2a4a7] hover:bg-black/[0.04] hover:text-[#55575b]"
+              style={{ borderRadius: 6 }}
+            >
+              <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="shrink-0 text-[#8b8d91]">
+              {getColumnIcon(column)}
+            </span>
+            <span className="min-w-0 flex-1 truncate">
+              {COLUMN_LABELS[column]}
+            </span>
+          </>
+        )}
+      </HeaderCell>
+    );
+  }
+
+  function renderDataCell(
+    person: Person,
+    column: ColumnKey,
+    rowBackground: string,
+    isFirst: boolean,
+  ) {
+    if (column === "person") {
+      const selected = selectedIds.has(person.id);
+
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          <div className="flex min-w-0 items-center gap-[9px]">
+            <Checkbox
+              checked={selected}
+              label={`Select ${person.redditUsername}`}
+              onChange={() => toggleRow(person.id)}
+            />
+            <button
+              type="button"
+              onClick={() => openPersonDetails(person)}
+              className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
+              onMouseEnter={(event) =>
+                schedulePersonHoverCard(person, event.currentTarget)
+              }
+              onMouseLeave={scheduleHoverClose}
+            >
+              <NeutralPersonAvatar
+                username={person.redditUsername}
+                avatarUrl={person.avatarUrl}
+              />
+              <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-[#303236] hover:underline">
+                {person.redditUsername}
+              </span>
+            </button>
+            <button
+              type="button"
+              aria-label={`Open comments for ${person.redditUsername}`}
+              title="Open comments"
+              onClick={() => openPersonDetails(person, "comments")}
+              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#9da0a5] opacity-0 transition-opacity hover:bg-black/[0.04] group-hover:opacity-100"
+              style={{ borderRadius: 6 }}
+            >
+              <MessageCircle
+                className="h-[12px] w-[12px]"
+                strokeWidth={1.8}
+              />
+            </button>
+          </div>
+        </td>
+      );
+    }
+
+    if (column === "whoTheyAre") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          {renderEditableText(
+            person,
+            "whoTheyAre",
+            resolveWhoTheyAreDisplay(person.whoTheyAre),
+            { muted: isPlaceholderWhoTheyAre(person.whoTheyAre) },
+          )}
+        </td>
+      );
+    }
+
+    if (column === "stage") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] overflow-hidden border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          {editingCell?.id === person.id && editingCell.field === "stage" ? (
+            <select
+              autoFocus
+              value={person.stage}
+              onChange={(event) => {
+                updatePerson(person.id, {
+                  stage: event.target.value as Stage,
+                });
+                setEditingCell(null);
+              }}
+              onBlur={() => setEditingCell(null)}
+              className="h-[28px] w-full border border-[#80acff] bg-[#FAFAFA] px-[6px] text-[13px] outline-none ring-2 ring-[#266df01a]"
+              style={{ borderRadius: 6 }}
+            >
+              {STAGES.map((stage) => (
+                <option key={stage} value={stage}>
+                  {stage}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <button
+              type="button"
+              onDoubleClick={() =>
+                setEditingCell({ id: person.id, field: "stage" })
+              }
+              className="flex w-full items-center truncate border-0 bg-transparent p-0 text-left shadow-none ring-0 outline-none"
+              title="Double-click to edit"
+            >
+              <StagePill stage={person.stage} />
+            </button>
+          )}
+        </td>
+      );
+    }
+
+    if (column === "tags") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          {editingCell?.id === person.id && editingCell.field === "tags" ? (
+            <TextEditor
+              value={person.tags.join(", ")}
+              onSave={(value) => {
+                updatePerson(person.id, {
+                  tags: Array.from(
+                    new Set(
+                      value
+                        .split(",")
+                        .map((tag) => tag.trim())
+                        .filter(Boolean),
+                    ),
+                  ),
+                });
+                setEditingCell(null);
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              onDoubleClick={() =>
+                setEditingCell({ id: person.id, field: "tags" })
+              }
+              className="flex h-full w-full min-w-0 flex-nowrap items-center gap-[5px] overflow-hidden whitespace-nowrap text-left"
+              title="Double-click to edit tags"
+            >
+              {person.tags.length ? (
+                person.tags.map((tag) => <TagPill key={tag} tag={tag} />)
+              ) : (
+                <span className="text-[13px] text-[#9a9ca0]">—</span>
+              )}
+            </button>
+          )}
+        </td>
+      );
+    }
+
+    if (column === "nextStep") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          {renderEditableText(person, "nextStep", person.nextStep, {
+            muted: person.nextStep === "Review relationship",
+          })}
+        </td>
+      );
+    }
+
+    if (column === "lastInteraction") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          <span
+            className={[
+              "block truncate text-[13px]",
+              getLastInteractionDisplay(person, relativeTimeNow) ===
+              "No interaction"
+                ? "text-[#9a9ca0]"
+                : "text-[#24262b]",
+            ].join(" ")}
+          >
+            {getLastInteractionDisplay(person, relativeTimeNow)}
+          </span>
+        </td>
+      );
+    }
+
+    if (column === "addedAt") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+            rowBackground,
+          ].join(" ")}
+        >
+          <span
+            className={[
+              "block truncate text-[13px]",
+              person.addedAtMs ? "text-[#24262b]" : "text-[#9a9ca0]",
+            ].join(" ")}
+            title={
+              person.addedAtMs
+                ? new Date(person.addedAtMs).toLocaleString()
+                : "Added time was not recorded"
+            }
+          >
+            {getAddedDisplay(person, relativeTimeNow)}
+          </span>
+        </td>
+      );
+    }
+
+    return (
+      <td
+        key={column}
+        className={[
+          "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+          isFirst ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]" : "",
+          rowBackground,
+        ].join(" ")}
+      >
+        {renderEditableText(person, "source", person.source, {
+          muted: !person.source,
+        })}
+      </td>
+    );
+  }
+
   return (
     <main
       className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
@@ -1600,7 +4348,11 @@ export default function PeoplePage() {
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       }}
-      onClick={() => setOpenMenu(null)}
+      onClick={() => {
+        setOpenMenu(null);
+        setColumnMenu(null);
+        setAddColumnMenu(null);
+      }}
     >
       <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ececef] bg-[#FAFAFA] px-[12px]">
         <div className="flex min-w-0 items-center gap-[8px]">
@@ -1622,8 +4374,8 @@ export default function PeoplePage() {
 
           <button
             type="button"
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dedfe2] bg-[#f1f1f1] px-[9px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(16,17,18,0.03)] hover:bg-[#ececec]"
-            style={{ borderRadius: 7 }}
+            className="inline-flex h-[30px] items-center gap-[6px] border border-[#e1e2e4] bg-[#f3f3f3] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#ededed]"
+            style={{ borderRadius: 6 }}
           >
             <Rows3 className="h-[14px] w-[14px]" strokeWidth={1.8} />
             All
@@ -1641,6 +4393,17 @@ export default function PeoplePage() {
 
         <div className="flex shrink-0 items-center gap-[8px]">
           <div className="relative" onClick={(event) => event.stopPropagation()}>
+            <input
+              ref={importFileInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) void importCsvFile(file);
+              }}
+            />
+
             <button
               type="button"
               onClick={() =>
@@ -1648,8 +4411,8 @@ export default function PeoplePage() {
                   current === "import" ? null : "import",
                 )
               }
-              className="inline-flex h-[30px] items-center gap-[6px] bg-transparent px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-black/[0.04]"
-              style={{ borderRadius: 7 }}
+              className="inline-flex h-[30px] items-center gap-[6px] bg-transparent px-[8px] text-[13px] font-[500] text-[#303236] hover:bg-black/[0.035]"
+              style={{ borderRadius: 6 }}
             >
               <Download className="h-[14px] w-[14px]" strokeWidth={1.8} />
               Import / Export
@@ -1658,31 +4421,45 @@ export default function PeoplePage() {
 
             {openMenu === "import" ? (
               <div
-                className="absolute right-0 top-[35px] z-50 w-[190px] border border-black/[0.08] bg-[#FAFAFA] p-[5px] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
-                style={{ borderRadius: 10 }}
+                className="absolute right-0 top-[35px] z-50 w-[190px] border border-[#dedfe2] bg-white p-[5px] shadow-[0_10px_26px_rgba(16,17,18,0.12)]"
+                style={{ borderRadius: 8 }}
               >
-                {["Import CSV", "Export current view", "Download template"].map(
-                  (label) => (
-                    <button
-                      key={label}
-                      type="button"
-                      onClick={() => setOpenMenu(null)}
-                      className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
-                      style={{ borderRadius: 7 }}
-                    >
-                      {label}
-                    </button>
-                  ),
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    importFileInputRef.current?.click();
+                  }}
+                  className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
+                  style={{ borderRadius: 7 }}
+                >
+                  Import CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={exportCurrentView}
+                  className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
+                  style={{ borderRadius: 7 }}
+                >
+                  Export current view
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadImportTemplate}
+                  className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
+                  style={{ borderRadius: 7 }}
+                >
+                  Download template
+                </button>
               </div>
             ) : null}
           </div>
 
           <button
             type="button"
-            onClick={() => setShowNewPersonModal(true)}
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dedfe2] bg-[#FAFAFA] px-[10px] text-[13px] font-[500] text-[#26272a] shadow-[0_1px_2px_rgba(16,17,18,0.05)] hover:bg-[#f5f5f5]"
-            style={{ borderRadius: 7 }}
+            onClick={openRelationshipPicker}
+            className="inline-flex h-[30px] items-center gap-[6px] bg-white px-[10px] text-[13px] font-[500] text-[#26272a] hover:bg-[#f6f6f6]"
+            style={{ borderRadius: 6 }}
           >
             <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
             Create relationship
@@ -1701,12 +4478,12 @@ export default function PeoplePage() {
                 )
               }
               className={[
-                "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[13px] font-[500] shadow-[0_1px_2px_rgba(16,17,18,0.03)]",
+                "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[13px] font-[500]",
                 stageFilters.length > 0 || openMenu === "filter"
-                  ? "border-[#b9cdf8] bg-[#f5f8ff] text-[#215bc4]"
-                  : "border-[#dedfe2] bg-[#FAFAFA] text-[#303236] hover:bg-[#f5f5f5]",
+                  ? "border-[#d7d8da] bg-[#f2f2f2] text-[#252629]"
+                  : "border-[#e1e2e4] bg-white text-[#303236] hover:bg-[#f6f6f6]",
               ].join(" ")}
-              style={{ borderRadius: 7 }}
+              style={{ borderRadius: 6 }}
             >
               <Filter className="h-[14px] w-[14px]" strokeWidth={1.8} />
               Filter
@@ -1714,8 +4491,8 @@ export default function PeoplePage() {
 
             {openMenu === "filter" ? (
               <div
-                className="absolute left-0 top-[35px] z-50 w-[220px] border border-black/[0.08] bg-[#FAFAFA] p-[6px] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
-                style={{ borderRadius: 10 }}
+                className="absolute left-0 top-[35px] z-50 w-[220px] border border-[#dedfe2] bg-white p-[6px] shadow-[0_10px_26px_rgba(16,17,18,0.12)]"
+                style={{ borderRadius: 8 }}
               >
                 <div className="flex items-center justify-between px-[7px] py-[5px]">
                   <span className="text-[12px] font-[550] text-[#8a8c90]">
@@ -1744,8 +4521,8 @@ export default function PeoplePage() {
                       className={[
                         "flex h-[16px] w-[16px] items-center justify-center border",
                         stageFilters.includes(stage)
-                          ? "border-[#8677ff] bg-[#8677ff] text-white"
-                          : "border-[#d9dade] bg-[#FAFAFA] text-transparent",
+                          ? "border-[#3f4145] bg-[#3f4145] text-white"
+                          : "border-[#d8d9dc] bg-white text-transparent",
                       ].join(" ")}
                       style={{ borderRadius: 5 }}
                     >
@@ -1758,14 +4535,67 @@ export default function PeoplePage() {
             ) : null}
           </div>
 
-          <button
-            type="button"
-            aria-label="Search relationships"
-            className="flex h-[30px] w-[30px] items-center justify-center border border-[#dedfe2] bg-[#FAFAFA] text-[#303236] shadow-[0_1px_2px_rgba(16,17,18,0.03)] hover:bg-[#f5f5f5]"
-            style={{ borderRadius: 7 }}
+          <div
+            className="flex items-center"
+            onClick={(event) => event.stopPropagation()}
           >
-            <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />
-          </button>
+            {isSearchOpen ? (
+              <div
+                className="flex h-[30px] w-[250px] items-center gap-[7px] border border-[#d6d7d9] bg-white px-[8px]"
+                style={{ borderRadius: 6 }}
+              >
+                <Search
+                  className="h-[14px] w-[14px] shrink-0 text-[#73767b]"
+                  strokeWidth={1.8}
+                />
+
+                <input
+                  ref={searchInputRef}
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setSearchQuery("");
+                      setIsSearchOpen(false);
+                    }
+                  }}
+                  placeholder="Search relationships..."
+                  aria-label="Search relationships"
+                  className="min-w-0 flex-1 bg-transparent text-[13px] text-[#303236] outline-none placeholder:text-[#9a9ca0]"
+                />
+
+                <button
+                  type="button"
+                  aria-label="Close relationship search"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setIsSearchOpen(false);
+                  }}
+                  className="flex h-[20px] w-[20px] shrink-0 items-center justify-center text-[#8a8c90] hover:bg-black/[0.04] hover:text-[#303236]"
+                  style={{ borderRadius: 5 }}
+                >
+                  <X className="h-[12px] w-[12px]" strokeWidth={1.8} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                aria-label="Search relationships"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setIsSearchOpen(true);
+
+                  window.requestAnimationFrame(() => {
+                    searchInputRef.current?.focus();
+                  });
+                }}
+                className="flex h-[30px] w-[30px] items-center justify-center border border-[#e1e2e4] bg-white text-[#303236] hover:bg-[#f6f6f6]"
+                style={{ borderRadius: 6 }}
+              >
+                <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="relative" onClick={(event) => event.stopPropagation()}>
@@ -1774,17 +4604,17 @@ export default function PeoplePage() {
             onClick={() =>
               setOpenMenu((current) => (current === "view" ? null : "view"))
             }
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dedfe2] bg-[#FAFAFA] px-[9px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(16,17,18,0.03)] hover:bg-[#f5f5f5]"
-            style={{ borderRadius: 7 }}
+            className="inline-flex h-[30px] items-center gap-[6px] border border-[#e1e2e4] bg-white px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#f6f6f6]"
+            style={{ borderRadius: 6 }}
           >
-            <Rows3 className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            <SlidersHorizontal className="h-[14px] w-[14px]" strokeWidth={1.8} />
             Display
           </button>
 
           {openMenu === "view" ? (
             <div
-              className="absolute right-0 top-[35px] z-50 w-[230px] border border-black/[0.08] bg-[#FAFAFA] p-[6px] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
-              style={{ borderRadius: 10 }}
+              className="absolute right-0 top-[35px] z-50 w-[230px] border border-[#dedfe2] bg-white p-[6px] shadow-[0_10px_26px_rgba(16,17,18,0.12)]"
+              style={{ borderRadius: 8 }}
             >
               <div className="px-[7px] py-[6px] text-[12px] font-[550] text-[#8a8c90]">
                 Table settings
@@ -1825,89 +4655,24 @@ export default function PeoplePage() {
           style={{ width: totalTableWidth, minWidth: "100%" }}
         >
           <colgroup>
-            <col style={{ width: columnWidths.person }} />
-            <col style={{ width: columnWidths.whoTheyAre }} />
-            <col style={{ width: columnWidths.stage }} />
-            <col style={{ width: columnWidths.tags }} />
-            <col style={{ width: columnWidths.nextStep }} />
-            <col style={{ width: columnWidths.lastInteraction }} />
-            <col style={{ width: columnWidths.source }} />
+            {visibleColumnOrder.map((column) => (
+              <col key={column} style={{ width: columnWidths[column] }} />
+            ))}
             <col style={{ width: 340 }} />
           </colgroup>
 
           <thead className="sticky top-0 z-40 bg-[#FAFAFA]">
             <tr>
-              <th className="sticky left-0 z-50 h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d] shadow-[1px_0_0_#ececef]">
-                <div className="flex items-center gap-[9px]">
-                  <Checkbox
-                    checked={allVisibleSelected}
-                    indeterminate={someVisibleSelected}
-                    label="Select all relationships"
-                    onChange={toggleAllVisible}
-                  />
-                  <span className="truncate">Person</span>
-                  <button
-                    type="button"
-                    aria-label="New relationship"
-                    onClick={() => setShowNewPersonModal(true)}
-                    className="ml-auto flex h-[22px] w-[22px] items-center justify-center text-[#8b8d91] hover:bg-black/[0.04]"
-                    style={{ borderRadius: 6 }}
-                  >
-                    <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
-                  </button>
-                </div>
-                <ResizeHandle
-                  column="person"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-              </th>
-
-              <HeaderCell
-                column="whoTheyAre"
-                icon={<UserRound className="h-[14px] w-[14px]" />}
-                label="Who they are"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
-              <HeaderCell
-                column="stage"
-                icon={<Zap className="h-[14px] w-[14px]" />}
-                label="Stage"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
-              <HeaderCell
-                column="tags"
-                icon={<Tag className="h-[14px] w-[14px]" />}
-                label="Tags"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
-              <HeaderCell
-                column="nextStep"
-                icon={<Clock3 className="h-[14px] w-[14px]" />}
-                label="Next step"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
-              <HeaderCell
-                column="lastInteraction"
-                icon={<Mail className="h-[14px] w-[14px]" />}
-                label="Last interaction"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
-              <HeaderCell
-                column="source"
-                icon={<Building2 className="h-[14px] w-[14px]" />}
-                label="Source"
-                onResize={resizeColumn}
-                onReset={resetColumn}
-              />
+              {visibleColumnOrder.map((column, index) =>
+                renderHeader(column, index === 0),
+              )}
               <th className="h-[40px] border-b border-[#ececef] bg-[#FAFAFA] px-[12px] text-left font-[450] text-[#77797d]">
                 <button
                   type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openAddColumnPicker(event.currentTarget);
+                  }}
                   className="inline-flex items-center gap-[7px] text-[13px] hover:text-[#303236]"
                 >
                   <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
@@ -1918,205 +4683,63 @@ export default function PeoplePage() {
           </thead>
 
           <tbody>
-            {rows.map((person) => {
-              const selected = selectedIds.has(person.id);
-              const rowBackground = selected ? "bg-[#f3f1ff]" : "bg-[#FAFAFA]";
-
-
-              return (
-                <tr
-                  key={person.id}
-                  className={[
-                    "group",
-                    selected ? "bg-[#f3f1ff]" : "hover:bg-[#FAFAFA]",
-                  ].join(" ")}
-                >
-                  <td
-                    className={[
-                      "sticky left-0 z-20 h-[36px] border-b border-r border-[#ececef] px-[10px] shadow-[1px_0_0_#ececef]",
-                      selected
-                        ? "bg-[#f3f1ff]"
-                        : "bg-[#FAFAFA] group-hover:bg-[#FAFAFA]",
-                    ].join(" ")}
-                  >
-                    <div className="flex min-w-0 items-center gap-[9px]">
-                      <Checkbox
-                        checked={selected}
-                        label={`Select ${person.redditUsername}`}
-                        onChange={() => toggleRow(person.id)}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => openPersonDetails(person)}
-                        className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
-                        onMouseEnter={(event) =>
-                          schedulePersonHoverCard(
-                            person,
-                            event.currentTarget,
-                          )
-                        }
-                        onMouseLeave={scheduleHoverClose}
-                      >
-                        <NeutralPersonAvatar
-                          username={person.redditUsername}
-                          avatarUrl={person.avatarUrl}
-                        />
-                        <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-[#303236] hover:underline">
-                          {person.redditUsername}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Open comments for ${person.redditUsername}`}
-                        title="Open comments"
-                        onClick={() => openPersonDetails(person, "comments")}
-                        className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#9da0a5] opacity-0 transition-opacity hover:bg-black/[0.04] group-hover:opacity-100"
-                        style={{ borderRadius: 6 }}
-                      >
-                        <MessageCircle
-                          className="h-[12px] w-[12px]"
-                          strokeWidth={1.8}
-                        />
-                      </button>
-                    </div>
-                  </td>
-
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {renderEditableText(
-                      person,
-                      "whoTheyAre",
-                      person.whoTheyAre,
-                      { muted: person.whoTheyAre === "Not identified yet" },
-                    )}
-                  </td>
-
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {editingCell?.id === person.id &&
-                    editingCell.field === "stage" ? (
-                      <select
-                        autoFocus
-                        value={person.stage}
-                        onChange={(event) => {
-                          updatePerson(person.id, {
-                            stage: event.target.value as Stage,
-                          });
-                          setEditingCell(null);
-                        }}
-                        onBlur={() => setEditingCell(null)}
-                        className="h-[28px] w-full border border-[#80acff] bg-[#FAFAFA] px-[6px] text-[13px] outline-none ring-2 ring-[#266df01a]"
-                        style={{ borderRadius: 6 }}
-                      >
-                        {STAGES.map((stage) => (
-                          <option key={stage} value={stage}>
-                            {stage}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <button
-                        type="button"
-                        onDoubleClick={() =>
-                          setEditingCell({
-                            id: person.id,
-                            field: "stage",
-                          })
-                        }
-                        className="flex w-full items-center truncate border-0 bg-transparent p-0 text-left shadow-none ring-0 outline-none"
-                        title="Double-click to edit"
-                      >
-                        <StagePill stage={person.stage} />
-                      </button>
-                    )}
-                  </td>
-
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {editingCell?.id === person.id &&
-                    editingCell.field === "tags" ? (
-                      <TextEditor
-                        value={person.tags.join(", ")}
-                        onSave={(value) => {
-                          updatePerson(person.id, {
-                            tags: Array.from(
-                              new Set(
-                                value
-                                  .split(",")
-                                  .map((tag) => tag.trim())
-                                  .filter(Boolean),
-                              ),
-                            ),
-                          });
-                          setEditingCell(null);
-                        }}
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        onDoubleClick={() =>
-                          setEditingCell({ id: person.id, field: "tags" })
-                        }
-                        className="flex w-full min-w-0 items-center gap-[5px] overflow-hidden text-left"
-                        title="Double-click to edit tags"
-                      >
-                        {person.tags.length ? (
-                          person.tags
-                            .slice(0, 2)
-                            .map((tag) => <TagPill key={tag} tag={tag} />)
-                        ) : (
-                          <span className="text-[13px] text-[#9a9ca0]">—</span>
-                        )}
-                        {person.tags.length > 2 ? (
-                          <TagPill tag={`+${person.tags.length - 2}`} neutral />
-                        ) : null}
-                      </button>
-                    )}
-                  </td>
-
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {renderEditableText(
-                      person,
-                      "nextStep",
-                      person.nextStep,
-                      { muted: person.nextStep === "Review relationship" },
-                    )}
-                  </td>
-
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {renderEditableText(person, "lastInteraction", person.lastInteraction, {
-                      muted: !person.lastInteraction,
+            {relationshipsLoading && rows.length === 0
+              ? Array.from({ length: 8 }).map((_, index) => (
+                  <tr key={`relationship-skeleton-${index}`}>
+                    {visibleColumnOrder.map((column, cellIndex) => {
+                      const width = columnWidths[column];
+                      return (
+                        <td
+                          key={column}
+                          className="h-[36px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px]"
+                          style={{ width }}
+                        >
+                          <div
+                            className="h-[10px] rounded-[4px] bg-[#ececef]"
+                            style={{
+                              width: `${Math.max(42, Math.min(130, width * (0.28 + ((index + cellIndex) % 4) * 0.08)))}px`,
+                            }}
+                          />
+                        </td>
+                      );
                     })}
-                  </td>
+                    <td className="h-[36px] border-b border-[#ececef] bg-[#FAFAFA]" />
+                  </tr>
+                ))
+              : rows.map((person) => {
+                  const selected = selectedIds.has(person.id);
+                  const rowBackground = selected
+                    ? "bg-[#f3f1ff]"
+                    : "bg-[#FAFAFA]";
 
-                  <td
-                    className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}
-                  >
-                    {renderEditableText(person, "source", person.source, {
-                      muted: !person.source,
-                    })}
-                  </td>
+                  return (
+                    <tr
+                      key={person.id}
+                      className={[
+                        "group",
+                        selected ? "bg-[#f3f1ff]" : "hover:bg-[#FAFAFA]",
+                      ].join(" ")}
+                    >
+                      {visibleColumnOrder.map((column, index) =>
+                        renderDataCell(
+                          person,
+                          column,
+                          rowBackground,
+                          index === 0,
+                        ),
+                      )}
 
-                  <td
-                    className={[
-                      "h-[36px] border-b border-[#ececef]",
-                      selected ? "bg-[#f3f1ff]" : "bg-[#FAFAFA]",
-                    ].join(" ")}
-                  />
-                </tr>
-              );
-            })}
+                      <td
+                        className={[
+                          "h-[36px] border-b border-[#ececef]",
+                          selected ? "bg-[#f3f1ff]" : "bg-[#FAFAFA]",
+                        ].join(" ")}
+                      />
+                    </tr>
+                  );
+                })}
           </tbody>
-
         </table>
-
         </div>
 
         <div
@@ -2128,35 +4751,30 @@ export default function PeoplePage() {
             className="grid h-[36px] will-change-transform"
             style={{
               width: totalTableWidth,
-              gridTemplateColumns: `${columnWidths.person}px ${columnWidths.whoTheyAre}px ${columnWidths.stage}px ${columnWidths.tags}px ${columnWidths.nextStep}px ${columnWidths.lastInteraction}px ${columnWidths.source}px 340px`,
+              gridTemplateColumns: `${visibleColumnOrder
+                .map((column) => `${columnWidths[column]}px`)
+                .join(" ")} 340px`,
             }}
           >
-            <div className="h-[36px] border-r border-[#ececef] bg-[#FAFAFA]" />
-
-            {[
-              "whoTheyAre",
-              "stage",
-              "tags",
-              "nextStep",
-              "lastInteraction",
-              "source",
-            ].map((field) => (
+            {visibleColumnOrder.map((column, index) => (
               <div
-                key={field}
-                className="flex h-[36px] items-center justify-center border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-center text-[13px] text-[#8a8c90]"
+                key={column}
+                className={[
+                  "flex h-[36px] items-center border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-[13px]",
+                  index === 0
+                    ? "justify-end text-right font-[500] text-[#4e5054]"
+                    : "justify-center text-center text-[#8a8c90]",
+                ].join(" ")}
               >
-                + Add calculation
+                {index === 0
+                  ? relationshipsLoading && rows.length === 0
+                    ? "Loading…"
+                    : `${rows.length} count`
+                  : "+ Add calculation"}
               </div>
             ))}
 
             <div className="h-[36px] bg-[#FAFAFA]" />
-          </div>
-
-          <div
-            className="absolute left-0 top-0 z-10 flex h-[36px] items-center justify-end border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-right text-[13px] font-[500] text-[#4e5054]"
-            style={{ width: columnWidths.person }}
-          >
-            {rows.length} count
           </div>
         </div>
       </div>
@@ -2203,6 +4821,182 @@ export default function PeoplePage() {
         </div>
       ) : null}
 
+      <div
+        ref={dropIndicatorRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed left-0 top-0 z-[310] w-[2px] bg-[#8677ff] opacity-0 shadow-[0_0_0_1px_rgba(134,119,255,0.18)]"
+        style={{
+          transform: "translate3d(-10000px, -10000px, 0)",
+          willChange: "transform",
+        }}
+      />
+
+      <div
+        ref={dragPreviewRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed left-0 top-0 z-[300] flex h-[40px] items-center gap-[7px] overflow-hidden rounded-[8px] border border-[#d9d2ff] bg-[#FAFAFA]/95 px-[10px] text-[13px] font-[500] text-[#4f3fa4] opacity-0 shadow-[0_10px_24px_rgba(28,40,64,0.18)] backdrop-blur-sm"
+        style={{
+          transform: "translate3d(-10000px, -10000px, 0)",
+          transition: "opacity 80ms ease",
+          willChange: "transform",
+        }}
+      >
+        <GripVertical className="h-[14px] w-[14px] shrink-0" strokeWidth={1.8} />
+        <span className="min-w-0 flex-1 truncate">
+          {draggingColumn ? COLUMN_LABELS[draggingColumn] : ""}
+        </span>
+      </div>
+
+      {columnMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="menu"
+              aria-label={`${COLUMN_LABELS[columnMenu.column]} column actions`}
+              onClick={(event) => event.stopPropagation()}
+              className="fixed z-[400] w-[194px] rounded-[10px] border border-black/[0.08] bg-[#FAFAFA] p-[5px] text-[#4f5155] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+              style={{
+                top: columnMenu.top,
+                left: columnMenu.left,
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSortState({
+                    column: columnMenu.column,
+                    direction: "asc",
+                  });
+                  setColumnMenu(null);
+                }}
+                className={[
+                  "flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]",
+                  sortState?.column === columnMenu.column &&
+                  sortState.direction === "asc"
+                    ? "bg-black/[0.035] text-[#303236]"
+                    : "",
+                ].join(" ")}
+              >
+                <ArrowUp className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Sort ascending</span>
+                {sortState?.column === columnMenu.column &&
+                sortState.direction === "asc" ? (
+                  <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} />
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSortState({
+                    column: columnMenu.column,
+                    direction: "desc",
+                  });
+                  setColumnMenu(null);
+                }}
+                className={[
+                  "flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]",
+                  sortState?.column === columnMenu.column &&
+                  sortState.direction === "desc"
+                    ? "bg-black/[0.035] text-[#303236]"
+                    : "",
+                ].join(" ")}
+              >
+                <ArrowDown className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Sort descending</span>
+                {sortState?.column === columnMenu.column &&
+                sortState.direction === "desc" ? (
+                  <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} />
+                ) : null}
+              </button>
+
+              <div className="my-[4px] h-px bg-[#e5e6e8]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={activeColumnMenuIndex <= 0}
+                onClick={() => moveColumnOneStep(columnMenu.column, "left")}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowLeft className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Move left</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  activeColumnMenuIndex === -1 ||
+                  activeColumnMenuIndex >= visibleColumnOrder.length - 1
+                }
+                onClick={() => moveColumnOneStep(columnMenu.column, "right")}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowRight className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Move right</span>
+              </button>
+
+              <div className="my-[4px] h-px bg-[#e5e6e8]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  columnMenu.column === "person" ||
+                  visibleColumnOrder.length <= 1
+                }
+                onClick={() => hideColumn(columnMenu.column)}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <EyeOff className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Hide column</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {addColumnMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="menu"
+              aria-label="Add column"
+              onClick={(event) => event.stopPropagation()}
+              className="fixed z-[400] w-[220px] rounded-[10px] border border-black/[0.08] bg-[#FAFAFA] p-[5px] text-[#4f5155] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+              style={{
+                top: addColumnMenu.top,
+                left: addColumnMenu.left,
+              }}
+            >
+              {hiddenColumnItems.length > 0 ? (
+                hiddenColumnItems.map((column) => (
+                  <button
+                    key={column}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => showColumn(column)}
+                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]"
+                  >
+                    <span className="shrink-0 text-[#77797d]">
+                      {getColumnIcon(column)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {COLUMN_LABELS[column]}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <div className="px-[8px] py-[9px] text-[12px] text-[#8a8c90]">
+                  All People columns are visible.
+                </div>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
+
       {personHoverCard && typeof document !== "undefined"
         ? createPortal(
             <PersonHoverCard
@@ -2218,105 +5012,198 @@ export default function PeoplePage() {
       {showNewPersonModal ? (
         <div
           role="presentation"
-          onMouseDown={() => setShowNewPersonModal(false)}
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/[0.20] p-[20px] backdrop-blur-[1px]"
+          onMouseDown={closeRelationshipPicker}
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/[0.16] p-[20px]"
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="new-person-title"
             onMouseDown={(event) => event.stopPropagation()}
-            className="w-full max-w-[480px] overflow-hidden border border-black/[0.08] bg-[#FAFAFA] shadow-[0_18px_80px_rgba(28,40,64,0.24)]"
-            style={{ borderRadius: 12 }}
+            className="w-full max-w-[560px] overflow-hidden border border-[#dddddf] bg-white shadow-[0_18px_60px_rgba(16,17,18,0.18)]"
+            style={{ borderRadius: 8 }}
           >
             <div className="flex h-[48px] items-center justify-between border-b border-[#ececef] px-[14px]">
               <div className="flex items-center gap-[8px]">
-                <span
-                  className="flex h-[22px] w-[22px] items-center justify-center bg-[#f0f1f2] text-[#77797d]"
-                  style={{ borderRadius: 6 }}
-                >
+                <span className="flex h-[20px] w-[20px] items-center justify-center text-[#6f7175]">
                   <UserRound className="h-[14px] w-[14px]" strokeWidth={2} />
                 </span>
                 <h2
                   id="new-person-title"
                   className="text-[14px] font-[600] text-[#26272a]"
                 >
-                  New relationship
+                  Add relationship
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setShowNewPersonModal(false)}
-                className="flex h-[26px] w-[26px] items-center justify-center text-[#6f7175] hover:bg-black/[0.04]"
-                style={{ borderRadius: 7 }}
+                onClick={closeRelationshipPicker}
+                disabled={relationshipCreating}
+                className="flex h-[24px] w-[24px] items-center justify-center text-[#6f7175] hover:bg-black/[0.04] disabled:opacity-50"
+                style={{ borderRadius: 5 }}
               >
                 <X className="h-[15px] w-[15px]" />
               </button>
             </div>
 
-            <div className="space-y-[13px] p-[14px]">
-              <label className="block">
-                <span className="mb-[5px] block text-[12px] font-[550] text-[#67696d]">
-                  Reddit username
-                </span>
+            <div className="border-b border-[#ececef] px-[14px] pb-[12px] pt-[13px]">
+              <p className="mb-[10px] text-[12px] leading-[18px] text-[#77797d]">
+                Choose someone from an existing conversation or your opportunity
+                feed. New relationships cannot be created from a random username.
+              </p>
+
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-[10px] top-1/2 h-[14px] w-[14px] -translate-y-1/2 text-[#9a9ca0]"
+                  strokeWidth={1.8}
+                />
                 <input
                   autoFocus
-                  value={newRedditUsername}
-                  onChange={(event) => setNewRedditUsername(event.target.value)}
-                  placeholder="u/username"
-                  className="h-[36px] w-full border border-[#dfe0e3] px-[9px] text-[13px] text-[#26272a] outline-none placeholder:text-[#a2a4a7] focus:border-[#80acff] focus:ring-2 focus:ring-[#266df01a]"
-                  style={{ borderRadius: 7 }}
+                  value={relationshipCandidateQuery}
+                  onChange={(event) =>
+                    setRelationshipCandidateQuery(event.target.value)
+                  }
+                  placeholder="Search people from conversations and opportunities"
+                  className="h-[34px] w-full border border-[#dcdde0] bg-white pl-[32px] pr-[9px] text-[13px] text-[#26272a] outline-none placeholder:text-[#9a9ca0] focus:border-[#b9bbbf]"
+                  style={{ borderRadius: 6 }}
                 />
-              </label>
+              </div>
 
-              <label className="block">
-                <span className="mb-[5px] block text-[12px] font-[550] text-[#67696d]">
-                  Who they are
-                </span>
-                <input
-                  value={newWhoTheyAre}
-                  onChange={(event) => setNewWhoTheyAre(event.target.value)}
-                  placeholder="Founder, agency owner, beta tester..."
-                  className="h-[36px] w-full border border-[#dfe0e3] px-[9px] text-[13px] text-[#26272a] outline-none placeholder:text-[#a2a4a7] focus:border-[#80acff] focus:ring-2 focus:ring-[#266df01a]"
-                  style={{ borderRadius: 7 }}
-                />
-              </label>
-
-              <label className="block">
-                <span className="mb-[5px] block text-[12px] font-[550] text-[#67696d]">
-                  Next step
-                </span>
-                <input
-                  value={newNextStep}
-                  onChange={(event) => setNewNextStep(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") createPerson();
-                  }}
-                  placeholder="Optional"
-                  className="h-[36px] w-full border border-[#dfe0e3] px-[9px] text-[13px] text-[#26272a] outline-none placeholder:text-[#a2a4a7] focus:border-[#80acff] focus:ring-2 focus:ring-[#266df01a]"
-                  style={{ borderRadius: 7 }}
-                />
-              </label>
+              <div className="mt-[9px] flex items-center gap-[6px]">
+                {([
+                  ["all", "All"],
+                  ["conversation", "Conversations"],
+                  ["opportunity", "Opportunity feed"],
+                ] as const).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => setRelationshipCandidateSource(value)}
+                    className={[
+                      "h-[28px] px-[9px] text-[12px] font-[500]",
+                      relationshipCandidateSource === value
+                        ? "bg-[#f1f1f1] text-[#252629]"
+                        : "bg-transparent text-[#67696d] hover:bg-[#f6f6f6]",
+                    ].join(" ")}
+                    style={{ borderRadius: 6 }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="flex items-center justify-end gap-[7px] border-t border-[#ececef] px-[14px] py-[11px]">
-              <button
-                type="button"
-                onClick={() => setShowNewPersonModal(false)}
-                className="h-[30px] border border-[#dfe0e3] bg-[#FAFAFA] px-[10px] text-[13px] font-[500] text-[#3f4145] hover:bg-[#f8f8f8]"
-                style={{ borderRadius: 7 }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={createPerson}
-                disabled={!newRedditUsername.trim()}
-                className="h-[30px] bg-[#8677ff] px-[11px] text-[13px] font-[550] text-white hover:bg-[#7969f2] disabled:cursor-not-allowed disabled:opacity-50"
-                style={{ borderRadius: 7 }}
-              >
-                Create relationship
-              </button>
+            <div className="max-h-[360px] min-h-[250px] overflow-y-auto p-[7px]">
+              {relationshipCandidateError ? (
+                <div className="m-[7px] rounded-[8px] border border-[#efd7d2] bg-[#fff7f5] px-[10px] py-[9px] text-[12px] text-[#8b3b2e]">
+                  {relationshipCandidateError}
+                </div>
+              ) : null}
+
+              {relationshipCandidatesLoading &&
+              availableRelationshipCandidates.length === 0 ? (
+                <div className="flex min-h-[220px] items-center justify-center text-[13px] text-[#8a8c90]">
+                  Loading people from conversations and opportunity feed…
+                </div>
+              ) : availableRelationshipCandidates.length > 0 ? (
+                <div className="space-y-[2px]">
+                  {availableRelationshipCandidates.map((candidate) => {
+                    const selected =
+                      selectedRelationshipCandidate?.id === candidate.id;
+                    const sourceLabel =
+                      candidate.origin === "conversation"
+                        ? "Conversation"
+                        : "Opportunity feed";
+
+                    return (
+                      <button
+                        key={candidate.id}
+                        type="button"
+                        onClick={() => setSelectedRelationshipCandidate(candidate)}
+                        onDoubleClick={() => {
+                          setSelectedRelationshipCandidate(candidate);
+                        }}
+                        className={[
+                          "flex min-h-[54px] w-full items-center gap-[10px] px-[9px] py-[7px] text-left transition-colors",
+                          selected
+                            ? "bg-[#f2f2f2]"
+                            : "hover:bg-black/[0.03]",
+                        ].join(" ")}
+                        style={{ borderRadius: 6 }}
+                      >
+                        <NeutralPersonAvatar
+                          username={candidate.redditUsername}
+                          avatarUrl={candidate.avatarUrl}
+                          size={30}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex min-w-0 items-center gap-[7px]">
+                            <span className="truncate text-[13px] font-[550] text-[#303236]">
+                              u/{candidate.redditUsername}
+                            </span>
+                            <span className="shrink-0 rounded-[5px] border border-[#dfe0e3] bg-[#f7f7f7] px-[5px] py-[1px] text-[10px] font-[500] text-[#77797d]">
+                              {sourceLabel}
+                            </span>
+                          </span>
+                          <span className="mt-[2px] block truncate text-[12px] text-[#888a8e]">
+                            {candidate.contextLabel}
+                          </span>
+                        </span>
+                        <span
+                          className={[
+                            "flex h-[18px] w-[18px] shrink-0 items-center justify-center border",
+                            selected
+                              ? "border-[#7A74FF] bg-[#7A74FF] text-white"
+                              : "border-[#d8d9dc] bg-white text-transparent",
+                          ].join(" ")}
+                          style={{ borderRadius: 4 }}
+                        >
+                          <Check className="h-[11px] w-[11px]" strokeWidth={2.4} />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex min-h-[220px] flex-col items-center justify-center px-[28px] text-center">
+                  <UserRound className="mb-[8px] h-[22px] w-[22px] text-[#a2a4a7]" strokeWidth={1.6} />
+                  <div className="text-[13px] font-[550] text-[#4f5155]">
+                    No available people found
+                  </div>
+                  <p className="mt-[4px] max-w-[330px] text-[12px] leading-[18px] text-[#8a8c90]">
+                    People appear here after a conversation or after they are
+                    discovered in an opportunity feed.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-[10px] border-t border-[#ececef] px-[14px] py-[11px]">
+              <span className="min-w-0 truncate text-[12px] text-[#8a8c90]">
+                {selectedRelationshipCandidate
+                  ? `Selected: u/${selectedRelationshipCandidate.redditUsername}`
+                  : "Select one person to add"}
+              </span>
+              <div className="flex shrink-0 items-center gap-[7px]">
+                <button
+                  type="button"
+                  onClick={closeRelationshipPicker}
+                  disabled={relationshipCreating}
+                  className="h-[30px] bg-white px-[10px] text-[13px] font-[500] text-[#3f4145] hover:bg-[#f6f6f6] disabled:opacity-50"
+                  style={{ borderRadius: 6 }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void createRelationshipFromCandidate()}
+                  disabled={!selectedRelationshipCandidate || relationshipCreating}
+                  className="h-[30px] bg-[#f1f1f1] px-[11px] text-[13px] font-[550] text-[#292a2d] hover:bg-[#e9e9e9] disabled:cursor-not-allowed disabled:bg-[#f5f5f5] disabled:text-[#a2a4a7]"
+                  style={{ borderRadius: 6 }}
+                >
+                  {relationshipCreating ? "Adding…" : "Add relationship"}
+                </button>
+              </div>
             </div>
           </div>
         </div>

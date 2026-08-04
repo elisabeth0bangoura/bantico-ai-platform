@@ -67,6 +67,9 @@ const MAX_ATTEMPTS = 4;
 const REQUEST_TIMEOUT_MS = 30000;
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
+const DEFAULT_LOOKBACK_DAYS = 30;
+const MAX_LOOKBACK_DAYS = 90;
+const SECONDS_PER_DAY = 24 * 60 * 60;
 
 const ALLOWED_SORT_VALUES = new Set([
   "relevance",
@@ -921,6 +924,39 @@ function normalizeLimit(value) {
   );
 }
 
+function normalizeLookbackDays(value) {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_LOOKBACK_DAYS;
+  }
+
+  const parsed = Number(value);
+
+  if (!Number.isInteger(parsed)) {
+    throw new HttpsError(
+      "invalid-argument",
+      "lookbackDays must be an integer.",
+    );
+  }
+
+  return Math.min(
+    Math.max(parsed, 1),
+    MAX_LOOKBACK_DAYS,
+  );
+}
+
+function normalizeCreatedUtc(value) {
+  const parsed = Number(value);
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+
+  // Reddit normally returns seconds. Convert millisecond timestamps when needed.
+  return parsed > 10_000_000_000
+    ? Math.floor(parsed / 1000)
+    : Math.floor(parsed);
+}
+
 function normalizeSort(value) {
   if (
     value === undefined ||
@@ -1064,6 +1100,130 @@ async function createRedditSearchQueries(
 }
 
 
+function normalizeIntentText(value) {
+  return typeof value === "string"
+    ? value
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim()
+    : "";
+}
+
+function requestRequiresHelpSeeking(userQuery) {
+  const normalized = normalizeIntentText(userQuery);
+
+  return (
+    /\b(?:need(?:s|ed|ing)? help|asking for help|ask(?:s|ed|ing)? for (?:advice|guidance|tips?|suggestions?|recommendations?|solutions?)|struggl(?:e|es|ed|ing)|having (?:trouble|difficulty)|unable to|cannot|can't)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:help|advice|guidance|tips?|suggestions?|solutions?)\s+(?:with|for|finding|getting|choosing|using|improving)\b/.test(
+      normalized,
+    )
+  );
+}
+
+function postShowsHelpSeekingEvidence(post) {
+  const normalized = normalizeIntentText(
+    `${post?.title || ""}\n${post?.selftext || ""}`,
+  );
+
+  if (!normalized) {
+    return false;
+  }
+
+  return (
+    /\b(?:i|we)\s+(?:need|want|would appreciate|am looking for|are looking for)\s+(?:some\s+)?(?:help|advice|guidance|tips?|suggestions?|recommendations?|solutions?|pointers)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:please|pls|any)\s+(?:help|advice|guidance|tips?|suggestions?|recommendations?|pointers)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:how|where|what)\s+(?:do|does|can|could|should|would)\s+(?:i|we)\b/.test(
+      normalized,
+    ) ||
+    /\bhow\s+(?:are|do)\s+(?:you|people|others|freelancers|consultants|founders|agencies|businesses)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:i|we)\s+(?:am|are|'m|'re)?\s*(?:struggling|stuck|lost|overwhelmed|having trouble|having difficulty)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:i|we)\s+(?:have|has)?\s*(?:no idea|not sure)\s+(?:how|where|what)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:i|we)\s+(?:can't|cannot|couldn't|have not been able to|haven't been able to|am unable to|are unable to)\b/.test(
+      normalized,
+    ) ||
+    /\b(?:what should i do|what should we do|where do i start|where should i start|where do we start|where should we start)\b/.test(
+      normalized,
+    )
+  );
+}
+
+function postIsPrimarilySelfPromotional(post) {
+  const title = normalizeIntentText(post?.title || "");
+  const body = normalizeIntentText(post?.selftext || "");
+  const combined = `${title} ${body}`.trim();
+
+  if (!combined) {
+    return false;
+  }
+
+  return (
+    /^\s*\[?for hire\]?\b/.test(title) ||
+    /\b(?:available for hire|available for freelance work|available for client work|commissions? (?:are )?open|open for commissions?|services i offer|my services|hire me|dm me if (?:you(?:'re| are)? interested|you need|interested)|contact me for|book me|pricing:|rates?:|portfolio:)\b/.test(
+      combined,
+    ) ||
+    /\b(?:looking for|seeking)\s+(?:paid\s+)?(?:work|gigs?|projects?|clients?|customers?)\b/.test(
+      combined,
+    ) ||
+    /\bi can help (?:you|with)\b/.test(combined)
+  );
+}
+
+function applyDeterministicRankingGuardrails(
+  userQuery,
+  post,
+  ranking,
+) {
+  const score = Math.max(
+    0,
+    Math.min(100, Number(ranking?.score) || 0),
+  );
+  const matchesIntent = ranking?.matchesIntent === true;
+  const reason =
+    typeof ranking?.reason === "string"
+      ? ranking.reason.trim()
+      : "";
+
+  if (!requestRequiresHelpSeeking(userQuery)) {
+    return {
+      score,
+      matchesIntent,
+      reason,
+    };
+  }
+
+  const hasHelpEvidence = postShowsHelpSeekingEvidence(post);
+  const isSelfPromotional = postIsPrimarilySelfPromotional(post);
+
+  if (!hasHelpEvidence) {
+    return {
+      score: Math.min(score, 59),
+      matchesIntent: false,
+      reason: isSelfPromotional
+        ? "The author is promoting or offering services, not asking for advice or help with the requested goal."
+        : "The post does not show the author asking for help or describing difficulty with the requested goal.",
+    };
+  }
+
+  return {
+    score,
+    matchesIntent,
+    reason,
+  };
+}
+
+
 async function rankRedditPostsByIntent(
   userQuery,
   posts,
@@ -1103,21 +1263,64 @@ async function rankRedditPostsByIntent(
                 content: [
                   {
                     type: "input_text",
-                    text: [
-                      "You are a strict relevance filter for Reddit lead discovery.",
-                      "Judge every candidate only against the user's ORIGINAL request.",
-                      "Do not reward a post merely because it contains overlapping words.",
-                      "A post must satisfy every important condition in the request.",
-                      "For example, if the user asks for founders asking how to get customers,",
-                      "the author must appear to be a founder or startup builder AND must be actively asking",
-                      "for advice about getting customers, users, clients, leads, sales, or customer acquisition.",
-                      "Exclude posts that only discuss business ideas, employment, fundraising, founder stories,",
-                      "general marketing education, news, or unrelated startup topics.",
-                      "Use 90-100 for exact matches, 75-89 for strong matches, 40-74 for partial matches,",
-                      "and 0-39 for irrelevant posts.",
-                      "Set matchesIntent to true only when the score is at least 75.",
-                      "Keep reasons short and factual.",
-                    ].join(" "),
+text: [
+  "You are a general relevance ranker for Reddit opportunity discovery.",
+  "Judge every candidate only against the user's ORIGINAL request.",
+  "Do not assume any industry, audience, product, service, use case, or desired outcome unless the user states it.",
+
+  "First identify the requested target and the requested relationship, action, problem, behavior, or intent.",
+  "Then identify the Reddit author's primary intent and their actual relationship to the target.",
+  "A candidate is relevant only when both the requested target and any required relationship or action match.",
+
+  "Correctly distinguish between asking, seeking, needing help, struggling, hiring, applying, buying, selling, offering, promoting, recommending, comparing, switching, complaining, researching, discussing, and sharing information.",
+  "Treat words such as asking, seeking, needs help, struggling, hiring, offering, or recommending as meaningful requirements when they appear in the original request.",
+  "When the original request requires a specific action or relationship, require evidence that the author is genuinely performing it.",
+  "Do not treat one relationship as another merely because the same topic or target is mentioned.",
+
+  "Judge the primary purpose of the post, not only individual sentences or questions.",
+  "A closing question does not override a post whose primary purpose is promotion, advertising, selling, recruiting, research, or engagement.",
+  "Self-promotional content represents promoting or offering something, not automatically asking for help, unless the original request explicitly asks for people promoting or offering it.",
+  "When the request asks for people who need help with an outcome, require evidence of difficulty, uncertainty, a request for advice, or a stated inability to achieve that outcome.",
+  "Merely advertising availability, offering a service, or saying that someone wants clients, work, users, or customers does not by itself prove that they need help finding them.",
+
+  "The requested target may be one of several things the author is directly asking about or acting toward.",
+  "It does not have to be the only subject of the post.",
+  "However, it is not a match when the target is only a secondary feature, optional capability, example, possible method, existing tool, integration, background detail, or incidental part of a different decision.",
+  "A broad question that lists the requested target as only one possible answer does not satisfy a request specifically about that target.",
+  "A candidate should match only when the requested target and relationship are a direct and meaningful part of the post.",
+
+  "The candidate does not need to use the same wording as the user.",
+  "Accept clear indirect evidence when it supports the requested target and relationship.",
+  "Do not infer unsupported facts about the author, organization, intent, need, or level of urgency.",
+
+  "For broad audience or topic discovery, a meaningful direct connection may be sufficient.",
+  "For narrow requests, enforce the stated target, action, relationship, constraints, and exclusions.",
+  "Explicit must-have conditions are mandatory.",
+  "Explicit exclusions must not be violated.",
+  "Optional details may be missing.",
+
+  "For posts with no meaningful body text, judge only from the title and do not invent missing context.",
+  "When the requested target or required relationship does not match, set matchesIntent to false regardless of keyword overlap.",
+
+  "Calibrate scores carefully and use the full 0-100 range instead of defaulting many candidates to the same high score.",
+  "Score relevance and evidence strength, not writing quality, popularity, recency, subreddit, karma, or engagement.",
+  "Use 95-100 only for exceptional exact matches where the requested target and relationship are explicit, central, and strongly evidenced.",
+  "Use 88-94 for strong direct matches with only minor missing details.",
+  "Use 78-87 for clear matches where the need, action, or relationship is indirect or less explicit.",
+  "Use 68-77 for useful partial matches with meaningful but incomplete evidence.",
+  "Use 60-67 for borderline matches that may still be useful but contain ambiguity or a weaker relationship to the request.",
+  "Use 30-59 for weak topical overlap that does not fully satisfy the requested relationship or action.",
+  "Use 0-29 for irrelevant or contradictory candidates.",
+  "A primarily self-promotional or service-advertising post should normally score no higher than 67 when the user asked for someone needing help, asking for advice, or seeking a recommendation.",
+  "A general discussion post should normally score no higher than 74 when the user requested a person performing a specific action.",
+  "Do not give two candidates the same high score when one has clearly stronger or more direct evidence than the other.",
+  "Set matchesIntent to true only when the requested target and required relationship or action match and the score is at least 60.",
+  "Keep reasons short, factual, and based only on evidence contained in the candidate.",
+  "When the request says someone needs help, asks for help, or is struggling with something, require evidence that the author is requesting advice, guidance, recommendations, solutions, or describing difficulty with that goal.",
+"Merely performing the goal, seeking the outcome, advertising availability, offering services, or asking people to hire them is not the same as asking for help.",
+"A self-promotional or for-hire post must score below 60 when the request asks for people needing help, unless the post also clearly asks for advice or guidance.",
+"Scores of 90 or higher require an explicit match to both the requested target and the requested relationship or action.",
+].join(" "),
                   },
                 ],
               },
@@ -1256,20 +1459,27 @@ async function rankRedditPostsByIntent(
         return null;
       }
 
+      const guardedRanking =
+        applyDeterministicRankingGuardrails(
+          userQuery,
+          post,
+          ranking,
+        );
+
       return {
         ...post,
-        relevanceScore: ranking.score,
-        relevanceReason: ranking.reason,
+        relevanceScore: guardedRanking.score,
+        relevanceReason: guardedRanking.reason,
         matchesOriginalIntent:
-          ranking.matchesIntent &&
-          ranking.score >= 75,
+          guardedRanking.matchesIntent &&
+          guardedRanking.score >= 60,
       };
     })
     .filter(
       (post) =>
         post &&
         post.matchesOriginalIntent === true &&
-        post.relevanceScore >= 75,
+        post.relevanceScore >= 60,
     )
     .sort((first, second) => {
       const relevanceDifference =
@@ -1372,10 +1582,11 @@ function normalizePost(post) {
       Number.isFinite(Number(post.numComments))
         ? Number(post.numComments)
         : 0,
-    createdUtc:
-      Number.isFinite(Number(post.createdUtc))
-        ? Number(post.createdUtc)
-        : null,
+    createdUtc: normalizeCreatedUtc(
+      post.createdUtc ??
+      post.created_utc ??
+      post.created,
+    ),
   };
 }
 
@@ -1489,6 +1700,12 @@ const searchRedditPostsFromZernio = onCall(
 
     const sort = normalizeSort(data.sort);
     const limit = normalizeLimit(data.limit);
+    const lookbackDays = normalizeLookbackDays(
+      data.lookbackDays,
+    );
+    const cutoffCreatedUtc =
+      Math.floor(Date.now() / 1000) -
+      lookbackDays * SECONDS_PER_DAY;
 
     const after = getOptionalString(
       data.after,
@@ -1524,6 +1741,7 @@ const searchRedditPostsFromZernio = onCall(
       query.toLowerCase(),
       subreddit || "all-reddit",
       sort,
+      `lookback-${lookbackDays}`,
       after || "first-page",
     );
 
@@ -1544,6 +1762,8 @@ const searchRedditPostsFromZernio = onCall(
         restrictSubreddit,
         sort,
         limit,
+        lookbackDays,
+        cutoffCreatedUtc,
         after: after || null,
         status: "searching",
         requestedAt: FieldValue.serverTimestamp(),
@@ -1569,7 +1789,8 @@ const searchRedditPostsFromZernio = onCall(
             query: generatedQuery,
             subreddit,
             restrictSubreddit,
-            sort: "relevance",
+            // Search newest posts first. Relevance is handled by OpenAI below.
+            sort: "new",
             limit,
           }),
         ),
@@ -1588,6 +1809,10 @@ const searchRedditPostsFromZernio = onCall(
         rawItems
           .map(normalizePost)
           .filter(Boolean)
+          .filter((post) =>
+            post.createdUtc !== null &&
+            post.createdUtc >= cutoffCreatedUtc
+          )
           .forEach((post) => {
             const key =
               post.zernioPostId ||
@@ -1614,6 +1839,14 @@ const searchRedditPostsFromZernio = onCall(
 
       const candidatePosts = [...postMap.values()]
         .sort((first, second) => {
+          const dateDifference =
+            (second.createdUtc || 0) -
+            (first.createdUtc || 0);
+
+          if (dateDifference !== 0) {
+            return dateDifference;
+          }
+
           const queryDifference =
             (second.matchedQueries?.length || 0) -
             (first.matchedQueries?.length || 0);
@@ -1634,14 +1867,19 @@ const searchRedditPostsFromZernio = onCall(
         )
       ).slice(0, limit);
 
-      const posts = rankedPosts.map((post) => ({
-        ...post,
-        authorProfileStatus:
-          normalizeRedditUsername(post.author)
-            ? "pending"
-            : "unavailable",
-        authorProfile: null,
-      }));
+      const posts = rankedPosts
+        .filter((post) =>
+          post.createdUtc !== null &&
+          post.createdUtc >= cutoffCreatedUtc
+        )
+        .map((post) => ({
+          ...post,
+          authorProfileStatus:
+            normalizeRedditUsername(post.author)
+              ? "pending"
+              : "unavailable",
+          authorProfile: null,
+        }));
 
       const nextAfter = null;
       const before = null;
@@ -1659,6 +1897,8 @@ const searchRedditPostsFromZernio = onCall(
           restrictSubreddit,
           sort,
           limit,
+          lookbackDays,
+          cutoffCreatedUtc,
           after: after || null,
           nextAfter,
           before,
@@ -1677,6 +1917,9 @@ const searchRedditPostsFromZernio = onCall(
           subreddit: subreddit || null,
           sort,
           limit,
+          lookbackDays,
+          cutoffCreatedUtc,
+          recentCandidateCount: candidatePosts.length,
           resultCount: posts.length,
           nextAfter,
         },
@@ -1689,6 +1932,8 @@ const searchRedditPostsFromZernio = onCall(
         generatedQueries,
         subreddit: subreddit || null,
         sort,
+        lookbackDays,
+        cutoffCreatedUtc,
         resultCount: posts.length,
         posts,
         pagination: {

@@ -1,8 +1,8 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import DetailPage from "./DetailPage";
 import CreateOutreachListPage from "./CreateOutreachListPage";
+import DetailPage from "./DetailPage";
 
 export default function OutreachPage() {
   const searchParams = useSearchParams();

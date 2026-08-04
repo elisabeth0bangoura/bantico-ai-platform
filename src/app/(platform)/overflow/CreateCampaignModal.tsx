@@ -14,7 +14,6 @@ import type { User } from "firebase/auth";
 import { doc, serverTimestamp, writeBatch } from "firebase/firestore";
 
 import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 export type CampaignWizardStep = "intro" | "name";
 
@@ -316,37 +315,29 @@ export default function CreateCampaignModal(props: CreateCampaignModalProps) {
     onClose,
   } = props;
 
-  const scope = useBanticoScope();
-
   const ownerUidForReads = useMemo(
     () =>
       normalizeWorkspaceId(
-        scope.ownerUidForReads ||
-          scope.ownerUid ||
-          ownerUidForReadsProp ||
+        ownerUidForReadsProp ||
           user?.uid,
       ),
-    [scope.ownerUidForReads, scope.ownerUid, ownerUidForReadsProp, user?.uid],
+    [ownerUidForReadsProp, user?.uid],
   );
 
   const workspaceIdForReads = useMemo(
     () =>
       normalizeWorkspaceId(
-        scope.workspaceId ||
-          scope.businessId ||
-          workspaceIdForReadsProp ||
+        workspaceIdForReadsProp ||
           ownerUidForReads,
       ),
     [
-      scope.workspaceId,
-      scope.businessId,
       workspaceIdForReadsProp,
       ownerUidForReads,
     ],
   );
 
-  const role = String(scope.role || scope.workspaceRole || roleProp || "");
-  const accessScope = String(scope.accessScope || accessScopeProp || "");
+  const role = String(roleProp || "");
+  const accessScope = String(accessScopeProp || "");
 
   const bodyContentRef = useRef<HTMLDivElement | null>(null);
   const footerRef = useRef<HTMLDivElement | null>(null);

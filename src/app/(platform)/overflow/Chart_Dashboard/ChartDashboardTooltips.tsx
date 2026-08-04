@@ -22,8 +22,6 @@ import {
   UsersRound,
 } from "lucide-react";
 
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
-
 type AccessScope = "all_projects" | "specific_projects" | string;
 
 export type ProjectAwareProps = {
@@ -42,24 +40,6 @@ export type ProjectAwareProps = {
   canAccessProject?: boolean;
 };
 
-type BanticoScopeLike = ProjectAwareProps & {
-  uid?: string | null;
-  userId?: string | null;
-  authUid?: string | null;
-
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-
-  setRightPanelContext?: (value: Record<string, unknown>) => void;
-  setRightPanelScope?: (value: Record<string, unknown>) => void;
-  setPanelContext?: (value: Record<string, unknown>) => void;
-};
-
 type ResolvedTooltipScope = {
   ownerUidForReads: string | null;
   workspaceIdForReads: string | null;
@@ -69,7 +49,6 @@ type ResolvedTooltipScope = {
   accessScope: AccessScope | null;
   workspaceRole: string | null;
   canAccessProject: boolean;
-  rawScope: BanticoScopeLike;
 };
 
 export type TooltipVisitor = {
@@ -370,77 +349,41 @@ function canReadProject({
 }
 
 function useResolvedTooltipScope(input: ProjectAwareProps): ResolvedTooltipScope {
-  const rawScope = useBanticoScope() as BanticoScopeLike;
-
   return useMemo(() => {
     const ownerUidForReads =
       firstCleanString(
         input.ownerUidForReads,
-        rawScope.ownerUidForReads,
         input.ownerUid,
-        rawScope.ownerUid,
         input.businessIdForReads,
-        rawScope.businessIdForReads,
         input.businessId,
-        rawScope.businessId,
         input.workspaceIdForReads,
-        rawScope.workspaceIdForReads,
-        input.workspaceId,
-        rawScope.workspaceId,
-        rawScope.selectedWorkspaceId,
-        rawScope.currentWorkspaceId,
-        rawScope.activeWorkspaceId
+        input.workspaceId
       ) || null;
 
     const workspaceIdForReads =
       firstCleanString(
         input.workspaceIdForReads,
-        rawScope.workspaceIdForReads,
         input.workspaceId,
-        rawScope.workspaceId,
-        rawScope.selectedWorkspaceId,
-        rawScope.currentWorkspaceId,
-        rawScope.activeWorkspaceId,
         ownerUidForReads
       ) || null;
 
     const businessIdForReads =
       firstCleanString(
         input.businessIdForReads,
-        rawScope.businessIdForReads,
         input.businessId,
-        rawScope.businessId,
         ownerUidForReads
       ) || null;
 
-    const projectIds = uniqueStrings([
-      ...normalizeProjectIds(input.projectIds),
-      ...normalizeProjectIds(rawScope.projectIds),
-    ]);
+    const projectIds = normalizeProjectIds(input.projectIds);
 
     const accessScope =
-      (firstCleanString(input.accessScope, rawScope.accessScope) as
-        | AccessScope
-        | "") || null;
+      (firstCleanString(input.accessScope) as AccessScope | "") || null;
 
     const workspaceRole =
-      firstCleanString(
-        input.workspaceRole,
-        input.role,
-        rawScope.workspaceRole,
-        rawScope.role
-      ) || null;
+      firstCleanString(input.workspaceRole, input.role) || null;
 
     const projectIdForReads =
-      firstCleanString(
-        input.projectIdForReads,
-        input.projectId,
-        rawScope.projectIdForReads,
-        rawScope.projectId,
-        rawScope.currentProjectId,
-        rawScope.selectedProjectId,
-        rawScope.activeProjectId
-      ) || null;
+      firstCleanString(input.projectIdForReads, input.projectId) || null;
 
     const allowedByProjectList = canReadProject({
       projectIdForReads,
@@ -458,7 +401,7 @@ function useResolvedTooltipScope(input: ProjectAwareProps): ResolvedTooltipScope
     );
 
     const canAccessProject =
-      input.canAccessProject === false || rawScope.canAccessProject === false
+      input.canAccessProject === false
         ? false
         : hasScopeSignal
           ? Boolean(ownerUidForReads && projectIdForReads && allowedByProjectList)
@@ -473,28 +416,8 @@ function useResolvedTooltipScope(input: ProjectAwareProps): ResolvedTooltipScope
       accessScope,
       workspaceRole,
       canAccessProject,
-      rawScope,
     };
   }, [
-    rawScope.ownerUidForReads,
-    rawScope.ownerUid,
-    rawScope.businessIdForReads,
-    rawScope.businessId,
-    rawScope.workspaceIdForReads,
-    rawScope.workspaceId,
-    rawScope.selectedWorkspaceId,
-    rawScope.currentWorkspaceId,
-    rawScope.activeWorkspaceId,
-    rawScope.projectIdForReads,
-    rawScope.projectId,
-    rawScope.currentProjectId,
-    rawScope.selectedProjectId,
-    rawScope.activeProjectId,
-    rawScope.projectIds,
-    rawScope.accessScope,
-    rawScope.workspaceRole,
-    rawScope.role,
-    rawScope.canAccessProject,
     input.ownerUidForReads,
     input.ownerUid,
     input.businessIdForReads,
@@ -544,20 +467,6 @@ function useTooltipRightPanelBridge(scope: ResolvedTooltipScope) {
   );
 
   useEffect(() => {
-    const possibleSetters = [
-      scope.rawScope.setRightPanelContext,
-      scope.rawScope.setRightPanelScope,
-      scope.rawScope.setPanelContext,
-    ];
-
-    possibleSetters.forEach((setter) => {
-      if (typeof setter !== "function") return;
-
-      try {
-        setter(context);
-      } catch {}
-    });
-
     if (typeof window === "undefined") return;
 
     window.dispatchEvent(
@@ -568,12 +477,7 @@ function useTooltipRightPanelBridge(scope: ResolvedTooltipScope) {
         },
       })
     );
-  }, [
-    scope.rawScope.setRightPanelContext,
-    scope.rawScope.setRightPanelScope,
-    scope.rawScope.setPanelContext,
-    context,
-  ]);
+  }, [context]);
 }
 
 function sourceColor(label: string) {

@@ -24,7 +24,6 @@ import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { useSearchParams } from "next/navigation";
 
 import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 export type FilterOption =
   | "Hostname"
@@ -58,24 +57,6 @@ type ProjectAwareProps = {
   canAccessProject?: boolean;
 };
 
-type BanticoScopeLike = ProjectAwareProps & {
-  uid?: string | null;
-  userId?: string | null;
-  authUid?: string | null;
-
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-
-  setRightPanelContext?: (value: Record<string, unknown>) => void;
-  setRightPanelScope?: (value: Record<string, unknown>) => void;
-  setPanelContext?: (value: Record<string, unknown>) => void;
-};
-
 type ResolvedFilterScope = {
   uid: string | null;
   ownerUidForReads: string | null;
@@ -87,7 +68,6 @@ type ResolvedFilterScope = {
   workspaceRole: WorkspaceRole | null;
   canAccessProject: boolean;
   isResolvingProject: boolean;
-  rawScope: BanticoScopeLike;
 };
 
 type FilterItem = {
@@ -498,7 +478,6 @@ async function findFallbackProjectId({
 }
 
 function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
-  const rawScope = (useBanticoScope() ?? {}) as BanticoScopeLike;
   const uid = useUid();
   const searchParams = useSearchParams();
 
@@ -526,23 +505,12 @@ function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
 
   const ownerUidForReads =
     firstCleanString(
-      rawScope.ownerUidForReads,
-      rawScope.ownerUid,
-      rawScope.businessIdForReads,
-      rawScope.businessId,
-      rawScope.workspaceIdForReads,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
-
       input.ownerUidForReads,
       input.ownerUid,
       input.businessIdForReads,
       input.businessId,
       input.workspaceIdForReads,
       input.workspaceId,
-
       routeWorkspaceId,
       readStorageValue(WORKSPACE_STORAGE_KEYS),
       uid
@@ -550,74 +518,46 @@ function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
 
   const workspaceIdForReads =
     firstCleanString(
-      rawScope.workspaceIdForReads,
-      rawScope.workspaceId,
-      rawScope.selectedWorkspaceId,
-      rawScope.currentWorkspaceId,
-      rawScope.activeWorkspaceId,
       input.workspaceIdForReads,
       input.workspaceId,
+      routeWorkspaceId,
       ownerUidForReads
     ) || null;
 
   const businessIdForReads =
     firstCleanString(
-      rawScope.businessIdForReads,
-      rawScope.businessId,
       input.businessIdForReads,
       input.businessId,
+      workspaceIdForReads,
       ownerUidForReads
     ) || null;
 
   const projectIds = useMemo(
-    () =>
-      uniqueStrings([
-        ...normalizeProjectIds(rawScope.projectIds),
-        ...normalizeProjectIds(input.projectIds),
-      ]),
-    [rawScope.projectIds, input.projectIds]
+    () => normalizeProjectIds(input.projectIds),
+    [input.projectIds]
   );
 
   const accessScope =
-    (firstCleanString(rawScope.accessScope, input.accessScope) as
-      | AccessScope
-      | "") || null;
+    (firstCleanString(input.accessScope) as AccessScope | "") || null;
 
   const workspaceRole =
-    firstCleanString(
-      rawScope.workspaceRole,
-      rawScope.role,
-      input.workspaceRole,
-      input.role
-    ) || null;
+    firstCleanString(input.workspaceRole, input.role) || null;
 
   const storageProjectId = readScopedProjectStorage(ownerUidForReads);
 
   const candidateProjectIds = useMemo(
     () =>
       uniqueStrings([
-        rawScope.projectIdForReads,
-        rawScope.projectId,
-        rawScope.currentProjectId,
-        rawScope.selectedProjectId,
-        rawScope.activeProjectId,
-
         input.projectIdForReads,
         input.projectId,
         input.selectedProjectId,
         input.currentProjectId,
         input.activeProjectId,
-
         routeProjectId,
         storageProjectId,
         projectIds[0],
       ]),
     [
-      rawScope.projectIdForReads,
-      rawScope.projectId,
-      rawScope.currentProjectId,
-      rawScope.selectedProjectId,
-      rawScope.activeProjectId,
       input.projectIdForReads,
       input.projectId,
       input.selectedProjectId,
@@ -692,7 +632,7 @@ function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
       setIsResolvingProject(false);
     }
 
-    resolveProject();
+    void resolveProject();
 
     return () => {
       cancelled = true;
@@ -700,7 +640,7 @@ function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
   }, [ownerUidForReads, candidateProjectIds, accessScope, projectIds]);
 
   const canAccessResolvedProject =
-    input.canAccessProject === false || rawScope.canAccessProject === false
+    input.canAccessProject === false
       ? false
       : Boolean(
           ownerUidForReads &&
@@ -723,7 +663,6 @@ function useResolvedFilterScope(input: ProjectAwareProps): ResolvedFilterScope {
     workspaceRole,
     canAccessProject: canAccessResolvedProject,
     isResolvingProject,
-    rawScope,
   };
 }
 
@@ -760,33 +699,37 @@ function useRightPanelContextBridge(scope: ResolvedFilterScope) {
   );
 
   useEffect(() => {
-    const possibleSetters = [
-      scope.rawScope.setRightPanelContext,
-      scope.rawScope.setRightPanelScope,
-      scope.rawScope.setPanelContext,
-    ];
-
-    possibleSetters.forEach((setter) => {
-      if (typeof setter !== "function") return;
-
-      try {
-        setter(context);
-      } catch {
-        // Ignore optional provider setter failures.
-      }
-    });
-
     if (typeof window === "undefined") return;
 
     try {
       if (scope.ownerUidForReads) {
         window.localStorage.setItem(
-          "bantico:selectedWorkspaceId",
+          "ownerUidForReads",
           scope.ownerUidForReads
         );
-        window.localStorage.setItem("workspaceId", scope.ownerUidForReads);
-        window.localStorage.setItem("businessId", scope.ownerUidForReads);
         window.localStorage.setItem("ownerUid", scope.ownerUidForReads);
+      }
+
+      if (scope.workspaceIdForReads) {
+        window.localStorage.setItem(
+          "bantico:selectedWorkspaceId",
+          scope.workspaceIdForReads
+        );
+        window.localStorage.setItem(
+          "selectedWorkspaceId",
+          scope.workspaceIdForReads
+        );
+        window.localStorage.setItem(
+          "workspaceId",
+          scope.workspaceIdForReads
+        );
+      }
+
+      if (scope.businessIdForReads) {
+        window.localStorage.setItem(
+          "businessId",
+          scope.businessIdForReads
+        );
       }
 
       if (scope.ownerUidForReads && scope.projectIdForReads) {
@@ -801,8 +744,18 @@ function useRightPanelContextBridge(scope: ResolvedFilterScope) {
           "bantico:selectedProjectId",
           scope.projectIdForReads
         );
-        window.localStorage.setItem("selectedProjectId", scope.projectIdForReads);
-        window.localStorage.setItem("projectId", scope.projectIdForReads);
+        window.localStorage.setItem(
+          "selectedProjectId",
+          scope.projectIdForReads
+        );
+        window.localStorage.setItem(
+          "projectIdForReads",
+          scope.projectIdForReads
+        );
+        window.localStorage.setItem(
+          "projectId",
+          scope.projectIdForReads
+        );
       }
 
       window.dispatchEvent(
@@ -838,10 +791,9 @@ function useRightPanelContextBridge(scope: ResolvedFilterScope) {
       // Ignore browser storage/event failures.
     }
   }, [
-    scope.rawScope.setRightPanelContext,
-    scope.rawScope.setRightPanelScope,
-    scope.rawScope.setPanelContext,
     scope.ownerUidForReads,
+    scope.workspaceIdForReads,
+    scope.businessIdForReads,
     scope.projectIdForReads,
     context,
   ]);

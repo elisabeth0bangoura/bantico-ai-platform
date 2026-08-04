@@ -58,6 +58,127 @@ function getErrorMessage(error) {
   return String(error);
 }
 
+function readString(value) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function normalizeZernioParticipantPicture(value) {
+  const picture = readString(value)
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&");
+
+  if (!picture) {
+    return "";
+  }
+
+  if (picture.startsWith("//")) {
+    return `https:${picture}`;
+  }
+
+  return picture;
+}
+
+function buildZernioConversationData(
+  conversation,
+  messageCount
+) {
+  // The only accepted contact image is the exact participantPicture returned
+  // by Zernio's inbox conversations endpoint.
+  const participantPicture =
+    normalizeZernioParticipantPicture(
+      conversation.participantPicture
+    );
+
+  return {
+    ...conversation,
+
+    provider:
+      "zernio",
+
+    platform:
+      "reddit",
+
+    zernioAccountId:
+      String(
+        conversation.accountId
+      ),
+
+    zernioConversationId:
+      String(
+        conversation.id
+      ),
+
+    messageCount,
+
+    // Overwrite the canonical field on every synchronization. Deleting it
+    // when absent prevents an older or incorrect image from remaining.
+    participantPicture:
+      participantPicture ||
+      FieldValue.delete(),
+
+    participantPictureSource:
+      participantPicture
+        ? "zernio_inbox_conversation"
+        : FieldValue.delete(),
+
+    // Remove every legacy/guessed avatar field. The frontend must never use
+    // these as substitutes for Zernio participantPicture.
+    participantAvatar:
+      FieldValue.delete(),
+
+    participantAvatarUrl:
+      FieldValue.delete(),
+
+    participantImage:
+      FieldValue.delete(),
+
+    participantImageUrl:
+      FieldValue.delete(),
+
+    participantPhoto:
+      FieldValue.delete(),
+
+    participantPhotoUrl:
+      FieldValue.delete(),
+
+    participantProfilePicture:
+      FieldValue.delete(),
+
+    participantIcon:
+      FieldValue.delete(),
+
+    profileImage:
+      FieldValue.delete(),
+
+    profileImageUrl:
+      FieldValue.delete(),
+
+    profilePhoto:
+      FieldValue.delete(),
+
+    profilePhotoUrl:
+      FieldValue.delete(),
+
+    avatar:
+      FieldValue.delete(),
+
+    avatarUrl:
+      FieldValue.delete(),
+
+    iconImg:
+      FieldValue.delete(),
+
+    snoovatarImg:
+      FieldValue.delete(),
+
+    syncedAt:
+      FieldValue
+        .serverTimestamp(),
+  };
+}
+
 function createDocumentId(...parts) {
   return createHash("sha256")
     .update(
@@ -580,34 +701,15 @@ function saveConversationAndMessages({
     )
     .doc(chatId);
 
+  const chatData =
+    buildZernioConversationData(
+      conversation,
+      messages.length
+    );
+
   bulkWriter.set(
     chatRef,
-    {
-      ...conversation,
-
-      provider:
-        "zernio",
-
-      platform:
-        "reddit",
-
-      zernioAccountId:
-        String(
-          conversation.accountId
-        ),
-
-      zernioConversationId:
-        String(
-          conversation.id
-        ),
-
-      messageCount:
-        messages.length,
-
-      syncedAt:
-        FieldValue
-          .serverTimestamp(),
-    },
+    chatData,
     {
       merge: true,
     }
@@ -793,6 +895,20 @@ const syncRedditChatsFromZernio =
         let messagesSynced =
           0;
 
+        const conversationsWithParticipantPicture =
+          conversations.filter(
+            (conversation) =>
+              Boolean(
+                normalizeZernioParticipantPicture(
+                  conversation.participantPicture
+                )
+              )
+          ).length;
+
+        const conversationsWithoutParticipantPicture =
+          conversations.length -
+          conversationsWithParticipantPicture;
+
         const failedConversations =
           [];
 
@@ -911,6 +1027,16 @@ const syncRedditChatsFromZernio =
 
             messagesSynced,
 
+            conversationsWithParticipantPicture,
+
+            conversationsWithoutParticipantPicture,
+
+            profileImageField:
+              "participantPicture",
+
+            profileImageProvider:
+              "zernio",
+
             failedConversations:
               failedConversations
                 .slice(0, 100),
@@ -949,6 +1075,13 @@ const syncRedditChatsFromZernio =
               .length,
 
           messagesSynced,
+
+          conversationsWithParticipantPicture,
+
+          conversationsWithoutParticipantPicture,
+
+          profileImageField:
+            "participantPicture",
 
           failedConversations:
             failedConversations

@@ -21,11 +21,6 @@ import {
   type DocumentData,
 } from "firebase/firestore";
 import { app, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
-import { useBanticoBilling } from "@/app/(platform)/BanticoBillingProvider";
-import BillingUpgradeModal, {
-  type CurrentBillingState,
-} from "@/app/(platform)/settings/BillingUpgradeModal";
 import {
   ChevronsUpDown,
   FolderKanban,
@@ -774,6 +769,252 @@ function persistSelectedProjectNow({
   } catch {}
 }
 
+
+type LocalScopePatch = {
+  ownerUidForReads?: string | null;
+  ownerUid?: string | null;
+  workspaceId?: string | null;
+  businessId?: string | null;
+  projectIdForReads?: string | null;
+  projectId?: string | null;
+  role?: WorkspaceRole;
+  accessScope?: AccessScope;
+  projectIds?: string[];
+};
+
+type LocalScopeState = {
+  ownerUidForReads: string;
+  workspaceId: string;
+  businessId: string;
+  projectIdForReads: string;
+  projectId: string;
+  role: WorkspaceRole;
+  accessScope: AccessScope;
+  projectIds: string[];
+  loading: boolean;
+  isReady: boolean;
+};
+
+const LOCAL_BILLING_FALLBACK = {
+  getLimit: (_key: string): BillingLimitValue => "unlimited",
+  planName: "Current",
+  planKey: "current",
+  status: "active",
+  loading: false,
+  isSubscribed: true,
+  isInternal: true,
+  cancelAtPeriodEnd: false,
+} as const;
+
+function readLocalStorageValue(keys: string[]) {
+  if (typeof window === "undefined") return "";
+
+  for (const key of keys) {
+    const value = cleanRouteId(window.localStorage.getItem(key));
+    if (value) return value;
+  }
+
+  return "";
+}
+
+function useLocalBanticoScope() {
+  const [scope, setLocalScope] = useState<LocalScopeState>({
+    ownerUidForReads: "",
+    workspaceId: "",
+    businessId: "",
+    projectIdForReads: "",
+    projectId: "",
+    role: "owner",
+    accessScope: "all_projects",
+    projectIds: [],
+    loading: true,
+    isReady: false,
+  });
+
+  useEffect(() => {
+    const auth = getAuth(app);
+
+    const hydrateScope = (firebaseUser: User | null) => {
+      const params =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search)
+          : new URLSearchParams();
+
+      const ownerUidForReads =
+        cleanRouteId(params.get("ownerUidForReads")) ||
+        cleanRouteId(params.get("ownerUid")) ||
+        readLocalStorageValue([
+          "ownerUidForReads",
+          "ownerUid",
+          "bantico:ownerUid",
+        ]) ||
+        cleanRouteId(firebaseUser?.uid);
+
+      const workspaceId =
+        cleanRouteId(params.get("workspaceId")) ||
+        readLocalStorageValue([
+          "workspaceId",
+          "selectedWorkspaceId",
+          "bantico:selectedWorkspaceId",
+          "bantico:workspaceId",
+        ]) ||
+        ownerUidForReads;
+
+      const businessId =
+        cleanRouteId(params.get("businessId")) ||
+        readLocalStorageValue(["businessId"]) ||
+        workspaceId ||
+        ownerUidForReads;
+
+      const projectId =
+        cleanRouteId(params.get("projectId")) ||
+        cleanRouteId(params.get("projectIdForReads")) ||
+        readLocalStorageValue([
+          "projectId",
+          "projectIdForReads",
+          "selectedProjectId",
+          "currentProjectId",
+          "activeProjectId",
+          "bantico:selectedProjectId",
+        ]);
+
+      const savedRole =
+        typeof window !== "undefined"
+          ? window.localStorage.getItem("bantico:role") || ""
+          : "";
+
+      const savedAccessScope =
+        typeof window !== "undefined"
+          ? window.localStorage.getItem("bantico:accessScope") || ""
+          : "";
+
+      let projectIds: string[] = [];
+
+      if (typeof window !== "undefined") {
+        try {
+          const parsed = JSON.parse(
+            window.localStorage.getItem("bantico:projectIds") || "[]"
+          );
+          projectIds = Array.isArray(parsed)
+            ? parsed.map(cleanRouteId).filter(Boolean)
+            : [];
+        } catch {
+          projectIds = [];
+        }
+      }
+
+      setLocalScope({
+        ownerUidForReads,
+        workspaceId,
+        businessId,
+        projectIdForReads: projectId,
+        projectId,
+        role: savedRole ? normalizeRole(savedRole) : "owner",
+        accessScope: savedAccessScope || "all_projects",
+        projectIds,
+        loading: false,
+        isReady: Boolean(ownerUidForReads),
+      });
+    };
+
+    hydrateScope(auth.currentUser);
+    const unsubscribe = onAuthStateChanged(auth, hydrateScope);
+
+    return () => unsubscribe();
+  }, []);
+
+  const setScope = React.useCallback(
+    (next: LocalScopePatch, _options?: unknown) => {
+      setLocalScope((current) => {
+        const ownerUidForReads =
+          cleanRouteId(next.ownerUidForReads) ||
+          cleanRouteId(next.ownerUid) ||
+          current.ownerUidForReads;
+
+        const workspaceId =
+          cleanRouteId(next.workspaceId) ||
+          current.workspaceId ||
+          ownerUidForReads;
+
+        const businessId =
+          cleanRouteId(next.businessId) ||
+          current.businessId ||
+          workspaceId ||
+          ownerUidForReads;
+
+        const projectId =
+          cleanRouteId(next.projectIdForReads) ||
+          cleanRouteId(next.projectId) ||
+          current.projectIdForReads ||
+          current.projectId;
+
+        const updated: LocalScopeState = {
+          ...current,
+          ownerUidForReads,
+          workspaceId,
+          businessId,
+          projectIdForReads: projectId,
+          projectId,
+          role: next.role || current.role,
+          accessScope: next.accessScope || current.accessScope,
+          projectIds: Array.isArray(next.projectIds)
+            ? next.projectIds.map(cleanRouteId).filter(Boolean)
+            : current.projectIds,
+          loading: false,
+          isReady: Boolean(ownerUidForReads),
+        };
+
+        if (typeof window !== "undefined") {
+          try {
+            if (ownerUidForReads) {
+              window.localStorage.setItem(
+                "ownerUidForReads",
+                ownerUidForReads
+              );
+              window.localStorage.setItem("ownerUid", ownerUidForReads);
+              window.localStorage.setItem(
+                "bantico:ownerUid",
+                ownerUidForReads
+              );
+            }
+
+            if (workspaceId) {
+              window.localStorage.setItem("workspaceId", workspaceId);
+              window.localStorage.setItem(
+                "selectedWorkspaceId",
+                workspaceId
+              );
+              window.localStorage.setItem(
+                "bantico:selectedWorkspaceId",
+                workspaceId
+              );
+            }
+
+            if (businessId) {
+              window.localStorage.setItem("businessId", businessId);
+            }
+
+            if (projectId) {
+              window.localStorage.setItem("projectId", projectId);
+              window.localStorage.setItem("projectIdForReads", projectId);
+              window.localStorage.setItem("selectedProjectId", projectId);
+              window.localStorage.setItem(
+                "bantico:selectedProjectId",
+                projectId
+              );
+            }
+          } catch {}
+        }
+
+        return updated;
+      });
+    },
+    []
+  );
+
+  return { ...scope, setScope };
+}
+
 function ProjectIcon({ project }: { project: ProjectDoc }) {
   return (
     <img
@@ -797,7 +1038,7 @@ export default function HeaderClient() {
 
 function HeaderClientWithScope({ pathname }: { pathname: string }) {
   const router = useRouter();
-  const billing = useBanticoBilling();
+  const billing = LOCAL_BILLING_FALLBACK;
 
   const {
     ownerUidForReads,
@@ -811,7 +1052,7 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
     setScope,
     loading: scopeLoading,
     isReady: scopeReady,
-  } = useBanticoScope();
+  } = useLocalBanticoScope();
 
   const p = pathname.toLowerCase();
 
@@ -824,7 +1065,6 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
-  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
 
   const [projectName, setProjectName] = useState("");
   const [projectDomain, setProjectDomain] = useState("");
@@ -1166,7 +1406,6 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
         setProfileOpen(false);
         setProjectOpen(false);
         setCreateProjectOpen(false);
-        setUpgradeModalOpen(false);
       }
     }
 
@@ -1263,63 +1502,6 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
     clientViewerLimit,
   ]);
 
-  const billingModalState = useMemo<CurrentBillingState>(() => {
-    const billingRecord = billing as unknown as Record<string, unknown>;
-
-    const planName =
-      readBillingString(billingRecord, ["planName", "name", "tierName"], "") ||
-      billing.planName ||
-      "Starter";
-
-    const planKey =
-      readBillingString(billingRecord, ["planKey", "key", "tier", "plan"], "") ||
-      String(billing.planKey || planName);
-
-    const status =
-      readBillingString(
-        billingRecord,
-        ["status", "subscriptionStatus", "state"],
-        ""
-      ) ||
-      billing.status ||
-      "active";
-
-    const billingCycle = readBillingString(
-      billingRecord,
-      ["billingCycle", "cycle", "interval"],
-      "monthly"
-    );
-
-    const monthlyUsd = readBillingNumber(billingRecord, [
-      "monthlyUsd",
-      "monthlyPrice",
-      "priceMonthly",
-      "price",
-    ]);
-
-    const yearlyMonthlyUsd = readBillingNumber(billingRecord, [
-      "yearlyMonthlyUsd",
-      "yearlyMonthlyPrice",
-      "annualMonthlyUsd",
-    ]);
-
-    return {
-      loading: Boolean(billing.loading),
-      planKey,
-      planName,
-      statusLabel: status.replace(/_/g, " "),
-      status,
-      billingCycle,
-      monthlyUsd,
-      yearlyMonthlyUsd,
-      eventsUsed: activeCampaignCount,
-      eventLimit: billingLimitToNumber(activeCampaignLimit),
-      periodLine:
-        "Bantico has no free plan. Choose a paid plan to create projects.",
-      projectLabel: "Workspace",
-      cancelAtPeriodEnd: Boolean(billing.cancelAtPeriodEnd),
-    };
-  }, [billing, activeCampaignCount, activeCampaignLimit]);
 
   const derivedProfileName =
     user?.displayName?.trim() ||
@@ -1339,25 +1521,8 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
     projectCount: projects.length,
   });
 
-  function openBillingUpgradeModal() {
-    setProfileOpen(false);
-    setProjectOpen(false);
-    setCreateProjectOpen(false);
-    setCreateProjectError("");
-
-    window.setTimeout(() => {
-      setUpgradeModalOpen(true);
-    }, 80);
-  }
-
   function openCreateProjectModal() {
     if (!canCreateProject) return;
-    if (billing.loading) return;
-
-    if (!billing.isSubscribed && !billing.isInternal) {
-      openBillingUpgradeModal();
-      return;
-    }
 
     setProjectOpen(false);
     setProfileOpen(false);
@@ -1434,16 +1599,6 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
       !canCreateProject ||
       !scopeReady
     ) {
-      return;
-    }
-
-    if (billing.loading) {
-      setCreateProjectError("Checking your plan. Try again in a moment.");
-      return;
-    }
-
-    if (!billing.isSubscribed && !billing.isInternal) {
-      openBillingUpgradeModal();
       return;
     }
 
@@ -2054,17 +2209,6 @@ function HeaderClientWithScope({ pathname }: { pathname: string }) {
         </div>
       )}
 
-      <BillingUpgradeModal
-        open={upgradeModalOpen}
-        currentBilling={billingModalState}
-        resolvedProjectId={effectiveProjectId || workspaceReadId || ""}
-        onClose={() => setUpgradeModalOpen(false)}
-        onSubscribed={() => {
-          if (typeof window !== "undefined") {
-            window.location.reload();
-          }
-        }}
-      />
     </>
   );
 }

@@ -5,77 +5,28 @@ import {
   useEffect,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import {
-  Bell,
-  BookOpen,
-  Boxes,
-  Building2,
-  CalendarDays,
-  ChevronLeft,
-  CircleHelp,
-  Clock3,
   CornerDownLeft,
   Database,
   ExternalLink,
   Link2,
-  ListFilter,
-  ListPlus,
-  MessageCircle,
-  MoreHorizontal,
   Paperclip,
   Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
-  SquareCheckBig,
-  StickyNote,
-  UserRound,
 } from "lucide-react";
 import { getAuth, onAuthStateChanged, type User } from "firebase/auth";
 
 import { app } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 const BRAND = "#7A74FF";
 
 type Tab = "recent" | "explore";
-
-type NavItem = {
-  label: string;
-  Icon: typeof Clock3;
-  badge?: string;
-};
-
-const PRIMARY_NAV: NavItem[] = [
-  { label: "Up next", Icon: Clock3 },
-  { label: "Notifications", Icon: Bell, badge: "1" },
-  { label: "Knowledge", Icon: BookOpen },
-  { label: "Skills", Icon: Boxes },
-];
-
-const CHAT_ITEMS = [
-  "I have a new ICP they are fre...",
-  "Give me people who would ...",
-  "find me potential customers",
-  "Add knowledge",
-  "Add knowledge",
-];
-
-const RECORD_ITEMS: NavItem[] = [
-  { label: "Accounts", Icon: Building2 },
-  { label: "Opportunities", Icon: Link2 },
-  { label: "Contacts", Icon: UserRound },
-];
-
-const RESOURCE_ITEMS: NavItem[] = [
-  { label: "Tasks", Icon: SquareCheckBig },
-  { label: "Meetings", Icon: CalendarDays },
-  { label: "Notes", Icon: StickyNote },
-];
 
 function cleanId(value: unknown): string {
   if (Array.isArray(value)) return cleanId(value[0]);
@@ -99,30 +50,158 @@ function cleanId(value: unknown): string {
   }
 }
 
-function getDisplayName(user: User) {
-  const displayName = user.displayName?.trim();
-  if (displayName) return displayName;
 
-  const emailName = user.email?.split("@")[0]?.trim();
-  if (!emailName) return "Bantico User";
+type ResolvedDashboardScope = {
+  ownerUidForReads: string;
+  workspaceId: string;
+  businessId: string;
+  projectId: string;
+};
 
-  return emailName
-    .replace(/[._-]+/g, " ")
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
+const EMPTY_DASHBOARD_SCOPE: ResolvedDashboardScope = {
+  ownerUidForReads: "",
+  workspaceId: "",
+  businessId: "",
+  projectId: "",
+};
 
-function getInitials(user: User) {
-  const name = getDisplayName(user);
-  const parts = name.split(/\s+/).filter(Boolean);
+const DASHBOARD_SCOPE_CHANGE_EVENTS = [
+  "bantico:project-changed",
+  "bantico:selected-project-change",
+  "bantico:selectedProjectChanged",
+  "bantico:workspace-changed",
+  "bantico:selected-workspace-change",
+  "bantico:selectedWorkspaceChanged",
+];
 
-  if (parts.length >= 2) {
-    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+function getFirstSearchValue(keys: string[]) {
+  if (typeof window === "undefined") return "";
+
+  const params = new URLSearchParams(window.location.search);
+
+  for (const key of keys) {
+    const value = cleanId(params.get(key));
+    if (value) return value;
   }
 
-  return name.slice(0, 2).toUpperCase() || "BA";
+  return "";
+}
+
+function getFirstStoredValue(keys: string[]) {
+  if (typeof window === "undefined") return "";
+
+  for (const key of keys) {
+    try {
+      const value = cleanId(window.localStorage.getItem(key));
+      if (value) return value;
+    } catch {
+      return "";
+    }
+  }
+
+  return "";
+}
+
+function resolveDashboardScope(userUid: string): ResolvedDashboardScope {
+  const ownerFromUrl = getFirstSearchValue([
+    "ownerUidForReads",
+    "ownerUid",
+    "businessId",
+    "business_id",
+    "workspaceId",
+    "workspace",
+    "workspace_id",
+    "bid",
+    "wid",
+  ]);
+
+  const workspaceFromUrl = getFirstSearchValue([
+    "workspaceId",
+    "workspace",
+    "workspace_id",
+    "businessId",
+    "ownerUidForReads",
+    "ownerUid",
+    "wid",
+  ]);
+
+  const businessFromUrl = getFirstSearchValue([
+    "businessId",
+    "business_id",
+    "ownerUidForReads",
+    "ownerUid",
+    "workspaceId",
+    "bid",
+  ]);
+
+  const ownerFromStorage = getFirstStoredValue([
+    "ownerUidForReads",
+    "ownerUid",
+    "businessId",
+    "workspaceId",
+    "selectedWorkspaceId",
+    "bantico:selectedWorkspaceId",
+    "bantico:workspaceId",
+    "bantico:ownerUid",
+  ]);
+
+  const ownerUidForReads =
+    ownerFromUrl || ownerFromStorage || cleanId(userUid);
+
+  const workspaceId =
+    workspaceFromUrl ||
+    getFirstStoredValue([
+      "workspaceId",
+      "selectedWorkspaceId",
+      "bantico:selectedWorkspaceId",
+      "bantico:workspaceId",
+      "businessId",
+      "ownerUidForReads",
+      "ownerUid",
+    ]) ||
+    ownerUidForReads;
+
+  const businessId =
+    businessFromUrl ||
+    getFirstStoredValue([
+      "businessId",
+      "ownerUidForReads",
+      "ownerUid",
+      "workspaceId",
+    ]) ||
+    workspaceId ||
+    ownerUidForReads;
+
+  const projectId =
+    getFirstSearchValue([
+      "projectIdForReads",
+      "projectId",
+      "selectedProjectId",
+      "currentProjectId",
+      "activeProjectId",
+      "project",
+      "project_id",
+      "pid",
+    ]) ||
+    getFirstStoredValue([
+      ...(ownerUidForReads
+        ? [`bantico:${ownerUidForReads}:selectedProjectId`]
+        : []),
+      ...(workspaceId ? [`bantico:${workspaceId}:selectedProjectId`] : []),
+      "bantico:selectedProjectId",
+      "projectIdForReads",
+      "selectedProjectId",
+      "currentProjectId",
+      "activeProjectId",
+      "projectId",
+    ]);
+
+  return {
+    ownerUidForReads,
+    workspaceId,
+    businessId,
+    projectId,
+  };
 }
 
 function DashboardScopeLoader() {
@@ -132,52 +211,6 @@ function DashboardScopeLoader() {
     </div>
   );
 }
-
-function SidebarRow({
-  item,
-  collapsed,
-}: {
-  item: NavItem;
-  collapsed: boolean;
-}) {
-  const { Icon, label, badge } = item;
-
-  return (
-    <button
-      type="button"
-      title={collapsed ? label : undefined}
-      className={`group flex h-[29px] w-full items-center rounded-[6px] text-[13px] font-[425] text-[#3d3d3b] transition hover:bg-black/[0.045] ${
-        collapsed ? "justify-center px-0" : "px-[9px]"
-      }`}
-    >
-      <Icon className="h-[16px] w-[16px] shrink-0 text-[#4b4b48]" strokeWidth={1.75} />
-
-      {!collapsed ? (
-        <>
-          <span className="ml-[9px] min-w-0 flex-1 truncate text-left">{label}</span>
-          {badge ? (
-            <span className="ml-2 flex h-[19px] min-w-[19px] items-center justify-center rounded-[5px] bg-[#e8f1ff] px-1 text-[10px] font-medium text-[#5394e5]">
-              {badge}
-            </span>
-          ) : null}
-        </>
-      ) : null}
-    </button>
-  );
-}
-
-function SectionLabel({ children }: { children: ReactNode }) {
-  return (
-    <div className="mb-[4px] mt-[19px] px-[9px] text-[11px] font-[425] text-[#777774]">
-      {children}
-    </div>
-  );
-}
-
-
-
-
-
 
 function MobileHeader({ onNewChat }: { onNewChat: () => void }) {
   return (
@@ -347,7 +380,9 @@ function ChatComposer({
         <textarea
           ref={textareaRef}
           value={value}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event: ChangeEvent<HTMLTextAreaElement>) =>
+            onChange(event.target.value)
+          }
           onKeyDown={handleKeyDown}
           rows={1}
           placeholder="Ask Bantico"
@@ -418,7 +453,6 @@ function BanticoAgentHome({
   businessId: string;
   projectId: string;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
   const [tab, setTab] = useState<Tab>("recent");
   const [message, setMessage] = useState("");
 
@@ -473,44 +507,24 @@ function BanticoAgentHome({
 }
 
 function DashboardClientContent() {
-  const banticoScope = useBanticoScope();
-
-  const {
-    ownerUidForReads: scopeOwnerUidForReads,
-    ownerUid: scopeOwnerUid,
-    workspaceId: scopeWorkspaceId,
-    businessId: scopeBusinessId,
-    projectIdForReads: scopeProjectIdForReads,
-    projectId: scopeProjectId,
-    loading: scopeLoading,
-    isReady: scopeReady,
-  } = banticoScope;
-
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [resolvedScope, setResolvedScope] = useState<ResolvedDashboardScope>(
+    EMPTY_DASHBOARD_SCOPE,
+  );
   const lastReadableScopeRef = useRef("");
 
-  const ownerUidForReads =
-    cleanId(scopeOwnerUidForReads) ||
-    cleanId(scopeOwnerUid) ||
-    cleanId(scopeBusinessId) ||
-    cleanId(scopeWorkspaceId);
-
-  const currentWorkspaceId =
-    cleanId(scopeWorkspaceId) || cleanId(scopeBusinessId) || ownerUidForReads;
-
-  const businessId =
-    cleanId(scopeBusinessId) || currentWorkspaceId || ownerUidForReads;
-
-  const currentProjectId =
-    cleanId(scopeProjectIdForReads) || cleanId(scopeProjectId);
+  const ownerUidForReads = resolvedScope.ownerUidForReads;
+  const currentWorkspaceId = resolvedScope.workspaceId;
+  const businessId = resolvedScope.businessId;
+  const currentProjectId = resolvedScope.projectId;
 
   const readableScopeKey = `${ownerUidForReads || "no-owner"}:${
     currentProjectId || "no-project"
   }`;
 
   const hasReadableScope = Boolean(
-    user && scopeReady && ownerUidForReads && currentProjectId,
+    user && ownerUidForReads && currentProjectId,
   );
 
   const hasEverHadReadableScope = Boolean(lastReadableScopeRef.current);
@@ -527,16 +541,48 @@ function DashboardClientContent() {
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
+
+    if (!user) {
+      setResolvedScope(EMPTY_DASHBOARD_SCOPE);
+      return;
+    }
+
+    const authenticatedUserUid = user.uid;
+
+    function refreshScope() {
+      setResolvedScope(resolveDashboardScope(authenticatedUserUid));
+    }
+
+    refreshScope();
+
+    window.addEventListener("storage", refreshScope);
+    window.addEventListener("focus", refreshScope);
+    window.addEventListener("popstate", refreshScope);
+
+    for (const eventName of DASHBOARD_SCOPE_CHANGE_EVENTS) {
+      window.addEventListener(eventName, refreshScope);
+    }
+
+    return () => {
+      window.removeEventListener("storage", refreshScope);
+      window.removeEventListener("focus", refreshScope);
+      window.removeEventListener("popstate", refreshScope);
+
+      for (const eventName of DASHBOARD_SCOPE_CHANGE_EVENTS) {
+        window.removeEventListener(eventName, refreshScope);
+      }
+    };
+  }, [authReady, user]);
+
+  useEffect(() => {
     if (!hasReadableScope) return;
     lastReadableScopeRef.current = readableScopeKey;
   }, [hasReadableScope, readableScopeKey]);
 
   const shouldShowInitialLoader =
     !hasEverHadReadableScope &&
-    (!authReady ||
-      scopeLoading ||
-      !scopeReady ||
-      (Boolean(user) && !hasReadableScope));
+    (!authReady || (Boolean(user) && !hasReadableScope));
 
   if (shouldShowInitialLoader) return <DashboardScopeLoader />;
   if (!user && authReady) return <DashboardScopeLoader />;

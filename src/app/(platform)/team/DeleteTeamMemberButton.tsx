@@ -7,21 +7,9 @@ import { onAuthStateChanged, type User } from "firebase/auth";
 import { deleteDoc, doc, writeBatch } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 type TeamStatus = "pending" | "active";
 type TeamRole = "owner" | "admin" | "member" | "client" | string;
-
-type BanticoScopeLike =
-  | {
-      ownerUidForReads?: string | null;
-      ownerUid?: string | null;
-      businessId?: string | null;
-      workspaceId?: string | null;
-      role?: TeamRole | null;
-    }
-  | null
-  | undefined;
 
 type DeleteTeamMemberButtonProps = {
   ownerUidForReads?: string | null;
@@ -377,8 +365,6 @@ export default function DeleteTeamMemberButton({
   className,
   onDeleted,
 }: DeleteTeamMemberButtonProps) {
-  const scope = useBanticoScope() as BanticoScopeLike;
-
   const [open, setOpen] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -390,25 +376,19 @@ export default function DeleteTeamMemberButton({
     });
   }, []);
 
+  const resolvedCurrentUserUid = cleanId(currentUserUid) || cleanId(user?.uid);
   const resolvedOwnerUidForReads =
-    cleanId(ownerUidForReads) ||
-    cleanId(scope?.ownerUidForReads) ||
-    cleanId(scope?.ownerUid) ||
-    cleanId(scope?.businessId) ||
-    cleanId(scope?.workspaceId) ||
-    cleanId(user?.uid);
-
+    cleanId(ownerUidForReads) || resolvedCurrentUserUid;
   const resolvedWorkspaceId =
-    cleanId(workspaceIdForReads) ||
-    cleanId(scope?.workspaceId) ||
-    cleanId(scope?.businessId) ||
-    resolvedOwnerUidForReads;
+    cleanId(workspaceIdForReads) || resolvedOwnerUidForReads;
 
   const resolvedMemberDocId = cleanId(memberDocId);
   const resolvedMemberUid = cleanId(memberUid) || resolvedMemberDocId;
-  const resolvedCurrentUserUid = cleanId(currentUserUid) || cleanId(user?.uid);
 
-  const viewerRole = normalizeRole(currentRole || scope?.role || "client");
+  const viewerRole = normalizeRole(
+    currentRole ||
+      (resolvedCurrentUserUid === resolvedOwnerUidForReads ? "owner" : "client")
+  );
   const targetRole = normalizeRole(memberRole || "member");
 
   const targetIsOwner =

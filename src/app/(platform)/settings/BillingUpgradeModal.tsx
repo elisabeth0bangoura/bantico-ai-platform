@@ -15,7 +15,6 @@ import {
 } from "@stripe/react-stripe-js";
 
 import { auth } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import { CountingNumber } from "@/components/animate-ui/primitives/texts/counting-number";
 
 const stripePromise = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
@@ -53,67 +52,6 @@ type PlanOption = {
   name: string;
   price: number | null;
 };
-
-type BanticoScopeLike =
-  | {
-      ownerUidForReads?: string | null;
-      ownerUid?: string | null;
-      businessId?: string | null;
-      workspaceId?: string | null;
-      selectedWorkspaceId?: string | null;
-      currentWorkspaceId?: string | null;
-      activeWorkspaceId?: string | null;
-      ownerBusinessId?: string | null;
-      activeBusinessId?: string | null;
-      selectedBusinessId?: string | null;
-      panelUserId?: string | null;
-      userId?: string | null;
-      uid?: string | null;
-
-      business?: { id?: string | null; businessId?: string | null } | null;
-      workspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      selectedWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      currentWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      activeWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-
-      projectIdForReads?: string | null;
-      panelProjectId?: string | null;
-      selectedProjectId?: string | null;
-      currentProjectId?: string | null;
-      activeProjectId?: string | null;
-      projectId?: string | null;
-
-      selectedProject?: { id?: string | null; projectId?: string | null } | null;
-      currentProject?: { id?: string | null; projectId?: string | null } | null;
-      activeProject?: { id?: string | null; projectId?: string | null } | null;
-      project?: { id?: string | null; projectId?: string | null } | null;
-    }
-  | null
-  | undefined;
 
 
   
@@ -286,71 +224,6 @@ function getSuggestedUpgradeIndex(params: {
   return Math.min(currentIndex + 1, Math.max(totalPlans - 1, 0));
 }
 
-function getOwnerUidForReadsFromScope(scope: BanticoScopeLike) {
-  return cleanString(
-    scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.businessId ||
-      scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.ownerBusinessId ||
-      scope?.activeBusinessId ||
-      scope?.selectedBusinessId ||
-      scope?.workspace?.ownerUidForReads ||
-      scope?.selectedWorkspace?.ownerUidForReads ||
-      scope?.currentWorkspace?.ownerUidForReads ||
-      scope?.activeWorkspace?.ownerUidForReads ||
-      scope?.workspace?.businessId ||
-      scope?.selectedWorkspace?.businessId ||
-      scope?.currentWorkspace?.businessId ||
-      scope?.activeWorkspace?.businessId ||
-      scope?.business?.businessId ||
-      scope?.business?.id ||
-      scope?.workspace?.id ||
-      scope?.panelUserId ||
-      scope?.userId ||
-      scope?.uid ||
-      ""
-  );
-}
-
-function getWorkspaceIdFromScope(scope: BanticoScopeLike) {
-  return cleanString(
-    scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.workspace?.id ||
-      scope?.selectedWorkspace?.id ||
-      scope?.currentWorkspace?.id ||
-      scope?.activeWorkspace?.id ||
-      scope?.businessId ||
-      scope?.ownerUidForReads ||
-      ""
-  );
-}
-
-function getProjectIdFromScope(scope: BanticoScopeLike) {
-  return cleanProjectId(
-    scope?.projectIdForReads ||
-      scope?.panelProjectId ||
-      scope?.selectedProjectId ||
-      scope?.currentProjectId ||
-      scope?.activeProjectId ||
-      scope?.projectId ||
-      scope?.selectedProject?.id ||
-      scope?.selectedProject?.projectId ||
-      scope?.currentProject?.id ||
-      scope?.currentProject?.projectId ||
-      scope?.activeProject?.id ||
-      scope?.activeProject?.projectId ||
-      scope?.project?.id ||
-      scope?.project?.projectId ||
-      ""
-  );
-}
 
 function getProjectIdFromUrl() {
   if (typeof window === "undefined") return "";
@@ -711,8 +584,6 @@ export default function BillingUpgradeModal({
   onClose,
   onSubscribed,
 }: BillingUpgradeModalProps) {
-  const banticoScope = useBanticoScope() as BanticoScopeLike;
-
   const [billingCycle, setBillingCycle] = useState<BillingCycle>("monthly");
   const [selectedPlanIndex, setSelectedPlanIndex] = useState(0);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
@@ -723,28 +594,22 @@ export default function BillingUpgradeModal({
   const ownerUidForReads = useMemo(() => {
     return (
       cleanString(resolvedOwnerUidForReads) ||
-      getOwnerUidForReadsFromScope(banticoScope) ||
       getOwnerUidForReadsFromUrl() ||
       cleanString(auth.currentUser?.uid)
     );
-  }, [banticoScope, resolvedOwnerUidForReads]);
+  }, [resolvedOwnerUidForReads]);
 
   const workspaceId = useMemo(() => {
-    return (
-      getWorkspaceIdFromScope(banticoScope) ||
-      getWorkspaceIdFromUrl() ||
-      ownerUidForReads
-    );
-  }, [banticoScope, ownerUidForReads]);
+    return getWorkspaceIdFromUrl() || ownerUidForReads;
+  }, [ownerUidForReads]);
 
   const effectiveProjectId = useMemo(() => {
     return (
       cleanProjectId(resolvedProjectId) ||
-      getProjectIdFromScope(banticoScope) ||
       getProjectIdFromUrl() ||
       getStoredProjectId(ownerUidForReads)
     );
-  }, [banticoScope, ownerUidForReads, resolvedProjectId]);
+  }, [ownerUidForReads, resolvedProjectId]);
 
   const plans = PLAN_OPTIONS[billingCycle] ?? PLAN_OPTIONS.monthly;
   const totalSteps = Math.max(plans.length, 1);

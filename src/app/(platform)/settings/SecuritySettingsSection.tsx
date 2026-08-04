@@ -20,7 +20,6 @@ import {
 import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 type SecuritySettingsSectionProps = {
   selectedProjectId?: string;
@@ -44,73 +43,6 @@ type ProjectRow = {
   status?: string;
 };
 
-type BanticoScopeLike =
-  | {
-      ownerUidForReads?: string | null;
-      ownerUid?: string | null;
-      businessId?: string | null;
-      workspaceId?: string | null;
-      selectedWorkspaceId?: string | null;
-      currentWorkspaceId?: string | null;
-      activeWorkspaceId?: string | null;
-      ownerBusinessId?: string | null;
-      activeBusinessId?: string | null;
-      selectedBusinessId?: string | null;
-      panelUserId?: string | null;
-      userId?: string | null;
-      uid?: string | null;
-
-      business?: { id?: string | null; businessId?: string | null } | null;
-      workspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      selectedWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      currentWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      activeWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-
-      projectIdForReads?: string | null;
-      panelProjectId?: string | null;
-      selectedProjectId?: string | null;
-      currentProjectId?: string | null;
-      activeProjectId?: string | null;
-      projectId?: string | null;
-
-      selectedProject?: { id?: string | null; projectId?: string | null } | null;
-      currentProject?: { id?: string | null; projectId?: string | null } | null;
-      activeProject?: { id?: string | null; projectId?: string | null } | null;
-      project?: { id?: string | null; projectId?: string | null } | null;
-
-      setPanelUserId?: (value: string) => void;
-      setPanelProjectId?: (value: string) => void;
-      setProjectId?: (value: string) => void;
-      setSelectedProjectId?: (value: string) => void;
-      setCurrentProjectId?: (value: string) => void;
-      setActiveProjectId?: (value: string) => void;
-    }
-  | null
-  | undefined;
 
 const PROJECT_STORAGE_KEYS = [
   "bantico:selectedProjectId",
@@ -177,72 +109,6 @@ function readSearchParam(
   }
 
   return "";
-}
-
-function getOwnerUidForReadsFromScope(scope: BanticoScopeLike) {
-  return cleanString(
-    scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.businessId ||
-      scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.ownerBusinessId ||
-      scope?.activeBusinessId ||
-      scope?.selectedBusinessId ||
-      scope?.workspace?.ownerUidForReads ||
-      scope?.selectedWorkspace?.ownerUidForReads ||
-      scope?.currentWorkspace?.ownerUidForReads ||
-      scope?.activeWorkspace?.ownerUidForReads ||
-      scope?.workspace?.businessId ||
-      scope?.selectedWorkspace?.businessId ||
-      scope?.currentWorkspace?.businessId ||
-      scope?.activeWorkspace?.businessId ||
-      scope?.business?.businessId ||
-      scope?.business?.id ||
-      scope?.workspace?.id ||
-      scope?.panelUserId ||
-      scope?.userId ||
-      scope?.uid ||
-      ""
-  );
-}
-
-function getWorkspaceIdFromScope(scope: BanticoScopeLike) {
-  return cleanString(
-    scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.workspace?.id ||
-      scope?.selectedWorkspace?.id ||
-      scope?.currentWorkspace?.id ||
-      scope?.activeWorkspace?.id ||
-      scope?.businessId ||
-      scope?.ownerUidForReads ||
-      ""
-  );
-}
-
-function getProjectIdFromScope(scope: BanticoScopeLike) {
-  return cleanProjectId(
-    scope?.projectIdForReads ||
-      scope?.panelProjectId ||
-      scope?.selectedProjectId ||
-      scope?.currentProjectId ||
-      scope?.activeProjectId ||
-      scope?.projectId ||
-      scope?.selectedProject?.id ||
-      scope?.selectedProject?.projectId ||
-      scope?.currentProject?.id ||
-      scope?.currentProject?.projectId ||
-      scope?.activeProject?.id ||
-      scope?.activeProject?.projectId ||
-      scope?.project?.id ||
-      scope?.project?.projectId ||
-      ""
-  );
 }
 
 function getStoredProjectId(ownerUidForReads?: string | null) {
@@ -343,7 +209,6 @@ function resolveOwnerUidFromInputs(params: {
   workspaceId?: string | null;
   searchParams: ReturnType<typeof useSearchParams>;
   routeParams: Record<string, string | string[] | undefined>;
-  scope: BanticoScopeLike;
   currentUser: User | null;
 }) {
   const {
@@ -352,7 +217,6 @@ function resolveOwnerUidFromInputs(params: {
     workspaceId,
     searchParams,
     routeParams,
-    scope,
     currentUser,
   } = params;
 
@@ -379,7 +243,6 @@ function resolveOwnerUidFromInputs(params: {
     routeParamToString(routeParams.business) ||
     routeParamToString(routeParams.workspaceId) ||
     routeParamToString(routeParams.workspace) ||
-    getOwnerUidForReadsFromScope(scope) ||
     cleanString(currentUser?.uid) ||
     ""
   );
@@ -391,9 +254,8 @@ function resolveWorkspaceIdFromInputs(params: {
   ownerUidForReads: string;
   searchParams: ReturnType<typeof useSearchParams>;
   routeParams: Record<string, string | string[] | undefined>;
-  scope: BanticoScopeLike;
 }) {
-  const { workspaceId, businessId, ownerUidForReads, searchParams, routeParams, scope } =
+  const { workspaceId, businessId, ownerUidForReads, searchParams, routeParams } =
     params;
 
   return (
@@ -407,7 +269,6 @@ function resolveWorkspaceIdFromInputs(params: {
     ]) ||
     routeParamToString(routeParams.workspaceId) ||
     routeParamToString(routeParams.workspace) ||
-    getWorkspaceIdFromScope(scope) ||
     ownerUidForReads
   );
 }
@@ -416,11 +277,9 @@ function resolveProjectIdFromInputs(params: {
   selectedProjectId?: string;
   searchParams: ReturnType<typeof useSearchParams>;
   routeParams: Record<string, string | string[] | undefined>;
-  scope: BanticoScopeLike;
   ownerUidForReads: string;
 }) {
-  const { selectedProjectId, searchParams, routeParams, scope, ownerUidForReads } =
-    params;
+  const { selectedProjectId, searchParams, routeParams, ownerUidForReads } = params;
 
   return (
     cleanProjectId(selectedProjectId) ||
@@ -440,7 +299,6 @@ function resolveProjectIdFromInputs(params: {
     cleanProjectId(routeParamToString(routeParams.project)) ||
     cleanProjectId(routeParamToString(routeParams.pid)) ||
     cleanProjectId(routeParamToString(routeParams.id)) ||
-    getProjectIdFromScope(scope) ||
     getStoredProjectId(ownerUidForReads) ||
     ""
   );
@@ -610,8 +468,6 @@ export default function SecuritySettingsSection({
 }: SecuritySettingsSectionProps) {
   const searchParams = useSearchParams();
   const routeParams = useParams() as Record<string, string | string[] | undefined>;
-  const banticoScope = useBanticoScope() as BanticoScopeLike;
-
   const [user, setUser] = useState<User | null>(auth.currentUser ?? null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -622,7 +478,6 @@ export default function SecuritySettingsSection({
       workspaceId: workspaceIdProp,
       searchParams,
       routeParams,
-      scope: banticoScope,
       currentUser: user,
     });
   }, [
@@ -631,7 +486,6 @@ export default function SecuritySettingsSection({
     workspaceIdProp,
     searchParams,
     routeParams,
-    banticoScope,
     user,
   ]);
 
@@ -642,7 +496,6 @@ export default function SecuritySettingsSection({
       ownerUidForReads,
       searchParams,
       routeParams,
-      scope: banticoScope,
     });
   }, [
     workspaceIdProp,
@@ -650,7 +503,6 @@ export default function SecuritySettingsSection({
     ownerUidForReads,
     searchParams,
     routeParams,
-    banticoScope,
   ]);
 
   const preferredProjectId = useMemo(() => {
@@ -658,10 +510,9 @@ export default function SecuritySettingsSection({
       selectedProjectId,
       searchParams,
       routeParams,
-      scope: banticoScope,
       ownerUidForReads,
     });
-  }, [selectedProjectId, searchParams, routeParams, banticoScope, ownerUidForReads]);
+  }, [selectedProjectId, searchParams, routeParams, ownerUidForReads]);
 
   const [projectSelectionReady, setProjectSelectionReady] = useState(false);
   const [tokenReady, setTokenReady] = useState(false);
@@ -725,13 +576,6 @@ export default function SecuritySettingsSection({
           setResolvedProjectId(projectId);
           setProjectSelectionReady(true);
 
-          banticoScope?.setPanelUserId?.(readOwnerUid);
-          banticoScope?.setPanelProjectId?.(projectId);
-          banticoScope?.setProjectId?.(projectId);
-          banticoScope?.setSelectedProjectId?.(projectId);
-          banticoScope?.setCurrentProjectId?.(projectId);
-          banticoScope?.setActiveProjectId?.(projectId);
-
           return;
         }
 
@@ -739,13 +583,6 @@ export default function SecuritySettingsSection({
           persistSelectedProject(preferredProjectId, readOwnerUid);
           setResolvedProjectId(preferredProjectId);
           setProjectSelectionReady(true);
-
-          banticoScope?.setPanelUserId?.(readOwnerUid);
-          banticoScope?.setPanelProjectId?.(preferredProjectId);
-          banticoScope?.setProjectId?.(preferredProjectId);
-          banticoScope?.setSelectedProjectId?.(preferredProjectId);
-          banticoScope?.setCurrentProjectId?.(preferredProjectId);
-          banticoScope?.setActiveProjectId?.(preferredProjectId);
 
           return;
         }
@@ -769,13 +606,6 @@ export default function SecuritySettingsSection({
           setResolvedProjectId(projectId);
           setProjectSelectionReady(true);
 
-          banticoScope?.setPanelUserId?.(readOwnerUid);
-          banticoScope?.setPanelProjectId?.(projectId);
-          banticoScope?.setProjectId?.(projectId);
-          banticoScope?.setSelectedProjectId?.(projectId);
-          banticoScope?.setCurrentProjectId?.(projectId);
-          banticoScope?.setActiveProjectId?.(projectId);
-
           return;
         }
 
@@ -786,13 +616,6 @@ export default function SecuritySettingsSection({
           storeSelectedProject(onlyProject, readOwnerUid);
           setResolvedProjectId(projectId);
           setProjectSelectionReady(true);
-
-          banticoScope?.setPanelUserId?.(readOwnerUid);
-          banticoScope?.setPanelProjectId?.(projectId);
-          banticoScope?.setProjectId?.(projectId);
-          banticoScope?.setSelectedProjectId?.(projectId);
-          banticoScope?.setCurrentProjectId?.(projectId);
-          banticoScope?.setActiveProjectId?.(projectId);
 
           return;
         }
@@ -824,7 +647,6 @@ export default function SecuritySettingsSection({
     user?.uid,
     ownerUidForReads,
     preferredProjectId,
-    banticoScope,
   ]);
 
   useEffect(() => {

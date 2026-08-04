@@ -28,7 +28,6 @@ import {
 } from "firebase/firestore";
 
 import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 export type CampaignAudienceType = "targeted";
 
@@ -1735,44 +1734,26 @@ export default function CreateCampaignModal({
   onClose,
   onCreated,
 }: CreateCampaignModalProps) {
-  const scope = useBanticoScope();
-
   const ownerUidForReads = useMemo(
-    () => normalizeWorkspaceId(scope.ownerUidForReads || ownerUidForReadsProp),
-    [scope.ownerUidForReads, ownerUidForReadsProp]
+    () => normalizeWorkspaceId(ownerUidForReadsProp),
+    [ownerUidForReadsProp]
   );
 
   const workspaceIdForReads = useMemo(
-    () =>
-      normalizeWorkspaceId(
-        scope.workspaceId ||
-          scope.businessId ||
-          workspaceIdForReadsProp ||
-          ownerUidForReads
-      ),
-    [
-      scope.workspaceId,
-      scope.businessId,
-      workspaceIdForReadsProp,
-      ownerUidForReads,
-    ]
+    () => normalizeWorkspaceId(workspaceIdForReadsProp || ownerUidForReads),
+    [workspaceIdForReadsProp, ownerUidForReads]
   );
 
   const currentProjectId = useMemo(
-    () =>
-      normalizeProjectId(
-        scope.projectIdForReads || scope.projectId || currentProjectIdProp
-      ),
-    [scope.projectIdForReads, scope.projectId, currentProjectIdProp]
+    () => normalizeProjectId(currentProjectIdProp),
+    [currentProjectIdProp]
   );
 
-  const role = String(scope.role || scope.workspaceRole || roleProp || "");
-  const accessScope = String(scope.accessScope || accessScopeProp || "");
+  const role = String(roleProp || "");
+  const accessScope = String(accessScopeProp || "");
 
   const projectReady = Boolean(
-    ownerUidForReads &&
-      currentProjectId &&
-      (!scope.loading || Boolean(projectReadyProp))
+    projectReadyProp && ownerUidForReads && currentProjectId
   );
 
   const bodyContentRef = useRef<HTMLDivElement | null>(null);

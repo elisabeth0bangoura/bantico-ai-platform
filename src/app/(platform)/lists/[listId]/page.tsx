@@ -42,8 +42,9 @@ import {
   X,
 } from "lucide-react";
 
-import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
+import { onAuthStateChanged, type User } from "firebase/auth";
+
+import { auth, db } from "@/lib/firebaseClient";
 
 type ListViewKind = "table" | "kanban";
 
@@ -144,6 +145,19 @@ function cleanId(value: unknown): string {
   } catch {
     return result;
   }
+}
+
+function getStoredId(keys: string[]) {
+  if (typeof window === "undefined") return "";
+
+  for (const key of keys) {
+    try {
+      const value = cleanId(window.localStorage.getItem(key));
+      if (value) return value;
+    } catch {}
+  }
+
+  return "";
 }
 
 function slugify(value: string) {
@@ -1351,33 +1365,53 @@ function KanbanView({
 export default function Page() {
   const params = useParams<{ listId: string | string[] }>();
   const searchParams = useSearchParams();
-  const scope = useBanticoScope() as any;
+
+  const [currentUser, setCurrentUser] = useState<User | null>(
+    auth.currentUser ?? null,
+  );
+  const [authReady, setAuthReady] = useState(false);
 
   const listId = cleanId(params?.listId);
   const workspaceId = cleanId(
     searchParams.get("workspaceId") ||
-      scope?.workspaceId ||
-      scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.authUid ||
-      scope?.uid,
+      searchParams.get("workspace") ||
+      searchParams.get("businessId") ||
+      getStoredId([
+        "bantico:selectedWorkspaceId",
+        "bantico:workspaceId",
+        "workspaceId",
+        "businessId",
+        "ownerUidForReads",
+      ]) ||
+      currentUser?.uid,
   );
 
   const ownerUidForReads = cleanId(
     searchParams.get("ownerUidForReads") ||
       searchParams.get("ownerUid") ||
       searchParams.get("businessId") ||
-      scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.businessId ||
-      workspaceId,
+      getStoredId([
+        "bantico:ownerUidForReads",
+        "ownerUidForReads",
+        "ownerUid",
+        "businessId",
+      ]) ||
+      workspaceId ||
+      currentUser?.uid,
   );
 
   const projectId = cleanId(
     searchParams.get("projectIdForReads") ||
       searchParams.get("projectId") ||
-      scope?.projectIdForReads ||
-      scope?.projectId,
+      searchParams.get("project") ||
+      getStoredId([
+        "bantico:selectedProjectId",
+        "projectIdForReads",
+        "selectedProjectId",
+        "currentProjectId",
+        "activeProjectId",
+        "projectId",
+      ]),
   );
 
   const [list, setList] = useState<ListDocument | null>(null);
@@ -1396,6 +1430,15 @@ export default function Page() {
   const [addingRecord, setAddingRecord] = useState(false);
   const [targetStage, setTargetStage] = useState<string | undefined>(undefined);
   const viewMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user ?? null);
+      setAuthReady(true);
+    });
+
+    return () => unsubscribe();
+  }, []);
 
   useEffect(() => {
     function handlePointerDown(event: MouseEvent) {
@@ -1425,6 +1468,11 @@ export default function Page() {
   }, [addingRecord]);
 
   useEffect(() => {
+    if (!authReady) {
+      setLoading(true);
+      return;
+    }
+
     if (!workspaceId || !listId) {
       setLoading(false);
       setLoadError("Bantico could not resolve this workspace or list.");
@@ -1474,7 +1522,7 @@ export default function Page() {
       unsubscribeList();
       unsubscribeRecords();
     };
-  }, [workspaceId, listId]);
+  }, [authReady, workspaceId, listId]);
 
 
   useEffect(() => {

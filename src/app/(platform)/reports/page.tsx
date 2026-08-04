@@ -29,9 +29,9 @@ import {
   X,
 } from "lucide-react";
 import { collection, onSnapshot } from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
 
-import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
+import { auth, db } from "@/lib/firebaseClient";
 
 type Dashboard = {
   id: string;
@@ -497,7 +497,7 @@ function prettyNameFromId(value: string) {
 }
 
 export default function ReportsPage() {
-  const scope = useBanticoScope() as any;
+  const [authUid, setAuthUid] = useState(auth.currentUser?.uid ?? "");
 
   const [dashboards, setDashboards] = useState(INITIAL_DASHBOARDS);
   const [availableLists, setAvailableLists] = useState<SavedListSource[]>([]);
@@ -526,13 +526,13 @@ export default function ReportsPage() {
   const [dataSourceQuery, setDataSourceQuery] = useState("");
   const reportTypeMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const listsWorkspaceId = cleanId(
-    scope?.workspaceId ||
-      scope?.authUid ||
-      scope?.uid ||
-      scope?.ownerUidForReads ||
-      scope?.ownerUid,
-  );
+  useEffect(() => {
+    return onAuthStateChanged(auth, (currentUser) => {
+      setAuthUid(currentUser?.uid ?? "");
+    });
+  }, []);
+
+  const listsWorkspaceId = cleanId(authUid);
 
   useEffect(() => {
     if (!listsWorkspaceId) {

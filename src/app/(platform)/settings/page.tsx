@@ -23,7 +23,6 @@ import SecuritySettingsSection from "./SecuritySettingsSection";
 import BillingPage from "./billing";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 import ApiSettingsSection from "./ApiSettingsSection";
 
 type ProjectRow = {
@@ -49,66 +48,6 @@ type ProjectRow = {
   updatedAt?: unknown;
 };
 
-type BanticoScopeLike =
-  | {
-      ownerUidForReads?: string | null;
-      ownerUid?: string | null;
-      businessId?: string | null;
-      workspaceId?: string | null;
-      selectedWorkspaceId?: string | null;
-      currentWorkspaceId?: string | null;
-      activeWorkspaceId?: string | null;
-      ownerBusinessId?: string | null;
-      activeBusinessId?: string | null;
-      selectedBusinessId?: string | null;
-      panelUserId?: string | null;
-      userId?: string | null;
-      uid?: string | null;
-
-      business?: { id?: string | null; businessId?: string | null } | null;
-      workspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      selectedWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      currentWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-      activeWorkspace?:
-        | {
-            id?: string | null;
-            businessId?: string | null;
-            ownerUidForReads?: string | null;
-          }
-        | null;
-
-      projectIdForReads?: string | null;
-      panelProjectId?: string | null;
-      selectedProjectId?: string | null;
-      currentProjectId?: string | null;
-      activeProjectId?: string | null;
-      projectId?: string | null;
-
-      selectedProject?: { id?: string | null; projectId?: string | null } | null;
-      currentProject?: { id?: string | null; projectId?: string | null } | null;
-      activeProject?: { id?: string | null; projectId?: string | null } | null;
-      project?: { id?: string | null; projectId?: string | null } | null;
-    }
-  | null
-  | undefined;
 
 type SettingsCard = {
   title: string;
@@ -271,55 +210,6 @@ function getOwnerIdFromSearch(search: string) {
   );
 }
 
-function getProjectIdFromBanticoScope(scope: BanticoScopeLike) {
-  return cleanProjectId(
-    scope?.projectIdForReads ||
-      scope?.panelProjectId ||
-      scope?.selectedProjectId ||
-      scope?.currentProjectId ||
-      scope?.activeProjectId ||
-      scope?.projectId ||
-      scope?.selectedProject?.id ||
-      scope?.selectedProject?.projectId ||
-      scope?.currentProject?.id ||
-      scope?.currentProject?.projectId ||
-      scope?.activeProject?.id ||
-      scope?.activeProject?.projectId ||
-      scope?.project?.id ||
-      scope?.project?.projectId ||
-      ""
-  );
-}
-
-function getOwnerIdFromBanticoScope(scope: BanticoScopeLike) {
-  return cleanString(
-    scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.businessId ||
-      scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.ownerBusinessId ||
-      scope?.activeBusinessId ||
-      scope?.selectedBusinessId ||
-      scope?.workspace?.ownerUidForReads ||
-      scope?.selectedWorkspace?.ownerUidForReads ||
-      scope?.currentWorkspace?.ownerUidForReads ||
-      scope?.activeWorkspace?.ownerUidForReads ||
-      scope?.workspace?.businessId ||
-      scope?.selectedWorkspace?.businessId ||
-      scope?.currentWorkspace?.businessId ||
-      scope?.activeWorkspace?.businessId ||
-      scope?.business?.businessId ||
-      scope?.business?.id ||
-      scope?.workspace?.id ||
-      scope?.panelUserId ||
-      scope?.userId ||
-      scope?.uid ||
-      ""
-  );
-}
 
 function getStoredProjectId(ownerId?: string | null) {
   if (typeof window === "undefined") return "";
@@ -488,12 +378,8 @@ function useAuthUid() {
 
 function useResolvedProjectForSettings({
   searchKey,
-  scopeOwnerId,
-  scopeProjectId,
 }: {
   searchKey: string;
-  scopeOwnerId: string;
-  scopeProjectId: string;
 }) {
   const { authUid, authReady } = useAuthUid();
 
@@ -507,8 +393,8 @@ function useResolvedProjectForSettings({
   );
 
   const ownerId = useMemo(() => {
-    return scopeOwnerId || routeOwnerId || cleanString(authUid);
-  }, [authUid, routeOwnerId, scopeOwnerId]);
+    return routeOwnerId || cleanString(authUid);
+  }, [authUid, routeOwnerId]);
 
   const storedProjectId = useStoredProjectId(ownerId);
 
@@ -535,9 +421,7 @@ function useResolvedProjectForSettings({
     }
 
     const directProjectId =
-      cleanProjectId(scopeProjectId) ||
-      cleanProjectId(routeProjectId) ||
-      cleanProjectId(storedProjectId);
+      cleanProjectId(routeProjectId) || cleanProjectId(storedProjectId);
 
     if (directProjectId) {
       persistSelectedProjectId(directProjectId, currentOwnerId);
@@ -589,7 +473,7 @@ function useResolvedProjectForSettings({
       cancelled = true;
       unsubscribeProjects?.();
     };
-  }, [authReady, ownerId, routeProjectId, scopeProjectId, storedProjectId]);
+  }, [authReady, ownerId, routeProjectId, storedProjectId]);
 
   return {
     ready,
@@ -856,7 +740,6 @@ function SettingsHome({ searchKey }: { searchKey: string }) {
 }
 
 
-
 function ActiveSettingsSection({
   activeSection,
   selectedProjectId,
@@ -922,7 +805,6 @@ function getSectionTitle(section: string) {
 
 function BanticoSettingsPageInner() {
   const searchParams = useSearchParams();
-  const banticoScope = useBanticoScope() as BanticoScopeLike;
 
   const searchKey = useMemo(() => {
     return searchParams.toString();
@@ -931,19 +813,9 @@ function BanticoSettingsPageInner() {
   const activeSection = cleanString(searchParams.get("section")).toLowerCase();
   const billingHeaderTab = getBillingHeaderTab(searchParams);
 
-  const scopeOwnerId = useMemo(() => {
-    return getOwnerIdFromBanticoScope(banticoScope);
-  }, [banticoScope]);
-
-  const scopeProjectId = useMemo(() => {
-    return getProjectIdFromBanticoScope(banticoScope);
-  }, [banticoScope]);
-
   const { ready: projectSelectionReady, selectedProjectId } =
     useResolvedProjectForSettings({
       searchKey,
-      scopeOwnerId,
-      scopeProjectId,
     });
 
   const isSectionPage = Boolean(activeSection);
@@ -1032,8 +904,6 @@ function BanticoSettingsPageInner() {
     </div>
   );
 }
-
-
 
 
 export default function BanticoSettingsPage() {

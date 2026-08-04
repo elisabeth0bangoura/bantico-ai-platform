@@ -13,7 +13,6 @@ import {
 import { useParams, useSearchParams } from "next/navigation";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 const CONNECT_SLACK_URL =
   process.env.NEXT_PUBLIC_CONNECT_SLACK_URL ||
@@ -50,36 +49,6 @@ type ProjectRow = {
   trackingToken?: string;
 };
 
-type BanticoScopeLike = {
-  ownerUidForReads?: string | null;
-  ownerUid?: string | null;
-  businessId?: string | null;
-  workspaceId?: string | null;
-  selectedWorkspaceId?: string | null;
-  currentWorkspaceId?: string | null;
-  activeWorkspaceId?: string | null;
-  ownerBusinessId?: string | null;
-  activeBusinessId?: string | null;
-  selectedBusinessId?: string | null;
-  panelUserId?: string | null;
-  userId?: string | null;
-  uid?: string | null;
-  business?: { id?: string | null; businessId?: string | null } | null;
-  workspace?: { id?: string | null; businessId?: string | null; ownerUidForReads?: string | null } | null;
-  selectedWorkspace?: { id?: string | null; businessId?: string | null; ownerUidForReads?: string | null } | null;
-  currentWorkspace?: { id?: string | null; businessId?: string | null; ownerUidForReads?: string | null } | null;
-  activeWorkspace?: { id?: string | null; businessId?: string | null; ownerUidForReads?: string | null } | null;
-  projectIdForReads?: string | null;
-  panelProjectId?: string | null;
-  selectedProjectId?: string | null;
-  currentProjectId?: string | null;
-  activeProjectId?: string | null;
-  projectId?: string | null;
-  selectedProject?: { id?: string | null; projectId?: string | null } | null;
-  currentProject?: { id?: string | null; projectId?: string | null } | null;
-  activeProject?: { id?: string | null; projectId?: string | null } | null;
-  project?: { id?: string | null; projectId?: string | null } | null;
-} | null | undefined;
 
 type SlackStatus = {
   connected: boolean;
@@ -155,17 +124,8 @@ function readSearchParam(searchParams: ReturnType<typeof useSearchParams>, keys:
   return "";
 }
 
-function getOwnerUidForReadsFromScope(scope: BanticoScopeLike) {
-  return cleanString(scope?.ownerUidForReads || scope?.ownerUid || scope?.businessId || scope?.workspaceId || scope?.selectedWorkspaceId || scope?.currentWorkspaceId || scope?.activeWorkspaceId || scope?.ownerBusinessId || scope?.activeBusinessId || scope?.selectedBusinessId || scope?.workspace?.ownerUidForReads || scope?.selectedWorkspace?.ownerUidForReads || scope?.currentWorkspace?.ownerUidForReads || scope?.activeWorkspace?.ownerUidForReads || scope?.workspace?.businessId || scope?.selectedWorkspace?.businessId || scope?.currentWorkspace?.businessId || scope?.activeWorkspace?.businessId || scope?.business?.businessId || scope?.business?.id || scope?.workspace?.id || scope?.panelUserId || scope?.userId || scope?.uid || "");
-}
 
-function getWorkspaceIdFromScope(scope: BanticoScopeLike) {
-  return cleanString(scope?.workspaceId || scope?.selectedWorkspaceId || scope?.currentWorkspaceId || scope?.activeWorkspaceId || scope?.workspace?.id || scope?.selectedWorkspace?.id || scope?.currentWorkspace?.id || scope?.activeWorkspace?.id || scope?.businessId || scope?.ownerUidForReads || "");
-}
 
-function getProjectIdFromScope(scope: BanticoScopeLike) {
-  return cleanProjectId(scope?.projectIdForReads || scope?.panelProjectId || scope?.selectedProjectId || scope?.currentProjectId || scope?.activeProjectId || scope?.projectId || scope?.selectedProject?.id || scope?.selectedProject?.projectId || scope?.currentProject?.id || scope?.currentProject?.projectId || scope?.activeProject?.id || scope?.activeProject?.projectId || scope?.project?.id || scope?.project?.projectId || "");
-}
 
 function getStoredProjectId(ownerUidForReads?: string | null) {
   if (typeof window === "undefined") return "";
@@ -215,19 +175,110 @@ function isActiveProject(project: ProjectRow) {
   return project.active !== false && project.archived !== true && project.deleted !== true && status !== "archived" && status !== "deleted";
 }
 
-function resolveOwnerUidFromInputs(params: { ownerUidForReads?: string | null; businessId?: string | null; workspaceId?: string | null; searchParams: ReturnType<typeof useSearchParams>; routeParams: Record<string, string | string[] | undefined>; scope: BanticoScopeLike; currentUser: User | null; }) {
-  const { ownerUidForReads, businessId, workspaceId, searchParams, routeParams, scope, currentUser } = params;
-  return cleanString(ownerUidForReads) || cleanString(businessId) || cleanString(workspaceId) || readSearchParam(searchParams, ["ownerUidForReads", "ownerUid", "businessId", "business_id", "workspaceId", "workspace_id", "bid", "wid"]) || routeParamToString(routeParams.ownerUidForReads) || routeParamToString(routeParams.ownerUid) || routeParamToString(routeParams.businessId) || routeParamToString(routeParams.workspaceId) || getOwnerUidForReadsFromScope(scope) || cleanString(currentUser?.uid) || "";
+function resolveOwnerUidFromInputs(params: {
+  ownerUidForReads?: string | null;
+  businessId?: string | null;
+  workspaceId?: string | null;
+  searchParams: ReturnType<typeof useSearchParams>;
+  routeParams: Record<string, string | string[] | undefined>;
+  currentUser: User | null;
+}) {
+  const {
+    ownerUidForReads,
+    businessId,
+    workspaceId,
+    searchParams,
+    routeParams,
+    currentUser,
+  } = params;
+
+  return (
+    cleanString(ownerUidForReads) ||
+    cleanString(businessId) ||
+    cleanString(workspaceId) ||
+    readSearchParam(searchParams, [
+      "ownerUidForReads",
+      "ownerUid",
+      "businessId",
+      "business_id",
+      "workspaceId",
+      "workspace_id",
+      "bid",
+      "wid",
+    ]) ||
+    routeParamToString(routeParams.ownerUidForReads) ||
+    routeParamToString(routeParams.ownerUid) ||
+    routeParamToString(routeParams.businessId) ||
+    routeParamToString(routeParams.workspaceId) ||
+    cleanString(currentUser?.uid) ||
+    ""
+  );
 }
 
-function resolveWorkspaceIdFromInputs(params: { workspaceId?: string | null; businessId?: string | null; ownerUidForReads: string; searchParams: ReturnType<typeof useSearchParams>; routeParams: Record<string, string | string[] | undefined>; scope: BanticoScopeLike; }) {
-  const { workspaceId, businessId, ownerUidForReads, searchParams, routeParams, scope } = params;
-  return cleanString(workspaceId) || cleanString(businessId) || readSearchParam(searchParams, ["workspaceId", "workspace", "workspace_id", "wid"]) || routeParamToString(routeParams.workspaceId) || routeParamToString(routeParams.workspace) || getWorkspaceIdFromScope(scope) || ownerUidForReads;
+function resolveWorkspaceIdFromInputs(params: {
+  workspaceId?: string | null;
+  businessId?: string | null;
+  ownerUidForReads: string;
+  searchParams: ReturnType<typeof useSearchParams>;
+  routeParams: Record<string, string | string[] | undefined>;
+}) {
+  const {
+    workspaceId,
+    businessId,
+    ownerUidForReads,
+    searchParams,
+    routeParams,
+  } = params;
+
+  return (
+    cleanString(workspaceId) ||
+    cleanString(businessId) ||
+    readSearchParam(searchParams, [
+      "workspaceId",
+      "workspace",
+      "workspace_id",
+      "wid",
+    ]) ||
+    routeParamToString(routeParams.workspaceId) ||
+    routeParamToString(routeParams.workspace) ||
+    ownerUidForReads
+  );
 }
 
-function resolveProjectIdFromInputs(params: { selectedProjectId?: string; searchParams: ReturnType<typeof useSearchParams>; routeParams: Record<string, string | string[] | undefined>; scope: BanticoScopeLike; ownerUidForReads: string; }) {
-  const { selectedProjectId, searchParams, routeParams, scope, ownerUidForReads } = params;
-  return cleanProjectId(selectedProjectId) || cleanProjectId(readSearchParam(searchParams, ["projectIdForReads", "projectId", "project", "pid", "project_id", "activeProjectId", "selectedProjectId", "currentProjectId"])) || cleanProjectId(routeParamToString(routeParams.projectId)) || cleanProjectId(routeParamToString(routeParams.project)) || cleanProjectId(routeParamToString(routeParams.pid)) || cleanProjectId(routeParamToString(routeParams.id)) || getProjectIdFromScope(scope) || getStoredProjectId(ownerUidForReads) || "";
+function resolveProjectIdFromInputs(params: {
+  selectedProjectId?: string;
+  searchParams: ReturnType<typeof useSearchParams>;
+  routeParams: Record<string, string | string[] | undefined>;
+  ownerUidForReads: string;
+}) {
+  const {
+    selectedProjectId,
+    searchParams,
+    routeParams,
+    ownerUidForReads,
+  } = params;
+
+  return (
+    cleanProjectId(selectedProjectId) ||
+    cleanProjectId(
+      readSearchParam(searchParams, [
+        "projectIdForReads",
+        "projectId",
+        "project",
+        "pid",
+        "project_id",
+        "activeProjectId",
+        "selectedProjectId",
+        "currentProjectId",
+      ])
+    ) ||
+    cleanProjectId(routeParamToString(routeParams.projectId)) ||
+    cleanProjectId(routeParamToString(routeParams.project)) ||
+    cleanProjectId(routeParamToString(routeParams.pid)) ||
+    cleanProjectId(routeParamToString(routeParams.id)) ||
+    getStoredProjectId(ownerUidForReads) ||
+    ""
+  );
 }
 
 function getProjectToken(projectData: Record<string, unknown>) {
@@ -385,8 +436,6 @@ export default function IntegrationsSettingsSection({
 }: IntegrationsSettingsSectionProps) {
   const searchParams = useSearchParams();
   const routeParams = useParams() as Record<string, string | string[] | undefined>;
-  const banticoScope = useBanticoScope() as BanticoScopeLike;
-
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser ?? null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -411,11 +460,54 @@ export default function IntegrationsSettingsSection({
   const urlSlackTeam = cleanString(searchParams.get("team"));
   const urlGmailConnected = searchParams.get("gmail") === "connected";
 
-  const ownerUidForReads = useMemo(() => resolveOwnerUidFromInputs({ ownerUidForReads: ownerUidForReadsProp, businessId: businessIdProp, workspaceId: workspaceIdProp, searchParams, routeParams, scope: banticoScope, currentUser }), [ownerUidForReadsProp, businessIdProp, workspaceIdProp, searchParams, routeParams, banticoScope, currentUser]);
+  const ownerUidForReads = useMemo(
+    () =>
+      resolveOwnerUidFromInputs({
+        ownerUidForReads: ownerUidForReadsProp,
+        businessId: businessIdProp,
+        workspaceId: workspaceIdProp,
+        searchParams,
+        routeParams,
+        currentUser,
+      }),
+    [
+      ownerUidForReadsProp,
+      businessIdProp,
+      workspaceIdProp,
+      searchParams,
+      routeParams,
+      currentUser,
+    ]
+  );
 
-  const workspaceId = useMemo(() => resolveWorkspaceIdFromInputs({ workspaceId: workspaceIdProp, businessId: businessIdProp, ownerUidForReads, searchParams, routeParams, scope: banticoScope }), [workspaceIdProp, businessIdProp, ownerUidForReads, searchParams, routeParams, banticoScope]);
+  const workspaceId = useMemo(
+    () =>
+      resolveWorkspaceIdFromInputs({
+        workspaceId: workspaceIdProp,
+        businessId: businessIdProp,
+        ownerUidForReads,
+        searchParams,
+        routeParams,
+      }),
+    [
+      workspaceIdProp,
+      businessIdProp,
+      ownerUidForReads,
+      searchParams,
+      routeParams,
+    ]
+  );
 
-  const preferredProjectId = useMemo(() => resolveProjectIdFromInputs({ selectedProjectId, searchParams, routeParams, scope: banticoScope, ownerUidForReads }), [selectedProjectId, searchParams, routeParams, banticoScope, ownerUidForReads]);
+  const preferredProjectId = useMemo(
+    () =>
+      resolveProjectIdFromInputs({
+        selectedProjectId,
+        searchParams,
+        routeParams,
+        ownerUidForReads,
+      }),
+    [selectedProjectId, searchParams, routeParams, ownerUidForReads]
+  );
 
   const slackStatus: SlackStatus = projectSlackStatus.connected ? projectSlackStatus : rootSlackStatus.connected ? rootSlackStatus : urlSlackConnected ? { connected: true, webhookUrl: "", channelName: urlSlackChannel, channelId: "", teamName: urlSlackTeam, teamId: "" } : EMPTY_SLACK_STATUS;
 

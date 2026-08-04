@@ -4,8 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { doc, serverTimestamp, writeBatch } from "firebase/firestore";
-import { db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
+import { auth, db } from "@/lib/firebaseClient";
 import {
   ArrowDown,
   ArrowLeft,
@@ -128,6 +127,81 @@ type TemplateLibraryModalProps = {
    */
   onPreviewTemplate?: (template: Template) => void;
 };
+
+
+function resolveWorkspaceIdWithoutProvider(authUid: string): string {
+  if (typeof window === "undefined") return authUid;
+
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl =
+    params.get("workspaceId") ||
+    params.get("workspace") ||
+    params.get("businessId") ||
+    params.get("ownerUidForReads") ||
+    params.get("ownerUid") ||
+    "";
+
+  if (fromUrl.trim()) return fromUrl.trim();
+
+  const storageKeys = [
+    "bantico:selectedWorkspaceId",
+    "bantico:workspaceId",
+    "selectedWorkspaceId",
+    "workspaceId",
+    "businessId",
+    "ownerUidForReads",
+    "ownerUid",
+    "bantico:ownerUid",
+  ];
+
+  for (const key of storageKeys) {
+    try {
+      const value = window.localStorage.getItem(key)?.trim();
+      if (value) return value;
+    } catch {}
+  }
+
+  return authUid;
+}
+
+function persistWorkspaceSelection(workspaceId: string, authUid: string) {
+  if (typeof window === "undefined") return;
+
+  const values: Record<string, string> = {
+    "bantico:selectedWorkspaceId": workspaceId,
+    "bantico:workspaceId": workspaceId,
+    selectedWorkspaceId: workspaceId,
+    workspaceId,
+    businessId: workspaceId,
+    ownerUidForReads: workspaceId,
+    ownerUid: workspaceId,
+    "bantico:ownerUid": workspaceId,
+  };
+
+  for (const [key, value] of Object.entries(values)) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {}
+  }
+
+  const detail = {
+    workspaceId,
+    ownerUidForReads: workspaceId,
+    ownerUid: workspaceId,
+    businessId: workspaceId,
+    authUid,
+    role: "owner",
+    accessScope: "all_projects",
+    projectIds: [] as string[],
+  };
+
+  window.dispatchEvent(
+    new CustomEvent("bantico:workspace-changed", { detail }),
+  );
+  window.dispatchEvent(
+    new CustomEvent("bantico:selected-workspace-change", { detail }),
+  );
+}
 
 const USE_CASES: UseCase[] = [
   {
@@ -1917,8 +1991,6 @@ export default function TemplateLibraryModal({
   onPreviewTemplate,
 }: TemplateLibraryModalProps) {
   const router = useRouter();
-  const scope = useBanticoScope() as any;
-
   const [screen, setScreen] = useState<"library" | "preview">("library");
   const [query, setQuery] = useState("");
   const [enabledUseCases, setEnabledUseCases] = useState<Set<string>>(
@@ -2112,7 +2184,7 @@ export default function TemplateLibraryModal({
   async function handleUseTemplate() {
     if (savingTemplate) return;
 
-    const authUid = String(scope.authUid || "").trim();
+    const authUid = String(auth.currentUser?.uid || "").trim();
 
     if (!authUid) {
       console.error("Cannot create list: no authenticated Firebase user.");
@@ -2124,7 +2196,7 @@ export default function TemplateLibraryModal({
       Until a workspace is selected, bootstrap a personal workspace
       using the authenticated UID as its stable workspace ID.
     */
-    const workspaceId = String(scope.workspaceId || authUid).trim();
+    const workspaceId = resolveWorkspaceIdWithoutProvider(authUid);
 
     const templateToCreate: Template = {
       ...selectedTemplate,
@@ -2246,26 +2318,7 @@ export default function TemplateLibraryModal({
 
       await batch.commit();
 
-      /*
-        Make the new workspace active immediately instead of waiting for
-        the provider to re-query membership documents.
-      */
-      scope.setScope(
-        {
-          workspaceId,
-          ownerUidForReads: workspaceId,
-          ownerUid: workspaceId,
-          businessId: workspaceId,
-          role: "owner",
-          workspaceRole: "owner",
-          accessScope: "all_projects",
-          projectIds: [],
-        },
-        {
-          persist: true,
-          replaceUrl: false,
-        },
-      );
+      persistWorkspaceSelection(workspaceId, authUid);
 
       const callback = onUseTemplate || onPreviewTemplate;
 

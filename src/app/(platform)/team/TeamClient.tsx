@@ -33,10 +33,6 @@ import {
 import { useSearchParams } from "next/navigation";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoBilling } from "@/app/(platform)/BanticoBillingProvider";
-import BillingUpgradeModal, {
-  type CurrentBillingState,
-} from "@/app/(platform)/settings/BillingUpgradeModal";
 import DeleteTeamMemberButton from "./DeleteTeamMemberButton";
 
 type FirestoreTimestampLike = {
@@ -52,8 +48,6 @@ type StatusFilter = "all" | "pending" | "active";
 type WorkspaceRole = "owner" | "admin" | "member" | "client";
 type MembershipSource = "owner" | "user_membership" | "team_member";
 
-type BillingFeatureForInvite = "teamSeats" | "clientViewers";
-type BillingLimitValue = number | "unlimited" | "custom";
 
 type ProjectRow = {
   id: string;
@@ -573,89 +567,6 @@ function teamRecordBelongsToOwner({
   return false;
 }
 
-function getInviteFeatureForRole(role: TeamRole): BillingFeatureForInvite {
-  return role === "client" ? "clientViewers" : "teamSeats";
-}
-
-function formatLimitValue(value: unknown) {
-  if (value === "unlimited") return "unlimited";
-  if (value === "custom") return "custom";
-  if (typeof value === "number") return String(value);
-  if (typeof value === "boolean") return value ? "included" : "not included";
-  return "—";
-}
-
-function billingLimitToNumber(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  return null;
-}
-
-function readBillingString(
-  record: Record<string, unknown>,
-  keys: string[],
-  fallback = ""
-) {
-  for (const key of keys) {
-    const value = record[key];
-
-    if (typeof value === "string" && value.trim()) {
-      return value.trim();
-    }
-
-    if (typeof value === "number" && Number.isFinite(value)) {
-      return String(value);
-    }
-  }
-
-  return fallback;
-}
-
-function readBillingNumber(
-  record: Record<string, unknown>,
-  keys: string[]
-): number | null {
-  for (const key of keys) {
-    const value = record[key];
-
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-
-    if (typeof value === "string" && value.trim()) {
-      const parsed = Number(value);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-
-  return null;
-}
-
-function countTeamRowsForFeature(
-  rows: TeamRow[],
-  feature: BillingFeatureForInvite,
-  options: { includeOwnerSeat?: boolean } = {}
-) {
-  const keys = new Set<string>();
-
-  if (feature === "teamSeats" && options.includeOwnerSeat) {
-    keys.add("__workspace_owner__");
-  }
-
-  rows.forEach((row) => {
-    const matchesFeature =
-      feature === "clientViewers"
-        ? row.role === "client"
-        : row.role !== "client";
-
-    if (!matchesFeature) return;
-
-    const status = row.status;
-    if (status !== "active" && status !== "pending") return;
-
-    keys.add(row.email || row.id);
-  });
-
-  return keys.size;
-}
-
 function MiniSegment({
   active,
   onClick,
@@ -879,7 +790,6 @@ function AccessBadge({
 function TeamMembersPageContent() {
   const searchParams = useSearchParams();
   const searchParamString = searchParams.toString();
-  const billing = useBanticoBilling();
 
   const settingsHref = useMemo(() => {
     const params = new URLSearchParams(searchParamString);
@@ -932,9 +842,6 @@ function TeamMembersPageContent() {
   const [inviteError, setInviteError] = useState("");
   const [createdInviteUrl, setCreatedInviteUrl] = useState("");
   const [copied, setCopied] = useState(false);
-  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
-  const [upgradeFeature, setUpgradeFeature] =
-    useState<BillingFeatureForInvite>("teamSeats");
 
   const urlWorkspaceId = useMemo(
     () => getWorkspaceIdFromSearch(searchParamString),
@@ -1499,161 +1406,8 @@ function TeamMembersPageContent() {
     });
   }, [query, rows, statusFilter]);
 
-  const teamSeatCount = useMemo(
-    () =>
-      countTeamRowsForFeature(rows, "teamSeats", {
-        includeOwnerSeat: true,
-      }),
-    [rows]
-  );
-
-  const clientViewerCount = useMemo(
-    () => countTeamRowsForFeature(rows, "clientViewers"),
-    [rows]
-  );
-
-  const teamSeatLimit = billing.getLimit("teamSeats") as BillingLimitValue;
-  const clientViewerLimit = billing.getLimit("clientViewers") as BillingLimitValue;
-
-  const canInviteTeamSeat =
-    canManageTeam &&
-    !billing.loading &&
-    billing.canUse("teamSeats", teamSeatCount);
-
-  const canOpenInviteFromPlus = canInviteTeamSeat;
-
-  const selectedInviteFeature = getInviteFeatureForRole(role);
-  const selectedInviteUsage =
-    selectedInviteFeature === "clientViewers" ? clientViewerCount : teamSeatCount;
-
-  const selectedInviteAllowed =
-    !billing.loading &&
-    billing.canUse(selectedInviteFeature, selectedInviteUsage);
-
-  const selectedInviteUpgradeMessage = billing.getUpgradeMessage(
-    selectedInviteFeature,
-    selectedInviteUsage
-  );
-
-  const billingUsageLabel = useMemo(() => {
-    if (billing.loading) return "checking plan limits";
-
-    const teamLimitLabel = formatLimitValue(teamSeatLimit);
-    const clientLimitLabel = formatLimitValue(clientViewerLimit);
-
-    const teamLabel =
-      teamLimitLabel === "unlimited" || teamLimitLabel === "custom"
-        ? `${teamLimitLabel} team seats`
-        : `${teamSeatCount}/${teamLimitLabel} team seats`;
-
-    const clientLabel =
-      clientLimitLabel === "unlimited" || clientLimitLabel === "custom"
-        ? `${clientLimitLabel} client viewers`
-        : `${clientViewerCount}/${clientLimitLabel} client viewers`;
-
-    return `${billing.planName} · ${teamLabel} · ${clientLabel}`;
-  }, [
-    billing.loading,
-    billing.planName,
-    teamSeatLimit,
-    clientViewerLimit,
-    teamSeatCount,
-    clientViewerCount,
-  ]);
-
-  const billingModalState = useMemo<CurrentBillingState>(() => {
-    const billingRecord = billing as unknown as Record<string, unknown>;
-
-    const modalUsage =
-      upgradeFeature === "clientViewers" ? clientViewerCount : teamSeatCount;
-
-    const modalLimit =
-      upgradeFeature === "clientViewers" ? clientViewerLimit : teamSeatLimit;
-
-    const modalMessage = billing.getUpgradeMessage(upgradeFeature, modalUsage);
-
-    const planName =
-      readBillingString(billingRecord, ["planName", "name", "tierName"], "") ||
-      "Starter";
-
-    const planKey =
-      readBillingString(billingRecord, ["planKey", "key", "tier", "plan"], "") ||
-      planName;
-
-    const status =
-      readBillingString(
-        billingRecord,
-        ["status", "subscriptionStatus", "state"],
-        ""
-      ) || "active";
-
-    const billingCycle = readBillingString(
-      billingRecord,
-      ["billingCycle", "cycle", "interval"],
-      "monthly"
-    );
-
-    const monthlyUsd = readBillingNumber(billingRecord, [
-      "monthlyUsd",
-      "monthlyPrice",
-      "priceMonthly",
-      "price",
-    ]);
-
-    const yearlyMonthlyUsd = readBillingNumber(billingRecord, [
-      "yearlyMonthlyUsd",
-      "yearlyMonthlyPrice",
-      "annualMonthlyUsd",
-    ]);
-
-    return {
-      loading: Boolean(billing.loading),
-      planKey,
-      planName,
-      statusLabel: status.replace(/_/g, " "),
-      status,
-      billingCycle,
-      monthlyUsd,
-      yearlyMonthlyUsd,
-      eventsUsed: modalUsage,
-      eventLimit: billingLimitToNumber(modalLimit),
-      periodLine: modalMessage || "Upgrade to add more seats.",
-      projectLabel:
-        upgradeFeature === "clientViewers" ? "Client viewers" : "Team seats",
-      cancelAtPeriodEnd: false,
-    };
-  }, [
-    billing,
-    upgradeFeature,
-    teamSeatCount,
-    clientViewerCount,
-    teamSeatLimit,
-    clientViewerLimit,
-  ]);
-
-  function openUpgradeModalFromTeamPage(
-    feature: BillingFeatureForInvite = "teamSeats"
-  ) {
-    setUpgradeFeature(feature);
-    setRoleMenuOpen(false);
-    setInviteOpen(false);
-
-    window.setTimeout(() => {
-      setUpgradeModalOpen(true);
-    }, 80);
-  }
-
   function openInviteModal() {
     if (!canManageTeam) return;
-    if (billing.loading) return;
-
-    const freshCanInviteTeamSeat = billing.canUse("teamSeats", teamSeatCount);
-
-    if (!freshCanInviteTeamSeat) {
-      setRole("member");
-      openUpgradeModalFromTeamPage("teamSeats");
-      return;
-    }
 
     setInviteOpen(true);
     setFullName("");
@@ -1711,22 +1465,6 @@ function TeamMembersPageContent() {
     event.preventDefault();
 
     if (!user?.uid || !workspaceIdForReads || !canManageTeam || creatingInvite) {
-      return;
-    }
-
-    if (billing.loading) {
-      setInviteError("Checking your plan limits. Try again in a moment.");
-      return;
-    }
-
-    const inviteFeature = getInviteFeatureForRole(role);
-    const inviteUsage =
-      inviteFeature === "clientViewers" ? clientViewerCount : teamSeatCount;
-
-    if (!billing.canUse(inviteFeature, inviteUsage)) {
-      const message = billing.getUpgradeMessage(inviteFeature, inviteUsage);
-      setInviteError(message);
-      openUpgradeModalFromTeamPage(inviteFeature);
       return;
     }
 
@@ -1897,11 +1635,6 @@ function TeamMembersPageContent() {
                     <span> members and invites</span>
                   </span>
 
-                  {canManageTeam ? (
-                    <span className="text-xs text-[var(--fg-2)]">
-                      {billingUsageLabel}
-                    </span>
-                  ) : null}
                 </span>
               </p>
             </div>
@@ -2025,29 +1758,11 @@ function TeamMembersPageContent() {
                     <button
                       type="button"
                       onClick={openInviteModal}
-                      disabled={billing.loading}
-                      className={[
-                        "flex h-[30px] items-center justify-center rounded-full shadow-[0px_1px_1px_rgba(0,0,0,0.10)] transition-all active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60",
-                        canOpenInviteFromPlus || billing.loading
-                          ? "w-[30px] bg-white text-[#999999] hover:opacity-90"
-                          : "w-auto bg-[#4F3BF4] px-3 text-xs font-medium text-white hover:bg-[#4430E7]",
-                      ].join(" ")}
-                      aria-label={
-                        canOpenInviteFromPlus || billing.loading
-                          ? "Add team member"
-                          : "Upgrade to add more team members"
-                      }
-                      title={
-                        canOpenInviteFromPlus || billing.loading
-                          ? "Add team member"
-                          : "Upgrade to add more team seats"
-                      }
+                      className="flex h-[30px] w-[30px] items-center justify-center rounded-full bg-white text-[#999999] shadow-[0px_1px_1px_rgba(0,0,0,0.10)] transition-all hover:opacity-90 active:scale-[0.99]"
+                      aria-label="Add team member"
+                      title="Add team member"
                     >
-                      {canOpenInviteFromPlus || billing.loading ? (
-                        <Plus size={16} strokeWidth={2.2} />
-                      ) : (
-                        "Upgrade"
-                      )}
+                      <Plus size={16} strokeWidth={2.2} />
                     </button>
                   ) : null}
                 </div>
@@ -2354,12 +2069,6 @@ function TeamMembersPageContent() {
                     </div>
                   ) : null}
 
-                  {!billing.loading && !selectedInviteAllowed ? (
-                    <div className="rounded-xl bg-[#4F3BF4]/10 px-3 py-2 text-center text-[12px] font-medium leading-5 text-[#4F3BF4]">
-                      {selectedInviteUpgradeMessage}
-                    </div>
-                  ) : null}
-
                   {createdInviteUrl ? (
                     <div className="rounded-xl bg-[#F5F5F5] p-2">
                       <div className="mb-2 px-1 text-[12px] font-medium text-[#999999]">
@@ -2389,24 +2098,15 @@ function TeamMembersPageContent() {
                   ) : null}
 
                   <button
-                    type={selectedInviteAllowed ? "submit" : "button"}
-                    onClick={
-                      selectedInviteAllowed
-                        ? undefined
-                        : () => openUpgradeModalFromTeamPage(selectedInviteFeature)
-                    }
-                    disabled={creatingInvite || billing.loading}
+                    type="submit"
+                    disabled={creatingInvite || !canManageTeam}
                     className="mt-2 flex h-11 w-full cursor-pointer items-center justify-center rounded-full bg-[#4F3BF4] px-5 font-medium text-white transition-all duration-150 hover:bg-[#4430E7] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {creatingInvite
                       ? "Creating..."
-                      : billing.loading
-                        ? "Checking plan..."
-                        : selectedInviteAllowed
-                          ? createdInviteUrl
-                            ? "Create another invite"
-                            : "Create invite link"
-                          : "Upgrade to add more"}
+                      : createdInviteUrl
+                        ? "Create another invite"
+                        : "Create invite link"}
                   </button>
                 </form>
               </div>
@@ -2414,17 +2114,6 @@ function TeamMembersPageContent() {
           </div>
         ) : null}
 
-        <BillingUpgradeModal
-          open={upgradeModalOpen}
-          currentBilling={billingModalState}
-          resolvedProjectId={activeProjectId || workspaceIdForReads}
-          onClose={() => setUpgradeModalOpen(false)}
-          onSubscribed={() => {
-            if (typeof window !== "undefined") {
-              window.location.reload();
-            }
-          }}
-        />
       </div>
     </>
   );

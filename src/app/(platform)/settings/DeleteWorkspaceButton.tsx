@@ -15,34 +15,9 @@ import {
 import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useBanticoScope } from "@/app/(platform)/BanticoScopeProvider";
 
 const BRAND_RED = "#FF3B30";
 
-type BanticoScopeLike =
-  | {
-      ownerUidForReads?: string | null;
-      ownerUid?: string | null;
-      businessId?: string | null;
-      workspaceId?: string | null;
-      selectedWorkspaceId?: string | null;
-      currentWorkspaceId?: string | null;
-      activeWorkspaceId?: string | null;
-
-      projectIdForReads?: string | null;
-      projectId?: string | null;
-      selectedProjectId?: string | null;
-      currentProjectId?: string | null;
-      activeProjectId?: string | null;
-      panelProjectId?: string | null;
-
-      selectedProject?: { id?: string | null; projectId?: string | null } | null;
-      currentProject?: { id?: string | null; projectId?: string | null } | null;
-      activeProject?: { id?: string | null; projectId?: string | null } | null;
-      project?: { id?: string | null; projectId?: string | null } | null;
-    }
-  | null
-  | undefined;
 
 type ProjectRow = {
   id: string;
@@ -186,51 +161,8 @@ function clearStoredProjectId(projectId: string, ownerUidForReads?: string | nul
   });
 }
 
-function getOwnerUidFromScope(scope: BanticoScopeLike) {
-  return cleanId(
-    scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      scope?.businessId ||
-      scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      ""
-  );
-}
 
-function getWorkspaceIdFromScope(scope: BanticoScopeLike) {
-  return cleanId(
-    scope?.workspaceId ||
-      scope?.selectedWorkspaceId ||
-      scope?.currentWorkspaceId ||
-      scope?.activeWorkspaceId ||
-      scope?.businessId ||
-      scope?.ownerUidForReads ||
-      scope?.ownerUid ||
-      ""
-  );
-}
 
-function getProjectIdFromScope(scope: BanticoScopeLike) {
-  return cleanId(
-    scope?.projectIdForReads ||
-      scope?.panelProjectId ||
-      scope?.selectedProjectId ||
-      scope?.currentProjectId ||
-      scope?.activeProjectId ||
-      scope?.projectId ||
-      scope?.selectedProject?.projectId ||
-      scope?.selectedProject?.id ||
-      scope?.currentProject?.projectId ||
-      scope?.currentProject?.id ||
-      scope?.activeProject?.projectId ||
-      scope?.activeProject?.id ||
-      scope?.project?.projectId ||
-      scope?.project?.id ||
-      ""
-  );
-}
 
 function getProjectCanonicalId(project: ProjectRow) {
   return cleanId(project.projectId) || cleanId(project.id);
@@ -572,7 +504,6 @@ export default function DeleteWorkspaceButton({
   const router = useRouter();
   const searchParams = useSearchParams();
   const routeParams = useParams<Record<string, string | string[] | undefined>>();
-  const scope = useBanticoScope() as BanticoScopeLike;
 
   const [open, setOpen] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
@@ -590,7 +521,6 @@ export default function DeleteWorkspaceButton({
   const resolvedOwnerUidForReads = React.useMemo(() => {
     return (
       cleanId(selectedOwnerUidForReads) ||
-      getOwnerUidFromScope(scope) ||
       getFirstSearchValue(searchParams, [
         "ownerUidForReads",
         "ownerUid",
@@ -600,11 +530,10 @@ export default function DeleteWorkspaceButton({
       ]) ||
       cleanId(user?.uid)
     );
-  }, [scope, searchParams, selectedOwnerUidForReads, user?.uid]);
+  }, [searchParams, selectedOwnerUidForReads, user?.uid]);
 
   const resolvedWorkspaceId = React.useMemo(() => {
     return (
-      getWorkspaceIdFromScope(scope) ||
       getFirstSearchValue(searchParams, [
         "workspaceId",
         "workspace",
@@ -614,12 +543,11 @@ export default function DeleteWorkspaceButton({
       ]) ||
       resolvedOwnerUidForReads
     );
-  }, [resolvedOwnerUidForReads, scope, searchParams]);
+  }, [resolvedOwnerUidForReads, searchParams]);
 
   const preferredProjectId = React.useMemo(() => {
     return (
       cleanId(selectedProjectId) ||
-      getProjectIdFromScope(scope) ||
       getFirstSearchValue(searchParams, [
         "projectIdForReads",
         "projectId",
@@ -642,7 +570,6 @@ export default function DeleteWorkspaceButton({
     routeParams.pid,
     routeParams.project,
     routeParams.projectId,
-    scope,
     searchParams,
     selectedProjectId,
   ]);

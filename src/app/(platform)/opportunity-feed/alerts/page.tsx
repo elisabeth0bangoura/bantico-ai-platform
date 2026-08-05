@@ -6,7 +6,12 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
+  deleteDoc,
+  doc,
+  getDoc,
   onSnapshot,
+  serverTimestamp,
+  setDoc,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -36,6 +41,7 @@ import {
   Hash,
   Instagram,
   Linkedin,
+  LoaderCircle,
   Mail,
   MessageCircle,
   MessagesSquare,
@@ -50,6 +56,7 @@ import {
   Target,
   Twitter,
   UserRound,
+  UserRoundPlus,
   X,
   Youtube,
   Zap,
@@ -556,6 +563,88 @@ function getRedditFallbackAvatar(username: string) {
   }
 
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function getOpportunityRelationshipDocumentId(opportunity: Opportunity) {
+  const username = opportunity.redditUsername
+    .replace(/^u\//i, "")
+    .trim()
+    .toLowerCase();
+
+  if (!username) return "";
+
+  // This is the same deterministic ID used by Discover. It prevents duplicate
+  // relationship and watchlist documents for the same Reddit account.
+  return encodeURIComponent(`reddit:${username}`);
+}
+
+function buildOpportunityRelationshipData(
+  opportunity: Opportunity,
+  isNewRelationship: boolean,
+) {
+  const username = opportunity.redditUsername.replace(/^u\//i, "").trim();
+  const displayName = opportunity.displayName || username;
+  const personKey = `reddit:${username.toLowerCase()}`;
+
+  return {
+    personKey,
+    platform: "reddit",
+    source: "opportunity_feed",
+    relationshipOrigin: "opportunity",
+    redditUsername: username,
+    username,
+    personName: displayName,
+    displayName,
+    profileUrl: opportunity.profileUrl,
+    avatarUrl: opportunity.avatarUrl || null,
+    authorAvatarUrl: opportunity.avatarUrl || null,
+    opportunityIntent: opportunity.intent,
+    opportunityMatchScore: opportunity.matchScore,
+    opportunityReason: opportunity.reason,
+    latestEvidence: opportunity.latestEvidence,
+    latestEvidenceUrl: opportunity.latestEvidenceUrl,
+    evidenceCount: opportunity.evidenceCount,
+    trackedSearchIds: opportunity.searchIds,
+    trackedSearchNames: opportunity.searchNames,
+    discoveredAtMs: opportunity.discoveredAt || null,
+    updatedAt: serverTimestamp(),
+    ...(isNewRelationship
+      ? {
+          stage: "New",
+          status: "active",
+          lastMessage: "Found in opportunity feed",
+          createdAt: serverTimestamp(),
+          addedAt: serverTimestamp(),
+        }
+      : {}),
+  };
+}
+
+function buildOpportunityWatchlistData(
+  opportunity: Opportunity,
+  relationshipDocumentId: string,
+  isNewWatchlistEntry: boolean,
+) {
+  const username = opportunity.redditUsername.replace(/^u\//i, "").trim();
+  const displayName = opportunity.displayName || username;
+
+  return {
+    relationshipId: relationshipDocumentId,
+    personKey: `reddit:${username.toLowerCase()}`,
+    platform: "reddit",
+    source: "opportunity_feed",
+    redditUsername: username,
+    displayName,
+    profileUrl: opportunity.profileUrl,
+    avatarUrl: opportunity.avatarUrl || getRedditFallbackAvatar(username),
+    active: true,
+    reason: opportunity.reason,
+    evidenceUrl: opportunity.latestEvidenceUrl,
+    trackedSearchIds: opportunity.searchIds,
+    trackedSearchNames: opportunity.searchNames,
+    updatedAt: serverTimestamp(),
+    ...(isNewWatchlistEntry ? { createdAt: serverTimestamp() } : {}),
+  };
 }
 
 function getTrackedSearchName(data: DocumentData, id: string) {
@@ -1283,13 +1372,23 @@ function OpportunityHoverCard({
   onOpenPerson,
   onOpenEvidence,
   onAddRelationship,
+  onAddWatchlist,
+  relationshipAdded,
+  watching,
+  savingRelationship,
+  savingWatchlist,
 }: {
   card: NonNullable<OpportunityHoverCardState>;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onOpenPerson: (opportunity: Opportunity) => void;
   onOpenEvidence: (opportunity: Opportunity) => void;
-  onAddRelationship: (opportunity: Opportunity) => void;
+  onAddRelationship: (opportunity: Opportunity) => void | Promise<void>;
+  onAddWatchlist: (opportunity: Opportunity) => void | Promise<void>;
+  relationshipAdded: boolean;
+  watching: boolean;
+  savingRelationship: boolean;
+  savingWatchlist: boolean;
 }) {
   const { opportunity } = card;
 
@@ -1363,15 +1462,54 @@ function OpportunityHoverCard({
           </button>
         </div>
 
-        <div className="flex h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
+        <div className="flex min-h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px] py-[8px]">
           <button
             type="button"
-            onClick={() => onAddRelationship(opportunity)}
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dfe0e3] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#44464a] hover:bg-[#f6f6f6]"
+            disabled={savingRelationship || relationshipAdded}
+            onClick={() => void onAddRelationship(opportunity)}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
+              relationshipAdded
+                ? "border-[#cfe3d2] bg-[#edf7ee] text-[#32623a]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
             style={{ borderRadius: 8 }}
           >
-            <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Add relationship
+            {savingRelationship ? (
+              <LoaderCircle className="h-[14px] w-[14px] animate-spin" strokeWidth={1.8} />
+            ) : relationshipAdded ? (
+              <Check className="h-[14px] w-[14px]" strokeWidth={2} />
+            ) : (
+              <UserRoundPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {savingRelationship
+              ? "Saving…"
+              : relationshipAdded
+                ? "Added"
+                : "Add relationship"}
+          </button>
+
+          <button
+            type="button"
+            disabled={savingWatchlist}
+            onClick={() => void onAddWatchlist(opportunity)}
+            title={watching ? "Remove from watchlist" : "Add to watchlist"}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
+              watching
+                ? "border-[#ddd8fa] bg-[#f3f0ff] text-[#6952ad]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{ borderRadius: 8 }}
+          >
+            {savingWatchlist ? (
+              <LoaderCircle className="h-[14px] w-[14px] animate-spin" strokeWidth={1.8} />
+            ) : watching ? (
+              <Check className="h-[14px] w-[14px]" strokeWidth={2} />
+            ) : (
+              <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {savingWatchlist ? "Saving…" : watching ? "Watching" : "Add to watchlist"}
           </button>
         </div>
       </div>
@@ -1420,6 +1558,20 @@ export default function OpportunityFeedPage() {
   const [columnDragMoved, setColumnDragMoved] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [hoverCard, setHoverCard] = useState<OpportunityHoverCardState>(null);
+  const [savedRelationshipIds, setSavedRelationshipIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [watchedRelationshipIds, setWatchedRelationshipIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [savingRelationshipIds, setSavingRelationshipIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [savingWatchlistIds, setSavingWatchlistIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [actionNotice, setActionNotice] = useState<ExportNotice>(null);
+  const visibleNotice = actionNotice || exportNotice;
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const footerTrackRef = useRef<HTMLDivElement | null>(null);
@@ -1611,6 +1763,52 @@ export default function OpportunityFeedPage() {
   }, [currentUserId, selectedSearchId, trackedSearchKey]);
 
   useEffect(() => {
+    if (!currentUserId) {
+      setSavedRelationshipIds(new Set());
+      setWatchedRelationshipIds(new Set());
+      return;
+    }
+
+    const relationshipsReference = collection(
+      db,
+      "users",
+      currentUserId,
+      "relationships",
+    );
+    const watchlistReference = collection(
+      db,
+      "users",
+      currentUserId,
+      "relationshipWatchlist",
+    );
+
+    const unsubscribeRelationships = onSnapshot(
+      relationshipsReference,
+      (snapshot) => {
+        setSavedRelationshipIds(new Set(snapshot.docs.map((item) => item.id)));
+      },
+      (error) => {
+        console.error("Relationships could not be loaded", error);
+      },
+    );
+
+    const unsubscribeWatchlist = onSnapshot(
+      watchlistReference,
+      (snapshot) => {
+        setWatchedRelationshipIds(new Set(snapshot.docs.map((item) => item.id)));
+      },
+      (error) => {
+        console.error("Watchlist could not be loaded", error);
+      },
+    );
+
+    return () => {
+      unsubscribeRelationships();
+      unsubscribeWatchlist();
+    };
+  }, [currentUserId]);
+
+  useEffect(() => {
     return () => {
       if (hoverOpenTimerRef.current) clearTimeout(hoverOpenTimerRef.current);
       if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
@@ -1626,6 +1824,16 @@ export default function OpportunityFeedPage() {
 
     return () => window.clearTimeout(timeout);
   }, [exportNotice]);
+
+  useEffect(() => {
+    if (!actionNotice) return;
+
+    const timeout = window.setTimeout(() => {
+      setActionNotice(null);
+    }, 3_200);
+
+    return () => window.clearTimeout(timeout);
+  }, [actionNotice]);
 
   const selectedTrackedSearch = useMemo(() => {
     if (!selectedSearchId) return null;
@@ -2652,20 +2860,263 @@ export default function OpportunityFeedPage() {
     window.open(opportunity.latestEvidenceUrl, "_blank", "noopener,noreferrer");
   }
 
-  function addRelationship(opportunity: Opportunity) {
-    window.dispatchEvent(
-      new CustomEvent("bantico:opportunity-add-relationship", {
-        detail: {
-          personKey: opportunity.personKey,
-          redditUsername: opportunity.redditUsername,
-          profileUrl: opportunity.profileUrl,
-          avatarUrl: opportunity.avatarUrl || null,
-          searchIds: opportunity.searchIds,
-          reason: opportunity.reason,
-          evidenceUrl: opportunity.latestEvidenceUrl,
-        },
-      }),
+  function getOpportunityActionDetail(opportunity: Opportunity) {
+    return {
+      personKey: opportunity.personKey,
+      redditUsername: opportunity.redditUsername,
+      profileUrl: opportunity.profileUrl,
+      avatarUrl: opportunity.avatarUrl || null,
+      searchIds: opportunity.searchIds,
+      reason: opportunity.reason,
+      evidenceUrl: opportunity.latestEvidenceUrl,
+    };
+  }
+
+  function setRelationshipSaving(documentId: string, saving: boolean) {
+    setSavingRelationshipIds((current) => {
+      const next = new Set(current);
+      if (saving) next.add(documentId);
+      else next.delete(documentId);
+      return next;
+    });
+  }
+
+  function setWatchlistSaving(documentId: string, saving: boolean) {
+    setSavingWatchlistIds((current) => {
+      const next = new Set(current);
+      if (saving) next.add(documentId);
+      else next.delete(documentId);
+      return next;
+    });
+  }
+
+  async function addRelationship(
+    opportunity: Opportunity,
+    showNotice = true,
+  ) {
+    const userId = auth.currentUser?.uid || currentUserId;
+    const relationshipDocumentId =
+      getOpportunityRelationshipDocumentId(opportunity);
+
+    if (!userId) {
+      setActionNotice({
+        message: "You must be signed in to save a relationship.",
+        tone: "error",
+      });
+      return;
+    }
+
+    if (!relationshipDocumentId) {
+      setActionNotice({
+        message: "This Reddit profile cannot be saved.",
+        tone: "error",
+      });
+      return;
+    }
+
+    if (savedRelationshipIds.has(relationshipDocumentId)) {
+      if (showNotice) {
+        setActionNotice({
+          message: `u/${opportunity.redditUsername} is already in relationships.`,
+          tone: "success",
+        });
+      }
+      return;
+    }
+
+    setRelationshipSaving(relationshipDocumentId, true);
+
+    try {
+      const relationshipRef = doc(
+        db,
+        "users",
+        userId,
+        "relationships",
+        relationshipDocumentId,
+      );
+      const existingRelationship = await getDoc(relationshipRef);
+
+      await setDoc(
+        relationshipRef,
+        buildOpportunityRelationshipData(
+          opportunity,
+          !existingRelationship.exists(),
+        ),
+        { merge: true },
+      );
+
+      setSavedRelationshipIds((current) => {
+        const next = new Set(current);
+        next.add(relationshipDocumentId);
+        return next;
+      });
+
+      window.dispatchEvent(
+        new CustomEvent("bantico:opportunity-add-relationship", {
+          detail: getOpportunityActionDetail(opportunity),
+        }),
+      );
+
+      if (showNotice) {
+        setActionNotice({
+          message: `u/${opportunity.redditUsername} added to relationships.`,
+          tone: "success",
+        });
+      }
+    } catch (error) {
+      console.error("Relationship could not be saved", error);
+      setActionNotice({
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not save this relationship.",
+        tone: "error",
+      });
+    } finally {
+      setRelationshipSaving(relationshipDocumentId, false);
+    }
+  }
+
+  async function saveWatchlistState(
+    opportunity: Opportunity,
+    shouldWatch: boolean,
+    showNotice = true,
+  ) {
+    const userId = auth.currentUser?.uid || currentUserId;
+    const relationshipDocumentId =
+      getOpportunityRelationshipDocumentId(opportunity);
+
+    if (!userId) {
+      setActionNotice({
+        message: "You must be signed in to use the watchlist.",
+        tone: "error",
+      });
+      return;
+    }
+
+    if (!relationshipDocumentId) {
+      setActionNotice({
+        message: "This Reddit profile cannot be watched.",
+        tone: "error",
+      });
+      return;
+    }
+
+    setWatchlistSaving(relationshipDocumentId, true);
+
+    try {
+      const watchlistRef = doc(
+        db,
+        "users",
+        userId,
+        "relationshipWatchlist",
+        relationshipDocumentId,
+      );
+
+      if (shouldWatch) {
+        const existingWatchlistEntry = await getDoc(watchlistRef);
+        await setDoc(
+          watchlistRef,
+          buildOpportunityWatchlistData(
+            opportunity,
+            relationshipDocumentId,
+            !existingWatchlistEntry.exists(),
+          ),
+          { merge: true },
+        );
+      } else {
+        await deleteDoc(watchlistRef);
+      }
+
+      setWatchedRelationshipIds((current) => {
+        const next = new Set(current);
+        if (shouldWatch) next.add(relationshipDocumentId);
+        else next.delete(relationshipDocumentId);
+        return next;
+      });
+
+      if (shouldWatch) {
+        window.dispatchEvent(
+          new CustomEvent("bantico:opportunity-add-watchlist", {
+            detail: getOpportunityActionDetail(opportunity),
+          }),
+        );
+      }
+
+      if (showNotice) {
+        setActionNotice({
+          message: shouldWatch
+            ? `u/${opportunity.redditUsername} added to the watchlist.`
+            : `u/${opportunity.redditUsername} removed from the watchlist.`,
+          tone: "success",
+        });
+      }
+    } catch (error) {
+      console.error("Watchlist could not be updated", error);
+      setActionNotice({
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not update the watchlist.",
+        tone: "error",
+      });
+    } finally {
+      setWatchlistSaving(relationshipDocumentId, false);
+    }
+  }
+
+  async function addToWatchlist(opportunity: Opportunity) {
+    const relationshipDocumentId =
+      getOpportunityRelationshipDocumentId(opportunity);
+    const currentlyWatching =
+      relationshipDocumentId &&
+      watchedRelationshipIds.has(relationshipDocumentId);
+
+    await saveWatchlistState(opportunity, !currentlyWatching);
+  }
+
+  async function addSelectedRelationships() {
+    const selectedOpportunities = rows.filter((opportunity) =>
+      selectedIds.has(opportunity.id),
     );
+
+    if (!selectedOpportunities.length) return;
+
+    await Promise.all(
+      selectedOpportunities.map((opportunity) =>
+        addRelationship(opportunity, false),
+      ),
+    );
+
+    setSelectedIds(new Set());
+    setActionNotice({
+      message: `${selectedOpportunities.length} ${
+        selectedOpportunities.length === 1 ? "relationship" : "relationships"
+      } saved.`,
+      tone: "success",
+    });
+  }
+
+  async function addSelectedToWatchlist() {
+    const selectedOpportunities = rows.filter((opportunity) =>
+      selectedIds.has(opportunity.id),
+    );
+
+    if (!selectedOpportunities.length) return;
+
+    await Promise.all(
+      selectedOpportunities.map((opportunity) =>
+        saveWatchlistState(opportunity, true, false),
+      ),
+    );
+
+    setSelectedIds(new Set());
+    setActionNotice({
+      message: `${selectedOpportunities.length} ${
+        selectedOpportunities.length === 1 ? "person" : "people"
+      } added to the watchlist.`,
+      tone: "success",
+    });
   }
 
 
@@ -2821,16 +3272,51 @@ export default function OpportunityFeedPage() {
                 u/{opportunity.redditUsername}
               </span>
             </button>
-            <button
-              type="button"
-              aria-label={`Add ${opportunity.redditUsername} as a relationship`}
-              title="Add relationship"
-              onClick={() => addRelationship(opportunity)}
-              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#9da0a5] opacity-0 transition-opacity hover:bg-black/[0.04] group-hover:opacity-100"
-              style={{ borderRadius: 6 }}
-            >
-              <BookmarkPlus className="h-[12px] w-[12px]" strokeWidth={1.8} />
-            </button>
+            {(() => {
+              const relationshipDocumentId =
+                getOpportunityRelationshipDocumentId(opportunity);
+              const relationshipAdded =
+                Boolean(relationshipDocumentId) &&
+                savedRelationshipIds.has(relationshipDocumentId);
+              const savingRelationship =
+                Boolean(relationshipDocumentId) &&
+                savingRelationshipIds.has(relationshipDocumentId);
+
+              return (
+                <button
+                  type="button"
+                  aria-label={
+                    relationshipAdded
+                      ? `${opportunity.redditUsername} is already a relationship`
+                      : `Add ${opportunity.redditUsername} as a relationship`
+                  }
+                  title={relationshipAdded ? "Added to relationships" : "Add relationship"}
+                  disabled={relationshipAdded || savingRelationship}
+                  onClick={() => void addRelationship(opportunity)}
+                  className={[
+                    "flex h-[22px] w-[22px] shrink-0 items-center justify-center opacity-0 transition-opacity group-hover:opacity-100",
+                    relationshipAdded
+                      ? "text-[#4f8a5e]"
+                      : "text-[#9da0a5] hover:bg-black/[0.04]",
+                  ].join(" ")}
+                  style={{ borderRadius: 6 }}
+                >
+                  {savingRelationship ? (
+                    <LoaderCircle
+                      className="h-[12px] w-[12px] animate-spin"
+                      strokeWidth={1.8}
+                    />
+                  ) : relationshipAdded ? (
+                    <Check className="h-[12px] w-[12px]" strokeWidth={2} />
+                  ) : (
+                    <UserRoundPlus
+                      className="h-[12px] w-[12px]"
+                      strokeWidth={1.8}
+                    />
+                  )}
+                </button>
+              );
+            })()}
           </div>
         </td>
       );
@@ -3989,13 +4475,13 @@ export default function OpportunityFeedPage() {
           )
         : null}
 
-      {exportNotice ? (
+      {visibleNotice ? (
         <div
           role="status"
           aria-live="polite"
           className={[
             "pointer-events-none absolute bottom-[52px] right-[14px] z-[400] flex max-w-[360px] items-center gap-[8px] rounded-[10px] border bg-[#FAFAFA] px-[11px] py-[9px] text-[12px] font-[500] shadow-[0_10px_30px_rgba(28,40,64,0.16)]",
-            exportNotice.tone === "success"
+            visibleNotice.tone === "success"
               ? "border-[#cfe3d2] text-[#32623a]"
               : "border-[#efcccc] text-[#9b3535]",
           ].join(" ")}
@@ -4003,18 +4489,18 @@ export default function OpportunityFeedPage() {
           <span
             className={[
               "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full",
-              exportNotice.tone === "success"
+              visibleNotice.tone === "success"
                 ? "bg-[#edf7ee]"
                 : "bg-[#fff0f0]",
             ].join(" ")}
           >
-            {exportNotice.tone === "success" ? (
+            {visibleNotice.tone === "success" ? (
               <Check className="h-[11px] w-[11px]" strokeWidth={2.4} />
             ) : (
               <X className="h-[11px] w-[11px]" strokeWidth={2.4} />
             )}
           </span>
-          {exportNotice.message}
+          {visibleNotice.message}
         </div>
       ) : null}
 
@@ -4039,16 +4525,29 @@ export default function OpportunityFeedPage() {
             <X className="h-[13px] w-[13px]" />
           </button>
           <span className="mx-[3px] h-[18px] w-px bg-[#e4e5e7]" />
-          {["Add relationships", "Add to watchlist", "Dismiss"].map((label) => (
-            <button
-              key={label}
-              type="button"
-              className="h-[30px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
-              style={{ borderRadius: 7 }}
-            >
-              {label}
-            </button>
-          ))}
+          <button
+            type="button"
+            onClick={() => void addSelectedRelationships()}
+            className="h-[30px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
+            style={{ borderRadius: 7 }}
+          >
+            Add relationships
+          </button>
+          <button
+            type="button"
+            onClick={() => void addSelectedToWatchlist()}
+            className="h-[30px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
+            style={{ borderRadius: 7 }}
+          >
+            Add to watchlist
+          </button>
+          <button
+            type="button"
+            className="h-[30px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
+            style={{ borderRadius: 7 }}
+          >
+            Dismiss
+          </button>
           <button
             type="button"
             className="flex h-[30px] items-center gap-[5px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
@@ -4069,6 +4568,31 @@ export default function OpportunityFeedPage() {
               onOpenPerson={openOpportunityPerson}
               onOpenEvidence={openEvidence}
               onAddRelationship={addRelationship}
+              onAddWatchlist={addToWatchlist}
+              relationshipAdded={(() => {
+                const documentId = getOpportunityRelationshipDocumentId(
+                  hoverCard.opportunity,
+                );
+                return Boolean(documentId) && savedRelationshipIds.has(documentId);
+              })()}
+              watching={(() => {
+                const documentId = getOpportunityRelationshipDocumentId(
+                  hoverCard.opportunity,
+                );
+                return Boolean(documentId) && watchedRelationshipIds.has(documentId);
+              })()}
+              savingRelationship={(() => {
+                const documentId = getOpportunityRelationshipDocumentId(
+                  hoverCard.opportunity,
+                );
+                return Boolean(documentId) && savingRelationshipIds.has(documentId);
+              })()}
+              savingWatchlist={(() => {
+                const documentId = getOpportunityRelationshipDocumentId(
+                  hoverCard.opportunity,
+                );
+                return Boolean(documentId) && savingWatchlistIds.has(documentId);
+              })()}
             />,
             document.body,
           )

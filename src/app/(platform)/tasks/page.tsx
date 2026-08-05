@@ -17,6 +17,7 @@ import {
   Calendar,
   CalendarDays,
   Check,
+  CornerDownLeft,
   ChevronLeft,
   ChevronRight,
   ListTodo,
@@ -37,7 +38,8 @@ import {
   updateDoc,
   doc,
 } from "firebase/firestore";
-import { useSearchParams } from "next/navigation";
+import { onAuthStateChanged, getAuth } from "firebase/auth";
+import { usePathname, useSearchParams } from "next/navigation";
 import { db } from "@/lib/firebaseClient";
 import DeleteTaskButton from "./DeleteTaskButton";
 
@@ -471,7 +473,7 @@ function getDueInfo(
   if (diff === 0) {
     return {
       label: "Due today",
-      color: "text-[#B9972F]",
+      color: "text-[#7A74FF]",
       group: "Today",
     };
   }
@@ -479,7 +481,7 @@ function getDueInfo(
   if (diff === 1) {
     return {
       label: "Due tomorrow",
-      color: "text-[#B9972F]",
+      color: "text-[#7A74FF]",
       group: "This week",
     };
   }
@@ -487,7 +489,7 @@ function getDueInfo(
   if (dueStart <= weekEnd) {
     return {
       label: `Due in ${diff} days`,
-      color: "text-[#B9972F]",
+      color: "text-[#7A74FF]",
       group: "This week",
     };
   }
@@ -680,11 +682,11 @@ function TopTab({
   return (
     <button
       type="button"
-      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] bg-white px-2.5 text-[14px] font-medium tracking-[-0.01em] text-[#1f1f1f] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
+      className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-white px-2.5 text-[13px] font-medium tracking-[-0.01em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:bg-[#FAFAFA]"
     >
-      <span className="text-[#1f1f1f]">{icon}</span>
+      <span className="text-black/55">{icon}</span>
       <span>{label}</span>
-      <span className="ml-0.5 text-[12px] font-semibold text-black/30">
+      <span className="ml-0.5 text-[11px] font-semibold text-black/30">
         {count}
       </span>
     </button>
@@ -705,10 +707,39 @@ function ToolbarButton({
       type="button"
       onClick={onClick}
       className={[
-        "inline-flex h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium tracking-[-0.01em] transition",
+        "inline-flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium tracking-[-0.005em] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
         active
-          ? "bg-white text-[#202020] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
-          : "text-black/55 hover:bg-black/[0.04] hover:text-black/75",
+          ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+          : "border-black/[0.09] bg-white text-[#333333] hover:border-black/[0.13] hover:bg-[#FAFAFA]",
+      ].join(" ")}
+    >
+      {children}
+    </button>
+  );
+}
+
+function IconToolbarButton({
+  label,
+  active,
+  onClick,
+  children,
+}: {
+  label: string;
+  active?: boolean;
+  onClick?: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className={[
+        "grid h-7 w-7 place-items-center rounded-[6px] border shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
+        active
+          ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+          : "border-black/[0.09] bg-white text-black/55 hover:border-black/[0.13] hover:bg-[#FAFAFA] hover:text-[#202020]",
       ].join(" ")}
     >
       {children}
@@ -1492,20 +1523,38 @@ function RecordPill({ record }: { record: RecordItem }) {
   );
 }
 
+function SidebarProfileAvatar({
+  name,
+  size = 18,
+}: {
+  name: string;
+  size?: number;
+}) {
+  const cleanName = cleanText(name) || "User";
+  const initial = cleanName.slice(0, 1).toUpperCase();
+
+  return (
+    <span
+      className="grid shrink-0 place-items-center rounded-[5px] bg-[#7A74FF] font-semibold text-white"
+      style={{
+        width: size,
+        height: size,
+        fontSize: Math.max(9, Math.round(size * 0.5)),
+      }}
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
+}
+
 function AssigneePill({ name = CURRENT_USER_NAME }: { name?: string }) {
-  const variant =
-    hashString(`${name || CURRENT_USER_NAME}-${CURRENT_USER_SEED}`) %
-    AVATAR_VARIANTS.length;
+  const displayName = cleanText(name) || CURRENT_USER_NAME;
 
   return (
     <span className="inline-flex h-[24px] max-w-[180px] items-center gap-1.5 rounded-full bg-black/[0.025] px-1.5 pr-2.5 text-[13px] font-medium text-[#555555]">
-      <Avatar
-        name={name || CURRENT_USER_NAME}
-        seed={CURRENT_USER_SEED}
-        size={18}
-        variantIndex={variant}
-      />
-      <span className="truncate">{name || CURRENT_USER_NAME}</span>
+      <SidebarProfileAvatar name={displayName} size={18} />
+      <span className="truncate">{displayName}</span>
     </span>
   );
 }
@@ -1592,10 +1641,6 @@ function AssigneePicker({
         ) : null}
 
         {filteredAssignees.map((assignee) => {
-          const variant =
-            hashString(`${assignee.name}-${assignee.seed || assignee.id}`) %
-            AVATAR_VARIANTS.length;
-
           return (
             <button
               key={assignee.id}
@@ -1606,12 +1651,7 @@ function AssigneePicker({
               }}
               className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-2 text-left transition hover:bg-black/[0.035]"
             >
-              <Avatar
-                name={assignee.name}
-                seed={assignee.seed || assignee.id}
-                size={20}
-                variantIndex={variant}
-              />
+              <SidebarProfileAvatar name={assignee.name} size={20} />
 
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[14px] font-medium tracking-[-0.01em] text-[#202020]">
@@ -1640,7 +1680,7 @@ function CreateTaskModal({
   onSave: (
     data: Omit<TaskItem, "id" | "createdAt" | "updatedAt">,
     createMore: boolean,
-  ) => void;
+  ) => Promise<void>;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState("");
@@ -1658,6 +1698,8 @@ function CreateTaskModal({
   const [showCalendar, setShowCalendar] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
   const [showAssignees, setShowAssignees] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -1678,28 +1720,40 @@ function CreateTaskModal({
     );
   }, [assignees, selectedAssignee.id]);
 
-  function handleSave() {
+  async function handleSave() {
     const cleanTitle = title.trim();
-    if (!cleanTitle) return;
+    if (!cleanTitle || isSaving) return;
 
-    onSave(
-      {
-        title: cleanTitle,
-        dueDate,
-        recordName: selectedRecord?.name || "",
-        recordDomain: selectedRecord?.domain || "",
-        assignedTo: selectedAssignee.name,
-        assignedToId: selectedAssignee.id,
-        assignedToEmail: selectedAssignee.email || "",
-        done: false,
-      },
-      createMore,
-    );
+    setIsSaving(true);
+    setSaveError("");
 
-    if (createMore) {
-      setTitle("");
-      setSelectedRecord(null);
-      inputRef.current?.focus();
+    try {
+      await onSave(
+        {
+          title: cleanTitle,
+          dueDate,
+          recordName: selectedRecord?.name || "",
+          recordDomain: selectedRecord?.domain || "",
+          assignedTo: selectedAssignee.name,
+          assignedToId: selectedAssignee.id,
+          assignedToEmail: selectedAssignee.email || "",
+          done: false,
+        },
+        createMore,
+      );
+
+      if (createMore) {
+        setTitle("");
+        setSelectedRecord(null);
+        inputRef.current?.focus();
+      }
+    } catch (error) {
+      console.error("Failed to create task:", error);
+      setSaveError(
+        error instanceof Error ? error.message : "The task could not be saved.",
+      );
+    } finally {
+      setIsSaving(false);
     }
   }
 
@@ -1742,13 +1796,19 @@ function CreateTaskModal({
             value={title}
             onChange={(event) => setTitle(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") handleSave();
+              if (event.key === "Enter") void handleSave();
               if (event.key === "Escape") onClose();
             }}
             placeholder="Schedule a demo with @Contact"
             className="h-[34px] w-full border-0 bg-transparent text-[16px] font-medium tracking-[-0.02em] text-[#181925] outline-none placeholder:text-black/25"
           />
         </div>
+
+        {saveError ? (
+          <div className="border-t border-[#F1D3CF] bg-[#FFF8F7] px-5 py-2 text-[12px] font-medium text-[#B64F43]">
+            {saveError}
+          </div>
+        ) : null}
 
         <div className="flex h-[46px] items-center border-t border-black/[0.06] px-4">
           <div className="relative">
@@ -1854,17 +1914,16 @@ function CreateTaskModal({
 
             <span className="text-[12px] font-medium text-black/30">ESC</span>
 
-            <button
-              type="button"
-              onClick={handleSave}
-              disabled={!title.trim()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] bg-[#8677FF] px-3.5 text-[13px] font-semibold text-white shadow-sm transition hover:bg-[#7666F0] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              Save
-              <span className="grid h-5 w-5 place-items-center rounded-[5px] bg-white/18 text-[11px] font-semibold">
-                ↵
-              </span>
-            </button>
+           <button
+  type="button"
+  onClick={() => void handleSave()}
+  disabled={!title.trim() || isSaving}
+  className="inline-flex h-8 items-center rounded-[7px] border border-black/[0.1] bg-white px-2.5 text-[13px] font-medium text-[#181925] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#F7F7F7] disabled:cursor-not-allowed disabled:bg-[#F7F7F7] disabled:text-black/30 disabled:shadow-none"
+>
+  <span>{isSaving ? "Saving..." : "Save"}</span>
+
+
+</button>
           </div>
         </div>
       </motion.div>
@@ -1979,7 +2038,7 @@ function GroupLabel({
       ) : null}
 
       {groupBy === "assignee" ? (
-        <Avatar name={label} seed={CURRENT_USER_SEED} size={16} />
+        <SidebarProfileAvatar name={label} size={16} />
       ) : null}
 
       <span
@@ -2118,6 +2177,24 @@ function normalizeTaskDoc(id: string, data: any): TaskItem {
   };
 }
 
+function projectIdFromPathname(pathname: string) {
+  const parts = pathname.split("/").filter(Boolean);
+  const parentNames = new Set([
+    "project",
+    "projects",
+    "workspace",
+    "workspaces",
+  ]);
+
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    if (parentNames.has(parts[index].toLowerCase())) {
+      return decodeURIComponent(parts[index + 1] || "");
+    }
+  }
+
+  return "";
+}
+
 function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
   const email = String(
     data.email || data.userEmail || data.memberEmail || data.invitedEmail || "",
@@ -2155,22 +2232,63 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
 }
 
 export default function TasksPage() {
-
   const searchParams = useSearchParams();
+  const pathname = usePathname();
+  const [authenticatedUid, setAuthenticatedUid] = useState("");
+  const [currentUserProfile, setCurrentUserProfile] = useState<AssigneeItem>({
+    id: "current-user",
+    name: CURRENT_USER_NAME,
+    email: CURRENT_USER_SEED,
+    role: "Owner",
+    seed: CURRENT_USER_SEED,
+  });
+
+  useEffect(() => {
+    return onAuthStateChanged(getAuth(), (user) => {
+      setAuthenticatedUid(user?.uid || "");
+
+      if (!user) {
+        setCurrentUserProfile({
+          id: "current-user",
+          name: CURRENT_USER_NAME,
+          email: CURRENT_USER_SEED,
+          role: "Owner",
+          seed: CURRENT_USER_SEED,
+        });
+        return;
+      }
+
+      const email = cleanText(user.email);
+      const emailName = email
+        .split("@")[0]
+        .split(/[._-]+/)
+        .filter(Boolean)
+        .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
+        .join(" ");
+      const name = cleanText(user.displayName) || emailName || "User";
+
+      setCurrentUserProfile({
+        id: user.uid || "current-user",
+        name,
+        email,
+        role: "Owner",
+        seed: email || user.uid || name,
+      });
+    });
+  }, []);
 
   const ownerUidForReads =
-
     searchParams.get("ownerUidForReads") ||
     searchParams.get("ownerUid") ||
     searchParams.get("businessId") ||
-    "";
+    authenticatedUid;
 
   const projectId =
-
     searchParams.get("workspaceId") ||
     searchParams.get("projectId") ||
     searchParams.get("ProjectsID") ||
-    "";
+    projectIdFromPathname(pathname) ||
+    "workspace-tasks";
 
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [teamMembers, setTeamMembers] = useState<AssigneeItem[]>([]);
@@ -2185,10 +2303,23 @@ export default function TasksPage() {
   const [showViewSettings, setShowViewSettings] = useState(false);
   const [viewSettingsPanel, setViewSettingsPanel] =
     useState<ViewSettingsPanel>("main");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const sortRef = useRef<HTMLDivElement | null>(null);
   const filterRef = useRef<HTMLDivElement | null>(null);
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [searchOpen]);
 
   useEffect(() => {
     if (!ownerUidForReads || !projectId) {
@@ -2274,6 +2405,8 @@ export default function TasksPage() {
       setShowFilterMenu(false);
       setShowViewSettings(false);
       setViewSettingsPanel("main");
+      setSearchOpen(false);
+      setSearchQuery("");
       setShowCreate(false);
     }
 
@@ -2303,37 +2436,32 @@ export default function TasksPage() {
       const cleanEmail = (assignee.email || "").trim();
       if (!cleanName && !cleanEmail) return;
 
-      const key =
-        assignee.id.trim().toLowerCase() ||
-        cleanEmail.toLowerCase() ||
-        cleanName.toLowerCase();
+      const keys = [assignee.id, cleanEmail, cleanName]
+        .map((value) => value.trim().toLowerCase())
+        .filter(Boolean);
 
-      if (!key || seen.has(key)) return;
+      if (keys.some((key) => seen.has(key))) return;
+      keys.forEach((key) => seen.add(key));
 
-      seen.add(key);
+      const primaryKey = keys[0] || "current-user";
+
       output.push({
         ...assignee,
-        id: assignee.id || key.replace(/[^a-z0-9_-]/g, "_"),
+        id: assignee.id || primaryKey.replace(/[^a-z0-9_-]/g, "_"),
         name: cleanName || cleanEmail,
         email: cleanEmail,
         seed: assignee.seed || cleanEmail || cleanName,
       });
     };
 
+    // Keep the currently signed-in user first, matching the sidebar profile.
+    addAssignee(currentUserProfile);
     teamMembers.forEach(addAssignee);
-
-    addAssignee({
-      id: "current-user",
-      name: CURRENT_USER_NAME,
-      email: CURRENT_USER_SEED,
-      role: "Owner",
-      seed: CURRENT_USER_SEED,
-    });
 
     tasks.forEach((task) =>
       addAssignee({
         id: task.assignedToId || task.assignedToEmail || task.assignedTo,
-        name: task.assignedTo || CURRENT_USER_NAME,
+        name: task.assignedTo || currentUserProfile.name,
         email: task.assignedToEmail || "",
         role: "Team member",
         seed: task.assignedToEmail || task.assignedTo,
@@ -2341,7 +2469,7 @@ export default function TasksPage() {
     );
 
     return output;
-  }, [tasks, teamMembers]);
+  }, [currentUserProfile, tasks, teamMembers]);
 
   const visibleTasks = useMemo(() => {
     let output = [...tasks];
@@ -2358,8 +2486,26 @@ export default function TasksPage() {
       output = output.filter((task) => !task.done);
     }
 
+    const cleanSearch = searchQuery.trim().toLowerCase();
+
+    if (cleanSearch) {
+      output = output.filter((task) =>
+        [
+          task.title,
+          task.recordName,
+          task.recordDomain,
+          task.assignedTo,
+          task.assignedToEmail,
+          task.dueDate,
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(cleanSearch),
+      );
+    }
+
     return sortTasks(output, sortBy);
-  }, [filter, showCompleted, sortBy, tasks]);
+  }, [filter, searchQuery, showCompleted, sortBy, tasks]);
 
   const openCount = useMemo(
     () => tasks.filter((task) => !task.done).length,
@@ -2371,9 +2517,12 @@ export default function TasksPage() {
       data: Omit<TaskItem, "id" | "createdAt" | "updatedAt">,
       createMore: boolean,
     ) => {
-      if (!ownerUidForReads || !projectId) return;
+      if (!ownerUidForReads) {
+        throw new Error("You must be signed in before creating a task.");
+      }
 
-      await addDoc(
+      const createdAt = new Date();
+      const taskRef = await addDoc(
         collection(
           db,
           "businesses",
@@ -2389,6 +2538,24 @@ export default function TasksPage() {
           updatedAt: serverTimestamp(),
         },
       );
+
+      // Firestore snapshots normally add local writes immediately. This fallback
+      // makes the new task visible even if the snapshot is briefly delayed.
+      setTasks((currentTasks) => {
+        if (currentTasks.some((task) => task.id === taskRef.id)) {
+          return currentTasks;
+        }
+
+        return [
+          {
+            id: taskRef.id,
+            ...data,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          ...currentTasks,
+        ];
+      });
 
       if (!createMore) {
         setShowCreate(false);
@@ -2482,8 +2649,8 @@ export default function TasksPage() {
                   setShowFilterMenu(false);
                 }}
               >
-                <Settings2 size={14} />
-                View settings
+                <Settings2 size={14} strokeWidth={1.8} />
+                Display
               </ToolbarButton>
 
               <ViewSettingsMenu
@@ -2500,7 +2667,7 @@ export default function TasksPage() {
             <button
               type="button"
               onClick={() => setShowCreate(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] bg-white px-2.5 text-[13px] font-medium tracking-[-0.01em] text-[#202020] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)] transition hover:bg-black/[0.025]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-white px-3 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA]"
             >
               <Plus size={14} strokeWidth={1.8} />
               Create task
@@ -2508,33 +2675,8 @@ export default function TasksPage() {
           </div>
         </header>
 
-        <div className="flex h-[50px] shrink-0 items-center justify-between border-b border-black/[0.06] px-4">
-          <div className="flex items-center gap-2">
-            <div ref={sortRef} className="relative">
-              <ToolbarButton
-                active={showSortMenu}
-                onClick={() => {
-                  setShowSortMenu((current) => !current);
-                  setShowFilterMenu(false);
-                  setShowViewSettings(false);
-                  setViewSettingsPanel("main");
-                }}
-              >
-                <ArrowDownUp size={14} />
-                Sorted by
-                <span className="text-[#202020]">{sortByLabel(sortBy)}</span>
-              </ToolbarButton>
-
-              <SortMenu
-                open={showSortMenu}
-                sortBy={sortBy}
-                onChange={(nextSortBy) => {
-                  setSortBy(nextSortBy);
-                  setShowSortMenu(false);
-                }}
-              />
-            </div>
-
+        <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-black/[0.06] px-4">
+          <div className="flex items-center gap-1.5">
             <div ref={filterRef} className="relative">
               <ToolbarButton
                 active={showFilterMenu}
@@ -2545,10 +2687,10 @@ export default function TasksPage() {
                   setViewSettingsPanel("main");
                 }}
               >
-                <Settings2 size={14} />
+                <Settings2 size={13} strokeWidth={1.8} />
                 Filter
-                {filter !== "open" ? (
-                  <span className="text-[#202020]">{filterLabel(filter)}</span>
+                {filter !== "all" ? (
+                  <span className="text-black/45">{filterLabel(filter)}</span>
                 ) : null}
               </ToolbarButton>
 
@@ -2558,6 +2700,67 @@ export default function TasksPage() {
                 onChange={(nextFilter) => {
                   setFilter(nextFilter);
                   setShowFilterMenu(false);
+                }}
+              />
+            </div>
+
+            {searchOpen ? (
+              <div className="flex h-7 w-[220px] items-center gap-1.5 rounded-[6px] border border-black/[0.11] bg-white px-2 shadow-[0_1px_1px_rgba(0,0,0,0.025)]">
+                <Search size={13} strokeWidth={1.8} className="shrink-0 text-black/40" />
+                <input
+                  ref={searchInputRef}
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="Search tasks"
+                  className="min-w-0 flex-1 border-0 bg-transparent p-0 text-[12px] font-medium text-[#202020] outline-none placeholder:text-black/30"
+                />
+                <button
+                  type="button"
+                  aria-label="Close task search"
+                  onClick={() => {
+                    setSearchOpen(false);
+                    setSearchQuery("");
+                  }}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-[4px] text-black/35 transition hover:bg-black/[0.04] hover:text-black/65"
+                >
+                  <X size={12} strokeWidth={1.8} />
+                </button>
+              </div>
+            ) : (
+              <IconToolbarButton
+                label="Search tasks"
+                onClick={() => {
+                  setSearchOpen(true);
+                  setShowSortMenu(false);
+                  setShowFilterMenu(false);
+                  setShowViewSettings(false);
+                }}
+              >
+                <Search size={13} strokeWidth={1.8} />
+              </IconToolbarButton>
+            )}
+
+            <div ref={sortRef} className="relative">
+              <ToolbarButton
+                active={showSortMenu}
+                onClick={() => {
+                  setShowSortMenu((current) => !current);
+                  setShowFilterMenu(false);
+                  setShowViewSettings(false);
+                  setViewSettingsPanel("main");
+                }}
+              >
+                <ArrowDownUp size={13} strokeWidth={1.8} />
+                Sort
+                <span className="text-black/45">{sortByLabel(sortBy)}</span>
+              </ToolbarButton>
+
+              <SortMenu
+                open={showSortMenu}
+                sortBy={sortBy}
+                onChange={(nextSortBy) => {
+                  setSortBy(nextSortBy);
+                  setShowSortMenu(false);
                 }}
               />
             </div>

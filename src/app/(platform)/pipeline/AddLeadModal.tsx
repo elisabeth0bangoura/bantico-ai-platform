@@ -10,6 +10,17 @@ import {
   UserRound,
   X,
 } from "lucide-react";
+import {
+  collection,
+  doc,
+  increment,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
+import { useSearchParams } from "next/navigation";
+import { auth, db } from "@/lib/firebaseClient";
 
 type StageOption = {
   id: string;
@@ -36,7 +47,6 @@ export type OpportunityRelationshipOption = {
   conversationId?: string | null;
   subtitle?: string;
   avatarUrl?: string;
-  email?: string;
   website?: string;
   profileUrl?: string;
   source?: OpportunitySource;
@@ -46,7 +56,6 @@ type NewOpportunityData = {
   name: string;
   company: string;
   website?: string;
-  email?: string;
   location?: string;
   type?: "Lead" | "Prospect" | "Client" | "Partner" | "Churned";
   status?: string;
@@ -81,6 +90,9 @@ type AddLeadModalProps = {
   title?: string;
   relationships?: OpportunityRelationshipOption[];
   relationshipsLoading?: boolean;
+  userId?: string;
+  workspaceId?: string;
+  pipelineId?: string;
   onClose: () => void;
   onSave: (
     stage: string,
@@ -90,6 +102,26 @@ type AddLeadModalProps = {
 
 function clean(value: unknown) {
   return String(value ?? "").trim();
+}
+
+
+function normalizeRelationshipSearch(value: unknown) {
+  return clean(value)
+    .toLowerCase()
+    .replace(/^u\//, "")
+    .replace(/^@/, "")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function normalizeStageId(value: unknown) {
+  return (
+    clean(value)
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "new"
+  );
 }
 
 function getInitials(value: string) {
@@ -158,9 +190,16 @@ export default function AddLeadModal({
   title = "Create opportunity",
   relationships = [],
   relationshipsLoading = false,
+  userId,
+  workspaceId,
+  pipelineId,
   onClose,
   onSave,
 }: AddLeadModalProps) {
+  const searchParams = useSearchParams();
+  const [authenticatedUserId, setAuthenticatedUserId] = useState(
+    () => auth.currentUser?.uid || "",
+  );
   const [selectedRelationshipId, setSelectedRelationshipId] = useState("");
   const [opportunityName, setOpportunityName] = useState("");
   const [stage, setStage] = useState("");
@@ -194,22 +233,36 @@ export default function AddLeadModal({
   );
 
   const filteredRelationships = useMemo(() => {
-    const query = relationshipQuery.trim().toLowerCase();
-    if (!query) return relationships;
+    const rawQuery = relationshipQuery.trim().toLowerCase();
+    const normalizedQuery = normalizeRelationshipSearch(relationshipQuery);
+    if (!rawQuery) return relationships;
 
-    return relationships.filter((relationship) =>
-      [
+    return relationships.filter((relationship) => {
+      const searchableValues = [
         relationship.name,
         relationship.redditUsername,
+        relationship.personKey,
         relationship.subtitle,
-        relationship.email,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase()
-        .includes(query),
-    );
+      ].filter(Boolean);
+
+      const rawSearchText = searchableValues.join(" ").toLowerCase();
+      const normalizedSearchText = searchableValues
+        .map(normalizeRelationshipSearch)
+        .join(" ");
+
+      return (
+        rawSearchText.includes(rawQuery) ||
+        (Boolean(normalizedQuery) &&
+          normalizedSearchText.includes(normalizedQuery))
+      );
+    });
   }, [relationshipQuery, relationships]);
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, (user) => {
+      setAuthenticatedUserId(user?.uid || "");
+    });
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -297,46 +350,171 @@ export default function AddLeadModal({
 
     const finalStage =
       selectedStage?.defaultStage || selectedStage?.label || stage || "New";
-    const redditUsername = selectedRelationship.redditUsername.replace(
-      /^u\//i,
-      "",
-    );
+    const redditUsername = clean(
+      selectedRelationship.redditUsername || selectedRelationship.name,
+    ).replace(/^u\//i, "");
+
+    if (!redditUsername) {
+      setError("This Reddit relationship has no username.");
+      return;
+    }
 
     setSaving(true);
     setError(null);
 
     try {
-      await onSave(finalStage, {
-        name: opportunityName.trim(),
+      const profileUrl =
+        clean(selectedRelationship.profileUrl) ||
+        clean(selectedRelationship.website) ||
+        `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`;
+      const nextStep =
+        finalStage.toLowerCase() === "contacted"
+          ? "Wait for a response"
+          : "Review opportunity";
+
+      // Reddit opportunity data only. Do not add email or generic CRM fields
+      // that are not part of the Reddit workflow.
+      const opportunityData: NewOpportunityData = {
+        name: redditUsername,
         company: `u/${redditUsername}`,
-        website:
-          selectedRelationship.profileUrl || selectedRelationship.website,
-        email: selectedRelationship.email,
+        website: profileUrl,
         type: "Lead",
-        status:
-          finalStage === "Contacted"
-            ? "Wait for a response"
-            : "New opportunity",
-        source: selectedRelationship.source || "Reddit",
+        status: nextStep,
+        source: "Reddit",
         stage: finalStage,
         lastContacted: null,
         notes: "",
         assignedTo: "",
         contactName: `u/${redditUsername}`,
-        nextStep:
-          finalStage === "Contacted"
-            ? "Wait for a response"
-            : "Review opportunity",
+        nextStep,
         relationshipId: selectedRelationship.relationshipId || null,
         conversationId: selectedRelationship.conversationId || null,
         redditUsername,
-        avatarUrl: selectedRelationship.avatarUrl,
+        ...(clean(selectedRelationship.avatarUrl)
+          ? { avatarUrl: clean(selectedRelationship.avatarUrl) }
+          : {}),
         personKey:
-          selectedRelationship.personKey ||
+          clean(selectedRelationship.personKey) ||
           `reddit:${redditUsername.toLowerCase()}`,
-        profileUrl:
-          selectedRelationship.profileUrl || selectedRelationship.website,
-      });
+        profileUrl,
+      };
+
+      const resolvedUserId = clean(
+        userId || auth.currentUser?.uid || authenticatedUserId,
+      );
+      const resolvedWorkspaceId = clean(
+        workspaceId ||
+          searchParams.get("workspaceId") ||
+          searchParams.get("workspaceIdForReads"),
+      );
+      const resolvedPipelineId = clean(
+        pipelineId || searchParams.get("pipelineId"),
+      );
+
+      const isWorkspacePipeline =
+        Boolean(resolvedWorkspaceId) && Boolean(resolvedPipelineId);
+
+      if (isWorkspacePipeline) {
+        if (!resolvedUserId) {
+          throw new Error(
+            "You must be signed in before creating an opportunity.",
+          );
+        }
+
+        const selectedStageId =
+          clean(selectedStage?.id) || normalizeStageId(finalStage);
+
+        const stagePeopleCollection = collection(
+          db,
+          "users",
+          resolvedUserId,
+          "WorkSpace",
+          resolvedWorkspaceId,
+          "Pipeline",
+          resolvedPipelineId,
+          "Stages",
+          selectedStageId,
+          "People",
+        );
+
+        const opportunityRef = doc(stagePeopleCollection);
+        const createdAt = serverTimestamp();
+
+        const firestoreOpportunity = {
+          id: opportunityRef.id,
+          opportunityId: opportunityRef.id,
+          name: redditUsername,
+          displayName: `u/${redditUsername}`,
+          company: `u/${redditUsername}`,
+          contactName: `u/${redditUsername}`,
+          opportunityName: opportunityName.trim(),
+          nextStep,
+          status: nextStep,
+          source: "Reddit" as const,
+          stage: finalStage,
+          stageId: selectedStageId,
+          redditUsername,
+          personKey:
+            clean(selectedRelationship.personKey) ||
+            `reddit:${redditUsername.toLowerCase()}`,
+          profileUrl,
+          website: profileUrl,
+          ...(clean(selectedRelationship.avatarUrl)
+            ? { avatarUrl: clean(selectedRelationship.avatarUrl) }
+            : {}),
+          ...(clean(selectedRelationship.relationshipId)
+            ? { relationshipId: clean(selectedRelationship.relationshipId) }
+            : {}),
+          ...(clean(selectedRelationship.conversationId)
+            ? { conversationId: clean(selectedRelationship.conversationId) }
+            : {}),
+          relationshipOptionId: selectedRelationship.id,
+          pipelineId: resolvedPipelineId,
+          workspaceId: resolvedWorkspaceId,
+          ownerUid: resolvedUserId,
+          ownerUidForReads: resolvedUserId,
+          type: "Lead" as const,
+          active: true,
+          archived: false,
+          deleted: false,
+          lastContacted: null,
+          createdAt,
+          updatedAt: createdAt,
+          firestorePath:
+            `users/${resolvedUserId}/WorkSpace/${resolvedWorkspaceId}/` +
+            `Pipeline/${resolvedPipelineId}/Stages/${selectedStageId}/` +
+            `People/${opportunityRef.id}`,
+        };
+
+        await setDoc(opportunityRef, firestoreOpportunity);
+
+        try {
+          await updateDoc(
+            doc(
+              db,
+              "users",
+              resolvedUserId,
+              "WorkSpace",
+              resolvedWorkspaceId,
+              "Pipeline",
+              resolvedPipelineId,
+            ),
+            {
+              leadCount: increment(1),
+              contactCount: increment(1),
+              totalContacts: increment(1),
+              updatedAt: serverTimestamp(),
+            },
+          );
+        } catch (counterError) {
+          console.warn(
+            "Opportunity saved, but pipeline counters were not updated.",
+            counterError,
+          );
+        }
+      } else {
+        await onSave(finalStage, opportunityData);
+      }
 
       onClose();
     } catch (saveError) {
@@ -449,7 +627,7 @@ export default function AddLeadModal({
                         onChange={(event) =>
                           setRelationshipQuery(event.target.value)
                         }
-                        placeholder="Search All Relationships"
+                        placeholder="Search Opportunity Feed or relationships"
                         className="min-w-0 flex-1 bg-transparent text-[12px] text-[#303030] outline-none placeholder:text-[#a5a5a5]"
                       />
                     </div>
@@ -494,7 +672,7 @@ export default function AddLeadModal({
                       filteredRelationships.length === 0 ? (
                         <div className="px-3 py-5 text-center text-[11px] leading-4 text-[#999999]">
                           {relationships.length === 0
-                            ? "No relationships yet. Add someone to All Relationships first."
+                            ? "No people were found in Opportunity Feed lists or All Relationships."
                             : "No matching relationships found."}
                         </div>
                       ) : null}

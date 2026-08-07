@@ -444,30 +444,6 @@ function slugifyFirebaseId(value: string) {
   return slug || `item_${Date.now()}`;
 }
 
-function buildHrefWithParams(
-  path: string,
-  paramsToSet: Record<
-    string,
-    string | null | undefined
-  > = {},
-) {
-  const params = new URLSearchParams();
-
-  Object.entries(paramsToSet).forEach(
-    ([key, value]) => {
-      if (value) {
-        params.set(key, value);
-      }
-    },
-  );
-
-  const queryString = params.toString();
-
-  return queryString
-    ? `${path}?${queryString}`
-    : path;
-}
-
 type PreviewLead = {
   name: string;
   website: string;
@@ -959,18 +935,21 @@ export default function CreateOutreachListPage({
     return () => unsubscribe();
   }, []);
 
-  const workspaceReadId = cleanId(
-    currentUser?.uid,
-  );
+  const workspaceReadId = cleanId(currentUser?.uid);
 
-  const workspaceId = workspaceReadId;
-  const businessId = workspaceReadId;
-
-  const projectId = cleanId(
-    searchParams.get("projectIdForReads") ||
+  // The selected project is the active Bantico workspace in the current UI.
+  // Keep several aliases so older sessions still resolve the same workspace.
+  const workspaceId = cleanId(
+    searchParams.get("workspaceIdForReads") ||
+      searchParams.get("workspaceId") ||
+      searchParams.get("projectIdForReads") ||
       searchParams.get("projectId") ||
-      storedProjectId,
+      storedProjectId ||
+      workspaceReadId,
   );
+
+  const businessId = workspaceReadId;
+  const projectId = workspaceId;
 
   const filteredTemplates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -998,20 +977,12 @@ export default function CreateOutreachListPage({
       return;
     }
 
-    const fallbackHref = buildHrefWithParams(
-      "/outreach",
-      {
-        outreachListId: "sales",
-        view: "detail",
-      },
-    );
-
     if (typeof window !== "undefined" && window.history.length > 1) {
       router.back();
       return;
     }
 
-    router.push(fallbackHref);
+    router.push("/pipeline");
   }
 
   function startNaming(template: OutreachTemplate) {
@@ -1058,12 +1029,12 @@ export default function CreateOutreachListPage({
     }
 
     if (!workspaceReadId) {
-      setError("You must be signed in to create a list.");
+      setError("You must be signed in to create a pipeline.");
       return;
     }
 
-    if (!projectId) {
-      setError("Missing project. Select a project and try again.");
+    if (!workspaceId) {
+      setError("Missing workspace. Select a workspace and try again.");
       return;
     }
 
@@ -1073,19 +1044,39 @@ export default function CreateOutreachListPage({
     setError("");
 
     try {
-      const listRef = doc(
+      // Canonical storage requested by the app:
+      // users/{userId}/WorkSpace/{workspaceId}/Pipeline/{pipelineId}
+      const pipelineRef = doc(
         collection(
           db,
-          "businesses",
+          "users",
           workspaceReadId,
-          "Projects",
-          projectId,
-          "OutreachLists",
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
         ),
       );
 
-      const now = serverTimestamp();
+      // Keep a compatibility mirror because the current pipeline board reads
+      // users/{userId}/pipelines/{pipelineId}. The canonical workspace document
+      // and this mirror share the same ID.
+      const legacyPipelineRef = doc(
+        db,
+        "users",
+        workspaceReadId,
+        "pipelines",
+        pipelineRef.id,
+      );
 
+      const workspaceRef = doc(
+        db,
+        "users",
+        workspaceReadId,
+        "WorkSpace",
+        workspaceId,
+      );
+
+      const now = serverTimestamp();
       const usedStageIds = new Set<string>();
 
       const normalizedStages = stages.map((stage, index) => {
@@ -1113,93 +1104,143 @@ export default function CreateOutreachListPage({
         };
       });
 
-      const batch = writeBatch(db);
+      const selectedCategories = Array.from(
+        new Set(
+          [
+            ...Array.from(selectedUseCases),
+            ...(selectedTemplate.useCases || []),
+            ...(selectedTemplate.tags || []),
+          ]
+            .map((value) => value.trim())
+            .filter(Boolean),
+        ),
+      );
 
-      batch.set(listRef, {
-        id: listRef.id,
-
+      const pipelineData = {
+        id: pipelineRef.id,
+        pipelineId: pipelineRef.id,
         name,
         title: name,
         listName: name,
-
         emoji: selectedTemplate.emoji,
-        type: "outreach_list",
-        listType: "outreach",
-        recordType: "companies",
-
+        type: "pipeline",
+        listType: "pipeline",
+        recordType: "people",
         templateId: selectedTemplate.id,
         templateName: selectedTemplate.name,
         templateDescription: selectedTemplate.description,
         previewImage: selectedTemplate.previewImage,
-
-        useCases: selectedTemplate.useCases || [],
+        categories: selectedCategories,
+        selectedCategories,
+        useCases: Array.from(
+          new Set([
+            ...Array.from(selectedUseCases),
+            ...(selectedTemplate.useCases || []),
+          ]),
+        ),
         tags: selectedTemplate.tags || [],
-
         defaultView: "pipeline",
         stageCount: normalizedStages.length,
         stages: normalizedStages,
-
+        columnCalculations: {},
         leadCount: 0,
         contactCount: 0,
         totalContacts: 0,
-
         ownerUid: workspaceReadId,
         ownerUidForReads: workspaceReadId,
         businessId: businessId || workspaceReadId,
-        workspaceId: workspaceId || workspaceReadId,
+        workspaceId,
         projectId,
-
-        firestorePath: `businesses/${workspaceReadId}/Projects/${projectId}/OutreachLists/${listRef.id}`,
-
+        canonicalFirestorePath: `users/${workspaceReadId}/WorkSpace/${workspaceId}/Pipeline/${pipelineRef.id}`,
+        legacyFirestorePath: `users/${workspaceReadId}/pipelines/${pipelineRef.id}`,
+        firestorePath: `users/${workspaceReadId}/WorkSpace/${workspaceId}/Pipeline/${pipelineRef.id}`,
         active: true,
         archived: false,
         deleted: false,
-
         createdAt: now,
         updatedAt: now,
+      };
+
+      const batch = writeBatch(db);
+
+      batch.set(
+        workspaceRef,
+        {
+          id: workspaceId,
+          workspaceId,
+          ownerUid: workspaceReadId,
+          updatedAt: now,
+        },
+        { merge: true },
+      );
+
+      batch.set(pipelineRef, pipelineData);
+      batch.set(legacyPipelineRef, {
+        ...pipelineData,
+        firestorePath: `users/${workspaceReadId}/pipelines/${pipelineRef.id}`,
+        canonicalFirestorePath: `users/${workspaceReadId}/WorkSpace/${workspaceId}/Pipeline/${pipelineRef.id}`,
       });
 
       normalizedStages.forEach((stage) => {
-        const stageRef = doc(
+        const canonicalStageRef = doc(
           db,
-          "businesses",
+          "users",
           workspaceReadId,
-          "Projects",
-          projectId,
-          "OutreachLists",
-          listRef.id,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+          pipelineRef.id,
           "Stages",
           stage.id,
         );
 
-        batch.set(stageRef, {
-          ...stage,
-          outreachListId: listRef.id,
+        const legacyStageRef = doc(
+          db,
+          "users",
+          workspaceReadId,
+          "pipelines",
+          pipelineRef.id,
+          "stages",
+          stage.id,
+        );
 
+        const stageData = {
+          ...stage,
+          pipelineId: pipelineRef.id,
           ownerUid: workspaceReadId,
           ownerUidForReads: workspaceReadId,
           businessId: businessId || workspaceReadId,
-          workspaceId: workspaceId || workspaceReadId,
+          workspaceId,
           projectId,
-
-          firestorePath: `businesses/${workspaceReadId}/Projects/${projectId}/OutreachLists/${listRef.id}/Stages/${stage.id}`,
-
           createdAt: now,
           updatedAt: now,
+        };
+
+        batch.set(canonicalStageRef, {
+          ...stageData,
+          firestorePath: `users/${workspaceReadId}/WorkSpace/${workspaceId}/Pipeline/${pipelineRef.id}/Stages/${stage.id}`,
+        });
+
+        batch.set(legacyStageRef, {
+          ...stageData,
+          firestorePath: `users/${workspaceReadId}/pipelines/${pipelineRef.id}/stages/${stage.id}`,
         });
       });
 
       await batch.commit();
 
-      router.push(
-        buildHrefWithParams("/outreach", {
-          outreachListId: listRef.id,
-          view: "detail",
-        }),
-      );
+      onClose?.();
+
+      const nextParams = new URLSearchParams();
+      nextParams.set("pipelineId", pipelineRef.id);
+      nextParams.set("view", "detail");
+      nextParams.set("workspaceId", workspaceId);
+
+      router.push(`/pipeline?${nextParams.toString()}`);
+      router.refresh();
     } catch (err) {
-      console.error("Failed to create outreach list:", err);
-      setError("Could not create the list. Try again.");
+      console.error("Failed to create pipeline:", err);
+      setError("Could not create the pipeline. Try again.");
     } finally {
       setCreating(false);
     }

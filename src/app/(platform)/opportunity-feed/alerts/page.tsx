@@ -624,15 +624,45 @@ function buildOpportunityWatchlistData(
   opportunity: Opportunity,
   relationshipDocumentId: string,
   isNewWatchlistEntry: boolean,
+  originTrackedSearch: TrackedSearch | null,
 ) {
   const username = opportunity.redditUsername.replace(/^u\//i, "").trim();
   const displayName = opportunity.displayName || username;
+
+  // Save the exact Opportunity Feed list that was open when the user clicked
+  // “Add to watchlist”. The arrays remain for opportunities found by multiple
+  // tracked searches, while these origin fields preserve the single source.
+  const originTrackedSearchName =
+    originTrackedSearch?.name ||
+    opportunity.searchNames[0] ||
+    "Opportunity feed";
+  const originTrackedSearchDocumentId =
+    originTrackedSearch?.id || opportunity.searchIds[0] || "";
+  const originTrackedSearchId =
+    originTrackedSearch?.searchId ||
+    originTrackedSearchDocumentId ||
+    opportunity.searchIds[0] ||
+    "";
+  const originTrackedSearchQuery = originTrackedSearch?.query || "";
+  const originTrackedSearchUrl = originTrackedSearchId
+    ? `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
+        originTrackedSearchId,
+      )}`
+    : "/opportunity-feed/alerts";
 
   return {
     relationshipId: relationshipDocumentId,
     personKey: `reddit:${username.toLowerCase()}`,
     platform: "reddit",
     source: "opportunity_feed",
+    addedFrom: "opportunity_feed",
+    addedFromListName: originTrackedSearchName,
+    addedFromLabel: originTrackedSearchName,
+    originTrackedSearchName,
+    originTrackedSearchDocumentId,
+    originTrackedSearchId,
+    originTrackedSearchQuery,
+    originTrackedSearchUrl,
     redditUsername: username,
     displayName,
     profileUrl: opportunity.profileUrl,
@@ -640,10 +670,23 @@ function buildOpportunityWatchlistData(
     active: true,
     reason: opportunity.reason,
     evidenceUrl: opportunity.latestEvidenceUrl,
+    sourceEvidenceTitle: opportunity.latestEvidence,
+    sourceEvidenceUrl: opportunity.latestEvidenceUrl,
+    sourceWhyTheyMatch: opportunity.reason,
+    sourceIntent: opportunity.intent,
+    sourceMatchScore: opportunity.matchScore,
+    sourceSubreddit: opportunity.subreddit,
+    sourceDiscoveredAtMs: opportunity.discoveredAt || null,
     trackedSearchIds: opportunity.searchIds,
     trackedSearchNames: opportunity.searchNames,
     updatedAt: serverTimestamp(),
-    ...(isNewWatchlistEntry ? { createdAt: serverTimestamp() } : {}),
+    ...(isNewWatchlistEntry
+      ? {
+          createdAt: serverTimestamp(),
+          watchingSince: serverTimestamp(),
+          addedToWatchlistAt: serverTimestamp(),
+        }
+      : {}),
   };
 }
 
@@ -1470,8 +1513,8 @@ function OpportunityHoverCard({
             className={[
               "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
               relationshipAdded
-                ? "border-[#cfe3d2] bg-[#edf7ee] text-[#32623a]"
-                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+                ? "border-[#cfe3d2] bg-[#fff] text-[#44464a]"
+                : "border-[#dfe0e3] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
             ].join(" ")}
             style={{ borderRadius: 8 }}
           >
@@ -1497,8 +1540,8 @@ function OpportunityHoverCard({
             className={[
               "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
               watching
-                ? "border-[#ddd8fa] bg-[#f3f0ff] text-[#6952ad]"
-                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+                ? "border-[#ddd8fa] bg-[#fff] text-[#44464a]"
+                : "border-[#dfe0e3] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
             ].join(" ")}
             style={{ borderRadius: 8 }}
           >
@@ -3021,6 +3064,7 @@ export default function OpportunityFeedPage() {
             opportunity,
             relationshipDocumentId,
             !existingWatchlistEntry.exists(),
+            selectedTrackedSearch,
           ),
           { merge: true },
         );

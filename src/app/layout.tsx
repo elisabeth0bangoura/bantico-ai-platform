@@ -5,6 +5,7 @@ import localFont from "next/font/local";
 import { Geist } from "next/font/google";
 import Script from "next/script";
 import { cn } from "@/lib/utils";
+import MixpanelAnalytics from "@/components/analytics/MixpanelAnalytics";
 
 const geist = Geist({
   subsets: ["latin"],
@@ -67,11 +68,14 @@ const structuredData = {
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://app.bantico.com"),
+
   title: {
     default: "Bantico App | Know Which Leads Are Warm Right Now",
     template: "%s | Bantico",
   },
+
   description: siteDescription,
+
   keywords: [
     "Bantico app",
     "known lead intent",
@@ -118,19 +122,23 @@ export const metadata: Metadata = {
     "B2B cold email agencies",
     "agency client reporting",
   ],
+
   applicationName: "Bantico",
   authors: [{ name: "Bantico" }],
   creator: "Bantico",
   publisher: "Bantico",
+
   alternates: {
     canonical: "https://app.bantico.com",
   },
+
   openGraph: {
     title: "Bantico App | Know Which Leads Are Warm Right Now",
     description: siteDescription,
     url: "https://app.bantico.com",
     siteName: "Bantico",
     type: "website",
+
     images: [
       {
         url: "/og-image.png",
@@ -140,15 +148,18 @@ export const metadata: Metadata = {
       },
     ],
   },
+
   twitter: {
     card: "summary_large_image",
     title: "Bantico App | Know Which Leads Are Warm Right Now",
     description: siteDescription,
     images: ["/og-image.png"],
   },
+
   robots: {
     index: false,
     follow: false,
+
     googleBot: {
       index: false,
       follow: false,
@@ -157,6 +168,7 @@ export const metadata: Metadata = {
       "max-video-preview": -1,
     },
   },
+
   icons: {
     icon: "/favicon.ico?v=305",
     shortcut: "/favicon.ico?v=305",
@@ -176,12 +188,11 @@ export default function RootLayout({
       style={{ backgroundColor: "#EFEFEB" }}
       className={cn("font-sans", geist.variable)}
     >
-   
       <body
         className={`${inter.className} ${inter.variable} ${literata.variable}`}
         suppressHydrationWarning
       >
-     
+        <MixpanelAnalytics />
 
         {children}
       </body>

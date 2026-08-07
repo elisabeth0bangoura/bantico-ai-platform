@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Bell,
@@ -16,22 +16,34 @@ import {
   doc,
   limit,
   onSnapshot,
+  orderBy,
   query as firestoreQuery,
   serverTimestamp,
   updateDoc,
   writeBatch,
   type DocumentData,
 } from "firebase/firestore";
-import { getFunctions, httpsCallableFromURL } from "firebase/functions";
+import { getFunctions, httpsCallable } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
 
-const REFRESH_REDDIT_NOTIFICATIONS_URL =
-  process.env.NEXT_PUBLIC_REFRESH_REDDIT_NOTIFICATIONS_URL ||
-  "https://europe-west1-bantico-4d895.cloudfunctions.net/refreshMyZernioRedditNotifications";
 
 const NOTIFICATION_REFRESH_INTERVAL_MS = 5 * 60_000;
 const NOTIFICATION_REFRESH_THROTTLE_MS = 60_000;
+
+const FALLBACK_REDDIT_AVATAR_DATA_URI =
+  "data:image/svg+xml;charset=UTF-8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="32" fill="#E9EEF9"/>
+      <circle cx="32" cy="34" r="18" fill="#7C94D8"/>
+      <circle cx="25" cy="32" r="2.5" fill="white"/>
+      <circle cx="39" cy="32" r="2.5" fill="white"/>
+      <path d="M24 41c5 4 11 4 16 0" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="M32 16l7-5" fill="none" stroke="#7C94D8" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="41" cy="10" r="3" fill="#7C94D8"/>
+    </svg>`,
+  );
 
 type RefreshRedditNotificationsResponse = {
   success: boolean;
@@ -73,6 +85,7 @@ type NotificationDoc = {
   previousLikeCount?: number;
   avatar?: string;
   avatarUrl?: string;
+  redditAvatarUrl?: string;
   profileImage?: string;
   profileImageUrl?: string;
   profilePicture?: string;
@@ -136,6 +149,42 @@ function normalizeStatusKey(value: unknown) {
 }
 
 const REDDIT_AVATAR_PATHS: string[][] = [
+  ["redditAvatarUrl"],
+  ["comment", "from", "picture"],
+  ["comment", "from", "avatar"],
+  ["comment", "from", "avatarUrl"],
+  ["comment", "from", "profileImage"],
+  ["comment", "from", "profileImageUrl"],
+  ["comment", "from", "profilePicture"],
+  ["comment", "from", "profilePictureUrl"],
+  ["comment", "from", "iconImg"],
+  ["comment", "from", "snoovatarImg"],
+  ["comment", "author", "picture"],
+  ["comment", "author", "avatar"],
+  ["comment", "author", "avatarUrl"],
+  ["comment", "author", "profileImage"],
+  ["comment", "author", "profileImageUrl"],
+  ["comment", "author", "profilePicture"],
+  ["from", "picture"],
+  ["from", "avatar"],
+  ["from", "avatarUrl"],
+  ["from", "profileImage"],
+  ["from", "profileImageUrl"],
+  ["from", "profilePicture"],
+  ["from", "profilePictureUrl"],
+  ["from", "iconImg"],
+  ["from", "snoovatarImg"],
+  ["author", "picture"],
+  ["author", "avatar"],
+  ["author", "avatarUrl"],
+  ["author", "profileImage"],
+  ["author", "profileImageUrl"],
+  ["author", "profilePicture"],
+  ["message", "sender", "picture"],
+  ["message", "sender", "avatar"],
+  ["message", "sender", "avatarUrl"],
+  ["message", "sender", "profileImage"],
+  ["message", "sender", "profilePicture"],
   ["participantPicture"],
   ["participantAvatar"],
   ["participantAvatarUrl"],
@@ -241,6 +290,40 @@ function normalizeRedditUsername(value: unknown) {
     .toLowerCase();
 }
 
+function getNotificationRedditUsername(notification: NotificationDoc) {
+  const directUsername = normalizeRedditUsername(notification.redditUsername);
+  if (directUsername) return directUsername;
+
+  const personKey = safeString(notification.personKey);
+  if (personKey.toLowerCase().startsWith("reddit:")) {
+    const personKeyUsername = normalizeRedditUsername(personKey);
+    if (personKeyUsername) return personKeyUsername;
+  }
+
+  const searchableText = [
+    notification.title,
+    notification.message,
+    notification.body,
+  ]
+    .map(safeString)
+    .join(" ");
+  const titleMatch = searchableText.match(/(?:^|\s)u\/([A-Za-z0-9_-]{3,20})/i);
+
+  return normalizeRedditUsername(titleMatch?.[1]);
+}
+
+function getDefaultRedditAvatar(username: string) {
+  if (!username) return "";
+
+  let hash = 0;
+  for (let index = 0; index < username.length; index += 1) {
+    hash = (hash * 31 + username.charCodeAt(index)) >>> 0;
+  }
+
+  const avatarNumber = (hash % 7) + 1;
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${avatarNumber}.png`;
+}
+
 function normalizeLookupValue(value: unknown) {
   return cleanId(value).toLowerCase();
 }
@@ -305,6 +388,16 @@ function buildRedditAvatarLookup(sources: RedditAvatarSource[]) {
       data.username,
       data.authorUsername,
       data.author,
+      readPathValue(data, ["from", "username"]),
+      readPathValue(data, ["from", "name"]),
+      readPathValue(data, ["author", "username"]),
+      readPathValue(data, ["author", "name"]),
+      readPathValue(data, ["comment", "from", "username"]),
+      readPathValue(data, ["comment", "from", "name"]),
+      readPathValue(data, ["comment", "author", "username"]),
+      readPathValue(data, ["comment", "author", "name"]),
+      readPathValue(data, ["message", "sender", "username"]),
+      readPathValue(data, ["message", "sender", "name"]),
       readPathValue(data, ["participant", "username"]),
       readPathValue(data, ["participant", "name"]),
       readPathValue(data, ["contact", "username"]),
@@ -329,7 +422,7 @@ function getNotificationAvatar(
   const chatId = normalizeLookupValue(notification.chatId);
   const conversationId = normalizeLookupValue(notification.conversationId);
   const personKey = normalizeLookupValue(notification.personKey);
-  const username = normalizeRedditUsername(notification.redditUsername);
+  const username = getNotificationRedditUsername(notification);
 
   const candidateKeys = [
     chatId ? `chat:${chatId}` : "",
@@ -345,7 +438,7 @@ function getNotificationAvatar(
     if (avatarUrl) return avatarUrl;
   }
 
-  return "";
+  return getDefaultRedditAvatar(username);
 }
 
 function isRedditPersonNotification(notification: NotificationDoc) {
@@ -405,7 +498,7 @@ function getNotificationKind(notification: NotificationDoc) {
 }
 
 function getNotificationActor(notification: NotificationDoc) {
-  const username = safeString(notification.redditUsername).replace(/^u\//i, "");
+  const username = getNotificationRedditUsername(notification);
 
   return username ? `u/${username}` : "Someone";
 }
@@ -469,29 +562,20 @@ function getNotificationPreview(notification: NotificationDoc) {
   return rawTitle && rawTitle !== cleanTitle ? rawTitle : "";
 }
 
-function getNotificationHref(notification: NotificationDoc) {
-  const explicitHref = safeString(notification.href);
+function getNotificationDetailHref(
+  notification: NotificationDoc,
+  avatarUrl = "",
+) {
+  const pathname = `/SidebarNotifications/${encodeURIComponent(notification.id)}`;
+  const cleanAvatarUrl = avatarUrl.trim();
 
-  if (explicitHref) return explicitHref;
+  if (!cleanAvatarUrl) return pathname;
 
-  const kind = getNotificationKind(notification);
-  const chatId = cleanId(notification.chatId);
-  const postId = cleanId(notification.postId);
-  const commentId = cleanId(notification.commentId);
+  const searchParams = new URLSearchParams({
+    avatar: cleanAvatarUrl,
+  });
 
-  if ((kind.includes("dm") || kind.includes("message")) && chatId) {
-    return `/inbox/chats?chatId=${encodeURIComponent(chatId)}`;
-  }
-
-  if ((kind.includes("comment") || kind.includes("upvote")) && postId) {
-    const query = new URLSearchParams({ postId });
-
-    if (commentId) query.set("commentId", commentId);
-
-    return `/inbox/comments?${query.toString()}`;
-  }
-
-  return "/pipeline";
+  return `${pathname}?${searchParams.toString()}`;
 }
 
 function formatNotificationTime(notification: NotificationDoc) {
@@ -559,7 +643,10 @@ function NotificationsPopover({
   notifications: NotificationDoc[];
   avatarLookup: RedditAvatarLookup;
   loading: boolean;
-  onOpenNotification: (notification: NotificationDoc) => void;
+  onOpenNotification: (
+    notification: NotificationDoc,
+    avatarUrl: string,
+  ) => void;
   onMarkAllAsRead: () => void;
 }) {
   if (!open) return null;
@@ -636,7 +723,7 @@ function NotificationsPopover({
                 <button
                   key={notification.id}
                   type="button"
-                  onClick={() => onOpenNotification(notification)}
+                  onClick={() => onOpenNotification(notification, avatarUrl)}
                   className={[
                     "flex min-h-[64px] w-full cursor-pointer items-start gap-[8px] rounded-[7px] p-[8px] text-left transition-colors hover:bg-black/[0.04]",
                     unread ? "bg-[#f8fbff]" : "bg-transparent",
@@ -650,9 +737,15 @@ function NotificationsPopover({
                       referrerPolicy="no-referrer"
                       className="mt-[1px] h-[32px] w-[32px] shrink-0 rounded-full object-cover"
                       onError={(event) => {
-                        // Do not replace a broken Zernio image with an icon,
-                        // initials, or a placeholder.
-                        event.currentTarget.style.display = "none";
+                        const image = event.currentTarget;
+
+                        if (image.src !== FALLBACK_REDDIT_AVATAR_DATA_URI) {
+                          image.onerror = null;
+                          image.src = FALLBACK_REDDIT_AVATAR_DATA_URI;
+                          return;
+                        }
+
+                        image.style.display = "none";
                       }}
                     />
                   ) : NotificationIcon ? (
@@ -755,7 +848,14 @@ export default function SidebarNotifications({
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [redditAvatarLookup, setRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
+  const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
+    useState<RedditAvatarLookup>({});
   const [redditAvatarsLoading, setRedditAvatarsLoading] = useState(true);
+
+  const combinedRedditAvatarLookup = useMemo(
+    () => ({ ...redditAvatarLookup, ...remoteRedditAvatarLookup }),
+    [redditAvatarLookup, remoteRedditAvatarLookup],
+  );
 
   const cleanUserId = cleanId(userId);
 
@@ -778,12 +878,12 @@ export default function SidebarNotifications({
 
     try {
       const functions = getFunctions(auth.app, "europe-west1");
-      const refreshNotifications = httpsCallableFromURL<
+      const refreshNotifications = httpsCallable<
         Record<string, never>,
         RefreshRedditNotificationsResponse
       >(
         functions,
-        REFRESH_REDDIT_NOTIFICATIONS_URL,
+        "refreshMyZernioRedditNotifications",
         { timeout: 180_000 },
       );
 
@@ -801,11 +901,28 @@ export default function SidebarNotifications({
 
     void refreshRedditNotifications(true);
 
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refreshRedditNotifications(true);
+      }
+    };
+
+    const refreshWhenFocused = () => {
+      void refreshRedditNotifications(true);
+    };
+
     const intervalId = window.setInterval(() => {
       void refreshRedditNotifications();
     }, NOTIFICATION_REFRESH_INTERVAL_MS);
 
-    return () => window.clearInterval(intervalId);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    window.addEventListener("focus", refreshWhenFocused);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+      window.removeEventListener("focus", refreshWhenFocused);
+    };
   }, [cleanUserId, refreshRedditNotifications]);
 
   useEffect(() => {
@@ -820,6 +937,7 @@ export default function SidebarNotifications({
     const unsubscribe = onSnapshot(
       firestoreQuery(
         collection(db, "users", cleanUserId, "notifications"),
+        orderBy("createdAt", "desc"),
         limit(100),
       ),
       (snapshot) => {
@@ -858,6 +976,7 @@ export default function SidebarNotifications({
   useEffect(() => {
     if (!cleanUserId) {
       setRedditAvatarLookup({});
+      setRemoteRedditAvatarLookup({});
       setRedditAvatarsLoading(false);
       return;
     }
@@ -866,17 +985,22 @@ export default function SidebarNotifications({
 
     let chatSources: RedditAvatarSource[] = [];
     let profileSources: RedditAvatarSource[] = [];
+    let inboxCommentSources: RedditAvatarSource[] = [];
     let chatsLoaded = false;
     let profilesLoaded = false;
+    let inboxCommentsLoaded = false;
 
     const publishAvatarLookup = () => {
-      // Profiles are placed after chats so the dedicated Zernio profile record
-      // wins when both records contain an image for the same Reddit user.
+      // Dedicated profiles are placed last so they win over chat/comment records.
       setRedditAvatarLookup(
-        buildRedditAvatarLookup([...chatSources, ...profileSources]),
+        buildRedditAvatarLookup([
+          ...chatSources,
+          ...inboxCommentSources,
+          ...profileSources,
+        ]),
       );
 
-      if (chatsLoaded && profilesLoaded) {
+      if (chatsLoaded && profilesLoaded && inboxCommentsLoaded) {
         setRedditAvatarsLoading(false);
       }
     };
@@ -923,11 +1047,94 @@ export default function SidebarNotifications({
       },
     );
 
+    const unsubscribeInboxComments = onSnapshot(
+      firestoreQuery(
+        collection(db, "users", cleanUserId, "redditInboxComments"),
+        limit(500),
+      ),
+      (snapshot) => {
+        inboxCommentSources = snapshot.docs.map((commentDocument) => ({
+          id: commentDocument.id,
+          data: commentDocument.data(),
+        }));
+        inboxCommentsLoaded = true;
+        publishAvatarLookup();
+      },
+      (error) => {
+        console.error("Failed to load Reddit comment avatars:", error);
+        inboxCommentSources = [];
+        inboxCommentsLoaded = true;
+        publishAvatarLookup();
+      },
+    );
+
     return () => {
       unsubscribeChats();
       unsubscribeProfiles();
+      unsubscribeInboxComments();
     };
   }, [cleanUserId]);
+
+  useEffect(() => {
+    const usernames = Array.from(
+      new Set(
+        notifications
+          .map(getNotificationRedditUsername)
+          .filter(Boolean),
+      ),
+    ).filter(
+      (username) =>
+        !redditAvatarLookup[`username:${username}`] &&
+        !remoteRedditAvatarLookup[`username:${username}`],
+    );
+
+    if (usernames.length === 0) return;
+
+    const controller = new AbortController();
+
+    void fetch("/api/reddit/profile-avatars", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ usernames: usernames.slice(0, 50) }),
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return {};
+
+        const payload = (await response.json()) as {
+          avatars?: Record<string, string>;
+        };
+
+        return payload.avatars || {};
+      })
+      .then((avatars) => {
+        const nextLookup: RedditAvatarLookup = {};
+
+        Object.entries(avatars).forEach(([rawUsername, rawAvatarUrl]) => {
+          const username = normalizeRedditUsername(rawUsername);
+          const avatarUrl = cleanAvatarUrl(rawAvatarUrl);
+          if (!username || !avatarUrl) return;
+
+          nextLookup[`username:${username}`] = avatarUrl;
+          nextLookup[`person:reddit:${username}`] = avatarUrl;
+        });
+
+        if (Object.keys(nextLookup).length > 0) {
+          setRemoteRedditAvatarLookup((current) => ({
+            ...current,
+            ...nextLookup,
+          }));
+        }
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        console.error("Failed to fetch missing Reddit profile images:", error);
+      });
+
+    return () => controller.abort();
+  }, [notifications, redditAvatarLookup, remoteRedditAvatarLookup]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -986,7 +1193,10 @@ export default function SidebarNotifications({
     }
   }
 
-  async function openNotification(notification: NotificationDoc) {
+  async function openNotification(
+    notification: NotificationDoc,
+    avatarUrl: string,
+  ) {
     const wasUnread = isNotificationUnread(notification);
 
     if (wasUnread) {
@@ -1016,7 +1226,7 @@ export default function SidebarNotifications({
     }
 
     setNotificationsOpen(false);
-    router.push(getNotificationHref(notification));
+    router.push(getNotificationDetailHref(notification, avatarUrl));
   }
 
   async function markAllNotificationsAsRead() {
@@ -1104,9 +1314,11 @@ export default function SidebarNotifications({
         onClose={() => setNotificationsOpen(false)}
         top={notificationsTop}
         notifications={notifications}
-        avatarLookup={redditAvatarLookup}
+        avatarLookup={combinedRedditAvatarLookup}
         loading={notificationsLoading || redditAvatarsLoading}
-        onOpenNotification={(notification) => void openNotification(notification)}
+        onOpenNotification={(notification, avatarUrl) =>
+          void openNotification(notification, avatarUrl)
+        }
         onMarkAllAsRead={() => void markAllNotificationsAsRead()}
       />
     </>

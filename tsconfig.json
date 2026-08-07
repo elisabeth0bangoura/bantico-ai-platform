@@ -29,6 +29,6 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts",
     "**/*.mts"
-, "src/app/(platform)/lists/[listId]", "functions/Reddit/inbox/chats/page.js"  ],
+, "src/app/(platform)/lists/[listId]", "functions/Reddit/inbox/chats/page.js", "functions/Reddit/watchlists/page.js", "functions/Reddit/watchlists/watchListMonitor.js"  ],
   "exclude": ["node_modules"]
 }

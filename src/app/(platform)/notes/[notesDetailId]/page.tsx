@@ -2,7 +2,6 @@
 
 import React, {
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -53,7 +52,7 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 
-type FakeNoteType =
+type NoteSeedType =
   | "client_note"
   | "company_note"
   | "follow_up"
@@ -62,7 +61,7 @@ type FakeNoteType =
   | "template"
   | "archived";
 
-type FakeNote = {
+type NoteSeed = {
   id: string;
   title: string;
   body: string;
@@ -72,13 +71,23 @@ type FakeNote = {
   relatedTo: string;
   company: string;
   companyDomain: string;
-  type: FakeNoteType;
+  type: NoteSeedType;
 };
 
 type NoteRelation = {
   relatedTo: string;
   company: string;
   companyDomain: string;
+};
+
+type NoteRecord = {
+  id: string;
+  name: string;
+  domain: string;
+  type: "Company" | "Person";
+  logoUrl?: string;
+  source?: string;
+  profileUrl?: string;
 };
 
 type NoteStatus = "active" | "draft" | "completed" | "archived";
@@ -254,116 +263,7 @@ const TEXT_COLOR_OPTIONS = [
   { label: "Red", hex: "#b42318", swatch: "bg-[#b42318]" },
 ];
 
-const FAKE_NOTES: FakeNote[] = [
-  {
-    id: "note-1",
-    title: "Client wants one simple place for payments and reminders",
-    body: "Sarah said she still manages most work manually, but payments and follow-ups become messy once there are more than a few active clients.",
-    group: "Today",
-    updatedLabel: "Updated today",
-    updatedRaw: "Today",
-    relatedTo: "Sarah Chen",
-    company: "North Labs",
-    companyDomain: "vercel.com",
-    type: "client_note",
-  },
-  {
-    id: "note-2",
-    title: "Ask Vinny what becomes messy first after 8–10 clients",
-    body: "Good question to continue the conversation: payments, project status, follow-ups, deadlines, or something else?",
-    group: "Today",
-    updatedLabel: "Updated today",
-    updatedRaw: "Today",
-    relatedTo: "Vinny",
-    company: "Shopify Studio",
-    companyDomain: "shopify.com",
-    type: "follow_up",
-  },
-  {
-    id: "note-3",
-    title: "Phil validates notes + payment status + simple tasks",
-    body: "Phil’s workflow seems close to the first version: client list, basic notes, payment status, reminders, and small task list.",
-    group: "Today",
-    updatedLabel: "Updated today",
-    updatedRaw: "Today",
-    relatedTo: "Phil",
-    company: "Freelance Web Design",
-    companyDomain: "webflow.com",
-    type: "company_note",
-  },
-  {
-    id: "note-4",
-    title: "MailerBrows wants monthly outreach package",
-    body: "Potential package: $1,500/month. Needs clear start date, end date, payment link, and renewal reminder.",
-    group: "Yesterday",
-    updatedLabel: "Updated yesterday",
-    updatedRaw: "Yesterday",
-    relatedTo: "David Okavo",
-    company: "MailerBrows Inc",
-    companyDomain: "gmail.com",
-    type: "pricing",
-  },
-  {
-    id: "note-5",
-    title: "Peec AI needs Reddit outreach research",
-    body: "Create list of relevant communities, save useful posts, and prepare soft comment angles instead of direct promotion.",
-    group: "Yesterday",
-    updatedLabel: "Updated yesterday",
-    updatedRaw: "Yesterday",
-    relatedTo: "Growth team",
-    company: "Peec AI",
-    companyDomain: "peec.ai",
-    type: "project",
-  },
-  {
-    id: "note-6",
-    title: "Apple content creator project needs tighter scope",
-    body: "Client name is messy in Firebase. Need clean display name, logo, amount, payment status, and active work shown properly.",
-    group: "This week",
-    updatedLabel: "Updated 2 days ago",
-    updatedRaw: "2 days ago",
-    relatedTo: "Elizabeth",
-    company: "Apple Inc",
-    companyDomain: "apple.com",
-    type: "project",
-  },
-  {
-    id: "note-7",
-    title: "Luna Bakery prefers WhatsApp updates",
-    body: "Use short messages. They respond faster on WhatsApp than email. Payment reminder should be friendly, not formal.",
-    group: "This week",
-    updatedLabel: "Updated 3 days ago",
-    updatedRaw: "3 days ago",
-    relatedTo: "Luna",
-    company: "Luna Bakery",
-    companyDomain: "shopify.com",
-    type: "client_note",
-  },
-  {
-    id: "note-8",
-    title: "Alo Studio content package could become recurring",
-    body: "They liked the first Instagram draft. Next note: ask if they want a monthly content package with fixed deliverables.",
-    group: "May 21",
-    updatedLabel: "Updated May 21",
-    updatedRaw: "May 21",
-    relatedTo: "Mia",
-    company: "Alo Studio",
-    companyDomain: "instagram.com",
-    type: "follow_up",
-  },
-  {
-    id: "note-9",
-    title: "Scale Match wants simple agreement before payment",
-    body: "They asked for a short written agreement first. Add protection note: deposit, cancellation terms, and scope clarity.",
-    group: "May 21",
-    updatedLabel: "Updated May 21",
-    updatedRaw: "May 21",
-    relatedTo: "Operations",
-    company: "Scale Match",
-    companyDomain: "slack.com",
-    type: "company_note",
-  },
-];
+const FONT_SIZE_OPTIONS = Array.from({ length: 23 }, (_, index) => index + 10);
 
 function makeId(prefix = "block") {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -381,7 +281,7 @@ function readRouteParamValue(value: unknown) {
   return decodeURIComponent(String(value || "")).trim();
 }
 
-function noteTypeLabel(type: FakeNoteType) {
+function noteTypeLabel(type: NoteSeedType) {
   if (type === "client_note") return "Client note";
   if (type === "company_note") return "Company note";
   if (type === "follow_up") return "Follow-up";
@@ -419,7 +319,7 @@ function createBlock(type: BlockType, text = defaultTextForBlock(type)): NoteBlo
   };
 }
 
-function createDefaultBlocks(note: FakeNote | null): NoteBlock[] {
+function createDefaultBlocks(note: NoteSeed | null): NoteBlock[] {
   if (!note) {
     return [
       createBlock("title", "Untitled note"),
@@ -1359,7 +1259,7 @@ function normalizeImageTextSide(value: unknown): "left" | "right" {
   return value === "left" ? "left" : "right";
 }
 
-function normalizeBlocks(value: unknown, note: FakeNote | null): NoteBlock[] {
+function normalizeBlocks(value: unknown, note: NoteSeed | null): NoteBlock[] {
   if (!Array.isArray(value)) return createDefaultBlocks(note);
 
   const normalized = value
@@ -1698,7 +1598,112 @@ function normalizeCompanyDomain(value: unknown) {
     .toLowerCase();
 }
 
-function createRelationFromNote(note: FakeNote | null): NoteRelation {
+function normalizeRedditRecordName(value: unknown) {
+  return String(value ?? "")
+    .trim()
+    .replace(/^u\//i, "")
+    .replace(/^#+/, "")
+    .trim();
+}
+
+function createRecordFromItem(
+  item: NoteTakeComponentItem | undefined,
+  note: NoteSeed | null,
+): NoteRecord {
+  const explicitType = item?.recordType === "Company" ? "Company" : "Person";
+  const rawName =
+    item?.recordName ||
+    (explicitType === "Person" ? item?.clientName : item?.companyName) ||
+    note?.relatedTo ||
+    note?.company ||
+    "";
+  const name =
+    explicitType === "Person"
+      ? normalizeRedditRecordName(rawName) || "Unknown Reddit user"
+      : String(rawName || "No company").trim();
+
+  return {
+    id: String(item?.recordId || item?.clientId || name || "record").trim(),
+    name,
+    domain:
+      explicitType === "Company"
+        ? normalizeCompanyDomain(item?.companyDomain || note?.companyDomain || "")
+        : "",
+    type: explicitType,
+    logoUrl: item?.recordLogoUrl || item?.logoUrl || "",
+    source: item?.recordSource || (explicitType === "Person" ? "Reddit" : ""),
+    profileUrl: item?.recordProfileUrl || "",
+  };
+}
+
+function normalizeNoteRecord(
+  data: DocumentData,
+  fallback: NoteRecord,
+): NoteRecord {
+  const rawRecord =
+    data.record && typeof data.record === "object"
+      ? (data.record as Record<string, unknown>)
+      : null;
+  const storedType = String(rawRecord?.type || data.recordType || fallback.type);
+  const storedName = String(
+    rawRecord?.name || data.recordName || data.company || data.relatedTo || fallback.name,
+  ).trim();
+  const relatedPerson = normalizeRedditRecordName(
+    data.relatedTo || data.redditUsername || data.clientName || "",
+  );
+  const looksLikeLegacyHashtag = /^#+/.test(storedName);
+  const type: NoteRecord["type"] =
+    storedType === "Company" && !looksLikeLegacyHashtag
+      ? "Company"
+      : "Person";
+  const fallbackPersonName = normalizeRedditRecordName(fallback.name);
+  const hasSelectedRedditPerson =
+    fallback.type === "Person" &&
+    Boolean(fallbackPersonName) &&
+    !/^(unknown reddit user|unassigned|reddit user)$/i.test(fallbackPersonName);
+
+  const name =
+    type === "Person"
+      ? normalizeRedditRecordName(
+          looksLikeLegacyHashtag && hasSelectedRedditPerson
+            ? fallbackPersonName
+            : looksLikeLegacyHashtag && relatedPerson
+              ? relatedPerson
+              : storedName,
+        ) || relatedPerson || fallbackPersonName || "Unknown Reddit user"
+      : storedName || fallback.name;
+
+  return {
+    id: String(rawRecord?.id || data.recordId || fallback.id),
+    name,
+    domain:
+      type === "Company"
+        ? normalizeCompanyDomain(rawRecord?.domain || data.recordDomain || data.companyDomain || fallback.domain)
+        : "",
+    type,
+    logoUrl: String(rawRecord?.logoUrl || data.logoUrl || fallback.logoUrl || ""),
+    source: String(rawRecord?.source || data.recordSource || fallback.source || ""),
+    profileUrl: String(rawRecord?.profileUrl || data.recordProfileUrl || fallback.profileUrl || ""),
+  };
+}
+
+function relationFromRecord(record: NoteRecord): NoteRelation {
+  if (record.type === "Person") {
+    return {
+      relatedTo: normalizeRedditRecordName(record.name) || "Unassigned",
+      company: "No company",
+      companyDomain: "",
+    };
+  }
+
+  return {
+    relatedTo: "Unassigned",
+    company: record.name || "No company",
+    companyDomain: normalizeCompanyDomain(record.domain || ""),
+  };
+}
+
+function createRelationFromNote(note: NoteSeed | null): NoteRelation {
   return {
     relatedTo: note?.relatedTo || "Unassigned",
     company: note?.company || "No company",
@@ -1706,13 +1711,26 @@ function createRelationFromNote(note: FakeNote | null): NoteRelation {
   };
 }
 
-function normalizeNoteRelation(data: DocumentData, note: FakeNote | null): NoteRelation {
-  const fallback = createRelationFromNote(note);
+function normalizeNoteRelation(
+  data: DocumentData,
+  note: NoteSeed | null,
+  record: NoteRecord,
+): NoteRelation {
+  const recordFallback = relationFromRecord(record);
+  const noteFallback = createRelationFromNote(note);
 
   return {
-    relatedTo: cleanRelationText(data.relatedTo, fallback.relatedTo),
-    company: cleanRelationText(data.company, fallback.company),
-    companyDomain: normalizeCompanyDomain(data.companyDomain || fallback.companyDomain),
+    relatedTo: cleanRelationText(
+      data.relatedTo,
+      record.type === "Person" ? recordFallback.relatedTo : noteFallback.relatedTo,
+    ),
+    company: cleanRelationText(
+      data.company,
+      record.type === "Company" ? recordFallback.company : "No company",
+    ),
+    companyDomain: normalizeCompanyDomain(
+      data.companyDomain || (record.type === "Company" ? record.domain : ""),
+    ),
   };
 }
 
@@ -1724,182 +1742,121 @@ function faviconUrl(domain: string) {
   return `https://www.google.com/s2/favicons?domain=${domain}&sz=64`;
 }
 
-function RelationAvatar({ label }: { label: string }) {
+function RelationAvatar({
+  label,
+  imageUrl,
+}: {
+  label: string;
+  imageUrl?: string;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const cleanImageUrl = String(imageUrl || "").trim();
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [cleanImageUrl]);
+
+  if (cleanImageUrl && !imageFailed) {
+    return (
+      <span className="grid h-[22px] w-[22px] shrink-0 place-items-center overflow-hidden rounded-full bg-[#f1f1f1] ring-1 ring-black/[0.06]">
+        <img
+          src={cleanImageUrl}
+          alt={`${label} profile`}
+          width={22}
+          height={22}
+          className="block h-full w-full object-cover"
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setImageFailed(true)}
+        />
+      </span>
+    );
+  }
+
   return (
-    <span className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full bg-[#f1f1f1] text-[11px] font-semibold text-black/50 ring-1 ring-black/[0.06]">
+    <span
+      className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full bg-[#f1f1f1] text-[11px] font-semibold text-black/50 ring-1 ring-black/[0.06]"
+      title={label}
+      aria-label={`${label} profile fallback`}
+    >
       {relationInitial(label)}
     </span>
   );
 }
 
-const AVATAR_VARIANTS = [
-  {
-    bg: "#845EC2",
-    p1: "#F9C80E",
-    p2: "#F86624",
-    t1: "translate(-4 4) rotate(-108 40 40) scale(1.4)",
-    t2: "translate(-6 -6) rotate(-342 40 40) scale(1.4)",
-  },
-  {
-    bg: "#43BCCD",
-    p1: "#2D3047",
-    p2: "#FF6B6B",
-    t1: "translate(0 0) rotate(176 40 40) scale(1.2)",
-    t2: "translate(-4 -4) rotate(-84 40 40) scale(1.2)",
-  },
-  {
-    bg: "#4D96FF",
-    p1: "#845EC2",
-    p2: "#F9C80E",
-    t1: "translate(-2 2) rotate(-226 40 40) scale(1.5)",
-    t2: "translate(7 7) rotate(159 40 40) scale(1.5)",
-  },
-  {
-    bg: "#F86624",
-    p1: "#EA3546",
-    p2: "#43BCCD",
-    t1: "translate(0 0) rotate(32 40 40) scale(1.2)",
-    t2: "translate(0 0) rotate(-48 40 40) scale(1.2)",
-  },
-  {
-    bg: "#EA3546",
-    p1: "#43BCCD",
-    p2: "#2D3047",
-    t1: "translate(2 2) rotate(274 40 40) scale(1.5)",
-    t2: "translate(3 3) rotate(51 40 40) scale(1.5)",
-  },
-  {
-    bg: "#FFD93D",
-    p1: "#6BCB77",
-    p2: "#4D96FF",
-    t1: "translate(-6 -6) rotate(-102 40 40) scale(1.3)",
-    t2: "translate(5 5) rotate(333 40 40) scale(1.3)",
-  },
-  {
-    bg: "#2D3047",
-    p1: "#FF6B6B",
-    p2: "#FFD93D",
-    t1: "translate(2 2) rotate(18 40 40) scale(1.5)",
-    t2: "translate(-3 3) rotate(-27 40 40) scale(1.5)",
-  },
-];
+function readProfileValue(data: DocumentData | null, keys: string[]) {
+  if (!data) return "";
 
-function hashString(value: string) {
-  let hash = 0;
-  const input = String(value || "avatar");
+  for (const key of keys) {
+    const value = data[key];
 
-  for (let i = 0; i < input.length; i += 1) {
-    hash = (hash << 5) - hash + input.charCodeAt(i);
-    hash |= 0;
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
   }
 
-  return Math.abs(hash);
+  return "";
 }
 
-function BoringAvatar({
-  name,
-  seed,
-  size = 28,
-  variantIndex,
-}: {
-  name: string;
-  seed?: string;
-  size?: number;
-  variantIndex?: number;
-}) {
-  const reactId = useId();
-  const avatarSeed = `${name || "avatar"}-${seed || ""}`;
-  const hash = hashString(avatarSeed);
+function resolveSidebarUserName(data: DocumentData | null, user: User | null) {
+  const firstName = readProfileValue(data, ["first_name", "firstName", "firstname"]);
+  const lastName = readProfileValue(data, ["last_name", "lastName", "lastname"]);
+  const firstAndLast = [firstName, lastName].filter(Boolean).join(" ").trim();
 
-  const variant =
-    AVATAR_VARIANTS[
-      typeof variantIndex === "number"
-        ? Math.abs(variantIndex) % AVATAR_VARIANTS.length
-        : hash % AVATAR_VARIANTS.length
-    ];
+  if (firstAndLast) return firstAndLast;
 
-  const safeId = `${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}-${hash}`;
-  const maskId = `note-avatar-mask-${safeId}`;
-  const filterId = `note-avatar-filter-${safeId}`;
+  const savedName = readProfileValue(data, [
+    "full_name",
+    "fullName",
+    "displayName",
+    "name",
+    "userName",
+  ]);
 
-  return (
-    <svg
-      viewBox="0 0 80 80"
-      fill="none"
-      role="img"
-      xmlns="http://www.w3.org/2000/svg"
-      width={size}
-      height={size}
-      className="block"
-    >
-      <mask
-        id={maskId}
-        maskUnits="userSpaceOnUse"
-        x="0"
-        y="0"
-        width="80"
-        height="80"
-      >
-        <rect width="80" height="80" rx="160" fill="#FFFFFF" />
-      </mask>
+  if (savedName) return savedName;
 
-      <g mask={`url(#${maskId})`}>
-        <rect width="80" height="80" fill={variant.bg} />
+  const authName = user?.displayName?.trim();
+  if (authName) return authName;
 
-        <path
-          filter={`url(#${filterId})`}
-          d="M32.414 59.35L50.376 70.5H72.5v-71H33.728L26.5 13.381l19.057 27.08L32.414 59.35z"
-          fill={variant.p1}
-          transform={variant.t1}
-        />
+  const emailName = user?.email?.split("@")[0]?.trim();
+  return emailName || "User";
+}
 
-        <path
-          filter={`url(#${filterId})`}
-          d="M22.216 24L0 46.75l14.108 38.129L78 86l-3.081-59.276-22.378 4.005 12.972 20.186-23.35 27.395L22.215 24z"
-          fill={variant.p2}
-          transform={variant.t2}
-          style={{ mixBlendMode: "overlay" }}
-        />
-      </g>
+function sidebarProfileInitial(name: string) {
+  const cleanName = String(name || "User")
+    .replace(/[@._-]+/g, " ")
+    .trim();
 
-      <defs>
-        <filter
-          id={filterId}
-          filterUnits="userSpaceOnUse"
-          colorInterpolationFilters="sRGB"
-        >
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="7" result="effect1_foregroundBlur" />
-        </filter>
-      </defs>
-    </svg>
+  const firstCharacter = Array.from(cleanName).find((character) =>
+    /[A-Za-z0-9]/.test(character),
   );
+
+  return (firstCharacter || "U").toUpperCase();
 }
 
-function Avatar({
+function SidebarProfileBadge({
   name,
-  seed,
-  size = 28,
-  variantIndex,
+  size = 24,
+  round = false,
 }: {
   name: string;
-  seed?: string;
   size?: number;
-  variantIndex?: number;
+  round?: boolean;
 }) {
+  const label = String(name || "User").trim() || "User";
+
   return (
     <span
-      className="relative grid shrink-0 place-items-center overflow-hidden rounded-full bg-transparent"
+      className={[
+        "grid shrink-0 place-items-center bg-[#7B20A2] text-[11px] font-semibold leading-none text-white",
+        round ? "rounded-full" : "rounded-[6px]",
+      ].join(" ")}
       style={{ width: size, height: size }}
-      title={name}
+      title={label}
+      aria-label={label}
     >
-      <BoringAvatar
-        name={name || "avatar"}
-        seed={seed}
-        size={size}
-        variantIndex={variantIndex}
-      />
+      {sidebarProfileInitial(label)}
     </span>
   );
 }
@@ -2009,6 +1966,12 @@ type NoteTakeComponentItem = {
   companyName?: string;
   companyDomain?: string;
   logoUrl?: string;
+  recordId?: string;
+  recordName?: string;
+  recordType?: "Company" | "Person" | string;
+  recordLogoUrl?: string;
+  recordSource?: string;
+  recordProfileUrl?: string;
   kind?: "notes" | "templates" | string;
   templateMode?: boolean;
   templateKind?: "note" | "template" | string;
@@ -2038,6 +2001,7 @@ type NoteTakeComponentPreviewPatch = {
   previewTable?: NoteTable;
   favorite?: boolean;
   kind?: "notes" | "templates";
+  record?: NoteRecord;
   updatedAtMs?: number;
 };
 
@@ -2082,31 +2046,37 @@ export default function NoteTakeComponent({
     notesDetailId.startsWith("new-note-");
 
   const note = useMemo(() => {
-    const existingNote =
-      FAKE_NOTES.find((item) => item.id === notesDetailId) || null;
+    if (!isCreateMode && !notesDetailId) return null;
 
-    if (existingNote) return existingNote;
+    const recordType = item?.recordType === "Company" ? "Company" : "Person";
+    const selectedPerson = normalizeRedditRecordName(
+      item?.recordName || item?.clientName || "",
+    );
+    const selectedCompany = String(
+      item?.recordName || item?.companyName || "",
+    ).trim();
 
-    if (isCreateMode) {
-      return {
-        id: notesDetailId || `note_${Date.now()}`,
-        title: isTemplateMode ? "Untitled template" : "Untitled note",
-        body: "",
-        group: "Today",
-        updatedLabel: "New note",
-        updatedRaw: "Now",
-        relatedTo: item?.clientName || item?.companyName || "Unassigned",
-        company: item?.companyName || item?.clientName || "No company",
-        companyDomain: item?.companyDomain || "",
-        type: isTemplateMode ? "template" : "client_note",
-      } satisfies FakeNote;
-    }
-
-    return null;
+    return {
+      id: notesDetailId || `note_${Date.now()}`,
+      title: isTemplateMode ? "Untitled template" : "Untitled note",
+      body: "",
+      group: "Today",
+      updatedLabel: "New note",
+      updatedRaw: "Now",
+      relatedTo:
+        recordType === "Person" ? selectedPerson || "Unassigned" : "Unassigned",
+      company:
+        recordType === "Company" ? selectedCompany || "No company" : "No company",
+      companyDomain:
+        recordType === "Company" ? item?.companyDomain || "" : "",
+      type: isTemplateMode ? "template" : "client_note",
+    } satisfies NoteSeed;
   }, [
     item?.clientName,
     item?.companyDomain,
     item?.companyName,
+    item?.recordName,
+    item?.recordType,
     isCreateMode,
     isTemplateMode,
     notesDetailId,
@@ -2114,6 +2084,7 @@ export default function NoteTakeComponent({
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [sidebarUserName, setSidebarUserName] = useState("User");
 
   const ownerUid = readRouteParamValue(
     item?.ownerUid ||
@@ -2190,11 +2161,31 @@ export default function NoteTakeComponent({
   const [templateActionsHidden, setTemplateActionsHidden] = useState(false);
 
   const showTemplateLibrary = templateActionOpen === "library";
+  const initialRecord = useMemo(
+    () => createRecordFromItem(item, note),
+    [
+      item?.clientId,
+      item?.clientName,
+      item?.companyDomain,
+      item?.companyName,
+      item?.logoUrl,
+      item?.recordId,
+      item?.recordLogoUrl,
+      item?.recordName,
+      item?.recordProfileUrl,
+      item?.recordSource,
+      item?.recordType,
+      note?.company,
+      note?.companyDomain,
+      note?.relatedTo,
+    ],
+  );
+  const [noteRecord, setNoteRecord] = useState<NoteRecord>(() => initialRecord);
   const [noteRelation, setNoteRelation] = useState<NoteRelation>(() =>
-    createRelationFromNote(note),
+    relationFromRecord(initialRecord),
   );
   const [relationDraft, setRelationDraft] = useState<NoteRelation>(() =>
-    createRelationFromNote(note),
+    relationFromRecord(initialRecord),
   );
   const [blocks, setBlocks] = useState<NoteBlock[]>(() =>
     createDefaultBlocks(note),
@@ -2227,6 +2218,8 @@ export default function NoteTakeComponent({
       y: 0,
       blockId: null,
     });
+  const [fontSizeMenuOpen, setFontSizeMenuOpen] = useState(false);
+  const [selectedFontSize, setSelectedFontSize] = useState(15);
 
   const [dragState, setDragState] = useState<DragState>({
     blockId: null,
@@ -2245,10 +2238,27 @@ export default function NoteTakeComponent({
     return text || note?.title || "Untitled note";
   }, [blocks, note?.title]);
 
-  const noteMetaText = useMemo(() => {
-    if (!note) return "Note";
-    return `${noteTypeLabel(note.type)} · ${noteRelation.relatedTo} · ${noteRelation.company}`;
-  }, [note, noteRelation.company, noteRelation.relatedTo]);
+  const isSelfRecord = useMemo(
+    () => noteRecord.source === "You" || noteRecord.id.startsWith("self_"),
+    [noteRecord.id, noteRecord.source],
+  );
+
+  const selectedRecordLabel = useMemo(() => {
+    if (isSelfRecord) return noteRecord.name || "You";
+
+    if (noteRecord.type === "Person") {
+      const username = normalizeRedditRecordName(noteRecord.name);
+      return username ? `u/${username}` : "Reddit user";
+    }
+
+    return noteRecord.name || "Company";
+  }, [isSelfRecord, noteRecord.name, noteRecord.type]);
+
+  const selectedRecordSource = useMemo(() => {
+    if (isSelfRecord) return "You";
+    if (noteRecord.type === "Person") return "Reddit";
+    return noteRecord.source || "Company";
+  }, [isSelfRecord, noteRecord.source, noteRecord.type]);
 
   const relationHasCustomValue = useMemo(() => {
     return (
@@ -2258,7 +2268,7 @@ export default function NoteTakeComponent({
     );
   }, [noteRelation]);
 
-  const currentUserName = "Elisabeth";
+  const currentUserName = sidebarUserName;
 
 
   const filteredTemplates = useMemo(() => {
@@ -2280,7 +2290,7 @@ export default function NoteTakeComponent({
   );
 
   const showTemplateStarterActions =
-    !templateActionsHidden && !hasStartedWorkingOnTemplate;
+    isTemplateMode && !templateActionsHidden && !hasStartedWorkingOnTemplate;
 
   function hideTemplateStarterActions() {
     setTemplateActionsHidden(true);
@@ -2295,10 +2305,27 @@ export default function NoteTakeComponent({
   }
 
   function saveRelationModal() {
-    setNoteRelation({
+    const nextRelation = {
       relatedTo: cleanRelationText(relationDraft.relatedTo, "Unassigned"),
       company: cleanRelationText(relationDraft.company, "No company"),
       companyDomain: normalizeCompanyDomain(relationDraft.companyDomain),
+    };
+
+    setNoteRelation(nextRelation);
+    setNoteRecord((current) => {
+      if (current.type === "Person") {
+        return {
+          ...current,
+          name: normalizeRedditRecordName(nextRelation.relatedTo) || current.name,
+          domain: "",
+        };
+      }
+
+      return {
+        ...current,
+        name: nextRelation.company || current.name,
+        domain: nextRelation.companyDomain,
+      };
     });
     setShowRelationModal(false);
   }
@@ -2355,13 +2382,6 @@ export default function NoteTakeComponent({
     }, 0);
   }
 
-  function applyRelationSuggestion(item: FakeNote) {
-    setRelationDraft({
-      relatedTo: item.relatedTo || "Unassigned",
-      company: item.company || "No company",
-      companyDomain: normalizeCompanyDomain(item.companyDomain || ""),
-    });
-  }
 
   function createTemplateFromCurrentNote() {
     const cleanTitle = pageTitle.trim() || "Untitled note";
@@ -2431,6 +2451,39 @@ export default function NoteTakeComponent({
     return () => unsubscribe();
   }, []);
 
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!authUser) {
+      setSidebarUserName("User");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setSidebarUserName(resolveSidebarUserName(null, authUser));
+
+    void getDoc(doc(db, "users", authUser.uid))
+      .then((snapshot) => {
+        if (cancelled) return;
+
+        setSidebarUserName(
+          resolveSidebarUserName(
+            snapshot.exists() ? snapshot.data() : null,
+            authUser,
+          ),
+        );
+      })
+      .catch((error) => {
+        console.warn("Could not load the sidebar user profile for this note.", error);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser]);
+
   useEffect(() => {
     if (!authReady) return;
 
@@ -2440,9 +2493,10 @@ export default function NoteTakeComponent({
     if (!notesDetailId || !note) {
       noteExistsInFirebaseRef.current = false;
       setBlocks(createDefaultBlocks(note));
-      setStatus(isTemplateMode ? "draft" : note?.type === "archived" ? "archived" : "active");
+      setStatus(isTemplateMode ? "draft" : "active");
       setIsFavorite(false);
-      setNoteRelation(createRelationFromNote(note));
+      setNoteRecord(initialRecord);
+      setNoteRelation(relationFromRecord(initialRecord));
       window.setTimeout(() => setPageLoaded(true), 0);
       return;
     }
@@ -2452,15 +2506,10 @@ export default function NoteTakeComponent({
     if (!ownerUid || !projectId) {
       noteExistsInFirebaseRef.current = false;
       setBlocks(createDefaultBlocks(activeNote));
-      setStatus(
-        isTemplateMode
-          ? "draft"
-          : activeNote.type === "archived"
-            ? "archived"
-            : "active",
-      );
+      setStatus(isTemplateMode ? "draft" : "active");
       setIsFavorite(false);
-      setNoteRelation(createRelationFromNote(activeNote));
+      setNoteRecord(initialRecord);
+      setNoteRelation(relationFromRecord(initialRecord));
       window.setTimeout(() => setPageLoaded(true), 0);
       return;
     }
@@ -2499,33 +2548,23 @@ export default function NoteTakeComponent({
                 : "active",
           );
           setIsFavorite(data.favorite === true);
-          setNoteRelation(normalizeNoteRelation(data, activeNote));
+          const loadedRecord = normalizeNoteRecord(data, initialRecord);
+          setNoteRecord(loadedRecord);
+          setNoteRelation(normalizeNoteRelation(data, activeNote, loadedRecord));
           setTemplateActionsHidden(blocksHaveTemplateWorkStarted(loadedBlocks));
           setTemplateActionOpen(null);
           setTemplateSearchQuery("");
         } else {
           noteExistsInFirebaseRef.current = false;
           setBlocks(createDefaultBlocks(activeNote));
-          setStatus(
-        isTemplateMode
-          ? "draft"
-          : activeNote.type === "archived"
-            ? "archived"
-            : "active",
-      );
+          setStatus(isTemplateMode ? "draft" : "active");
           setIsFavorite(false);
         }
       } catch (error) {
         console.error("Failed to load note page from Firebase:", error);
         noteExistsInFirebaseRef.current = false;
         setBlocks(createDefaultBlocks(activeNote));
-        setStatus(
-        isTemplateMode
-          ? "draft"
-          : activeNote.type === "archived"
-            ? "archived"
-            : "active",
-      );
+        setStatus(isTemplateMode ? "draft" : "active");
         setIsFavorite(false);
       } finally {
         if (!cancelled) {
@@ -2539,7 +2578,7 @@ export default function NoteTakeComponent({
     return () => {
       cancelled = true;
     };
-  }, [authReady, isTemplateMode, note, notesDetailId, ownerUid, projectId]);
+  }, [authReady, initialRecord, isTemplateMode, note, notesDetailId, ownerUid, projectId]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -2576,6 +2615,18 @@ export default function NoteTakeComponent({
         const textPreview = getNoteTextPreview(blocks);
         const bodyHtml = getNoteHtmlPreview(blocks);
         const titleHtml = getNoteTitleHtml(blocks);
+        const cleanRecord: NoteRecord = {
+          ...noteRecord,
+          name:
+            noteRecord.type === "Person"
+              ? normalizeRedditRecordName(noteRecord.name)
+              : String(noteRecord.name || "No company").trim(),
+          domain:
+            noteRecord.type === "Company"
+              ? normalizeCompanyDomain(noteRecord.domain || noteRelation.companyDomain)
+              : "",
+        };
+
         const notePayload: Record<string, unknown> = {
           id: activeNoteId,
           noteId: activeNoteId,
@@ -2595,11 +2646,36 @@ export default function NoteTakeComponent({
           group: activeNote.group || "Today",
           updatedLabel: "Updated today",
           updatedRaw: "Today",
-          relatedTo: noteRelation.relatedTo || "Unassigned",
-          relatedToLower: (noteRelation.relatedTo || "Unassigned").toLowerCase(),
-          company: noteRelation.company || "No company",
-          companyLower: (noteRelation.company || "No company").toLowerCase(),
-          companyDomain: normalizeCompanyDomain(noteRelation.companyDomain),
+          record: cleanRecord,
+          recordId: cleanRecord.id,
+          recordName: cleanRecord.name,
+          recordType: cleanRecord.type,
+          recordDomain: cleanRecord.domain,
+          recordSource: cleanRecord.source || "",
+          recordProfileUrl: cleanRecord.profileUrl || "",
+          relatedTo:
+            cleanRecord.type === "Person"
+              ? cleanRecord.name
+              : noteRelation.relatedTo || "Unassigned",
+          relatedToLower: (
+            cleanRecord.type === "Person"
+              ? cleanRecord.name
+              : noteRelation.relatedTo || "Unassigned"
+          ).toLowerCase(),
+          redditUsername: cleanRecord.type === "Person" ? cleanRecord.name : "",
+          company:
+            cleanRecord.type === "Company"
+              ? cleanRecord.name
+              : noteRelation.company || "No company",
+          companyLower: (
+            cleanRecord.type === "Company"
+              ? cleanRecord.name
+              : noteRelation.company || "No company"
+          ).toLowerCase(),
+          companyName: cleanRecord.type === "Company" ? cleanRecord.name : "",
+          companyDomain:
+            cleanRecord.type === "Company" ? cleanRecord.domain : "",
+          logoUrl: cleanRecord.logoUrl || "",
           blocks: serializeBlocksForFirestore(blocks),
           ownerUid: activeOwnerUid,
           businessId: activeOwnerUid,
@@ -2618,6 +2694,7 @@ export default function NoteTakeComponent({
           previewTable: getFirstTablePreviewFromBlocks(blocks),
           favorite: isFavorite,
           kind: isTemplateMode ? "templates" : "notes",
+          record: cleanRecord,
           updatedAtMs: Date.now(),
         });
 
@@ -2651,6 +2728,13 @@ export default function NoteTakeComponent({
     noteRelation.company,
     noteRelation.companyDomain,
     noteRelation.relatedTo,
+    noteRecord.domain,
+    noteRecord.id,
+    noteRecord.logoUrl,
+    noteRecord.name,
+    noteRecord.profileUrl,
+    noteRecord.source,
+    noteRecord.type,
     notesDetailId,
     ownerUid,
     projectId,
@@ -2678,6 +2762,7 @@ export default function NoteTakeComponent({
         imagePositionRef.current = null;
         setContextMenu((prev) => ({ ...prev, open: false }));
         setSelectionToolbar((prev) => ({ ...prev, open: false }));
+        setFontSizeMenuOpen(false);
         setShowStatusMenu(false);
         setShowNoteMenu(false);
         setShowRelationModal(false);
@@ -2753,9 +2838,23 @@ export default function NoteTakeComponent({
 
     selectedRangeRef.current = savedRange;
 
+    const startNode = savedRange.startContainer;
+    const startElement =
+      startNode instanceof HTMLElement ? startNode : startNode.parentElement;
+    const computedSize = startElement
+      ? Number.parseFloat(window.getComputedStyle(startElement).fontSize)
+      : 15;
+
+    if (Number.isFinite(computedSize)) {
+      setSelectedFontSize(
+        Math.min(32, Math.max(10, Math.round(computedSize))),
+      );
+    }
+    setFontSizeMenuOpen(false);
+
     setSelectionToolbar({
       open: true,
-      x: Math.max(12, Math.min(rect.left, window.innerWidth - 260)),
+      x: Math.max(12, Math.min(rect.left, window.innerWidth - 430)),
       y: Math.max(12, rect.top - 48),
       blockId: editor.dataset.noteEditorId,
     });
@@ -3425,6 +3524,144 @@ export default function NoteTakeComponent({
     selection?.removeAllRanges();
     selectedRangeRef.current = null;
 
+    setSelectionToolbar((prev) => ({ ...prev, open: false }));
+
+    window.setTimeout(() => {
+      toolbarPointerDownRef.current = false;
+    }, 80);
+  }
+
+  function applyTextFormat(format: "bold" | "italic" | "normal") {
+    toolbarPointerDownRef.current = true;
+
+    const blockId = selectionToolbar.blockId;
+    const editor = blockId ? editorRefs.current[blockId] : null;
+    const savedRange = selectedRangeRef.current;
+
+    if (!blockId || !editor || !savedRange) {
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    const range = savedRange.cloneRange();
+
+    if (!editor.contains(range.commonAncestorContainer)) {
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    const selection = window.getSelection();
+
+    editor.focus({ preventScroll: true });
+
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    try {
+      if (format === "normal") {
+        document.execCommand("removeFormat", false);
+      } else {
+        document.execCommand(format, false);
+      }
+
+      editor.normalize();
+      updateBlockText(blockId, editor.innerHTML);
+    } catch (error) {
+      console.error(`Failed to apply ${format} formatting:`, error);
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    selection?.removeAllRanges();
+    selectedRangeRef.current = null;
+
+    setSelectionToolbar((prev) => ({ ...prev, open: false }));
+
+    window.setTimeout(() => {
+      toolbarPointerDownRef.current = false;
+    }, 80);
+  }
+
+  function applyFontSize(sizePx: number) {
+    toolbarPointerDownRef.current = true;
+
+    const blockId = selectionToolbar.blockId;
+    const editor = blockId ? editorRefs.current[blockId] : null;
+    const savedRange = selectedRangeRef.current;
+    const normalizedSize = Math.min(32, Math.max(10, Math.round(sizePx)));
+
+    if (!blockId || !editor || !savedRange || !Number.isFinite(normalizedSize)) {
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    const range = savedRange.cloneRange();
+
+    if (!editor.contains(range.commonAncestorContainer)) {
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    const selection = window.getSelection();
+
+    editor.focus({ preventScroll: true });
+
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    try {
+      // execCommand handles selections that span several nested text nodes more
+      // reliably than Range.surroundContents. We immediately replace the
+      // temporary <font> markup with a clean inline span.
+      document.execCommand("styleWithCSS", false, "false");
+      const applied = document.execCommand("fontSize", false, "7");
+
+      if (applied) {
+        editor.querySelectorAll('font[size="7"]').forEach((fontNode) => {
+          const span = document.createElement("span");
+          span.style.fontSize = `${normalizedSize}px`;
+          span.style.lineHeight = "inherit";
+
+          while (fontNode.firstChild) {
+            span.appendChild(fontNode.firstChild);
+          }
+
+          fontNode.replaceWith(span);
+        });
+
+        // Some browsers create a CSS span instead of a <font> element.
+        editor
+          .querySelectorAll<HTMLElement>('span[style*="xxx-large"]')
+          .forEach((span) => {
+            span.style.fontSize = `${normalizedSize}px`;
+            span.style.lineHeight = "inherit";
+          });
+      } else {
+        const span = document.createElement("span");
+        span.style.fontSize = `${normalizedSize}px`;
+        span.style.lineHeight = "inherit";
+
+        const selectedContent = range.extractContents();
+        span.appendChild(selectedContent);
+        range.insertNode(span);
+      }
+
+      editor.normalize();
+      updateBlockText(blockId, editor.innerHTML);
+      setSelectedFontSize(normalizedSize);
+    } catch (error) {
+      console.error("Failed to apply font size:", error);
+      toolbarPointerDownRef.current = false;
+      return;
+    }
+
+    selection?.removeAllRanges();
+    selectedRangeRef.current = null;
+    setFontSizeMenuOpen(false);
     setSelectionToolbar((prev) => ({ ...prev, open: false }));
 
     window.setTimeout(() => {
@@ -4105,18 +4342,34 @@ export default function NoteTakeComponent({
         </button>
 
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <CompanyLogo
-            company={noteRelation.company}
-            domain={noteRelation.companyDomain}
-            logoUrl={item?.logoUrl}
-          />
-
           <div className="min-w-0">
             <h1 className="truncate text-[18px] font-semibold tracking-[-0.02em] text-[#191919]">
               {pageTitle}
             </h1>
-            <p className="mt-0.5 truncate text-[12px] font-medium text-[var(--fg-2)]">
-              {noteMetaText}
+            <p className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-[12px] font-medium text-[var(--fg-2)]">
+              {isSelfRecord ? (
+                <SidebarProfileBadge
+                  name={noteRecord.name || "You"}
+                  size={22}
+                  round
+                />
+              ) : noteRecord.type === "Person" ? (
+                <RelationAvatar
+                  label={selectedRecordLabel}
+                  imageUrl={noteRecord.logoUrl}
+                />
+              ) : noteRecord.domain ? (
+                <CompanyLogo
+                  company={selectedRecordLabel}
+                  domain={noteRecord.domain}
+                  logoUrl={noteRecord.logoUrl}
+                />
+              ) : (
+                <RelationAvatar label={selectedRecordLabel} />
+              )}
+              <span className="truncate">{selectedRecordLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className="shrink-0">{selectedRecordSource}</span>
             </p>
           </div>
         </div>
@@ -4176,7 +4429,7 @@ export default function NoteTakeComponent({
             ) : null}
           </div>
 
-          <Avatar name={currentUserName} seed={authUser?.email || authUser?.uid || currentUserName} size={24} />
+          <SidebarProfileBadge name={currentUserName} size={24} />
 
           <div ref={noteMenuRef} className="relative">
             <button
@@ -4481,10 +4734,10 @@ export default function NoteTakeComponent({
             <div className="flex items-start justify-between gap-4 border-b border-[#f1f1f1] px-5 py-4">
               <div className="min-w-0">
                 <h2 className="text-[16px] font-semibold tracking-[-0.02em] text-[#191919]">
-                  Related client and company
+                  Related person or company
                 </h2>
                 <p className="mt-1 text-[13px] font-medium leading-5 text-[var(--fg-2)]">
-                  Connect this note to a person and a company/client so it appears correctly in the Notes table.
+                  The selected Reddit person is used as the record. You can optionally add a company separately.
                 </p>
               </div>
 
@@ -4554,41 +4807,6 @@ export default function NoteTakeComponent({
                 />
               </label>
 
-              <div className="rounded-[14px] bg-[#fafafa] p-2">
-                <div className="px-2 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--fg-1)]">
-                  Quick suggestions
-                </div>
-                <div className="grid max-h-[170px] gap-1 overflow-y-auto pr-1">
-                  {FAKE_NOTES.slice(0, 7).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => applyRelationSuggestion(item)}
-                      className="flex min-w-0 items-center justify-between gap-3 rounded-[10px] px-2 py-2 text-left transition-colors hover:bg-white"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <RelationAvatar label={item.relatedTo} />
-                        <span className="min-w-0">
-                          <span className="block truncate text-[13px] font-semibold text-[var(--fg-4)]">
-                            {item.relatedTo}
-                          </span>
-                          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[var(--fg-2)]">
-                            <CompanyLogo
-                              company={item.company}
-                              domain={item.companyDomain}
-                            />
-                            <span className="truncate">{item.company}</span>
-                          </span>
-                        </span>
-                      </span>
-
-                      <span className="shrink-0 text-[12px] font-semibold text-[var(--fg-2)]">
-                        Use
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
             </div>
 
             <div className="flex items-center justify-between gap-3 border-t border-[#f1f1f1] px-5 py-4">
@@ -4639,6 +4857,139 @@ export default function NoteTakeComponent({
             <Palette size={13} />
             Text
           </div>
+
+          <div className="mx-0.5 h-4 w-px bg-white/10" />
+
+          <button
+            type="button"
+            title="Normal"
+            aria-label="Normal text"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              toolbarPointerDownRef.current = true;
+              applyTextFormat("normal");
+            }}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            className="flex h-7 items-center justify-center rounded-[8px] px-2 text-[11px] font-medium text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            Normal
+          </button>
+
+          <button
+            type="button"
+            title="Bold"
+            aria-label="Bold"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              toolbarPointerDownRef.current = true;
+              applyTextFormat("bold");
+            }}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            className="flex h-7 w-7 items-center justify-center rounded-[8px] text-[13px] font-bold text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            B
+          </button>
+
+          <button
+            type="button"
+            title="Italic"
+            aria-label="Italic"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              toolbarPointerDownRef.current = true;
+              applyTextFormat("italic");
+            }}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            className="flex h-7 w-7 items-center justify-center rounded-[8px] text-[13px] italic text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            I
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-white/10" />
+
+          <div className="relative">
+            <button
+              type="button"
+              aria-label="Font size"
+              aria-expanded={fontSizeMenuOpen}
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                toolbarPointerDownRef.current = true;
+                setFontSizeMenuOpen((open) => !open);
+              }}
+              onMouseDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              className="flex h-7 min-w-[66px] items-center justify-between gap-2 rounded-[8px] px-2 text-[11px] font-semibold text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <span>{selectedFontSize}px</span>
+              <span className="text-[9px] text-white/45">▾</span>
+            </button>
+
+            {fontSizeMenuOpen ? (
+              <div
+                className="absolute left-0 top-[34px] z-[140] max-h-[238px] w-[72px] overflow-y-auto rounded-[10px] border border-white/10 bg-[#181925] p-1 shadow-[0_14px_36px_rgba(0,0,0,0.34)] [scrollbar-color:rgba(255,255,255,0.2)_transparent] [scrollbar-width:thin]"
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  toolbarPointerDownRef.current = true;
+                }}
+              >
+                {FONT_SIZE_OPTIONS.map((size) => (
+                  <button
+                    key={size}
+                    type="button"
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      toolbarPointerDownRef.current = true;
+                      applyFontSize(size);
+                    }}
+                    className={[
+                      "flex h-7 w-full items-center rounded-[7px] px-2 text-left text-[11px] font-medium transition-colors",
+                      size === selectedFontSize
+                        ? "bg-white/12 text-white"
+                        : "text-white/75 hover:bg-white/10 hover:text-white",
+                    ].join(" ")}
+                  >
+                    {size}px
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="mx-0.5 h-4 w-px bg-white/10" />
 
           {TEXT_COLOR_OPTIONS.map((option) => (
             <button

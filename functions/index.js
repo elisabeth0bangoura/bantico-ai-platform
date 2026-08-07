@@ -144,6 +144,7 @@ const {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshZernioRedditNotificationFallback,
+  refreshMyZernioRedditNotifications,
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
 // Keep the analyzer grouped so Firebase exposes:
@@ -152,11 +153,21 @@ const redditProfileFunctions = require(
   "./Reddit/Relationship/redditprofileanalysis"
 );
 
+const {
+  monitorRelationshipWatchlistsHourly,
+  refreshRelationshipWatchlistUser,
+} = require("./Reddit/watchlists/watchListMonitor");
+
+
 module.exports = {
+  // Reddit Watchlists
+    monitorRelationshipWatchlistsHourly,
+  refreshRelationshipWatchlistUser,
   // Reddit profile analyzer group
   redditProfileFunctions,
 
   // Reddit
+  refreshMyZernioRedditNotifications,
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshZernioRedditNotificationFallback,

@@ -11,14 +11,12 @@ import {
   ChevronRight,
   ChevronsUpDown,
   CircleHelp,
-  ContactRound,
   Inbox,
   History,
   LayoutDashboard,
   Lightbulb,
   ListTodo,
   LogOut,
-  Map as MapIcon,
   MessagesSquare,
   MoreHorizontal,
   NotebookPen,
@@ -28,7 +26,6 @@ import {
   Search,
   SquarePen,
   Send,
-  ThumbsUp,
   type LucideIcon,
   Users,
   X,
@@ -39,6 +36,7 @@ import {
 } from "lucide-react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
+  addDoc,
   collection,
   deleteDoc,
   doc,
@@ -46,6 +44,7 @@ import {
   limit,
   onSnapshot,
   query as firestoreQuery,
+  serverTimestamp,
   updateDoc,
   where,
   writeBatch,
@@ -55,7 +54,8 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
-import SidebarNotifications from "./SidebarNotifications";
+import SidebarNotifications from "./SidebarNotifications/page";
+import RoadmapPanel from "./RoadmapPanel";
 import { Comment, LinkSquare } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
@@ -69,6 +69,7 @@ type SidebarSubItem = {
   count?: number;
   discoverSearchId?: string;
   trackedSearchId?: string;
+  pipelineId?: string;
 };
 
 type SidebarItem = {
@@ -81,6 +82,7 @@ type SidebarItem = {
   trackedSearchDocumentId?: string;
   trackedSearchCanonicalId?: string;
   discoverSearchId?: string;
+  relationshipListId?: string;
 };
 
 type SidebarSection = {
@@ -144,6 +146,48 @@ type ListDoc = {
   status?: string;
 };
 
+type WorkspacePipelineDoc = {
+  id: string;
+  name?: string;
+  title?: string;
+  listName?: string;
+  emoji?: string;
+  categories?: string[];
+  selectedCategories?: string[];
+  useCases?: string[];
+  tags?: string[];
+  leadCount?: number;
+  contactCount?: number;
+  totalContacts?: number;
+  active?: boolean;
+  archived?: boolean;
+  deleted?: boolean;
+  status?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+function getWorkspacePipelineDisplayName(pipeline: WorkspacePipelineDoc) {
+  return (
+    safeString(pipeline.name) ||
+    safeString(pipeline.title) ||
+    safeString(pipeline.listName) ||
+    "Untitled pipeline"
+  );
+}
+
+function isVisibleWorkspacePipeline(pipeline: WorkspacePipelineDoc) {
+  const status = normalizeStatusKey(pipeline.status);
+
+  return (
+    pipeline.active !== false &&
+    pipeline.archived !== true &&
+    pipeline.deleted !== true &&
+    status !== "archived" &&
+    status !== "deleted"
+  );
+}
+
 type TrackedSearchDoc = {
   id: string;
   searchId?: string;
@@ -189,6 +233,40 @@ type PipelinePostingDoc = {
   startedAt?: unknown;
   updatedAt?: unknown;
 };
+
+type TrackedPipelineStateDoc = {
+  id: string;
+  pipelineId?: string;
+  trackedSearchId?: string;
+  trackedSearchDocumentId?: string;
+  sourceTrackedSearchId?: string;
+  active?: boolean;
+  archived?: boolean;
+  deleted?: boolean;
+  status?: string;
+};
+
+function isDeletedTrackedPipeline(pipeline: TrackedPipelineStateDoc) {
+  const status = normalizeStatusKey(pipeline.status);
+
+  return (
+    pipeline.active === false ||
+    pipeline.archived === true ||
+    pipeline.deleted === true ||
+    status === "archived" ||
+    status === "deleted"
+  );
+}
+
+function getTrackedPipelineAliases(pipeline: TrackedPipelineStateDoc) {
+  return [
+    cleanId(pipeline.id),
+    cleanId(pipeline.pipelineId),
+    cleanId(pipeline.trackedSearchId),
+    cleanId(pipeline.trackedSearchDocumentId),
+    cleanId(pipeline.sourceTrackedSearchId),
+  ].filter(Boolean);
+}
 
 const SIDEBAR_SECTIONS: SidebarSection[] = [
   /*{
@@ -245,7 +323,7 @@ const SIDEBAR_SECTIONS: SidebarSection[] = [
     items: [
       {
         label: "All relationships",
-        href: "/people",
+        href: "/records/All-Realtionships",
         icon: Users,
       },
        {
@@ -253,12 +331,7 @@ const SIDEBAR_SECTIONS: SidebarSection[] = [
         href: "/watchlists",
         icon: BookmarkPlus,
       },
-      
-      {
-        label: "Companies",
-        href: "/companies",
-        icon: Building,
-      },
+    
     ],
   },
   {
@@ -659,7 +732,7 @@ function ProjectDropdownRow({
 
   if (href) {
     return (
-      <Link href={href} onClick={onClick} className={className}>
+      <Link href={href} prefetch onClick={onClick} className={className}>
         {content}
       </Link>
     );
@@ -694,6 +767,10 @@ function LightfieldSidebarLink({
   onToggleDiscoverSearchMenu,
   onRenameDiscoverSearch,
   onDeleteDiscoverSearch,
+  relationshipListMenuOpen = false,
+  deletingRelationshipList = false,
+  onToggleRelationshipListMenu,
+  onDeleteRelationshipList,
 }: {
   item: SidebarItem;
   href: string;
@@ -716,6 +793,10 @@ function LightfieldSidebarLink({
   onToggleDiscoverSearchMenu?: () => void;
   onRenameDiscoverSearch?: () => void;
   onDeleteDiscoverSearch?: () => void;
+  relationshipListMenuOpen?: boolean;
+  deletingRelationshipList?: boolean;
+  onToggleRelationshipListMenu?: () => void;
+  onDeleteRelationshipList?: () => void;
 }) {
   const Icon = item.icon;
   const hasTrackedSearchMenu = Boolean(
@@ -724,7 +805,11 @@ function LightfieldSidebarLink({
   const hasDiscoverSearchMenu = Boolean(
     item.discoverSearchId && !collapsed && onToggleDiscoverSearchMenu,
   );
-  const hasActionMenu = hasTrackedSearchMenu || hasDiscoverSearchMenu;
+  const hasRelationshipListMenu = Boolean(
+    item.relationshipListId && !collapsed && onToggleRelationshipListMenu,
+  );
+  const hasActionMenu =
+    hasTrackedSearchMenu || hasDiscoverSearchMenu || hasRelationshipListMenu;
 
   const className = [
     "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
@@ -915,6 +1000,62 @@ function LightfieldSidebarLink({
     );
   }
 
+  if (hasRelationshipListMenu) {
+    return (
+      <div
+        className="group/relationship-list relative"
+        data-relationship-list-menu
+      >
+        <Link
+          href={href}
+          aria-current={active ? "page" : undefined}
+          className={className}
+        >
+          {content}
+        </Link>
+
+        <button
+          type="button"
+          aria-label={`More options for ${item.label}`}
+          aria-expanded={relationshipListMenuOpen}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onToggleRelationshipListMenu?.();
+          }}
+          className={[
+            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
+            relationshipListMenuOpen ? "bg-black/[0.055]" : "",
+          ].join(" ")}
+        >
+          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
+        </button>
+
+        {relationshipListMenuOpen ? (
+          <div
+            role="menu"
+            className="absolute right-[2px] top-[31px] z-[140] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deletingRelationshipList}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onDeleteRelationshipList?.();
+              }}
+              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
+            >
+              <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
+              <span>{deletingRelationshipList ? "Deleting…" : "Delete list"}</span>
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   if (hasTrackedSearchMenu) {
     return (
       <div
@@ -942,7 +1083,7 @@ function LightfieldSidebarLink({
             "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
             trackedSearchMenuOpen
               ? "bg-black/[0.055] opacity-100"
-              : "opacity-0 group-hover/tracked-search:opacity-100",
+              : "opacity-100",
           ].join(" ")}
         >
           <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
@@ -990,6 +1131,7 @@ function LightfieldSidebarGroup({
   pathname,
   currentDiscoverSearchId,
   currentTrackedSearchId,
+  currentPipelineId,
   collapsed,
   open,
   onToggle,
@@ -1009,11 +1151,16 @@ function LightfieldSidebarGroup({
   onToggleDiscoverSearchMenu,
   onRenameDiscoverSearch,
   onDeleteDiscoverSearch,
+  relationshipListMenuOpen,
+  deletingRelationshipList,
+  onToggleRelationshipListMenu,
+  onDeleteRelationshipList,
 }: {
   item: SidebarItem;
   pathname: string;
   currentDiscoverSearchId?: string;
   currentTrackedSearchId?: string;
+  currentPipelineId?: string;
   collapsed?: boolean;
   open: boolean;
   onToggle: () => void;
@@ -1033,6 +1180,10 @@ function LightfieldSidebarGroup({
   onToggleDiscoverSearchMenu?: (child: SidebarSubItem) => void;
   onRenameDiscoverSearch?: (child: SidebarSubItem) => void;
   onDeleteDiscoverSearch?: (child: SidebarSubItem) => void;
+  relationshipListMenuOpen?: boolean;
+  deletingRelationshipList?: boolean;
+  onToggleRelationshipListMenu?: () => void;
+  onDeleteRelationshipList?: () => void;
 }) {
   const discoverSearchId = cleanId(item.discoverSearchId);
   const trackedSearchDocumentId = cleanId(item.trackedSearchDocumentId);
@@ -1057,12 +1208,20 @@ function LightfieldSidebarGroup({
       trackedSearchAliases.has(currentTrackedSearchId),
   );
 
+  const isPipelineOverviewItem =
+    item.href.split("?")[0] === "/pipeline" &&
+    item.label === "Opportunities";
+
   const itemActive = discoverSearchId
     ? pathname === "/discover" &&
       currentDiscoverSearchId === discoverSearchId
     : trackedSearchAliases.size > 0
       ? isTrackedSearchActive
-      : isSidebarItemActive(pathname, item);
+      : isPipelineOverviewItem
+        ? pathname === "/pipeline" &&
+          !currentTrackedSearchId &&
+          !currentPipelineId
+        : isSidebarItemActive(pathname, item);
   const hasChildren = Boolean(item.children?.length);
 
   if (!hasChildren) {
@@ -1116,6 +1275,10 @@ function LightfieldSidebarGroup({
             ? () => onDeleteDiscoverSearch?.(item)
             : undefined
         }
+        relationshipListMenuOpen={relationshipListMenuOpen}
+        deletingRelationshipList={deletingRelationshipList}
+        onToggleRelationshipListMenu={onToggleRelationshipListMenu}
+        onDeleteRelationshipList={onDeleteRelationshipList}
       />
     );
   }
@@ -1169,6 +1332,7 @@ function LightfieldSidebarGroup({
                 const pipelineTrackedSearchId = cleanId(
                   child.trackedSearchId,
                 );
+                const childPipelineId = cleanId(child.pipelineId);
                 const hasDiscoverSearchMenu = Boolean(discoverSearchId);
                 const discoverSearchMenuOpen =
                   hasDiscoverSearchMenu &&
@@ -1177,13 +1341,16 @@ function LightfieldSidebarGroup({
                   ? pathname === "/discover" &&
                     currentDiscoverSearchId === discoverSearchId
                   : pipelineTrackedSearchId
-                    ? pathname === "/pipeline/opportunities" &&
+                    ? pathname === "/pipeline" &&
                       currentTrackedSearchId === pipelineTrackedSearchId
-                    : isSidebarHrefActive(
-                        pathname,
-                        child.href,
-                        child.exact,
-                      );
+                    : childPipelineId
+                      ? pathname === "/pipeline" &&
+                        currentPipelineId === childPipelineId
+                      : isSidebarHrefActive(
+                          pathname,
+                          child.href,
+                          child.exact,
+                        );
 
                 const childLink = (
                   <Link
@@ -1362,683 +1529,6 @@ function isSidebarItemActive(pathname: string, item: SidebarItem) {
   );
 }
 
-type RoadmapStatus = "Considering" | "Planned" | "In development" | "Released";
-
-type RoadmapComment = {
-  id: string;
-  author: string;
-  body: string;
-  date: string;
-};
-
-type RoadmapIdea = {
-  id: string;
-  title: string;
-  description: string;
-  votes: number;
-  comments: number;
-  status: RoadmapStatus;
-  author: string;
-  date: string;
-  commentItems: RoadmapComment[];
-  voted?: boolean;
-};
-
-const INITIAL_ROADMAP_IDEAS: RoadmapIdea[] = [
-  {
-    id: "idea-high-intent-opportunities",
-    title: "High-intent Reddit opportunities",
-    description:
-      "Detect posts and comments where someone is actively looking for a product, service, beta tool, partner, or recommendation, then explain why the conversation is relevant.",
-    votes: 34,
-    comments: 1,
-    status: "In development",
-    author: "Bantico team",
-    date: "Today",
-    commentItems: [
-      {
-        id: "comment-opportunities-1",
-        author: "Customer research",
-        body: "Show me the conversations I should actually join, not every keyword mention.",
-        date: "Validated request",
-      },
-    ],
-  },
-  {
-    id: "idea-unified-relationship-history",
-    title: "Unified relationship history",
-    description:
-      "Combine chats, comments, replies, saved posts, notes, tasks, captured details, and stage changes into one timeline for every relationship.",
-    votes: 29,
-    comments: 1,
-    status: "Planned",
-    author: "Bantico team",
-    date: "Today",
-    commentItems: [
-      {
-        id: "comment-history-1",
-        author: "Customer research",
-        body: "I need to remember why this person mattered and everything that happened afterward.",
-        date: "Validated request",
-      },
-    ],
-  },
-  {
-    id: "idea-automatic-detail-capture",
-    title: "Automatic contact detail capture",
-    description:
-      "Extract names, emails, companies, websites, roles, locations, and stated needs from conversations, then update the relationship automatically.",
-    votes: 27,
-    comments: 1,
-    status: "In development",
-    author: "Bantico team",
-    date: "2 days ago",
-    commentItems: [
-      {
-        id: "comment-capture-1",
-        author: "Customer research",
-        body: "The CRM should maintain itself from the conversations I am already having.",
-        date: "Validated request",
-      },
-    ],
-  },
-  {
-    id: "idea-follow-up-reminders",
-    title: "Follow-up reminders",
-    description:
-      "Show who needs a reply, the recommended next step, the last interaction, and overdue follow-ups, with one-click tasks from chats and comments.",
-    votes: 24,
-    comments: 0,
-    status: "Planned",
-    author: "Bantico team",
-    date: "3 days ago",
-    commentItems: [],
-  },
-  {
-    id: "idea-guided-onboarding",
-    title: "Simple guided onboarding",
-    description:
-      "Help new users define who they want to find, connect Reddit, and immediately surface useful conversations instead of opening an empty CRM.",
-    votes: 18,
-    comments: 1,
-    status: "Considering",
-    author: "Bantico team",
-    date: "4 days ago",
-    commentItems: [
-      {
-        id: "comment-onboarding-1",
-        author: "Customer research",
-        body: "Most CRMs feel inaccessible to set up. I want something simple and beautiful.",
-        date: "Validated request",
-      },
-    ],
-  },
-];
-
-function RoadmapPanel({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
-  const [ideas, setIdeas] = useState<RoadmapIdea[]>(INITIAL_ROADMAP_IDEAS);
-  const [activeTab, setActiveTab] = useState<"ideas" | "announcements">(
-    "ideas",
-  );
-  const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<"Trending" | "Latest" | "Most votes">(
-    "Trending",
-  );
-  const [showComposer, setShowComposer] = useState(false);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [selectedIdeaId, setSelectedIdeaId] = useState<string | null>(null);
-  const [commentBody, setCommentBody] = useState("");
-
-  const visibleIdeas = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-
-    const filtered = ideas.filter(
-      (idea) =>
-        !normalized ||
-        idea.title.toLowerCase().includes(normalized) ||
-        idea.description.toLowerCase().includes(normalized),
-    );
-
-    return [...filtered].sort((a, b) => {
-      if (sort === "Latest") return b.id.localeCompare(a.id);
-      return b.votes - a.votes;
-    });
-  }, [ideas, query, sort]);
-
-  const selectedIdea = ideas.find((idea) => idea.id === selectedIdeaId) || null;
-
-  function toggleVote(id: string) {
-    setIdeas((current) =>
-      current.map((idea) =>
-        idea.id === id
-          ? {
-              ...idea,
-              voted: !idea.voted,
-              votes: Math.max(0, idea.votes + (idea.voted ? -1 : 1)),
-            }
-          : idea,
-      ),
-    );
-  }
-
-  function submitIdea() {
-    const cleanTitle = title.trim();
-    if (!cleanTitle) return;
-
-    setIdeas((current) => [
-      {
-        id: `idea-${Date.now()}`,
-        title: cleanTitle,
-        description:
-          description.trim() ||
-          "Tell us more about the workflow you want Bantico to support.",
-        votes: 1,
-        comments: 0,
-        voted: true,
-        status: "Considering",
-        author: "You",
-        date: "Just now",
-        commentItems: [],
-      },
-      ...current,
-    ]);
-
-    setTitle("");
-    setDescription("");
-    setShowComposer(false);
-  }
-
-  function submitComment() {
-    const body = commentBody.trim();
-    if (!selectedIdeaId || !body) return;
-
-    setIdeas((current) =>
-      current.map((idea) =>
-        idea.id === selectedIdeaId
-          ? {
-              ...idea,
-              comments: idea.comments + 1,
-              commentItems: [
-                ...idea.commentItems,
-                {
-                  id: `comment-${Date.now()}`,
-                  author: "You",
-                  body,
-                  date: "Just now",
-                },
-              ],
-            }
-          : idea,
-      ),
-    );
-
-    setCommentBody("");
-  }
-
-  if (!open) return null;
-
-  return (
-    <>
-      <button
-        type="button"
-        aria-label="Close roadmap"
-        onClick={onClose}
-        className="fixed inset-0 z-[74] hidden bg-black/[0.08] md:block"
-      />
-
-      <section
-        aria-label="Roadmap and ideas"
-        className="fixed bottom-[10px] right-[10px] top-[10px] z-[75] hidden min-w-[520px] max-w-[760px] flex-col overflow-hidden rounded-[12px] border border-black/[0.08] bg-white shadow-[0_18px_55px_rgba(28,40,64,0.16)] md:flex"
-        style={{
-          width: "max(520px, min(760px, calc((100vw - 250px) * 0.5)))",
-          fontFamily:
-            "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-        }}
-      >
-        {selectedIdea ? (
-          <>
-            <header className="flex h-[44px] shrink-0 items-center justify-between px-[10px]">
-              <div className="flex min-w-0 flex-1 items-center gap-[4px]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedIdeaId(null);
-                    setCommentBody("");
-                  }}
-                  aria-label="Back to ideas"
-                  className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[6px] text-[#65686d] hover:bg-black/[0.045]"
-                >
-                  <ChevronLeft
-                    className="h-[15px] w-[15px]"
-                    strokeWidth={1.8}
-                  />
-                </button>
-
-                <div className="flex h-[26px] min-w-0 items-center gap-[7px] rounded-[6px] px-[3px]">
-                  <BanticoLogoMark size={20} />
-                  <span className="max-w-[260px] truncate text-[13px] font-[500] text-[#303236]">
-                    {selectedIdea.title}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  aria-label="More actions"
-                  className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[6px] text-[#65686d] hover:bg-black/[0.045]"
-                >
-                  <MoreHorizontal className="h-[15px] w-[15px]" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close roadmap panel"
-                className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[6px] text-[#65686d] hover:bg-black/[0.045]"
-              >
-                <X className="h-[16px] w-[16px]" strokeWidth={1.8} />
-              </button>
-            </header>
-
-            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-              <div className="px-[32px] pb-[34px] pt-[24px]">
-                <div className="flex items-start gap-[14px]">
-                  <button
-                    type="button"
-                    onClick={() => toggleVote(selectedIdea.id)}
-                    aria-pressed={selectedIdea.voted}
-                    className={[
-                      "flex h-[44px] w-[44px] shrink-0 flex-col items-center justify-center rounded-[9px] border-[0.5px] transition-colors",
-                      selectedIdea.voted
-                        ? "border-[#cfc7ff] bg-[#f3f0ff] text-[#7357e8]"
-                        : "border-[#dedfe3] bg-white text-[#8a8d92] hover:bg-[#f7f7f8]",
-                    ].join(" ")}
-                  >
-                    <span className="text-[10px] leading-none">▲</span>
-                    <strong className="mt-[3px] text-[13px] font-[600] leading-none">
-                      {selectedIdea.votes}
-                    </strong>
-                  </button>
-
-                  <div className="min-w-0 flex-1 pt-[4px]">
-                    <h2 className="text-[24px] font-[500] leading-[30px] tracking-[-0.02em] text-[#202124]">
-                      {selectedIdea.title}
-                    </h2>
-                  </div>
-                </div>
-
-                <div className="mt-[26px] space-y-[8px]">
-                  <div className="flex min-h-[28px] items-start">
-                    <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <LinkSquare className="h-[15px] w-[15px]" strokeWidth={1.7} />
-                      Status
-                    </div>
-                    <div className="flex min-h-[28px] min-w-0 flex-1 items-center text-[13px] text-[#303236]">
-                      <span className="rounded-[6px] bg-[#f3f3f5] px-[7px] py-[3px] text-[12px] font-[500] text-[#55585d]">
-                        {selectedIdea.status}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex min-h-[28px] items-start">
-                    <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <ThumbsUp
-                        className="h-[15px] w-[15px]"
-                        strokeWidth={1.7}
-                      />
-                      Votes
-                    </div>
-                    <div className="flex min-h-[28px] min-w-0 flex-1 items-center text-[13px] text-[#303236]">
-                      {selectedIdea.votes}
-                    </div>
-                  </div>
-
-                  <div className="flex min-h-[28px] items-start">
-                    <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <ContactRound
-                        className="h-[15px] w-[15px]"
-                        strokeWidth={1.7}
-                      />
-                      Submitted by
-                    </div>
-                    <div className="flex min-h-[28px] min-w-0 flex-1 items-center gap-[7px] text-[13px] text-[#303236]">
-                      <span className="flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[#ececef] text-[8px] font-[600] text-[#77797d]">
-                        {selectedIdea.author.slice(0, 2).toUpperCase()}
-                      </span>
-                      {selectedIdea.author}
-                    </div>
-                  </div>
-
-                  <div className="flex min-h-[28px] items-start">
-                    <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <ListTodo
-                        className="h-[15px] w-[15px]"
-                        strokeWidth={1.7}
-                      />
-                      Submitted
-                    </div>
-                    <div className="flex min-h-[28px] min-w-0 flex-1 items-center text-[13px] text-[#303236]">
-                      {selectedIdea.date}
-                    </div>
-                  </div>
-
-                  <div className="flex min-h-[28px] items-start">
-                    <div className="flex h-[28px] w-[128px] shrink-0 items-center gap-[7px] text-[12px] font-[450] text-[#8a8d92]">
-                      <MapIcon
-                        className="h-[15px] w-[15px]"
-                        strokeWidth={1.7}
-                      />
-                      Topic
-                    </div>
-                    <div className="flex min-h-[28px] min-w-0 flex-1 items-center text-[13px] text-[#303236]">
-                      Improvement
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-[28px] border-t border-[#ececef] pt-[24px]">
-                  <p className="text-[12px] font-[450] text-[#8a8d92]">
-                    Description
-                  </p>
-                  <p className="mt-[8px] whitespace-pre-wrap text-[14px] leading-[21px] text-[#303236]">
-                    {selectedIdea.description}
-                  </p>
-                </div>
-
-                <div className="mt-[28px]">
-                  <div className="mb-[10px] flex items-center justify-between">
-                    <p className="text-[12px] font-[450] text-[#8a8d92]">
-                      Comments
-                    </p>
-                    <span className="text-[12px] text-[#8a8d92]">
-                      {selectedIdea.comments}
-                    </span>
-                  </div>
-
-                  <div className="rounded-[9px] border-[0.5px] border-[#dedfe3] bg-[#fafafa] p-[10px]">
-                    <textarea
-                      value={commentBody}
-                      onChange={(event) => setCommentBody(event.target.value)}
-                      placeholder="Add a comment..."
-                      rows={4}
-                      className="w-full resize-none border-0 bg-transparent px-[2px] py-[2px] text-[13px] leading-[20px] text-[#303236] outline-none placeholder:text-[#a0a3a8]"
-                    />
-
-                    <div className="mt-[8px] flex justify-end">
-                      <button
-                        type="button"
-                        onClick={submitComment}
-                        disabled={!commentBody.trim()}
-                        className="h-[30px] rounded-[7px] bg-[#8677ff] px-[11px] text-[12px] font-[550] text-white disabled:opacity-40"
-                      >
-                        Add comment
-                      </button>
-                    </div>
-                  </div>
-
-                  {selectedIdea.commentItems.length ? (
-                    <div className="mt-[18px] space-y-[18px]">
-                      {selectedIdea.commentItems.map((comment) => (
-                        <article key={comment.id} className="flex gap-[10px]">
-                          <span className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full bg-[#f1edff] text-[10px] font-[600] text-[#7357e8]">
-                            {comment.author.slice(0, 1).toUpperCase()}
-                          </span>
-
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-[6px]">
-                              <p className="truncate text-[13px] font-[500] text-[#303236]">
-                                {comment.author}
-                              </p>
-                              <span className="h-[3px] w-[3px] rounded-full bg-[#a2a4a9]" />
-                              <p className="text-[11px] text-[#92959a]">
-                                {comment.date}
-                              </p>
-                            </div>
-                            <p className="mt-[5px] whitespace-pre-wrap text-[13px] leading-[20px] text-[#55585d]">
-                              {comment.body}
-                            </p>
-                          </div>
-                        </article>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="flex h-[150px] flex-col items-center justify-center text-center">
-                      <MessagesSquare
-                        className="h-[24px] w-[24px] text-[#b5b7bc]"
-                        strokeWidth={1.6}
-                      />
-                      <p className="mt-[8px] text-[13px] text-[#8a8d92]">
-                        Be the first to comment on this idea
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <header className="shrink-0 border-b border-[#ececef] bg-white px-[18px] pt-[16px]">
-              <div className="flex items-start justify-between gap-[12px]">
-                <div className="flex min-w-0  items-start gap-[10px]">
-                  <BanticoLogoMark size={20} />
-
-                  <div className="min-w-0">
-                    <h2 className="text-[16px] font-[600] text-[#1f2023]">
-                      Bantico roadmap
-                    </h2>
-                    <p className="mt-[2px] text-[13px] leading-[18px] text-[#77797d]">
-                      Suggest a feature and vote on what Bantico should build
-                      next.
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="Close roadmap panel"
-                  className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[7px] text-[#77797d] hover:bg-black/[0.045]"
-                >
-                  <X className="h-[15px] w-[15px]" strokeWidth={1.8} />
-                </button>
-              </div>
-
-              <nav className="mt-[13px] flex gap-[4px]">
-                {(["ideas", "announcements"] as const).map((tab) => {
-                  const active = activeTab === tab;
-
-                  return (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => setActiveTab(tab)}
-                      className={[
-                        "relative px-[10px] pb-[9px] pt-[3px] text-[13px] font-[500] capitalize",
-                        active
-                          ? "text-[#242529]"
-                          : "text-[#8a8c90] hover:text-[#4f5155]",
-                      ].join(" ")}
-                    >
-                      {tab}
-                      {active ? (
-                        <span className="absolute inset-x-[7px] bottom-0 h-[2px] bg-[#8677ff]" />
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </nav>
-            </header>
-
-            {activeTab === "ideas" ? (
-              <>
-                <div className="flex shrink-0 items-center gap-[8px] border-b border-[#ececef] px-[14px] py-[10px]">
-                  <div className="flex h-[32px] min-w-0 flex-1 items-center gap-[7px] rounded-[7px] border border-[#e1e2e5] bg-white px-[8px]">
-                    <Search
-                      className="h-[14px] w-[14px] shrink-0 text-[#929498]"
-                      strokeWidth={1.8}
-                    />
-                    <input
-                      value={query}
-                      onChange={(event) => setQuery(event.target.value)}
-                      placeholder="Search ideas"
-                      className="min-w-0 flex-1 bg-transparent text-[13px] text-[#303236] outline-none placeholder:text-[#a1a3a7]"
-                    />
-                  </div>
-
-                  <label className="relative inline-flex h-[32px] shrink-0 items-center rounded-[7px] px-[8px] text-[13px] font-[500] text-[#55575b] hover:bg-[#f6f6f7]">
-                    <select
-                      value={sort}
-                      onChange={(event) =>
-                        setSort(event.target.value as typeof sort)
-                      }
-                      className="absolute inset-0 cursor-pointer opacity-0"
-                    >
-                      <option>Trending</option>
-                      <option>Latest</option>
-                      <option>Most votes</option>
-                    </select>
-                    {sort}
-                    <ChevronDown className="ml-[4px] h-[14px] w-[14px]" />
-                  </label>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowComposer(true)}
-                    className="inline-flex h-[32px] shrink-0 items-center gap-[5px] rounded-[7px] border border-[#e1e2e5] bg-white px-[9px] text-[13px] font-[550] text-[#303236] hover:bg-[#fafafa]"
-                  >
-                    <Plus className="h-[14px] w-[14px]" strokeWidth={2} />
-                    Add idea
-                  </button>
-                </div>
-
-                {showComposer ? (
-                  <div className="shrink-0 border-b border-[#ececef] bg-[#fafafa] p-[12px]">
-                    <input
-                      autoFocus
-                      value={title}
-                      onChange={(event) => setTitle(event.target.value)}
-                      placeholder="Idea title"
-                      className="h-[36px] w-full rounded-[7px] border border-[#dfe0e3] bg-white px-[10px] text-[13px] text-[#303236] outline-none placeholder:text-[#a1a3a7] focus:border-[#9c91ff]"
-                    />
-
-                    <textarea
-                      value={description}
-                      onChange={(event) => setDescription(event.target.value)}
-                      placeholder="Describe the workflow and why it matters..."
-                      rows={3}
-                      className="mt-[7px] w-full resize-none rounded-[7px] border border-[#dfe0e3] bg-white px-[10px] py-[8px] text-[13px] leading-[19px] text-[#303236] outline-none placeholder:text-[#a1a3a7] focus:border-[#9c91ff]"
-                    />
-
-                    <div className="mt-[7px] flex justify-end gap-[6px]">
-                      <button
-                        type="button"
-                        onClick={() => setShowComposer(false)}
-                        className="h-[30px] rounded-[7px] px-[9px] text-[13px] text-[#67696d] hover:bg-black/[0.04]"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={submitIdea}
-                        disabled={!title.trim()}
-                        className="h-[30px] rounded-[7px] bg-[#8677ff] px-[10px] text-[13px] font-[550] text-white disabled:opacity-40"
-                      >
-                        Submit
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
-
-                <ol className="min-h-0 flex-1 overflow-y-auto">
-                  {visibleIdeas.map((idea) => (
-                    <li
-                      key={idea.id}
-                      onClick={() => setSelectedIdeaId(idea.id)}
-                      className="flex cursor-pointer gap-[12px] border-b border-[#eeeeF1] px-[16px] py-[16px] hover:bg-[#fafafa]"
-                    >
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleVote(idea.id);
-                        }}
-                        aria-pressed={idea.voted}
-                        className={[
-                          "flex h-[54px] w-[44px] shrink-0 flex-col items-center justify-center rounded-[7px] border-[0.5px] bg-white transition-colors",
-                          idea.voted
-                            ? "border-[#cfc7ff] bg-[#f3f0ff] text-[#7357e8]"
-                            : "border-[#dedfe3] text-[#8a8d92] hover:bg-[#f7f7f8]",
-                        ].join(" ")}
-                      >
-                        <span className="text-[10px] leading-none">▲</span>
-                        <strong className="mt-[4px] text-[14px] font-[600] leading-none">
-                          {idea.votes}
-                        </strong>
-                      </button>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-start justify-between gap-[10px]">
-                          <h3 className="text-[14px] font-[600] leading-[20px] text-[#242529]">
-                            {idea.title}
-                          </h3>
-                          <span className="shrink-0 rounded-[5px] bg-[#f3f3f5] px-[6px] py-[3px] text-[11px] font-[500] text-[#77797d]">
-                            {idea.status}
-                          </span>
-                        </div>
-
-                        <p className="mt-[4px] line-clamp-2 text-[13px] leading-[19px] text-[#686a6e]">
-                          {idea.description}
-                        </p>
-
-                        <div className="mt-[9px] flex items-center justify-between">
-                          <span className="text-[12px] font-[500] text-[#8a8c90]">
-                            #Improvement
-                          </span>
-
-                          <span className="flex items-center gap-[4px] text-[#9a9ca1]">
-                            <MessagesSquare
-                              className="h-[14px] w-[14px]"
-                              strokeWidth={1.7}
-                            />
-                            <span className="text-[12px]">{idea.comments}</span>
-                          </span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              </>
-            ) : (
-              <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-[28px] text-center">
-                <MapIcon
-                  className="h-[28px] w-[28px] text-[#b4b6bb]"
-                  strokeWidth={1.6}
-                />
-                <h3 className="mt-[10px] text-[14px] font-[600] text-[#303236]">
-                  Announcements are coming soon
-                </h3>
-                <p className="mt-[4px] max-w-[320px] text-[13px] leading-[19px] text-[#77797d]">
-                  Shipped features and product updates will appear here.
-                </p>
-              </div>
-            )}
-          </>
-        )}
-      </section>
-    </>
-  );
-}
-
-
-
 
 function DesktopSidebar() {
   const router = useRouter();
@@ -2048,16 +1538,26 @@ function DesktopSidebar() {
     cleanId(searchParams.get("searchId"));
   const currentTrackedSearchId =
     cleanId(searchParams.get("trackedSearchId"));
+  const currentPipelineId =
+    cleanId(searchParams.get("pipelineId"));
   const shellTopPx = useShellTopPx();
 
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
-  const relationshipCreateMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [pipelineCreateModalOpen, setPipelineCreateModalOpen] =
     useState(false);
-  const [relationshipCreateMenuOpen, setRelationshipCreateMenuOpen] =
+  const [relationshipCreateModalOpen, setRelationshipCreateModalOpen] =
     useState(false);
+  const [relationshipListName, setRelationshipListName] = useState("");
+  const [relationshipListRecordType, setRelationshipListRecordType] =
+    useState<"relationships" | "pipeline" | "watchlist">("relationships");
+  const [relationshipRecordTypeMenuOpen, setRelationshipRecordTypeMenuOpen] =
+    useState(false);
+  const [creatingRelationshipList, setCreatingRelationshipList] =
+    useState(false);
+  const [relationshipListError, setRelationshipListError] =
+    useState<string | null>(null);
   const [roadmapOpen, setRoadmapOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -2065,12 +1565,18 @@ function DesktopSidebar() {
   const [business, setBusiness] = useState<BusinessDoc | null>(null);
   const [projects, setProjects] = useState<ProjectDoc[]>([]);
   const [lists, setLists] = useState<ListDoc[]>([]);
+  const [workspacePipelines, setWorkspacePipelines] =
+    useState<WorkspacePipelineDoc[]>([]);
   const [trackedSearches, setTrackedSearches] = useState<TrackedSearchDoc[]>([]);
   const [pipelinePostings, setPipelinePostings] = useState<PipelinePostingDoc[]>([]);
+  const [hiddenTrackedPipelineIds, setHiddenTrackedPipelineIds] =
+    useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
   const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
+  const [openRelationshipListMenuId, setOpenRelationshipListMenuId] = useState<string | null>(null);
+  const [deletingRelationshipListId, setDeletingRelationshipListId] = useState<string | null>(null);
   const [deletingDiscoverSearchId, setDeletingDiscoverSearchId] = useState<string | null>(null);
   const [renamingDiscoverSearchId, setRenamingDiscoverSearchId] = useState<string | null>(null);
   const [editingDiscoverSearchId, setEditingDiscoverSearchId] = useState<string | null>(null);
@@ -2079,6 +1585,7 @@ function DesktopSidebar() {
 
   const workspaceReadId = cleanId(currentUser?.uid);
   const effectiveProjectId = cleanId(selectedProjectId);
+  const effectiveWorkspaceId = effectiveProjectId || workspaceReadId;
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
     const discoverHistoryItems: SidebarItem[] = discoverHistory.map(
@@ -2092,8 +1599,9 @@ function DesktopSidebar() {
 
     const relationshipListItems: SidebarItem[] = lists.map((list) => ({
       label: getListDisplayName(list),
-      href: `/lists/${encodeURIComponent(list.id)}`,
+      href: `/records/${encodeURIComponent(list.id)}`,
       icon: getListIcon(list),
+      relationshipListId: cleanId(list.id),
     }));
 
     const trackedSearchItems: SidebarItem[] = trackedSearches.map(
@@ -2181,13 +1689,18 @@ function DesktopSidebar() {
         const canonicalTrackedSearchId =
           cleanId(trackedSearch.searchId) ||
           cleanId(trackedSearch.id);
+        const trackedSearchDocumentId = cleanId(trackedSearch.id);
         const contactedResults =
           pipelineResultsByTrackedSearch.get(
             canonicalTrackedSearchId,
           );
+        const pipelineWasDeleted =
+          hiddenTrackedPipelineIds.has(canonicalTrackedSearchId) ||
+          hiddenTrackedPipelineIds.has(trackedSearchDocumentId);
 
         if (
           !canonicalTrackedSearchId ||
+          pipelineWasDeleted ||
           !contactedResults ||
           contactedResults.size === 0
         ) {
@@ -2199,7 +1712,7 @@ function DesktopSidebar() {
             label:
               getTrackedSearchDisplayName(trackedSearch),
             href:
-              `/pipeline/opportunities?trackedSearchId=${encodeURIComponent(
+              `/pipeline?trackedSearchId=${encodeURIComponent(
                 canonicalTrackedSearchId,
               )}`,
             icon: LinkSquare,
@@ -2211,8 +1724,42 @@ function DesktopSidebar() {
         ];
       });
 
+    const workspacePipelineChildren: SidebarSubItem[] = workspacePipelines.map(
+      (pipeline) => {
+        const leadCount = Math.max(
+          Number(pipeline.leadCount) || 0,
+          Number(pipeline.contactCount) || 0,
+          Number(pipeline.totalContacts) || 0,
+        );
+
+        const params = new URLSearchParams();
+        params.set("pipelineId", pipeline.id);
+        params.set("view", "detail");
+
+        if (effectiveWorkspaceId) {
+          params.set("workspaceId", effectiveWorkspaceId);
+        }
+
+        return {
+          label: getWorkspacePipelineDisplayName(pipeline),
+          href: `/pipeline?${params.toString()}`,
+          icon: LinkSquare,
+          pipelineId: pipeline.id,
+          count: leadCount > 0 ? leadCount : undefined,
+        };
+      },
+    );
+
+    const combinedPipelineChildren = Array.from(
+      new Map(
+        [...workspacePipelineChildren, ...pipelineOpportunityChildren].map(
+          (child) => [child.href, child],
+        ),
+      ).values(),
+    );
+
     const pipelineOpportunityCount =
-      pipelineOpportunityChildren.reduce(
+      combinedPipelineChildren.reduce(
         (total, child) =>
           total + (Number(child.count) || 0),
         0,
@@ -2245,7 +1792,7 @@ function DesktopSidebar() {
                       ? pipelineOpportunityCount
                       : undefined,
                   children:
-                    pipelineOpportunityChildren,
+                    combinedPipelineChildren,
                 }
               : item,
           ),
@@ -2263,12 +1810,14 @@ function DesktopSidebar() {
     });
   }, [
     lists,
+    workspacePipelines,
     trackedSearches,
     pipelinePostings,
+    hiddenTrackedPipelineIds,
     discoverHistory,
+    effectiveWorkspaceId,
   ]);
 
-  const createListHref = "/lists/new";
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -2293,6 +1842,65 @@ function DesktopSidebar() {
 
     return () => unsubscribe();
   }, []);
+
+  useEffect(() => {
+    const uid = cleanId(currentUser?.uid);
+    const workspaceId = cleanId(effectiveWorkspaceId);
+
+    if (!uid || !workspaceId) {
+      setWorkspacePipelines([]);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      firestoreQuery(
+        collection(
+          db,
+          "users",
+          uid,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+        ),
+        limit(100),
+      ),
+      (snapshot) => {
+        const nextPipelines = snapshot.docs
+          .map(
+            (pipelineDocument) =>
+              ({
+                id: pipelineDocument.id,
+                ...(pipelineDocument.data() as DocumentData),
+              }) as WorkspacePipelineDoc,
+          )
+          .filter(isVisibleWorkspacePipeline)
+          .sort((first, second) => {
+            const firstTimestamp =
+              getTimestampMilliseconds(first.updatedAt) ||
+              getTimestampMilliseconds(first.createdAt);
+            const secondTimestamp =
+              getTimestampMilliseconds(second.updatedAt) ||
+              getTimestampMilliseconds(second.createdAt);
+
+            if (firstTimestamp !== secondTimestamp) {
+              return secondTimestamp - firstTimestamp;
+            }
+
+            return getWorkspacePipelineDisplayName(first).localeCompare(
+              getWorkspacePipelineDisplayName(second),
+            );
+          });
+
+        setWorkspacePipelines(nextPipelines);
+      },
+      (error) => {
+        console.error("Failed to fetch workspace pipelines for sidebar:", error);
+        setWorkspacePipelines([]);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid, effectiveWorkspaceId]);
 
   useEffect(() => {
     const uid = cleanId(currentUser?.uid);
@@ -2338,6 +1946,49 @@ function DesktopSidebar() {
       (error) => {
         console.error("Failed to fetch tracked searches for sidebar:", error);
         setTrackedSearches([]);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    const uid = cleanId(currentUser?.uid);
+
+    if (!uid) {
+      setHiddenTrackedPipelineIds(new Set());
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      firestoreQuery(
+        collection(db, "users", uid, "pipelines"),
+        limit(250),
+      ),
+      (snapshot) => {
+        const hiddenIds = new Set<string>();
+
+        snapshot.docs.forEach((pipelineDocument) => {
+          const pipeline = {
+            id: pipelineDocument.id,
+            ...(pipelineDocument.data() as DocumentData),
+          } as TrackedPipelineStateDoc;
+
+          if (!isDeletedTrackedPipeline(pipeline)) return;
+
+          getTrackedPipelineAliases(pipeline).forEach((alias) => {
+            hiddenIds.add(alias);
+          });
+        });
+
+        setHiddenTrackedPipelineIds(hiddenIds);
+      },
+      (error) => {
+        console.error(
+          "Failed to fetch deleted tracked pipelines for sidebar:",
+          error,
+        );
+        setHiddenTrackedPipelineIds(new Set());
       },
     );
 
@@ -2474,12 +2125,6 @@ function DesktopSidebar() {
         setAccountMenuOpen(false);
       }
 
-      if (
-        relationshipCreateMenuRef.current &&
-        !relationshipCreateMenuRef.current.contains(target)
-      ) {
-        setRelationshipCreateMenuOpen(false);
-      }
 
       const element = event.target as Element | null;
 
@@ -2491,16 +2136,21 @@ function DesktopSidebar() {
         setOpenDiscoverSearchMenuId(null);
       }
 
+      if (!element?.closest("[data-relationship-list-menu]")) {
+        setOpenRelationshipListMenuId(null);
+      }
+
     }
 
     function handleEscape(event: KeyboardEvent) {
       if (event.key === "Escape") {
         setAccountMenuOpen(false);
         setPipelineCreateModalOpen(false);
-        setRelationshipCreateMenuOpen(false);
+        setRelationshipCreateModalOpen(false);
         setRoadmapOpen(false);
         setOpenTrackedSearchMenuId(null);
         setOpenDiscoverSearchMenuId(null);
+        setOpenRelationshipListMenuId(null);
         cancelDiscoverSearchRename();
       }
     }
@@ -2712,14 +2362,101 @@ function DesktopSidebar() {
   function createNewDiscover() {
     const href = "/discover";
 
-    // A full navigation resets the Discover page's local search state,
-    // even when the user is already on /discover.
-    if (typeof window !== "undefined") {
-      window.location.assign(href);
+    setOpenDiscoverSearchMenuId(null);
+    setEditingDiscoverSearchId(null);
+    setRenameDiscoverValue("");
+    setRenameDiscoverError(null);
+
+    // The Discover page already treats /discover without a searchId as the
+    // new-search screen. Do not add an unsupported query parameter here.
+    router.replace(href, { scroll: false });
+  }
+
+  function openRelationshipListCreator() {
+    setRelationshipListName("");
+    setRelationshipListRecordType("relationships");
+    setRelationshipRecordTypeMenuOpen(false);
+    setRelationshipListError(null);
+    setRelationshipCreateModalOpen(true);
+  }
+
+  function closeRelationshipListCreator() {
+    if (creatingRelationshipList) return;
+
+    setRelationshipCreateModalOpen(false);
+    setRelationshipListName("");
+    setRelationshipListRecordType("relationships");
+    setRelationshipRecordTypeMenuOpen(false);
+    setRelationshipListError(null);
+  }
+
+  async function createRelationshipList() {
+    const uid = cleanId(currentUser?.uid);
+    const name = relationshipListName.trim().replace(/\s+/g, " ");
+
+    if (!uid || creatingRelationshipList) return;
+
+    if (!name) {
+      setRelationshipListError("Enter a list name.");
       return;
     }
 
-    router.push(href);
+    setCreatingRelationshipList(true);
+    setRelationshipListError(null);
+
+    try {
+      const listRef = await addDoc(
+        collection(db, "businesses", uid, "Lists"),
+        {
+          name,
+          title: name,
+          listName: name,
+          type: relationshipListRecordType,
+          recordType: relationshipListRecordType,
+          view: "list",
+          active: true,
+          archived: false,
+          deleted: false,
+          status: "active",
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      );
+
+      setRelationshipCreateModalOpen(false);
+      setRelationshipListName("");
+      setRelationshipListRecordType("relationships");
+      setRelationshipRecordTypeMenuOpen(false);
+      router.push(`/records/${encodeURIComponent(listRef.id)}`);
+    } catch (error) {
+      console.error("Failed to create relationship list:", error);
+      setRelationshipListError("Could not create the list. Try again.");
+    } finally {
+      setCreatingRelationshipList(false);
+    }
+  }
+
+  async function deleteRelationshipList(item: SidebarItem) {
+    const uid = cleanId(currentUser?.uid);
+    const listId = cleanId(item.relationshipListId);
+
+    if (!uid || !listId || deletingRelationshipListId) return;
+
+    setDeletingRelationshipListId(listId);
+
+    try {
+      await deleteDoc(doc(db, "businesses", uid, "Lists", listId));
+      setOpenRelationshipListMenuId(null);
+
+      const activeListPath = `/records/${encodeURIComponent(listId)}`;
+      if (pathname === activeListPath) {
+        router.replace("/records/All-Realtionships");
+      }
+    } catch (error) {
+      console.error("Failed to delete relationship list:", error);
+    } finally {
+      setDeletingRelationshipListId(null);
+    }
   }
 
   function openRenameDiscoverSearch(child: SidebarSubItem) {
@@ -3178,41 +2915,19 @@ function DesktopSidebar() {
                     />
                   </button>
                 ) : section.label === "Relationships" ? (
-                  <div
-                    ref={relationshipCreateMenuRef}
-                    className="relative"
+                  <button
+                    type="button"
+                    aria-label="Create relationship list"
+                    title="New list"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openRelationshipListCreator();
+                    }}
+                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
                   >
-                    <button
-                      type="button"
-                      aria-label="Create relationship list"
-                      aria-expanded={relationshipCreateMenuOpen}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setRelationshipCreateMenuOpen((open) => !open);
-                      }}
-                      className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
-                    >
-                      <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
-                    </button>
-
-                    {relationshipCreateMenuOpen ? (
-                      <div className="absolute right-0 top-[24px] z-[80] w-[174px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]">
-                        <Link
-                          href={createListHref}
-                          onClick={() => setRelationshipCreateMenuOpen(false)}
-                          className="flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-[13px] font-[450] text-[#303236] hover:bg-black/[0.04]"
-                        >
-                          <NotebookPen
-                            className="h-[14px] w-[14px] text-[#6f7175]"
-                            strokeWidth={1.75}
-                          />
-                          Create list
-                        </Link>
-
-                      </div>
-                    ) : null}
-                  </div>
+                    <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
+                  </button>
                 ) : undefined
               }
             />
@@ -3222,6 +2937,7 @@ function DesktopSidebar() {
                 const trackedSearchDocumentId = cleanId(
                   item.trackedSearchDocumentId,
                 );
+                const relationshipListId = cleanId(item.relationshipListId);
 
                 return (
                   <LightfieldSidebarGroup
@@ -3230,6 +2946,7 @@ function DesktopSidebar() {
                     pathname={pathname}
                     currentDiscoverSearchId={currentDiscoverSearchId}
                     currentTrackedSearchId={currentTrackedSearchId}
+                    currentPipelineId={currentPipelineId}
                     collapsed={collapsed}
                     open={true}
                     onToggle={() => undefined}
@@ -3254,6 +2971,29 @@ function DesktopSidebar() {
                     onDeleteTrackedSearch={
                       trackedSearchDocumentId
                         ? () => deleteTrackedSearch(item)
+                        : undefined
+                    }
+                    relationshipListMenuOpen={
+                      Boolean(relationshipListId) &&
+                      openRelationshipListMenuId === relationshipListId
+                    }
+                    deletingRelationshipList={
+                      Boolean(relationshipListId) &&
+                      deletingRelationshipListId === relationshipListId
+                    }
+                    onToggleRelationshipListMenu={
+                      relationshipListId
+                        ? () =>
+                            setOpenRelationshipListMenuId((current) =>
+                              current === relationshipListId
+                                ? null
+                                : relationshipListId,
+                            )
+                        : undefined
+                    }
+                    onDeleteRelationshipList={
+                      relationshipListId
+                        ? () => void deleteRelationshipList(item)
                         : undefined
                     }
                     openDiscoverSearchMenuId={openDiscoverSearchMenuId}
@@ -3343,6 +3083,239 @@ function DesktopSidebar() {
       <RoadmapPanel open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
 
       </aside>
+
+      {relationshipCreateModalOpen ? (
+        <div
+          className="fixed inset-0 z-[150] flex items-center justify-center bg-black/[0.16] px-4"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              closeRelationshipListCreator();
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-relationship-list-title"
+            className="grid w-full max-w-[540px] -translate-y-[1px] rounded-[10px] border border-black/[0.06] bg-white shadow-[0_24px_70px_rgba(22,28,45,0.20),0_2px_8px_rgba(22,28,45,0.08)]"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-center gap-1 p-3">
+              <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center text-[#4a4a4a]">
+                <svg
+                  viewBox="0 0 64 64"
+                  className="h-[18px] w-[18px] fill-current"
+                  aria-hidden="true"
+                >
+                  <path d="M14 16C12.8954 16 12 16.8954 12 18V46C12 47.1046 12.8954 48 14 48C15.1046 48 16 47.1046 16 46V18C16 16.8954 15.1046 16 14 16Z" />
+                  <path d="M26 18C24.8954 18 24 18.8954 24 20C24 21.1046 24.8954 22 26 22H50C51.1046 22 52 21.1046 52 20C52 18.8954 51.1046 18 50 18H26Z" />
+                  <path d="M26 30C24.8954 30 24 30.8954 24 32C24 33.1046 24.8954 34 26 34H50C51.1046 34 52 33.1046 52 32C52 30.8954 51.1046 30 50 30H26Z" />
+                  <path d="M24 44C24 42.8954 24.8954 42 26 42H40C41.1046 42 42 42.8954 42 44C42 45.1046 41.1046 46 40 46H26C24.8954 46 24 45.1046 24 44Z" />
+                </svg>
+              </span>
+
+              <h2
+                id="create-relationship-list-title"
+                className="m-0 flex-1 text-[14px] font-medium leading-5 text-[#262626]"
+              >
+                Create list
+              </h2>
+
+              <button
+                type="button"
+                aria-label="Close create list dialog"
+                disabled={creatingRelationshipList}
+                onClick={closeRelationshipListCreator}
+                className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#777777] transition-colors hover:bg-black/[0.045] hover:text-[#343434] disabled:cursor-default disabled:opacity-45"
+              >
+                <X className="h-[18px] w-[18px]" strokeWidth={1.8} />
+              </button>
+            </div>
+
+            <form
+              className="flex min-h-0 flex-1 flex-col gap-3 px-3 pb-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void createRelationshipList();
+              }}
+            >
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="relationship-list-name"
+                  className="text-[12px] font-[450] leading-4 text-[#777777]"
+                >
+                  Name
+                </label>
+                <input
+                  id="relationship-list-name"
+                  autoFocus
+                  autoComplete="off"
+                  value={relationshipListName}
+                  disabled={creatingRelationshipList}
+                  onChange={(event) => {
+                    setRelationshipListName(event.target.value);
+                    if (relationshipListError) setRelationshipListError(null);
+                  }}
+                  placeholder="List name"
+                  className={[
+                    "min-h-7 w-full rounded-[6px] border-[0.5px] bg-transparent px-2 text-[14px] font-[450] text-[#252525] outline-none transition-all placeholder:text-[#a6a6a6] hover:border-[#a9a9a9] focus:border-[#8d87ff] focus:ring-1 focus:ring-[#8d87ff]/25 disabled:cursor-not-allowed disabled:text-[#a8a8a8]",
+                    relationshipListError
+                      ? "border-[#d92d20] focus:border-[#d92d20] focus:ring-[#d92d20]/15"
+                      : "border-[#cfcfcf]",
+                  ].join(" ")}
+                />
+                {relationshipListError ? (
+                  <p className="m-0 text-[11px] leading-4 text-[#b42318]">
+                    {relationshipListError}
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="relationship-list-record-type"
+                  className="text-[12px] font-[450] leading-4 text-[#777777]"
+                >
+                  Record type
+                </label>
+
+                <div className="relative">
+                  <button
+                    id="relationship-list-record-type"
+                    type="button"
+                    role="combobox"
+                    aria-expanded={relationshipRecordTypeMenuOpen}
+                    aria-haspopup="listbox"
+                    disabled={creatingRelationshipList}
+                    onClick={() =>
+                      setRelationshipRecordTypeMenuOpen((current) => !current)
+                    }
+                    className={[
+                      "flex min-h-7 w-full items-center justify-between rounded-[6px] border-[0.5px] bg-white px-[7px] py-[4.5px] text-[14px] font-[450] text-[#252525] outline-none transition-all hover:bg-[#fafafa] focus:border-[#8d87ff] focus:ring-1 focus:ring-[#8d87ff]/20 disabled:cursor-not-allowed disabled:text-[#a8a8a8]",
+                      relationshipRecordTypeMenuOpen
+                        ? "border-[#8d87ff]"
+                        : "border-[#cfcfcf]",
+                    ].join(" ")}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      {relationshipListRecordType === "pipeline" ? (
+                        <LinkSquare
+                          className="h-4 w-4 shrink-0 text-[#555555]"
+                        />
+                      ) : relationshipListRecordType === "watchlist" ? (
+                        <BookmarkPlus
+                          className="h-4 w-4 shrink-0 text-[#555555]"
+                          strokeWidth={1.7}
+                        />
+                      ) : (
+                        <Users
+                          className="h-4 w-4 shrink-0 text-[#555555]"
+                          strokeWidth={1.7}
+                        />
+                      )}
+
+                      <span>
+                        {relationshipListRecordType === "pipeline"
+                          ? "Pipeline"
+                          : relationshipListRecordType === "watchlist"
+                            ? "Watchlist"
+                            : "Relationships"}
+                      </span>
+                    </span>
+
+                    <ChevronDown
+                      className={[
+                        "h-3 w-3 shrink-0 text-[#9a9a9a] transition-transform duration-150",
+                        relationshipRecordTypeMenuOpen ? "rotate-180" : "",
+                      ].join(" ")}
+                      strokeWidth={1.8}
+                    />
+                  </button>
+
+                  {relationshipRecordTypeMenuOpen ? (
+                    <div
+                      role="listbox"
+                      aria-label="Record type"
+                      className="absolute left-0 right-0 top-[calc(100%+4px)] z-[175] overflow-hidden rounded-[8px] border border-black/[0.08] bg-white p-[4px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+                    >
+                      {[
+                        {
+                          value: "relationships" as const,
+                          label: "Relationships",
+                          icon: Users,
+                        },
+                        {
+                          value: "pipeline" as const,
+                          label: "Pipeline",
+                          icon: LinkSquare,
+                        },
+                        {
+                          value: "watchlist" as const,
+                          label: "Watchlist",
+                          icon: BookmarkPlus,
+                        },
+                      ].map((option) => {
+                        const OptionIcon = option.icon;
+                        const selected =
+                          relationshipListRecordType === option.value;
+
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setRelationshipListRecordType(option.value);
+                              setRelationshipRecordTypeMenuOpen(false);
+                            }}
+                            className="flex h-[34px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.045]"
+                          >
+                            <OptionIcon
+                              className="h-4 w-4 shrink-0 text-[#666666]"
+                              strokeWidth={1.7}
+                            />
+                            <span className="min-w-0 flex-1 truncate">
+                              {option.label}
+                            </span>
+                            {selected ? (
+                              <span
+                                aria-hidden="true"
+                                className="text-[13px] font-[600] text-[#666666]"
+                              >
+                                ✓
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  disabled={creatingRelationshipList}
+                  onClick={closeRelationshipListCreator}
+                  className="flex h-6 items-center justify-center rounded-[6px] border-[0.5px] border-transparent bg-transparent px-[7px] py-0.5 text-[12px] font-medium text-[#303030] transition-colors hover:bg-black/[0.045] disabled:cursor-default disabled:text-[#a8a8a8]"
+                >
+                  Discard
+                </button>
+                <button
+                  type="submit"
+                  disabled={!relationshipListName.trim() || creatingRelationshipList}
+                  className="flex h-6 items-center justify-center rounded-[6px] border-[0.5px] border-[#cfcfcf] bg-white px-[7px] py-0.5 text-[12px] font-medium text-[#303030] shadow-[0_1px_2px_rgba(0,0,0,0.05)] transition-colors hover:bg-[#f7f7f7] disabled:cursor-default disabled:border-[#e4e4e4] disabled:bg-[#fafafa] disabled:text-[#bdbdbd] disabled:shadow-none"
+                >
+                  {creatingRelationshipList ? "Creating…" : "Create"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
 
       {pipelineCreateModalOpen ? (
         <CreateOutreachListPage

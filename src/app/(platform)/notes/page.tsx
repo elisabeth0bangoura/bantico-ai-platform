@@ -2,7 +2,6 @@
 
 import {
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -23,6 +22,8 @@ import {
   ArrowDownUp,
   CalendarDays,
   Check,
+  Clock3,
+  CornerDownLeft,
   ChevronLeft,
   ChevronRight,
   FileText,
@@ -49,6 +50,8 @@ type RecordItem = {
   domain: string;
   type: RecordType;
   logoUrl?: string;
+  source?: string;
+  profileUrl?: string;
 };
 
 type NotePreviewTable = {
@@ -56,15 +59,6 @@ type NotePreviewTable = {
   rows: string[][];
 };
 
-type CompanySuggestion = {
-  id: string;
-  name: string;
-  domain: string;
-  logoUrl?: string;
-  icon?: string;
-  claimed?: boolean;
-  source?: "brandfetch" | string;
-};
 
 type NoteItem = {
   id: string;
@@ -94,84 +88,9 @@ type NotesSortBy = "creationDate" | "title" | "record" | "createdBy";
 type ViewSettingsPanel = "main" | "group";
 
 const MENU_EASE = [0.22, 1, 0.36, 1] as const;
+const SIDEBAR_PROFILE_COLOR = "#7B20A2";
 
-const NOTE_AUTHOR_NAME = "Elisabeth";
-const NOTE_AUTHOR_SEED = "elisabeth97bangoura@gmail.com";
-
-const AVATAR_VARIANTS = [
-  {
-    bg: "#845EC2",
-    p1: "#F9C80E",
-    p2: "#F86624",
-    t1: "translate(-4 4) rotate(-108 40 40) scale(1.4)",
-    t2: "translate(-6 -6) rotate(-342 40 40) scale(1.4)",
-  },
-  {
-    bg: "#43BCCD",
-    p1: "#2D3047",
-    p2: "#FF6B6B",
-    t1: "translate(0 0) rotate(176 40 40) scale(1.2)",
-    t2: "translate(-4 -4) rotate(-84 40 40) scale(1.2)",
-  },
-  {
-    bg: "#4D96FF",
-    p1: "#845EC2",
-    p2: "#F9C80E",
-    t1: "translate(-2 2) rotate(-226 40 40) scale(1.5)",
-    t2: "translate(7 7) rotate(159 40 40) scale(1.5)",
-  },
-  {
-    bg: "#F86624",
-    p1: "#EA3546",
-    p2: "#43BCCD",
-    t1: "translate(0 0) rotate(32 40 40) scale(1.2)",
-    t2: "translate(0 0) rotate(-48 40 40) scale(1.2)",
-  },
-  {
-    bg: "#EA3546",
-    p1: "#43BCCD",
-    p2: "#2D3047",
-    t1: "translate(2 2) rotate(274 40 40) scale(1.5)",
-    t2: "translate(3 3) rotate(51 40 40) scale(1.5)",
-  },
-  {
-    bg: "#FFD93D",
-    p1: "#6BCB77",
-    p2: "#4D96FF",
-    t1: "translate(-6 -6) rotate(-102 40 40) scale(1.3)",
-    t2: "translate(5 5) rotate(333 40 40) scale(1.3)",
-  },
-  {
-    bg: "#2D3047",
-    p1: "#FF6B6B",
-    p2: "#FFD93D",
-    t1: "translate(2 2) rotate(18 40 40) scale(1.5)",
-    t2: "translate(-3 3) rotate(-27 40 40) scale(1.5)",
-  },
-];
-
-const RECORDS: RecordItem[] = [
-  { id: "disney", name: "Disney", domain: "disney.com", type: "Company" },
-  { id: "intercom", name: "Intercom", domain: "intercom.com", type: "Company" },
-  { id: "lvmh", name: "LVMH", domain: "lvmh.com", type: "Company" },
-  { id: "attio", name: "Attio", domain: "attio.com", type: "Company" },
-  { id: "airbnb", name: "Airbnb", domain: "airbnb.com", type: "Company" },
-  { id: "apple", name: "Apple", domain: "apple.com", type: "Company" },
-  {
-    id: "microsoft",
-    name: "Microsoft",
-    domain: "microsoft.com",
-    type: "Company",
-  },
-  { id: "google", name: "Google", domain: "google.com", type: "Company" },
-  {
-    id: "united",
-    name: "United Airlines",
-    domain: "united.com",
-    type: "Company",
-  },
-  { id: "paypal", name: "PayPal", domain: "paypal.com", type: "Company" },
-];
+const AVATAR_LOOKUPS_ATTEMPTED = new Set<string>();
 
 const TEMPLATE_RECORD: RecordItem = {
   id: "bantico-template",
@@ -180,122 +99,109 @@ const TEMPLATE_RECORD: RecordItem = {
   type: "Company",
 };
 
-function hashString(value: string) {
-  let hash = 0;
-  const input = String(value || "avatar");
+function cleanProfileNamePart(value: unknown) {
+  return String(value ?? "").trim();
+}
 
-  for (let i = 0; i < input.length; i += 1) {
-    hash = (hash << 5) - hash + input.charCodeAt(i);
-    hash |= 0;
+function emailNameFallback(email: string) {
+  const local = cleanProfileNamePart(email).split("@")[0] || "";
+
+  return local
+    .replace(/[._-]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function resolveSignedInUserName(data: DocumentData, user: User | null) {
+  const firstName = cleanProfileNamePart(
+    data.firstName || data.first_name || data.givenName || data.given_name,
+  );
+  const lastName = cleanProfileNamePart(
+    data.lastName || data.last_name || data.familyName || data.family_name,
+  );
+  const firstAndLast = [firstName, lastName].filter(Boolean).join(" ");
+
+  const candidates = [
+    firstAndLast,
+    data.fullName,
+    data.full_name,
+    data.displayName,
+    data.name,
+    data.profile?.fullName,
+    data.profile?.displayName,
+    data.profile?.name,
+    user?.displayName,
+    emailNameFallback(user?.email || ""),
+  ];
+
+  for (const candidate of candidates) {
+    const clean = cleanProfileNamePart(candidate);
+    if (clean) return clean;
   }
 
-  return Math.abs(hash);
+  return "User";
 }
 
-function BoringAvatar({
-  name,
-  seed,
-  size = 28,
-  variantIndex,
-}: {
-  name: string;
-  seed?: string;
-  size?: number;
-  variantIndex?: number;
-}) {
-  const reactId = useId();
-  const avatarSeed = `${name || "avatar"}-${seed || ""}`;
-  const hash = hashString(avatarSeed);
+function resolveSignedInUserAvatar(data: DocumentData, user: User | null) {
+  const candidates = [
+    data.photoURL,
+    data.photoUrl,
+    data.avatar,
+    data.avatarUrl,
+    data.avatar_url,
+    data.profileImage,
+    data.profileImageUrl,
+    data.profilePicture,
+    data.profilePictureUrl,
+    data.imageUrl,
+    data.profile?.photoURL,
+    data.profile?.photoUrl,
+    data.profile?.avatar,
+    data.profile?.avatarUrl,
+    data.profile?.profileImage,
+    data.profile?.profileImageUrl,
+    data.profile?.profilePicture,
+    data.profile?.profilePictureUrl,
+    user?.photoURL,
+  ];
 
-  const variant =
-    AVATAR_VARIANTS[
-      typeof variantIndex === "number"
-        ? Math.abs(variantIndex) % AVATAR_VARIANTS.length
-        : hash % AVATAR_VARIANTS.length
-    ];
+  for (const candidate of candidates) {
+    const clean = normalizeAvatarUrl(candidate);
+    if (clean) return clean;
+  }
 
-  const safeId = `${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}-${hash}`;
-  const maskId = `notes-card-avatar-mask-${safeId}`;
-  const filterId = `notes-card-avatar-filter-${safeId}`;
-
-  return (
-    <svg
-      viewBox="0 0 80 80"
-      fill="none"
-      role="img"
-      xmlns="http://www.w3.org/2000/svg"
-      width={size}
-      height={size}
-      className="block"
-    >
-      <mask
-        id={maskId}
-        maskUnits="userSpaceOnUse"
-        x="0"
-        y="0"
-        width="80"
-        height="80"
-      >
-        <rect width="80" height="80" rx="160" fill="#FFFFFF" />
-      </mask>
-
-      <g mask={`url(#${maskId})`}>
-        <rect width="80" height="80" fill={variant.bg} />
-
-        <path
-          filter={`url(#${filterId})`}
-          d="M32.414 59.35L50.376 70.5H72.5v-71H33.728L26.5 13.381l19.057 27.08L32.414 59.35z"
-          fill={variant.p1}
-          transform={variant.t1}
-        />
-
-        <path
-          filter={`url(#${filterId})`}
-          d="M22.216 24L0 46.75l14.108 38.129L78 86l-3.081-59.276-22.378 4.005 12.972 20.186-23.35 27.395L22.215 24z"
-          fill={variant.p2}
-          transform={variant.t2}
-          style={{ mixBlendMode: "overlay" }}
-        />
-      </g>
-
-      <defs>
-        <filter
-          id={filterId}
-          filterUnits="userSpaceOnUse"
-          colorInterpolationFilters="sRGB"
-        >
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="7" result="effect1_foregroundBlur" />
-        </filter>
-      </defs>
-    </svg>
-  );
+  return "";
 }
 
-function Avatar({
+function SidebarProfileAvatar({
   name,
-  seed,
-  size = 28,
-  variantIndex,
+  size = 18,
+  round = false,
 }: {
   name: string;
-  seed?: string;
   size?: number;
-  variantIndex?: number;
+  round?: boolean;
 }) {
+  const initial = cleanProfileNamePart(name).charAt(0).toUpperCase() || "U";
+  const radius = round ? 9999 : Math.max(5, Math.round(size * 0.28));
+
   return (
     <span
-      className="relative grid shrink-0 place-items-center overflow-hidden rounded-full bg-white"
-      style={{ width: size, height: size }}
+      className="grid shrink-0 place-items-center font-medium text-white"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        backgroundColor: SIDEBAR_PROFILE_COLOR,
+        fontSize: Math.max(10, Math.round(size * 0.54)),
+        lineHeight: 1,
+      }}
       title={name}
+      aria-label={name}
     >
-      <BoringAvatar
-        name={name || "avatar"}
-        seed={seed}
-        size={size}
-        variantIndex={variantIndex}
-      />
+      {initial}
     </span>
   );
 }
@@ -311,12 +217,6 @@ function normalizeDomain(value: string) {
     .replace(/^https?:\/\//, "")
     .replace(/^www\./, "")
     .split("/")[0];
-}
-
-function isLikelyDomain(value: string) {
-  const domain = normalizeDomain(value);
-
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain);
 }
 
 function niceNameFromDomain(domain: string) {
@@ -341,57 +241,249 @@ function brandfetchUrl(domain: string) {
   )}/w/400/h/400/icon?c=1idHhyM4UatCQKFblcg`;
 }
 
-function companySuggestionToRecord(
-  suggestion: CompanySuggestion,
-  index: number,
-): RecordItem | null {
-  const domain = normalizeDomain(suggestion.domain || "");
-  const name = cleanText(suggestion.name) || niceNameFromDomain(domain);
+function normalizeRedditUsername(value: unknown) {
+  return cleanText(value)
+    .replace(/^u\//i, "")
+    .replace(/^#+/, "")
+    .trim();
+}
 
-  if (!name && !domain) return null;
+function normalizeAvatarUrl(value: unknown) {
+  const cleaned = cleanText(value)
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!cleaned) return "";
+  if (cleaned.startsWith("//")) return `https:${cleaned}`;
+  if (/^http:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  return cleaned;
+}
+
+function isLookupableRedditUsername(username: string) {
+  return /^[A-Za-z0-9_-]{1,30}$/.test(username);
+}
+
+function getRedditFallbackAvatar(username: string) {
+  let hash = 0;
+
+  for (const character of username) {
+    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  }
+
+  const avatarNumber = hash % 8;
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${avatarNumber}.png`;
+}
+
+async function fetchRedditAvatar(username: string, signal: AbortSignal) {
+  const fallbackAvatar = getRedditFallbackAvatar(username);
+
+  try {
+    const response = await fetch(
+      `/api/reddit-avatar?username=${encodeURIComponent(username)}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "force-cache",
+        signal,
+      },
+    );
+
+    if (!response.ok) return fallbackAvatar;
+
+    const payload = (await response.json()) as { avatarUrl?: string };
+    return normalizeAvatarUrl(payload.avatarUrl || "") || fallbackAvatar;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
+
+    return fallbackAvatar;
+  }
+}
+
+function readFirstString(data: DocumentData, keys: string[]) {
+  for (const key of keys) {
+    const value = cleanText(data[key]);
+    if (value) return value;
+  }
+
+  return "";
+}
+
+function readNestedString(data: DocumentData, paths: string[][]) {
+  for (const path of paths) {
+    let current: unknown = data;
+
+    for (const key of path) {
+      if (!current || typeof current !== "object" || Array.isArray(current)) {
+        current = undefined;
+        break;
+      }
+
+      current = (current as Record<string, unknown>)[key];
+    }
+
+    const value = cleanText(current);
+    if (value) return value;
+  }
+
+  return "";
+}
+
+function extractPersonAvatarUrl(data: DocumentData) {
+  return normalizeAvatarUrl(
+    readNestedString(data, [
+      ["participantPicture"],
+      ["participantAvatar"],
+      ["participantAvatarUrl"],
+      ["participantImage"],
+      ["participantImageUrl"],
+      ["participantPhoto"],
+      ["participantPhotoUrl"],
+      ["participantProfilePicture"],
+      ["participantIcon"],
+      ["participant_picture"],
+      ["participant_avatar"],
+      ["participant_avatar_url"],
+      ["participant_image_url"],
+      ["participant_profile_picture"],
+      ["authorAvatarUrl"],
+      ["author_avatar_url"],
+      ["avatar"],
+      ["avatarUrl"],
+      ["avatar_url"],
+      ["profilePicture"],
+      ["profilePictureUrl"],
+      ["iconImg"],
+      ["icon_img"],
+      ["snoovatarImg"],
+      ["snoovatar_img"],
+      ["participant", "picture"],
+      ["participant", "pictureUrl"],
+      ["participant", "avatar"],
+      ["participant", "avatarUrl"],
+      ["participant", "imageUrl"],
+      ["participant", "photo"],
+      ["user", "avatar"],
+      ["user", "avatarUrl"],
+      ["user", "profilePicture"],
+      ["profile", "avatar"],
+      ["profile", "avatarUrl"],
+    ]),
+  );
+}
+
+function chatDocumentToRecord(id: string, data: DocumentData): RecordItem | null {
+  const username = normalizeRedditUsername(
+    readFirstString(data, [
+      "participantName",
+      "participantId",
+      "redditUsername",
+      "username",
+      "displayName",
+    ]),
+  );
+
+  if (!username || /^(reddit|reddit admin|unknown reddit user)$/i.test(username)) {
+    return null;
+  }
 
   return {
-    id: `brandfetch_${domain || name.toLowerCase()}_${index}`,
-    name,
-    domain,
-    type: "Company",
-    logoUrl: suggestion.logoUrl || suggestion.icon || "",
+    id: `chat_${id}`,
+    name: username,
+    domain: "",
+    type: "Person",
+    logoUrl: extractPersonAvatarUrl(data),
+    source: "Chat",
+    profileUrl:
+      readFirstString(data, ["profileUrl", "participantProfileUrl"]) ||
+      `https://www.reddit.com/user/${encodeURIComponent(username)}`,
   };
 }
 
-function typedCompanyToRecord(query: string): RecordItem | null {
-  const trimmed = query.trim();
+function opportunityDocumentToRecord(
+  id: string,
+  data: DocumentData,
+): RecordItem | null {
+  const username = normalizeRedditUsername(
+    readFirstString(data, [
+      "redditUsername",
+      "author",
+      "authorName",
+      "authorDisplayName",
+      "displayName",
+      "username",
+    ]),
+  );
 
-  if (!trimmed || !isLikelyDomain(trimmed)) return null;
-
-  const domain = normalizeDomain(trimmed);
+  if (!username || /^(deleted|unknown reddit user|reddit user)$/i.test(username)) {
+    return null;
+  }
 
   return {
-    id: `typed_${domain}`,
-    name: niceNameFromDomain(domain),
-    domain,
-    type: "Company",
-    logoUrl: faviconUrl(domain),
+    id: `opportunity_${cleanText(data.personKey) || id}`,
+    name: username,
+    domain: "",
+    type: "Person",
+    logoUrl: extractPersonAvatarUrl(data),
+    source: "Opportunity feed",
+    profileUrl:
+      readFirstString(data, ["authorProfileUrl", "profileUrl"]) ||
+      `https://www.reddit.com/user/${encodeURIComponent(username)}`,
   };
+}
+
+function mergeRecordSources(first = "", second = "") {
+  return Array.from(
+    new Set(
+      [first, second]
+        .flatMap((value) => value.split(" · "))
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  ).join(" · ");
 }
 
 function mergeRecords(records: RecordItem[]) {
-  const seen = new Set<string>();
-  const merged: RecordItem[] = [];
+  const merged = new Map<string, RecordItem>();
 
   for (const record of records) {
     const key =
-      record.domain.trim().toLowerCase() ||
-      record.name.trim().toLowerCase() ||
-      record.id;
+      record.type === "Person"
+        ? `person:${normalizeRedditUsername(record.name).toLowerCase()}`
+        : `record:${
+            normalizeDomain(record.domain || "") ||
+            record.name.trim().toLowerCase() ||
+            record.id
+          }`;
 
-    if (!key || seen.has(key)) continue;
+    if (!key || key.endsWith(":")) continue;
 
-    seen.add(key);
-    merged.push(record);
+    const existing = merged.get(key);
+
+    if (!existing) {
+      merged.set(key, record);
+      continue;
+    }
+
+    merged.set(key, {
+      ...existing,
+      ...record,
+      id: existing.id || record.id,
+      name: existing.name || record.name,
+      logoUrl: existing.logoUrl || record.logoUrl,
+      profileUrl: existing.profileUrl || record.profileUrl,
+      source: mergeRecordSources(existing.source, record.source),
+    });
   }
 
-  return merged;
+  return Array.from(merged.values()).sort((first, second) =>
+    first.name.localeCompare(second.name),
+  );
 }
 
 function getSearchParamValue(name: string) {
@@ -458,7 +550,7 @@ function resolveProjectId(ownerUid: string) {
       "activeProjectId",
       "currentProjectId",
     ]) ||
-    ""
+    "workspace-notes"
   );
 }
 
@@ -523,12 +615,33 @@ function normalizeRecordFromFirestore(data: DocumentData): RecordItem {
       cleanText(data.companyDomain) ||
       cleanText(data.recordDomain),
   );
-  const name =
+
+  const storedName =
     cleanText(rawRecord?.name) ||
+    cleanText(data.recordName) ||
     cleanText(data.companyName) ||
     cleanText(data.company) ||
-    cleanText(data.recordName) ||
     (domain ? niceNameFromDomain(domain) : "No record");
+
+  const relatedPersonName = normalizeRedditUsername(
+    cleanText(data.redditUsername) ||
+      cleanText(data.relatedTo) ||
+      cleanText(data.clientName),
+  );
+
+  const storedType =
+    cleanText(rawRecord?.type) || cleanText(data.recordType) || cleanText(data.type);
+  const looksLikeLegacyHashtag = /^#+/.test(storedName);
+  const isPerson =
+    storedType === "Person" ||
+    storedType === "person" ||
+    Boolean(looksLikeLegacyHashtag && relatedPersonName);
+
+  const name = isPerson
+    ? normalizeRedditUsername(
+        looksLikeLegacyHashtag && relatedPersonName ? relatedPersonName : storedName,
+      ) || relatedPersonName || "Unknown Reddit user"
+    : storedName;
 
   return {
     id:
@@ -536,13 +649,16 @@ function normalizeRecordFromFirestore(data: DocumentData): RecordItem {
       cleanText(data.recordId) ||
       safeNoteIdPart(domain || name),
     name,
-    domain,
-    type: rawRecord?.type === "Person" ? "Person" : "Company",
+    domain: isPerson ? "" : domain,
+    type: isPerson ? "Person" : "Company",
     logoUrl:
       cleanText(rawRecord?.logoUrl) ||
       cleanText(data.logoUrl) ||
       cleanText(data.companyLogoUrl) ||
       "",
+    source: cleanText(rawRecord?.source) || cleanText(data.recordSource),
+    profileUrl:
+      cleanText(rawRecord?.profileUrl) || cleanText(data.recordProfileUrl),
   };
 }
 
@@ -690,18 +806,25 @@ function normalizeNoteFromFirestore(id: string, data: DocumentData): NoteItem {
     updatedAtMs,
     createdByUid: cleanText(data.createdByUid),
     updatedByUid: cleanText(data.updatedByUid),
-    authorName: cleanText(data.authorName) || NOTE_AUTHOR_NAME,
-    authorSeed: cleanText(data.authorSeed) || NOTE_AUTHOR_SEED,
+    authorName: cleanText(data.authorName),
+    authorSeed: cleanText(data.authorSeed),
   };
 }
 
 function cleanRecordForFirestore(record: RecordItem) {
+  const isPerson = record.type === "Person";
+  const cleanName = isPerson
+    ? normalizeRedditUsername(record.name)
+    : cleanText(record.name);
+
   return {
     id: cleanText(record.id),
-    name: cleanText(record.name),
-    domain: normalizeDomain(record.domain || ""),
-    type: record.type === "Person" ? "Person" : "Company",
+    name: cleanName,
+    domain: isPerson ? "" : normalizeDomain(record.domain || ""),
+    type: isPerson ? "Person" : "Company",
     logoUrl: cleanText(record.logoUrl),
+    source: cleanText(record.source),
+    profileUrl: cleanText(record.profileUrl),
   };
 }
 
@@ -882,10 +1005,18 @@ function buildNoteTakeItem(
     serviceName: defaultTitle,
     projectName: defaultTitle,
     name: defaultTitle,
-    clientName: record.name,
-    companyName: record.name,
-    companyDomain: record.domain,
+    clientName:
+      record.type === "Person" ? normalizeRedditUsername(record.name) : "",
+    companyName: record.type === "Company" ? record.name : "",
+    companyDomain: record.type === "Company" ? record.domain : "",
     logoUrl: record.logoUrl || "",
+    recordId: record.id,
+    recordName:
+      record.type === "Person" ? normalizeRedditUsername(record.name) : record.name,
+    recordType: record.type,
+    recordLogoUrl: record.logoUrl || "",
+    recordSource: record.source || "",
+    recordProfileUrl: record.profileUrl || "",
     paymentStatus: "",
     serviceStatus: "",
     workStatus: "",
@@ -918,7 +1049,7 @@ function LogoMark({
 
   const src = sources[attempt];
 
-  if (!src || !domain) {
+  if (!src) {
     return (
       <span
         className="grid shrink-0 place-items-center rounded-[6px] bg-[#f1f1f1] text-[10px] font-semibold text-black/45 ring-1 ring-black/[0.06]"
@@ -948,6 +1079,109 @@ function LogoMark({
   );
 }
 
+function UserProfileAvatar({
+  name,
+  avatarUrl,
+  size = 22,
+}: {
+  name: string;
+  avatarUrl?: string;
+  size?: number;
+}) {
+  const normalizedAvatar = normalizeAvatarUrl(avatarUrl || "");
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [normalizedAvatar]);
+
+  if (!normalizedAvatar || imageFailed) {
+    return <SidebarProfileAvatar name={name} size={size} />;
+  }
+
+  return (
+    <span
+      className="grid shrink-0 place-items-center overflow-hidden rounded-full bg-[#F1F1F1] ring-1 ring-black/[0.08]"
+      style={{ width: size, height: size }}
+      title={name}
+    >
+      <img
+        src={normalizedAvatar}
+        alt={name}
+        width={size}
+        height={size}
+        className="block h-full w-full object-cover"
+        loading="lazy"
+        decoding="async"
+        onError={() => setImageFailed(true)}
+      />
+    </span>
+  );
+}
+
+function PersonAvatar({
+  name,
+  avatarUrl,
+  size = 22,
+}: {
+  name: string;
+  avatarUrl?: string;
+  size?: number;
+}) {
+  const fallback = getRedditFallbackAvatar(name);
+  const [src, setSrc] = useState(normalizeAvatarUrl(avatarUrl || "") || fallback);
+
+  useEffect(() => {
+    setSrc(normalizeAvatarUrl(avatarUrl || "") || fallback);
+  }, [avatarUrl, fallback]);
+
+  return (
+    <span
+      className="grid shrink-0 place-items-center overflow-hidden rounded-full bg-[#F1F1F1] ring-1 ring-black/[0.08]"
+      style={{ width: size, height: size }}
+      title={`u/${name}`}
+    >
+      <img
+        src={src}
+        alt={`u/${name}`}
+        width={size}
+        height={size}
+        className="block h-full w-full object-cover"
+        loading="lazy"
+        decoding="async"
+        onError={() => {
+          if (src !== fallback) setSrc(fallback);
+        }}
+      />
+    </span>
+  );
+}
+
+function RecordAvatar({ record, size = 18 }: { record: RecordItem; size?: number }) {
+  if (record.type === "Person" && record.source === "You") {
+    return <SidebarProfileAvatar name={record.name} size={size} round />;
+  }
+
+  if (record.type === "Person") {
+    return (
+      <PersonAvatar
+        name={record.name}
+        avatarUrl={record.logoUrl}
+        size={size}
+      />
+    );
+  }
+
+  return (
+    <LogoMark
+      domain={record.domain}
+      label={record.name}
+      logoUrl={record.logoUrl}
+      size={size}
+    />
+  );
+}
+
 function EmptyNotesIcon() {
   return (
     <div className="flex h-[104px] w-[104px] items-center justify-center rounded-[28px] text-[#E5E5E5]">
@@ -974,17 +1208,17 @@ function TopTab({
       type="button"
       onClick={onClick}
       className={[
-        "inline-flex h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-[14px] font-medium tracking-[-0.01em] transition",
+        "inline-flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[13px] font-medium tracking-[-0.005em] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
         active
-          ? "bg-white text-[#1f1f1f] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
-          : "text-black/45 hover:bg-black/[0.035] hover:text-black/70",
+          ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+          : "border-black/[0.09] bg-white text-black/55 hover:border-black/[0.13] hover:bg-[#FAFAFA] hover:text-[#202020]",
       ].join(" ")}
     >
       <span className={active ? "text-[#1f1f1f]" : "text-black/35"}>
         {icon}
       </span>
       <span>{label}</span>
-      <span className="ml-0.5 text-[12px] font-semibold text-black/30">
+      <span className="ml-0.5 text-[11px] font-semibold text-black/30">
         {count}
       </span>
     </button>
@@ -1005,10 +1239,10 @@ function ToolbarButton({
       type="button"
       onClick={onClick}
       className={[
-        "inline-flex h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium tracking-[-0.01em] transition",
+        "inline-flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium tracking-[-0.005em] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
         active
-          ? "bg-white text-[#202020] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
-          : "text-black/55 hover:bg-black/[0.04] hover:text-black/75",
+          ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+          : "border-black/[0.09] bg-white text-[#333333] hover:border-black/[0.13] hover:bg-[#FAFAFA]",
       ].join(" ")}
     >
       {children}
@@ -1016,13 +1250,10 @@ function ToolbarButton({
   );
 }
 
-function RecordTypePill({ type }: { type: RecordType }) {
+function RecordSourcePill({ source }: { source?: string }) {
   return (
-    <span
-      title={type}
-      className="inline-flex h-[22px] items-center gap-1 rounded-[6px] bg-[#F0EEFF] px-2 text-[12px] font-medium text-[#4F3BF4]"
-    >
-      <Store size={12} strokeWidth={2} />
+    <span className="inline-flex h-[22px] shrink-0 items-center rounded-[6px] bg-[#F3F3F3] px-2 text-[11px] font-medium text-black/50">
+      {source || "Person"}
     </span>
   );
 }
@@ -1031,80 +1262,32 @@ function RecordPickerModal({
   open,
   onClose,
   onSelect,
+  records,
+  isLoading,
+  loadError,
 }: {
   open: boolean;
   onClose: () => void;
   onSelect: (record: RecordItem) => void;
+  records: RecordItem[];
+  isLoading: boolean;
+  loadError?: string;
 }) {
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState(RECORDS[0]?.id || "");
-  const [companySuggestions, setCompanySuggestions] = useState<
-    CompanySuggestion[]
-  >([]);
-
-  useEffect(() => {
-    if (!open) return;
-
-    const cleanQuery = query.trim();
-
-    if (cleanQuery.length < 2) {
-      setCompanySuggestions([]);
-      return;
-    }
-
-    let cancelled = false;
-
-    const timeout = window.setTimeout(async () => {
-      try {
-        const response = await fetch(
-          `/api/company-search?q=${encodeURIComponent(cleanQuery)}`,
-        );
-
-        const json = (await response.json()) as {
-          results?: CompanySuggestion[];
-        };
-
-        if (cancelled) return;
-
-        setCompanySuggestions(Array.isArray(json.results) ? json.results : []);
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Company search failed:", error);
-          setCompanySuggestions([]);
-        }
-      }
-    }, 250);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeout);
-    };
-  }, [query, open]);
+  const [selectedId, setSelectedId] = useState("");
 
   const filteredRecords = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const search = query.trim().toLowerCase();
 
-    if (!q) return RECORDS;
+    if (!search) return records;
 
-    const localMatches = RECORDS.filter((record) =>
-      [record.name, record.domain, record.type]
+    return records.filter((record) =>
+      [record.name, record.source, record.domain]
         .join(" ")
         .toLowerCase()
-        .includes(q),
+        .includes(search),
     );
-
-    const brandfetchMatches = companySuggestions
-      .map(companySuggestionToRecord)
-      .filter((record): record is RecordItem => Boolean(record));
-
-    const typedDomainRecord = typedCompanyToRecord(query);
-
-    return mergeRecords([
-      ...brandfetchMatches,
-      ...localMatches,
-      ...(typedDomainRecord ? [typedDomainRecord] : []),
-    ]);
-  }, [query, companySuggestions]);
+  }, [query, records]);
 
   useEffect(() => {
     if (!open) return;
@@ -1114,11 +1297,7 @@ function RecordPickerModal({
       return;
     }
 
-    const selectedStillExists = filteredRecords.some(
-      (record) => record.id === selectedId,
-    );
-
-    if (!selectedStillExists) {
+    if (!filteredRecords.some((record) => record.id === selectedId)) {
       setSelectedId(filteredRecords[0].id);
     }
   }, [filteredRecords, open, selectedId]);
@@ -1126,15 +1305,12 @@ function RecordPickerModal({
   useEffect(() => {
     if (!open) {
       setQuery("");
-      setSelectedId(RECORDS[0]?.id || "");
-      setCompanySuggestions([]);
+      setSelectedId("");
     }
   }, [open]);
 
   const selectedRecord =
-    filteredRecords.find((record) => record.id === selectedId) ||
-    filteredRecords[0] ||
-    null;
+    filteredRecords.find((record) => record.id === selectedId) || null;
 
   if (!open) return null;
 
@@ -1142,9 +1318,7 @@ function RecordPickerModal({
     <div
       className="fixed inset-0 z-[80] flex items-start justify-center bg-white/18 pt-[118px] backdrop-blur-[3px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) {
-          onClose();
-        }
+        if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
@@ -1153,7 +1327,7 @@ function RecordPickerModal({
       >
         <div className="flex h-10 items-center border-b border-black/[0.06] px-4">
           <span className="text-[13px] font-medium text-[#1f1f1f]">
-            Choose record
+            Choose person
           </span>
 
           <button
@@ -1176,55 +1350,86 @@ function RecordPickerModal({
               autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search records..."
+              placeholder="Search yourself or people from chats and opportunity feed..."
               className="h-9 w-full border-0 bg-transparent pl-6 pr-2 text-[17px] font-medium tracking-[-0.02em] text-[#202020] outline-none placeholder:text-black/28"
             />
           </div>
         </div>
 
-        <div className="max-h-[420px] overflow-auto px-3 py-2">
-          <div className="mb-1 px-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-black/35">
-            Records
+        <div className="max-h-[420px] min-h-[220px] overflow-auto px-3 py-2">
+          <div className="mb-1 flex items-center justify-between px-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-black/35">
+              You, Chats and Opportunity feed
+            </span>
+            {!isLoading ? (
+              <span className="text-[11px] font-medium text-black/30">
+                {records.length}
+              </span>
+            ) : null}
           </div>
 
-          {filteredRecords.map((record) => {
-            const selected = record.id === selectedRecord?.id;
+          {isLoading ? (
+            <div className="space-y-1 py-1">
+              {Array.from({ length: 6 }).map((_, index) => (
+                <div
+                  key={index}
+                  className="flex h-10 items-center gap-2 rounded-[7px] px-2"
+                >
+                  <div className="h-[22px] w-[22px] animate-pulse rounded-full bg-black/[0.06]" />
+                  <div className="h-3 w-36 animate-pulse rounded bg-black/[0.06]" />
+                  <div className="ml-auto h-5 w-24 animate-pulse rounded bg-black/[0.05]" />
+                </div>
+              ))}
+            </div>
+          ) : null}
 
-            return (
-              <button
-                key={record.id}
-                type="button"
-                onClick={() => onSelect(record)}
-                onMouseEnter={() => setSelectedId(record.id)}
-                className={[
-                  "flex h-9 w-full items-center gap-2 rounded-[7px] px-2 text-left transition",
-                  selected ? "bg-[#F1F2F4]" : "hover:bg-black/[0.035]",
-                ].join(" ")}
-              >
-                <LogoMark
-                  domain={record.domain}
-                  label={record.name}
-                  logoUrl={record.logoUrl}
-                  size={22}
-                />
+          {!isLoading && loadError ? (
+            <div className="mx-1.5 mb-2 rounded-[8px] border border-[#F0D4D0] bg-[#FFF8F7] px-3 py-2 text-[12px] font-medium text-[#A95349]">
+              {loadError}
+            </div>
+          ) : null}
 
-                <span className="min-w-0 flex-1">
-                  <span className="text-[15px] font-medium tracking-[-0.01em] text-[#202020]">
-                    {record.name}
+          {!isLoading &&
+            filteredRecords.map((record) => {
+              const selected = record.id === selectedRecord?.id;
+
+              return (
+                <button
+                  key={record.id}
+                  type="button"
+                  onClick={() => setSelectedId(record.id)}
+                  onDoubleClick={() => onSelect(record)}
+                  onMouseEnter={() => setSelectedId(record.id)}
+                  className={[
+                    "flex h-10 w-full items-center gap-2.5 rounded-[7px] px-2 text-left transition",
+                    selected ? "bg-[#F1F2F4]" : "hover:bg-black/[0.035]",
+                  ].join(" ")}
+                >
+                  <RecordAvatar record={record} size={24} />
+
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[14px] font-medium tracking-[-0.01em] text-[#202020]">
+                      {record.source === "You" ? record.name : `u/${record.name}`}
+                    </span>
+                    <span className="block truncate text-[11px] font-medium text-black/35">
+                      {record.source || "Reddit"}
+                    </span>
                   </span>
-                  <span className="ml-2 text-[13px] font-medium text-black/35">
-                    {record.domain}
-                  </span>
-                </span>
 
-                <RecordTypePill type={record.type} />
-              </button>
-            );
-          })}
+                  <RecordSourcePill source={record.source} />
+                </button>
+              );
+            })}
 
-          {filteredRecords.length === 0 ? (
-            <div className="flex h-24 items-center justify-center text-[13px] font-medium text-black/35">
-              No records found
+          {!isLoading && filteredRecords.length === 0 ? (
+            <div className="flex h-40 flex-col items-center justify-center px-6 text-center">
+              <UserRound size={24} strokeWidth={1.5} className="mb-2 text-black/20" />
+              <div className="text-[13px] font-medium text-[#343434]">
+                {query.trim() ? "No matching people found" : "No people found yet"}
+              </div>
+              <div className="mt-1 max-w-[360px] text-[12px] font-medium leading-5 text-black/35">
+                People appear here automatically when they are in your Reddit chats or Opportunity feed.
+              </div>
             </div>
           ) : null}
         </div>
@@ -1232,12 +1437,14 @@ function RecordPickerModal({
         <div className="flex h-11 items-center border-t border-black/[0.06] bg-white px-3">
           <button
             type="button"
-            disabled={!selectedRecord}
+            disabled={!selectedRecord || isLoading}
             onClick={() => selectedRecord && onSelect(selectedRecord)}
-            className="ml-auto inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#6F63F6] px-3 text-[14px] font-medium text-white shadow-sm hover:bg-[#5F52EE] disabled:cursor-not-allowed disabled:opacity-50"
+            className="ml-auto inline-flex h-8 min-w-[132px] items-center rounded-[7px] border border-black/[0.1] bg-white px-2.5 text-[13px] font-medium text-[#181925] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#F7F7F7] disabled:cursor-not-allowed disabled:bg-[#F7F7F7] disabled:text-black/30 disabled:shadow-none"
           >
-            Select record
-            <span className="text-[13px] opacity-80">↵</span>
+            <span>Select person</span>
+            <span className="ml-auto grid h-[20px] w-[20px] shrink-0 place-items-center rounded-[5px] bg-black/[0.04] text-black/40 ring-1 ring-black/[0.05]">
+              <CornerDownLeft size={12} strokeWidth={2} />
+            </span>
           </button>
         </div>
       </div>
@@ -1346,16 +1553,18 @@ function NoteCardTablePreview({ table }: { table: NotePreviewTable }) {
 function NoteCard({
   note,
   onOpen,
+  currentUserName,
   compact = false,
+  favoriteStyle = false,
 }: {
   note: NoteItem;
   onOpen: (note: NoteItem) => void;
+  currentUserName: string;
   compact?: boolean;
+  favoriteStyle?: boolean;
 }) {
   const preview = buildNotePreview(note);
-  const authorAvatarVariant =
-    hashString(`${NOTE_AUTHOR_NAME}-${NOTE_AUTHOR_SEED}`) %
-    AVATAR_VARIANTS.length;
+  const authorName = currentUserName || note.authorName || "User";
 
   return (
     <button
@@ -1365,24 +1574,44 @@ function NoteCard({
         "group relative isolate flex flex-col overflow-hidden rounded-[10px] border border-black/[0.08] bg-[#FFFFFF] text-left shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
         "before:absolute before:inset-0 before:-z-10 before:bg-[#FFFFFF]",
         "hover:border-black/[0.12] hover:bg-[#FFFFFF] hover:shadow-[0_2px_8px_rgba(0,0,0,0.035)]",
-        compact ? "h-[174px] w-full" : "h-[190px] w-full",
+        favoriteStyle
+          ? "h-[194px] w-[304px] shrink-0"
+          : compact
+            ? "h-[174px] w-full"
+            : "h-[190px] w-full",
       ].join(" ")}
     >
-      <div className="flex min-h-0 flex-1 flex-col px-4 pb-3 pt-3">
-        <div className="mb-2 flex items-center gap-1.5">
-          <LogoMark
-            domain={note.record.domain}
-            label={note.record.name}
-            logoUrl={note.record.logoUrl}
-            size={15}
-          />
-          <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-[#343434]">
+      <div
+        className={[
+          "flex min-h-0 flex-1 flex-col",
+          favoriteStyle ? "px-[18px] pb-3 pt-4" : "px-4 pb-3 pt-3",
+        ].join(" ")}
+      >
+        <div className={favoriteStyle ? "mb-2.5 flex items-center gap-1.5" : "mb-2 flex items-center gap-1.5"}>
+          <RecordAvatar record={note.record} size={favoriteStyle ? 18 : 17} />
+          <span
+            className={[
+              "min-w-0 flex-1 truncate font-semibold tracking-[-0.01em] text-[#343434]",
+              favoriteStyle ? "text-[14px]" : "text-[13px]",
+            ].join(" ")}
+          >
             {note.record.name}
           </span>
+
+          {favoriteStyle ? (
+            <SidebarProfileAvatar name={authorName} size={18} />
+          ) : null}
         </div>
 
         <div className="min-h-0 flex-1">
-          <h3 className="line-clamp-1 text-[16px] font-semibold tracking-[-0.02em] text-[#1f1f1f]">
+          <h3
+            className={[
+              "font-semibold tracking-[-0.02em] text-[#1f1f1f]",
+              favoriteStyle
+                ? "line-clamp-2 text-[16px] leading-[20px]"
+                : "line-clamp-1 text-[16px]",
+            ].join(" ")}
+          >
             {getRenderedTitleHtml(note) ? (
               <span
                 dangerouslySetInnerHTML={{ __html: getRenderedTitleHtml(note) }}
@@ -1397,9 +1626,15 @@ function NoteCard({
           ) : (
             <p
               className={[
-                "mt-1 whitespace-pre-line text-[13px] font-medium leading-[18px] text-[#343434]",
+                favoriteStyle
+                  ? "mt-1 whitespace-pre-line text-[14px] font-medium leading-[19px] text-[#343434]"
+                  : "mt-1 whitespace-pre-line text-[13px] font-medium leading-[18px] text-[#343434]",
                 preview === "No content yet" ? "text-black/30" : "",
-                compact ? "line-clamp-4" : "line-clamp-5",
+                favoriteStyle
+                  ? "line-clamp-4"
+                  : compact
+                    ? "line-clamp-4"
+                    : "line-clamp-5",
               ].join(" ")}
             >
               {getRenderedBodyHtml(note) && preview !== "No content yet" ? (
@@ -1414,19 +1649,29 @@ function NoteCard({
         </div>
       </div>
 
-      <div className="flex h-[42px] items-center border-t border-black/[0.045] bg-[#FFFFFF] px-4">
-        <Avatar
-          name={NOTE_AUTHOR_NAME}
-          seed={NOTE_AUTHOR_SEED}
-          size={18}
-          variantIndex={authorAvatarVariant}
-        />
+      <div
+        className={[
+          "flex items-center border-t border-black/[0.045] bg-[#FFFFFF]",
+          favoriteStyle ? "h-[46px] px-[18px]" : "h-[42px] px-4",
+        ].join(" ")}
+      >
+        <SidebarProfileAvatar name={authorName} size={18} />
 
-        <span className="ml-2 truncate text-[13px] font-medium text-black/50">
-          {NOTE_AUTHOR_NAME}
+        <span
+          className={[
+            "ml-2 truncate font-medium text-black/50",
+            favoriteStyle ? "text-[14px]" : "text-[13px]",
+          ].join(" ")}
+        >
+          {authorName}
         </span>
 
-        <span className="ml-auto text-[13px] font-medium text-black/45">
+        <span
+          className={[
+            "ml-auto font-medium text-black/45",
+            favoriteStyle ? "text-[14px]" : "text-[13px]",
+          ].join(" ")}
+        >
           {note.createdLabel === "Just now" ? "Today" : note.createdLabel}
         </span>
       </div>
@@ -1486,7 +1731,9 @@ function sortNotes(notes: NoteItem[], sortBy: NotesSortBy) {
 
   if (sortBy === "createdBy") {
     return sorted.sort((a, b) => {
-      const authorCompare = NOTE_AUTHOR_NAME.localeCompare(NOTE_AUTHOR_NAME);
+      const authorCompare = (a.authorName || "").localeCompare(
+        b.authorName || "",
+      );
 
       if (authorCompare !== 0) return authorCompare;
 
@@ -1511,13 +1758,13 @@ function groupByLabel(value: NotesGroupBy) {
 
 function getNoteGroupKey(note: NoteItem, groupBy: NotesGroupBy) {
   if (groupBy === "record") return `record:${note.record.id || note.record.name}`;
-  if (groupBy === "createdBy") return `createdBy:${NOTE_AUTHOR_NAME}`;
+  if (groupBy === "createdBy") return `createdBy:${note.authorName || "current-user"}`;
   return "created:today";
 }
 
 function getNoteGroupLabel(note: NoteItem, groupBy: NotesGroupBy) {
   if (groupBy === "record") return note.record.name || "No record";
-  if (groupBy === "createdBy") return NOTE_AUTHOR_NAME;
+  if (groupBy === "createdBy") return note.authorName || "Created by you";
   return "Created today";
 }
 
@@ -1553,28 +1800,14 @@ function GroupLabel({
   record?: RecordItem;
   compact?: boolean;
 }) {
-  const authorAvatarVariant =
-    hashString(`${NOTE_AUTHOR_NAME}-${NOTE_AUTHOR_SEED}`) %
-    AVATAR_VARIANTS.length;
-
   return (
     <div className="flex items-center gap-2">
       {groupBy === "record" && record ? (
-        <LogoMark
-          domain={record.domain}
-          label={record.name}
-          logoUrl={record.logoUrl}
-          size={15}
-        />
+        <RecordAvatar record={record} size={17} />
       ) : null}
 
       {groupBy === "createdBy" ? (
-        <Avatar
-          name={NOTE_AUTHOR_NAME}
-          seed={NOTE_AUTHOR_SEED}
-          size={16}
-          variantIndex={authorAvatarVariant}
-        />
+        <SidebarProfileAvatar name={label || "User"} size={16} />
       ) : null}
 
       <span
@@ -1610,7 +1843,7 @@ function ToggleSwitch({
       className={[
         "relative h-[18px] w-[32px] rounded-full border transition",
         checked
-          ? "border-[#6F63F6] bg-[#6F63F6]"
+          ? "border-[#7A74FF] bg-[#7A74FF]"
           : "border-black/[0.14] bg-white",
       ].join(" ")}
       aria-pressed={checked}
@@ -1680,7 +1913,7 @@ function SortMenu({
             aria-orientation="vertical"
             layout
             transition={{ duration: 0.28, ease: MENU_EASE }}
-            className="w-[220px] min-w-[8rem] overflow-hidden rounded-lg border border-black/[0.04] bg-white text-[#999999] shadow-[0px_1px_2px_rgba(0,0,0,0.03),0px_8px_24px_rgba(0,0,0,0.04)]"
+            className="w-[220px] min-w-[8rem] overflow-hidden rounded-lg border border-[#f5f5f5] bg-white text-[#999999] shadow-[0px_1px_2px_rgba(0,0,0,0.03),0px_8px_24px_rgba(0,0,0,0.04)]"
           >
             <motion.div
               key="notes-sort-options"
@@ -1720,7 +1953,7 @@ function SortMenu({
                         <Check
                           size={14}
                           strokeWidth={2.2}
-                          className="text-[#4F3BF4]"
+                          className="text-[#7A74FF]"
                         />
                       ) : null}
                     </button>
@@ -1814,7 +2047,7 @@ function ViewSettingsMenu({
             aria-orientation="vertical"
             layout
             transition={{ duration: 0.28, ease: MENU_EASE }}
-            className="w-[256px] min-w-[8rem] overflow-hidden rounded-lg border border-black/[0.04] bg-white text-[#999999] shadow-[0px_1px_2px_rgba(0,0,0,0.03),0px_8px_24px_rgba(0,0,0,0.04)]"
+            className="w-[256px] min-w-[8rem] overflow-hidden rounded-lg border border-[#f5f5f5] bg-white text-[#999999] shadow-[0px_1px_2px_rgba(0,0,0,0.03),0px_8px_24px_rgba(0,0,0,0.04)]"
           >
             <AnimatePresence initial={false} mode="wait">
               {panel === "group" ? (
@@ -1864,7 +2097,7 @@ function ViewSettingsMenu({
                             <Check
                               size={14}
                               strokeWidth={2.2}
-                              className="text-[#4F3BF4]"
+                              className="text-[#7A74FF]"
                             />
                           ) : null}
                         </button>
@@ -1937,13 +2170,8 @@ function ViewSettingsMenu({
 
 function RecordPill({ record }: { record: RecordItem }) {
   return (
-    <span className="inline-flex h-[24px] max-w-[180px] items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-2 pr-2.5 text-[13px] font-medium text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)]">
-      <LogoMark
-        domain={record.domain}
-        label={record.name}
-        logoUrl={record.logoUrl}
-        size={16}
-      />
+    <span className="inline-flex h-[24px] max-w-[180px] items-center gap-1.5 rounded-full border border-[#f5f5f5] bg-white px-2 pr-2.5 text-[13px] font-medium text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)]">
+      <RecordAvatar record={record} size={18} />
       <span className="truncate">{record.name}</span>
     </span>
   );
@@ -1953,26 +2181,42 @@ function NoteTable({
   notes,
   tab,
   groupBy,
+  currentUserName,
   onOpenNote,
 }: {
   notes: NoteItem[];
   tab: NotesTab;
   groupBy: NotesGroupBy;
+  currentUserName: string;
   onOpenNote: (note: NoteItem) => void;
 }) {
-  const authorAvatarVariant =
-    hashString(`${NOTE_AUTHOR_NAME}-${NOTE_AUTHOR_SEED}`) %
-    AVATAR_VARIANTS.length;
   const groups = buildNoteGroups(notes, groupBy);
+  const tableColumns =
+    "minmax(400px, 505px) 190px 195px 185px 200px minmax(48px, 1fr)";
 
   return (
     <section className="pb-10">
-      <div className="grid h-9 grid-cols-[minmax(360px,1.35fr)_170px_210px_160px_130px_42px] items-center border-b border-black/[0.06] px-4 text-[12px] font-medium tracking-[-0.01em] text-black/50">
+      <div
+        className="grid h-9 items-center bg-[#FAFAFA] border-b border-[#f5f5f5] px-4 text-[12px] font-medium tracking-[-0.01em] text-black/50"
+        style={{ gridTemplateColumns: tableColumns }}
+      >
         <div>{tabColumnLabel(tab)}</div>
-        <div>Created by</div>
-        <div>Record</div>
-        <div>Event</div>
-        <div>Created at</div>
+        <div className="flex items-center gap-1.5">
+          <UserRound size={12} strokeWidth={1.7} className="text-black/40" />
+          <span>Created by</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Store size={12} strokeWidth={1.7} className="text-black/40" />
+          <span>Record</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <CalendarDays size={12} strokeWidth={1.7} className="text-black/40" />
+          <span>Event</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Clock3 size={12} strokeWidth={1.7} className="text-black/40" />
+          <span>Created at</span>
+        </div>
         <div />
       </div>
 
@@ -1981,7 +2225,10 @@ function NoteTable({
 
         return (
           <div key={group.key}>
-            <div className="grid h-8 grid-cols-[minmax(360px,1.35fr)_170px_210px_160px_130px_42px] items-center border-b border-black/[0.045] px-4 text-[13px] font-medium tracking-[-0.01em] text-black/55">
+            <div
+              className="grid h-8 items-center border-b border-black/[0.045] px-4 text-[13px] font-medium tracking-[-0.01em] text-black/55"
+              style={{ gridTemplateColumns: tableColumns }}
+            >
               <GroupLabel
                 label={group.label}
                 count={group.notes.length}
@@ -2005,9 +2252,10 @@ function NoteTable({
                     key={note.id}
                     type="button"
                     onClick={() => onOpenNote(note)}
-                    className="grid h-[58px] w-full grid-cols-[minmax(360px,1.35fr)_170px_210px_160px_130px_42px] items-center border-b border-black/[0.045] px-4 text-left transition hover:bg-black/[0.018]"
+                    className="grid h-[58px] w-full items-center border-b border-black/[0.045] px-4 text-left transition hover:bg-black/[0.018]"
+                    style={{ gridTemplateColumns: tableColumns }}
                   >
-                    <div className="min-w-0 pr-5">
+                    <div className="min-w-0 pr-6">
                       <div className="truncate text-[15px] font-medium tracking-[-0.02em] text-[#202020]">
                         {getRenderedTitleHtml(note) ? (
                           <span
@@ -2017,6 +2265,7 @@ function NoteTable({
                           note.title || "Untitled note"
                         )}
                       </div>
+
                       <div
                         className={[
                           "mt-0.5 truncate text-[13px] font-medium tracking-[-0.01em]",
@@ -2024,34 +2273,27 @@ function NoteTable({
                             ? "text-black/30"
                             : "text-black/48",
                         ].join(" ")}
+                        title={preview}
                       >
-                        {getRenderedBodyHtml(note) && preview !== "No content yet" ? (
-                          <span
-                            dangerouslySetInnerHTML={{ __html: getRenderedBodyHtml(note) }}
-                          />
-                        ) : (
-                          preview
-                        )}
+                        {preview}
                       </div>
                     </div>
 
-                    <div className="flex min-w-0 items-center gap-2 pr-3">
-                      <Avatar
-                        name={NOTE_AUTHOR_NAME}
-                        seed={NOTE_AUTHOR_SEED}
+                    <div className="flex min-w-0 items-center gap-2 pr-4">
+                      <SidebarProfileAvatar
+                        name={currentUserName || note.authorName || "User"}
                         size={18}
-                        variantIndex={authorAvatarVariant}
                       />
                       <span className="truncate text-[13px] font-medium text-[#343434]">
-                        {NOTE_AUTHOR_NAME}
+                        {currentUserName || note.authorName || "User"}
                       </span>
                     </div>
 
-                    <div className="min-w-0 pr-3">
+                    <div className="min-w-0 pr-4">
                       <RecordPill record={note.record} />
                     </div>
 
-                    <div className="truncate pr-3 text-[13px] font-medium text-black/28">
+                    <div className="truncate pr-4 text-[13px] font-medium text-black/28">
                       —
                     </div>
 
@@ -2059,7 +2301,7 @@ function NoteTable({
                       {note.createdLabel === "Just now" ? "Today" : note.createdLabel}
                     </div>
 
-                    <div className="flex justify-end text-[18px] leading-none text-[#E2B93B]">
+                    <div className="flex justify-end pr-1 text-[18px] leading-none text-[#E2B93B]">
                       {note.favorite ? "★" : ""}
                     </div>
                   </button>
@@ -2078,6 +2320,7 @@ function NotesContent({
   tab,
   viewMode,
   groupBy,
+  currentUserName,
   onCreateNote,
   onOpenNote,
 }: {
@@ -2085,6 +2328,7 @@ function NotesContent({
   tab: NotesTab;
   viewMode: NotesViewMode;
   groupBy: NotesGroupBy;
+  currentUserName: string;
   onCreateNote: () => void;
   onOpenNote: (note: NoteItem) => void;
 }) {
@@ -2106,7 +2350,7 @@ function NotesContent({
         <button
           type="button"
           onClick={onCreateNote}
-          className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-[7px] bg-white px-2.5 text-[13px] font-medium tracking-[-0.01em] text-[#1f1f1f] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)] transition hover:bg-black/[0.025]"
+          className="mt-3 inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-white px-2.5 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA]"
         >
           <Plus size={14} />
           {tabCreateLabel(tab)}
@@ -2121,6 +2365,7 @@ function NotesContent({
         notes={notes}
         tab={tab}
         groupBy={groupBy}
+        currentUserName={currentUserName}
         onOpenNote={onOpenNote}
       />
     );
@@ -2145,7 +2390,13 @@ function NotesContent({
 
               <div className="grid max-w-[1320px] grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {group.notes.map((note) => (
-                  <NoteCard key={note.id} note={note} onOpen={onOpenNote} compact />
+                  <NoteCard
+                    key={note.id}
+                    note={note}
+                    onOpen={onOpenNote}
+                    currentUserName={currentUserName}
+                    compact
+                  />
                 ))}
               </div>
             </div>
@@ -2177,9 +2428,89 @@ export default function NotesPage() {
   const [showSortMenu, setShowSortMenu] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
   const [authReady, setAuthReady] = useState(false);
+  const [signedInUserName, setSignedInUserName] = useState(
+    resolveSignedInUserName({}, auth.currentUser),
+  );
+  const [signedInUserAvatar, setSignedInUserAvatar] = useState(
+    resolveSignedInUserAvatar({}, auth.currentUser),
+  );
+  const [chatPeople, setChatPeople] = useState<RecordItem[]>([]);
+  const [opportunityPeople, setOpportunityPeople] = useState<RecordItem[]>([]);
+  const [chatPeopleLoading, setChatPeopleLoading] = useState(true);
+  const [opportunityPeopleLoading, setOpportunityPeopleLoading] = useState(true);
+  const [chatPeopleError, setChatPeopleError] = useState("");
+  const [opportunityPeopleError, setOpportunityPeopleError] = useState("");
+  const [redditAvatarOverrides, setRedditAvatarOverrides] = useState<
+    Record<string, string>
+  >({});
 
+  const currentUserName = signedInUserName || resolveSignedInUserName({}, authUser);
+  const currentUserSeed = authUser?.email || authUser?.uid || currentUserName;
   const ownerUidForReads = resolveOwnerUid(authUser);
   const projectIdForReads = resolveProjectId(ownerUidForReads);
+  const selfRecord = useMemo<RecordItem | null>(() => {
+    if (!authUser?.uid) return null;
+
+    return {
+      id: `self_${authUser.uid}`,
+      name: currentUserName || "You",
+      domain: "",
+      type: "Person",
+      logoUrl: signedInUserAvatar,
+      source: "You",
+      profileUrl: "",
+    };
+  }, [authUser?.uid, currentUserName, signedInUserAvatar]);
+  const baseAvailableRecords = useMemo(
+    () => mergeRecords([...chatPeople, ...opportunityPeople]),
+    [chatPeople, opportunityPeople],
+  );
+  const availableRecords = useMemo(() => {
+    const people = baseAvailableRecords.map((record) => ({
+      ...record,
+      logoUrl:
+        record.logoUrl ||
+        redditAvatarOverrides[normalizeRedditUsername(record.name).toLowerCase()] ||
+        "",
+    }));
+
+    return selfRecord
+      ? [
+          selfRecord,
+          ...people.filter(
+            (record) =>
+              record.id !== selfRecord.id &&
+              normalizeRedditUsername(record.name).toLowerCase() !==
+                normalizeRedditUsername(selfRecord.name).toLowerCase(),
+          ),
+        ]
+      : people;
+  }, [baseAvailableRecords, redditAvatarOverrides, selfRecord]);
+  const usernamesMissingAvatars = useMemo(
+    () =>
+      Array.from(
+        new Set<string>(
+          baseAvailableRecords
+            .filter((record) => {
+              const username = normalizeRedditUsername(record.name);
+              return (
+                record.type === "Person" &&
+                record.source !== "You" &&
+                !record.logoUrl &&
+                !redditAvatarOverrides[username.toLowerCase()] &&
+                !AVATAR_LOOKUPS_ATTEMPTED.has(username.toLowerCase()) &&
+                isLookupableRedditUsername(username)
+              );
+            })
+            .map((record) => normalizeRedditUsername(record.name)),
+        ),
+      ).sort((first, second) => first.localeCompare(second)),
+    [baseAvailableRecords, redditAvatarOverrides],
+  );
+  const recordsLoading = chatPeopleLoading || opportunityPeopleLoading;
+  const recordsLoadError = [chatPeopleError, opportunityPeopleError]
+    .filter(Boolean)
+    .join(" ");
 
   const activeItems = activeTab === "templates" ? templates : notes;
 
@@ -2206,6 +2537,229 @@ export default function NotesPage() {
 
     return () => unsubscribe();
   }, []);
+
+  useEffect(() => {
+    const uid = authUser?.uid;
+
+    if (!uid) {
+      setSignedInUserName(resolveSignedInUserName({}, authUser));
+      setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
+      return;
+    }
+
+    setSignedInUserName(resolveSignedInUserName({}, authUser));
+    setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
+
+    const unsubscribe = onSnapshot(
+      doc(db, "users", uid),
+      (snapshot) => {
+        const profileData = snapshot.exists() ? snapshot.data() : {};
+
+        setSignedInUserName(resolveSignedInUserName(profileData, authUser));
+        setSignedInUserAvatar(resolveSignedInUserAvatar(profileData, authUser));
+      },
+      (error) => {
+        console.warn("Signed-in profile could not be loaded for Notes.", error);
+        setSignedInUserName(resolveSignedInUserName({}, authUser));
+        setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
+      },
+    );
+
+    return () => unsubscribe();
+  }, [authUser?.displayName, authUser?.email, authUser?.photoURL, authUser?.uid]);
+
+
+  useEffect(() => {
+    if (usernamesMissingAvatars.length === 0) return;
+
+    const abortController = new AbortController();
+    const usernames = usernamesMissingAvatars.slice(0, 60);
+
+    usernames.forEach((username) => {
+      AVATAR_LOOKUPS_ATTEMPTED.add(username.toLowerCase());
+    });
+
+    const loadAvatars = async () => {
+      const loadedAvatars: Record<string, string> = {};
+      const concurrency = 4;
+
+      for (let index = 0; index < usernames.length; index += concurrency) {
+        const batch = usernames.slice(index, index + concurrency);
+        const results = await Promise.allSettled(
+          batch.map(async (username) => ({
+            username,
+            avatarUrl: await fetchRedditAvatar(
+              username,
+              abortController.signal,
+            ),
+          })),
+        );
+
+        for (const result of results) {
+          if (result.status === "fulfilled") {
+            loadedAvatars[result.value.username.toLowerCase()] =
+              result.value.avatarUrl;
+          }
+        }
+
+        if (abortController.signal.aborted) return;
+      }
+
+      setRedditAvatarOverrides((current) => ({
+        ...current,
+        ...loadedAvatars,
+      }));
+    };
+
+    void loadAvatars().catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      console.warn("Reddit profile images could not be loaded.", error);
+    });
+
+    return () => abortController.abort();
+  }, [usernamesMissingAvatars]);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    const uid = authUser?.uid;
+
+    if (!uid) {
+      setChatPeople([]);
+      setChatPeopleLoading(false);
+      setChatPeopleError("Sign in to load people from your chats.");
+      return;
+    }
+
+    setChatPeopleLoading(true);
+    setChatPeopleError("");
+
+    return onSnapshot(
+      collection(db, "users", uid, "redditChats"),
+      (snapshot) => {
+        setChatPeople(
+          snapshot.docs
+            .map((conversation) =>
+              chatDocumentToRecord(conversation.id, conversation.data()),
+            )
+            .filter((record): record is RecordItem => Boolean(record)),
+        );
+        setChatPeopleLoading(false);
+      },
+      (error) => {
+        console.error("People could not be loaded from chats:", error);
+        setChatPeople([]);
+        setChatPeopleLoading(false);
+        setChatPeopleError("People from Chats could not be loaded.");
+      },
+    );
+  }, [authReady, authUser?.uid]);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    const uid = authUser?.uid;
+
+    if (!uid) {
+      setOpportunityPeople([]);
+      setOpportunityPeopleLoading(false);
+      setOpportunityPeopleError(
+        "Sign in to load people from your Opportunity feed.",
+      );
+      return;
+    }
+
+    setOpportunityPeopleLoading(true);
+    setOpportunityPeopleError("");
+
+    let resultUnsubscribers: Array<() => void> = [];
+    const resultBuckets = new Map<string, RecordItem[]>();
+    const loadedSearches = new Set<string>();
+
+    const publish = (searchCount: number) => {
+      setOpportunityPeople(
+        mergeRecords(Array.from(resultBuckets.values()).flat()),
+      );
+
+      if (loadedSearches.size >= searchCount) {
+        setOpportunityPeopleLoading(false);
+      }
+    };
+
+    const trackedSearchesUnsubscribe = onSnapshot(
+      collection(db, "users", uid, "trackedSearches"),
+      (snapshot) => {
+        resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+        resultUnsubscribers = [];
+        resultBuckets.clear();
+        loadedSearches.clear();
+
+        const visibleSearches = snapshot.docs.filter((trackedSearch) => {
+          const data = trackedSearch.data();
+          const status = cleanText(data.status).toLowerCase();
+          return status !== "deleted" && status !== "archived";
+        });
+
+        if (visibleSearches.length === 0) {
+          setOpportunityPeople([]);
+          setOpportunityPeopleLoading(false);
+          return;
+        }
+
+        setOpportunityPeopleLoading(true);
+
+        resultUnsubscribers = visibleSearches.map((trackedSearch) =>
+          onSnapshot(
+            collection(
+              db,
+              "users",
+              uid,
+              "trackedSearches",
+              trackedSearch.id,
+              "results",
+            ),
+            (resultsSnapshot) => {
+              resultBuckets.set(
+                trackedSearch.id,
+                resultsSnapshot.docs
+                  .map((result) =>
+                    opportunityDocumentToRecord(result.id, result.data()),
+                  )
+                  .filter((record): record is RecordItem => Boolean(record)),
+              );
+              loadedSearches.add(trackedSearch.id);
+              publish(visibleSearches.length);
+            },
+            (error) => {
+              console.error(
+                `People could not be loaded from tracked search ${trackedSearch.id}:`,
+                error,
+              );
+              resultBuckets.set(trackedSearch.id, []);
+              loadedSearches.add(trackedSearch.id);
+              setOpportunityPeopleError(
+                "Some people from Opportunity feed could not be loaded.",
+              );
+              publish(visibleSearches.length);
+            },
+          ),
+        );
+      },
+      (error) => {
+        console.error("Tracked searches could not be loaded:", error);
+        setOpportunityPeople([]);
+        setOpportunityPeopleLoading(false);
+        setOpportunityPeopleError(
+          "People from Opportunity feed could not be loaded.",
+        );
+      },
+    );
+
+    return () => {
+      trackedSearchesUnsubscribe();
+      resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+    };
+  }, [authReady, authUser?.uid]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -2284,6 +2838,8 @@ export default function NotesPage() {
     const isTemplate = kind === "templates";
     const activeUserUid = authUser?.uid || ownerUidForReads;
     const cleanRecord = cleanRecordForFirestore(note.record);
+    const isSelfRecord =
+      cleanRecord.source === "You" || cleanRecord.id.startsWith("self_");
     const noteRef = doc(
       db,
       "businesses",
@@ -2312,14 +2868,20 @@ export default function NotesPage() {
       record: cleanRecord,
       recordId: cleanRecord.id,
       recordName: cleanRecord.name,
+      recordType: cleanRecord.type,
       recordDomain: cleanRecord.domain,
-      company: cleanRecord.name,
-      companyName: cleanRecord.name,
-      companyDomain: cleanRecord.domain,
+      relatedTo: cleanRecord.type === "Person" ? cleanRecord.name : "Unassigned",
+      redditUsername:
+        cleanRecord.type === "Person" && !isSelfRecord ? cleanRecord.name : "",
+      company: cleanRecord.type === "Company" ? cleanRecord.name : "No company",
+      companyName: cleanRecord.type === "Company" ? cleanRecord.name : "",
+      companyDomain: cleanRecord.type === "Company" ? cleanRecord.domain : "",
       logoUrl: cleanRecord.logoUrl,
+      recordSource: cleanRecord.source,
+      recordProfileUrl: cleanRecord.profileUrl,
       createdLabel: note.createdLabel || "Today",
-      authorName: NOTE_AUTHOR_NAME,
-      authorSeed: NOTE_AUTHOR_SEED,
+      authorName: currentUserName,
+      authorSeed: currentUserSeed,
       ownerUid: ownerUidForReads,
       businessId: ownerUidForReads,
       workspaceId: ownerUidForReads,
@@ -2367,8 +2929,8 @@ export default function NotesPage() {
       kind: "templates",
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
-      authorName: NOTE_AUTHOR_NAME,
-      authorSeed: NOTE_AUTHOR_SEED,
+      authorName: currentUserName,
+      authorSeed: currentUserSeed,
     };
 
     setRecordPickerOpen(false);
@@ -2398,8 +2960,8 @@ export default function NotesPage() {
       kind: "notes",
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
-      authorName: NOTE_AUTHOR_NAME,
-      authorSeed: NOTE_AUTHOR_SEED,
+      authorName: currentUserName,
+      authorSeed: currentUserSeed,
     };
 
     setSelectedRecord(record);
@@ -2424,38 +2986,47 @@ export default function NotesPage() {
     patch: Partial<NoteItem>,
     kind: NotesTab,
   ) {
-    const applyPatch = (item: NoteItem): NoteItem => ({
-      ...item,
+    const source = kind === "templates" ? templates : notes;
+    const existingNote = source.find((item) => item.id === noteId);
+
+    if (!existingNote) return;
+
+    const updatedNote: NoteItem = {
+      ...existingNote,
       ...patch,
+      record: patch.record || existingNote.record,
       kind,
       updatedAtMs: Date.now(),
-    });
+    };
 
     if (kind === "templates") {
       setTemplates((current) =>
-        current.map((item) => (item.id === noteId ? applyPatch(item) : item)),
+        current.map((item) => (item.id === noteId ? updatedNote : item)),
       );
-      return;
+    } else {
+      setNotes((current) =>
+        current.map((item) => (item.id === noteId ? updatedNote : item)),
+      );
     }
 
-    setNotes((current) =>
-      current.map((item) => (item.id === noteId ? applyPatch(item) : item)),
-    );
+    // The detail editor may also save, but this parent-level write guarantees
+    // every confirmed editor change is persisted to the same Firestore document.
+    void saveNoteToFirebase(updatedNote, kind);
   }
 
   return (
     <div
       className={[
-        "bantico-notes-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F7F7F7] bg-white text-[var(--fg-3)] antialiased shadow-[0px_1px_4px_0px_rgba(20,20,20,0.15)]",
+        "bantico-notes-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F7F7F7] bg-[#F5F5F5] text-[var(--fg-3)] antialiased shadow-[0px_1px_4px_0px_rgba(20,20,20,0.15)]",
         "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       ].join(" ")}
       style={
         {
           fontFamily: '"OpenRunde","Inter",ui-sans-serif,system-ui,sans-serif',
           letterSpacing: "-0.02em",
-          "--background": "#ffffff",
+          "--background": "#fff",
           "--background-subtle": "#fafafa",
-          "--bg-1": "#ffffff",
+          "--bg-1": "#fff",
           "--bg-2": "#f5f5f5",
           "--bg-3": "#f0f0f0",
           "--bg-4": "#e8e8e8",
@@ -2497,7 +3068,7 @@ export default function NotesPage() {
         }
       `}</style>
 
-      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white">
+      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#FAFAFA]">
         <header className="flex h-[48px] shrink-0 items-center gap-2 border-b border-black/[0.06] px-4">
           <TopTab
             active={activeTab === "notes"}
@@ -2516,15 +3087,15 @@ export default function NotesPage() {
           />
 
           <div className="ml-auto flex items-center gap-2">
-            <div className="flex h-8 items-center gap-1 rounded-[8px] bg-black/[0.025] p-0.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setViewMode("table")}
                 className={[
-                  "grid h-7 w-7 place-items-center rounded-[7px] transition",
+                  "grid h-7 w-7 place-items-center rounded-[6px] border shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
                   viewMode === "table"
-                    ? "bg-white text-[#202020] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
-                    : "text-black/40 hover:bg-white/70 hover:text-black/65",
+                    ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+                    : "border-black/[0.09] bg-white text-black/55 hover:border-black/[0.13] hover:bg-[#FAFAFA] hover:text-[#202020]",
                 ].join(" ")}
                 aria-label="Table view"
                 title="Table view"
@@ -2536,10 +3107,10 @@ export default function NotesPage() {
                 type="button"
                 onClick={() => setViewMode("cards")}
                 className={[
-                  "grid h-7 w-7 place-items-center rounded-[7px] transition",
+                  "grid h-7 w-7 place-items-center rounded-[6px] border shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition",
                   viewMode === "cards"
-                    ? "bg-white text-[#202020] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
-                    : "text-black/40 hover:bg-white/70 hover:text-black/65",
+                    ? "border-black/[0.13] bg-[#F7F7F7] text-[#202020]"
+                    : "border-black/[0.09] bg-white text-black/55 hover:border-black/[0.13] hover:bg-[#FAFAFA] hover:text-[#202020]",
                 ].join(" ")}
                 aria-label="Card view"
                 title="Card view"
@@ -2558,7 +3129,7 @@ export default function NotesPage() {
                 }}
               >
                 <Table2 size={14} />
-                View settings
+                Display
               </ToolbarButton>
 
               <ViewSettingsMenu
@@ -2575,7 +3146,7 @@ export default function NotesPage() {
             <button
               type="button"
               onClick={activeTab === "templates" ? createTemplate : createNote}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] bg-white px-2.5 text-[13px] font-medium tracking-[-0.01em] text-[#1f1f1f] shadow-[0_0_0_1px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)] transition hover:bg-black/[0.025]"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-[#fff] px-2.5 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA]"
             >
               <Plus size={15} />
               {activeTab === "templates" ? "Create template" : "Create note"}
@@ -2583,7 +3154,7 @@ export default function NotesPage() {
           </div>
         </header>
 
-        <div className="flex h-[50px] shrink-0 items-center justify-between border-b border-black/[0.06] px-4">
+        <div className="flex h-[50px] shrink-0 items-center justify-between border-b border-[#f5f5f5] px-4">
           <div ref={sortRef} className="relative">
             <ToolbarButton
               active={showSortMenu}
@@ -2613,45 +3184,52 @@ export default function NotesPage() {
 
         <main className="notes-page-scroll min-h-0 flex-1 overflow-auto">
           {showFavoritesSection ? (
-            <section className="border-b border-black/[0.06] px-4 pb-3 pt-3">
-              <div className="mb-3 text-[13px] font-medium text-black/60">
+            <section className="border-b border-black/[0.06] bg-white px-4 pb-[12px] pt-[13px]">
+              <div className="mb-[12px] text-[13px] font-medium text-black/60">
                 Favorites
               </div>
 
-              <div className="flex h-[178px] items-center justify-center rounded-[10px] border border-dashed border-black/[0.11] bg-white">
-                {favoriteItems.length === 0 ? (
-                  <div className="text-center">
-                    <div className="text-[16px] font-semibold tracking-[-0.02em] text-[#444444]">
-                      Favorites
+              {favoriteItems.length === 0 ? (
+                <div className="flex min-h-[174px] items-center justify-center text-center">
+                  <div>
+                    <div className="text-[13px] font-medium text-black/40">
+                      No favorites yet
                     </div>
-                    <div className="mt-2 text-[13px] font-medium text-black/45">
-                      Notes that you favorite will appear here
+                    <div className="mt-1 text-[12px] font-medium leading-[17px] text-black/30">
+                      Favorite a note to keep it here.
                     </div>
                   </div>
-                ) : (
-                  <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(320px,390px))] gap-3 px-4">
-                    {favoriteItems.slice(0, 3).map((note) => (
+                </div>
+              ) : (
+                <div className="overflow-x-auto pb-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex min-w-max gap-3 pr-2">
+                    {favoriteItems.map((note) => (
                       <NoteCard
                         key={note.id}
                         note={note}
                         onOpen={openExistingNote}
+                        currentUserName={currentUserName}
                         compact
+                        favoriteStyle
                       />
                     ))}
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </section>
           ) : null}
 
-          <NotesContent
-            notes={sortedItems}
-            tab={activeTab}
-            viewMode={viewMode}
-            groupBy={groupBy}
-            onCreateNote={activeTab === "templates" ? createTemplate : createNote}
-            onOpenNote={openExistingNote}
-          />
+          <div className="min-h-full bg-white">
+            <NotesContent
+              notes={sortedItems}
+              tab={activeTab}
+              viewMode={viewMode}
+              groupBy={groupBy}
+              currentUserName={currentUserName}
+              onCreateNote={activeTab === "templates" ? createTemplate : createNote}
+              onOpenNote={openExistingNote}
+            />
+          </div>
         </main>
       </div>
 
@@ -2659,6 +3237,9 @@ export default function NotesPage() {
         open={recordPickerOpen}
         onClose={() => setRecordPickerOpen(false)}
         onSelect={selectRecord}
+        records={availableRecords}
+        isLoading={recordsLoading}
+        loadError={recordsLoadError}
       />
 
       <NoteEditorModal

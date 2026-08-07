@@ -33,6 +33,7 @@ import {
   UserRound,
   DollarSign,
   CalendarCheck2,
+  Download,
   X,
 } from "lucide-react";
 import {
@@ -98,6 +99,7 @@ type OutreachLead = {
   closeLostReason?: string;
   source: Source;
   stage: Stage;
+  stageId?: string;
   lastContacted: unknown;
   nextInteraction?: unknown;
   nextInteractionAt?: unknown;
@@ -169,6 +171,26 @@ type OutreachListDoc = {
   active?: boolean;
   archived?: boolean;
   deleted?: boolean;
+};
+
+type OpportunityFeedListDoc = {
+  id: string;
+  searchId: string;
+  name: string;
+  query: string;
+  isActive: boolean;
+  status: string;
+};
+
+type OpportunityFeedResultMatch = {
+  list: OpportunityFeedListDoc;
+  resultId: string;
+  data: Record<string, unknown>;
+};
+
+type FirestoreRecord = {
+  id: string;
+  data: Record<string, unknown>;
 };
 
 type ListIntegrationDoc = {
@@ -502,7 +524,68 @@ function mapRelationshipOption(
           null,
     subtitle,
     avatarUrl: getRelationshipAvatar(data) || getRedditFallbackAvatar(username),
-    email: cleanText(data.email) || undefined,
+  
+    website: profileUrl,
+    profileUrl,
+    source: "Reddit",
+  };
+}
+
+function mapOpportunityFeedResultOption(
+  _documentId: string,
+  data: Record<string, unknown>,
+  trackedSearch: OpportunityFeedListDoc,
+): OpportunityRelationshipOption | null {
+  // Opportunity Feed results have changed shape a few times. Read the current
+  // top-level fields first, then fall back to nested author/profile objects so
+  // every person visible in an Opportunity Feed list can be selected here.
+  const username = normalizeRelationshipUsername(
+    cleanText(data.redditUsername) ||
+      cleanText(data.username) ||
+      cleanText(data.authorName) ||
+      cleanText(data.personName) ||
+      cleanText(data.displayName) ||
+      readNestedText(data, [
+        ["author", "username"],
+        ["author", "name"],
+        ["authorProfile", "username"],
+        ["authorProfile", "name"],
+        ["profile", "username"],
+        ["profile", "name"],
+        ["user", "username"],
+        ["user", "name"],
+      ]) ||
+      (typeof data.author === "string" ? cleanText(data.author) : ""),
+  );
+
+  if (!isSelectableRedditRelationship(username)) return null;
+
+  const personKey =
+    cleanText(data.personKey) ||
+    `reddit:${username.toLowerCase()}`;
+  const profileUrl =
+    cleanText(data.profileUrl) ||
+    cleanText(data.authorProfileUrl) ||
+    cleanText(data.redditProfileUrl) ||
+    `https://www.reddit.com/user/${encodeURIComponent(username)}`;
+  const resultTitle =
+    cleanText(data.title) ||
+    cleanText(data.postTitle) ||
+    cleanText(data.latestEvidenceTitle);
+  const listLabel = trackedSearch.name || "Opportunity Feed";
+
+  return {
+    id: personKey,
+    name: `u/${username}`,
+    redditUsername: username,
+    personKey,
+    relationshipId: null,
+    conversationId: null,
+    subtitle: resultTitle
+      ? `${listLabel} · ${resultTitle}`
+      : `Opportunity Feed · ${listLabel}`,
+    avatarUrl: getRelationshipAvatar(data) || getRedditFallbackAvatar(username),
+  
     website: profileUrl,
     profileUrl,
     source: "Reddit",
@@ -510,16 +593,13 @@ function mapRelationshipOption(
 }
 
 function mergeRelationshipOptions(
+  opportunityFeedRelationships: OpportunityRelationshipOption[],
   chatRelationships: OpportunityRelationshipOption[],
   savedRelationships: OpportunityRelationshipOption[],
 ) {
   const relationshipMap = new Map<string, OpportunityRelationshipOption>();
 
-  for (const relationship of chatRelationships) {
-    relationshipMap.set(relationship.personKey, relationship);
-  }
-
-  for (const relationship of savedRelationships) {
+  const mergeOption = (relationship: OpportunityRelationshipOption) => {
     const existing = relationshipMap.get(relationship.personKey);
 
     relationshipMap.set(relationship.personKey, {
@@ -528,17 +608,24 @@ function mergeRelationshipOptions(
       relationshipId:
         relationship.relationshipId || existing?.relationshipId || null,
       conversationId:
-        existing?.conversationId || relationship.conversationId || null,
+        relationship.conversationId || existing?.conversationId || null,
       avatarUrl: relationship.avatarUrl || existing?.avatarUrl,
       subtitle:
         relationship.subtitle ||
         existing?.subtitle ||
         "Reddit relationship",
-      email: relationship.email || existing?.email,
       website: relationship.website || existing?.website,
       profileUrl: relationship.profileUrl || existing?.profileUrl,
     });
-  }
+  };
+
+  // Opportunity Feed results from every visible list make each discovered
+  // person searchable in the manual picker. Chats and All Relationships then
+  // enrich the same person with conversation and relationship IDs without
+  // creating duplicates.
+  opportunityFeedRelationships.forEach(mergeOption);
+  chatRelationships.forEach(mergeOption);
+  savedRelationships.forEach(mergeOption);
 
   return Array.from(relationshipMap.values()).sort((first, second) =>
     first.name.localeCompare(second.name),
@@ -711,10 +798,180 @@ function getOutreachListDocRef(
   );
 }
 
+function getOpportunityFeedListName(
+  data: Record<string, unknown>,
+  id: string,
+) {
+  return (
+    cleanText(data.sidebarLabel) ||
+    cleanText(data.name) ||
+    cleanText(data.title) ||
+    cleanText(data.query) ||
+    id
+  );
+}
+
+function mapOpportunityFeedListDocument(
+  id: string,
+  data: Record<string, unknown>,
+): OpportunityFeedListDoc {
+  return {
+    id,
+    searchId: cleanText(data.searchId) || id,
+    name: getOpportunityFeedListName(data, id),
+    query: cleanText(data.query),
+    isActive: data.isActive !== false,
+    status: cleanText(data.status) || "active",
+  };
+}
+
+function readStringValues(value: unknown) {
+  if (Array.isArray(value)) {
+    return value.map(cleanText).filter(Boolean);
+  }
+
+  const singleValue = cleanText(value);
+  return singleValue ? [singleValue] : [];
+}
+
+function getOpportunityFeedSourceIdentifiers(
+  data: Record<string, unknown>,
+) {
+  const sourceContext =
+    data.sourceContext && typeof data.sourceContext === "object"
+      ? (data.sourceContext as Record<string, unknown>)
+      : {};
+
+  const exactIdentifiers = [
+    cleanText(data.originTrackedSearchDocumentId),
+    cleanText(sourceContext.trackedSearchDocumentId),
+    cleanText(data.trackedSearchDocumentId),
+    cleanText(data.originTrackedSearchId),
+    cleanText(sourceContext.trackedSearchId),
+    cleanText(data.trackedSearchId),
+    cleanText(data.pipelineId),
+  ].filter(Boolean);
+
+  const arrayIdentifiers = [
+    ...readStringValues(data.trackedSearchIds),
+    ...readStringValues(sourceContext.trackedSearchIds),
+  ];
+
+  return Array.from(new Set([...exactIdentifiers, ...arrayIdentifiers]));
+}
+
+function getRedditRecordIdentity(
+  data: Record<string, unknown>,
+) {
+  const redditUsername = normalizeRelationshipUsername(
+    cleanText(data.redditUsername) ||
+      cleanText(data.username) ||
+      cleanText(data.author) ||
+      cleanText(data.personName) ||
+      cleanText(data.displayName) ||
+      cleanText(data.participantName) ||
+      cleanText(data.participantUsername) ||
+      cleanText(data.participantId) ||
+      cleanText(data.otherUsername) ||
+      cleanText(data.recipientUsername),
+  );
+
+  const personKey =
+    cleanText(data.personKey) ||
+    (redditUsername ? `reddit:${redditUsername.toLowerCase()}` : "");
+
+  return {
+    redditUsername,
+    personKey,
+  };
+}
+
+function getIdentityKeys(data: Record<string, unknown>) {
+  const { redditUsername, personKey } = getRedditRecordIdentity(data);
+
+  return Array.from(
+    new Set(
+      [
+        personKey.toLowerCase(),
+        redditUsername ? `reddit:${redditUsername.toLowerCase()}` : "",
+        redditUsername.toLowerCase(),
+      ].filter(Boolean),
+    ),
+  );
+}
+
+function getOpportunityContactStage(
+  data: Record<string, unknown>,
+): Stage {
+  const direction = (
+    cleanText(data.lastMessageDirection) ||
+    cleanText(data.messageDirection) ||
+    cleanText(data.direction) ||
+    readNestedText(data, [
+      ["lastMessage", "direction"],
+      ["latestMessage", "direction"],
+    ])
+  ).toLowerCase();
+  const senderType = (
+    cleanText(data.lastSenderType) ||
+    cleanText(data.senderType) ||
+    readNestedText(data, [
+      ["lastMessage", "senderType"],
+      ["latestMessage", "senderType"],
+    ])
+  ).toLowerCase();
+  const unreadCount = Number(data.unreadCount ?? data.unreadMessages ?? 0);
+  const lastMessageFromMe =
+    data.lastMessageFromMe ??
+    (data.lastMessage && typeof data.lastMessage === "object"
+      ? (data.lastMessage as Record<string, unknown>).fromMe
+      : undefined);
+
+  const hasIncomingReply =
+    direction === "incoming" ||
+    direction === "inbound" ||
+    direction === "received" ||
+    senderType === "participant" ||
+    senderType === "recipient" ||
+    lastMessageFromMe === false ||
+    (Number.isFinite(unreadCount) && unreadCount > 0);
+
+  return hasIncomingReply ? "Replied" : "Contacted";
+}
+
+function keepMostAdvancedContactStage(
+  currentStage: unknown,
+  contactStage: Stage,
+) {
+  const normalizedCurrent = normalizePipelineStage(currentStage);
+
+  if (normalizedCurrent === "New") return contactStage;
+  if (normalizedCurrent === "Contacted" && contactStage === "Replied") {
+    return "Replied";
+  }
+
+  return normalizedCurrent;
+}
+
+function hasContactActivity(data: Record<string, unknown>) {
+  const stage = normalizePipelineStage(data.stage);
+
+  return Boolean(
+    cleanText(data.conversationId) ||
+      cleanText(data.redditChatId) ||
+      data.contactedAt ||
+      data.lastInteractionAt ||
+      data.lastMessageAt ||
+      data.lastActivityAt ||
+      stage !== "New",
+  );
+}
+
 async function ensurePipelineDocument(
   ownerUidForReads: string,
   projectId: string,
   pipelineId: string,
+  opportunityFeedList?: OpportunityFeedListDoc | null,
 ) {
   if (!ownerUidForReads || !pipelineId) return;
 
@@ -724,29 +981,82 @@ async function ensurePipelineDocument(
     pipelineId,
   );
   const pipelineSnapshot = await getDoc(pipelineRef);
-
-  if (pipelineSnapshot.exists()) return;
+  const existingData = pipelineSnapshot.exists()
+    ? (pipelineSnapshot.data() as Record<string, unknown>)
+    : {};
 
   const isDefaultPipeline = pipelineId === DEFAULT_PIPELINE_ID;
-  const pipelineName = isDefaultPipeline ? "Opportunities" : "Pipeline";
+  const existingPipelineStatus = cleanText(existingData.status).toLowerCase();
+  const existingPipelineWasDeleted =
+    existingData.active === false ||
+    existingData.archived === true ||
+    existingData.deleted === true ||
+    existingPipelineStatus === "archived" ||
+    existingPipelineStatus === "deleted";
+
+  // A deleted tracked-search pipeline is a tombstone. Do not recreate it from
+  // Opportunity Feed synchronization on the next snapshot.
+  if (
+    !isDefaultPipeline &&
+    pipelineSnapshot.exists() &&
+    existingPipelineWasDeleted
+  ) {
+    return false;
+  }
+
+  const previousSourceName = cleanText(existingData.sourceTrackedSearchName);
+  const currentPipelineName =
+    cleanText(existingData.name) ||
+    cleanText(existingData.title) ||
+    cleanText(existingData.listName);
+  const sourcePipelineName =
+    cleanText(opportunityFeedList?.name) ||
+    cleanText(opportunityFeedList?.query) ||
+    "Opportunity feed";
+  const shouldSyncSourceName =
+    !pipelineSnapshot.exists() ||
+    !currentPipelineName ||
+    currentPipelineName === "Pipeline" ||
+    currentPipelineName === previousSourceName;
+  const pipelineName = isDefaultPipeline
+    ? "Opportunities"
+    : shouldSyncSourceName
+      ? sourcePipelineName
+      : currentPipelineName;
   const now = serverTimestamp();
+  const existingStages = Array.isArray(existingData.stages)
+    ? existingData.stages
+    : [];
 
   await setDoc(
     pipelineRef,
-    {
+    removeUndefinedFields({
       id: pipelineId,
       pipelineId,
       trackedSearchId: pipelineId,
+      trackedSearchDocumentId: isDefaultPipeline ? undefined : pipelineId,
+      sourceTrackedSearchId: isDefaultPipeline
+        ? undefined
+        : cleanText(opportunityFeedList?.searchId) || pipelineId,
+      sourceTrackedSearchName: isDefaultPipeline
+        ? undefined
+        : sourcePipelineName,
+      sourceTrackedSearchQuery: isDefaultPipeline
+        ? undefined
+        : cleanText(opportunityFeedList?.query),
       name: pipelineName,
       title: pipelineName,
       listName: pipelineName,
-      emoji: isDefaultPipeline ? "🔗" : "📌",
+      emoji: isDefaultPipeline ? "🔗" : cleanText(existingData.emoji) || "📌",
       type: isDefaultPipeline ? "default" : "pipeline",
       source: isDefaultPipeline ? "manual" : "opportunity_feed",
       templateId: isDefaultPipeline ? "opportunities" : "custom",
       templateName: pipelineName,
       defaultView: "pipeline",
-      stages: normalizeStageDocs(DEFAULT_OUTREACH_LIST),
+      stages:
+        existingStages.length > 0
+          ? existingStages
+          : normalizeStageDocs(DEFAULT_OUTREACH_LIST),
       active: true,
       archived: false,
       deleted: false,
@@ -758,9 +1068,178 @@ async function ensurePipelineDocument(
       firestorePath: isDefaultPipeline
         ? `users/${ownerUidForReads}/Pipelines/Oppertunity`
         : `users/${ownerUidForReads}/pipelines/${pipelineId}`,
-      createdAt: now,
+      createdAt: pipelineSnapshot.exists()
+        ? existingData.createdAt
+        : now,
       updatedAt: now,
-    },
+    }),
+    { merge: true },
+  );
+
+  return true;
+}
+
+async function syncOpportunityFeedPersonToPipeline({
+  ownerUidForReads,
+  projectId,
+  match,
+  sourceData,
+  relationshipDocumentId,
+  conversationDocumentId,
+}: {
+  ownerUidForReads: string;
+  projectId: string;
+  match: OpportunityFeedResultMatch;
+  sourceData: Record<string, unknown>;
+  relationshipDocumentId?: string | null;
+  conversationDocumentId?: string | null;
+}) {
+  const resultData = match.data;
+  const sourceIdentity = getRedditRecordIdentity(sourceData);
+  const resultIdentity = getRedditRecordIdentity(resultData);
+  const redditUsername =
+    sourceIdentity.redditUsername || resultIdentity.redditUsername;
+
+  if (!isSelectableRedditRelationship(redditUsername)) return;
+
+  const pipelineAvailable = await ensurePipelineDocument(
+    ownerUidForReads,
+    projectId,
+    match.list.id,
+    match.list,
+  );
+
+  if (pipelineAvailable === false) return;
+
+  const personKey =
+    sourceIdentity.personKey ||
+    resultIdentity.personKey ||
+    `reddit:${redditUsername.toLowerCase()}`;
+  const leadId = encodeURIComponent(personKey);
+
+  const leadRef = getLeadDocRef(
+    ownerUidForReads,
+    projectId,
+    match.list.id,
+    leadId,
+  );
+  const existingLeadSnapshot = await getDoc(leadRef);
+  const existingLeadData = existingLeadSnapshot.exists()
+    ? (existingLeadSnapshot.data() as Record<string, unknown>)
+    : {};
+  const contactStage = getOpportunityContactStage(sourceData);
+  const stage = keepMostAdvancedContactStage(
+    existingLeadData.stage,
+    contactStage,
+  );
+  const interactionTimestamp =
+    sourceData.lastMessageAt ||
+    sourceData.lastInteractionAt ||
+    sourceData.lastActivityAt ||
+    sourceData.updatedAt ||
+    sourceData.createdAt ||
+    serverTimestamp();
+  const profileUrl =
+    cleanText(sourceData.profileUrl) ||
+    cleanText(sourceData.redditProfileUrl) ||
+    cleanText(resultData.profileUrl) ||
+    `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`;
+  const avatarUrl =
+    getRelationshipAvatar(sourceData) ||
+    getRelationshipAvatar(resultData) ||
+    cleanText(resultData.avatarUrl) ||
+    cleanText(resultData.authorAvatarUrl) ||
+    getRedditFallbackAvatar(redditUsername);
+  const evidenceUrl =
+    cleanText(resultData.latestEvidenceUrl) ||
+    cleanText(resultData.originalPostUrl) ||
+    cleanText(resultData.postUrl) ||
+    cleanText(resultData.permalink) ||
+    cleanText(resultData.url);
+  const evidenceTitle =
+    cleanText(resultData.latestEvidenceTitle) ||
+    cleanText(resultData.title) ||
+    cleanText(resultData.postTitle) ||
+    cleanText(resultData.text);
+  const nextStep =
+    cleanText(resultData.nextStep) ||
+    cleanText(resultData.recommendedAction) ||
+    cleanText(sourceData.nextStep) ||
+    (stage === "Replied" ? "Review and respond" : "Wait for a response");
+  const score = Number(
+    resultData.matchScore ??
+      resultData.score ??
+      resultData.relevanceScore ??
+      sourceData.opportunityMatchScore ??
+      0,
+  );
+
+  await setDoc(
+    leadRef,
+    removeUndefinedFields({
+      name: redditUsername,
+      displayName: `u/${redditUsername}`,
+      company: `u/${redditUsername}`,
+      contactName: `u/${redditUsername}`,
+      redditUsername,
+      personKey,
+      relationshipId:
+        cleanText(sourceData.relationshipId) ||
+        cleanText(relationshipDocumentId) ||
+        cleanText(existingLeadData.relationshipId) ||
+        null,
+      conversationId:
+        cleanText(sourceData.conversationId) ||
+        cleanText(sourceData.redditChatId) ||
+        cleanText(conversationDocumentId) ||
+        cleanText(existingLeadData.conversationId) ||
+        null,
+      profileUrl,
+      website: evidenceUrl || profileUrl,
+      avatarUrl,
+      source: "Reddit",
+      stage,
+      pipelineId: match.list.id,
+      trackedSearchId: match.list.id,
+      trackedSearchDocumentId: match.list.id,
+      sourceTrackedSearchId: match.list.searchId,
+      trackedSearchName: match.list.name,
+      trackedSearchQuery: match.list.query,
+      opportunityResultId:
+        match.resultId ||
+        cleanText(sourceData.sourceOpportunityId) ||
+        cleanText(existingLeadData.opportunityResultId),
+      opportunityName: evidenceTitle || match.list.name,
+      originalPostUrl: evidenceUrl,
+      latestEvidenceUrl: evidenceUrl,
+      latestEvidenceTitle: evidenceTitle,
+      subreddit:
+        cleanText(resultData.subreddit) ||
+        cleanText(sourceData.subreddit),
+      intent:
+        cleanText(resultData.intent) ||
+        cleanText(resultData.intentLabel) ||
+        cleanText(sourceData.opportunityIntent),
+      matchScore: Number.isFinite(score) ? score : null,
+      nextStep,
+      status: nextStep,
+      notes:
+        cleanText(existingLeadData.notes) ||
+        cleanText(sourceData.lastOutreachText) ||
+        cleanText(sourceData.lastMessage),
+      contactedAt:
+        existingLeadData.contactedAt ||
+        sourceData.contactedAt ||
+        interactionTimestamp,
+      lastInteractionAt: interactionTimestamp,
+      lastContacted: interactionTimestamp,
+      createdAt:
+        existingLeadSnapshot.exists()
+          ? existingLeadData.createdAt
+          : sourceData.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      ownerUid: ownerUidForReads,
+    }),
     { merge: true },
   );
 }
@@ -886,7 +1365,8 @@ const SOURCE_TAG_STYLES: Record<Source, React.CSSProperties> = {
 };
 
 function normalizePipelineStage(value: unknown): Stage {
-  const normalized = cleanText(value).toLowerCase();
+  const rawStage = cleanText(value);
+  const normalized = rawStage.toLowerCase();
 
   const stageMap: Record<string, Stage> = {
     new: "New",
@@ -906,7 +1386,7 @@ function normalizePipelineStage(value: unknown): Stage {
     lost: "Unqualified",
   };
 
-  return stageMap[normalized] || "New";
+  return stageMap[normalized] || rawStage || "New";
 }
 
 function getPipelinePersonName(
@@ -928,6 +1408,7 @@ function getPipelinePersonName(
 function mapPipelinePersonDocument(
   id: string,
   rawData: Record<string, unknown>,
+  storageStage?: PipelineStageColumn | null,
 ): OutreachLead {
   const redditUsername = getPipelinePersonName(rawData, id);
   const profileUrl =
@@ -976,7 +1457,14 @@ function mapPipelinePersonDocument(
       cleanText(rawData.postTitle) ||
       "",
     source: "Reddit",
-    stage: normalizePipelineStage(rawData.stage),
+    stage:
+      cleanText(storageStage?.defaultStage) ||
+      cleanText(storageStage?.label) ||
+      normalizePipelineStage(rawData.stage),
+    stageId:
+      cleanText(storageStage?.id) ||
+      cleanText(rawData.stageId) ||
+      undefined,
     lastContacted:
       rawData.contactedAt ||
       rawData.lastInteractionAt ||
@@ -2318,6 +2806,10 @@ function ListSettingsMenu({
       transition={{ duration: 0.12 }}
       className="absolute right-0 top-[38px] z-[120] w-[260px] overflow-visible rounded-[12px] border border-[#E8E8E8] bg-white py-1.5 shadow-[0_14px_40px_rgba(24,25,37,0.12),0_1px_2px_rgba(24,25,37,0.06)]"
     >
+      {/*
+        Temporarily hidden for the MVP. Keep these options in the code so they
+        can be restored when users actually ask for them.
+
       <button
         type="button"
         onClick={onOpenSettings}
@@ -2425,6 +2917,7 @@ function ListSettingsMenu({
       </div>
 
       <div className="my-1 h-px bg-[#EFEFEF]" />
+      */}
 
       <button
         type="button"
@@ -3843,6 +4336,164 @@ function PipelineColumnShimmer({
   );
 }
 
+
+function escapeCsvCell(value: unknown) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+function downloadCsvFile(fileName: string, rows: unknown[][]) {
+  const csv = rows
+    .map((row) => row.map((value) => escapeCsvCell(value)).join(","))
+    .join("\r\n");
+  const blob = new Blob(["\uFEFF", csv], {
+    type: "text/csv;charset=utf-8",
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
+}
+
+function detectCsvDelimiter(value: string) {
+  const firstNonEmptyLine =
+    value
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/)
+      .find((line) => line.trim()) || "";
+  const candidates = [",", ";", "\t"] as const;
+  let selected: (typeof candidates)[number] = ",";
+  let highestCount = -1;
+
+  for (const candidate of candidates) {
+    let count = 0;
+    let insideQuotes = false;
+
+    for (let index = 0; index < firstNonEmptyLine.length; index += 1) {
+      const character = firstNonEmptyLine[index];
+
+      if (character === '"') {
+        if (insideQuotes && firstNonEmptyLine[index + 1] === '"') {
+          index += 1;
+        } else {
+          insideQuotes = !insideQuotes;
+        }
+      } else if (!insideQuotes && character === candidate) {
+        count += 1;
+      }
+    }
+
+    if (count > highestCount) {
+      highestCount = count;
+      selected = candidate;
+    }
+  }
+
+  return selected;
+}
+
+function parseCsv(value: string) {
+  const input = value.replace(/^\uFEFF/, "");
+  const delimiter = detectCsvDelimiter(input);
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let insideQuotes = false;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const character = input[index];
+
+    if (character === '"') {
+      if (insideQuotes && input[index + 1] === '"') {
+        field += '"';
+        index += 1;
+      } else {
+        insideQuotes = !insideQuotes;
+      }
+      continue;
+    }
+
+    if (!insideQuotes && character === delimiter) {
+      row.push(field.trim());
+      field = "";
+      continue;
+    }
+
+    if (!insideQuotes && (character === "\n" || character === "\r")) {
+      if (character === "\r" && input[index + 1] === "\n") index += 1;
+      row.push(field.trim());
+      field = "";
+
+      if (row.some((cell) => cell.trim())) rows.push(row);
+      row = [];
+      continue;
+    }
+
+    field += character;
+  }
+
+  row.push(field.trim());
+  if (row.some((cell) => cell.trim())) rows.push(row);
+
+  return rows;
+}
+
+function normalizeCsvHeader(value: string) {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^\uFEFF/, "")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function readCsvField(
+  row: string[],
+  headerIndexes: ReadonlyMap<string, number>,
+  aliases: string[],
+) {
+  for (const alias of aliases) {
+    const index = headerIndexes.get(normalizeCsvHeader(alias));
+    if (index !== undefined) return row[index]?.trim() || "";
+  }
+
+  return "";
+}
+
+function formatCsvDate(value: unknown) {
+  const timestamp = getUnknownDateMs(value);
+  return timestamp ? new Date(timestamp).toISOString() : "";
+}
+
+function getImportSource(value: string): Source {
+  const normalized = value.trim().toLowerCase();
+  const source = ([
+    "Reddit",
+    "LinkedIn",
+    "Email",
+    "Referral",
+    "Website",
+    "Other",
+  ] as Source[]).find((candidate) => candidate.toLowerCase() === normalized);
+
+  return source || "Reddit";
+}
+
+function makeCsvFileName(value: string, suffix: string) {
+  const safeName = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+  return `${safeName || "bantico-list"}-${suffix}.csv`;
+}
+
 const SETUP_KEY = "bantico:outreach:setup";
 
 export default function DetailPage() {
@@ -3875,9 +4526,19 @@ export default function DetailPage() {
   const selectedOutreachListId =
     requestedPipelineId || DEFAULT_PIPELINE_ID;
 
-  // Kept as a compatibility argument for the existing helper signatures.
-  // Tracked pipelines remain under users/{uid}/pipelines. The built-in
-  // Opportunities pipeline is stored at users/{uid}/Pipelines/Oppertunity.
+  const workspaceId = cleanText(
+    searchParams.get("workspaceId") ||
+      searchParams.get("workspaceIdForReads") ||
+      searchParams.get("projectId") ||
+      searchParams.get("projectIdForReads"),
+  );
+  const isWorkspacePipeline = Boolean(
+    workspaceId &&
+      requestedPipelineId &&
+      selectedOutreachListId !== DEFAULT_PIPELINE_ID,
+  );
+
+  // Kept for the built-in and Opportunity Feed pipeline helpers.
   const projectId = "pipelines";
 
   const [leads, setLeads] = useState<OutreachLead[]>([]);
@@ -3929,8 +4590,12 @@ export default function DetailPage() {
   const [deletingList, setDeletingList] = useState(false);
   const [savingListSettings, setSavingListSettings] = useState(false);
   const [savingSlackIntegration, setSavingSlackIntegration] = useState(false);
+  const [importExportOpen, setImportExportOpen] = useState(false);
+  const [importingList, setImportingList] = useState(false);
 
   const listSettingsRef = useRef<HTMLDivElement>(null);
+  const importExportRef = useRef<HTMLDivElement>(null);
+  const importFileInputRef = useRef<HTMLInputElement>(null);
   const stageComposerRef = useRef<HTMLDivElement>(null);
   const toolbarFilterRef = useRef<HTMLDivElement>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
@@ -3951,13 +4616,21 @@ export default function DetailPage() {
     let cancelled = false;
     let chatsReady = false;
     let savedRelationshipsReady = false;
+    let opportunityFeedReady = false;
     let chatRelationships: OpportunityRelationshipOption[] = [];
     let savedRelationships: OpportunityRelationshipOption[] = [];
+    let opportunityFeedRelationships: OpportunityRelationshipOption[] = [];
+    let opportunityResultUnsubscribers: Array<() => void> = [];
+    const opportunityResultBuckets = new Map<
+      string,
+      OpportunityRelationshipOption[]
+    >();
 
     const publishRelationships = () => {
       if (cancelled) return;
 
       const mergedRelationships = mergeRelationshipOptions(
+        opportunityFeedRelationships,
         chatRelationships,
         savedRelationships,
       ).map((relationship) => {
@@ -3973,7 +4646,11 @@ export default function DetailPage() {
 
       setRelationshipOptions(mergedRelationships);
 
-      if (chatsReady && savedRelationshipsReady) {
+      if (
+        chatsReady &&
+        savedRelationshipsReady &&
+        opportunityFeedReady
+      ) {
         setRelationshipsLoaded(true);
       }
     };
@@ -3989,6 +4666,12 @@ export default function DetailPage() {
       "users",
       ownerUidForReads,
       "relationships",
+    );
+    const trackedSearchesRef = collection(
+      db,
+      "users",
+      ownerUidForReads,
+      "trackedSearches",
     );
 
     const unsubscribeChats = onSnapshot(
@@ -4045,10 +4728,113 @@ export default function DetailPage() {
       },
     );
 
+    const unsubscribeTrackedSearches = onSnapshot(
+      trackedSearchesRef,
+      (snapshot) => {
+        opportunityResultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+        opportunityResultUnsubscribers = [];
+        opportunityResultBuckets.clear();
+        opportunityFeedRelationships = [];
+        opportunityFeedReady = false;
+
+        const visibleTrackedSearches = snapshot.docs
+          .map((trackedSearchDocument) =>
+            mapOpportunityFeedListDocument(
+              trackedSearchDocument.id,
+              trackedSearchDocument.data() as Record<string, unknown>,
+            ),
+          )
+          .filter((trackedSearch) => {
+            const status = trackedSearch.status.toLowerCase();
+
+            // Match the Opportunity Feed itself: a list can still contain and
+            // display saved results even when live tracking is paused. Manual
+            // pipeline creation must therefore include every visible list, not
+            // only documents whose isActive flag is true.
+            return status !== "deleted" && status !== "archived";
+          });
+
+        if (visibleTrackedSearches.length === 0) {
+          opportunityFeedReady = true;
+          publishRelationships();
+          return;
+        }
+
+        const loadedTrackedSearches = new Set<string>();
+
+        const publishOpportunityFeedRelationships = () => {
+          opportunityFeedRelationships = Array.from(
+            opportunityResultBuckets.values(),
+          ).flat();
+          opportunityFeedReady =
+            loadedTrackedSearches.size >= visibleTrackedSearches.length;
+          publishRelationships();
+        };
+
+        opportunityResultUnsubscribers = visibleTrackedSearches.map(
+          (trackedSearch) =>
+            onSnapshot(
+              collection(
+                db,
+                "users",
+                ownerUidForReads,
+                "trackedSearches",
+                trackedSearch.id,
+                "results",
+              ),
+              (resultsSnapshot) => {
+                opportunityResultBuckets.set(
+                  trackedSearch.id,
+                  resultsSnapshot.docs
+                    .map((resultDocument) =>
+                      mapOpportunityFeedResultOption(
+                        resultDocument.id,
+                        resultDocument.data() as Record<string, unknown>,
+                        trackedSearch,
+                      ),
+                    )
+                    .filter(
+                      (
+                        relationship,
+                      ): relationship is OpportunityRelationshipOption =>
+                        Boolean(relationship),
+                    ),
+                );
+                loadedTrackedSearches.add(trackedSearch.id);
+                publishOpportunityFeedRelationships();
+              },
+              (error) => {
+                console.error(
+                  `Relationship picker could not load Opportunity Feed list ${trackedSearch.name}`,
+                  error,
+                );
+                opportunityResultBuckets.set(trackedSearch.id, []);
+                loadedTrackedSearches.add(trackedSearch.id);
+                publishOpportunityFeedRelationships();
+              },
+            ),
+        );
+      },
+      (error) => {
+        console.error(
+          "Relationship picker could not load Opportunity Feed lists",
+          error,
+        );
+        opportunityResultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+        opportunityResultUnsubscribers = [];
+        opportunityResultBuckets.clear();
+        opportunityFeedRelationships = [];
+        opportunityFeedReady = true;
+        publishRelationships();
+      },
+    );
+
     return () => {
       cancelled = true;
       unsubscribeChats();
       unsubscribeSavedRelationships();
+      unsubscribeTrackedSearches();
+      opportunityResultUnsubscribers.forEach((unsubscribe) => unsubscribe());
     };
   }, [ownerUidForReads]);
 
@@ -4177,6 +4963,14 @@ export default function DetailPage() {
         setNewStageName("");
       }
 
+      if (
+        importExportRef.current &&
+        target &&
+        !importExportRef.current.contains(target)
+      ) {
+        setImportExportOpen(false);
+      }
+
       const clickedToolbarFilter =
         toolbarFilterRef.current &&
         target &&
@@ -4261,6 +5055,279 @@ export default function DetailPage() {
     });
   }, [ownerUidForReads, projectId]);
 
+
+  useEffect(() => {
+    if (!ownerUidForReads) return;
+
+    let cancelled = false;
+    let syncTimer: number | null = null;
+    let resultUnsubscribers: Array<() => void> = [];
+    let chatsReady = false;
+    let relationshipsReady = false;
+    let opportunityFeedLists: OpportunityFeedListDoc[] = [];
+    let chatRecords: FirestoreRecord[] = [];
+    let relationshipRecords: FirestoreRecord[] = [];
+    const resultBuckets = new Map<string, FirestoreRecord[]>();
+
+    const scheduleSync = () => {
+      if (cancelled) return;
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
+
+      syncTimer = window.setTimeout(() => {
+        syncTimer = null;
+        void syncContactedPeople();
+      }, 0);
+    };
+
+    const syncContactedPeople = async () => {
+      if (
+        cancelled ||
+        !chatsReady ||
+        !relationshipsReady ||
+        opportunityFeedLists.length === 0
+      ) {
+        return;
+      }
+
+      const listByIdentifier = new Map<string, OpportunityFeedListDoc>();
+      opportunityFeedLists.forEach((list) => {
+        listByIdentifier.set(list.id, list);
+        listByIdentifier.set(list.searchId, list);
+      });
+
+      const relationshipsByIdentity = new Map<string, FirestoreRecord>();
+      relationshipRecords.forEach((record) => {
+        getIdentityKeys(record.data).forEach((key) => {
+          relationshipsByIdentity.set(key, record);
+        });
+      });
+
+      const matchesByIdentity = new Map<string, OpportunityFeedResultMatch[]>();
+      opportunityFeedLists.forEach((list) => {
+        const results = resultBuckets.get(list.id) || [];
+
+        results.forEach((result) => {
+          const match: OpportunityFeedResultMatch = {
+            list,
+            resultId: result.id,
+            data: result.data,
+          };
+
+          getIdentityKeys(result.data).forEach((key) => {
+            const existing = matchesByIdentity.get(key) || [];
+            existing.push(match);
+            matchesByIdentity.set(key, existing);
+          });
+        });
+      });
+
+      const jobs: Array<Promise<void>> = [];
+      const queuedPeople = new Set<string>();
+
+      const queueRecord = (
+        record: FirestoreRecord,
+        isConversation: boolean,
+      ) => {
+        const identityKeys = getIdentityKeys(record.data);
+        if (identityKeys.length === 0) return;
+
+        const relationship = identityKeys
+          .map((key) => relationshipsByIdentity.get(key))
+          .find(Boolean);
+        const sourceData = {
+          ...(relationship?.data || {}),
+          ...record.data,
+        };
+        const directListIdentifiers = [
+          ...getOpportunityFeedSourceIdentifiers(record.data),
+          ...getOpportunityFeedSourceIdentifiers(relationship?.data || {}),
+        ];
+        const directMatches = directListIdentifiers
+          .map((identifier) => listByIdentifier.get(identifier))
+          .filter((list): list is OpportunityFeedListDoc => Boolean(list))
+          .map<OpportunityFeedResultMatch>((list) => ({
+            list,
+            resultId:
+              cleanText(sourceData.sourceOpportunityId) ||
+              cleanText(sourceData.opportunityResultId),
+            data: {},
+          }));
+        const resultMatches = identityKeys.flatMap(
+          (key) => matchesByIdentity.get(key) || [],
+        );
+        const matches = Array.from(
+          new Map(
+            [...directMatches, ...resultMatches].map((match) => [
+              match.list.id,
+              match,
+            ]),
+          ).values(),
+        );
+        const identity = getRedditRecordIdentity(sourceData);
+
+        matches.forEach((match) => {
+          const queueKey = `${match.list.id}:${identity.personKey}`;
+          if (!identity.personKey || queuedPeople.has(queueKey)) return;
+          queuedPeople.add(queueKey);
+
+          jobs.push(
+            syncOpportunityFeedPersonToPipeline({
+              ownerUidForReads,
+              projectId,
+              match,
+              sourceData,
+              relationshipDocumentId:
+                relationship?.id || cleanText(sourceData.relationshipId) || null,
+              conversationDocumentId: isConversation ? record.id : null,
+            }),
+          );
+        });
+      };
+
+      chatRecords.forEach((record) => queueRecord(record, true));
+      relationshipRecords
+        .filter((record) => hasContactActivity(record.data))
+        .forEach((record) => queueRecord(record, false));
+
+      const results = await Promise.allSettled(jobs);
+      const failures = results.filter((result) => result.status === "rejected");
+
+      if (!cancelled && failures.length > 0) {
+        console.error(
+          `${failures.length} Opportunity Feed contact(s) could not be synced to pipelines`,
+          failures,
+        );
+      }
+    };
+
+    const unsubscribeTrackedSearches = onSnapshot(
+      collection(db, "users", ownerUidForReads, "trackedSearches"),
+      (snapshot) => {
+        resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+        resultUnsubscribers = [];
+        resultBuckets.clear();
+
+        opportunityFeedLists = snapshot.docs
+          .map((trackedSearchDocument) =>
+            mapOpportunityFeedListDocument(
+              trackedSearchDocument.id,
+              trackedSearchDocument.data() as Record<string, unknown>,
+            ),
+          )
+          .filter((trackedSearch) => {
+            const status = trackedSearch.status.toLowerCase();
+
+            // Match the Opportunity Feed itself: a list can still contain and
+            // display saved results even when live tracking is paused. Manual
+            // pipeline creation must therefore include every visible list, not
+            // only documents whose isActive flag is true.
+            return status !== "deleted" && status !== "archived";
+          });
+
+        void Promise.allSettled(
+          opportunityFeedLists.map((trackedSearch) =>
+            ensurePipelineDocument(
+              ownerUidForReads,
+              projectId,
+              trackedSearch.id,
+              trackedSearch,
+            ),
+          ),
+        );
+
+        resultUnsubscribers = opportunityFeedLists.map((trackedSearch) =>
+          onSnapshot(
+            collection(
+              db,
+              "users",
+              ownerUidForReads,
+              "trackedSearches",
+              trackedSearch.id,
+              "results",
+            ),
+            (resultsSnapshot) => {
+              resultBuckets.set(
+                trackedSearch.id,
+                resultsSnapshot.docs.map((resultDocument) => ({
+                  id: resultDocument.id,
+                  data: resultDocument.data() as Record<string, unknown>,
+                })),
+              );
+              scheduleSync();
+            },
+            (error) => {
+              console.error(
+                `Opportunity Feed results could not be loaded for ${trackedSearch.name}`,
+                error,
+              );
+              resultBuckets.set(trackedSearch.id, []);
+              scheduleSync();
+            },
+          ),
+        );
+
+        scheduleSync();
+      },
+      (error) => {
+        console.error(
+          "Opportunity Feed lists could not be synced to pipelines",
+          error,
+        );
+        opportunityFeedLists = [];
+        resultBuckets.clear();
+        scheduleSync();
+      },
+    );
+
+    const unsubscribeChats = onSnapshot(
+      collection(db, "users", ownerUidForReads, "redditChats"),
+      (snapshot) => {
+        chatRecords = snapshot.docs.map((chatDocument) => ({
+          id: chatDocument.id,
+          data: chatDocument.data() as Record<string, unknown>,
+        }));
+        chatsReady = true;
+        scheduleSync();
+      },
+      (error) => {
+        console.error("Reddit chats could not be synced to pipelines", error);
+        chatRecords = [];
+        chatsReady = true;
+        scheduleSync();
+      },
+    );
+
+    const unsubscribeRelationships = onSnapshot(
+      collection(db, "users", ownerUidForReads, "relationships"),
+      (snapshot) => {
+        relationshipRecords = snapshot.docs.map((relationshipDocument) => ({
+          id: relationshipDocument.id,
+          data: relationshipDocument.data() as Record<string, unknown>,
+        }));
+        relationshipsReady = true;
+        scheduleSync();
+      },
+      (error) => {
+        console.error(
+          "Relationships could not be synced to Opportunity Feed pipelines",
+          error,
+        );
+        relationshipRecords = [];
+        relationshipsReady = true;
+        scheduleSync();
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
+      resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
+      unsubscribeTrackedSearches();
+      unsubscribeChats();
+      unsubscribeRelationships();
+    };
+  }, [ownerUidForReads, projectId]);
+
   useEffect(() => {
     setOutreachListLoaded(false);
     setOutreachListExists(false);
@@ -4275,11 +5342,21 @@ export default function DetailPage() {
       return;
     }
 
-    const listRef = getOutreachListDocRef(
-      ownerUidForReads,
-      projectId,
-      selectedOutreachListId,
-    );
+    const listRef = isWorkspacePipeline
+      ? doc(
+          db,
+          "users",
+          ownerUidForReads,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+          selectedOutreachListId,
+        )
+      : getOutreachListDocRef(
+          ownerUidForReads,
+          projectId,
+          selectedOutreachListId,
+        );
 
     const unsubscribe = onSnapshot(
       listRef,
@@ -4321,10 +5398,12 @@ export default function DetailPage() {
 
     return () => unsubscribe();
   }, [
+    isWorkspacePipeline,
     ownerUidForReads,
     pipelinesLoaded,
     projectId,
     selectedOutreachListId,
+    workspaceId,
   ]);
 
   useEffect(() => {
@@ -4388,6 +5467,85 @@ export default function DetailPage() {
       return;
     }
 
+    if (isWorkspacePipeline) {
+      if (!workspaceId || pipelineColumns.length === 0) {
+        setLeadsLoaded(true);
+        return;
+      }
+
+      let cancelled = false;
+      const stageBuckets = new Map<string, OutreachLead[]>();
+      const readyStageIds = new Set<string>();
+
+      const publishStagePeople = () => {
+        if (cancelled) return;
+
+        const peopleByDocumentPath = new Map<string, OutreachLead>();
+
+        pipelineColumns.forEach((column) => {
+          for (const lead of stageBuckets.get(column.id) || []) {
+            peopleByDocumentPath.set(`${column.id}/${lead.id}`, lead);
+          }
+        });
+
+        const nextLeads = Array.from(peopleByDocumentPath.values()).sort(
+          (first, second) =>
+            getLeadLastContactedSortValue(second) -
+            getLeadLastContactedSortValue(first),
+        );
+
+        setLeads(nextLeads);
+        setLeadsLoaded(readyStageIds.size >= pipelineColumns.length);
+      };
+
+      const unsubscribers = pipelineColumns.map((column) => {
+        const stagePeopleRef = collection(
+          db,
+          "users",
+          ownerUidForReads,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+          selectedOutreachListId,
+          "Stages",
+          column.id,
+          "People",
+        );
+
+        return onSnapshot(
+          stagePeopleRef,
+          (snapshot) => {
+            stageBuckets.set(
+              column.id,
+              snapshot.docs.map((personDocument) =>
+                mapPipelinePersonDocument(
+                  personDocument.id,
+                  personDocument.data() as Record<string, unknown>,
+                  column,
+                ),
+              ),
+            );
+            readyStageIds.add(column.id);
+            publishStagePeople();
+          },
+          (loadError) => {
+            console.error("Could not fetch people from pipeline stage", {
+              path: `users/${ownerUidForReads}/WorkSpace/${workspaceId}/Pipeline/${selectedOutreachListId}/Stages/${column.id}/People`,
+              error: loadError,
+            });
+            stageBuckets.set(column.id, []);
+            readyStageIds.add(column.id);
+            publishStagePeople();
+          },
+        );
+      });
+
+      return () => {
+        cancelled = true;
+        unsubscribers.forEach((unsubscribe) => unsubscribe());
+      };
+    }
+
     const leadCollectionRef = getLeadCollectionRef(
       ownerUidForReads,
       projectId,
@@ -4397,13 +5555,25 @@ export default function DetailPage() {
     const unsubscribe = onSnapshot(
       leadCollectionRef,
       (snapshot) => {
+        const validStageNames = new Set(
+          pipelineColumns.flatMap((column) => column.stages),
+        );
+        const firstPipelineStage =
+          pipelineColumns[0]?.defaultStage ||
+          pipelineColumns[0]?.label ||
+          "New";
+
         const nextLeads = snapshot.docs
-          .map((personDocument) =>
-            mapPipelinePersonDocument(
+          .map((personDocument) => {
+            const lead = mapPipelinePersonDocument(
               personDocument.id,
               personDocument.data() as Record<string, unknown>,
-            ),
-          )
+            );
+
+            return validStageNames.has(lead.stage)
+              ? lead
+              : { ...lead, stage: firstPipelineStage };
+          })
           .sort(
             (first, second) =>
               getLeadLastContactedSortValue(second) -
@@ -4413,14 +5583,22 @@ export default function DetailPage() {
         setLeads(nextLeads);
         setLeadsLoaded(true);
       },
-      () => {
+      (loadError) => {
+        console.error("Could not fetch pipeline people", loadError);
         setLeads([]);
         setLeadsLoaded(true);
       },
     );
 
     return () => unsubscribe();
-  }, [ownerUidForReads, projectId, selectedOutreachListId]);
+  }, [
+    isWorkspacePipeline,
+    ownerUidForReads,
+    pipelineColumns,
+    projectId,
+    selectedOutreachListId,
+    workspaceId,
+  ]);
 
   function markSetupDone() {
     if (typeof window !== "undefined") {
@@ -4432,15 +5610,9 @@ export default function DetailPage() {
 
   const handleAddLead = useCallback(
     async (_stage: Stage, data: Omit<OutreachLead, "id" | "createdAt">) => {
-      if (!ownerUidForReads || !projectId) {
+      if (!ownerUidForReads || !selectedOutreachListId) {
         throw new Error("You must be signed in before creating an opportunity.");
       }
-
-      await ensurePipelineDocument(
-        ownerUidForReads,
-        projectId,
-        selectedOutreachListId,
-      );
 
       const redditUsername = cleanText(data.redditUsername).replace(/^u\//i, "");
 
@@ -4451,8 +5623,80 @@ export default function DetailPage() {
       const personKey =
         cleanText(data.personKey) ||
         `reddit:${redditUsername.toLowerCase()}`;
-      const pipelinePersonId = encodeURIComponent(personKey);
       const opportunityName = cleanText(data.name);
+
+      if (isWorkspacePipeline) {
+        if (!workspaceId) {
+          throw new Error("The workspace could not be resolved.");
+        }
+
+        const requestedStage = cleanText(data.stage) || cleanText(_stage);
+        const selectedColumn =
+          pipelineColumns.find(
+            (column) =>
+              column.id === cleanText(data.stageId) ||
+              column.label === requestedStage ||
+              column.defaultStage === requestedStage ||
+              column.stages.includes(requestedStage),
+          ) || pipelineColumns[0];
+
+        if (!selectedColumn) {
+          throw new Error("The selected pipeline stage could not be resolved.");
+        }
+
+        const stagePeopleRef = collection(
+          db,
+          "users",
+          ownerUidForReads,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+          selectedOutreachListId,
+          "Stages",
+          selectedColumn.id,
+          "People",
+        );
+        const leadDocRef = doc(stagePeopleRef);
+
+        await setDoc(
+          leadDocRef,
+          removeUndefinedFields({
+            ...data,
+            id: leadDocRef.id,
+            opportunityId: leadDocRef.id,
+            name: redditUsername,
+            displayName: `u/${redditUsername}`,
+            company: `u/${redditUsername}`,
+            contactName: `u/${redditUsername}`,
+            opportunityName,
+            redditUsername,
+            personKey,
+            relationshipId: cleanText(data.relationshipId) || null,
+            conversationId: cleanText(data.conversationId) || null,
+            profileUrl:
+              cleanText(data.profileUrl) ||
+              `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`,
+            pipelineId: selectedOutreachListId,
+            workspaceId,
+            ownerUid: ownerUidForReads,
+            ownerUidForReads,
+            source: "Reddit",
+            stage: selectedColumn.defaultStage,
+            stageId: selectedColumn.id,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+        return;
+      }
+
+      await ensurePipelineDocument(
+        ownerUidForReads,
+        projectId,
+        selectedOutreachListId,
+      );
+
+      const pipelinePersonId = encodeURIComponent(personKey);
       const leadDocRef = getLeadDocRef(
         ownerUidForReads,
         projectId,
@@ -4487,7 +5731,14 @@ export default function DetailPage() {
         { merge: true },
       );
     },
-    [ownerUidForReads, projectId, selectedOutreachListId]
+    [
+      isWorkspacePipeline,
+      ownerUidForReads,
+      pipelineColumns,
+      projectId,
+      selectedOutreachListId,
+      workspaceId,
+    ],
   );
 
   const openAddLeadModal = useCallback(
@@ -4499,7 +5750,92 @@ export default function DetailPage() {
 
   const handleUpdateLead = useCallback(
     async (id: string, data: Partial<OutreachLead>) => {
-      if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+      if (!ownerUidForReads || !selectedOutreachListId) return;
+
+      if (isWorkspacePipeline) {
+        if (!workspaceId) return;
+
+        const currentLead = leads.find((lead) => lead.id === id);
+        if (!currentLead) return;
+
+        const sourceColumn =
+          pipelineColumns.find(
+            (column) =>
+              column.id === currentLead.stageId ||
+              column.stages.includes(currentLead.stage),
+          ) || pipelineColumns[0];
+        const requestedStage = cleanText(data.stage) || currentLead.stage;
+        const targetColumn =
+          pipelineColumns.find(
+            (column) =>
+              column.id === cleanText(data.stageId) ||
+              column.label === requestedStage ||
+              column.defaultStage === requestedStage ||
+              column.stages.includes(requestedStage),
+          ) || sourceColumn;
+
+        if (!sourceColumn || !targetColumn) return;
+
+        const sourceRef = doc(
+          db,
+          "users",
+          ownerUidForReads,
+          "WorkSpace",
+          workspaceId,
+          "Pipeline",
+          selectedOutreachListId,
+          "Stages",
+          sourceColumn.id,
+          "People",
+          id,
+        );
+
+        if (targetColumn.id !== sourceColumn.id) {
+          const sourceSnapshot = await getDoc(sourceRef);
+          const sourceData = sourceSnapshot.exists()
+            ? (sourceSnapshot.data() as Record<string, unknown>)
+            : (currentLead as unknown as Record<string, unknown>);
+          const targetRef = doc(
+            db,
+            "users",
+            ownerUidForReads,
+            "WorkSpace",
+            workspaceId,
+            "Pipeline",
+            selectedOutreachListId,
+            "Stages",
+            targetColumn.id,
+            "People",
+            id,
+          );
+          const batch = writeBatch(db);
+          batch.set(
+            targetRef,
+            removeUndefinedFields({
+              ...sourceData,
+              ...data,
+              id,
+              stage: targetColumn.defaultStage,
+              stageId: targetColumn.id,
+              updatedAt: serverTimestamp(),
+            }),
+            { merge: true },
+          );
+          batch.delete(sourceRef);
+          await batch.commit();
+        } else {
+          await updateDoc(
+            sourceRef,
+            removeUndefinedFields({
+              ...data,
+              stage: targetColumn.defaultStage,
+              stageId: targetColumn.id,
+              updatedAt: serverTimestamp(),
+            }),
+          );
+        }
+        return;
+      }
 
       const leadDocRef = getLeadDocRef(
         ownerUidForReads,
@@ -4510,12 +5846,49 @@ export default function DetailPage() {
 
       await updateDoc(leadDocRef, data);
     },
-    [ownerUidForReads, projectId, selectedOutreachListId]
+    [
+      isWorkspacePipeline,
+      leads,
+      ownerUidForReads,
+      pipelineColumns,
+      projectId,
+      selectedOutreachListId,
+      workspaceId,
+    ],
   );
 
   const handleDeleteLead = useCallback(
     async (id: string) => {
-      if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+      if (!ownerUidForReads || !selectedOutreachListId) return;
+
+      if (isWorkspacePipeline) {
+        if (!workspaceId) return;
+        const currentLead = leads.find((lead) => lead.id === id);
+        const sourceColumn =
+          pipelineColumns.find(
+            (column) =>
+              column.id === currentLead?.stageId ||
+              column.stages.includes(currentLead?.stage || ""),
+          ) || pipelineColumns[0];
+        if (!sourceColumn) return;
+
+        await deleteDoc(
+          doc(
+            db,
+            "users",
+            ownerUidForReads,
+            "WorkSpace",
+            workspaceId,
+            "Pipeline",
+            selectedOutreachListId,
+            "Stages",
+            sourceColumn.id,
+            "People",
+            id,
+          ),
+        );
+        return;
+      }
 
       const leadDocRef = getLeadDocRef(
         ownerUidForReads,
@@ -4526,14 +5899,274 @@ export default function DetailPage() {
 
       await deleteDoc(leadDocRef);
     },
-    [ownerUidForReads, projectId, selectedOutreachListId]
+    [
+      isWorkspacePipeline,
+      leads,
+      ownerUidForReads,
+      pipelineColumns,
+      projectId,
+      selectedOutreachListId,
+      workspaceId,
+    ],
   );
+
+
+  function getPipelineExportValue(lead: OutreachLead, column: string) {
+    switch (column) {
+      case "Reddit Username":
+        return cleanText(lead.redditUsername).replace(/^u\//i, "");
+      case "Stage":
+        return cleanText(lead.stage);
+      case "Source":
+        return cleanText(lead.source);
+      case "Notes":
+        return cleanText(lead.notes);
+      case "Profile URL":
+        return cleanText(lead.profileUrl);
+      case "Original Post URL":
+        return cleanText(lead.originalPostUrl) || cleanText(lead.latestEvidenceUrl);
+      case "Opportunity":
+        return cleanText(lead.opportunityName) || cleanText(lead.latestEvidenceTitle);
+      case "Intent":
+        return cleanText(lead.intent);
+      case "Match Score":
+        return lead.matchScore ?? lead.fit ?? "";
+      case "Next Step":
+        return cleanText(lead.nextStep) || cleanText(lead.status);
+      case "Last Interaction":
+        return formatCsvDate(lead.lastInteractionAt || lead.lastContacted);
+      case "Created At":
+        return formatCsvDate(lead.createdAt);
+      default:
+        return "";
+    }
+  }
+
+  function exportCurrentView() {
+    const columns = [
+      "Reddit Username",
+      "Stage",
+      "Source",
+      "Notes",
+      "Profile URL",
+      "Original Post URL",
+      "Opportunity",
+      "Intent",
+      "Match Score",
+      "Next Step",
+      "Last Interaction",
+      "Created At",
+    ];
+
+    downloadCsvFile(makeCsvFileName(outreachListTitle, "current-view"), [
+      columns,
+      ...filteredContacts.map((lead) =>
+        columns.map((column) => getPipelineExportValue(lead, column)),
+      ),
+    ]);
+    setImportExportOpen(false);
+  }
+
+  function downloadImportTemplate() {
+    downloadCsvFile(makeCsvFileName(outreachListTitle, "import-template"), [
+      [
+        "Reddit Username",
+        "Stage",
+        "Source",
+        "Notes",
+        "Profile URL",
+        "Original Post URL",
+        "Opportunity",
+        "Intent",
+        "Match Score",
+        "Next Step",
+      ],
+      [
+        "example_user",
+        pipelineColumns[0]?.defaultStage || "New",
+        "Reddit",
+        "",
+        "https://www.reddit.com/user/example_user",
+        "",
+        "",
+        "",
+        "",
+        "Review opportunity",
+      ],
+    ]);
+    setImportExportOpen(false);
+  }
+
+  async function importCsvFile(file: File) {
+    if (importingList) return;
+
+    try {
+      if (!ownerUidForReads || !selectedOutreachListId) {
+        window.alert("Sign in before importing a list.");
+        return;
+      }
+
+      setImportingList(true);
+      const csvRows = parseCsv(await file.text());
+
+      if (csvRows.length < 2) {
+        window.alert("This CSV does not contain any opportunity rows.");
+        return;
+      }
+
+      const headerIndexes = new Map(
+        csvRows[0].map((header, index) => [normalizeCsvHeader(header), index]),
+      );
+      const existingByUsername = new Map(
+        leads
+          .map((lead) => [
+            normalizeRelationshipUsername(lead.redditUsername).toLowerCase(),
+            lead,
+          ] as const)
+          .filter(([username]) => Boolean(username)),
+      );
+      const seenUsernames = new Set<string>();
+      let importedCount = 0;
+      let skippedCount = 0;
+
+      for (const row of csvRows.slice(1)) {
+        const username = normalizeRelationshipUsername(
+          readCsvField(row, headerIndexes, [
+            "Reddit Username",
+            "Person",
+            "Reddit user",
+            "Username",
+            "Name",
+          ]),
+        );
+        const normalizedUsername = username.toLowerCase();
+
+        if (
+          !isSelectableRedditRelationship(username) ||
+          seenUsernames.has(normalizedUsername)
+        ) {
+          skippedCount += 1;
+          continue;
+        }
+        seenUsernames.add(normalizedUsername);
+
+        const importedStage = readCsvField(row, headerIndexes, [
+          "Stage",
+          "Status",
+        ]);
+        const targetColumn =
+          pipelineColumns.find(
+            (column) =>
+              column.id.toLowerCase() === importedStage.toLowerCase() ||
+              column.label.toLowerCase() === importedStage.toLowerCase() ||
+              column.defaultStage.toLowerCase() === importedStage.toLowerCase() ||
+              column.stages.some(
+                (stage) => stage.toLowerCase() === importedStage.toLowerCase(),
+              ),
+          ) || pipelineColumns[0];
+
+        if (!targetColumn) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const profileUrl =
+          readCsvField(row, headerIndexes, [
+            "Profile URL",
+            "Reddit Profile URL",
+          ]) ||
+          `https://www.reddit.com/user/${encodeURIComponent(username)}`;
+        const originalPostUrl = readCsvField(row, headerIndexes, [
+          "Original Post URL",
+          "Post URL",
+          "URL",
+        ]);
+        const opportunityName = readCsvField(row, headerIndexes, [
+          "Opportunity",
+          "Opportunity Name",
+          "Title",
+        ]);
+        const notes = readCsvField(row, headerIndexes, ["Notes", "Note"]);
+        const nextStep = readCsvField(row, headerIndexes, [
+          "Next Step",
+          "Next action",
+          "Recommended action",
+        ]);
+        const intent = readCsvField(row, headerIndexes, [
+          "Intent",
+          "Intent label",
+        ]);
+        const source = getImportSource(
+          readCsvField(row, headerIndexes, ["Source", "Platform", "Channel"]) ||
+            "Reddit",
+        );
+        const rawScore = readCsvField(row, headerIndexes, [
+          "Match Score",
+          "Score",
+          "Fit",
+        ]);
+        const score = rawScore ? Number(rawScore) : NaN;
+        const personKey = `reddit:${normalizedUsername}`;
+        const existingLead = existingByUsername.get(normalizedUsername);
+        const importedLead: Omit<OutreachLead, "id" | "createdAt"> = {
+          name: username,
+          company: `u/${username}`,
+          website: originalPostUrl || profileUrl,
+          source,
+          stage: targetColumn.defaultStage,
+          stageId: targetColumn.id,
+          lastContacted: null,
+          notes,
+          assignedTo: "",
+          redditUsername: username,
+          profileUrl,
+          personKey,
+          opportunityName: opportunityName || undefined,
+          originalPostUrl: originalPostUrl || undefined,
+          latestEvidenceUrl: originalPostUrl || undefined,
+          nextStep: nextStep || undefined,
+          status: nextStep || undefined,
+          intent: intent || undefined,
+          matchScore: Number.isFinite(score) ? score : null,
+          lastInteractionAt: null,
+        };
+
+        if (existingLead) {
+          await handleUpdateLead(existingLead.id, importedLead);
+        } else {
+          await handleAddLead(targetColumn.defaultStage, importedLead);
+        }
+
+        importedCount += 1;
+      }
+
+      if (importedCount === 0) {
+        window.alert(
+          'No opportunities were imported. Add a "Reddit Username" or "Person" column.',
+        );
+        return;
+      }
+
+      window.alert(
+        `${importedCount} opportunit${importedCount === 1 ? "y" : "ies"} imported successfully${
+          skippedCount ? ` (${skippedCount} skipped)` : ""
+        }.`,
+      );
+    } catch (error) {
+      console.error("Opportunities CSV could not be imported", error);
+      window.alert("The CSV could not be imported. Check the file and try again.");
+    } finally {
+      setImportingList(false);
+      if (importFileInputRef.current) importFileInputRef.current.value = "";
+      setImportExportOpen(false);
+    }
+  }
 
   const handleMoveLead = useCallback(
     async (id: string, stage: Stage) => {
       await handleUpdateLead(id, { stage });
     },
-    [handleUpdateLead]
+    [handleUpdateLead],
   );
 
   const boardIsLoading =
@@ -5384,24 +7017,69 @@ export default function DetailPage() {
     if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
     if (deletingList) return;
 
+    // The built-in Opportunities board is permanent.
+    if (selectedOutreachListId === DEFAULT_PIPELINE_ID) {
+      setListDialogMode(null);
+      setListSettingsOpen(false);
+      return;
+    }
+
     setDeletingList(true);
 
+    const deletedState = {
+      active: false,
+      archived: true,
+      deleted: true,
+      status: "deleted",
+      deletedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
     try {
-      await setDoc(
-        getOutreachListDocRef(ownerUidForReads, projectId, selectedOutreachListId),
-        {
-          active: false,
-          archived: true,
-          deleted: true,
-          deletedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
+      const selectedPipelineRef = getOutreachListDocRef(
+        ownerUidForReads,
+        projectId,
+        selectedOutreachListId,
       );
+
+      await setDoc(selectedPipelineRef, deletedState, { merge: true });
+
+      // Tracked-search pipelines are rendered by the sidebar from contact
+      // activity, so persist a tombstone in users/{uid}/pipelines/{pipelineId}.
+      // This remains separate from the Opportunity Feed trackedSearch document.
+if (!isWorkspacePipeline) {
+  await setDoc(
+          doc(
+            db,
+            "users",
+            ownerUidForReads,
+            "pipelines",
+            selectedOutreachListId,
+          ),
+          {
+            id: selectedOutreachListId,
+            pipelineId: selectedOutreachListId,
+            trackedSearchId: selectedOutreachListId,
+            ...deletedState,
+          },
+          { merge: true },
+        );
+      }
+
+      // Remove it from this board immediately. Firestore listeners then keep
+      // the sidebar and board in sync with the persisted tombstone.
+      setAvailablePipelines((current) =>
+        current.filter((pipeline) => pipeline.id !== selectedOutreachListId),
+      );
+      setOutreachList((current) => ({
+        ...current,
+        ...deletedState,
+      }));
+      setLeads([]);
 
       setListDialogMode(null);
       setListSettingsOpen(false);
-      router.push(buildCurrentOutreachHref(null));
+      router.replace(buildCurrentOutreachHref(null));
     } catch (error) {
       console.error("Failed to delete list:", error);
     } finally {
@@ -5679,6 +7357,9 @@ export default function DetailPage() {
           title="Create opportunity"
           relationships={relationshipOptions}
           relationshipsLoading={!relationshipsLoaded}
+          userId={ownerUidForReads}
+          workspaceId={isWorkspacePipeline ? workspaceId : undefined}
+          pipelineId={selectedOutreachListId}
           onClose={() => setAddLeadStage(null)}
           onSave={handleAddLead}
         />
@@ -5724,6 +7405,7 @@ export default function DetailPage() {
                 onClick={() => {
                   setFilterMenuOpen(null);
                   setSortMenuOpen(false);
+                  setImportExportOpen(false);
                   setStageComposerOpen((open) => !open);
                 }}
                 className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#777] hover:bg-[#F1F1F1] hover:text-[#333]"
@@ -5776,14 +7458,76 @@ export default function DetailPage() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-transparent px-1.5 text-[12px] font-medium text-[#444] hover:bg-[#F3F3F3]"
+            <div
+              ref={importExportRef}
+              className="relative"
+              onClick={(event) => event.stopPropagation()}
             >
-              <span className="text-[14px] leading-none">⇅</span>
-              Import / Export
-              <ChevronDown className="h-3 w-3" />
-            </button>
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  if (file) void importCsvFile(file);
+                }}
+              />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterMenuOpen(null);
+                  setSortMenuOpen(false);
+                  setStageComposerOpen(false);
+                  setListSettingsOpen(false);
+                  setImportExportOpen((current) => !current);
+                }}
+                className="inline-flex h-[30px] items-center gap-[6px] bg-transparent px-[8px] text-[13px] font-[500] text-[#303236] hover:bg-black/[0.035]"
+                style={{ borderRadius: 6 }}
+              >
+                <Download className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                Import / Export
+                <ChevronDown className="h-[13px] w-[13px] text-[#7b7d81]" />
+              </button>
+
+              {importExportOpen ? (
+                <div
+                  className="absolute right-0 top-[35px] z-50 w-[190px] border border-[#dedfe2] bg-white p-[5px] shadow-[0_10px_26px_rgba(16,17,18,0.12)]"
+                  style={{ borderRadius: 8 }}
+                >
+                  <button
+                    type="button"
+                    disabled={importingList || boardIsLoading}
+                    onClick={() => {
+                      setImportExportOpen(false);
+                      importFileInputRef.current?.click();
+                    }}
+                    className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{ borderRadius: 7 }}
+                  >
+                    Import CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={boardIsLoading}
+                    onClick={exportCurrentView}
+                    className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{ borderRadius: 7 }}
+                  >
+                    Export current view
+                  </button>
+                  <button
+                    type="button"
+                    onClick={downloadImportTemplate}
+                    className="flex h-[34px] w-full items-center px-[8px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
+                    style={{ borderRadius: 7 }}
+                  >
+                    Download template
+                  </button>
+                </div>
+              ) : null}
+            </div>
 
             <button
               type="button"
@@ -5791,6 +7535,7 @@ export default function DetailPage() {
                 setFilterMenuOpen(null);
                 setSortMenuOpen(false);
                 setStageComposerOpen(false);
+                setImportExportOpen(false);
                 openAddLeadModal(pipelineColumns[0]?.defaultStage);
               }}
               className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-[#DCDCDC] bg-white px-1.5 text-[12px] font-medium text-[#333] shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-[#F5F5F5]"
@@ -5807,6 +7552,7 @@ export default function DetailPage() {
                   setFilterMenuOpen(null);
                   setSortMenuOpen(false);
                   setStageComposerOpen(false);
+                  setImportExportOpen(false);
                   setListSettingsOpen((open) => !open);
                 }}
                 className={[

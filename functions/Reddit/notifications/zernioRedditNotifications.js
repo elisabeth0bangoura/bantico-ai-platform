@@ -26,6 +26,8 @@ const {
 } = require("firebase-functions");
 
 const {
+  HttpsError,
+  onCall,
   onRequest,
 } = require("firebase-functions/v2/https");
 
@@ -50,6 +52,11 @@ const ZERNIO_API_BASE_URL = "https://zernio.com/api/v1";
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 4;
 const MAX_COMMENT_THREADS_PER_ACCOUNT = 20;
+const MAX_CONVERSATIONS_PER_ACCOUNT = 100;
+const MAX_MESSAGES_PER_CONVERSATION_POLL = 25;
+const INITIAL_UNREAD_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
+const INITIAL_NOTIFICATION_BACKFILL_MS = 7 * 24 * 60 * 60_000;
+const INITIAL_UPVOTE_BACKFILL_MINIMUM = 5;
 const MAX_USERS_PER_SCHEDULED_RUN = 100;
 const NOTIFICATION_BODY_LIMIT = 500;
 
@@ -101,6 +108,304 @@ function readPath(value, paths) {
 
 function readPathString(value, paths) {
   return readString(readPath(value, paths));
+}
+
+const REDDIT_AVATAR_PATHS = [
+  ["participantPicture"],
+  ["participantAvatar"],
+  ["participantAvatarUrl"],
+  ["participantImage"],
+  ["participantImageUrl"],
+  ["participantPhoto"],
+  ["participantPhotoUrl"],
+  ["participantProfilePicture"],
+  ["participantIcon"],
+  ["participant_picture"],
+  ["participant_avatar"],
+  ["participant_avatar_url"],
+  ["participant_image_url"],
+  ["participant_profile_picture"],
+  ["avatar"],
+  ["avatarUrl"],
+  ["avatar_url"],
+  ["redditAvatarUrl"],
+  ["profileImage"],
+  ["profileImageUrl"],
+  ["profile_image"],
+  ["profile_image_url"],
+  ["profilePicture"],
+  ["profilePictureUrl"],
+  ["photoUrl"],
+  ["picture"],
+  ["image"],
+  ["imageUrl"],
+  ["thumbnail"],
+  ["iconImg"],
+  ["icon_img"],
+  ["snoovatarImg"],
+  ["snoovatar_img"],
+
+  ["participant", "picture"],
+  ["participant", "avatar"],
+  ["participant", "avatarUrl"],
+  ["participant", "image"],
+  ["participant", "imageUrl"],
+  ["participant", "profileImage"],
+  ["participant", "profileImageUrl"],
+  ["participant", "profilePicture"],
+  ["participant", "profilePictureUrl"],
+  ["participant", "iconImg"],
+  ["participant", "snoovatarImg"],
+
+  ["contact", "picture"],
+  ["contact", "avatar"],
+  ["contact", "avatarUrl"],
+  ["contact", "image"],
+  ["contact", "imageUrl"],
+  ["contact", "profileImage"],
+  ["contact", "profileImageUrl"],
+  ["contact", "profilePicture"],
+  ["contact", "profilePictureUrl"],
+  ["contact", "iconImg"],
+
+  ["profile", "picture"],
+  ["profile", "avatar"],
+  ["profile", "avatarUrl"],
+  ["profile", "image"],
+  ["profile", "imageUrl"],
+  ["profile", "profileImage"],
+  ["profile", "profileImageUrl"],
+  ["profile", "profilePicture"],
+  ["profile", "profilePictureUrl"],
+  ["profile", "iconImg"],
+  ["profile", "snoovatarImg"],
+
+  ["from", "picture"],
+  ["from", "avatar"],
+  ["from", "avatarUrl"],
+  ["from", "image"],
+  ["from", "imageUrl"],
+  ["from", "profileImage"],
+  ["from", "profileImageUrl"],
+  ["from", "profilePicture"],
+  ["from", "profilePictureUrl"],
+  ["from", "iconImg"],
+  ["from", "snoovatarImg"],
+
+  ["author", "picture"],
+  ["author", "avatar"],
+  ["author", "avatarUrl"],
+  ["author", "image"],
+  ["author", "imageUrl"],
+  ["author", "profileImage"],
+  ["author", "profileImageUrl"],
+  ["author", "profilePicture"],
+  ["author", "profilePictureUrl"],
+  ["author", "iconImg"],
+  ["author", "snoovatarImg"],
+
+  ["sender", "picture"],
+  ["sender", "avatar"],
+  ["sender", "avatarUrl"],
+  ["sender", "image"],
+  ["sender", "imageUrl"],
+  ["sender", "profileImage"],
+  ["sender", "profileImageUrl"],
+  ["sender", "profilePicture"],
+  ["sender", "profilePictureUrl"],
+  ["sender", "iconImg"],
+
+  ["message", "sender", "picture"],
+  ["message", "sender", "avatar"],
+  ["message", "sender", "avatarUrl"],
+  ["message", "sender", "image"],
+  ["message", "sender", "imageUrl"],
+  ["message", "sender", "profileImage"],
+  ["message", "sender", "profileImageUrl"],
+  ["message", "sender", "profilePicture"],
+  ["message", "sender", "profilePictureUrl"],
+  ["message", "sender", "iconImg"],
+  ["message", "from", "picture"],
+  ["message", "from", "avatar"],
+  ["message", "from", "avatarUrl"],
+  ["message", "from", "imageUrl"],
+  ["message", "from", "profileImageUrl"],
+  ["message", "from", "profilePictureUrl"],
+
+  ["conversation", "participantPicture"],
+  ["conversation", "participantAvatar"],
+  ["conversation", "participantAvatarUrl"],
+  ["conversation", "participantImageUrl"],
+  ["conversation", "participantProfilePicture"],
+  ["conversation", "participant", "picture"],
+  ["conversation", "participant", "avatar"],
+  ["conversation", "participant", "avatarUrl"],
+  ["conversation", "participant", "imageUrl"],
+  ["conversation", "participant", "profileImageUrl"],
+  ["conversation", "participant", "profilePictureUrl"],
+  ["conversation", "contact", "picture"],
+  ["conversation", "contact", "avatar"],
+  ["conversation", "contact", "avatarUrl"],
+  ["conversation", "contact", "imageUrl"],
+  ["conversation", "contact", "profileImageUrl"],
+  ["conversation", "contact", "profilePictureUrl"],
+
+  ["comment", "from", "picture"],
+  ["comment", "from", "avatar"],
+  ["comment", "from", "avatarUrl"],
+  ["comment", "from", "image"],
+  ["comment", "from", "imageUrl"],
+  ["comment", "from", "profileImage"],
+  ["comment", "from", "profileImageUrl"],
+  ["comment", "from", "profilePicture"],
+  ["comment", "from", "profilePictureUrl"],
+  ["comment", "from", "iconImg"],
+  ["comment", "from", "snoovatarImg"],
+  ["comment", "author", "picture"],
+  ["comment", "author", "avatar"],
+  ["comment", "author", "avatarUrl"],
+  ["comment", "author", "imageUrl"],
+  ["comment", "author", "profileImageUrl"],
+  ["comment", "author", "profilePictureUrl"],
+
+  ["data", "picture"],
+  ["data", "avatar"],
+  ["data", "avatarUrl"],
+  ["data", "imageUrl"],
+  ["data", "profileImage"],
+  ["data", "profileImageUrl"],
+  ["data", "profilePicture"],
+  ["data", "profilePictureUrl"],
+  ["data", "iconImg"],
+  ["data", "snoovatarImg"],
+];
+
+function cleanRedditAvatarUrl(value) {
+  const url = readString(value);
+
+  if (
+    !url ||
+    url === "null" ||
+    url === "undefined" ||
+    url === "[object Object]"
+  ) {
+    return "";
+  }
+
+  if (url.startsWith("//")) return `https:${url}`;
+  return url;
+}
+
+function getRedditAvatarFromData(value) {
+  for (const path of REDDIT_AVATAR_PATHS) {
+    const avatarUrl = cleanRedditAvatarUrl(readPath(value, [path]));
+    if (avatarUrl) return avatarUrl;
+  }
+
+  return "";
+}
+
+function buildRedditAvatarFields(value) {
+  const avatarUrl = cleanRedditAvatarUrl(value);
+
+  if (!avatarUrl) return {};
+
+  return {
+    avatarUrl,
+    profileImageUrl: avatarUrl,
+    redditAvatarUrl: avatarUrl,
+  };
+}
+
+const redditAvatarCache = new Map();
+
+async function resolveStoredRedditAvatar({ uid, username, sourceData = [] }) {
+  for (const value of sourceData) {
+    const directAvatar = getRedditAvatarFromData(value);
+    if (directAvatar) return directAvatar;
+  }
+
+  const normalizedUsername = normalizeRedditUsername(username);
+  const comparableUsername = normalizeComparableUsername(normalizedUsername);
+
+  if (!uid || !comparableUsername || comparableUsername === "reddit user") {
+    return "";
+  }
+
+  const cacheKey = `${uid}:${comparableUsername}`;
+
+  if (redditAvatarCache.has(cacheKey)) {
+    return redditAvatarCache.get(cacheKey) || "";
+  }
+
+  const userRef = db.collection("users").doc(uid);
+  const personKey = `reddit:${comparableUsername}`;
+  const candidateIds = Array.from(
+    new Set([
+      normalizedUsername,
+      comparableUsername,
+      personKey,
+      encodeURIComponent(personKey),
+    ].filter(Boolean)),
+  );
+
+  const directReads = [];
+  for (const collectionName of ["redditProfiles", "redditChats"]) {
+    for (const documentId of candidateIds) {
+      directReads.push(userRef.collection(collectionName).doc(documentId).get());
+    }
+  }
+
+  const queryDefinitions = [
+    ["redditUsername", normalizedUsername],
+    ["redditUsername", comparableUsername],
+    ["username", normalizedUsername],
+    ["username", comparableUsername],
+    ["participantUsername", normalizedUsername],
+    ["participantUsername", comparableUsername],
+    ["participantName", normalizedUsername],
+    ["participantName", comparableUsername],
+    ["personKey", personKey],
+    ["profileKey", personKey],
+  ];
+
+  const queryReads = [];
+  for (const collectionName of ["redditProfiles", "redditChats"]) {
+    for (const [field, value] of queryDefinitions) {
+      if (!readString(value)) continue;
+      queryReads.push(
+        userRef.collection(collectionName).where(field, "==", value).limit(5).get(),
+      );
+    }
+  }
+
+  const results = await Promise.allSettled([...directReads, ...queryReads]);
+
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+
+    if (Array.isArray(result.value?.docs)) {
+      for (const document of result.value.docs) {
+        const avatarUrl = getRedditAvatarFromData(document.data() || {});
+        if (avatarUrl) {
+          redditAvatarCache.set(cacheKey, avatarUrl);
+          return avatarUrl;
+        }
+      }
+      continue;
+    }
+
+    if (result.value?.exists) {
+      const avatarUrl = getRedditAvatarFromData(result.value.data() || {});
+      if (avatarUrl) {
+        redditAvatarCache.set(cacheKey, avatarUrl);
+        return avatarUrl;
+      }
+    }
+  }
+
+  redditAvatarCache.set(cacheKey, "");
+  return "";
 }
 
 function createDocumentId(...parts) {
@@ -973,6 +1278,12 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
     throw new Error("The Zernio message webhook is missing accountId or conversationId.");
   }
 
+  const avatarUrl = await resolveStoredRedditAvatar({
+    uid,
+    username,
+    sourceData: [payload, payload.message, payload.conversation],
+  });
+
   const { chatRef, generatedChatRef } = await findCanonicalRedditChat({
     uid,
     accountId,
@@ -1023,6 +1334,13 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
     lastMessageAt: timestampFor(createdAt),
     updatedAt: FieldValue.serverTimestamp(),
     syncedAt: FieldValue.serverTimestamp(),
+    ...buildRedditAvatarFields(avatarUrl),
+    ...(avatarUrl
+      ? {
+          participantPicture: avatarUrl,
+          participantAvatarUrl: avatarUrl,
+        }
+      : {}),
   };
 
   if (username !== "Reddit user") {
@@ -1052,6 +1370,9 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
       message: messageText,
       text: messageText,
       senderName: username,
+      senderUsername: username,
+      senderAvatarUrl: avatarUrl || null,
+      ...buildRedditAvatarFields(avatarUrl),
       createdAt: timestampFor(createdAt),
       syncedAt: FieldValue.serverTimestamp(),
     },
@@ -1076,6 +1397,7 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
         personKey: username
           ? `reddit:${username.toLowerCase()}`
           : null,
+        ...buildRedditAvatarFields(avatarUrl),
       },
     }),
     { merge: true },
@@ -1141,6 +1463,11 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
   const commentId = getCommentId(payload) || eventId;
   const postId = getPostId(payload);
   const username = getCommentAuthorUsername(payload) || "Reddit user";
+  const avatarUrl = await resolveStoredRedditAvatar({
+    uid,
+    username,
+    sourceData: [payload, payload.comment, payload.comment?.from],
+  });
   const commentText = getCommentText(payload);
   const subreddit = readPathString(payload, [
     ["comment", "subreddit"],
@@ -1211,6 +1538,7 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
       subreddit: subreddit || null,
       message: commentText,
       sourceUrl: sourceUrl || null,
+      ...buildRedditAvatarFields(avatarUrl),
       createdAt: timestampFor(createdAt),
       syncedAt: FieldValue.serverTimestamp(),
     },
@@ -1237,6 +1565,7 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
         personKey: username
           ? `reddit:${username.toLowerCase()}`
           : null,
+        ...buildRedditAvatarFields(avatarUrl),
       },
     }),
     { merge: true },
@@ -1631,7 +1960,7 @@ const zernioInboxWebhook = onRequest(
           platform: getPlatform(payload) || null,
           payload,
           status: "queued",
-          processingMode: "direct",
+          processingMode: "queued",
           receivedAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
@@ -1645,26 +1974,14 @@ const zernioInboxWebhook = onRequest(
         }
       }
 
-      // Process here as well as through the Firestore trigger. This makes the
-      // webhook work even when the background trigger was not exported or was
-      // not deployed. claimWebhookEvent keeps both paths idempotent.
-      const result = await processStoredWebhookEvent(eventRef);
-
-      if (result.status === "unroutable") {
-        response.status(500).json({
-          success: false,
-          duplicate,
-          status: result.status,
-          error: result.reason,
-        });
-        return;
-      }
-
-      response.status(result.status === "processing" ? 202 : 200).json({
+      // Acknowledge quickly. Zernio expects a 2xx response within five seconds.
+      // The Firestore trigger processes the stored payload asynchronously, and
+      // the scheduled fallback retries queued/failed events when necessary.
+      response.status(202).json({
         success: true,
         duplicate,
-        status: result.status,
-        userIds: result.userIds,
+        status: duplicate ? "already_queued" : "queued",
+        eventId,
       });
     } catch (error) {
       logger.error("Zernio webhook request failed", {
@@ -1729,6 +2046,314 @@ async function retryPendingWebhookEvents() {
   }
 
   return results;
+}
+
+function addNotificationAccountIdsFromData(target, data) {
+  [
+    data?.zernioAccountId,
+    data?.accountId,
+    data?.requestedAccountId,
+    data?.connectedAccountId,
+    data?.sourceAccountId,
+    data?.account?.accountId,
+    data?.account?.id,
+    data?.account?._id,
+  ].forEach((value) => addAccountIdentifier(target, value));
+
+  for (const field of [
+    "accountIds",
+    "connectedAccountIds",
+    "zernioAccountIds",
+  ]) {
+    const values = data?.[field];
+
+    if (Array.isArray(values)) {
+      values.forEach((value) => addAccountIdentifier(target, value));
+    }
+  }
+}
+
+async function findNotificationAccountIdsForUser(uid) {
+  const accountIds = new Set();
+  const userRef = db.collection("users").doc(uid);
+  const results = await Promise.allSettled([
+    userRef.collection("integrationSyncs").limit(100).get(),
+    userRef.collection("redditChats").limit(500).get(),
+  ]);
+
+  const collect = (snapshot, source) => {
+    snapshot.docs.forEach((document) => {
+      const data = document.data() || {};
+      const provider = readString(data.provider).toLowerCase();
+      const platform = readString(data.platform).toLowerCase();
+      const isRedditSource =
+        source === "redditChats" || platform === "reddit";
+
+      if (!isRedditSource) return;
+      addNotificationAccountIdsFromData(accountIds, data);
+    });
+  };
+
+  if (results[0].status === "fulfilled") {
+    collect(results[0].value, "integrationSyncs");
+  } else {
+    logger.warn("Could not load integration account IDs for notification refresh", {
+      uid,
+      error: getErrorMessage(results[0].reason),
+    });
+  }
+
+  if (results[1].status === "fulfilled") {
+    collect(results[1].value, "redditChats");
+  } else {
+    logger.warn("Could not load Reddit chat account IDs for notification refresh", {
+      uid,
+      error: getErrorMessage(results[1].reason),
+    });
+  }
+
+  return Array.from(accountIds);
+}
+
+async function fetchRedditConversations(apiKey, accountId) {
+  const query = new URLSearchParams({
+    platform: "reddit",
+    accountId,
+    sortOrder: "desc",
+    limit: String(MAX_CONVERSATIONS_PER_ACCOUNT),
+  });
+  const response = await zernioGet(
+    `/inbox/conversations?${query.toString()}`,
+    apiKey,
+  );
+
+  return Array.isArray(response.data) ? response.data : [];
+}
+
+async function fetchLatestRedditConversationMessages({
+  apiKey,
+  accountId,
+  conversationId,
+}) {
+  const query = new URLSearchParams({
+    accountId,
+    sortOrder: "desc",
+    limit: String(MAX_MESSAGES_PER_CONVERSATION_POLL),
+  });
+  const response = await zernioGet(
+    `/inbox/conversations/${encodeURIComponent(
+      conversationId,
+    )}/messages?${query.toString()}`,
+    apiKey,
+  );
+
+  return Array.isArray(response.messages) ? response.messages : [];
+}
+
+function buildPolledMessagePayload({ accountId, conversation, message }) {
+  const conversationId = readString(conversation.id);
+  const username =
+    normalizeRedditUsername(message.senderName) ||
+    normalizeRedditUsername(conversation.participantName) ||
+    "Reddit user";
+
+  return {
+    id: `poll-${createDocumentId(accountId, conversationId, message.id)}`,
+    event: "message.received",
+    timestamp: message.createdAt || conversation.updatedTime || new Date(),
+    account: {
+      accountId,
+      id: accountId,
+      platform: "reddit",
+    },
+    conversation: {
+      ...conversation,
+      id: conversationId,
+      conversationId,
+      platformConversationId: conversationId,
+      accountId,
+      platform: "reddit",
+      participantName: username,
+      participantUsername: username,
+      participant: {
+        name: username,
+        username,
+        picture: readString(conversation.participantPicture) || undefined,
+      },
+    },
+    message: {
+      ...message,
+      id: readString(message.id),
+      messageId: readString(message.id),
+      accountId,
+      conversationId,
+      platform: "reddit",
+      senderName: username,
+      senderUsername: username,
+      sender: {
+        name: username,
+        username,
+      },
+    },
+  };
+}
+
+async function notificationExistsForMessage({
+  uid,
+  eventId,
+  messageId,
+}) {
+  const notificationsRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("notifications");
+  const [eventSnapshot, messageSnapshot] = await Promise.all([
+    notificationsRef
+      .doc(`zernio-${createDocumentId(eventId, uid)}`)
+      .get(),
+    notificationsRef.where("messageId", "==", messageId).limit(1).get(),
+  ]);
+
+  return eventSnapshot.exists || !messageSnapshot.empty;
+}
+
+async function notificationExistsForComment({ uid, commentId }) {
+  if (!commentId) return false;
+
+  const snapshot = await db
+    .collection("users")
+    .doc(uid)
+    .collection("notifications")
+    .where("commentId", "==", commentId)
+    .limit(1)
+    .get();
+
+  return !snapshot.empty;
+}
+
+function getCommentCreatedAt(comment) {
+  return readPath(comment, [
+    ["createdTime"],
+    ["createdAt"],
+    ["timestamp"],
+  ]);
+}
+
+function getPostActivityAt(post) {
+  return readPath(post, [
+    ["updatedTime"],
+    ["createdTime"],
+    ["createdAt"],
+    ["date"],
+  ]);
+}
+
+async function pollAccountConversations({ uid, accountId, apiKey }) {
+  const stateRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("zernioNotificationState")
+    .doc(createDocumentId("reddit-dm-account", accountId));
+  const stateSnapshot = await stateRef.get();
+  const previousCheckedAtMs = readNumber(
+    stateSnapshot.data()?.checkedAtMs,
+    0,
+  );
+  const checkedAtMs = Date.now();
+  const conversations = await fetchRedditConversations(apiKey, accountId);
+  let conversationsChecked = 0;
+  let notificationsCreated = 0;
+
+  for (const conversation of conversations) {
+    const conversationId = readString(conversation.id);
+    if (!conversationId) continue;
+
+    const updatedAtMs = parseDateMilliseconds(conversation.updatedTime);
+    const unreadCount = readNumber(conversation.unreadCount, 0);
+    const initialUnreadConversation =
+      !previousCheckedAtMs &&
+      unreadCount > 0 &&
+      (!updatedAtMs || updatedAtMs >= checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS);
+    const changedSinceLastCheck =
+      previousCheckedAtMs > 0 &&
+      (!updatedAtMs || updatedAtMs > previousCheckedAtMs);
+
+    if (!initialUnreadConversation && !changedSinceLastCheck) continue;
+
+    conversationsChecked += 1;
+    const messages = await fetchLatestRedditConversationMessages({
+      apiKey,
+      accountId,
+      conversationId,
+    });
+
+    const chronologicalMessages = [...messages].sort(
+      (first, second) =>
+        parseDateMilliseconds(first.createdAt) -
+        parseDateMilliseconds(second.createdAt),
+    );
+
+    for (const message of chronologicalMessages) {
+      if (readString(message.direction).toLowerCase() !== "incoming") continue;
+
+      const messageId = readString(message.id);
+      const createdAtMs = parseDateMilliseconds(message.createdAt);
+      if (!messageId || !createdAtMs) continue;
+
+      const shouldCreate = previousCheckedAtMs
+        ? createdAtMs > previousCheckedAtMs
+        : initialUnreadConversation &&
+          createdAtMs >= checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS;
+
+      if (!shouldCreate) continue;
+
+      const eventId = `zernio-poll-message-${createDocumentId(
+        accountId,
+        conversationId,
+        messageId,
+      )}`;
+
+      if (
+        await notificationExistsForMessage({
+          uid,
+          eventId,
+          messageId,
+        })
+      ) {
+        continue;
+      }
+
+      await saveIncomingMessageForUser({
+        uid,
+        payload: buildPolledMessagePayload({
+          accountId,
+          conversation,
+          message,
+        }),
+        eventId,
+      });
+      notificationsCreated += 1;
+    }
+  }
+
+  await stateRef.set(
+    {
+      provider: "zernio",
+      platform: "reddit",
+      accountId,
+      checkedAtMs,
+      checkedAt: FieldValue.serverTimestamp(),
+      initializedAt:
+        stateSnapshot.data()?.initializedAt || FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  return {
+    conversationsChecked,
+    notificationsCreated,
+  };
 }
 
 async function fetchCommentedRedditPosts(apiKey, accountId) {
@@ -1828,67 +2453,49 @@ function flattenComments(comments) {
 }
 
 async function findScheduledNotificationUsers() {
-  const users = new Map();
+  const userIds = new Set();
+  const results = await Promise.allSettled([
+    db.collectionGroup("integrationSyncs").limit(500).get(),
+    db.collectionGroup("redditChats").limit(500).get(),
+  ]);
 
-  const syncDocuments = await db
-    .collectionGroup("integrationSyncs")
-    .where("provider", "==", "zernio")
-    .limit(500)
-    .get();
+  if (results[0].status === "fulfilled") {
+    results[0].value.docs.forEach((document) => {
+      const data = document.data() || {};
+      if (readString(data.platform).toLowerCase() !== "reddit") return;
 
-  syncDocuments.docs.forEach((document) => {
-    const uid = getUserIdFromDocumentPath(document.ref.path);
-    if (!uid) return;
+      const uid = getUserIdFromDocumentPath(document.ref.path);
+      if (uid) userIds.add(uid);
+    });
+  } else {
+    logger.warn("Could not discover Reddit integrations for notification polling", {
+      error: getErrorMessage(results[0].reason),
+    });
+  }
 
-    const data = document.data();
-    if (readString(data.platform).toLowerCase() !== "reddit") return;
+  if (results[1].status === "fulfilled") {
+    results[1].value.docs.forEach((document) => {
+      const uid = getUserIdFromDocumentPath(document.ref.path);
+      if (uid) userIds.add(uid);
+    });
+  } else {
+    logger.warn("Could not discover Reddit chats for notification polling", {
+      error: getErrorMessage(results[1].reason),
+    });
+  }
 
-    const entry = users.get(uid) || new Set();
-    const requestedAccountId = readString(data.requestedAccountId);
-
-    if (requestedAccountId) entry.add(requestedAccountId);
-
-    if (Array.isArray(data.accountIds)) {
-      data.accountIds.map(readString).filter(Boolean).forEach((accountId) => {
-        entry.add(accountId);
-      });
-    }
-
-    users.set(uid, entry);
-  });
-
-  const entries = Array.from(users.entries()).slice(
+  const selectedUserIds = Array.from(userIds).slice(
     0,
     MAX_USERS_PER_SCHEDULED_RUN,
   );
+  const users = [];
 
-  for (const [uid, accountIds] of entries) {
-    try {
-      const chats = await db
-        .collection("users")
-        .doc(uid)
-        .collection("redditChats")
-        .limit(250)
-        .get();
-
-      chats.docs.forEach((document) => {
-        const data = document.data();
-        const accountId =
-          readString(data.zernioAccountId) || readString(data.accountId);
-
-        if (accountId) accountIds.add(accountId);
-      });
-    } catch (error) {
-      logger.warn("Could not load Reddit chat account IDs", {
-        uid,
-        error: getErrorMessage(error),
-      });
-    }
+  for (const uid of selectedUserIds) {
+    const accountIds = await findNotificationAccountIdsForUser(uid);
+    if (accountIds.length > 0) users.push({ uid, accountIds });
   }
 
-  return entries
-    .map(([uid, accountIds]) => ({ uid, accountIds: Array.from(accountIds) }))
-    .filter((entry) => entry.accountIds.length > 0);
+  return users;
 }
 
 async function createPolledCommentNotification({
@@ -1896,14 +2503,27 @@ async function createPolledCommentNotification({
   accountId,
   post,
   comment,
+  initialBackfill = false,
 }) {
   const commentId = readString(comment.id);
   if (!commentId) return false;
 
   const username = normalizeRedditUsername(
-    readString(comment.from?.username) || readString(comment.from?.name),
+    readString(comment.from?.username) ||
+      readString(comment.from?.name) ||
+      readString(comment.authorUsername) ||
+      readString(comment.author),
   );
-  const commentText = readString(comment.message);
+  const avatarUrl = await resolveStoredRedditAvatar({
+    uid,
+    username,
+    sourceData: [comment, comment.from, comment.author],
+  });
+  const commentText =
+    readString(comment.message) ||
+    readString(comment.body) ||
+    readString(comment.content);
+  const commentCreatedAt = getCommentCreatedAt(comment);
   const postId = readString(post.id);
   const href = `/inbox/comments?postId=${encodeURIComponent(
     postId,
@@ -1919,8 +2539,12 @@ async function createPolledCommentNotification({
     .collection("notifications")
     .doc(notificationId);
 
-  const existing = await notificationRef.get();
-  if (existing.exists) return false;
+  const [existing, duplicateByCommentId] = await Promise.all([
+    notificationRef.get(),
+    notificationExistsForComment({ uid, commentId }),
+  ]);
+
+  if (existing.exists || duplicateByCommentId) return false;
 
   const displayUsername = username ? `u/${username}` : "Someone";
   const isReply = Boolean(readString(comment.parentId));
@@ -1939,21 +2563,111 @@ async function createPolledCommentNotification({
       href,
       eventId: notificationId,
       accountId,
-      createdAt: comment.createdTime,
+      createdAt: commentCreatedAt || new Date(),
       extra: {
         postId,
         commentId,
+        parentCommentId: readString(comment.parentId) || null,
         redditUsername: username || null,
+        personKey: username ? `reddit:${username.toLowerCase()}` : null,
         subreddit: readString(post.subreddit) || null,
         sourceUrl: readString(comment.url) || readString(post.permalink) || null,
+        ...buildRedditAvatarFields(avatarUrl),
         fallbackPoll: true,
+        initialBackfill,
       },
     }),
     { merge: true },
   );
 
-  await markPersonReplied(uid, username, href, comment.createdTime);
+  await markPersonReplied(
+    uid,
+    username,
+    href,
+    commentCreatedAt || new Date(),
+  );
   return true;
+}
+
+function isRedditPersonNotificationData(data) {
+  const kind = readString(
+    data?.type || data?.kind || data?.category || data?.event,
+  ).toLowerCase();
+
+  return Boolean(
+    readString(data?.redditUsername) ||
+      readString(data?.personKey) ||
+      readString(data?.chatId) ||
+      readString(data?.conversationId) ||
+      kind.includes("dm") ||
+      kind.includes("message") ||
+      kind.includes("comment") ||
+      kind.includes("reply"),
+  );
+}
+
+async function backfillRedditNotificationAvatars(uid) {
+  const notificationsRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("notifications");
+  const snapshot = await notificationsRef.limit(300).get();
+
+  let batch = db.batch();
+  let operationCount = 0;
+  let avatarsBackfilled = 0;
+
+  const flush = async () => {
+    if (operationCount === 0) return;
+    await batch.commit();
+    batch = db.batch();
+    operationCount = 0;
+  };
+
+  for (const notificationDocument of snapshot.docs) {
+    const data = notificationDocument.data() || {};
+
+    if (!isRedditPersonNotificationData(data)) continue;
+    if (getRedditAvatarFromData(data)) continue;
+
+    const personKeyUsername = readString(data.personKey).replace(
+      /^reddit:/i,
+      "",
+    );
+    const username =
+      normalizeRedditUsername(data.redditUsername) ||
+      normalizeRedditUsername(personKeyUsername);
+
+    if (!username) continue;
+
+    const avatarUrl = await resolveStoredRedditAvatar({
+      uid,
+      username,
+      sourceData: [data],
+    });
+
+    if (!avatarUrl) continue;
+
+    batch.set(
+      notificationDocument.ref,
+      {
+        ...buildRedditAvatarFields(avatarUrl),
+        avatarBackfilledAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    operationCount += 1;
+    avatarsBackfilled += 1;
+
+    if (operationCount >= 400) {
+      await flush();
+    }
+  }
+
+  await flush();
+  return avatarsBackfilled;
 }
 
 async function processPostMetrics({ uid, accountId, apiKey, post }) {
@@ -1973,11 +2687,31 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
   const previousLikeCount = readNumber(previous?.likeCount, 0);
   const previousCommentCount = readNumber(previous?.commentCount, 0);
   const previousCheckedAtMs = readNumber(previous?.checkedAtMs, 0);
+  const needsInitialBackfill = !readBoolean(
+    previous?.initialBackfillCompleted,
+  );
   const checkedAtMs = Date.now();
+  const postActivityAt = getPostActivityAt(post);
+  const postActivityAtMs = parseDateMilliseconds(postActivityAt);
+  const recentEnoughForBackfill = Boolean(
+    postActivityAtMs &&
+      postActivityAtMs >= checkedAtMs - INITIAL_NOTIFICATION_BACKFILL_MS,
+  );
   let notificationsCreated = 0;
 
-  if (previous && likeCount > previousLikeCount) {
-    const delta = likeCount - previousLikeCount;
+  const hasNewUpvotes = Boolean(
+    previous && likeCount > previousLikeCount,
+  );
+  const shouldBackfillUpvotes = Boolean(
+    needsInitialBackfill &&
+      recentEnoughForBackfill &&
+      likeCount >= INITIAL_UPVOTE_BACKFILL_MINIMUM,
+  );
+
+  if (hasNewUpvotes || shouldBackfillUpvotes) {
+    const delta = hasNewUpvotes
+      ? likeCount - previousLikeCount
+      : likeCount;
     const notificationId = `zernio-like-${createDocumentId(
       accountId,
       postId,
@@ -1988,41 +2722,53 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
       .doc(uid)
       .collection("notifications")
       .doc(notificationId);
-    const label = delta === 1 ? "upvote" : "upvotes";
-    const postPreview = truncate(
-      readString(post.content) || "Your Reddit post",
-      140,
-    );
+    const existingNotification = await notificationRef.get();
 
-    await notificationRef.set(
-      buildNotificationData({
-        type: "reddit_upvote_increase",
-        title: `Your Reddit post gained ${delta} new ${label}: ${postPreview}`,
-        message: `${likeCount} total Reddit upvotes`,
-        href: readString(post.permalink) || "/inbox/comments",
-        eventId: notificationId,
-        accountId,
-        createdAt: new Date(),
-        extra: {
-          postId,
-          previousLikeCount,
-          likeCount,
-          delta,
-          sourceUrl: readString(post.permalink) || null,
-          fallbackPoll: true,
-        },
-      }),
-      { merge: true },
-    );
+    if (!existingNotification.exists) {
+      const label = delta === 1 ? "upvote" : "upvotes";
+      const postPreview = truncate(
+        readString(post.content) || "Your Reddit activity",
+        140,
+      );
 
-    notificationsCreated += 1;
+      await notificationRef.set(
+        buildNotificationData({
+          type: "reddit_upvote_increase",
+          title: `Your Reddit activity gained ${delta} new ${label}: ${postPreview}`,
+          message: `${likeCount} total Reddit upvotes`,
+          href: readString(post.permalink) || "/inbox/comments",
+          eventId: notificationId,
+          accountId,
+          createdAt: shouldBackfillUpvotes
+            ? postActivityAt
+            : new Date(),
+          extra: {
+            postId,
+            previousLikeCount: hasNewUpvotes ? previousLikeCount : 0,
+            likeCount,
+            delta,
+            sourceUrl: readString(post.permalink) || null,
+            fallbackPoll: true,
+            initialBackfill: shouldBackfillUpvotes,
+          },
+        }),
+        { merge: true },
+      );
+
+      notificationsCreated += 1;
+    }
   }
 
-  if (
+  const hasNewComments = Boolean(
     previous &&
-    commentCount > previousCommentCount &&
-    previousCheckedAtMs > 0
-  ) {
+      commentCount > previousCommentCount &&
+      previousCheckedAtMs > 0,
+  );
+  const shouldBackfillComments = Boolean(
+    needsInitialBackfill && commentCount > 0,
+  );
+
+  if (hasNewComments || shouldBackfillComments) {
     const { comments, post: postDetails } = await fetchRedditPostComments({
       apiKey,
       accountId,
@@ -2041,15 +2787,19 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
     const postIsOwned = Boolean(
       accountUsername && postAuthor && accountUsername === postAuthor,
     );
+    const commentCutoffMs = shouldBackfillComments
+      ? checkedAtMs - INITIAL_NOTIFICATION_BACKFILL_MS
+      : previousCheckedAtMs;
 
     for (const comment of flattened) {
       if (readBoolean(comment.from?.isOwner)) continue;
 
-      const createdAtMs = parseDateMilliseconds(comment.createdTime);
-      if (!createdAtMs || createdAtMs <= previousCheckedAtMs) continue;
+      const createdAtMs = parseDateMilliseconds(getCommentCreatedAt(comment));
+      if (!createdAtMs || createdAtMs <= commentCutoffMs) continue;
 
       const parentId = readString(comment.parentId);
-      const isRelevant = postIsOwned || (parentId && ownerCommentIds.has(parentId));
+      const isRelevant =
+        postIsOwned || (parentId && ownerCommentIds.has(parentId));
       if (!isRelevant) continue;
 
       const created = await createPolledCommentNotification({
@@ -2057,6 +2807,7 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
         accountId,
         post,
         comment,
+        initialBackfill: shouldBackfillComments,
       });
 
       if (created) notificationsCreated += 1;
@@ -2077,6 +2828,10 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
       checkedAt: FieldValue.serverTimestamp(),
       initializedAt:
         previous?.initializedAt || FieldValue.serverTimestamp(),
+      initialBackfillCompleted: true,
+      initialBackfillCompletedAt:
+        previous?.initialBackfillCompletedAt ||
+        FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
@@ -2086,8 +2841,13 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
 }
 
 async function pollAccountEngagement({ uid, accountId, apiKey }) {
+  const conversationSummary = await pollAccountConversations({
+    uid,
+    accountId,
+    apiKey,
+  });
   const posts = await fetchCommentedRedditPosts(apiKey, accountId);
-  let notificationsCreated = 0;
+  let notificationsCreated = conversationSummary.notificationsCreated;
   let commentThreadsFetched = 0;
 
   for (const post of posts) {
@@ -2097,28 +2857,28 @@ async function pollAccountEngagement({ uid, accountId, apiKey }) {
       .collection("zernioNotificationState")
       .doc(createDocumentId("reddit-post", accountId, readString(post.id)));
     const state = await stateRef.get();
-    const previousCommentCount = readNumber(state.data()?.commentCount, 0);
+    const stateData = state.data() || {};
+    const previousCommentCount = readNumber(stateData.commentCount, 0);
     const commentCount = readNumber(post.commentCount, 0);
+    const needsInitialBackfill = !readBoolean(
+      stateData.initialBackfillCompleted,
+    );
+    const needsCommentThread = Boolean(
+      commentCount > 0 &&
+        (needsInitialBackfill ||
+          (state.exists && commentCount > previousCommentCount)),
+    );
 
     if (
-      state.exists &&
-      commentCount > previousCommentCount &&
+      needsCommentThread &&
       commentThreadsFetched >= MAX_COMMENT_THREADS_PER_ACCOUNT
     ) {
-      await stateRef.set(
-        {
-          likeCount: readNumber(post.likeCount, 0),
-          commentCount,
-          checkedAtMs: Date.now(),
-          checkedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
+      // Leave the checkpoint untouched so this post is retried on the next run
+      // instead of permanently skipping its missing or new comments.
       continue;
     }
 
-    if (state.exists && commentCount > previousCommentCount) {
+    if (needsCommentThread) {
       commentThreadsFetched += 1;
     }
 
@@ -2133,10 +2893,93 @@ async function pollAccountEngagement({ uid, accountId, apiKey }) {
   }
 
   return {
+    conversationsChecked: conversationSummary.conversationsChecked,
     postsChecked: posts.length,
     notificationsCreated,
   };
 }
+
+const refreshMyZernioRedditNotifications = onCall(
+  {
+    region: "europe-west1",
+    timeoutSeconds: 300,
+    memory: "512MiB",
+    secrets: [ZERNIO_API_KEY],
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+
+    if (!uid) {
+      throw new HttpsError(
+        "unauthenticated",
+        "You must be signed in to refresh notifications.",
+      );
+    }
+
+    const apiKey = ZERNIO_API_KEY.value();
+
+    if (!apiKey) {
+      throw new HttpsError(
+        "failed-precondition",
+        "The ZERNIO_API_KEY Firebase secret is missing.",
+      );
+    }
+
+    const accountIds = await findNotificationAccountIdsForUser(uid);
+    const summaries = [];
+
+    for (const accountId of accountIds) {
+      try {
+        const summary = await pollAccountEngagement({
+          uid,
+          accountId,
+          apiKey,
+        });
+
+        summaries.push({
+          accountId,
+          ...summary,
+        });
+      } catch (error) {
+        logger.error("Manual Zernio Reddit notification refresh failed", {
+          uid,
+          accountId,
+          error: getErrorMessage(error),
+        });
+
+        summaries.push({
+          accountId,
+          conversationsChecked: 0,
+          postsChecked: 0,
+          notificationsCreated: 0,
+          error: getErrorMessage(error),
+        });
+      }
+    }
+
+    let avatarsBackfilled = 0;
+
+    try {
+      avatarsBackfilled = await backfillRedditNotificationAvatars(uid);
+    } catch (error) {
+      logger.error("Could not backfill Reddit notification avatars", {
+        uid,
+        error: getErrorMessage(error),
+      });
+    }
+
+    return {
+      success: true,
+      accountsProcessed: accountIds.length,
+      avatarsBackfilled,
+      notificationsCreated: summaries.reduce(
+        (total, summary) => total + readNumber(summary.notificationsCreated, 0),
+        0,
+      ),
+      summaries,
+    };
+  },
+);
 
 const refreshZernioRedditNotificationFallback = onSchedule(
   {
@@ -2181,6 +3024,24 @@ const refreshZernioRedditNotificationFallback = onSchedule(
           });
         }
       }
+
+      try {
+        const avatarsBackfilled = await backfillRedditNotificationAvatars(
+          user.uid,
+        );
+
+        if (avatarsBackfilled > 0) {
+          logger.info("Backfilled Reddit notification avatars", {
+            uid: user.uid,
+            avatarsBackfilled,
+          });
+        }
+      } catch (error) {
+        logger.error("Scheduled Reddit avatar backfill failed", {
+          uid: user.uid,
+          error: getErrorMessage(error),
+        });
+      }
     }
 
     logger.info("Zernio Reddit notification fallback completed", {
@@ -2195,5 +3056,6 @@ const refreshZernioRedditNotificationFallback = onSchedule(
 module.exports = {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
+  refreshMyZernioRedditNotifications,
   refreshZernioRedditNotificationFallback,
 };

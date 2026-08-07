@@ -167,10 +167,10 @@ const CREATE_SHORT_LINK_ENDPOINT =
 const BRANDFETCH_KEY =
   process.env.NEXT_PUBLIC_BRANDFETCH_KEY || "1idHhyM4UatCQKFblcg";
 
-const BANTICO_BRAND = "#4F3BF4";
-const BANTICO_BRAND_HOVER = "#4331D6";
-const BANTICO_BRAND_DISABLED = "#D8D3FF";
-const BANTICO_BRAND_SOFT = "#E7E4FF";
+const BANTICO_BRAND = "#7B20A2";
+const BANTICO_BRAND_HOVER = "#681A89";
+const BANTICO_BRAND_DISABLED = "#DCC7E5";
+const BANTICO_BRAND_SOFT = "#F1E7F5";
 
 const SOURCE_BRAND_DOMAINS: Record<string, string> = {
   email: "gmail.com",
@@ -1162,7 +1162,7 @@ function ModalInput(
   return (
     <input
       {...rest}
-      className={`h-10 w-full rounded-[16px] border border-zinc-200 bg-white px-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#4F3BF4] focus:ring-1 focus:ring-[#4F3BF4] ${className}`}
+      className={`h-10 w-full rounded-[16px] border border-zinc-200 bg-white px-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#7B20A2] focus:ring-1 focus:ring-[#7B20A2] ${className}`}
     />
   );
 }
@@ -1433,7 +1433,7 @@ function CheckIcon() {
       height="16"
       fill="none"
       viewBox="0 0 16 16"
-      className="size-4 text-[#4F3BF4]"
+      className="size-4 text-[#7B20A2]"
     >
       <path
         d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -1655,7 +1655,7 @@ function WebsiteDropdown({
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
-          className="h-10 w-full rounded-[16px] border border-zinc-200 bg-white pl-10 pr-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#4F3BF4] focus:ring-1 focus:ring-[#4F3BF4]"
+          className="h-10 w-full rounded-[16px] border border-zinc-200 bg-white pl-10 pr-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#7B20A2] focus:ring-1 focus:ring-[#7B20A2]"
         />
       </div>
 
@@ -3505,7 +3505,7 @@ export default function RelatedToModal({
                                       currentMetadataConfig?.placeholder
                                     }
                                     autoFocus
-                                    className="h-10 w-full rounded-[16px] border border-zinc-200 bg-white pl-10 pr-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#4F3BF4] focus:ring-1 focus:ring-[#4F3BF4]"
+                                    className="h-10 w-full rounded-[16px] border border-zinc-200 bg-white pl-10 pr-3.5 text-[14px] text-zinc-900 outline-none transition focus:border-[#7B20A2] focus:ring-1 focus:ring-[#7B20A2]"
                                   />
                                 </div>
 

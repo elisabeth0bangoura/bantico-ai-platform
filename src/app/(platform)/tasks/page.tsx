@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -2231,7 +2232,7 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
   };
 }
 
-export default function TasksPage() {
+function TasksPageContent() {
   const searchParams = useSearchParams();
   const pathname = usePathname();
   const [authenticatedUid, setAuthenticatedUid] = useState("");
@@ -2799,5 +2800,13 @@ export default function TasksPage() {
         ) : null}
       </AnimatePresence>
     </div>
+  );
+}
+
+export default function TasksPage() {
+  return (
+    <Suspense fallback={null}>
+      <TasksPageContent />
+    </Suspense>
   );
 }

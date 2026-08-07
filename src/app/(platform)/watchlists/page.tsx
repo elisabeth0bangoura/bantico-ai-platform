@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
@@ -1920,8 +1920,23 @@ function OpportunityHoverCard({
 // BANTICO DISPLAY PANEL: sorting + property/channel visibility
 export default function WatchlistsPage() {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const selectedPersonKey = searchParams.get("person")?.trim() || "";
+  const [selectedPersonKey, setSelectedPersonKey] = useState("");
+
+  useEffect(() => {
+    const syncSelectedPersonKey = () => {
+      const nextPersonKey =
+        new URLSearchParams(window.location.search).get("person")?.trim() || "";
+
+      setSelectedPersonKey(nextPersonKey);
+    };
+
+    syncSelectedPersonKey();
+    window.addEventListener("popstate", syncSelectedPersonKey);
+
+    return () => {
+      window.removeEventListener("popstate", syncSelectedPersonKey);
+    };
+  }, []);
 
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [trackedSearches, setTrackedSearches] = useState<TrackedSearch[]>([]);

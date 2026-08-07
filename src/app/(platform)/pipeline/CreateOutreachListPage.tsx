@@ -32,7 +32,7 @@ import {
   serverTimestamp,
   writeBatch,
 } from "firebase/firestore";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { auth, db } from "@/lib/firebaseClient";
@@ -879,7 +879,37 @@ export default function CreateOutreachListPage({
   onClose?: () => void;
 }) {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const [urlSearch, setUrlSearch] = useState("");
+
+  useEffect(() => {
+    const syncUrlSearch = () => {
+      const nextSearch = window.location.search;
+
+      setUrlSearch((currentSearch) =>
+        currentSearch === nextSearch ? currentSearch : nextSearch,
+      );
+    };
+
+    syncUrlSearch();
+    window.addEventListener("popstate", syncUrlSearch);
+
+    return () => {
+      window.removeEventListener("popstate", syncUrlSearch);
+    };
+  }, []);
+
+  useEffect(() => {
+    const nextSearch = window.location.search;
+
+    setUrlSearch((currentSearch) =>
+      currentSearch === nextSearch ? currentSearch : nextSearch,
+    );
+  });
+
+  const urlSearchParams = useMemo(
+    () => new URLSearchParams(urlSearch),
+    [urlSearch],
+  );
 
   const [currentUser, setCurrentUser] =
     useState<User | null>(null);
@@ -940,10 +970,10 @@ export default function CreateOutreachListPage({
   // The selected project is the active Bantico workspace in the current UI.
   // Keep several aliases so older sessions still resolve the same workspace.
   const workspaceId = cleanId(
-    searchParams.get("workspaceIdForReads") ||
-      searchParams.get("workspaceId") ||
-      searchParams.get("projectIdForReads") ||
-      searchParams.get("projectId") ||
+    urlSearchParams.get("workspaceIdForReads") ||
+      urlSearchParams.get("workspaceId") ||
+      urlSearchParams.get("projectIdForReads") ||
+      urlSearchParams.get("projectId") ||
       storedProjectId ||
       workspaceReadId,
   );

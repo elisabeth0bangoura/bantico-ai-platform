@@ -2,7 +2,7 @@
 
 import type { ComponentType, FormEvent } from "react";
 import { useEffect, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
@@ -3023,8 +3023,36 @@ function AttentionMiniCard({
 
 export default function DiscoverPage() {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const savedSearchIdFromUrl = searchParams.get("searchId")?.trim() || "";
+  const [savedSearchIdFromUrl, setSavedSearchIdFromUrl] = useState("");
+
+  useEffect(() => {
+    const syncSavedSearchIdFromUrl = () => {
+      const nextSearchId =
+        new URLSearchParams(window.location.search).get("searchId")?.trim() || "";
+
+      setSavedSearchIdFromUrl((currentSearchId) =>
+        currentSearchId === nextSearchId ? currentSearchId : nextSearchId,
+      );
+    };
+
+    syncSavedSearchIdFromUrl();
+    window.addEventListener("popstate", syncSavedSearchIdFromUrl);
+
+    return () => {
+      window.removeEventListener("popstate", syncSavedSearchIdFromUrl);
+    };
+  }, []);
+
+  // Keep ?searchId= in sync when App Router updates the URL while preserving
+  // this client component instance.
+  useEffect(() => {
+    const nextSearchId =
+      new URLSearchParams(window.location.search).get("searchId")?.trim() || "";
+
+    setSavedSearchIdFromUrl((currentSearchId) =>
+      currentSearchId === nextSearchId ? currentSearchId : nextSearchId,
+    );
+  });
 
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<string[]>([]);

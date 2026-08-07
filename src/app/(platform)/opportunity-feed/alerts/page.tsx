@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
@@ -14,6 +14,7 @@ import {
   setDoc,
   type DocumentData,
   type QueryDocumentSnapshot,
+  type Unsubscribe,
 } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
@@ -115,11 +116,24 @@ type StoredResult = {
 
 type Opportunity = {
   id: string;
+  relationshipId: string;
   personKey: string;
   redditUsername: string;
   displayName: string;
   avatarUrl?: string;
   profileUrl: string;
+  newActivityCount: number;
+  postsSinceAdded: number;
+  commentsSinceAdded: number;
+  latestActivity: string;
+  latestActivityUrl: string;
+  latestActivityType: "post" | "comment" | "activity";
+  lastActiveAt: number;
+  watchingSince: number;
+  addedFrom: string;
+  relationshipStage: string;
+  isRelationship: boolean;
+  activeSubreddits: string[];
   matchScore: number | null;
   intent: OpportunityIntent;
   reason: string;
@@ -146,27 +160,17 @@ type Opportunity = {
 
 type ColumnKey =
   | "person"
-  | "score"
-  | "intent"
-  | "reason"
-  | "evidence"
-  | "discovered"
-  | "source"
-  | "status"
-  | "evidenceCount"
-  | "trackedSearch"
-  | "subreddit"
+  | "newActivity"
+  | "postsSinceAdded"
+  | "commentsSinceAdded"
+  | "latestActivity"
+  | "lastActive"
+  | "watchingSince"
+  | "addedFrom"
+  | "relationship"
   | "reddit"
-  | "email"
-  | "website"
-  | "linkedin"
-  | "x"
-  | "instagram"
-  | "facebook"
-  | "tiktok"
-  | "youtube"
-  | "discord"
-  | "whatsapp";
+  | "trackedSearch"
+  | "subreddit";
 
 type SortDirection = "asc" | "desc";
 
@@ -212,155 +216,125 @@ type OpportunityHoverCardState = {
   left: number;
 } | null;
 
-const COLUMN_STORAGE_KEY = "bantico:opportunity-feed-column-widths:v2";
-const COLUMN_ORDER_STORAGE_KEY = "bantico:opportunity-feed-column-order:v2";
-const HIDDEN_COLUMNS_STORAGE_KEY = "bantico:opportunity-feed-hidden-columns:v2";
+type WatchlistActivityFilter = "New activity" | "Posts" | "Comments";
+
+type WatchlistBackendSyncResult = {
+  success: boolean;
+  watchlistId: string;
+  fetchedPosts: number;
+  newPosts: number;
+  postsSinceAdded: number;
+  commentsSinceAdded: number;
+  relevantMatchCount: number;
+  unseenActivityCount: number;
+};
+
+type WatchlistActivitySummary = {
+  newActivityCount: number;
+  postsSinceAdded: number;
+  commentsSinceAdded: number;
+  latestActivity: string;
+  latestActivityUrl: string;
+  latestActivityType: "post" | "comment" | "activity";
+  lastActiveAt: number;
+  activeSubreddits: string[];
+};
+
+const WATCHLIST_REFRESH_FUNCTION_NAME = "refreshRelationshipWatchlistUser";
+const WATCHLIST_REFRESH_REGION = "europe-west1";
+
+const COLUMN_STORAGE_KEY = "bantico:watchlists-column-widths:v1";
+const COLUMN_ORDER_STORAGE_KEY = "bantico:watchlists-column-order:v1";
+const HIDDEN_COLUMNS_STORAGE_KEY = "bantico:watchlists-hidden-columns:v2";
 
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   "person",
-  "score",
-  "intent",
-  "reason",
-  "evidence",
-  "discovered",
-  "source",
-  "status",
-  "evidenceCount",
+  "newActivity",
+  "postsSinceAdded",
+  "commentsSinceAdded",
+  "addedFrom",
+  "latestActivity",
+  "lastActive",
+  "watchingSince",
+  "relationship",
+  "reddit",
   "trackedSearch",
   "subreddit",
-  "reddit",
-  "email",
-  "website",
-  "linkedin",
-  "x",
-  "instagram",
-  "facebook",
-  "tiktok",
-  "youtube",
-  "discord",
-  "whatsapp",
 ];
 
 const DEFAULT_HIDDEN_COLUMNS: ColumnKey[] = [
-  "status",
-  "evidenceCount",
+  "relationship",
+  "reddit",
   "trackedSearch",
   "subreddit",
-  "reddit",
-  "email",
-  "website",
-  "linkedin",
-  "x",
-  "instagram",
-  "facebook",
-  "tiktok",
-  "youtube",
-  "discord",
-  "whatsapp",
 ];
 
 const OPPORTUNITY_PROPERTY_COLUMNS: ColumnKey[] = [
   "person",
-  "score",
-  "intent",
-  "reason",
-  "evidence",
-  "discovered",
-  "source",
-  "status",
-  "evidenceCount",
+  "newActivity",
+  "postsSinceAdded",
+  "commentsSinceAdded",
+  "latestActivity",
+  "lastActive",
+  "watchingSince",
+  "addedFrom",
+  "relationship",
   "trackedSearch",
   "subreddit",
 ];
 
-const CHANNEL_PROPERTY_COLUMNS: ColumnKey[] = [
-  "reddit",
-  "email",
-  "website",
-  "linkedin",
-  "x",
-  "instagram",
-  "facebook",
-  "tiktok",
-  "youtube",
-  "discord",
-  "whatsapp",
-];
+const CHANNEL_PROPERTY_COLUMNS: ColumnKey[] = ["reddit"];
 
 const COLUMN_LABELS: Record<ColumnKey, string> = {
   person: "Person",
-  score: "Match score",
-  intent: "Intent",
-  reason: "Why they match",
-  evidence: "Latest evidence",
-  discovered: "Discovered",
-  source: "Source",
-  status: "Status",
-  evidenceCount: "Evidence count",
+  newActivity: "New activity",
+  postsSinceAdded: "Posts since added",
+  commentsSinceAdded: "Comments since added",
+  latestActivity: "Latest activity",
+  lastActive: "Last active",
+  watchingSince: "Watching since",
+  addedFrom: "Source",
+  relationship: "Relationship",
+  reddit: "Reddit profile",
   trackedSearch: "Tracked search",
-  subreddit: "Subreddit",
-  reddit: "Reddit",
-  email: "Email",
-  website: "Website",
-  linkedin: "LinkedIn",
-  x: "X / Twitter",
-  instagram: "Instagram",
-  facebook: "Facebook",
-  tiktok: "TikTok",
-  youtube: "YouTube",
-  discord: "Discord",
-  whatsapp: "WhatsApp",
+  subreddit: "Subreddits active in",
 };
 
 const DEFAULT_COLUMN_WIDTHS: Record<ColumnKey, number> = {
   person: 250,
-  score: 150,
-  intent: 180,
-  reason: 360,
-  evidence: 330,
-  discovered: 180,
-  source: 170,
-  status: 150,
-  evidenceCount: 150,
-  trackedSearch: 240,
-  subreddit: 180,
+  newActivity: 145,
+  postsSinceAdded: 170,
+  commentsSinceAdded: 190,
+  latestActivity: 390,
+  lastActive: 145,
+  watchingSince: 165,
+  addedFrom: 250,
+  relationship: 170,
   reddit: 240,
-  email: 240,
-  website: 240,
-  linkedin: 240,
-  x: 220,
-  instagram: 220,
-  facebook: 220,
-  tiktok: 220,
-  youtube: 220,
-  discord: 220,
-  whatsapp: 220,
+  trackedSearch: 240,
+  subreddit: 230,
 };
 
 const MIN_COLUMN_WIDTHS: Record<ColumnKey, number> = {
   person: 190,
-  score: 120,
-  intent: 150,
-  reason: 220,
-  evidence: 220,
-  discovered: 150,
-  source: 140,
-  status: 120,
-  evidenceCount: 125,
-  trackedSearch: 170,
-  subreddit: 140,
+  newActivity: 120,
+  postsSinceAdded: 145,
+  commentsSinceAdded: 165,
+  latestActivity: 240,
+  lastActive: 120,
+  watchingSince: 140,
+  addedFrom: 190,
+  relationship: 145,
   reddit: 170,
-  email: 170,
-  website: 170,
-  linkedin: 170,
-  x: 160,
-  instagram: 160,
-  facebook: 160,
-  tiktok: 160,
-  youtube: 160,
-  discord: 160,
-  whatsapp: 160,
+  trackedSearch: 170,
+  subreddit: 170,
 };
+
+const WATCHLIST_ACTIVITY_FILTERS: WatchlistActivityFilter[] = [
+  "New activity",
+  "Posts",
+  "Comments",
+];
 
 const INTENTS: OpportunityIntent[] = [
   "High intent",
@@ -376,11 +350,25 @@ const INTENT_RANK: Record<OpportunityIntent, number> = {
   Unscored: 1,
 };
 
+const RELATIONSHIP_PILL_COLORS = {
+  purple: "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
+  indigo: "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
+  blue: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
+  green: "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
+  yellow: "border-[#ddd8bd] bg-[#f7f5ec] text-[#61592e]",
+  orange: "border-[#ead8c6] bg-[#fbf4ec] text-[#80511c]",
+  red: "border-[#e7cbc7] bg-[#fbf1ef] text-[#702617]",
+  neutral: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+} as const;
+
+const RELATIONSHIP_PILL_BASE_CLASS =
+  "inline-flex h-6 max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none";
+
 const INTENT_PILL_STYLES: Record<OpportunityIntent, string> = {
-  "High intent": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  "Problem aware": "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
-  Relevant: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  Unscored: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+  "High intent": RELATIONSHIP_PILL_COLORS.green,
+  "Problem aware": RELATIONSHIP_PILL_COLORS.red,
+  Relevant: RELATIONSHIP_PILL_COLORS.blue,
+  Unscored: RELATIONSHIP_PILL_COLORS.neutral,
 };
 
 function readString(value: unknown) {
@@ -410,7 +398,7 @@ function normalizeWebUrl(value: string) {
   return `https://${cleaned.replace(/^\/\//, "")}`;
 }
 
-function socialProfileUrl(column: ColumnKey, value: string) {
+function socialProfileUrl(column: string, value: string) {
   const cleaned = value.trim();
   if (!cleaned) return "";
   if (/^https?:\/\//i.test(cleaned)) return cleaned;
@@ -565,6 +553,73 @@ function getRedditFallbackAvatar(username: string) {
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
 }
 
+function getWatchlistRefreshUrl() {
+  const configuredUrl =
+    process.env.NEXT_PUBLIC_REFRESH_WATCHLIST_PERSON_URL?.trim() || "";
+
+  if (configuredUrl) return configuredUrl;
+
+  const projectId = auth.app.options.projectId;
+
+  return projectId
+    ? `https://${WATCHLIST_REFRESH_REGION}-${projectId}.cloudfunctions.net/${WATCHLIST_REFRESH_FUNCTION_NAME}`
+    : "";
+}
+
+async function refreshWatchlistFromBackend(
+  watchlistId: string,
+): Promise<WatchlistBackendSyncResult> {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You must be signed in to refresh the Watchlist.");
+  }
+
+  const refreshUrl = getWatchlistRefreshUrl();
+
+  if (!refreshUrl) {
+    throw new Error("The Watchlist refresh endpoint is not configured.");
+  }
+
+  const idToken = await currentUser.getIdToken();
+  const response = await fetch(refreshUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      data: { watchlistId },
+    }),
+  });
+  const rawBody = await response.text();
+
+  let body: {
+    result?: WatchlistBackendSyncResult;
+    error?: string | { message?: string };
+  } | null = null;
+
+  try {
+    body = rawBody ? JSON.parse(rawBody) : null;
+  } catch {
+    body = null;
+  }
+
+  if (!response.ok || !body?.result?.success) {
+    const errorMessage =
+      typeof body?.error === "string"
+        ? body.error
+        : body?.error?.message;
+
+    throw new Error(
+      errorMessage ||
+        `Watchlist refresh failed with HTTP ${response.status}.`,
+    );
+  }
+
+  return body.result;
+}
+
 function getOpportunityRelationshipDocumentId(opportunity: Opportunity) {
   const username = opportunity.redditUsername
     .replace(/^u\//i, "")
@@ -624,59 +679,23 @@ function buildOpportunityWatchlistData(
   opportunity: Opportunity,
   relationshipDocumentId: string,
   isNewWatchlistEntry: boolean,
-  originTrackedSearch: TrackedSearch | null,
 ) {
   const username = opportunity.redditUsername.replace(/^u\//i, "").trim();
   const displayName = opportunity.displayName || username;
-
-  // Save the exact Opportunity Feed list that was open when the user clicked
-  // “Add to watchlist”. The arrays remain for opportunities found by multiple
-  // tracked searches, while these origin fields preserve the single source.
-  const originTrackedSearchName =
-    originTrackedSearch?.name ||
-    opportunity.searchNames[0] ||
-    "Opportunity feed";
-  const originTrackedSearchDocumentId =
-    originTrackedSearch?.id || opportunity.searchIds[0] || "";
-  const originTrackedSearchId =
-    originTrackedSearch?.searchId ||
-    originTrackedSearchDocumentId ||
-    opportunity.searchIds[0] ||
-    "";
-  const originTrackedSearchQuery = originTrackedSearch?.query || "";
-  const originTrackedSearchUrl = originTrackedSearchId
-    ? `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
-        originTrackedSearchId,
-      )}`
-    : "/opportunity-feed/alerts";
 
   return {
     relationshipId: relationshipDocumentId,
     personKey: `reddit:${username.toLowerCase()}`,
     platform: "reddit",
     source: "opportunity_feed",
-    addedFrom: "opportunity_feed",
-    addedFromListName: originTrackedSearchName,
-    addedFromLabel: originTrackedSearchName,
-    originTrackedSearchName,
-    originTrackedSearchDocumentId,
-    originTrackedSearchId,
-    originTrackedSearchQuery,
-    originTrackedSearchUrl,
     redditUsername: username,
     displayName,
     profileUrl: opportunity.profileUrl,
     avatarUrl: opportunity.avatarUrl || getRedditFallbackAvatar(username),
     active: true,
+    status: "active",
     reason: opportunity.reason,
     evidenceUrl: opportunity.latestEvidenceUrl,
-    sourceEvidenceTitle: opportunity.latestEvidence,
-    sourceEvidenceUrl: opportunity.latestEvidenceUrl,
-    sourceWhyTheyMatch: opportunity.reason,
-    sourceIntent: opportunity.intent,
-    sourceMatchScore: opportunity.matchScore,
-    sourceSubreddit: opportunity.subreddit,
-    sourceDiscoveredAtMs: opportunity.discoveredAt || null,
     trackedSearchIds: opportunity.searchIds,
     trackedSearchNames: opportunity.searchNames,
     updatedAt: serverTimestamp(),
@@ -684,9 +703,356 @@ function buildOpportunityWatchlistData(
       ? {
           createdAt: serverTimestamp(),
           watchingSince: serverTimestamp(),
-          addedToWatchlistAt: serverTimestamp(),
+          postsSinceAdded: 0,
+          commentsSinceAdded: 0,
+          unseenActivityCount: 0,
+          newActivityCount: 0,
+          relevantMatchCount: 0,
+          latestActivity: "",
+          lastSyncStatus: "pending",
         }
       : {}),
+  };
+}
+
+function readFirstNumber(data: DocumentData, keys: string[]) {
+  for (const key of keys) {
+    const value = key.split(".").reduce<unknown>((current, segment) => {
+      if (!current || typeof current !== "object") return undefined;
+      return (current as Record<string, unknown>)[segment];
+    }, data);
+    const normalized = readNumber(value);
+    if (normalized !== null) return normalized;
+  }
+
+  return 0;
+}
+
+function readFirstMillis(data: DocumentData, keys: string[]) {
+  for (const key of keys) {
+    const value = key.split(".").reduce<unknown>((current, segment) => {
+      if (!current || typeof current !== "object") return undefined;
+      return (current as Record<string, unknown>)[segment];
+    }, data);
+    const normalized = toMillis(value);
+    if (normalized) return normalized;
+  }
+
+  return 0;
+}
+
+function readStringArray(data: DocumentData, keys: string[]) {
+  for (const key of keys) {
+    const value = key.split(".").reduce<unknown>((current, segment) => {
+      if (!current || typeof current !== "object") return undefined;
+      return (current as Record<string, unknown>)[segment];
+    }, data);
+
+    if (Array.isArray(value)) {
+      const normalized = value
+        .map((item) => String(item ?? "").trim())
+        .filter(Boolean);
+      if (normalized.length) return Array.from(new Set(normalized));
+    }
+
+    if (typeof value === "string" && value.trim()) {
+      return Array.from(
+        new Set(
+          value
+            .split(",")
+            .map((item) => item.trim())
+            .filter(Boolean),
+        ),
+      );
+    }
+  }
+
+  return [];
+}
+
+function watchlistSourceLabel(value: string) {
+  const normalized = value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  if (normalized === "opportunity_feed" || normalized === "opportunity") {
+    return "Opportunity feed";
+  }
+  if (normalized === "relationships" || normalized === "relationship") {
+    return "All relationships";
+  }
+  if (normalized === "discover") return "Discover";
+  if (normalized === "chat" || normalized === "chats") return "Chat";
+  return value.trim() || "Watchlist";
+}
+
+function summarizeWatchlistActivities(
+  documents: QueryDocumentSnapshot<DocumentData>[],
+): WatchlistActivitySummary {
+  const activities = documents
+    .map((snapshot) => {
+      const data = snapshot.data();
+      const rawType = (
+        readFirstString(data, ["type", "kind", "activityType"]) ||
+        (snapshot.id.startsWith("t1_") ? "comment" : "post")
+      ).toLowerCase();
+      const type: "post" | "comment" | "activity" =
+        rawType === "comment"
+          ? "comment"
+          : rawType === "post"
+            ? "post"
+            : "activity";
+      const createdAt =
+        readFirstMillis(data, [
+          "createdAt",
+          "createdAtMs",
+          "createdUtc",
+          "redditCreatedAt",
+          "fetchedAt",
+        ]) || 0;
+      const title = readFirstString(data, [
+        "title",
+        "postTitle",
+        "activityTitle",
+      ]);
+      const body = readFirstString(data, [
+        "body",
+        "selftext",
+        "text",
+        "content",
+      ]);
+      const url = readFirstString(data, [
+        "url",
+        "permalink",
+        "redditUrl",
+        "externalUrl",
+      ]);
+      const subreddit = readFirstString(data, ["subreddit"]).replace(/^r\//i, "");
+
+      return {
+        id: snapshot.id,
+        type,
+        createdAt,
+        title: title || body || (type === "comment" ? "Reddit comment" : "Reddit post"),
+        url:
+          url && !/^https?:\/\//i.test(url)
+            ? `https://www.reddit.com${url.startsWith("/") ? url : `/${url}`}`
+            : url,
+        subreddit,
+        unseen:
+          data.viewed !== true &&
+          data.read !== true &&
+          data.dismissed !== true,
+      };
+    })
+    .sort((first, second) => second.createdAt - first.createdAt);
+
+  const latest = activities[0] || null;
+  const activeSubreddits = Array.from(
+    new Set(activities.map((activity) => activity.subreddit).filter(Boolean)),
+  );
+
+  // The activity subcollection is the live source of truth. Counting the
+  // captured activity documents prevents the table from staying at 0 while
+  // the detail page already shows the imported Reddit history.
+  return {
+    newActivityCount: activities.filter((activity) => activity.unseen).length,
+    postsSinceAdded: activities.filter((activity) => activity.type === "post").length,
+    commentsSinceAdded: activities.filter(
+      (activity) => activity.type === "comment",
+    ).length,
+    latestActivity: latest?.title || "",
+    latestActivityUrl: latest?.url || "",
+    latestActivityType: latest?.type || "activity",
+    lastActiveAt: latest?.createdAt || 0,
+    activeSubreddits,
+  };
+}
+
+function mapWatchlistDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): Opportunity {
+  const data = snapshot.data();
+  const redditUsername = readFirstString(data, [
+    "redditUsername",
+    "username",
+    "authorUsername",
+  ]).replace(/^u\//i, "");
+  const displayName =
+    readFirstString(data, ["displayName", "personName", "name"]) ||
+    redditUsername ||
+    "Reddit user";
+  const relationshipId =
+    readFirstString(data, ["relationshipId", "personId"]) || snapshot.id;
+  const profileUrl =
+    readFirstString(data, ["profileUrl", "redditProfileUrl"]) ||
+    (redditUsername
+      ? `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`
+      : "https://www.reddit.com");
+  const postsSinceAdded = readFirstNumber(data, [
+    "postsSinceAdded",
+    "activityStats.postsSinceAdded",
+    "totalPostsCaptured",
+    "postCount",
+    "newPostsCount",
+  ]);
+  const commentsSinceAdded = readFirstNumber(data, [
+    "commentsSinceAdded",
+    "activityStats.commentsSinceAdded",
+    "totalCommentsCaptured",
+    "commentActivityCount",
+    "newCommentsCount",
+  ]);
+  const newActivityCount = readFirstNumber(data, [
+    "unseenActivityCount",
+    "newActivityCount",
+    "unreadActivityCount",
+    "unreadCount",
+    "activityStats.unreadCount",
+  ]);
+  const latestActivity = readFirstString(data, [
+    "latestActivity",
+    "latestActivity.title",
+    "latestActivity.text",
+    "latestActivity.body",
+    "latestActivityTitle",
+    "latestActivityText",
+    "latestPostTitle",
+    "latestCommentText",
+    "latestEvidence",
+  ]);
+  const latestActivityId = readFirstString(data, ["latestActivityId"]);
+  const storedLatestActivityUrl = readFirstString(data, [
+    "latestActivityUrl",
+    "latestActivity.url",
+    "latestActivity.redditUrl",
+    "latestPostUrl",
+    "latestCommentUrl",
+    "evidenceUrl",
+  ]);
+  const latestActivityUrl =
+    storedLatestActivityUrl ||
+    (latestActivityId.startsWith("t3_")
+      ? `https://www.reddit.com/comments/${encodeURIComponent(
+          latestActivityId.replace(/^t3_/, ""),
+        )}`
+      : "");
+  const latestTypeValue = readFirstString(data, [
+    "latestActivity.type",
+    "latestActivityType",
+  ]).toLowerCase();
+  const latestActivityType =
+    latestTypeValue === "post" || latestActivityId.startsWith("t3_")
+      ? "post"
+      : latestTypeValue === "comment" || latestActivityId.startsWith("t1_")
+        ? "comment"
+        : "activity";
+  const lastActiveAt = readFirstMillis(data, [
+    "latestActivityAt",
+    "lastActivityAt",
+    "lastActiveAt",
+    "latestActivity.createdAt",
+    "latestActivity.redditCreatedAt",
+    "updatedAt",
+  ]);
+  const watchingSince = readFirstMillis(data, [
+    "watchingSince",
+    "createdAt",
+    "addedAt",
+  ]);
+  const source = readFirstString(data, ["addedFrom", "source", "origin"]);
+  const searchNames = readStringArray(data, [
+    "trackedSearchNames",
+    "searchNames",
+  ]);
+  const searchIds = readStringArray(data, [
+    "trackedSearchIds",
+    "searchIds",
+  ]);
+  const exactSourceName =
+    readFirstString(data, [
+      "originTrackedSearchName",
+      "addedFromListName",
+      "sourceContext.trackedSearchName",
+      "sourceContext.listName",
+      "trackedSearchName",
+    ]) ||
+    searchNames[0] ||
+    watchlistSourceLabel(source);
+  const originSearchId =
+    readFirstString(data, [
+      "originTrackedSearchDocumentId",
+      "originTrackedSearchId",
+      "sourceContext.trackedSearchDocumentId",
+      "sourceContext.trackedSearchId",
+    ]) || searchIds[0] || "";
+  const activeSubreddits = readStringArray(data, [
+    "activeSubreddits",
+    "subreddits",
+    "activityStats.subreddits",
+  ]).map((item) => item.replace(/^r\//i, ""));
+  const subreddit =
+    activeSubreddits[0] ||
+    readFirstString(data, ["subreddit", "latestActivity.subreddit"]).replace(
+      /^r\//i,
+      "",
+    );
+
+  return {
+    id: snapshot.id,
+    relationshipId,
+    personKey:
+      readFirstString(data, ["personKey"]) ||
+      (redditUsername
+        ? `reddit:${redditUsername.toLowerCase()}`
+        : snapshot.id),
+    redditUsername: redditUsername || displayName,
+    displayName,
+    avatarUrl:
+      normalizeAvatarUrl(
+        readFirstString(data, ["avatarUrl", "authorAvatarUrl", "profileImage"]),
+      ) || getRedditFallbackAvatar(redditUsername || displayName),
+    profileUrl,
+    newActivityCount,
+    postsSinceAdded,
+    commentsSinceAdded,
+    latestActivity,
+    latestActivityUrl,
+    latestActivityType,
+    lastActiveAt,
+    watchingSince,
+    addedFrom: exactSourceName,
+    relationshipStage: readFirstString(data, [
+      "relationshipStage",
+      "stage",
+    ]),
+    isRelationship: data.isRelationship === true,
+    activeSubreddits: subreddit
+      ? Array.from(new Set([...activeSubreddits, subreddit]))
+      : activeSubreddits,
+    matchScore: null,
+    intent: "Unscored",
+    reason: readFirstString(data, ["reason"]),
+    latestEvidence: latestActivity,
+    latestEvidenceUrl: latestActivityUrl,
+    evidenceCount: postsSinceAdded + commentsSinceAdded,
+    discoveredAt: watchingSince,
+    source: exactSourceName,
+    subreddit,
+    status: "New",
+    searchIds: originSearchId
+      ? Array.from(new Set([originSearchId, ...searchIds]))
+      : searchIds,
+    searchNames: exactSourceName
+      ? Array.from(new Set([exactSourceName, ...searchNames]))
+      : searchNames,
+    email: "",
+    websiteUrl: "",
+    linkedInUrl: "",
+    xUrl: "",
+    instagramUrl: "",
+    facebookUrl: "",
+    tiktokUrl: "",
+    youtubeUrl: "",
+    discordUrl: "",
+    whatsappUrl: "",
   };
 }
 
@@ -939,12 +1305,27 @@ function groupResultsByPerson(results: StoredResult[]): Opportunity[] {
 
     return {
       id: personKey,
+      relationshipId: getOpportunityRelationshipDocumentId({
+        redditUsername: latest.redditUsername,
+      } as Opportunity),
       personKey,
       redditUsername: latest.redditUsername,
       displayName: latest.displayName,
       avatarUrl:
         personResults.find((result) => result.avatarUrl)?.avatarUrl || undefined,
       profileUrl: latest.profileUrl,
+      newActivityCount: 0,
+      postsSinceAdded: 0,
+      commentsSinceAdded: 0,
+      latestActivity: getEvidenceLabel(latest),
+      latestActivityUrl: latest.postUrl,
+      latestActivityType: "activity",
+      lastActiveAt: latest.discoveredAt,
+      watchingSince: latest.discoveredAt,
+      addedFrom: searchNames[0] || "Opportunity feed",
+      relationshipStage: "",
+      isRelationship: false,
+      activeSubreddits: latest.subreddit ? [latest.subreddit] : [],
       matchScore,
       intent: strongestIntent || "Unscored",
       reason:
@@ -1079,56 +1460,31 @@ function compareOpportunities(
       first.displayName || first.redditUsername,
       second.displayName || second.redditUsername,
     );
-  } else if (column === "score") {
-    if (first.matchScore === null && second.matchScore === null) {
-      comparison = 0;
-    } else if (first.matchScore === null) {
-      comparison = 1;
-    } else if (second.matchScore === null) {
-      comparison = -1;
-    } else {
-      comparison = first.matchScore - second.matchScore;
-    }
-  } else if (column === "intent") {
-    comparison = INTENT_RANK[first.intent] - INTENT_RANK[second.intent];
-  } else if (column === "reason") {
-    comparison = compareText(first.reason, second.reason);
-  } else if (column === "evidence") {
-    comparison = compareText(first.latestEvidence, second.latestEvidence);
-  } else if (column === "discovered") {
-    comparison = first.discoveredAt - second.discoveredAt;
-  } else if (column === "source") {
-    comparison = compareText(first.source, second.source);
-  } else if (column === "status") {
-    comparison = compareText(first.status, second.status);
-  } else if (column === "evidenceCount") {
-    comparison = first.evidenceCount - second.evidenceCount;
+  } else if (column === "newActivity") {
+    comparison = first.newActivityCount - second.newActivityCount;
+  } else if (column === "postsSinceAdded") {
+    comparison = first.postsSinceAdded - second.postsSinceAdded;
+  } else if (column === "commentsSinceAdded") {
+    comparison = first.commentsSinceAdded - second.commentsSinceAdded;
+  } else if (column === "latestActivity") {
+    comparison = compareText(first.latestActivity, second.latestActivity);
+  } else if (column === "lastActive") {
+    comparison = first.lastActiveAt - second.lastActiveAt;
+  } else if (column === "watchingSince") {
+    comparison = first.watchingSince - second.watchingSince;
+  } else if (column === "addedFrom") {
+    comparison = compareText(first.addedFrom, second.addedFrom);
+  } else if (column === "relationship") {
+    comparison = Number(first.isRelationship) - Number(second.isRelationship);
   } else if (column === "trackedSearch") {
     comparison = compareText(first.searchNames.join(" "), second.searchNames.join(" "));
   } else if (column === "subreddit") {
-    comparison = compareText(first.subreddit, second.subreddit);
-  } else if (column === "reddit") {
-    comparison = compareText(first.redditUsername, second.redditUsername);
-  } else if (column === "email") {
-    comparison = compareText(first.email, second.email);
-  } else if (column === "website") {
-    comparison = compareText(first.websiteUrl, second.websiteUrl);
-  } else if (column === "linkedin") {
-    comparison = compareText(first.linkedInUrl, second.linkedInUrl);
-  } else if (column === "x") {
-    comparison = compareText(first.xUrl, second.xUrl);
-  } else if (column === "instagram") {
-    comparison = compareText(first.instagramUrl, second.instagramUrl);
-  } else if (column === "facebook") {
-    comparison = compareText(first.facebookUrl, second.facebookUrl);
-  } else if (column === "tiktok") {
-    comparison = compareText(first.tiktokUrl, second.tiktokUrl);
-  } else if (column === "youtube") {
-    comparison = compareText(first.youtubeUrl, second.youtubeUrl);
-  } else if (column === "discord") {
-    comparison = compareText(first.discordUrl, second.discordUrl);
+    comparison = compareText(
+      first.activeSubreddits.join(" "),
+      second.activeSubreddits.join(" "),
+    );
   } else {
-    comparison = compareText(first.whatsappUrl, second.whatsappUrl);
+    comparison = compareText(first.redditUsername, second.redditUsername);
   }
 
   if (comparison === 0) {
@@ -1359,12 +1715,13 @@ function IntentPill({ intent }: { intent: OpportunityIntent }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-md border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        RELATIONSHIP_PILL_BASE_CLASS,
         INTENT_PILL_STYLES[intent],
       ].join(" ")}
+      style={{ borderRadius: 6 }}
       title={intent}
     >
-      <span className="min-w-0 truncate leading-5">{intent}</span>
+      <span className="whitespace-nowrap leading-5">{intent}</span>
     </span>
   );
 }
@@ -1513,8 +1870,8 @@ function OpportunityHoverCard({
             className={[
               "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
               relationshipAdded
-                ? "border-[#cfe3d2] bg-[#fff] text-[#44464a]"
-                : "border-[#dfe0e3] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
+                ? "border-[#ececef] bg-[#fff] text-[#44464a]"
+                : "border-[#ececef] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
             ].join(" ")}
             style={{ borderRadius: 8 }}
           >
@@ -1540,8 +1897,8 @@ function OpportunityHoverCard({
             className={[
               "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] disabled:cursor-default disabled:opacity-75",
               watching
-                ? "border-[#ddd8fa] bg-[#fff] text-[#44464a]"
-                : "border-[#dfe0e3] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
+                ? "border-[#ececef] bg-[#fff] text-[#44464a]"
+                : "border-[#ececef] bg-[#fff] text-[#44464a] hover:bg-[#f6f6f6]",
             ].join(" ")}
             style={{ borderRadius: 8 }}
           >
@@ -1561,11 +1918,25 @@ function OpportunityHoverCard({
 }
 
 // BANTICO DISPLAY PANEL: sorting + property/channel visibility
-export default function OpportunityFeedPage() {
+export default function WatchlistsPage() {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const selectedSearchId = searchParams.get("trackedSearchId")?.trim() || "";
-  const selectedPersonKey = searchParams.get("person")?.trim() || "";
+  const [selectedPersonKey, setSelectedPersonKey] = useState("");
+
+  useEffect(() => {
+    const syncSelectedPersonKey = () => {
+      const nextPersonKey =
+        new URLSearchParams(window.location.search).get("person")?.trim() || "";
+
+      setSelectedPersonKey(nextPersonKey);
+    };
+
+    syncSelectedPersonKey();
+    window.addEventListener("popstate", syncSelectedPersonKey);
+
+    return () => {
+      window.removeEventListener("popstate", syncSelectedPersonKey);
+    };
+  }, []);
 
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [trackedSearches, setTrackedSearches] = useState<TrackedSearch[]>([]);
@@ -1573,7 +1944,7 @@ export default function OpportunityFeedPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [intentFilters, setIntentFilters] = useState<OpportunityIntent[]>([]);
+  const [activityFilters, setActivityFilters] = useState<WatchlistActivityFilter[]>([]);
   const [searchText, setSearchText] = useState("");
   const [showSearchInput, setShowSearchInput] = useState(false);
   const [openMenu, setOpenMenu] = useState<"view" | "filter" | "export" | null>(
@@ -1607,6 +1978,10 @@ export default function OpportunityFeedPage() {
   const [watchedRelationshipIds, setWatchedRelationshipIds] = useState<Set<string>>(
     new Set(),
   );
+  const [watchlistEntries, setWatchlistEntries] = useState<Opportunity[]>([]);
+  const [activitySummaries, setActivitySummaries] = useState<
+    Record<string, WatchlistActivitySummary>
+  >({});
   const [savingRelationshipIds, setSavingRelationshipIds] = useState<Set<string>>(
     new Set(),
   );
@@ -1642,6 +2017,9 @@ export default function OpportunityFeedPage() {
   } | null>(null);
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backendRefreshAttemptedIdsRef = useRef<Set<string>>(new Set());
+  const backendRefreshInFlightIdsRef = useRef<Set<string>>(new Set());
+  const activityUnsubscribersRef = useRef<Map<string, Unsubscribe>>(new Map());
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
@@ -1655,6 +2033,7 @@ export default function OpportunityFeedPage() {
       if (!user) {
         setTrackedSearches([]);
         setStoredResults([]);
+        setWatchlistEntries([]);
         setIsLoading(false);
       }
     });
@@ -1693,122 +2072,22 @@ export default function OpportunityFeedPage() {
     );
   }, [columnOrder, hiddenColumns]);
 
-  useEffect(() => {
-    if (!currentUserId) return;
-
-    const trackedSearchesReference = collection(
-      db,
-      "users",
-      currentUserId,
-      "trackedSearches",
-    );
-
-    return onSnapshot(
-      trackedSearchesReference,
-      (snapshot) => {
-        const nextSearches = snapshot.docs
-          .map(mapTrackedSearchDocument)
-          .filter((trackedSearch) => {
-            const status = trackedSearch.status.toLowerCase();
-            return status !== "deleted" && status !== "archived";
-          })
-          .sort((first, second) => first.name.localeCompare(second.name));
-
-        setTrackedSearches(nextSearches);
-      },
-      (error) => {
-        console.error("Tracked searches could not be loaded", error);
-        setLoadError("Tracked searches could not be loaded from Firebase.");
-        setIsLoading(false);
-      },
-    );
-  }, [currentUserId]);
-
-  const trackedSearchKey = useMemo(
-    () => trackedSearches.map((trackedSearch) => trackedSearch.id).join("|"),
-    [trackedSearches],
-  );
 
   useEffect(() => {
-    if (!currentUserId) return;
+    backendRefreshAttemptedIdsRef.current = new Set();
+    backendRefreshInFlightIdsRef.current = new Set();
 
-    setLoadError(null);
-    setIsLoading(true);
-
-    const visibleSearches = selectedSearchId
-      ? trackedSearches.filter(
-          (trackedSearch) =>
-            trackedSearch.id === selectedSearchId ||
-            trackedSearch.searchId === selectedSearchId,
-        )
-      : trackedSearches;
-
-    if (selectedSearchId && visibleSearches.length === 0) {
-      setStoredResults([]);
-      setIsLoading(false);
-      return;
+    for (const unsubscribe of activityUnsubscribersRef.current.values()) {
+      unsubscribe();
     }
+    activityUnsubscribersRef.current.clear();
+    setActivitySummaries({});
 
-    if (visibleSearches.length === 0) {
-      setStoredResults([]);
-      setIsLoading(false);
-      return;
-    }
-
-    const buckets = new Map<string, StoredResult[]>();
-    const loadedSearches = new Set<string>();
-
-    const publish = () => {
-      setStoredResults(Array.from(buckets.values()).flat());
-      if (loadedSearches.size === visibleSearches.length) {
-        setIsLoading(false);
-      }
-    };
-
-    const unsubscribers = visibleSearches.map((trackedSearch) => {
-      const resultsReference = collection(
-        db,
-        "users",
-        currentUserId,
-        "trackedSearches",
-        trackedSearch.id,
-        "results",
-      );
-
-      return onSnapshot(
-        resultsReference,
-        (snapshot) => {
-          buckets.set(
-            trackedSearch.id,
-            snapshot.docs.map((resultDocument) =>
-              mapResultDocument(resultDocument, trackedSearch),
-            ),
-          );
-          loadedSearches.add(trackedSearch.id);
-          publish();
-        },
-        (error) => {
-          console.error(
-            `Results could not be loaded for ${trackedSearch.name}`,
-            error,
-          );
-          buckets.set(trackedSearch.id, []);
-          loadedSearches.add(trackedSearch.id);
-          setLoadError("Some opportunity results could not be loaded.");
-          publish();
-        },
-      );
-    });
-
-    return () => {
-      unsubscribers.forEach((unsubscribe) => unsubscribe());
-    };
-  }, [currentUserId, selectedSearchId, trackedSearchKey]);
-
-  useEffect(() => {
     if (!currentUserId) {
       setSavedRelationshipIds(new Set());
       setWatchedRelationshipIds(new Set());
+      setWatchlistEntries([]);
+      setIsLoading(false);
       return;
     }
 
@@ -1838,18 +2117,181 @@ export default function OpportunityFeedPage() {
     const unsubscribeWatchlist = onSnapshot(
       watchlistReference,
       (snapshot) => {
-        setWatchedRelationshipIds(new Set(snapshot.docs.map((item) => item.id)));
+        const activeEntries = snapshot.docs
+          .filter((item) => {
+            const data = item.data();
+            const status = readString(data.status).toLowerCase();
+
+            return (
+              data.active !== false &&
+              status !== "paused" &&
+              status !== "removed" &&
+              status !== "deleted"
+            );
+          })
+          .map(mapWatchlistDocument);
+
+        const activeIds = new Set(activeEntries.map((entry) => entry.id));
+
+        for (const [watchlistId, unsubscribe] of activityUnsubscribersRef.current) {
+          if (activeIds.has(watchlistId)) continue;
+          unsubscribe();
+          activityUnsubscribersRef.current.delete(watchlistId);
+          setActivitySummaries((current) => {
+            const next = { ...current };
+            delete next[watchlistId];
+            return next;
+          });
+        }
+
+        for (const entry of activeEntries) {
+          if (activityUnsubscribersRef.current.has(entry.id)) continue;
+
+          const activitiesReference = collection(
+            db,
+            "users",
+            currentUserId,
+            "relationshipWatchlist",
+            entry.id,
+            "activities",
+          );
+
+          const unsubscribeActivities = onSnapshot(
+            activitiesReference,
+            (activitySnapshot) => {
+              const summary = summarizeWatchlistActivities(
+                activitySnapshot.docs,
+              );
+
+              setActivitySummaries((current) => ({
+                ...current,
+                [entry.id]: summary,
+              }));
+            },
+            (error) => {
+              console.error(
+                `Watchlist activity could not be loaded for ${entry.id}`,
+                error,
+              );
+            },
+          );
+
+          activityUnsubscribersRef.current.set(
+            entry.id,
+            unsubscribeActivities,
+          );
+        }
+
+        setWatchedRelationshipIds(
+          new Set(
+            activeEntries.map((item) => item.relationshipId || item.id),
+          ),
+        );
+        setWatchlistEntries(activeEntries);
+        setLoadError(null);
+        setIsLoading(false);
+
+        const watchlistIdsToRefresh = activeEntries
+          .map((entry) => entry.id)
+          .filter(
+            (watchlistId) =>
+              !backendRefreshAttemptedIdsRef.current.has(watchlistId) &&
+              !backendRefreshInFlightIdsRef.current.has(watchlistId),
+          );
+
+        for (const watchlistId of watchlistIdsToRefresh) {
+          backendRefreshAttemptedIdsRef.current.add(watchlistId);
+          backendRefreshInFlightIdsRef.current.add(watchlistId);
+
+          void refreshWatchlistFromBackend(watchlistId)
+            .then((result) => {
+              setWatchlistEntries((currentEntries) =>
+                currentEntries.map((entry) =>
+                  entry.id === watchlistId
+                    ? {
+                        ...entry,
+                        newActivityCount: Math.max(
+                          entry.newActivityCount,
+                          Math.max(0, Number(result.unseenActivityCount) || 0),
+                        ),
+                        postsSinceAdded: Math.max(
+                          entry.postsSinceAdded,
+                          Math.max(0, Number(result.postsSinceAdded) || 0),
+                        ),
+                        commentsSinceAdded: Math.max(
+                          entry.commentsSinceAdded,
+                          Math.max(0, Number(result.commentsSinceAdded) || 0),
+                        ),
+                      }
+                    : entry,
+                ),
+              );
+            })
+            .catch((error) => {
+              console.error(
+                `Watchlist backend refresh failed for ${watchlistId}`,
+                error,
+              );
+            })
+            .finally(() => {
+              backendRefreshInFlightIdsRef.current.delete(watchlistId);
+            });
+        }
       },
       (error) => {
         console.error("Watchlist could not be loaded", error);
+        setWatchlistEntries([]);
+        setLoadError("Watchlist could not be loaded from Firebase.");
+        setIsLoading(false);
       },
     );
 
     return () => {
       unsubscribeRelationships();
       unsubscribeWatchlist();
+
+      for (const unsubscribe of activityUnsubscribersRef.current.values()) {
+        unsubscribe();
+      }
+      activityUnsubscribersRef.current.clear();
     };
   }, [currentUserId]);
+
+  const watchlistRefreshKey = useMemo(
+    () => watchlistEntries.map((entry) => entry.id).sort().join("|"),
+    [watchlistEntries],
+  );
+
+  useEffect(() => {
+    if (!currentUserId || !watchlistRefreshKey) return;
+
+    const refreshVisibleWatchlists = () => {
+      const watchlistIds = watchlistRefreshKey.split("|").filter(Boolean);
+
+      for (const watchlistId of watchlistIds) {
+        if (backendRefreshInFlightIdsRef.current.has(watchlistId)) continue;
+
+        backendRefreshInFlightIdsRef.current.add(watchlistId);
+        void refreshWatchlistFromBackend(watchlistId)
+          .catch((error) => {
+            console.error(
+              `Scheduled Watchlist refresh failed for ${watchlistId}`,
+              error,
+            );
+          })
+          .finally(() => {
+            backendRefreshInFlightIdsRef.current.delete(watchlistId);
+          });
+      }
+    };
+
+    const intervalId = window.setInterval(
+      refreshVisibleWatchlists,
+      2 * 60 * 1000,
+    );
+
+    return () => window.clearInterval(intervalId);
+  }, [currentUserId, watchlistRefreshKey]);
 
   useEffect(() => {
     return () => {
@@ -1878,47 +2320,96 @@ export default function OpportunityFeedPage() {
     return () => window.clearTimeout(timeout);
   }, [actionNotice]);
 
-  const selectedTrackedSearch = useMemo(() => {
-    if (!selectedSearchId) return null;
-
-    return (
-      trackedSearches.find(
-        (trackedSearch) =>
-          trackedSearch.id === selectedSearchId ||
-          trackedSearch.searchId === selectedSearchId,
-      ) || null
-    );
-  }, [selectedSearchId, trackedSearches]);
-
-  const opportunities = useMemo(
-    () => groupResultsByPerson(storedResults),
-    [storedResults],
-  );
-
   const rows = useMemo(() => {
     const normalizedSearch = searchText.trim().toLowerCase();
 
-    const filteredRows = opportunities.filter((opportunity) => {
-      if (
-        intentFilters.length > 0 &&
-        !intentFilters.includes(opportunity.intent)
-      ) {
-        return false;
-      }
+    const filteredRows = watchlistEntries
+      .map((entry) => {
+        const activitySummary = activitySummaries[entry.id];
 
-      if (!normalizedSearch) return true;
+        return {
+          ...entry,
+          ...(activitySummary
+            ? {
+                newActivityCount: Math.max(
+                  entry.newActivityCount,
+                  activitySummary.newActivityCount,
+                ),
+                postsSinceAdded: Math.max(
+                  entry.postsSinceAdded,
+                  activitySummary.postsSinceAdded,
+                ),
+                commentsSinceAdded: Math.max(
+                  entry.commentsSinceAdded,
+                  activitySummary.commentsSinceAdded,
+                ),
+                latestActivity:
+                  activitySummary.latestActivity || entry.latestActivity,
+                latestActivityUrl:
+                  activitySummary.latestActivityUrl || entry.latestActivityUrl,
+                latestActivityType:
+                  activitySummary.latestActivityType ||
+                  entry.latestActivityType,
+                lastActiveAt: Math.max(
+                  entry.lastActiveAt,
+                  activitySummary.lastActiveAt,
+                ),
+                activeSubreddits: Array.from(
+                  new Set([
+                    ...entry.activeSubreddits,
+                    ...activitySummary.activeSubreddits,
+                  ]),
+                ),
+                evidenceCount:
+                  Math.max(
+                    entry.postsSinceAdded,
+                    activitySummary.postsSinceAdded,
+                  ) +
+                  Math.max(
+                    entry.commentsSinceAdded,
+                    activitySummary.commentsSinceAdded,
+                  ),
+              }
+            : {}),
+          isRelationship:
+            entry.isRelationship ||
+            savedRelationshipIds.has(entry.relationshipId),
+        };
+      })
+      .filter((entry) => {
+        if (
+          activityFilters.includes("New activity") &&
+          entry.newActivityCount === 0
+        ) {
+          return false;
+        }
+        if (
+          activityFilters.includes("Posts") &&
+          entry.postsSinceAdded === 0
+        ) {
+          return false;
+        }
+        if (
+          activityFilters.includes("Comments") &&
+          entry.commentsSinceAdded === 0
+        ) {
+          return false;
+        }
 
-      return [
-        opportunity.redditUsername,
-        opportunity.displayName,
-        opportunity.reason,
-        opportunity.latestEvidence,
-        opportunity.searchNames.join(" "),
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(normalizedSearch);
-    });
+        if (!normalizedSearch) return true;
+
+        return [
+          entry.redditUsername,
+          entry.displayName,
+          entry.latestActivity,
+          entry.addedFrom,
+          entry.searchNames.join(" "),
+          entry.activeSubreddits.join(" "),
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(normalizedSearch);
+      });
 
     if (sortState) {
       return [...filteredRows].sort((first, second) =>
@@ -1932,19 +2423,22 @@ export default function OpportunityFeedPage() {
     }
 
     return [...filteredRows].sort((first, second) => {
-      const scoreDifference =
-        (second.matchScore ?? -1) - (first.matchScore ?? -1);
+      const unreadDifference = second.newActivityCount - first.newActivityCount;
+      if (unreadDifference !== 0) return unreadDifference;
 
-      if (scoreDifference !== 0) return scoreDifference;
+      const activityDifference = second.lastActiveAt - first.lastActiveAt;
+      if (activityDifference !== 0) return activityDifference;
 
-      const intentDifference =
-        INTENT_RANK[second.intent] - INTENT_RANK[first.intent];
-
-      if (intentDifference !== 0) return intentDifference;
-
-      return second.discoveredAt - first.discoveredAt;
+      return second.watchingSince - first.watchingSince;
     });
-  }, [opportunities, intentFilters, searchText, sortState]);
+  }, [
+    activityFilters,
+    activitySummaries,
+    savedRelationshipIds,
+    searchText,
+    sortState,
+    watchlistEntries,
+  ]);
 
   const visibleColumnOrder = useMemo<ColumnKey[]>(() => {
     const visibleColumns: ColumnKey[] = columnOrder.filter(
@@ -1954,7 +2448,7 @@ export default function OpportunityFeedPage() {
     return visibleColumns.length > 0 ? visibleColumns : ["person"];
   }, [columnOrder, hiddenColumns]);
 
-  const pageTitle = selectedTrackedSearch?.name || "Opportunity feed";
+  const pageTitle = "Watchlists";
   const allVisibleSelected =
     rows.length > 0 && rows.every((opportunity) => selectedIds.has(opportunity.id));
   const someVisibleSelected =
@@ -1992,27 +2486,21 @@ export default function OpportunityFeedPage() {
     if (column === "person") {
       return opportunity.displayName || opportunity.redditUsername;
     }
-    if (column === "score") return opportunity.matchScore;
-    if (column === "intent") return opportunity.intent;
-    if (column === "reason") return opportunity.reason;
-    if (column === "evidence") return opportunity.latestEvidence;
-    if (column === "discovered") return opportunity.discoveredAt || null;
-    if (column === "source") return opportunity.source;
-    if (column === "status") return opportunity.status;
-    if (column === "evidenceCount") return opportunity.evidenceCount;
+    if (column === "newActivity") return opportunity.newActivityCount;
+    if (column === "postsSinceAdded") return opportunity.postsSinceAdded;
+    if (column === "commentsSinceAdded") return opportunity.commentsSinceAdded;
+    if (column === "latestActivity") return opportunity.latestActivity;
+    if (column === "lastActive") return opportunity.lastActiveAt || null;
+    if (column === "watchingSince") return opportunity.watchingSince || null;
+    if (column === "addedFrom") return opportunity.addedFrom;
+    if (column === "relationship") {
+      return opportunity.isRelationship
+        ? opportunity.relationshipStage || "Relationship"
+        : "Not added";
+    }
     if (column === "trackedSearch") return opportunity.searchNames;
-    if (column === "subreddit") return opportunity.subreddit;
-    if (column === "reddit") return opportunity.redditUsername;
-    if (column === "email") return opportunity.email;
-    if (column === "website") return opportunity.websiteUrl;
-    if (column === "linkedin") return opportunity.linkedInUrl;
-    if (column === "x") return opportunity.xUrl;
-    if (column === "instagram") return opportunity.instagramUrl;
-    if (column === "facebook") return opportunity.facebookUrl;
-    if (column === "tiktok") return opportunity.tiktokUrl;
-    if (column === "youtube") return opportunity.youtubeUrl;
-    if (column === "discord") return opportunity.discordUrl;
-    return opportunity.whatsappUrl;
+    if (column === "subreddit") return opportunity.activeSubreddits;
+    return opportunity.redditUsername;
   }
 
   function isCalculationValueEmpty(value: unknown) {
@@ -2236,84 +2724,38 @@ export default function OpportunityFeedPage() {
     preserveDate: boolean,
   ): string | number | Date {
     if (column === "person") return `u/${opportunity.redditUsername}`;
-    if (column === "score") return opportunity.matchScore ?? "";
-    if (column === "intent") return opportunity.intent;
-    if (column === "reason") return opportunity.reason;
-    if (column === "evidence") return opportunity.latestEvidence;
-    if (column === "discovered") {
-      if (!opportunity.discoveredAt) return "";
-      const discoveredDate = new Date(opportunity.discoveredAt);
-      return preserveDate ? discoveredDate : discoveredDate.toISOString();
+    if (column === "newActivity") return opportunity.newActivityCount;
+    if (column === "postsSinceAdded") return opportunity.postsSinceAdded;
+    if (column === "commentsSinceAdded") return opportunity.commentsSinceAdded;
+    if (column === "latestActivity") return opportunity.latestActivity;
+    if (column === "lastActive") {
+      if (!opportunity.lastActiveAt) return "";
+      const date = new Date(opportunity.lastActiveAt);
+      return preserveDate ? date : date.toISOString();
     }
-    if (column === "source") return opportunity.source;
-    if (column === "status") return opportunity.status;
-    if (column === "evidenceCount") return opportunity.evidenceCount;
+    if (column === "watchingSince") {
+      if (!opportunity.watchingSince) return "";
+      const date = new Date(opportunity.watchingSince);
+      return preserveDate ? date : date.toISOString();
+    }
+    if (column === "addedFrom") return opportunity.addedFrom;
+    if (column === "relationship") {
+      return opportunity.isRelationship
+        ? opportunity.relationshipStage || "Relationship"
+        : "Not added";
+    }
     if (column === "trackedSearch") return opportunity.searchNames.join(", ");
     if (column === "subreddit") {
-      return opportunity.subreddit ? `r/${opportunity.subreddit}` : "";
+      return opportunity.activeSubreddits.map((item) => `r/${item}`).join(", ");
     }
-    if (column === "reddit") return opportunity.profileUrl;
-    if (column === "email") return opportunity.email;
-    if (column === "website") {
-      return socialProfileUrl(column, opportunity.websiteUrl);
-    }
-    if (column === "linkedin") {
-      return socialProfileUrl(column, opportunity.linkedInUrl);
-    }
-    if (column === "x") return socialProfileUrl(column, opportunity.xUrl);
-    if (column === "instagram") {
-      return socialProfileUrl(column, opportunity.instagramUrl);
-    }
-    if (column === "facebook") {
-      return socialProfileUrl(column, opportunity.facebookUrl);
-    }
-    if (column === "tiktok") {
-      return socialProfileUrl(column, opportunity.tiktokUrl);
-    }
-    if (column === "youtube") {
-      return socialProfileUrl(column, opportunity.youtubeUrl);
-    }
-    if (column === "discord") {
-      return socialProfileUrl(column, opportunity.discordUrl);
-    }
-
-    return socialProfileUrl(column, opportunity.whatsappUrl);
+    return opportunity.profileUrl;
   }
 
   function getExportLink(column: ColumnKey, opportunity: Opportunity) {
     if (column === "person" || column === "reddit") {
       return opportunity.profileUrl;
     }
-    if (column === "evidence") return opportunity.latestEvidenceUrl;
-    if (column === "email") {
-      return socialProfileUrl(column, opportunity.email);
-    }
-    if (column === "website") {
-      return socialProfileUrl(column, opportunity.websiteUrl);
-    }
-    if (column === "linkedin") {
-      return socialProfileUrl(column, opportunity.linkedInUrl);
-    }
-    if (column === "x") return socialProfileUrl(column, opportunity.xUrl);
-    if (column === "instagram") {
-      return socialProfileUrl(column, opportunity.instagramUrl);
-    }
-    if (column === "facebook") {
-      return socialProfileUrl(column, opportunity.facebookUrl);
-    }
-    if (column === "tiktok") {
-      return socialProfileUrl(column, opportunity.tiktokUrl);
-    }
-    if (column === "youtube") {
-      return socialProfileUrl(column, opportunity.youtubeUrl);
-    }
-    if (column === "discord") {
-      return socialProfileUrl(column, opportunity.discordUrl);
-    }
-    if (column === "whatsapp") {
-      return socialProfileUrl(column, opportunity.whatsappUrl);
-    }
-
+    if (column === "latestActivity") return opportunity.latestActivityUrl;
     return "";
   }
 
@@ -2334,8 +2776,8 @@ export default function OpportunityFeedPage() {
       setExportNotice({
         message:
           scope === "selected"
-            ? "Select at least one opportunity first."
-            : "There are no opportunities to export.",
+            ? "Select at least one watched person first."
+            : "There are no watched people to export.",
         tone: "error",
       });
       return;
@@ -2387,13 +2829,10 @@ export default function OpportunityFeedPage() {
             const cell = worksheet[address];
             if (!cell) return;
 
-            if (column === "score" && opportunity.matchScore !== null) {
-              cell.v = opportunity.matchScore / 100;
-              cell.t = "n";
-              cell.z = "0%";
-            }
-
-            if (column === "discovered" && opportunity.discoveredAt) {
+            if (
+              (column === "lastActive" && opportunity.lastActiveAt) ||
+              (column === "watchingSince" && opportunity.watchingSince)
+            ) {
               cell.z = "yyyy-mm-dd hh:mm";
             }
 
@@ -2406,12 +2845,12 @@ export default function OpportunityFeedPage() {
 
         const workbook = XLSX.utils.book_new();
         workbook.Props = {
-          Title: `${pageTitle} opportunities`,
-          Subject: "Bantico opportunity export",
+          Title: `${pageTitle} people`,
+          Subject: "Bantico watchlist export",
           Author: "Bantico",
           CreatedDate: new Date(),
         };
-        XLSX.utils.book_append_sheet(workbook, worksheet, "Opportunities");
+        XLSX.utils.book_append_sheet(workbook, worksheet, "Watchlist");
         XLSX.writeFile(workbook, `${fileBaseName}.xlsx`, {
           compression: true,
           cellDates: true,
@@ -2435,7 +2874,7 @@ export default function OpportunityFeedPage() {
           `${fileBaseName}.csv`,
         );
       } else {
-        const opportunitiesForJson = exportRows.map((opportunity) =>
+        const watchlistPeopleForJson = exportRows.map((opportunity) =>
           Object.fromEntries(
             visibleColumnOrder.map((column) => [
               COLUMN_LABELS[column],
@@ -2449,9 +2888,9 @@ export default function OpportunityFeedPage() {
             exportedAt: new Date().toISOString(),
             title: pageTitle,
             scope,
-            rowCount: opportunitiesForJson.length,
+            rowCount: watchlistPeopleForJson.length,
             columns: headers,
-            opportunities: opportunitiesForJson,
+            people: watchlistPeopleForJson,
           },
           null,
           2,
@@ -2466,7 +2905,7 @@ export default function OpportunityFeedPage() {
       setOpenMenu(null);
       setExportNotice({
         message: `${exportRows.length} ${
-          exportRows.length === 1 ? "opportunity" : "opportunities"
+          exportRows.length === 1 ? "person" : "people"
         } exported as ${format.toUpperCase()}.`,
         tone: "success",
       });
@@ -2809,11 +3248,11 @@ export default function OpportunityFeedPage() {
     });
   }
 
-  function toggleIntentFilter(intent: OpportunityIntent) {
-    setIntentFilters((current) =>
-      current.includes(intent)
-        ? current.filter((item) => item !== intent)
-        : [...current, intent],
+  function toggleActivityFilter(filter: WatchlistActivityFilter) {
+    setActivityFilters((current) =>
+      current.includes(filter)
+        ? current.filter((item) => item !== filter)
+        : [...current, filter],
     );
   }
 
@@ -2878,25 +3317,14 @@ export default function OpportunityFeedPage() {
   }
 
   function openOpportunityPerson(opportunity: Opportunity) {
-    const params = new URLSearchParams(searchParams.toString());
-
-    if (selectedSearchId) {
-      params.set("trackedSearchId", selectedSearchId);
-    }
-
     setHoverCard(null);
 
-    const personId = encodeURIComponent(opportunity.personKey);
-    params.delete("person");
-
-    router.push(
-      `/opportunity-feed/${personId}${
-        params.toString() ? `?${params.toString()}` : ""
-      }`,
-      {
-        scroll: false,
-      },
-    );
+    // The route ID is the Firestore relationshipWatchlist document ID.
+    // The detail page can therefore read:
+    // users/{userId}/relationshipWatchlist/{watchlistId}
+    router.push(`/watchlists/${encodeURIComponent(opportunity.id)}`, {
+      scroll: false,
+    });
   }
 
   function openEvidence(opportunity: Opportunity) {
@@ -3064,7 +3492,6 @@ export default function OpportunityFeedPage() {
             opportunity,
             relationshipDocumentId,
             !existingWatchlistEntry.exists(),
-            selectedTrackedSearch,
           ),
           { merge: true },
         );
@@ -3165,27 +3592,17 @@ export default function OpportunityFeedPage() {
 
 
   function getColumnIcon(column: ColumnKey) {
-    if (column === "score") return <Zap className="h-[14px] w-[14px]" />;
-    if (column === "intent") return <Flame className="h-[14px] w-[14px]" />;
-    if (column === "reason") return <Target className="h-[14px] w-[14px]" />;
-    if (column === "evidence") return <FileText className="h-[14px] w-[14px]" />;
-    if (column === "discovered") return <Clock3 className="h-[14px] w-[14px]" />;
-    if (column === "source") return <MessageCircle className="h-[14px] w-[14px]" />;
-    if (column === "status") return <CircleDot className="h-[14px] w-[14px]" />;
-    if (column === "evidenceCount") return <Activity className="h-[14px] w-[14px]" />;
+    if (column === "newActivity") return <Activity className="h-[14px] w-[14px]" />;
+    if (column === "postsSinceAdded") return <FileText className="h-[14px] w-[14px]" />;
+    if (column === "commentsSinceAdded") return <MessageCircle className="h-[14px] w-[14px]" />;
+    if (column === "latestActivity") return <Zap className="h-[14px] w-[14px]" />;
+    if (column === "lastActive") return <Clock3 className="h-[14px] w-[14px]" />;
+    if (column === "watchingSince") return <BookmarkPlus className="h-[14px] w-[14px]" />;
+    if (column === "addedFrom") return <Plus className="h-[14px] w-[14px]" />;
+    if (column === "relationship") return <UserRound className="h-[14px] w-[14px]" />;
     if (column === "trackedSearch") return <Target className="h-[14px] w-[14px]" />;
     if (column === "subreddit") return <Hash className="h-[14px] w-[14px]" />;
     if (column === "reddit") return <MessageCircle className="h-[14px] w-[14px]" />;
-    if (column === "email") return <Mail className="h-[14px] w-[14px]" />;
-    if (column === "website") return <Globe2 className="h-[14px] w-[14px]" />;
-    if (column === "linkedin") return <Linkedin className="h-[14px] w-[14px]" />;
-    if (column === "x") return <Twitter className="h-[14px] w-[14px]" />;
-    if (column === "instagram") return <Instagram className="h-[14px] w-[14px]" />;
-    if (column === "facebook") return <Facebook className="h-[14px] w-[14px]" />;
-    if (column === "tiktok") return <Music2 className="h-[14px] w-[14px]" />;
-    if (column === "youtube") return <Youtube className="h-[14px] w-[14px]" />;
-    if (column === "discord") return <MessagesSquare className="h-[14px] w-[14px]" />;
-    if (column === "whatsapp") return <Phone className="h-[14px] w-[14px]" />;
     return <UserRound className="h-[14px] w-[14px]" />;
   }
 
@@ -3212,7 +3629,7 @@ export default function OpportunityFeedPage() {
             <Checkbox
               checked={allVisibleSelected}
               indeterminate={someVisibleSelected}
-              label="Select all opportunities"
+              label="Select all watched people"
               onChange={toggleAllVisible}
             />
             <span className="min-w-0 flex-1 truncate">Person</span>
@@ -3247,13 +3664,21 @@ export default function OpportunityFeedPage() {
       stickyClass,
     ].join(" ");
 
-    const renderSimpleText = (value: string | number) => (
-      <td key={column} className={cellClass}>
-        <span className="block truncate text-[13px] text-[#303236]" title={String(value || "")}>
-          {value || "—"}
-        </span>
-      </td>
-    );
+    const renderSimpleText = (value: string | number) => {
+      const hasValue =
+        typeof value === "number" || String(value || "").trim().length > 0;
+
+      return (
+        <td key={column} className={cellClass}>
+          <span
+            className="block truncate text-[13px] text-[#303236]"
+            title={hasValue ? String(value) : ""}
+          >
+            {hasValue ? value : "—"}
+          </span>
+        </td>
+      );
+    };
 
     const renderChannelValue = (
       value: string,
@@ -3299,14 +3724,14 @@ export default function OpportunityFeedPage() {
             <button
               type="button"
               onClick={() => openOpportunityPerson(opportunity)}
-              className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
-              aria-current={
-                selectedPersonKey === opportunity.personKey ? "page" : undefined
-              }
               onMouseEnter={(event) =>
                 scheduleHoverCard(opportunity, event.currentTarget)
               }
               onMouseLeave={scheduleHoverClose}
+              className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
+              aria-current={
+                selectedPersonKey === opportunity.personKey ? "page" : undefined
+              }
             >
               <NeutralPersonAvatar
                 username={opportunity.redditUsername}
@@ -3366,194 +3791,156 @@ export default function OpportunityFeedPage() {
       );
     }
 
-    if (column === "score") {
+    if (column === "newActivity") {
       return (
         <td key={column} className={cellClass}>
-          {opportunity.matchScore !== null ? (
-            <div className="flex items-center gap-[9px]">
-              <span className="min-w-[34px] text-[13px] font-[550] text-[#303236]">
-                {Math.round(opportunity.matchScore)}%
+          {opportunity.newActivityCount > 0 ? (
+            <span
+              className={[
+                RELATIONSHIP_PILL_BASE_CLASS,
+                RELATIONSHIP_PILL_COLORS.purple,
+              ].join(" ")}
+              style={{ borderRadius: 6 }}
+            >
+              <span className="whitespace-nowrap leading-5">
+                {opportunity.newActivityCount} new
               </span>
-              <span
-                className="flex h-[14px] items-end gap-[2px]"
-                aria-label={`${Math.round(opportunity.matchScore)} percent match`}
-              >
-                {Array.from({ length: 10 }, (_, index) => {
-                  const threshold = (index + 1) * 10;
-                  return (
-                    <span
-                      key={threshold}
-                      className={[
-                        "block h-[12px] w-[3px] rounded-full",
-                        opportunity.matchScore! >= threshold
-                          ? "bg-[#67C467]"
-                          : "bg-[#dfe4e0]",
-                      ].join(" ")}
-                    />
-                  );
-                })}
-              </span>
-            </div>
+            </span>
           ) : (
-            <span className="text-[13px] text-[#9a9ca0]">—</span>
+            <span className="text-[13px] text-[#9a9ca0]">0</span>
           )}
         </td>
       );
     }
 
-    if (column === "intent") {
+    if (column === "postsSinceAdded") {
+      return renderSimpleText(opportunity.postsSinceAdded);
+    }
+
+    if (column === "commentsSinceAdded") {
+      return renderSimpleText(opportunity.commentsSinceAdded);
+    }
+
+    if (column === "latestActivity") {
       return (
         <td key={column} className={cellClass}>
-          <IntentPill intent={opportunity.intent} />
+          {opportunity.latestActivity ? (
+            opportunity.latestActivityUrl ? (
+              <a
+                href={opportunity.latestActivityUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="block min-w-0 truncate text-[13px] text-[#303236] hover:underline"
+                title={opportunity.latestActivity}
+              >
+                {opportunity.latestActivity}
+              </a>
+            ) : (
+              <div
+                className="min-w-0 truncate text-[13px] text-[#303236]"
+                title={opportunity.latestActivity}
+              >
+                {opportunity.latestActivity}
+              </div>
+            )
+          ) : (
+            <span className="text-[13px] text-[#9a9ca0]">No activity yet</span>
+          )}
         </td>
       );
     }
 
-    if (column === "reason") {
-      return renderSimpleText(opportunity.reason);
+    if (column === "lastActive") {
+      return renderSimpleText(formatRelativeTime(opportunity.lastActiveAt));
     }
 
-    if (column === "evidence") {
+    if (column === "watchingSince") {
+      return renderSimpleText(
+        opportunity.watchingSince
+          ? new Intl.DateTimeFormat(undefined, {
+              month: "short",
+              day: "numeric",
+              year:
+                new Date(opportunity.watchingSince).getFullYear() !==
+                new Date().getFullYear()
+                  ? "numeric"
+                  : undefined,
+            }).format(new Date(opportunity.watchingSince))
+          : "—",
+      );
+    }
+
+    if (column === "addedFrom") {
+      const trackedSearchId = opportunity.searchIds[0] || "";
+
       return (
         <td key={column} className={cellClass}>
-          <a
-            href={opportunity.latestEvidenceUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236] hover:underline"
-            title={opportunity.latestEvidence}
-          >
-            <span className="min-w-0 flex-1 truncate">
-              {opportunity.latestEvidence}
+          {trackedSearchId ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                router.push(
+                  `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
+                    trackedSearchId,
+                  )}`,
+                );
+              }}
+              className="block w-full whitespace-normal break-words text-left text-[13px] leading-[18px] text-[#303236] hover:underline"
+              title={opportunity.addedFrom}
+            >
+              {opportunity.addedFrom}
+            </button>
+          ) : (
+            <span
+              className="block w-full whitespace-normal break-words text-[13px] leading-[18px] text-[#303236]"
+              title={opportunity.addedFrom}
+            >
+              {opportunity.addedFrom}
             </span>
-            {opportunity.evidenceCount > 1 ? (
-              <span className="shrink-0 text-[11px] text-[#8a8c90]">
-                +{opportunity.evidenceCount - 1}
-              </span>
-            ) : null}
-          </a>
+          )}
         </td>
       );
     }
 
-    if (column === "discovered") {
-      return renderSimpleText(formatRelativeTime(opportunity.discoveredAt));
-    }
-
-    if (column === "source") {
-      return renderChannelValue(
-        opportunity.source,
-        "",
-        <MessageCircle className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "status") {
+    if (column === "relationship") {
       return (
         <td key={column} className={cellClass}>
-          <span className="inline-flex h-[24px] items-center rounded-[6px] border border-[#dfe0e3] bg-[#f5f5f5] px-[7px] text-[12px] font-[500] text-[#4f5155]">
-            {opportunity.status}
+          <span
+            className={[
+              RELATIONSHIP_PILL_BASE_CLASS,
+              opportunity.isRelationship
+                ? RELATIONSHIP_PILL_COLORS.green
+                : RELATIONSHIP_PILL_COLORS.neutral,
+            ].join(" ")}
+            style={{ borderRadius: 6 }}
+          >
+            <span className="whitespace-nowrap leading-5">
+              {opportunity.isRelationship
+                ? opportunity.relationshipStage || "Relationship"
+                : "Not added"}
+            </span>
           </span>
         </td>
       );
     }
 
-    if (column === "evidenceCount") {
-      return renderSimpleText(opportunity.evidenceCount);
-    }
-
     if (column === "trackedSearch") {
-      return renderSimpleText(opportunity.searchNames.join(", "));
+      return renderSimpleText(opportunity.searchNames.join(", ") || "—");
     }
 
     if (column === "subreddit") {
-      return renderSimpleText(opportunity.subreddit ? `r/${opportunity.subreddit}` : "—");
-    }
-
-    if (column === "reddit") {
-      return renderChannelValue(
-        `u/${opportunity.redditUsername}`,
-        opportunity.profileUrl,
-        <MessageCircle className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "email") {
-      return renderChannelValue(
-        opportunity.email,
-        socialProfileUrl(column, opportunity.email),
-        <Mail className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "website") {
-      return renderChannelValue(
-        opportunity.websiteUrl,
-        socialProfileUrl(column, opportunity.websiteUrl),
-        <Globe2 className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "linkedin") {
-      return renderChannelValue(
-        opportunity.linkedInUrl,
-        socialProfileUrl(column, opportunity.linkedInUrl),
-        <Linkedin className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "x") {
-      return renderChannelValue(
-        opportunity.xUrl,
-        socialProfileUrl(column, opportunity.xUrl),
-        <Twitter className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "instagram") {
-      return renderChannelValue(
-        opportunity.instagramUrl,
-        socialProfileUrl(column, opportunity.instagramUrl),
-        <Instagram className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "facebook") {
-      return renderChannelValue(
-        opportunity.facebookUrl,
-        socialProfileUrl(column, opportunity.facebookUrl),
-        <Facebook className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "tiktok") {
-      return renderChannelValue(
-        opportunity.tiktokUrl,
-        socialProfileUrl(column, opportunity.tiktokUrl),
-        <Music2 className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "youtube") {
-      return renderChannelValue(
-        opportunity.youtubeUrl,
-        socialProfileUrl(column, opportunity.youtubeUrl),
-        <Youtube className="h-[13px] w-[13px]" strokeWidth={1.8} />,
-      );
-    }
-
-    if (column === "discord") {
-      return renderChannelValue(
-        opportunity.discordUrl,
-        socialProfileUrl(column, opportunity.discordUrl),
-        <MessagesSquare className="h-[13px] w-[13px]" strokeWidth={1.8} />,
+      return renderSimpleText(
+        opportunity.activeSubreddits.length
+          ? opportunity.activeSubreddits.map((item) => `r/${item}`).join(", ")
+          : "—",
       );
     }
 
     return renderChannelValue(
-      opportunity.whatsappUrl,
-      socialProfileUrl(column, opportunity.whatsappUrl),
-      <Phone className="h-[13px] w-[13px]" strokeWidth={1.8} />,
+      `u/${opportunity.redditUsername}`,
+      opportunity.profileUrl,
+      <MessageCircle className="h-[13px] w-[13px]" strokeWidth={1.8} />,
     );
   }
 
@@ -3584,7 +3971,7 @@ export default function OpportunityFeedPage() {
           </button>
 
           <div className="flex min-w-0 items-center gap-[7px]">
-            <Target className="h-[15px] w-[15px] shrink-0 text-[#55575b]" strokeWidth={1.8} />
+            <BookmarkPlus className="h-[15px] w-[15px] shrink-0 text-[#55575b]" strokeWidth={1.8} />
             <h1 className="truncate text-[14px] font-[500] text-[#26272a]">
               {pageTitle}
             </h1>
@@ -3597,13 +3984,13 @@ export default function OpportunityFeedPage() {
           >
             <Rows3 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.8} />
             <span className="truncate">
-              {selectedTrackedSearch ? selectedTrackedSearch.name : "All opportunities"}
+              All watched people
             </span>
           </button>
 
           <button
             type="button"
-            aria-label="Open Discover"
+            aria-label="Add people to watchlist"
             onClick={() => router.push("/discover")}
             className="flex h-[28px] w-[28px] shrink-0 items-center justify-center text-[#77797d] hover:bg-black/[0.04]"
             style={{ borderRadius: 7 }}
@@ -3636,7 +4023,7 @@ export default function OpportunityFeedPage() {
             {openMenu === "export" ? (
               <div
                 role="menu"
-                aria-label="Export and import opportunities"
+                aria-label="Export and import watchlist"
                 className="absolute right-0 top-[35px] z-[120] min-w-[200px] overflow-hidden border border-black/[0.08] bg-[#FAFAFA] p-[4px]"
                 style={{
                   borderRadius: 8,
@@ -3700,7 +4087,7 @@ export default function OpportunityFeedPage() {
             style={{ borderRadius: 7 }}
           >
             <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Discover opportunities
+            Add people
           </button>
         </div>
       </header>
@@ -3719,7 +4106,7 @@ export default function OpportunityFeedPage() {
               }}
               className={[
                 "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[13px] font-[500] shadow-[0_1px_2px_rgba(16,17,18,0.03)]",
-                intentFilters.length > 0 || openMenu === "filter"
+                activityFilters.length > 0 || openMenu === "filter"
                   ? "border-[#b9cdf8] bg-[#f5f8ff] text-[#215bc4]"
                   : "border-[#dedfe2] bg-[#FAFAFA] text-[#303236] hover:bg-[#f5f5f5]",
               ].join(" ")}
@@ -3736,12 +4123,12 @@ export default function OpportunityFeedPage() {
               >
                 <div className="flex items-center justify-between px-[7px] py-[5px]">
                   <span className="text-[12px] font-[550] text-[#8a8c90]">
-                    Intent
+                    Activity
                   </span>
-                  {intentFilters.length > 0 ? (
+                  {activityFilters.length > 0 ? (
                     <button
                       type="button"
-                      onClick={() => setIntentFilters([])}
+                      onClick={() => setActivityFilters([])}
                       className="text-[12px] font-[500] text-[#266df0]"
                     >
                       Clear
@@ -3749,18 +4136,18 @@ export default function OpportunityFeedPage() {
                   ) : null}
                 </div>
 
-                {INTENTS.map((intent) => (
+                {WATCHLIST_ACTIVITY_FILTERS.map((filter) => (
                   <button
-                    key={intent}
+                    key={filter}
                     type="button"
-                    onClick={() => toggleIntentFilter(intent)}
+                    onClick={() => toggleActivityFilter(filter)}
                     className="flex h-[34px] w-full items-center gap-[8px] px-[7px] text-left text-[13px] text-[#303236] hover:bg-black/[0.04]"
                     style={{ borderRadius: 7 }}
                   >
                     <span
                       className={[
                         "flex h-[16px] w-[16px] items-center justify-center border",
-                        intentFilters.includes(intent)
+                        activityFilters.includes(filter)
                           ? "border-[#8677ff] bg-[#8677ff] text-white"
                           : "border-[#d9dade] bg-[#FAFAFA] text-transparent",
                       ].join(" ")}
@@ -3768,7 +4155,7 @@ export default function OpportunityFeedPage() {
                     >
                       <Check className="h-[10px] w-[10px]" strokeWidth={2.5} />
                     </span>
-                    {intent}
+                    {filter}
                   </button>
                 ))}
               </div>
@@ -3782,7 +4169,7 @@ export default function OpportunityFeedPage() {
                 autoFocus
                 value={searchText}
                 onChange={(event) => setSearchText(event.target.value)}
-                placeholder="Search opportunities"
+                placeholder="Search watched people"
                 className="min-w-0 flex-1 bg-transparent text-[13px] text-[#303236] outline-none placeholder:text-[#a2a4a7]"
               />
               <button
@@ -3799,7 +4186,7 @@ export default function OpportunityFeedPage() {
           ) : (
             <button
               type="button"
-              aria-label="Search opportunities"
+              aria-label="Search watched people"
               onClick={() => setShowSearchInput(true)}
               className="flex h-[30px] w-[30px] items-center justify-center border border-[#dedfe2] bg-[#FAFAFA] text-[#303236] shadow-[0_1px_2px_rgba(16,17,18,0.03)] hover:bg-[#f5f5f5]"
               style={{ borderRadius: 7 }}
@@ -3912,9 +4299,11 @@ export default function OpportunityFeedPage() {
                         type="button"
                         onClick={() => {
                           const defaultDirection: SortDirection =
-                            column === "score" ||
-                            column === "discovered" ||
-                            column === "evidenceCount"
+                            column === "newActivity" ||
+                            column === "postsSinceAdded" ||
+                            column === "commentsSinceAdded" ||
+                            column === "lastActive" ||
+                            column === "watchingSince"
                               ? "desc"
                               : "asc";
                           setSortState({
@@ -4126,7 +4515,7 @@ export default function OpportunityFeedPage() {
                     colSpan={visibleColumnOrder.length + 1}
                     className="h-[96px] border-b border-[#ececef] px-[16px] text-[13px] text-[#77797d]"
                   >
-                    Loading opportunities from Firebase…
+                    Loading watchlist from Firebase…
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
@@ -4135,9 +4524,9 @@ export default function OpportunityFeedPage() {
                     colSpan={visibleColumnOrder.length + 1}
                     className="h-[140px] border-b border-[#ececef] px-[16px] text-center text-[13px] text-[#8a8c90]"
                   >
-                    {selectedTrackedSearch
-                      ? "No saved opportunity results exist for this tracked search yet."
-                      : "Track a search in Discover to create your first opportunity feed."}
+                    {watchlistEntries.length > 0
+                      ? "No watched people match the current filters."
+                      : "Add someone from Opportunity feed or All relationships to start your watchlist."}
                   </td>
                 </tr>
               ) : (
@@ -4579,11 +4968,15 @@ export default function OpportunityFeedPage() {
           </button>
           <button
             type="button"
-            onClick={() => void addSelectedToWatchlist()}
-            className="h-[30px] px-[9px] text-[13px] font-[500] text-[#303236] hover:bg-[#FAFAFA]"
+            onClick={() => void Promise.all(
+              rows
+                .filter((person) => selectedIds.has(person.id))
+                .map((person) => saveWatchlistState(person, false, false)),
+            ).then(() => setSelectedIds(new Set()))}
+            className="h-[30px] px-[9px] text-[13px] font-[500] text-[#b42318] hover:bg-[#fff2f0]"
             style={{ borderRadius: 7 }}
           >
-            Add to watchlist
+            Remove from watchlist
           </button>
           <button
             type="button"

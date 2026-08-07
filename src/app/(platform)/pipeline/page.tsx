@@ -1,15 +1,42 @@
 "use client";
 
-import { useSearchParams } from "next/navigation";
+import { useEffect, useState } from "react";
 import CreateOutreachListPage from "./CreateOutreachListPage";
 import DetailPage from "./DetailPage";
 
 export default function OutreachPage() {
-  const searchParams = useSearchParams();
+  const [isCreate, setIsCreate] = useState(false);
 
-  const isCreate =
-    searchParams.get("mode") === "create" ||
-    searchParams.get("createOutreachList") === "1";
+  useEffect(() => {
+    const syncCreateMode = () => {
+      const searchParams = new URLSearchParams(window.location.search);
+
+      setIsCreate(
+        searchParams.get("mode") === "create" ||
+          searchParams.get("createOutreachList") === "1",
+      );
+    };
+
+    syncCreateMode();
+
+    window.addEventListener("popstate", syncCreateMode);
+
+    return () => {
+      window.removeEventListener("popstate", syncCreateMode);
+    };
+  }, []);
+
+  useEffect(() => {
+    const searchParams = new URLSearchParams(window.location.search);
+
+    const nextIsCreate =
+      searchParams.get("mode") === "create" ||
+      searchParams.get("createOutreachList") === "1";
+
+    setIsCreate((current) =>
+      current === nextIsCreate ? current : nextIsCreate,
+    );
+  });
 
   return (
     <>

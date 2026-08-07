@@ -19,7 +19,6 @@ import {
   updateDoc,
 } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
-import { useSearchParams } from "next/navigation";
 import { auth, db } from "@/lib/firebaseClient";
 
 type StageOption = {
@@ -196,9 +195,39 @@ export default function AddLeadModal({
   onClose,
   onSave,
 }: AddLeadModalProps) {
-  const searchParams = useSearchParams();
+  const [urlSearch, setUrlSearch] = useState("");
   const [authenticatedUserId, setAuthenticatedUserId] = useState(
     () => auth.currentUser?.uid || "",
+  );
+
+  useEffect(() => {
+    const syncUrlSearch = () => {
+      const nextSearch = window.location.search;
+
+      setUrlSearch((currentSearch) =>
+        currentSearch === nextSearch ? currentSearch : nextSearch,
+      );
+    };
+
+    syncUrlSearch();
+    window.addEventListener("popstate", syncUrlSearch);
+
+    return () => {
+      window.removeEventListener("popstate", syncUrlSearch);
+    };
+  }, []);
+
+  useEffect(() => {
+    const nextSearch = window.location.search;
+
+    setUrlSearch((currentSearch) =>
+      currentSearch === nextSearch ? currentSearch : nextSearch,
+    );
+  });
+
+  const urlSearchParams = useMemo(
+    () => new URLSearchParams(urlSearch),
+    [urlSearch],
   );
   const [selectedRelationshipId, setSelectedRelationshipId] = useState("");
   const [opportunityName, setOpportunityName] = useState("");
@@ -404,11 +433,11 @@ export default function AddLeadModal({
       );
       const resolvedWorkspaceId = clean(
         workspaceId ||
-          searchParams.get("workspaceId") ||
-          searchParams.get("workspaceIdForReads"),
+          urlSearchParams.get("workspaceId") ||
+          urlSearchParams.get("workspaceIdForReads"),
       );
       const resolvedPipelineId = clean(
-        pipelineId || searchParams.get("pipelineId"),
+        pipelineId || urlSearchParams.get("pipelineId"),
       );
 
       const isWorkspacePipeline =

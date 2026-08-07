@@ -47,7 +47,7 @@ import {
   updateDoc,
   writeBatch,
 } from "firebase/firestore";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
@@ -4497,8 +4497,40 @@ function makeCsvFileName(value: string, suffix: string) {
 const SETUP_KEY = "bantico:outreach:setup";
 
 export default function DetailPage() {
-  const searchParams = useSearchParams();
   const router = useRouter();
+  const [urlSearch, setUrlSearch] = useState("");
+
+  useEffect(() => {
+    const syncUrlSearch = () => {
+      const nextSearch = window.location.search;
+
+      setUrlSearch((currentSearch) =>
+        currentSearch === nextSearch ? currentSearch : nextSearch,
+      );
+    };
+
+    syncUrlSearch();
+    window.addEventListener("popstate", syncUrlSearch);
+
+    return () => {
+      window.removeEventListener("popstate", syncUrlSearch);
+    };
+  }, []);
+
+  // App Router can change only the query string while preserving this client
+  // component. Keep the URL-backed pipeline selection synchronized.
+  useEffect(() => {
+    const nextSearch = window.location.search;
+
+    setUrlSearch((currentSearch) =>
+      currentSearch === nextSearch ? currentSearch : nextSearch,
+    );
+  });
+
+  const urlSearchParams = useMemo(
+    () => new URLSearchParams(urlSearch),
+    [urlSearch],
+  );
 
   const [currentUser, setCurrentUser] =
     useState<User | null>(auth.currentUser);
@@ -4515,10 +4547,10 @@ export default function DetailPage() {
   const ownerUidForReads = cleanText(currentUser?.uid);
 
   const requestedPipelineId = cleanText(
-    searchParams.get("pipelineId") ||
-      searchParams.get("trackedSearchId") ||
-      searchParams.get("outreachListId") ||
-      searchParams.get("listId"),
+    urlSearchParams.get("pipelineId") ||
+      urlSearchParams.get("trackedSearchId") ||
+      urlSearchParams.get("outreachListId") ||
+      urlSearchParams.get("listId"),
   );
 
   // `/pipeline` is the built-in Opportunities pipeline. Tracked-search
@@ -4527,10 +4559,10 @@ export default function DetailPage() {
     requestedPipelineId || DEFAULT_PIPELINE_ID;
 
   const workspaceId = cleanText(
-    searchParams.get("workspaceId") ||
-      searchParams.get("workspaceIdForReads") ||
-      searchParams.get("projectId") ||
-      searchParams.get("projectIdForReads"),
+    urlSearchParams.get("workspaceId") ||
+      urlSearchParams.get("workspaceIdForReads") ||
+      urlSearchParams.get("projectId") ||
+      urlSearchParams.get("projectIdForReads"),
   );
   const isWorkspacePipeline = Boolean(
     workspaceId &&
@@ -6816,7 +6848,7 @@ export default function DetailPage() {
   );
 
   function buildCurrentOutreachHref(nextPipelineId?: string | null) {
-    const params = new URLSearchParams(searchParams.toString());
+    const params = new URLSearchParams(window.location.search);
 
     params.delete("projectId");
     params.delete("projectIdForReads");

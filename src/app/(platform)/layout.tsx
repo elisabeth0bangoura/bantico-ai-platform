@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 
 import { PlatformChromeProvider } from "./PlatformChromeContext";
@@ -98,7 +98,9 @@ function PlatformShell({ children }: { children: React.ReactNode }) {
         }
       `}</style>
 
-      <BanticoSidebarShell />
+     <Suspense fallback={null}>
+        <BanticoSidebarShell />
+    </Suspense>
 
       <main
         ref={mainRef}

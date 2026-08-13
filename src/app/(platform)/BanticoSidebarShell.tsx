@@ -1087,10 +1087,14 @@ function SimpleSidebarItem({
 function LightfieldSectionHeader({
   label,
   collapsed,
+  sectionCollapsed = false,
+  onToggle,
   action,
 }: {
   label: string;
   collapsed?: boolean;
+  sectionCollapsed?: boolean;
+  onToggle?: () => void;
   action?: React.ReactNode;
 }) {
   if (collapsed) {
@@ -1098,9 +1102,25 @@ function LightfieldSectionHeader({
   }
 
   return (
-    <div className="mb-[5px] mt-[16px] flex h-[20px] w-full items-center justify-between px-2 text-left text-[11px] font-medium text-[#777777]">
-      <span className="min-w-0 truncate">{label}</span>
-      {action ? <span className="ml-2 shrink-0">{action}</span> : null}
+    <div className="mb-[5px] mt-[16px] flex h-[20px] w-full items-center justify-between gap-1 px-1 text-left text-[11px] font-medium text-[#777777]">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={!sectionCollapsed}
+        aria-label={`${sectionCollapsed ? "Expand" : "Collapse"} ${label} section`}
+        className="flex h-[20px] min-w-0 flex-1 items-center gap-[4px] rounded-[5px] px-1 text-left transition-colors hover:bg-black/[0.035] hover:text-[#555555]"
+      >
+        <ChevronDown
+          className={[
+            "h-[12px] w-[12px] shrink-0 transition-transform duration-150",
+            sectionCollapsed ? "-rotate-90" : "rotate-0",
+          ].join(" ")}
+          strokeWidth={1.8}
+        />
+        <span className="min-w-0 truncate">{label}</span>
+      </button>
+
+      {action ? <span className="shrink-0">{action}</span> : null}
     </div>
   );
 }
@@ -1160,6 +1180,17 @@ function DesktopSidebar() {
     useState<string | null>(null);
   const [roadmapOpen, setRoadmapOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
+    if (typeof window === "undefined") return new Set();
+
+    try {
+      const stored = window.localStorage.getItem("bantico:sidebar-collapsed-sections");
+      const values = stored ? JSON.parse(stored) : [];
+      return new Set(Array.isArray(values) ? values.filter((value) => typeof value === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
   const [currentUser, setCurrentUser] = useState<User | null>(null);
 
   // Records pages should never arrive with only the 48px collapsed rail.
@@ -1169,6 +1200,33 @@ function DesktopSidebar() {
       setCollapsed(false);
     }
   }, [pathname]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    try {
+      window.localStorage.setItem(
+        "bantico:sidebar-collapsed-sections",
+        JSON.stringify(Array.from(collapsedSections)),
+      );
+    } catch {
+      // Sidebar preferences should never block navigation.
+    }
+  }, [collapsedSections]);
+
+  function toggleSidebarSection(sectionLabel: string) {
+    setCollapsedSections((current) => {
+      const next = new Set(current);
+
+      if (next.has(sectionLabel)) {
+        next.delete(sectionLabel);
+      } else {
+        next.add(sectionLabel);
+      }
+
+      return next;
+    });
+  }
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [business, setBusiness] = useState<BusinessDoc | null>(null);
   const [projects, setProjects] = useState<ProjectDoc[]>([]);
@@ -1250,8 +1308,13 @@ function DesktopSidebar() {
           .trim()
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "");
+        const kind = normalizeStatusKey(list.type || list.view);
 
-        return id !== "all-relationships" && name !== "allrelationships";
+        return (
+          id !== "all-relationships" &&
+          name !== "allrelationships" &&
+          !kind.includes("watchlist")
+        );
       })
       .map((list) => {
         const id = cleanId(list.id);
@@ -1260,6 +1323,23 @@ function DesktopSidebar() {
           label: getListDisplayName(list),
           href: `/records/${encodeURIComponent(id)}`,
           icon: getListIcon(list),
+          relationshipListId: id,
+        };
+      })
+      .filter((item) => Boolean(item.href));
+
+    const customWatchlistItems: SidebarItem[] = lists
+      .filter((list) => {
+        const kind = normalizeStatusKey(list.type || list.view);
+        return kind.includes("watchlist");
+      })
+      .map((list) => {
+        const id = cleanId(list.id);
+
+        return {
+          label: getListDisplayName(list),
+          href: `/records/${encodeURIComponent(id)}`,
+          icon: BookmarkPlus,
           relationshipListId: id,
         };
       })
@@ -1401,48 +1481,28 @@ function DesktopSidebar() {
           },
         ],
       },
-    {
-  label: "Relationships",
-  items: [
-    {
-      label: "All relationships",
-      href: "/records/All-Relationships",
-      icon: Users,
-    },
-    {
-      label: "Watchlists",
-      href: "/watchlists",
-      icon: BookmarkPlus,
-    },
-
-    // Dynamic relationship lists from Firestore
-    ...lists
-      .filter((list) => {
-        const id = cleanId(list.id).toLowerCase();
-
-        const name = getListDisplayName(list)
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "");
-
-        return (
-          id !== "all-relationships" &&
-          name !== "allrelationships"
-        );
-      })
-      .map((list) => {
-        const id = cleanId(list.id);
-
-        return {
-          label: getListDisplayName(list),
-          href: `/records/${encodeURIComponent(id)}`,
-          icon: getListIcon(list),
-          relationshipListId: id,
-        };
-      })
-      .filter((item) => Boolean(item.href)),
-  ],
-},
+      {
+        label: "Relationships",
+        items: [
+          {
+            label: "All relationships",
+            href: "/records/All-Relationships",
+            icon: Users,
+          },
+          ...customRelationshipItems,
+        ],
+      },
+      {
+        label: "Watchlists",
+        items: [
+          {
+            label: "All watchlists",
+            href: "/watchlists",
+            icon: BookmarkPlus,
+          },
+          ...customWatchlistItems,
+        ],
+      },
       {
         label: "Follow-up",
         items: [
@@ -2052,9 +2112,11 @@ function DesktopSidebar() {
     router.replace(href, { scroll: false });
   }
 
-  function openRelationshipListCreator() {
+  function openRelationshipListCreator(
+    initialRecordType: "relationships" | "pipeline" | "watchlist" = "relationships",
+  ) {
     setRelationshipListName("");
-    setRelationshipListRecordType("relationships");
+    setRelationshipListRecordType(initialRecordType);
     setRelationshipRecordTypeMenuOpen(false);
     setRelationshipListError(null);
     setRelationshipCreateModalOpen(true);
@@ -2547,11 +2609,16 @@ function DesktopSidebar() {
       />
 
       <div className="min-h-0 flex-1 overflow-y-auto px-[8px] pb-4">
-        {sidebarSections.map((section) => (
+        {sidebarSections.map((section) => {
+          const sectionCollapsed = collapsedSections.has(section.label);
+
+          return (
           <React.Fragment key={section.label}>
             <LightfieldSectionHeader
               label={section.label}
               collapsed={collapsed}
+              sectionCollapsed={sectionCollapsed}
+              onToggle={() => toggleSidebarSection(section.label)}
               action={
                 section.label === "Find" ? (
                   <button
@@ -2587,11 +2654,25 @@ function DesktopSidebar() {
                   <button
                     type="button"
                     aria-label="Create relationship list"
-                    title="New list"
+                    title="New relationship list"
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      openRelationshipListCreator();
+                      openRelationshipListCreator("relationships");
+                    }}
+                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                  >
+                    <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
+                  </button>
+                ) : section.label === "Watchlists" ? (
+                  <button
+                    type="button"
+                    aria-label="Create watchlist"
+                    title="New watchlist"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openRelationshipListCreator("watchlist");
                     }}
                     className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
                   >
@@ -2601,6 +2682,7 @@ function DesktopSidebar() {
               }
             />
 
+            {!sectionCollapsed ? (
             <nav className="space-y-[1px]" aria-label={section.label}>
               {section.items.map((item) => {
                 const discoverSearchId = cleanId(item.discoverSearchId);
@@ -2798,8 +2880,10 @@ function DesktopSidebar() {
                 );
               })}
             </nav>
+            ) : null}
           </React.Fragment>
-        ))}
+          );
+        })}
       </div>
 
       <div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[6px]">

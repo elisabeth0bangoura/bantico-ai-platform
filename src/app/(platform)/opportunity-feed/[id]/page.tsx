@@ -1402,7 +1402,9 @@ async function callGenerateRedditOpportunityReply({
           suggestedApproach:
             suggestedApproach || undefined,
           latestEvidence:
-            latestEvidence || undefined,
+            latestEvidence
+              ? latestEvidence.trim().slice(0, 8000)
+              : undefined,
           replyInstructions:
             replyInstructions || undefined,
           tone: "helpful_not_salesy",
@@ -3195,9 +3197,18 @@ export default function PersonDetailPage() {
           opportunitySummary: summary,
           whatTheyMayNeed: opportunityNeed,
           suggestedApproach: suggestedApproachText,
-          latestEvidence:
-            relationship.lastMessage ||
-            relationship.latestEvidenceTitle,
+          // `latestEvidence` is validated by the reply endpoint with an 8,000
+          // character maximum. `relationship.lastMessage` can contain the full
+          // Reddit post body, so prefer concise evidence and always cap the
+          // payload before sending it. The full post body is already supplied
+          // separately through `postBody`.
+          latestEvidence: (
+            relationship.latestEvidenceTitle ||
+            relationship.whyTheyMatch ||
+            relationship.lastMessage
+          )
+            .trim()
+            .slice(0, 8000),
           replyInstructions:
             "Write a short, genuinely helpful Reddit reply in a natural human voice. Answer the person's actual question first. Do not open with a product pitch, do not list Bantico features, and never write phrases like 'Bantico is built for this'. Do not mention Bantico by default. Mention it only if the user explicitly asks for a tool recommendation and Bantico is a genuine fit; even then, keep the mention brief and useful. Prefer 2-4 sentences, avoid marketing language, and ask at most one useful follow-up question.",
           forceRefresh,

@@ -67,8 +67,20 @@ const MAX_ATTEMPTS = 4;
 const REQUEST_TIMEOUT_MS = 30000;
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
-const DEFAULT_LOOKBACK_DAYS = 30;
-const MAX_LOOKBACK_DAYS = 90;
+
+// Discover should favor recall first, then let the relevance layer rank the results.
+// People discovery needs a much wider window than a fresh opportunity feed.
+const DEFAULT_POST_LOOKBACK_DAYS = 90;
+const DEFAULT_PEOPLE_LOOKBACK_DAYS = 365;
+const DEFAULT_REFRESH_LOOKBACK_DAYS = 30;
+const MAX_LOOKBACK_DAYS = 730;
+
+// Pull more candidates than we display so the ranker has enough evidence to work with.
+const DISCOVER_RETRIEVAL_LIMIT_PER_QUERY = 50;
+const MAX_RANKING_CANDIDATES = 120;
+const MAX_GENERATED_SEARCH_QUERIES = 10;
+const RANKING_BATCH_SIZE = 20;
+
 const SECONDS_PER_DAY = 24 * 60 * 60;
 
 const ALLOWED_SORT_VALUES = new Set([
@@ -1133,9 +1145,12 @@ function normalizeLimit(value) {
   );
 }
 
-function normalizeLookbackDays(value) {
+function normalizeLookbackDays(
+  value,
+  fallbackDays = DEFAULT_POST_LOOKBACK_DAYS,
+) {
   if (value === undefined || value === null || value === "") {
-    return DEFAULT_LOOKBACK_DAYS;
+    return fallbackDays;
   }
 
   const parsed = Number(value);
@@ -1200,6 +1215,7 @@ function normalizeSort(value) {
 async function createRedditSearchQueries(
   userQuery,
   openAiApiKey,
+  discoveryTarget = "posts",
 ) {
   const response = await fetch(
     OPENAI_API_URL,
@@ -1219,11 +1235,16 @@ async function createRedditSearchQueries(
               {
                 type: "input_text",
                 text: [
-                  "Convert a natural-language Reddit discovery request into concise Reddit search queries.",
-                  "Return 3 to 6 short keyword or phrase queries.",
-                  "Keep the original intent.",
+                  "Convert a natural-language Reddit discovery request into high-recall Reddit search queries.",
+                  "Return 5 to 10 concise keyword or phrase queries, ordered from most useful to least useful.",
+                  "Preserve the original relationship or action exactly: asking, hiring, offering, selling, buying, recommending, struggling, and so on must not be changed into one another.",
+                  "Use synonyms and natural wording that Reddit authors are likely to use instead of repeating the same phrase.",
+                  "For people discovery, include queries that can reveal evidence about the requested person, professional, agency, company, role, or service provider.",
+                  "When the user is looking for someone offering a service, include provider language such as service, agency, consultant, freelancer, for hire, or available only when it fits the request.",
+                  "When the user is looking for someone asking for help, include help-seeking and recommendation language instead of provider language.",
                   "Do not add subreddit names unless the user explicitly names one.",
-                  "Avoid full sentences and filler words.",
+                  "Prefer short queries of roughly 2 to 8 words. Avoid full sentences and filler words.",
+                  `The current discovery target is ${discoveryTarget}.`,
                 ].join(" "),
               },
             ],
@@ -1249,8 +1270,8 @@ async function createRedditSearchQueries(
               properties: {
                 queries: {
                   type: "array",
-                  minItems: 3,
-                  maxItems: 6,
+                  minItems: 5,
+                  maxItems: MAX_GENERATED_SEARCH_QUERIES,
                   items: { type: "string" },
                 },
               },
@@ -1305,9 +1326,11 @@ async function createRedditSearchQueries(
     );
   }
 
-  return [...new Set(queries)].slice(0, 6);
+  return [...new Set(queries)].slice(
+    0,
+    MAX_GENERATED_SEARCH_QUERIES,
+  );
 }
-
 
 function normalizeIntentText(value) {
   return typeof value === "string"
@@ -1316,6 +1339,115 @@ function normalizeIntentText(value) {
         .replace(/\s+/g, " ")
         .trim()
     : "";
+}
+
+
+function inferDiscoveryTarget(userQuery) {
+  const normalized = normalizeIntentText(userQuery);
+
+  if (!normalized) {
+    return "posts";
+  }
+
+  const explicitlyRequestsContent =
+    /\b(?:find|show|give|list|surface|return|search(?:\s+for)?)\s+(?:me\s+)?(?:reddit\s+)?(?:posts?|comments?|threads?|conversations?|discussions?|replies|content|mentions?)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:posts?|comments?|threads?|conversations?|discussions?|replies)\s+(?:where|that|which|about|from|by|showing|mentioning)\b/i.test(
+      normalized,
+    );
+
+  if (explicitlyRequestsContent) {
+    return "posts";
+  }
+
+  const explicitlyRequestsPeople =
+    /\b(?:people|persons?|users?|profiles?|accounts?|authors?|freelancers?|founders?|customers?|clients?|leads?|prospects?|candidates?|creators?|professionals?|developers?|designers?|marketers?|consultants?|contractors?|owners?|buyers?|sellers?|agencies?|businesses?|companies?|brands?|startups?|teams?)\b/i.test(
+      normalized,
+    ) ||
+    /^(?:find|show|give|list|surface|return)\s+(?:me\s+)?(?:someone|anyone|who)\b/i.test(
+      normalized,
+    );
+
+  return explicitlyRequestsPeople ? "people" : "posts";
+}
+
+function normalizeSearchMode(value) {
+  const normalized = cleanString(value).toLowerCase();
+  return normalized === "refresh" ? "refresh" : "discover";
+}
+
+function buildDeterministicSearchQueries(userQuery) {
+  const original = typeof userQuery === "string"
+    ? userQuery.trim().replace(/\s+/g, " ")
+    : "";
+
+  if (!original) {
+    return [];
+  }
+
+  const stripped = original
+    .replace(
+      /^(?:find|show|give|list|surface|return|search(?:\s+for)?)\s+(?:me\s+)?/i,
+      "",
+    )
+    .replace(
+      /^(?:reddit\s+)?(?:people|persons?|users?|profiles?|accounts?|authors?|posts?|comments?|threads?|conversations?|discussions?)\s+(?:who\s+|that\s+|which\s+)?/i,
+      "",
+    )
+    .trim();
+
+  const parts = stripped
+    .split(/\s*(?:,|;|\bor\b)\s*/i)
+    .map((value) => value.trim())
+    .filter((value) => value.length >= 3);
+
+  return [stripped, ...parts, original]
+    .filter(Boolean)
+    .filter((value, index, values) =>
+      values.findIndex(
+        (candidate) => candidate.toLowerCase() === value.toLowerCase(),
+      ) === index,
+    )
+    .slice(0, MAX_GENERATED_SEARCH_QUERIES);
+}
+
+function mergeSearchQueries(...queryGroups) {
+  const merged = [];
+  const seen = new Set();
+
+  for (const group of queryGroups) {
+    for (const value of Array.isArray(group) ? group : []) {
+      if (typeof value !== "string") {
+        continue;
+      }
+
+      const normalized = value.trim().replace(/\s+/g, " ");
+      const key = normalized.toLowerCase();
+
+      if (!normalized || seen.has(key)) {
+        continue;
+      }
+
+      seen.add(key);
+      merged.push(normalized);
+
+      if (merged.length >= MAX_GENERATED_SEARCH_QUERIES) {
+        return merged;
+      }
+    }
+  }
+
+  return merged;
+}
+
+function postIsInsideLookback(post, cutoffCreatedUtc) {
+  // Missing timestamps should not cause otherwise useful Reddit data to disappear.
+  return (
+    post?.createdUtc === null ||
+    post?.createdUtc === undefined ||
+    post.createdUtc >= cutoffCreatedUtc
+  );
 }
 
 function requestRequiresHelpSeeking(userQuery) {
@@ -1433,6 +1565,40 @@ function applyDeterministicRankingGuardrails(
 }
 
 
+function createDeterministicFallbackRanking(
+  userQuery,
+  post,
+) {
+  const matchedQueryCount = Array.isArray(post?.matchedQueries)
+    ? post.matchedQueries.length
+    : 0;
+
+  if (requestRequiresHelpSeeking(userQuery)) {
+    const hasHelpEvidence = postShowsHelpSeekingEvidence(post);
+
+    return {
+      score: hasHelpEvidence
+        ? Math.min(74, 60 + Math.max(0, matchedQueryCount - 1) * 4)
+        : 45,
+      matchesIntent: hasHelpEvidence,
+      reason: hasHelpEvidence
+        ? "Matched the Reddit search and contains direct help-seeking evidence."
+        : "The relevance scorer was unavailable and the post does not contain clear help-seeking evidence.",
+    };
+  }
+
+  return {
+    score: Math.min(
+      74,
+      60 + Math.max(0, matchedQueryCount - 1) * 4,
+    ),
+    matchesIntent: true,
+    reason:
+      "Matched the Reddit retrieval query while AI relevance scoring was unavailable.",
+  };
+}
+
+
 async function rankRedditPostsByIntent(
   userQuery,
   posts,
@@ -1442,15 +1608,21 @@ async function rankRedditPostsByIntent(
     return [];
   }
 
-  const candidates = posts.slice(0, 80).map((post, index) => ({
+  const candidates = posts.slice(0, MAX_RANKING_CANDIDATES).map((post, index) => ({
     candidateId: `candidate_${index}`,
     post,
   }));
 
   const batches = [];
 
-  for (let index = 0; index < candidates.length; index += 20) {
-    batches.push(candidates.slice(index, index + 20));
+  for (
+    let index = 0;
+    index < candidates.length;
+    index += RANKING_BATCH_SIZE
+  ) {
+    batches.push(
+      candidates.slice(index, index + RANKING_BATCH_SIZE),
+    );
   }
 
   const rankedBatchResults = await Promise.allSettled(
@@ -1473,8 +1645,10 @@ async function rankRedditPostsByIntent(
                   {
                     type: "input_text",
 text: [
-  "You are a general relevance ranker for Reddit opportunity discovery.",
+  "You are a general relevance ranker for Reddit opportunity and people discovery.",
   "Judge every candidate only against the user's ORIGINAL request.",
+  "When the request is for people, agencies, companies, freelancers, consultants, or other providers, treat a Reddit post as evidence about its author and decide whether the author appears to match the requested type or activity.",
+  "For a request asking for people offering a service, a credible self-promotional, for-hire, agency, consultant, portfolio, case-study, or service-description post can be strong positive evidence rather than a negative signal.",
   "Do not assume any industry, audience, product, service, use case, or desired outcome unless the user states it.",
 
   "First identify the requested target and the requested relationship, action, problem, behavior, or intent.",
@@ -1678,11 +1852,12 @@ text: [
 
   return candidates
     .map(({ candidateId, post }) => {
-      const ranking = scoreMap.get(candidateId);
-
-      if (!ranking) {
-        return null;
-      }
+      const ranking =
+        scoreMap.get(candidateId) ||
+        createDeterministicFallbackRanking(
+          userQuery,
+          post,
+        );
 
       const guardedRanking =
         applyDeterministicRankingGuardrails(
@@ -1941,14 +2116,46 @@ const searchRedditPostsFromZernio = onCall(
       data.subreddit,
     );
 
-    const sort = normalizeSort(data.sort);
+    const requestedSort = normalizeSort(data.sort);
     const limit = normalizeLimit(data.limit);
+    const resultView = inferDiscoveryTarget(query);
+    const searchMode = normalizeSearchMode(data.searchMode);
+
+    const defaultLookbackDays =
+      searchMode === "refresh"
+        ? DEFAULT_REFRESH_LOOKBACK_DAYS
+        : resultView === "people"
+          ? DEFAULT_PEOPLE_LOOKBACK_DAYS
+          : DEFAULT_POST_LOOKBACK_DAYS;
+
     const lookbackDays = normalizeLookbackDays(
       data.lookbackDays,
+      defaultLookbackDays,
     );
     const cutoffCreatedUtc =
       Math.floor(Date.now() / 1000) -
       lookbackDays * SECONDS_PER_DAY;
+
+    // The current Discover client sends sort=new. For initial discovery that
+    // kills recall, so use Reddit relevance retrieval unless this call is
+    // explicitly a refresh. Tracked-search refreshes can send searchMode=refresh.
+    const retrievalSort =
+      searchMode === "refresh"
+        ? "new"
+        : requestedSort === "new"
+          ? "relevance"
+          : requestedSort;
+
+    const retrievalLimit =
+      searchMode === "refresh"
+        ? limit
+        : Math.min(
+            MAX_LIMIT,
+            Math.max(
+              limit,
+              DISCOVER_RETRIEVAL_LIMIT_PER_QUERY,
+            ),
+          );
 
     const after = getOptionalString(
       data.after,
@@ -1998,7 +2205,7 @@ const searchRedditPostsFromZernio = onCall(
       accountId,
       query.toLowerCase(),
       subreddit || "all-reddit",
-      sort,
+      retrievalSort,
       `lookback-${lookbackDays}`,
       after || "first-page",
     );
@@ -2022,8 +2229,13 @@ const searchRedditPostsFromZernio = onCall(
         generatedQueries: [],
         subreddit: subreddit || null,
         restrictSubreddit,
-        sort,
+        requestedSort,
+        sort: retrievalSort,
+        retrievalSort,
+        resultView,
+        searchMode,
         limit,
+        retrievalLimit,
         lookbackDays,
         cutoffCreatedUtc,
         after: after || null,
@@ -2043,6 +2255,12 @@ const searchRedditPostsFromZernio = onCall(
         generatedQueries = await createRedditSearchQueries(
           query,
           openAiApiKey,
+          resultView,
+        );
+
+        generatedQueries = mergeSearchQueries(
+          generatedQueries,
+          buildDeterministicSearchQueries(query),
         );
       } catch (error) {
         // Do not take Discover down just because query expansion is unavailable.
@@ -2059,7 +2277,11 @@ const searchRedditPostsFromZernio = onCall(
           },
         );
 
-        generatedQueries = [query];
+        generatedQueries = buildDeterministicSearchQueries(query);
+
+        if (generatedQueries.length === 0) {
+          generatedQueries = [query];
+        }
       }
 
       const settledResponses = await Promise.allSettled(
@@ -2070,9 +2292,10 @@ const searchRedditPostsFromZernio = onCall(
             query: generatedQuery,
             subreddit,
             restrictSubreddit,
-            // Search newest posts first. Relevance is handled by OpenAI below.
-            sort: "new",
-            limit,
+            // Initial Discover retrieval should maximize recall. The AI layer
+            // ranks the larger candidate set afterward. Refresh calls use new.
+            sort: retrievalSort,
+            limit: retrievalLimit,
           }),
         ),
       );
@@ -2109,10 +2332,9 @@ const searchRedditPostsFromZernio = onCall(
           .map(normalizePost)
           .filter(Boolean)
           .filter((post) =>
-            post.createdUtc !== null &&
-            post.createdUtc >= cutoffCreatedUtc
+            postIsInsideLookback(post, cutoffCreatedUtc),
           )
-          .forEach((post) => {
+          .forEach((post, itemIndex) => {
             const key =
               post.zernioPostId ||
               post.permalink ||
@@ -2122,6 +2344,8 @@ const searchRedditPostsFromZernio = onCall(
               postMap.set(key, {
                 ...post,
                 matchedQueries: [generatedQuery],
+                __bestRetrievalRank: itemIndex,
+                __firstQueryIndex: responseIndex,
               });
               return;
             }
@@ -2133,6 +2357,12 @@ const searchRedditPostsFromZernio = onCall(
                 generatedQuery,
               ]),
             ];
+            existing.__bestRetrievalRank = Math.min(
+              Number.isFinite(existing.__bestRetrievalRank)
+                ? existing.__bestRetrievalRank
+                : Number.MAX_SAFE_INTEGER,
+              itemIndex,
+            );
           });
       });
 
@@ -2147,18 +2377,14 @@ const searchRedditPostsFromZernio = onCall(
             generatedQueries,
           },
         );
+
+        throw new Error(
+          "All Reddit retrieval requests failed before ranking.",
+        );
       }
 
       const candidatePosts = [...postMap.values()]
         .sort((first, second) => {
-          const dateDifference =
-            (second.createdUtc || 0) -
-            (first.createdUtc || 0);
-
-          if (dateDifference !== 0) {
-            return dateDifference;
-          }
-
           const queryDifference =
             (second.matchedQueries?.length || 0) -
             (first.matchedQueries?.length || 0);
@@ -2167,9 +2393,28 @@ const searchRedditPostsFromZernio = onCall(
             return queryDifference;
           }
 
+          // Preserve the provider's relevance ordering across generated queries.
+          // Rank 0 from query B should compete with rank 0 from query A instead
+          // of being buried simply because query A happened to run first.
+          const retrievalRankDifference =
+            (first.__bestRetrievalRank ?? Number.MAX_SAFE_INTEGER) -
+            (second.__bestRetrievalRank ?? Number.MAX_SAFE_INTEGER);
+
+          if (retrievalRankDifference !== 0) {
+            return retrievalRankDifference;
+          }
+
+          const dateDifference =
+            (second.createdUtc || 0) -
+            (first.createdUtc || 0);
+
+          if (dateDifference !== 0) {
+            return dateDifference;
+          }
+
           return (second.score || 0) - (first.score || 0);
         })
-        .slice(0, 80);
+        .slice(0, MAX_RANKING_CANDIDATES);
 
       let rankedPosts;
 
@@ -2212,17 +2457,24 @@ const searchRedditPostsFromZernio = onCall(
 
       const posts = rankedPosts
         .filter((post) =>
-          post.createdUtc !== null &&
-          post.createdUtc >= cutoffCreatedUtc
+          postIsInsideLookback(post, cutoffCreatedUtc),
         )
-        .map((post) => ({
-          ...post,
-          authorProfileStatus:
-            normalizeRedditUsername(post.author)
-              ? "pending"
-              : "unavailable",
-          authorProfile: null,
-        }));
+        .map((post) => {
+          const {
+            __bestRetrievalRank,
+            __firstQueryIndex,
+            ...cleanPost
+          } = post;
+
+          return {
+            ...cleanPost,
+            authorProfileStatus:
+              normalizeRedditUsername(post.author)
+                ? "pending"
+                : "unavailable",
+            authorProfile: null,
+          };
+        });
 
       const nextAfter = null;
       const before = null;
@@ -2242,8 +2494,13 @@ const searchRedditPostsFromZernio = onCall(
           generatedQueries,
           subreddit: subreddit || null,
           restrictSubreddit,
-          sort,
+          requestedSort,
+          sort: retrievalSort,
+          retrievalSort,
+          resultView,
+          searchMode,
           limit,
+          retrievalLimit,
           lookbackDays,
           cutoffCreatedUtc,
           after: after || null,
@@ -2264,8 +2521,12 @@ const searchRedditPostsFromZernio = onCall(
           query,
           generatedQueries,
           subreddit: subreddit || null,
-          sort,
+          requestedSort,
+          sort: retrievalSort,
+          resultView,
+          searchMode,
           limit,
+          retrievalLimit,
           lookbackDays,
           cutoffCreatedUtc,
           recentCandidateCount: candidatePosts.length,
@@ -2280,7 +2541,10 @@ const searchRedditPostsFromZernio = onCall(
         query,
         generatedQueries,
         subreddit: subreddit || null,
-        sort,
+        requestedSort,
+        sort: retrievalSort,
+        resultView,
+        searchMode,
         lookbackDays,
         cutoffCreatedUtc,
         resultCount: posts.length,

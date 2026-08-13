@@ -39,7 +39,6 @@ import {
   addDoc,
   collection,
   collectionGroup,
-  deleteDoc,
   doc,
   getDocs,
   limit,
@@ -48,7 +47,6 @@ import {
   serverTimestamp,
   updateDoc,
   where,
-  writeBatch,
   type DocumentData,
 } from "firebase/firestore";
 
@@ -983,7 +981,14 @@ function SimpleSidebarItem({
   }
 
   return (
-    <div className="group/sidebar-item relative">
+    <div
+      className="group/sidebar-item relative"
+      data-discover-search-menu={item.discoverSearchId ? "true" : undefined}
+      data-tracked-search-menu={
+        item.trackedSearchDocumentId ? "true" : undefined
+      }
+      data-relationship-list-menu={item.relationshipListId ? "true" : undefined}
+    >
       <Link
         href={item.href}
         aria-current={active ? "page" : undefined}
@@ -2126,11 +2131,22 @@ function DesktopSidebar() {
 
     if (!workspaceRef || !listId || deletingRelationshipListId) return;
 
+    const previousLists = lists;
+
+    setOpenRelationshipListMenuId(null);
     setDeletingRelationshipListId(listId);
+    setLists((current) =>
+      current.filter((list) => cleanId(list.id) !== listId),
+    );
 
     try {
-      await deleteDoc(doc(workspaceRef, "Lists", listId));
-      setOpenRelationshipListMenuId(null);
+      await updateDoc(doc(workspaceRef, "Lists", listId), {
+        active: false,
+        archived: true,
+        deleted: true,
+        status: "deleted",
+        updatedAt: serverTimestamp(),
+      });
 
       const activeListPath = `/records/${encodeURIComponent(listId)}`;
 
@@ -2142,6 +2158,7 @@ function DesktopSidebar() {
       }
     } catch (error) {
       console.error("Failed to delete relationship list:", error);
+      setLists(previousLists);
     } finally {
       setDeletingRelationshipListId(null);
     }
@@ -2223,8 +2240,6 @@ function DesktopSidebar() {
 
     const previousDiscoverHistory = discoverHistory;
 
-    // Remove it from the sidebar immediately. Firestore remains the source of
-    // truth and the item is restored only if the delete request fails.
     setOpenDiscoverSearchMenuId(null);
     setDeletingDiscoverSearchId(discoverSearchId);
     setDiscoverHistory((current) =>
@@ -2234,28 +2249,16 @@ function DesktopSidebar() {
     );
 
     try {
-      const searchRef = doc(
-        workspaceRef,
-        "redditSearches",
-        discoverSearchId,
+      await updateDoc(
+        doc(workspaceRef, "redditSearches", discoverSearchId),
+        {
+          status: "deleted",
+          deleted: true,
+          archived: true,
+          showInSidebar: false,
+          updatedAt: serverTimestamp(),
+        },
       );
-
-      const postsSnapshot = await getDocs(collection(searchRef, "posts"));
-      const postReferences = postsSnapshot.docs.map(
-        (postDocument) => postDocument.ref,
-      );
-
-      for (let index = 0; index < postReferences.length; index += 400) {
-        const batch = writeBatch(db);
-
-        postReferences
-          .slice(index, index + 400)
-          .forEach((postReference) => batch.delete(postReference));
-
-        await batch.commit();
-      }
-
-      await deleteDoc(searchRef);
 
       if (currentDiscoverSearchId === discoverSearchId) {
         router.replace("/discover", {
@@ -2279,7 +2282,6 @@ function DesktopSidebar() {
 
     const previousTrackedSearches = trackedSearches;
 
-    // Keep deletion instant and quiet instead of showing a browser dialog.
     setOpenTrackedSearchMenuId(null);
     setDeletingTrackedSearchId(trackedSearchDocumentId);
     setTrackedSearches((current) =>
@@ -2290,31 +2292,17 @@ function DesktopSidebar() {
     );
 
     try {
-      const trackedSearchRef = doc(
-        workspaceRef,
-        "trackedSearches",
-        trackedSearchDocumentId,
+      await updateDoc(
+        doc(workspaceRef, "trackedSearches", trackedSearchDocumentId),
+        {
+          isActive: false,
+          showInSidebar: false,
+          status: "deleted",
+          deleted: true,
+          archived: true,
+          updatedAt: serverTimestamp(),
+        },
       );
-
-      const resultsSnapshot = await getDocs(
-        collection(trackedSearchRef, "results"),
-      );
-
-      const resultReferences = resultsSnapshot.docs.map(
-        (resultDocument) => resultDocument.ref,
-      );
-
-      for (let index = 0; index < resultReferences.length; index += 400) {
-        const batch = writeBatch(db);
-
-        resultReferences
-          .slice(index, index + 400)
-          .forEach((resultReference) => batch.delete(resultReference));
-
-        await batch.commit();
-      }
-
-      await deleteDoc(trackedSearchRef);
 
       const selectedTrackedSearchId =
         typeof window !== "undefined"

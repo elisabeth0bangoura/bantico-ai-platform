@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged, type User } from "firebase/auth";
@@ -1259,7 +1259,7 @@ function OpportunityHoverCard({
   );
 }
 
-export default function OpportunityFeedPage() {
+function OpportunityFeedPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const selectedSearchId = searchParams.get("trackedSearchId")?.trim() || "";
@@ -2470,5 +2470,13 @@ export default function OpportunityFeedPage() {
           )
         : null}
     </main>
+  );
+}
+
+export default function OpportunityFeedPage() {
+  return (
+    <Suspense fallback={null}>
+      <OpportunityFeedPageContent />
+    </Suspense>
   );
 }

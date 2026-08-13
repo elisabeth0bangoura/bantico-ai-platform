@@ -1,6 +1,7 @@
 "use client";
 
 import React, {
+  Suspense,
   useEffect,
   useRef,
   useState,
@@ -1061,7 +1062,7 @@ async function resolveCanonicalWorkspace(
 }
 
 
-export default function PaywallPage() {
+function PaywallPageContent() {
   const router = useRouter();
   const searchParams =
     useSearchParams();
@@ -1472,5 +1473,13 @@ if (!paywallViewedRef.current) {
         ) : null}
       </div>
     </PageShell>
+  );
+}
+
+export default function PaywallPage() {
+  return (
+    <Suspense fallback={null}>
+      <PaywallPageContent />
+    </Suspense>
   );
 }

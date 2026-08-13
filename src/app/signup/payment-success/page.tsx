@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   collection,
@@ -295,7 +295,7 @@ function getBillingAnalytics(
   };
 }
 
-export default function PaymentSuccessPage() {
+function PaymentSuccessContent() {
   const searchParams =
     useSearchParams();
 
@@ -450,7 +450,7 @@ export default function PaymentSuccessPage() {
         window.setTimeout(
           () => {
             window.location.replace(
-              "/records/All-Realtionships",
+              "/records/All-Relationships",
             );
           },
           250,
@@ -603,5 +603,13 @@ export default function PaymentSuccessPage() {
         <div className="mt-6 h-5 w-5 animate-spin rounded-full border-2 border-[#E4E4E7] border-t-[#202020]" />
       </div>
     </main>
+  );
+}
+
+export default function PaymentSuccessPage() {
+  return (
+    <Suspense fallback={null}>
+      <PaymentSuccessContent />
+    </Suspense>
   );
 }

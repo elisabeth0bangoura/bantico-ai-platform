@@ -870,14 +870,6 @@ export default function RoadmapPanel({
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => ideaInputRef.current?.focus()}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-[6px] border border-[#E6E6E6] bg-white px-3 text-[13px] font-medium text-[#4A4A4A] shadow-[0_1px_1px_rgba(0,0,0,0.02)] transition hover:bg-[#F7F7F7] hover:text-[#1F1F1F] active:bg-[#F1F1F1]"
-                      >
-                        <Plus className="h-4 w-4" strokeWidth={2} />
-                        Add idea
-                      </button>
                     </div>
 
                     <div className="mt-7 flex items-center gap-6 border-b border-[#ECECEE]">

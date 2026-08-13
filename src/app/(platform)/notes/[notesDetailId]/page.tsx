@@ -10,11 +10,17 @@ import React, {
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
+  collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
+  query,
   serverTimestamp,
   setDoc,
+  where,
   type DocumentData,
 } from "firebase/firestore";
 import {
@@ -279,6 +285,312 @@ function readRouteParamValue(value: unknown) {
   }
 
   return decodeURIComponent(String(value || "")).trim();
+}
+
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanWorkspaceValue(value: unknown) {
+  return String(value ?? "").trim();
+}
+
+function persistNoteWorkspaceContext(
+  context: BanticoWorkspaceContext,
+) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block note loading.
+  }
+}
+
+function readStoredNoteWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage
+        .getItem(ORGANISATION_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("banticoOrganisationId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("organisationId")
+        ?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage
+        .getItem(WORKSPACE_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("bantico:selectedWorkspaceId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("workspaceId")
+        ?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceValue(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceValue(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveNoteWorkspaceContext(
+  user: User,
+  item?: {
+    organisationId?: string;
+    workspaceId?: string;
+  },
+): Promise<BanticoWorkspaceContext> {
+  const itemOrganisationId =
+    cleanWorkspaceValue(item?.organisationId);
+  const itemWorkspaceId =
+    cleanWorkspaceValue(item?.workspaceId);
+
+  if (itemOrganisationId && itemWorkspaceId) {
+    const snapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        itemOrganisationId,
+        "WorkSpace",
+        itemWorkspaceId,
+      ),
+    );
+
+    if (snapshot.exists()) {
+      const context = {
+        organisationId: itemOrganisationId,
+        workspaceId: itemWorkspaceId,
+      };
+      persistNoteWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const snapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (snapshot.exists()) {
+        const context = { organisationId, workspaceId };
+        persistNoteWorkspaceContext(context);
+        return context;
+      }
+    }
+  }
+
+  const stored = readStoredNoteWorkspaceContext();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const snapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (snapshot.exists()) {
+      persistNoteWorkspaceContext(stored);
+      return stored;
+    }
+  }
+
+  const ownedOrganisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", user.uid),
+      limit(10),
+    ),
+  );
+
+  for (const organisationDocument of ownedOrganisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId = cleanWorkspaceValue(
+      organisationData.currentWorkspaceId,
+    );
+
+    if (currentWorkspaceId) {
+      const snapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          currentWorkspaceId,
+        ),
+      );
+
+      if (snapshot.exists()) {
+        const context = {
+          organisationId,
+          workspaceId: currentWorkspaceId,
+        };
+        persistNoteWorkspaceContext(context);
+        return context;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        limit(10),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistNoteWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  // Team-member fallback. Canonical membership lives in:
+  // Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{uid}
+  const peopleMatches = await getDocs(
+    query(
+      collectionGroup(db, "People"),
+      where("uid", "==", user.uid),
+      limit(20),
+    ),
+  );
+
+  for (const personDocument of peopleMatches.docs) {
+    const personData =
+      personDocument.data() as Record<string, unknown>;
+    const status =
+      cleanWorkspaceValue(personData.status).toLowerCase();
+
+    if (
+      status === "inactive" ||
+      status === "disabled" ||
+      status === "removed"
+    ) {
+      continue;
+    }
+
+    const organisationId =
+      cleanWorkspaceValue(personData.organisationId) ||
+      cleanWorkspaceValue(personData.organizationId);
+    const workspaceId =
+      cleanWorkspaceValue(personData.workspaceId) ||
+      cleanWorkspaceValue(personData.workSpaceId);
+
+    if (!organisationId || !workspaceId) continue;
+
+    const context = { organisationId, workspaceId };
+    persistNoteWorkspaceContext(context);
+    return context;
+  }
+
+  throw new Error(
+    "Your Bantico Organisation / WorkSpace could not be resolved.",
+  );
+}
+
+function getNoteWorkspaceRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
 }
 
 function noteTypeLabel(type: NoteSeedType) {
@@ -1953,8 +2265,12 @@ type NoteTakeComponentItem = {
   workId?: string;
   clientWorkId?: string;
   clientId?: string;
-  projectId?: string;
+  organisationId?: string;
   workspaceId?: string;
+
+  // Legacy fields are accepted only so older callers do not break.
+  // They are never used as Firestore storage paths.
+  projectId?: string;
   ownerUid?: string;
   businessId?: string;
   activeWork?: string;
@@ -2084,37 +2400,11 @@ export default function NoteTakeComponent({
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceLoadError, setWorkspaceLoadError] =
+    useState("");
   const [sidebarUserName, setSidebarUserName] = useState("User");
-
-  const ownerUid = readRouteParamValue(
-    item?.ownerUid ||
-      item?.businessId ||
-      searchParams.get("ownerUid") ||
-      searchParams.get("ownerUidForReads") ||
-      searchParams.get("businessId") ||
-      searchParams.get("workspaceId") ||
-      authUser?.uid ||
-      "",
-  );
-
-  const workspaceId = readRouteParamValue(
-    item?.workspaceId ||
-      item?.projectId ||
-      searchParams.get("workspaceId") ||
-      ownerUid ||
-      "",
-  );
-
-  const projectId = readRouteParamValue(
-    item?.projectId ||
-      searchParams.get("projectId") ||
-      searchParams.get("ProjectsID") ||
-      searchParams.get("selectedProjectId") ||
-      searchParams.get("activeProjectId") ||
-      searchParams.get("currentProjectId") ||
-      workspaceId ||
-      "",
-  );
 
   const noteExistsInFirebaseRef = useRef(false);
 
@@ -2405,21 +2695,20 @@ export default function NoteTakeComponent({
   async function deleteCurrentNote() {
     setShowNoteMenu(false);
 
-    if (ownerUid && projectId && notesDetailId) {
+    if (workspaceContext && notesDetailId) {
       try {
         await deleteDoc(
           doc(
-            db,
-            "businesses",
-            ownerUid,
-            "Projects",
-            projectId,
-            "Notes",
+            getNoteWorkspaceRef(workspaceContext),
+            "notes",
             notesDetailId,
           ),
         );
       } catch (error) {
-        console.error("Failed to delete note:", error);
+        console.error(
+          "Failed to delete Organisation note:",
+          error,
+        );
       }
     }
 
@@ -2445,11 +2734,43 @@ export default function NoteTakeComponent({
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setAuthUser(nextUser);
-      setAuthReady(true);
+      setWorkspaceContext(null);
+      setWorkspaceLoadError("");
+
+      if (!nextUser) {
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthReady(false);
+
+      void resolveNoteWorkspaceContext(nextUser, {
+        organisationId: item?.organisationId,
+        workspaceId: item?.workspaceId,
+      })
+        .then((context) => {
+          setWorkspaceContext(context);
+          setWorkspaceLoadError("");
+        })
+        .catch((error) => {
+          console.error(
+            "Note Organisation / WorkSpace could not be resolved:",
+            error,
+          );
+          setWorkspaceContext(null);
+          setWorkspaceLoadError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico Organisation / WorkSpace could not be found.",
+          );
+        })
+        .finally(() => {
+          setAuthReady(true);
+        });
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [item?.organisationId, item?.workspaceId]);
 
 
   useEffect(() => {
@@ -2462,9 +2783,23 @@ export default function NoteTakeComponent({
       };
     }
 
-    setSidebarUserName(resolveSidebarUserName(null, authUser));
+    setSidebarUserName(
+      resolveSidebarUserName(null, authUser),
+    );
 
-    void getDoc(doc(db, "users", authUser.uid))
+    if (!workspaceContext) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    void getDoc(
+      doc(
+        getNoteWorkspaceRef(workspaceContext),
+        "People",
+        authUser.uid,
+      ),
+    )
       .then((snapshot) => {
         if (cancelled) return;
 
@@ -2476,13 +2811,20 @@ export default function NoteTakeComponent({
         );
       })
       .catch((error) => {
-        console.warn("Could not load the sidebar user profile for this note.", error);
+        console.warn(
+          "Could not load the Organisation People profile for this note.",
+          error,
+        );
       });
 
     return () => {
       cancelled = true;
     };
-  }, [authUser]);
+  }, [
+    authUser,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -2503,7 +2845,7 @@ export default function NoteTakeComponent({
 
     const activeNote = note;
 
-    if (!ownerUid || !projectId) {
+    if (!workspaceContext) {
       noteExistsInFirebaseRef.current = false;
       setBlocks(createDefaultBlocks(activeNote));
       setStatus(isTemplateMode ? "draft" : "active");
@@ -2514,20 +2856,15 @@ export default function NoteTakeComponent({
       return;
     }
 
-    const activeOwnerUid = ownerUid;
-    const activeProjectId = projectId;
+    const resolvedWorkspaceContext = workspaceContext;
     const activeNoteId = notesDetailId;
     let cancelled = false;
 
     async function loadNotePage() {
       try {
         const noteRef = doc(
-          db,
-          "businesses",
-          activeOwnerUid,
-          "Projects",
-          activeProjectId,
-          "Notes",
+          getNoteWorkspaceRef(resolvedWorkspaceContext),
+          "notes",
           activeNoteId,
         );
         const snap = await getDoc(noteRef);
@@ -2578,22 +2915,27 @@ export default function NoteTakeComponent({
     return () => {
       cancelled = true;
     };
-  }, [authReady, initialRecord, isTemplateMode, note, notesDetailId, ownerUid, projectId]);
+  }, [
+    authReady,
+    initialRecord,
+    isTemplateMode,
+    note,
+    notesDetailId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!authReady) return;
     if (!pageLoaded) return;
     if (!note) return;
     if (!notesDetailId) return;
-    if (!ownerUid) return;
-    if (!projectId) return;
+    if (!workspaceContext) return;
 
     const activeNote = note;
     const activeNoteId = notesDetailId;
-    const activeOwnerUid = ownerUid;
-    const activeProjectId = projectId;
-    const activeWorkspaceId = workspaceId || activeOwnerUid;
-    const activeUserUid = authUser?.uid || activeOwnerUid;
+    const resolvedWorkspaceContext = workspaceContext;
+    const activeUserUid = authUser?.uid || "";
 
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
@@ -2604,12 +2946,8 @@ export default function NoteTakeComponent({
     saveTimerRef.current = window.setTimeout(async () => {
       try {
         const noteRef = doc(
-          db,
-          "businesses",
-          activeOwnerUid,
-          "Projects",
-          activeProjectId,
-          "Notes",
+          getNoteWorkspaceRef(resolvedWorkspaceContext),
+          "notes",
           activeNoteId,
         );
         const textPreview = getNoteTextPreview(blocks);
@@ -2642,7 +2980,10 @@ export default function NoteTakeComponent({
           kind: isTemplateMode ? "templates" : "notes",
           noteKind: isTemplateMode ? "template" : "note",
           templateMode: isTemplateMode,
-          projectId: activeProjectId,
+          organisationId:
+            resolvedWorkspaceContext.organisationId,
+          workspaceId:
+            resolvedWorkspaceContext.workspaceId,
           group: activeNote.group || "Today",
           updatedLabel: "Updated today",
           updatedRaw: "Today",
@@ -2677,9 +3018,6 @@ export default function NoteTakeComponent({
             cleanRecord.type === "Company" ? cleanRecord.domain : "",
           logoUrl: cleanRecord.logoUrl || "",
           blocks: serializeBlocksForFirestore(blocks),
-          ownerUid: activeOwnerUid,
-          businessId: activeOwnerUid,
-          workspaceId: activeWorkspaceId,
           updatedAt: serverTimestamp(),
           updatedByUid: activeUserUid,
         };
@@ -2736,12 +3074,11 @@ export default function NoteTakeComponent({
     noteRecord.source,
     noteRecord.type,
     notesDetailId,
-    ownerUid,
-    projectId,
     pageLoaded,
     pageTitle,
     status,
-    workspaceId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   useEffect(() => {
@@ -2958,22 +3295,27 @@ export default function NoteTakeComponent({
   }
 
   async function uploadImageFile(file: File, imageId: string) {
-    if (!ownerUid || !projectId || !notesDetailId) {
+    if (!workspaceContext || !notesDetailId) {
       throw new Error("Note is still loading. Please try again.");
     }
 
     const storage = getStorage();
-    const safeName = safeStorageFileName(file.name || `${imageId}.png`);
-    const imagePath = `businesses/${ownerUid}/Projects/${projectId}/Notes/${notesDetailId}/images/${imageId}-${safeName}`;
+    const safeName = safeStorageFileName(
+      file.name || `${imageId}.png`,
+    );
+    const imagePath =
+      `Organisation/${workspaceContext.organisationId}` +
+      `/WorkSpace/${workspaceContext.workspaceId}` +
+      `/notes/${notesDetailId}` +
+      `/images/${imageId}-${safeName}`;
     const ref = storageRef(storage, imagePath);
 
     await uploadBytes(ref, file, {
       contentType: file.type || "image/png",
       customMetadata: {
-        ownerUid,
-        businessId: ownerUid,
-        workspaceId: workspaceId || ownerUid,
-        projectId,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        uploadedByUid: authUser?.uid || "",
         noteId: notesDetailId,
         blockId: imageId,
       },
@@ -4496,6 +4838,12 @@ export default function NoteTakeComponent({
           </div>
         </div>
       </header>
+
+      {workspaceLoadError ? (
+        <div className="mx-auto mt-3 w-full max-w-[720px] rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
+          {workspaceLoadError}
+        </div>
+      ) : null}
 
       <main
         onContextMenu={(event) => {

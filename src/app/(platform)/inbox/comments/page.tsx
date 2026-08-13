@@ -8,9 +8,16 @@ import React, {
   useRef,
   useState,
 } from "react";
+import type { User } from "firebase/auth";
 import {
   collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query as firestoreQuery,
+  where,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -37,12 +44,17 @@ import {
   Search,
   Sparkles,
   Star,
+  Trash2,
   UserRound,
   Workflow,
   X,
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 import type {
   RedditCommentItem,
   RedditPostItem,
@@ -50,6 +62,357 @@ import type {
 
 const SYNC_REDDIT_COMMENTS_URL =
   "https://syncredditcommentsfromzernio-d75swaux4a-ew.a.run.app";
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_SESSION_KEY =
+  "bantico.signup.organisationId";
+
+const WORKSPACE_ID_SESSION_KEY =
+  "bantico.signup.workspaceId";
+
+const SIGNUP_STORAGE_KEY =
+  "bantico_signup_draft";
+
+function cleanWorkspaceId(
+  value: unknown,
+) {
+  const raw =
+    String(value ?? "").trim();
+
+  if (
+    !raw ||
+    raw === "." ||
+    raw === ".." ||
+    raw === "/" ||
+    raw === "null" ||
+    raw === "undefined" ||
+    raw === "false" ||
+    raw === "[object Object]"
+  ) {
+    return "";
+  }
+
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function persistWorkspaceContext(
+  context: BanticoWorkspaceContext,
+) {
+  if (
+    typeof window === "undefined"
+  ) {
+    return;
+  }
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_SESSION_KEY,
+      context.organisationId,
+    );
+
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_SESSION_KEY,
+      context.workspaceId,
+    );
+
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block the comments page.
+  }
+}
+
+function readStoredWorkspaceContext():
+  BanticoWorkspaceContext {
+  if (
+    typeof window === "undefined"
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    const params =
+      new URLSearchParams(
+        window.location.search,
+      );
+
+    organisationId =
+      cleanWorkspaceId(
+        params.get(
+          "organisationId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        params.get(
+          "organizationId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.sessionStorage.getItem(
+          ORGANISATION_ID_SESSION_KEY,
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem(
+          "banticoOrganisationId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem(
+          "organisationId",
+        ),
+      );
+
+    workspaceId =
+      cleanWorkspaceId(
+        params.get(
+          "workspaceId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        params.get(
+          "workSpaceId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.sessionStorage.getItem(
+          WORKSPACE_ID_SESSION_KEY,
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem(
+          "bantico:selectedWorkspaceId",
+        ),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem(
+          "workspaceId",
+        ),
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      const rawDraft =
+        window.sessionStorage.getItem(
+          SIGNUP_STORAGE_KEY,
+        );
+
+      if (rawDraft) {
+        const draft =
+          JSON.parse(
+            rawDraft,
+          ) as {
+            organisationId?: unknown;
+            organizationId?: unknown;
+            workspaceId?: unknown;
+            workSpaceId?: unknown;
+          };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceId(
+            draft.organisationId,
+          ) ||
+          cleanWorkspaceId(
+            draft.organizationId,
+          );
+
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceId(
+            draft.workspaceId,
+          ) ||
+          cleanWorkspaceId(
+            draft.workSpaceId,
+          );
+      }
+    }
+  } catch {
+    // Ignore malformed/unavailable browser storage.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+async function resolveWorkspaceContext(
+  user: User,
+): Promise<BanticoWorkspaceContext> {
+  const stored =
+    readStoredWorkspaceContext();
+
+  if (
+    stored.organisationId &&
+    stored.workspaceId
+  ) {
+    const workspaceSnapshot =
+      await getDoc(
+        doc(
+          db,
+          "Organisation",
+          stored.organisationId,
+          "WorkSpace",
+          stored.workspaceId,
+        ),
+      );
+
+    if (
+      workspaceSnapshot.exists()
+    ) {
+      persistWorkspaceContext(
+        stored,
+      );
+
+      return stored;
+    }
+  }
+
+  const organisations =
+    await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+        ),
+        where(
+          "ownerUid",
+          "==",
+          user.uid,
+        ),
+        limit(5),
+      ),
+    );
+
+  for (
+    const organisationDocument
+    of organisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+
+    const organisationData =
+      organisationDocument.data() as
+        Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanWorkspaceId(
+        organisationData
+          .currentWorkspaceId,
+      );
+
+    if (currentWorkspaceId) {
+      const currentWorkspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            currentWorkspaceId,
+          ),
+        );
+
+      if (
+        currentWorkspaceSnapshot.exists()
+      ) {
+        const context = {
+          organisationId,
+          workspaceId:
+            currentWorkspaceId,
+        };
+
+        persistWorkspaceContext(
+          context,
+        );
+
+        return context;
+      }
+    }
+
+    const workspaces =
+      await getDocs(
+        firestoreQuery(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+          ),
+          where(
+            "ownerUid",
+            "==",
+            user.uid,
+          ),
+          limit(5),
+        ),
+      );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId:
+          workspaces.docs[0].id,
+      };
+
+      persistWorkspaceContext(
+        context,
+      );
+
+      return context;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation/WorkSpace could not be resolved.",
+  );
+}
+
+function getWorkspaceRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
 
 type PostStatus =
   | "Monitoring"
@@ -88,12 +451,25 @@ type SyncResponse = {
   postsFound?: number;
   postsSynced?: number;
   commentsSynced?: number;
+  pagesFetched?: number;
+  accountsQueried?: number;
+  accountsFailed?: number;
+  upstreamComplete?: boolean;
+  failedAccounts?: Array<unknown>;
   failedPosts?: Array<{
     postId?: string;
     accountId?: string;
     subreddit?: string | null;
     error?: string;
   }>;
+};
+
+type DeleteCommentResponse = {
+  success?: boolean;
+  action?: string;
+  accountId?: string;
+  postId?: string;
+  commentId?: string;
 };
 
 type MainTabDefinition = {
@@ -1911,9 +2287,11 @@ function ActivityItem({
 }
 
 function EmbeddedCommentsPanel({
+  workspaceContext,
   post,
   comments,
 }: {
+  workspaceContext: BanticoWorkspaceContext;
   post: PostRecord;
   comments: LiveCommentItem[];
 }) {
@@ -1930,8 +2308,20 @@ function EmbeddedCommentsPanel({
       null,
     );
 
-  const [replyCopied, setReplyCopied] =
+  const [isSendingReply, setIsSendingReply] =
     useState(false);
+
+  const [replyError, setReplyError] =
+    useState("");
+
+  const [replyStatus, setReplyStatus] =
+    useState("");
+
+  // Replies sent from this panel live in local UI state first.
+  // We do NOT run a Reddit/Firestore sync after Send. The user can
+  // explicitly press Sync Reddit later to refresh the backend copy.
+  const [optimisticReplies, setOptimisticReplies] =
+    useState<LiveCommentItem[]>([]);
 
   const [showAllComments, setShowAllComments] =
     useState(false);
@@ -1939,12 +2329,23 @@ function EmbeddedCommentsPanel({
   const [activityMenu, setActivityMenu] =
     useState<ActivityMenuState>(null);
 
+  const [deletingCommentId, setDeletingCommentId] =
+    useState("");
+
+  const [commentActionError, setCommentActionError] =
+    useState("");
+
   useEffect(() => {
     setReplyText("");
     setReplyTarget(null);
-    setReplyCopied(false);
+    setIsSendingReply(false);
+    setReplyError("");
+    setReplyStatus("");
+    setOptimisticReplies([]);
     setShowAllComments(false);
     setActivityMenu(null);
+    setDeletingCommentId("");
+    setCommentActionError("");
   }, [post.id]);
 
   useEffect(() => {
@@ -1982,10 +2383,81 @@ function EmbeddedCommentsPanel({
     };
   }, []);
 
+  const displayComments = useMemo(() => {
+    if (optimisticReplies.length === 0) {
+      return comments;
+    }
+
+    const merged = [...comments];
+
+    for (const optimisticReply of optimisticReplies) {
+      // If Firestore already contains this exact reply (for example after
+      // the user manually pressed Sync Reddit), do not render a duplicate.
+      const alreadySynced = merged.some(
+        (comment) =>
+          comment.username.toLowerCase() ===
+            optimisticReply.username.toLowerCase() &&
+          (comment.parentId || "") ===
+            (optimisticReply.parentId || "") &&
+          comment.body.trim() ===
+            optimisticReply.body.trim(),
+      );
+
+      if (alreadySynced) {
+        continue;
+      }
+
+      if (optimisticReply.parentId) {
+        const parentIndex = merged.findIndex(
+          (comment) =>
+            comment.id ===
+            optimisticReply.parentId,
+        );
+
+        if (parentIndex >= 0) {
+          // Put the local reply directly underneath the comment that was
+          // replied to instead of appending it somewhere else in Activity.
+          let insertAt = parentIndex + 1;
+
+          while (
+            insertAt < merged.length &&
+            merged[insertAt].parentId ===
+              optimisticReply.parentId &&
+            merged[insertAt].id.startsWith(
+              "optimistic-reply-",
+            )
+          ) {
+            insertAt += 1;
+          }
+
+          merged.splice(
+            insertAt,
+            0,
+            optimisticReply,
+          );
+          continue;
+        }
+      }
+
+      merged.push(optimisticReply);
+    }
+
+    // Recalculate the "Needs reply" state against the locally merged
+    // thread so the target immediately stops showing as unanswered.
+    return enrichCommentsWithReplyState(
+      merged,
+      post.author,
+    );
+  }, [
+    comments,
+    optimisticReplies,
+    post.author,
+  ]);
+
   const potentialComments =
     useMemo(
       () =>
-        comments.filter(
+        displayComments.filter(
           (comment) =>
             comment.intent &&
             comment.intent !==
@@ -1994,25 +2466,25 @@ function EmbeddedCommentsPanel({
               comment.username,
             ),
         ),
-      [comments],
+      [displayComments],
     );
 
   const needsReplyComments =
     useMemo(
       () =>
-        comments.filter(
+        displayComments.filter(
           (comment) =>
             comment.needsReply,
         ),
-      [comments],
+      [displayComments],
     );
 
   const visibleActivity = useMemo(() => {
     if (showAllComments) {
-      return comments;
+      return displayComments;
     }
 
-    const relevant = comments.filter(
+    const relevant = displayComments.filter(
       (comment) =>
         !/^automoderator$/i.test(
           comment.username,
@@ -2020,16 +2492,16 @@ function EmbeddedCommentsPanel({
         (comment.intent !==
           "Low intent" ||
           comment.needsReply ||
-          /^(you|elisabethbuilds)$/i.test(
-            comment.username,
-          )),
+          comment.username.toLowerCase() ===
+            post.author.toLowerCase()),
     );
 
     return relevant.length > 0
       ? relevant
-      : comments.slice(0, 5);
+      : displayComments.slice(0, 5);
   }, [
-    comments,
+    displayComments,
+    post.author,
     showAllComments,
   ]);
 
@@ -2045,8 +2517,8 @@ function EmbeddedCommentsPanel({
   );
 
   const postSummary = useMemo(() => {
-    const opening = `This post received ${comments.length} ${
-      comments.length === 1
+    const opening = `This post received ${displayComments.length} ${
+      displayComments.length === 1
         ? "comment"
         : "comments"
     }.`;
@@ -2077,7 +2549,7 @@ function EmbeddedCommentsPanel({
 
     return `${opening}${relationshipSentence}${replySentence}`;
   }, [
-    comments.length,
+    displayComments.length,
     needsReplyComments.length,
     potentialComments.length,
     strongestNames,
@@ -2086,7 +2558,7 @@ function EmbeddedCommentsPanel({
   const copyFullThread = async () => {
     const transcript = [
       `${post.title}\n${post.body}`,
-      ...comments.map(
+      ...displayComments.map(
         (comment) =>
           `u/${comment.username} · ${comment.createdAtLabel}\n${comment.body}`,
       ),
@@ -2105,21 +2577,254 @@ function EmbeddedCommentsPanel({
     const cleanedReply =
       replyText.trim();
 
-    if (!cleanedReply) {
+    if (
+      !cleanedReply ||
+      isSendingReply
+    ) {
       return;
     }
 
-    await navigator.clipboard.writeText(
-      cleanedReply,
-    );
+    if (
+      !post.accountId ||
+      !post.zernioPostId
+    ) {
+      setReplyError(
+        "This Reddit post is missing the IDs required to send a reply.",
+      );
+      return;
+    }
 
-    setReplyCopied(true);
+    const targetAtSend = replyTarget;
+    const optimisticId =
+      `optimistic-reply-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
 
-    window.open(
-      post.permalink,
-      "_blank",
-      "noopener,noreferrer",
+    const optimisticReply: LiveCommentItem = {
+      id: optimisticId,
+      postId: post.id,
+      parentId:
+        targetAtSend?.id ||
+        undefined,
+      username: post.author,
+      avatarUrl:
+        post.authorAvatarUrl,
+      body: cleanedReply,
+      createdAtLabel: "Just now",
+      score: 0,
+      intent: "Low intent",
+      intentScore: 0.2,
+      needsReply: false,
+      depth: targetAtSend
+        ? ((targetAtSend as LiveCommentItem)
+            .depth ?? 0) + 1
+        : 0,
+      isTopLevel: !targetAtSend,
+    };
+
+    const isDeadlineExceeded = (
+      error: unknown,
+    ) => {
+      if (
+        !error ||
+        typeof error !== "object"
+      ) {
+        return false;
+      }
+
+      const candidate = error as {
+        code?: unknown;
+        message?: unknown;
+      };
+
+      const code =
+        typeof candidate.code === "string"
+          ? candidate.code.toLowerCase()
+          : "";
+
+      const message =
+        typeof candidate.message === "string"
+          ? candidate.message.toLowerCase()
+          : "";
+
+      return (
+        code.includes(
+          "deadline-exceeded",
+        ) ||
+        message.includes(
+          "deadline-exceeded",
+        )
+      );
+    };
+
+    // Optimistic UI: render the reply immediately in the exact thread
+    // location before waiting for Reddit. Nothing is refetched here.
+    setOptimisticReplies(
+      (current) => [
+        ...current,
+        optimisticReply,
+      ],
     );
+    setReplyText("");
+    setReplyTarget(null);
+    setReplyError("");
+    setReplyStatus("Reply added.");
+    setIsSendingReply(true);
+
+    try {
+      const functions =
+        getFunctions(
+          auth.app,
+          "europe-west1",
+        );
+
+      const sendReply =
+        httpsCallableFromURL<
+          {
+            action: "reply_comment";
+            organisationId: string;
+            workspaceId: string;
+            accountId: string;
+            postId: string;
+            commentId?: string;
+            message: string;
+            subreddit?: string;
+          },
+          {
+            success?: boolean;
+            action?: string;
+            accountId?: string;
+            postId?: string;
+            commentId?: string | null;
+          }
+        >(
+          functions,
+          SYNC_REDDIT_COMMENTS_URL,
+          {
+            timeout: 15_000,
+          },
+        );
+
+      const result =
+        await sendReply({
+          action:
+            "reply_comment",
+          organisationId:
+            workspaceContext
+              .organisationId,
+          workspaceId:
+            workspaceContext
+              .workspaceId,
+          accountId:
+            post.accountId,
+          postId:
+            post.zernioPostId,
+          commentId:
+            targetAtSend?.id ||
+            undefined,
+          message:
+            cleanedReply,
+          subreddit:
+            post.subreddit ||
+            undefined,
+        });
+
+      if (
+        result.data?.success === false
+      ) {
+        throw new Error(
+          "Reddit did not confirm the reply.",
+        );
+      }
+
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Comment Sent",
+          {
+            userId:
+              currentUser.uid,
+            source:
+              "reddit_comments",
+            platform:
+              "reddit",
+            organisationId:
+              workspaceContext
+                .organisationId,
+            workspaceId:
+              workspaceContext
+                .workspaceId,
+            postId:
+              post.zernioPostId,
+            firestorePostId:
+              post.firestoreId,
+            subreddit:
+              post.subreddit,
+            commentId:
+              result.data?.commentId ||
+              "",
+            parentCommentId:
+              targetAtSend?.id ||
+              "",
+            replyType:
+              targetAtSend
+                ? "reply"
+                : "top_level",
+            targetUsername:
+              targetAtSend?.username ||
+              "",
+            messageLength:
+              cleanedReply.length,
+          },
+        );
+      }
+
+      // IMPORTANT: Do not call synchronizeComments here.
+      // The local reply stays exactly where it was inserted. The user
+      // can press Sync Reddit later when they want a backend refresh.
+      setReplyStatus("Reply sent.");
+    } catch (error) {
+      console.error(
+        "Reddit comment reply could not be confirmed immediately",
+        error,
+      );
+
+      if (isDeadlineExceeded(error)) {
+        // A timeout is not a confirmed failure. Keep the optimistic reply
+        // visible and let the next manual Sync Reddit reconcile the thread.
+        setReplyError("");
+        setReplyStatus(
+          "Reply submitted. Use Sync Reddit later to refresh.",
+        );
+      } else {
+        // A real send failure should not leave a fake local reply behind.
+        setOptimisticReplies(
+          (current) =>
+            current.filter(
+              (comment) =>
+                comment.id !==
+                optimisticId,
+            ),
+        );
+        setReplyError(
+          error instanceof Error
+            ? error.message
+            : "Could not send this Reddit reply.",
+        );
+        setReplyStatus("");
+        // Restore the draft so the user can retry without retyping.
+        setReplyText(cleanedReply);
+        setReplyTarget(targetAtSend);
+      }
+    } finally {
+      setIsSendingReply(false);
+    }
   };
 
   const copyComment = async (
@@ -2132,9 +2837,129 @@ function EmbeddedCommentsPanel({
     setActivityMenu(null);
   };
 
+
+  const deleteCommentFromReddit = async (
+    comment: RedditCommentItem,
+  ) => {
+    const isOwnComment =
+      /^you$/i.test(
+        comment.username,
+      ) ||
+      comment.username.toLowerCase() ===
+        post.author.toLowerCase();
+
+    if (!isOwnComment) {
+      setCommentActionError(
+        "You can only delete comments posted by your connected Reddit account.",
+      );
+      setActivityMenu(null);
+      return;
+    }
+
+    if (
+      !post.accountId ||
+      !post.zernioPostId ||
+      !comment.id
+    ) {
+      setCommentActionError(
+        "This Reddit comment is missing the IDs required for deletion.",
+      );
+      setActivityMenu(null);
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Delete this comment from Reddit? This permanently deletes the actual Reddit comment, not only the Bantico copy.",
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setDeletingCommentId(
+      comment.id,
+    );
+    setCommentActionError("");
+    setActivityMenu(null);
+
+    try {
+      const functions =
+        getFunctions(
+          auth.app,
+          "europe-west1",
+        );
+
+      const deleteComment =
+        httpsCallableFromURL<
+          {
+            action: "delete_comment";
+            organisationId: string;
+            workspaceId: string;
+            accountId: string;
+            postId: string;
+            commentId: string;
+          },
+          DeleteCommentResponse
+        >(
+          functions,
+          SYNC_REDDIT_COMMENTS_URL,
+          {
+            timeout: 120_000,
+          },
+        );
+
+      const result =
+        await deleteComment({
+          action:
+            "delete_comment",
+          organisationId:
+            workspaceContext
+              .organisationId,
+          workspaceId:
+            workspaceContext
+              .workspaceId,
+          accountId:
+            post.accountId,
+          postId:
+            post.zernioPostId,
+          commentId:
+            comment.id,
+        });
+
+      if (
+        result.data?.success === false
+      ) {
+        throw new Error(
+          "Reddit did not confirm the comment deletion.",
+        );
+      }
+
+      if (
+        replyTarget?.id ===
+        comment.id
+      ) {
+        setReplyTarget(null);
+        setReplyText("");
+      }
+    } catch (error) {
+      console.error(
+        "Reddit comment could not be deleted",
+        error,
+      );
+
+      setCommentActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not delete this comment from Reddit.",
+      );
+    } finally {
+      setDeletingCommentId("");
+    }
+  };
+
   const activeMenuComment =
     activityMenu
-      ? comments.find(
+      ? displayComments.find(
           (comment) =>
             comment.id ===
             activityMenu.commentId,
@@ -2165,7 +2990,6 @@ function EmbeddedCommentsPanel({
     comment: RedditCommentItem,
   ) => {
     setReplyTarget(comment);
-    setReplyCopied(false);
 
     window.requestAnimationFrame(
       () =>
@@ -2349,7 +3173,7 @@ function EmbeddedCommentsPanel({
                   >
                     {showAllComments
                       ? "Show relevant only"
-                      : `View all ${comments.length}`}
+                      : `View all ${displayComments.length}`}
                   </button>
                 }
               />
@@ -2402,6 +3226,14 @@ function EmbeddedCommentsPanel({
         </div>
       </div>
 
+      {commentActionError ? (
+        <div className="absolute inset-x-0 bottom-[104px] z-20 mx-auto w-full max-w-[732px] px-5">
+          <div className="rounded-[8px] border border-[#f2c7c3] bg-[#fff7f6] px-3 py-2 text-[11.5px] text-[#9f2d24] shadow-sm">
+            {commentActionError}
+          </div>
+        </div>
+      ) : null}
+
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-4 pb-2 pt-8">
         <div className="pointer-events-auto mx-auto w-full max-w-[732px] px-1.5">
           <form
@@ -2413,13 +3245,11 @@ function EmbeddedCommentsPanel({
                 <MessageCircle className="h-[11px] w-[11px]" />
 
                 <span className="truncate">
-                  {replyCopied
-                    ? "Copied — paste it on Reddit"
-                    : replyTarget
-                      ? `Replying to u/${replyTarget.username}`
-                      : normalizeSubreddit(
-                          post.subreddit,
-                        )}
+                  {replyTarget
+                    ? `Replying to u/${replyTarget.username}`
+                    : normalizeSubreddit(
+                        post.subreddit,
+                      )}
                 </span>
               </span>
 
@@ -2428,7 +3258,6 @@ function EmbeddedCommentsPanel({
                   type="button"
                   onClick={() => {
                     setReplyTarget(null);
-                    setReplyCopied(false);
                   }}
                   className="grid h-5 w-5 place-items-center rounded-[5px] text-black/40 hover:bg-black/[0.04] hover:text-black/70"
                   aria-label="Clear reply target"
@@ -2445,7 +3274,14 @@ function EmbeddedCommentsPanel({
                 setReplyText(
                   event.target.value,
                 );
-                setReplyCopied(false);
+
+                if (replyError) {
+                  setReplyError("");
+                }
+
+                if (replyStatus) {
+                  setReplyStatus("");
+                }
               }}
               onKeyDown={(event) => {
                 if (
@@ -2463,18 +3299,39 @@ function EmbeddedCommentsPanel({
             />
 
             <div className="flex h-7 items-center justify-between gap-3">
-              <span className="truncate text-[11px] font-[425] text-black/35">
-                The reply is copied and Reddit opens in a new tab.
+              <span
+                className={`truncate text-[11px] font-[425] ${
+                  replyError
+                    ? "text-red-600"
+                    : replyStatus
+                      ? "text-[#4d744f]"
+                      : "text-black/35"
+                }`}
+              >
+                {replyError ||
+                  replyStatus ||
+                  (replyTarget
+                    ? "This reply will be posted directly to the selected Reddit comment."
+                    : "This comment will be posted directly to Reddit.")}
               </span>
 
               <button
                 type="submit"
-                aria-label="Copy reply and open Reddit"
-                disabled={!replyText.trim()}
+                aria-label="Send Reddit reply"
+                disabled={
+                  !replyText.trim() ||
+                  isSendingReply
+                }
                 className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-[#6250EE] px-2.5 text-[11.5px] font-[500] text-white transition enabled:hover:bg-[#5745dc] disabled:cursor-default disabled:bg-black/[0.05] disabled:text-black/20"
               >
-                <Copy className="h-[13px] w-[13px]" />
-                Copy & open Reddit
+                {isSendingReply ? (
+                  <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
+                ) : (
+                  <Reply className="h-[13px] w-[13px]" />
+                )}
+                {isSendingReply
+                  ? "Sending..."
+                  : "Send reply"}
               </button>
             </div>
           </form>
@@ -2519,6 +3376,36 @@ function EmbeddedCommentsPanel({
             <Copy className="h-[13px] w-[13px]" />
             Copy comment
           </button>
+
+          {(
+            /^you$/i.test(
+              activeMenuComment.username,
+            ) ||
+            activeMenuComment.username.toLowerCase() ===
+              post.author.toLowerCase()
+          ) ? (
+            <button
+              type="button"
+              onClick={() =>
+                void deleteCommentFromReddit(
+                  activeMenuComment,
+                )
+              }
+              disabled={
+                deletingCommentId ===
+                activeMenuComment.id
+              }
+              className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-[#b42318] hover:bg-[#fff1f0] disabled:cursor-wait disabled:opacity-50"
+            >
+              {deletingCommentId ===
+              activeMenuComment.id ? (
+                <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
+              ) : (
+                <Trash2 className="h-[13px] w-[13px]" />
+              )}
+              Delete from Reddit
+            </button>
+          ) : null}
 
           <a
             href={post.permalink}
@@ -2590,6 +3477,19 @@ export default function CommentsRecordPage() {
     useState<
       string | null
     >(null);
+
+  const [
+    workspaceContext,
+    setWorkspaceContext,
+  ] =
+    useState<
+      BanticoWorkspaceContext | null
+    >(null);
+
+  const [
+    workspaceReady,
+    setWorkspaceReady,
+  ] = useState(false);
 
   const [
     authReady,
@@ -2677,9 +3577,19 @@ export default function CommentsRecordPage() {
         setCurrentUserId(
           user?.uid ?? null,
         );
-        setAuthReady(true);
+
+        setWorkspaceContext(
+          null,
+        );
+
+        setWorkspaceReady(
+          false,
+        );
 
         if (!user) {
+          setAuthReady(true);
+          setWorkspaceReady(true);
+
           setBasePosts([]);
           setCommentsByPost(
             {},
@@ -2687,13 +3597,49 @@ export default function CommentsRecordPage() {
           setSelectedPostId(
             "",
           );
+
+          return;
         }
+
+        setAuthReady(true);
+        setLoadError("");
+
+        void resolveWorkspaceContext(
+          user,
+        )
+          .then((context) => {
+            setWorkspaceContext(
+              context,
+            );
+
+            setWorkspaceReady(
+              true,
+            );
+          })
+          .catch((error) => {
+            setWorkspaceContext(
+              null,
+            );
+
+            setWorkspaceReady(
+              true,
+            );
+
+            setLoadError(
+              error instanceof Error
+                ? error.message
+                : "Could not resolve the Bantico workspace.",
+            );
+          });
       },
     );
   }, []);
 
   useEffect(() => {
-    if (!currentUserId) {
+    if (
+      !currentUserId ||
+      !workspaceContext
+    ) {
       return;
     }
 
@@ -2701,10 +3647,10 @@ export default function CommentsRecordPage() {
 
     const postsReference =
       collection(
-        db,
-        "users",
-        currentUserId,
-        "redditCommentPosts",
+        getWorkspaceRef(
+          workspaceContext,
+        ),
+        "redditInboxCommentPosts",
       );
 
     return onSnapshot(
@@ -2737,7 +3683,11 @@ export default function CommentsRecordPage() {
         );
       },
     );
-  }, [currentUserId]);
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const postIdsKey =
     useMemo(
@@ -2755,6 +3705,7 @@ export default function CommentsRecordPage() {
   useEffect(() => {
     if (
       !currentUserId ||
+      !workspaceContext ||
       basePosts.length === 0
     ) {
       setCommentsByPost(
@@ -2768,10 +3719,10 @@ export default function CommentsRecordPage() {
         (post) => {
           const commentsReference =
             collection(
-              db,
-              "users",
-              currentUserId,
-              "redditCommentPosts",
+              getWorkspaceRef(
+                workspaceContext,
+              ),
+              "redditInboxCommentPosts",
               post.firestoreId,
               "comments",
             );
@@ -2823,6 +3774,8 @@ export default function CommentsRecordPage() {
   }, [
     currentUserId,
     postIdsKey,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   const posts =
@@ -2984,6 +3937,13 @@ export default function CommentsRecordPage() {
           return;
         }
 
+        if (!workspaceContext) {
+          setSyncError(
+            "Bantico workspace is still loading.",
+          );
+          return;
+        }
+
         setSyncing(true);
         setSyncError("");
         setSyncResult(null);
@@ -2998,6 +3958,8 @@ export default function CommentsRecordPage() {
           const synchronize =
             httpsCallableFromURL<
               {
+                organisationId: string;
+                workspaceId: string;
                 accountId?: string;
               },
               SyncResponse
@@ -3012,7 +3974,14 @@ export default function CommentsRecordPage() {
 
           const result =
             await synchronize(
-              {},
+              {
+                organisationId:
+                  workspaceContext
+                    .organisationId,
+                workspaceId:
+                  workspaceContext
+                    .workspaceId,
+              },
             );
 
           setSyncResult(
@@ -3036,25 +4005,38 @@ export default function CommentsRecordPage() {
           setSyncing(false);
         }
       },
-      [],
+      [
+        workspaceContext,
+      ],
     );
 
   useEffect(() => {
     if (
       !currentUserId ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    const syncKey =
+      `${currentUserId}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
+
+    if (
       autoSyncedUidRef.current ===
-        currentUserId
+      syncKey
     ) {
       return;
     }
 
     autoSyncedUidRef.current =
-      currentUserId;
+      syncKey;
 
     void synchronizeComments();
   }, [
     currentUserId,
     synchronizeComments,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   const handleRightPanelResize =
@@ -3587,7 +4569,8 @@ export default function CommentsRecordPage() {
             <section className="min-h-0 overflow-hidden bg-[#FAFAFA]">
               <div className="flex h-full min-h-0 flex-col">
                   <div className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                    {!authReady ? (
+                    {!authReady ||
+                    !workspaceReady ? (
                       <LoadingPosts />
                     ) : !currentUserId ? (
                       <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
@@ -3667,11 +4650,20 @@ export default function CommentsRecordPage() {
             <aside className="hidden min-h-0 overflow-hidden border-l border-black/[0.07] !bg-[#FAFAFA] xl:block">
               {activeTab ===
               "comments" ? (
-                selectedPost ? (
+                selectedPost &&
+                workspaceContext ? (
                   <EmbeddedCommentsPanel
+                    workspaceContext={
+                      workspaceContext
+                    }
                     post={selectedPost}
                     comments={selectedComments}
                   />
+                ) : selectedPost ? (
+                  <div className="flex h-full items-center justify-center text-[12.5px] text-[#777a80]">
+                    <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
+                    Loading workspace…
+                  </div>
                 ) : (
                   <div className="flex h-full items-center justify-center px-[28px] text-center">
                     <div>

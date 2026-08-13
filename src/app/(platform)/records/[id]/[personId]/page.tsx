@@ -1,12 +1,15 @@
+// records/[id]/[personId]/page.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import {
   addDoc,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -51,6 +54,401 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY =
+  "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY =
+  "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY =
+  "bantico_signup_draft";
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function persistWorkspaceIds(
+  ids: BanticoWorkspaceContext,
+) {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block relationship details.
+  }
+}
+
+function readStoredWorkspaceIds():
+  BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    const params =
+      new URLSearchParams(
+        window.location.search,
+      );
+
+    organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      window.sessionStorage
+        .getItem(
+          ORGANISATION_ID_KEY,
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "banticoOrganisationId",
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "organisationId",
+        )
+        ?.trim() ||
+      "";
+
+    workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      window.sessionStorage
+        .getItem(
+          WORKSPACE_ID_KEY,
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "bantico:selectedWorkspaceId",
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "workspaceId",
+        )
+        ?.trim() ||
+      "";
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      const rawDraft =
+        window.sessionStorage.getItem(
+          SIGNUP_STORAGE_KEY,
+        );
+
+      if (rawDraft) {
+        const draft =
+          JSON.parse(
+            rawDraft,
+          ) as {
+            organisationId?: unknown;
+            organizationId?: unknown;
+            workspaceId?: unknown;
+            workSpaceId?: unknown;
+          };
+
+        organisationId =
+          organisationId ||
+          cleanStoredId(
+            draft.organisationId,
+          ) ||
+          cleanStoredId(
+            draft.organizationId,
+          );
+
+        workspaceId =
+          workspaceId ||
+          cleanStoredId(
+            draft.workspaceId,
+          ) ||
+          cleanStoredId(
+            draft.workSpaceId,
+          );
+      }
+    }
+  } catch {
+    // Ignore malformed/unavailable browser storage.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+  const stored =
+    readStoredWorkspaceIds();
+
+  if (
+    stored.organisationId &&
+    stored.workspaceId
+  ) {
+    const workspaceSnapshot =
+      await getDoc(
+        doc(
+          db,
+          "Organisation",
+          stored.organisationId,
+          "WorkSpace",
+          stored.workspaceId,
+        ),
+      );
+
+    if (
+      workspaceSnapshot.exists()
+    ) {
+      persistWorkspaceIds(
+        stored,
+      );
+
+      return stored;
+    }
+  }
+
+  const organisations =
+    await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+        ),
+        where(
+          "ownerUid",
+          "==",
+          uid,
+        ),
+        limit(5),
+      ),
+    );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem(
+            "bantico:selectedWorkspaceId",
+          ) ||
+          window.localStorage.getItem(
+            "workspaceId",
+          ) ||
+          ""
+        ).trim()
+      : "";
+
+  for (
+    const organisationDocument
+    of organisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+
+    const organisationData =
+      organisationDocument.data() as
+        Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanStoredId(
+        organisationData
+          .currentWorkspaceId,
+      );
+
+    for (
+      const workspaceId
+      of Array.from(
+        new Set(
+          [
+            selectedWorkspaceHint,
+            currentWorkspaceId,
+          ].filter(Boolean),
+        ),
+      )
+    ) {
+      const workspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+          ),
+        );
+
+      if (
+        workspaceSnapshot.exists()
+      ) {
+        const ids = {
+          organisationId,
+          workspaceId,
+        };
+
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces =
+      await getDocs(
+        query(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+          ),
+          where(
+            "ownerUid",
+            "==",
+            uid,
+          ),
+          limit(5),
+        ),
+      );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId:
+          workspaces.docs[0].id,
+      };
+
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people =
+    await getDocs(
+      query(
+        collectionGroup(
+          db,
+          "People",
+        ),
+        where(
+          "uid",
+          "==",
+          uid,
+        ),
+        limit(10),
+      ),
+    );
+
+  for (
+    const personDocument
+    of people.docs
+  ) {
+    const data =
+      personDocument.data() as
+        Record<string, unknown>;
+
+    const status =
+      cleanStoredId(
+        data.status,
+      ).toLowerCase();
+
+    if (
+      status === "disabled" ||
+      status === "inactive"
+    ) {
+      continue;
+    }
+
+    const organisationId =
+      cleanStoredId(
+        data.organisationId,
+      ) ||
+      cleanStoredId(
+        data.organizationId,
+      );
+
+    const workspaceId =
+      cleanStoredId(
+        data.workspaceId,
+      ) ||
+      cleanStoredId(
+        data.workSpaceId,
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      continue;
+    }
+
+    const ids = {
+      organisationId,
+      workspaceId,
+    };
+
+    persistWorkspaceIds(ids);
+    return ids;
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function getWorkspaceDocumentRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
 
 type Stage =
   | "New"
@@ -77,6 +475,7 @@ type RelationshipRecord = {
   avatarUrl: string;
   bio: string;
   whoTheyAre: string;
+  relationshipSummary: string;
   stage: Stage;
   tags: string[];
   nextStep: string;
@@ -98,6 +497,41 @@ type RelationshipRecord = {
   possibleValue: string;
   latestEvidenceTitle: string;
   latestEvidenceUrl: string;
+};
+
+type AnalyzeRedditRelationshipResponse = {
+  success: boolean;
+  cached?: boolean;
+  relationshipId: string;
+  redditUsername: string;
+  redditChatId: string;
+  messageCount: number;
+  email?: string | null;
+  contactDetails?: {
+    fullName?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    company?: string | null;
+    website?: string | null;
+    role?: string | null;
+    location?: string | null;
+  };
+  analysis?: {
+    whoTheyAre?: string;
+    relationshipSummary?: string;
+    relationshipStage?: string;
+    nextStep?: string;
+    tags?: unknown;
+    contactDetails?: {
+      fullName?: string | null;
+      email?: string | null;
+      phone?: string | null;
+      company?: string | null;
+      website?: string | null;
+      role?: string | null;
+      location?: string | null;
+    };
+  };
 };
 
 type OpportunityAnalysis = {
@@ -199,15 +633,6 @@ const STAGES: Stage[] = [
   "Unqualified",
 ];
 
-const ANALYZE_OPPORTUNITY_ALERT_URL =
-  "https://analyzeopportunityalert-d75swaux4a-ew.a.run.app";
-
-const GENERATE_REDDIT_OPPORTUNITY_REPLY_URL =
-  "https://generateredditopportunityreply-d75swaux4a-ew.a.run.app";
-
-const POST_REDDIT_OPPORTUNITY_COMMENT_URL =
-  "https://postredditopportunitycomment-d75swaux4a-ew.a.run.app";
-
 const EMPTY_RELATIONSHIP: RelationshipRecord = {
   id: "",
   redditUsername: "Reddit user",
@@ -215,6 +640,7 @@ const EMPTY_RELATIONSHIP: RelationshipRecord = {
   avatarUrl: "",
   bio: "",
   whoTheyAre: "Not identified yet",
+  relationshipSummary: "",
   stage: "New",
   tags: [],
   nextStep: "Review relationship",
@@ -539,27 +965,227 @@ function readMessageText(value: unknown) {
   );
 }
 
+function extractEmailAddress(value: string) {
+  return (
+    value.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i)?.[0] ||
+    ""
+  )
+    .replace(/[),.;:!?]+$/, "")
+    .trim();
+}
+
+function extractPhoneNumber(value: string) {
+  const candidates =
+    value.match(/(?:\+?\d[\d\s().-]{6,}\d)/g) || [];
+
+  for (const candidate of candidates) {
+    const digits = candidate.replace(/\D/g, "");
+    if (digits.length >= 7 && digits.length <= 15) {
+      return candidate.replace(/[),.;:!?]+$/, "").trim();
+    }
+  }
+
+  return "";
+}
+
+function cleanExplicitContactValue(value: string, maxLength = 160) {
+  return value
+    .replace(/^[\s"'`:-]+/, "")
+    .replace(/[\s"'`]+$/, "")
+    .replace(/[.!?]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function extractExplicitValue(
+  value: string,
+  patterns: RegExp[],
+  maxLength = 160,
+) {
+  for (const pattern of patterns) {
+    const match = value.match(pattern);
+    const extracted = cleanExplicitContactValue(match?.[1] || "", maxLength);
+    if (extracted) return extracted;
+  }
+
+  return "";
+}
+
+function extractWebsite(value: string) {
+  const explicitlyLabeled = extractExplicitValue(
+    value,
+    [
+      /(?:my\s+)?website\s*(?:is|:)\s*(https?:\/\/[^\s,;]+|www\.[^\s,;]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s,;]*)/i,
+      /(?:my\s+)?site\s*(?:is|:)\s*(https?:\/\/[^\s,;]+|www\.[^\s,;]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s,;]*)/i,
+    ],
+    300,
+  );
+
+  if (!explicitlyLabeled) return "";
+
+  const cleaned = explicitlyLabeled.replace(/[),.;:!?]+$/, "");
+  return /^https?:\/\//i.test(cleaned)
+    ? cleaned
+    : `https://${cleaned}`;
+}
+
+function extractFullName(value: string) {
+  return extractExplicitValue(
+    value,
+    [
+      /(?:my\s+name\s+is|my\s+name's|i\s+am\s+called|i'm\s+called)\s+([^\n,;.!?]{2,100})/i,
+      /(?:^|\n)\s*name\s*:\s*([^\n,;.!?]{2,100})/i,
+    ],
+    100,
+  );
+}
+
+function extractCompany(value: string) {
+  return extractExplicitValue(
+    value,
+    [
+      /(?:my\s+company\s+is|company\s*:)\s*([^\n,;.!?]{2,160})/i,
+      /(?:i\s+work\s+(?:at|for)|i'm\s+with|i\s+am\s+with)\s+([^\n,;.!?]{2,160})/i,
+      /(?:i'm|i\s+am)\s+(?:the\s+)?(?:founder|co-founder|owner|ceo)\s+(?:of|at)\s+([^\n,;.!?]{2,160})/i,
+    ],
+    160,
+  );
+}
+
+function extractRole(value: string) {
+  return extractExplicitValue(
+    value,
+    [
+      /(?:my\s+role\s+is|role\s*:|job\s+title\s*(?:is|:))\s*([^\n,;.!?]{2,120})/i,
+      /(?:i\s+work\s+as)\s+(?:an?\s+)?([^\n,;.!?]{2,120})/i,
+      /(?:i'm|i\s+am)\s+(?:an?\s+)?(founder|co-founder|owner|ceo|cto|developer|designer|marketer|consultant|freelancer|engineer|manager)(?:\b|\s)/i,
+    ],
+    120,
+  );
+}
+
+function extractLocation(value: string) {
+  return extractExplicitValue(
+    value,
+    [
+      /(?:i'm|i\s+am)\s+based\s+in\s+([^\n,;.!?]{2,120})/i,
+      /(?:i\s+live\s+in|my\s+location\s+is|location\s*:)\s+([^\n,;.!?]{2,120})/i,
+    ],
+    120,
+  );
+}
+
+function extractContactDetailsFromTimeline(items: TimelineItem[]) {
+  // Use every non-outgoing Reddit message. Some older synced messages do not
+  // have a clean direction value, so requiring direction === "incoming" can
+  // silently skip valid contact information.
+  const candidateMessages = [...items]
+    .filter(
+      (item) =>
+        item.kind === "message" &&
+        item.direction !== "outgoing" &&
+        Boolean(item.body.trim()),
+    )
+    .sort((first, second) => second.timestampMs - first.timestampMs);
+
+  const details = {
+    fullName: "",
+    email: "",
+    phone: "",
+    company: "",
+    website: "",
+    role: "",
+    location: "",
+  };
+
+  for (const item of candidateMessages) {
+    if (!details.fullName) details.fullName = extractFullName(item.body);
+    if (!details.email) details.email = extractEmailAddress(item.body);
+    if (!details.phone) details.phone = extractPhoneNumber(item.body);
+    if (!details.company) details.company = extractCompany(item.body);
+    if (!details.website) details.website = extractWebsite(item.body);
+    if (!details.role) details.role = extractRole(item.body);
+    if (!details.location) details.location = extractLocation(item.body);
+
+    if (Object.values(details).every(Boolean)) break;
+  }
+
+  return details;
+}
+
+function getAnalyzedContactDetails(
+  response: AnalyzeRedditRelationshipResponse,
+) {
+  return {
+    fullName:
+      readString(response.contactDetails?.fullName) ||
+      readString(response.analysis?.contactDetails?.fullName),
+    email:
+      readString(response.email) ||
+      readString(response.contactDetails?.email) ||
+      readString(response.analysis?.contactDetails?.email),
+    phone:
+      readString(response.contactDetails?.phone) ||
+      readString(response.analysis?.contactDetails?.phone),
+    company:
+      readString(response.contactDetails?.company) ||
+      readString(response.analysis?.contactDetails?.company),
+    website:
+      readString(response.contactDetails?.website) ||
+      readString(response.analysis?.contactDetails?.website),
+    role:
+      readString(response.contactDetails?.role) ||
+      readString(response.analysis?.contactDetails?.role),
+    location:
+      readString(response.contactDetails?.location) ||
+      readString(response.analysis?.contactDetails?.location),
+  };
+}
+
+async function withAbortSignal<T>(
+  operation: Promise<T>,
+  signal?: AbortSignal,
+) {
+  if (!signal) return operation;
+
+  if (signal.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    operation.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function mapRelationshipDocument(
   snapshot: QueryDocumentSnapshot<DocumentData> | { id: string; data: () => DocumentData },
 ): RelationshipRecord {
   const data = snapshot.data();
-
-  const storedDisplayName =
-    readString(data.displayName) ||
-    readString(data.personName) ||
-    readString(data.authorDisplayName);
-
-  const storedUsername =
+  const username = (
     readString(data.redditUsername) ||
     readString(data.username) ||
     readString(data.participantName) ||
-    readString(data.participantId);
-
-  const username = normalizeRedditIdentity(
-    !isPlaceholderRedditUsername(storedUsername)
-      ? storedUsername
-      : storedDisplayName || "Reddit user",
-  );
+    readString(data.participantId) ||
+    readString(data.personName) ||
+    readString(data.displayName) ||
+    "Reddit user"
+  ).replace(/^u\//i, "");
 
   const lastMessageRecord =
     data.lastMessage && typeof data.lastMessage === "object"
@@ -582,8 +1208,24 @@ function mapRelationshipDocument(
     toMillis(lastMessageRecord.timestamp) ||
     updatedAtMs;
 
-  const displayName = storedDisplayName || username;
-  const profileUrl = redditProfileUrl(username);
+  const analyzedFullName = readNestedString(data, [
+    ["contactDetails", "fullName"],
+    ["aiRelationshipAnalysis", "analysis", "contactDetails", "fullName"],
+    ["aiRelationshipAnalysis", "contactDetails", "fullName"],
+    ["analysis", "contactDetails", "fullName"],
+  ]);
+
+  const displayName =
+    readString(data.displayName) ||
+    readString(data.personName) ||
+    readString(data.authorDisplayName) ||
+    analyzedFullName ||
+    username;
+
+  const profileUrl =
+    readString(data.profileUrl) ||
+    readString(data.authorProfileUrl) ||
+    `https://www.reddit.com/user/${encodeURIComponent(username)}`;
 
   return {
     id: snapshot.id,
@@ -598,7 +1240,20 @@ function mapRelationshipDocument(
       readString(data.whoTheyAre) ||
       readString(data.role) ||
       readString(data.jobTitle) ||
+      readNestedString(data, [
+        ["contactDetails", "role"],
+        ["aiRelationshipAnalysis", "analysis", "contactDetails", "role"],
+        ["aiRelationshipAnalysis", "contactDetails", "role"],
+        ["analysis", "contactDetails", "role"],
+      ]) ||
       "Not identified yet",
+    relationshipSummary:
+      readString(data.relationshipSummary) ||
+      readString(data.summary) ||
+      readNestedString(data, [
+        ["aiRelationshipAnalysis", "analysis", "relationshipSummary"],
+        ["profileAnalysis", "summary"],
+      ]),
     stage: normalizeStage(
       data.stage || data.relationshipStage || data.salesStage,
     ),
@@ -618,18 +1273,42 @@ function mapRelationshipDocument(
     email:
       readString(data.email) ||
       readString(data.emailAddress) ||
-      readString(data.primaryEmail),
+      readString(data.primaryEmail) ||
+      readNestedString(data, [
+        ["contactDetails", "email"],
+        ["aiRelationshipAnalysis", "analysis", "contactDetails", "email"],
+        ["aiRelationshipAnalysis", "contactDetails", "email"],
+        ["analysis", "contactDetails", "email"],
+      ]),
     phone:
       readString(data.phone) ||
       readString(data.phoneNumber) ||
-      readString(data.telephone),
+      readString(data.telephone) ||
+      readNestedString(data, [
+        ["contactDetails", "phone"],
+        ["aiRelationshipAnalysis", "analysis", "contactDetails", "phone"],
+        ["aiRelationshipAnalysis", "contactDetails", "phone"],
+        ["analysis", "contactDetails", "phone"],
+      ]),
     company:
       readString(data.company) ||
       readString(data.companyName) ||
-      readString(data.organization),
+      readString(data.organization) ||
+      readNestedString(data, [
+        ["contactDetails", "company"],
+        ["aiRelationshipAnalysis", "analysis", "contactDetails", "company"],
+        ["aiRelationshipAnalysis", "contactDetails", "company"],
+        ["analysis", "contactDetails", "company"],
+      ]),
     location:
       readString(data.location) ||
-      readString(data.primaryLocation),
+      readString(data.primaryLocation) ||
+      readNestedString(data, [
+        ["contactDetails", "location"],
+        ["aiRelationshipAnalysis", "analysis", "contactDetails", "location"],
+        ["aiRelationshipAnalysis", "contactDetails", "location"],
+        ["analysis", "contactDetails", "location"],
+      ]),
     listIds: readStringArray(data.listIds),
     createdAtMs,
     updatedAtMs,
@@ -697,32 +1376,6 @@ function getRedditUsernameFromPersonId(value: string) {
     .trim();
 }
 
-function normalizeRedditIdentity(value: unknown) {
-  return readString(value)
-    .replace(/^reddit:/i, "")
-    .replace(/^u\//i, "")
-    .trim();
-}
-
-function isPlaceholderRedditUsername(value: unknown) {
-  const normalized = normalizeRedditIdentity(value).toLowerCase();
-
-  return (
-    !normalized ||
-    normalized === "reddit user" ||
-    normalized === "unknown reddit user" ||
-    normalized === "unknown"
-  );
-}
-
-function redditProfileUrl(usernameValue: unknown) {
-  const username = normalizeRedditIdentity(usernameValue);
-
-  return username && !isPlaceholderRedditUsername(username)
-    ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
-    : "https://www.reddit.com";
-}
-
 function getCanonicalRelationshipDocumentId(value: string) {
   const decoded = decodeRouteValue(value).trim();
 
@@ -734,8 +1387,271 @@ function getCanonicalRelationshipDocumentId(value: string) {
   return decoded;
 }
 
+function normalizeRedditIdentity(value: unknown) {
+  return readString(value)
+    .replace(/^reddit:/i, "")
+    .replace(/^u\//i, "")
+    .trim()
+    .toLowerCase();
+}
+
+function relationshipDataMatchesRedditUsername(
+  data: DocumentData,
+  username: string,
+) {
+  const target = normalizeRedditIdentity(username);
+
+  if (!target) {
+    return false;
+  }
+
+  return [
+    data.redditUsername,
+    data.username,
+    data.personName,
+    data.displayName,
+    data.personKey,
+  ].some((value) => normalizeRedditIdentity(value) === target);
+}
+
+function chatDataMatchesRedditUsername(
+  data: DocumentData,
+  username: string,
+) {
+  const target = normalizeRedditIdentity(username);
+
+  if (!target) {
+    return false;
+  }
+
+  return [
+    data.participantName,
+    data.participantId,
+    data.redditUsername,
+    data.username,
+    data.personKey,
+  ].some((value) => normalizeRedditIdentity(value) === target);
+}
+
+async function resolveRelationshipDocument(
+  workspaceContext: BanticoWorkspaceContext,
+  routeValue: string,
+) {
+  const relationshipsReference = collection(
+    getWorkspaceDocumentRef(
+      workspaceContext,
+    ),
+    "relationships",
+  );
+
+  const decodedRouteValue = decodeRouteValue(routeValue).trim();
+  const canonicalId =
+    getCanonicalRelationshipDocumentId(decodedRouteValue);
+
+  const directIdCandidates = Array.from(
+    new Set(
+      [
+        routeValue,
+        decodedRouteValue,
+        canonicalId,
+        encodeURIComponent(decodedRouteValue),
+      ].filter(Boolean),
+    ),
+  );
+
+  for (const documentId of directIdCandidates) {
+    try {
+      const snapshot = await getDoc(
+        doc(relationshipsReference, documentId),
+      );
+
+      if (snapshot.exists()) {
+        return snapshot;
+      }
+    } catch {
+      // Keep trying the compatibility fallbacks below.
+    }
+  }
+
+  const username =
+    getRedditUsernameFromPersonId(decodedRouteValue);
+
+  if (!username) {
+    return null;
+  }
+
+  const usernameCandidates = Array.from(
+    new Set(
+      [
+        username,
+        `u/${username}`,
+        username.toLowerCase(),
+        `u/${username.toLowerCase()}`,
+      ].filter(Boolean),
+    ),
+  );
+
+  const usernameFields = [
+    "redditUsername",
+    "username",
+    "personName",
+    "displayName",
+    "personKey",
+  ];
+
+  const exactLookups = await Promise.allSettled(
+    usernameCandidates.flatMap((candidate) =>
+      usernameFields.map((fieldName) =>
+        getDocs(
+          query(
+            relationshipsReference,
+            where(fieldName, "==", candidate),
+            limit(1),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  for (const result of exactLookups) {
+    if (result.status !== "fulfilled") {
+      continue;
+    }
+
+    const match = result.value.docs[0];
+
+    if (match) {
+      return match;
+    }
+  }
+
+  /*
+   * Final compatibility fallback:
+   * older Bantico relationship documents may use random/hash document IDs,
+   * mixed-case Reddit usernames, or only personKey. Firestore equality queries
+   * are case-sensitive, so compare the identity locally.
+   */
+  const allRelationshipsSnapshot =
+    await getDocs(relationshipsReference);
+
+  return (
+    allRelationshipsSnapshot.docs.find((relationshipDocument) =>
+      relationshipDataMatchesRedditUsername(
+        relationshipDocument.data(),
+        username,
+      ),
+    ) || null
+  );
+}
+
+async function resolveRedditChatDocument(
+  workspaceContext: BanticoWorkspaceContext,
+  routeValue: string,
+  usernameHint = "",
+) {
+  const chatsReference = collection(
+    getWorkspaceDocumentRef(
+      workspaceContext,
+    ),
+    "redditChats",
+  );
+
+  const decodedRouteValue = decodeRouteValue(routeValue).trim();
+  const canonicalId =
+    getCanonicalRelationshipDocumentId(decodedRouteValue);
+
+  const directIdCandidates = Array.from(
+    new Set(
+      [
+        routeValue,
+        decodedRouteValue,
+        canonicalId,
+        encodeURIComponent(decodedRouteValue),
+      ].filter(Boolean),
+    ),
+  );
+
+  for (const documentId of directIdCandidates) {
+    try {
+      const snapshot = await getDoc(
+        doc(chatsReference, documentId),
+      );
+
+      if (snapshot.exists()) {
+        return snapshot;
+      }
+    } catch {
+      // Continue with username-based matching.
+    }
+  }
+
+  const username =
+    normalizeRedditIdentity(usernameHint) ||
+    normalizeRedditIdentity(
+      getRedditUsernameFromPersonId(decodedRouteValue),
+    );
+
+  if (!username) {
+    return null;
+  }
+
+  const usernameCandidates = Array.from(
+    new Set([
+      username,
+      `u/${username}`,
+      usernameHint,
+      usernameHint ? `u/${normalizeRedditIdentity(usernameHint)}` : "",
+    ].filter(Boolean)),
+  );
+
+  const usernameFields = [
+    "participantName",
+    "participantId",
+    "redditUsername",
+    "username",
+    "personKey",
+  ];
+
+  const exactLookups = await Promise.allSettled(
+    usernameCandidates.flatMap((candidate) =>
+      usernameFields.map((fieldName) =>
+        getDocs(
+          query(
+            chatsReference,
+            where(fieldName, "==", candidate),
+            limit(1),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  for (const result of exactLookups) {
+    if (result.status !== "fulfilled") {
+      continue;
+    }
+
+    const match = result.value.docs[0];
+
+    if (match) {
+      return match;
+    }
+  }
+
+  const allChatsSnapshot = await getDocs(chatsReference);
+
+  return (
+    allChatsSnapshot.docs.find((chatDocument) =>
+      chatDataMatchesRedditUsername(
+        chatDocument.data(),
+        username,
+      ),
+    ) || null
+  );
+}
+
 function mapOpportunityResultDocument(
-  snapshot: QueryDocumentSnapshot<DocumentData>,
+  snapshot: { id: string; data: () => DocumentData },
   personKey: string,
 ): RelationshipRecord {
   const data = snapshot.data();
@@ -786,6 +1702,7 @@ function mapOpportunityResultDocument(
     whoTheyAre: subreddit
       ? `Reddit user active in r/${subreddit}`
       : "Reddit user",
+    relationshipSummary: "",
     stage: "New",
     tags: subreddit ? [`r/${subreddit}`] : [],
     nextStep: "Review this opportunity",
@@ -833,13 +1750,13 @@ function mapOpportunityResultDocument(
 }
 
 async function resolveTrackedSearchDocumentIds(
-  userId: string,
+  workspaceContext: BanticoWorkspaceContext,
   trackedSearchId: string,
 ) {
   const trackedSearchesRef = collection(
-    db,
-    "users",
-    userId,
+    getWorkspaceDocumentRef(
+      workspaceContext,
+    ),
     "trackedSearches",
   );
 
@@ -873,28 +1790,43 @@ async function resolveTrackedSearchDocumentIds(
 }
 
 async function findOpportunityResult(
-  userId: string,
+  workspaceContext: BanticoWorkspaceContext,
   trackedSearchId: string,
   personKey: string,
+  preferredResultId = "",
 ) {
   const username = getRedditUsernameFromPersonId(personKey);
   const normalizedPersonKey = username
     ? `reddit:${username.toLowerCase()}`
     : decodeRouteValue(personKey).toLowerCase();
   const trackedSearchDocumentIds = await resolveTrackedSearchDocumentIds(
-    userId,
+    workspaceContext,
     trackedSearchId,
   );
 
   for (const searchDocumentId of trackedSearchDocumentIds) {
     const resultsRef = collection(
-      db,
-      "users",
-      userId,
+      getWorkspaceDocumentRef(
+        workspaceContext,
+      ),
       "trackedSearches",
       searchDocumentId,
       "results",
     );
+
+    if (preferredResultId) {
+      const directResultSnapshot = await getDoc(
+        doc(resultsRef, preferredResultId),
+      );
+
+      if (directResultSnapshot.exists()) {
+        return {
+          result: directResultSnapshot,
+          trackedSearchDocumentId: searchDocumentId,
+        };
+      }
+    }
+
     const personKeySnapshot = await getDocs(
       query(
         resultsRef,
@@ -962,83 +1894,110 @@ function applyOpportunityAnalysis(
   };
 }
 
-async function callAnalyzeOpportunityAlert({
-  trackedSearchId,
-  resultId,
+async function callAnalyzeRedditRelationship({
+  workspaceContext,
+  relationshipId,
   redditUsername,
   forceRefresh,
 }: {
-  trackedSearchId: string;
-  resultId: string;
+  workspaceContext: BanticoWorkspaceContext;
+  relationshipId: string;
   redditUsername: string;
   forceRefresh: boolean;
 }) {
-  const currentUser = auth.currentUser;
+  const functions = getFunctions(auth.app, "europe-west1");
 
-  if (!currentUser) {
+  const callable = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      relationshipId: string;
+      redditUsername: string;
+      forceRefresh: boolean;
+    },
+    AnalyzeRedditRelationshipResponse
+  >(
+    functions,
+    "analyzeRedditRelationship",
+    { timeout: 180_000 },
+  );
+
+  const result = await callable({
+    organisationId:
+      workspaceContext.organisationId,
+    workspaceId:
+      workspaceContext.workspaceId,
+    relationshipId,
+    redditUsername,
+    forceRefresh,
+  });
+
+  return result.data;
+}
+
+
+async function callAnalyzeOpportunityAlert({
+  workspaceContext,
+  trackedSearchId,
+  resultId,
+  redditUsername,
+  relationshipId,
+  forceRefresh,
+}: {
+  workspaceContext: BanticoWorkspaceContext;
+  trackedSearchId: string;
+  resultId: string;
+  redditUsername: string;
+  relationshipId?: string;
+  forceRefresh: boolean;
+}) {
+  if (!auth.currentUser) {
     throw new Error(
       "You must be signed in to analyze this opportunity.",
     );
   }
 
-  const idToken =
-    await currentUser.getIdToken();
-
-  const response = await fetch(
-    ANALYZE_OPPORTUNITY_ALERT_URL,
+  const functions = getFunctions(auth.app, "europe-west1");
+  const callable = httpsCallable<
     {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        data: {
-          trackedSearchId,
-          resultId,
-          redditUsername,
-          forceRefresh,
-        },
-      }),
+      organisationId: string;
+      workspaceId: string;
+      trackedSearchId: string;
+      resultId: string;
+      redditUsername: string;
+      relationshipId?: string;
+      forceRefresh: boolean;
     },
+    AnalyzeOpportunityResponse
+  >(
+    functions,
+    "analyzeOpportunityAlert",
+    { timeout: 180_000 },
   );
 
-  const rawBody = await response.text();
+  const result = await callable({
+    organisationId:
+      workspaceContext.organisationId,
+    workspaceId:
+      workspaceContext.workspaceId,
+    trackedSearchId,
+    resultId,
+    redditUsername,
+    relationshipId: relationshipId || undefined,
+    forceRefresh,
+  });
 
-  let body: {
-    result?: AnalyzeOpportunityResponse;
-    error?: {
-      message?: string;
-      status?: string;
-      details?: unknown;
-    };
-  } | null = null;
-
-  try {
-    body = rawBody
-      ? JSON.parse(rawBody)
-      : null;
-  } catch {
-    body = null;
-  }
-
-  if (!response.ok || body?.error) {
-    throw new Error(
-      body?.error?.message ||
-      `Opportunity analysis failed with HTTP ${response.status}.`,
-    );
-  }
-
-  if (!body?.result?.analysis) {
+  if (!result.data?.analysis) {
     throw new Error(
       "The opportunity analysis did not return usable data.",
     );
   }
 
-  return body.result;
+  return result.data;
 }
 
 async function callGenerateRedditOpportunityReply({
+  workspaceContext,
   trackedSearchId,
   opportunityId,
   redditUsername,
@@ -1057,6 +2016,7 @@ async function callGenerateRedditOpportunityReply({
   forceRefresh,
   signal,
 }: {
+  workspaceContext: BanticoWorkspaceContext;
   trackedSearchId: string;
   opportunityId: string;
   redditUsername: string;
@@ -1075,159 +2035,140 @@ async function callGenerateRedditOpportunityReply({
   forceRefresh: boolean;
   signal?: AbortSignal;
 }) {
-  const currentUser = auth.currentUser;
-
-  if (!currentUser) {
+  if (!auth.currentUser) {
     throw new Error(
       "You must be signed in to generate a Reddit reply.",
     );
   }
 
-  const idToken = await currentUser.getIdToken();
-  const response = await fetch(
-    GENERATE_REDDIT_OPPORTUNITY_REPLY_URL,
+  const functions = getFunctions(auth.app, "europe-west1");
+  const callable = httpsCallable<
     {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        data: {
-          trackedSearchId,
-          opportunityId,
-          redditUsername,
-          subreddit: subreddit || undefined,
-          postUrl: postUrl || undefined,
-          postTitle,
-          postBody: postBody || undefined,
-          whyMatch: whyMatch || undefined,
-          intent: intent || undefined,
-          matchScore,
-          opportunitySummary:
-            opportunitySummary || undefined,
-          whatTheyMayNeed:
-            whatTheyMayNeed || undefined,
-          suggestedApproach:
-            suggestedApproach || undefined,
-          latestEvidence:
-            latestEvidence || undefined,
-          replyInstructions:
-            replyInstructions || undefined,
-          tone: "helpful_not_salesy",
-          forceRefresh,
-        },
-      }),
-      signal,
+      organisationId: string;
+      workspaceId: string;
+      trackedSearchId: string;
+      opportunityId: string;
+      redditUsername: string;
+      subreddit?: string;
+      postUrl?: string;
+      postTitle: string;
+      postBody?: string;
+      whyMatch?: string;
+      intent?: string;
+      matchScore: number;
+      opportunitySummary?: string;
+      whatTheyMayNeed?: string;
+      suggestedApproach?: string;
+      latestEvidence?: string;
+      additionalInstructions?: string;
+      tone: string;
+      forceRefresh: boolean;
     },
+    GenerateRedditOpportunityReplyResponse
+  >(
+    functions,
+    "generateRedditOpportunityReply",
+    { timeout: 120_000 },
   );
 
-  const rawBody = await response.text();
+  const result = await withAbortSignal(
+    callable({
+      organisationId:
+        workspaceContext.organisationId,
+      workspaceId:
+        workspaceContext.workspaceId,
+      trackedSearchId,
+      opportunityId,
+      redditUsername,
+      subreddit: subreddit || undefined,
+      postUrl: postUrl || undefined,
+      postTitle,
+      postBody: postBody || undefined,
+      whyMatch: whyMatch || undefined,
+      intent: intent || undefined,
+      matchScore,
+      opportunitySummary: opportunitySummary || undefined,
+      whatTheyMayNeed: whatTheyMayNeed || undefined,
+      suggestedApproach: suggestedApproach || undefined,
+      latestEvidence: latestEvidence || undefined,
+      additionalInstructions: replyInstructions || undefined,
+      tone: "helpful_not_salesy",
+      forceRefresh,
+    }),
+    signal,
+  );
 
-  let body: {
-    result?: GenerateRedditOpportunityReplyResponse;
-    error?: {
-      message?: string;
-      status?: string;
-      details?: unknown;
-    };
-  } | null = null;
-
-  try {
-    body = rawBody ? JSON.parse(rawBody) : null;
-  } catch {
-    body = null;
-  }
-
-  if (!response.ok || body?.error) {
-    throw new Error(
-      body?.error?.message ||
-        `Reply generation failed with HTTP ${response.status}.`,
-    );
-  }
-
-  if (!body?.result?.result?.reply) {
+  if (!result.data?.result?.reply) {
     throw new Error(
       "Bantico did not return a usable Reddit reply.",
     );
   }
 
-  return body.result;
+  return result.data;
 }
 
 async function callPostRedditOpportunityComment({
+  workspaceContext,
   trackedSearchId,
   resultId,
   redditUsername,
   relationshipId,
+  postUrl,
   message,
 }: {
+  workspaceContext: BanticoWorkspaceContext;
   trackedSearchId: string;
   resultId: string;
   redditUsername: string;
   relationshipId: string;
+  postUrl: string;
   message: string;
 }) {
-  const currentUser = auth.currentUser;
-
-  if (!currentUser) {
+  if (!auth.currentUser) {
     throw new Error(
       "You must be signed in to post a Reddit comment.",
     );
   }
 
-  const idToken = await currentUser.getIdToken();
-  const response = await fetch(
-    POST_REDDIT_OPPORTUNITY_COMMENT_URL,
+  const functions = getFunctions(auth.app, "europe-west1");
+  const callable = httpsCallable<
     {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        data: {
-          trackedSearchId,
-          resultId,
-          redditUsername,
-          relationshipId,
-          message,
-        },
-      }),
+      organisationId: string;
+      workspaceId: string;
+      trackedSearchId: string;
+      resultId: string;
+      redditUsername: string;
+      relationshipId?: string;
+      postUrl?: string;
+      message: string;
     },
+    PostRedditOpportunityCommentResponse
+  >(
+    functions,
+    "postRedditOpportunityComment",
+    { timeout: 90_000 },
   );
 
-  const rawBody = await response.text();
+  const result = await callable({
+    organisationId:
+      workspaceContext.organisationId,
+    workspaceId:
+      workspaceContext.workspaceId,
+    trackedSearchId,
+    resultId,
+    redditUsername,
+    relationshipId: relationshipId || undefined,
+    postUrl: postUrl || undefined,
+    message,
+  });
 
-  let body: {
-    result?: PostRedditOpportunityCommentResponse;
-    error?: {
-      message?: string;
-      status?: string;
-      details?: unknown;
-    };
-  } | null = null;
-
-  try {
-    body = rawBody ? JSON.parse(rawBody) : null;
-  } catch {
-    body = null;
-  }
-
-  if (!response.ok || body?.error) {
-    throw new Error(
-      body?.error?.message ||
-        `Posting the Reddit comment failed with HTTP ${response.status}.`,
-    );
-  }
-
-  if (!body?.result?.success) {
+  if (!result.data?.success) {
     throw new Error(
       "Reddit did not confirm that the comment was posted.",
     );
   }
 
-  return body.result;
+  return result.data;
 }
 
 function mergeRecords(
@@ -1248,6 +2189,9 @@ function mergeRecords(
       relationship.whoTheyAre !== "Not identified yet"
         ? relationship.whoTheyAre
         : conversation.whoTheyAre,
+    relationshipSummary:
+      relationship.relationshipSummary ||
+      conversation.relationshipSummary,
     stage:
       conversation.stage !== "New"
         ? conversation.stage
@@ -1651,26 +2595,54 @@ export default function PersonDetailPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  // Route: /records/[id]/[personId]
-  // `id` is the Firebase list id and `personId` is the selected relationship id.
-  const rawListId = Array.isArray(params?.id) ? params.id[0] : params?.id;
-  const listId = decodeRouteValue(rawListId || "");
+  // This file lives at records/[id]/[personId]/page.tsx.
+  // `id` is the list slug (for example "All-Relationships"); the actual
+  // relationship/person identifier is the second dynamic segment: `personId`.
   const rawPersonId = Array.isArray(params?.personId)
     ? params.personId[0]
     : params?.personId;
   const personId = decodeRouteValue(rawPersonId || "");
   const selectedTrackedSearchId =
     searchParams.get("trackedSearchId")?.trim() || "";
+
+  /*
+   * The list page carries the exact Firestore source document into this route.
+   * URLSearchParams already decodes one URL layer, which is exactly what we
+   * want for Firestore IDs such as `reddit%3Ausername`. Do not decode these
+   * values again before using them as Firestore document IDs.
+   */
+  const sourceCollection =
+    searchParams.get("sourceCollection")?.trim() || "";
+  const sourceId =
+    searchParams.get("sourceId")?.trim() || "";
+  const relationshipIdHint =
+    searchParams.get("relationshipId")?.trim() || "";
+  const redditChatIdHint =
+    searchParams.get("redditChatId")?.trim() || "";
+
   const defaultRelationshipDocumentId =
     getCanonicalRelationshipDocumentId(personId);
 
   const [userId, setUserId] = useState<string | null>(null);
+  const [
+    workspaceContext,
+    setWorkspaceContext,
+  ] =
+    useState<
+      BanticoWorkspaceContext | null
+    >(null);
+  const [
+    workspaceReady,
+    setWorkspaceReady,
+  ] = useState(false);
+
   const [relationship, setRelationship] = useState<RelationshipRecord>(
     EMPTY_RELATIONSHIP,
   );
   const [relationshipDocumentId, setRelationshipDocumentId] = useState(
     defaultRelationshipDocumentId,
   );
+  const [relationshipSaved, setRelationshipSaved] = useState(false);
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [tasks, setTasks] = useState<RelationshipTask[]>([]);
   const [notes, setNotes] = useState<RelationshipNote[]>([]);
@@ -1688,6 +2660,9 @@ export default function PersonDetailPage() {
   const [analysisNotice, setAnalysisNotice] =
     useState<string | null>(null);
   const analysisNoticeTimerRef = useRef<number | null>(null);
+  const opportunityViewedTrackedRef = useRef("");
+  const relationshipViewedTrackedRef = useRef("");
+  const relationshipCreatedTrackedRef = useRef("");
   const [opportunityResultId, setOpportunityResultId] =
     useState("");
   const [resolvedTrackedSearchId, setResolvedTrackedSearchId] =
@@ -1748,24 +2723,68 @@ export default function PersonDetailPage() {
   }, []);
 
   useEffect(() => {
-    return onAuthStateChanged(auth, (user) => {
-      setUserId(user?.uid || null);
-    });
+    return onAuthStateChanged(
+      auth,
+      (user) => {
+        setUserId(
+          user?.uid || null,
+        );
+        setWorkspaceContext(
+          null,
+        );
+        setWorkspaceReady(
+          false,
+        );
+
+        if (!user) {
+          setWorkspaceReady(
+            true,
+          );
+          setLoading(false);
+          return;
+        }
+
+        setLoading(true);
+        setLoadError(null);
+
+        void resolveBanticoWorkspaceContext(
+          user,
+        )
+          .then((context) => {
+            setWorkspaceContext(
+              context,
+            );
+            setWorkspaceReady(
+              true,
+            );
+          })
+          .catch((error) => {
+            setWorkspaceReady(
+              true,
+            );
+            setLoadError(
+              error instanceof Error
+                ? error.message
+                : "Could not resolve the Bantico workspace.",
+            );
+            setLoading(false);
+          });
+      },
+    );
   }, []);
 
-  function goBackToCurrentList() {
-    if (listId) {
-      router.push(`/records/${encodeURIComponent(listId)}`);
+  useEffect(() => {
+    if (
+      !userId ||
+      !personId ||
+      !workspaceContext
+    ) {
       return;
     }
 
-    router.back();
-  }
-
-  useEffect(() => {
-    if (!userId || !personId) return;
-
     const resolvedUserId = userId;
+    const resolvedWorkspaceContext =
+      workspaceContext;
     const resolvedPersonId = personId;
     const canonicalRelationshipId =
       getCanonicalRelationshipDocumentId(resolvedPersonId);
@@ -1778,190 +2797,233 @@ export default function PersonDetailPage() {
     ) {
       setLoading(true);
       setLoadError(null);
+      setRelationshipSaved(false);
 
       try {
-        const listMemberSnapshot =
-          listId && activePersonId
-            ? await getDoc(
-                doc(
-                  db,
-                  "users",
-                  activeUserId,
-                  "relationshipLists",
-                  listId,
-                  "members",
-                  activePersonId,
-                ),
-              )
-            : null;
+        /*
+         * Resolve the saved relationship independently from the route shape.
+         *
+         * This supports:
+         * - old hash/random Firestore relationship IDs
+         * - reddit%253Ausername URLs
+         * - reddit%3Ausername URLs
+         * - reddit:username values
+         * - mixed-case Reddit usernames
+         */
+        const workspaceRef =
+          getWorkspaceDocumentRef(
+            resolvedWorkspaceContext,
+          );
 
-        const listMemberData =
-          listMemberSnapshot?.exists() ? listMemberSnapshot.data() : null;
+        /*
+         * FIRST: honor the exact Firestore source passed by All Relationships.
+         * This avoids rediscovering a row by username when the list already knows
+         * the exact Organisation -> WorkSpace document that produced it.
+         */
+        let relationshipSnapshot:
+          | { id: string; exists: () => boolean; data: () => DocumentData }
+          | null = null;
+        let matchedChatSnapshot:
+          | { id: string; exists: () => boolean; data: () => DocumentData }
+          | null = null;
 
-        const listMemberUsername = normalizeRedditIdentity(
-          listMemberData?.redditUsername ||
-            listMemberData?.username ||
-            listMemberData?.personKey,
-        );
-
-        const hasListMemberUsername =
-          Boolean(listMemberUsername) &&
-          !isPlaceholderRedditUsername(listMemberUsername);
-
-        const relationshipIdCandidates = Array.from(
+        const directRelationshipIds = Array.from(
           new Set(
             [
-              canonicalRelationshipId,
-              activePersonId,
-              encodeURIComponent(activePersonId),
+              sourceCollection === "relationships" ? sourceId : "",
+              relationshipIdHint,
             ].filter(Boolean),
           ),
         );
-        const relationshipSnapshots = await Promise.all(
-          relationshipIdCandidates.map((candidateId) =>
-            getDoc(
+
+        for (const documentId of directRelationshipIds) {
+          try {
+            const snapshot = await getDoc(
               doc(
-                db,
-                "users",
-                activeUserId,
-                "relationships",
-                candidateId,
+                collection(workspaceRef, "relationships"),
+                documentId,
               ),
-            ),
+            );
+
+            if (snapshot.exists()) {
+              relationshipSnapshot = snapshot;
+              break;
+            }
+          } catch (error) {
+            console.warn(
+              "Direct Organisation relationship source lookup failed",
+              {
+                organisationId: resolvedWorkspaceContext.organisationId,
+                workspaceId: resolvedWorkspaceContext.workspaceId,
+                documentId,
+                error,
+              },
+            );
+          }
+        }
+
+        if (!relationshipSnapshot) {
+          relationshipSnapshot =
+            await resolveRelationshipDocument(
+              resolvedWorkspaceContext,
+              activePersonId,
+            );
+        }
+
+        const relationshipAlreadySaved =
+          Boolean(relationshipSnapshot?.exists());
+
+        const relationshipUsername =
+          relationshipSnapshot?.exists()
+            ? mapRelationshipDocument(
+                relationshipSnapshot,
+              ).redditUsername
+            : getRedditUsernameFromPersonId(
+                activePersonId,
+              );
+
+        const directChatIds = Array.from(
+          new Set(
+            [
+              sourceCollection === "redditChats" ? sourceId : "",
+              redditChatIdHint,
+            ].filter(Boolean),
           ),
         );
-        let relationshipSnapshot =
-          relationshipSnapshots.find((snapshot) => snapshot.exists()) || null;
 
-        // A relationship created from the opportunity feed may not share the
-        // same document ID shape as a Reddit chat. Fall back to the saved
-        // username fields so the details page works even without any prior DM.
-        if (!relationshipSnapshot) {
-          const relationshipUsername =
-            hasListMemberUsername
-              ? listMemberUsername
-              : getRedditUsernameFromPersonId(activePersonId);
-          const relationshipsReference = collection(
-            db,
-            "users",
-            activeUserId,
-            "relationships",
-          );
-          const usernameCandidates = Array.from(
-            new Set(
-              [
-                relationshipUsername,
-                relationshipUsername
-                  ? `u/${relationshipUsername}`
-                  : "",
-              ].filter(Boolean),
-            ),
-          );
-          const usernameFields = [
-            "redditUsername",
-            "username",
-            "personName",
-            "displayName",
-          ];
-          const fallbackLookups = await Promise.allSettled(
-            usernameCandidates.flatMap((usernameCandidate) =>
-              usernameFields.map((fieldName) =>
-                getDocs(
-                  query(
-                    relationshipsReference,
-                    where(fieldName, "==", usernameCandidate),
-                    limit(1),
-                  ),
-                ),
+        for (const documentId of directChatIds) {
+          try {
+            const snapshot = await getDoc(
+              doc(
+                collection(workspaceRef, "redditChats"),
+                documentId,
               ),
-            ),
-          );
+            );
 
-          for (const lookup of fallbackLookups) {
-            if (lookup.status !== "fulfilled") continue;
-            const match = lookup.value.docs[0];
-            if (!match) continue;
-            relationshipSnapshot = match;
-            break;
+            if (snapshot.exists()) {
+              matchedChatSnapshot = snapshot;
+              break;
+            }
+          } catch (error) {
+            console.warn(
+              "Direct Organisation Reddit chat source lookup failed",
+              {
+                organisationId: resolvedWorkspaceContext.organisationId,
+                workspaceId: resolvedWorkspaceContext.workspaceId,
+                documentId,
+                error,
+              },
+            );
           }
+        }
+
+        // SECOND: compatibility fallback for old links or records without an
+        // explicit source document id.
+        if (!matchedChatSnapshot) {
+          matchedChatSnapshot =
+            await resolveRedditChatDocument(
+              resolvedWorkspaceContext,
+              activePersonId,
+              relationshipUsername,
+            );
         }
 
         const resolvedRelationshipDocumentId =
-          relationshipSnapshot?.id || canonicalRelationshipId;
-        const directChatSnapshots = await Promise.all(
-          relationshipIdCandidates.map((candidateId) =>
-            getDoc(
-              doc(
-                db,
-                "users",
-                activeUserId,
-                "redditChats",
-                candidateId,
-              ),
-            ),
-          ),
-        );
-        const directChatSnapshot =
-          directChatSnapshots.find((snapshot) => snapshot.exists()) || null;
+          relationshipSnapshot?.id ||
+          canonicalRelationshipId;
+
         const listsSnapshot = await getDocs(
           collection(
-            db,
-            "users",
-            activeUserId,
+            workspaceRef,
             "relationshipLists",
           ),
         );
+
         const relationshipRef = doc(
-          db,
-          "users",
-          activeUserId,
-          "relationships",
+          collection(
+            workspaceRef,
+            "relationships",
+          ),
           resolvedRelationshipDocumentId,
         );
 
-        let baseRelationship: RelationshipRecord | null = null;
-        let conversationRecord: RelationshipRecord | null = null;
-        let conversationId = "";
-        let opportunityResult: QueryDocumentSnapshot<DocumentData> | null = null;
+        let baseRelationship: RelationshipRecord | null =
+          relationshipSnapshot?.exists()
+            ? mapRelationshipDocument(
+                relationshipSnapshot,
+              )
+            : null;
+
+        let conversationRecord: RelationshipRecord | null =
+          matchedChatSnapshot?.exists()
+            ? mapRelationshipDocument(
+                matchedChatSnapshot,
+              )
+            : null;
+
+        let conversationId =
+          matchedChatSnapshot?.exists()
+            ? matchedChatSnapshot.id
+            : "";
+
+        let opportunityResult:
+          { id: string; data: () => DocumentData } | null = null;
+
         let opportunityTrackedSearchDocumentId = "";
 
-        if (relationshipSnapshot?.exists()) {
-          baseRelationship = mapRelationshipDocument(relationshipSnapshot);
-
-          if (
-            baseRelationship &&
-            hasListMemberUsername &&
-            isPlaceholderRedditUsername(baseRelationship.redditUsername)
-          ) {
-            baseRelationship = {
-              ...baseRelationship,
-              redditUsername: listMemberUsername,
-              displayName:
-                !baseRelationship.displayName ||
-                isPlaceholderRedditUsername(baseRelationship.displayName)
-                  ? listMemberUsername
-                  : baseRelationship.displayName,
-              profileUrl: redditProfileUrl(listMemberUsername),
-            };
-          }
+        /*
+         * A real Reddit chat is enough to open a relationship detail page.
+         * If it has not yet been saved into users/{uid}/relationships, use the
+         * chat as the base record. ensureRelationshipDocument() can persist it
+         * later when the user edits/saves relationship data.
+         */
+        if (!baseRelationship && conversationRecord) {
+          baseRelationship = {
+            ...conversationRecord,
+            id: resolvedRelationshipDocumentId,
+          };
         }
 
-        if (directChatSnapshot?.exists()) {
-          conversationRecord = mapRelationshipDocument(directChatSnapshot);
-          conversationId = directChatSnapshot.id;
-        }
+        /*
+         * Resolve the opportunity context even after a person has already been
+         * saved as a relationship. Previously, a saved relationship caused this
+         * lookup to be skipped unless trackedSearchId was still present in the URL,
+         * which left analyze/generate/post without resultId + trackedSearchId.
+         */
+        const relationshipSourceData =
+          relationshipSnapshot?.exists()
+            ? relationshipSnapshot.data()
+            : {};
+        const storedTrackedSearchId =
+          readString(relationshipSourceData.trackedSearchId) ||
+          readString(relationshipSourceData.opportunityFeedId) ||
+          readString(relationshipSourceData.pipelineId);
+        const storedOpportunityResultId =
+          readString(relationshipSourceData.opportunityResultId) ||
+          readString(relationshipSourceData.resultId);
+        const trackedSearchHint =
+          selectedTrackedSearchId || storedTrackedSearchId;
+        const shouldResolveOpportunity = Boolean(
+          trackedSearchHint ||
+            storedOpportunityResultId ||
+            baseRelationship?.latestEvidenceUrl ||
+            baseRelationship?.whyTheyMatch ||
+            !baseRelationship,
+        );
 
-        if (selectedTrackedSearchId || !baseRelationship) {
+        if (shouldResolveOpportunity) {
           const opportunityMatch =
             await findOpportunityResult(
-              activeUserId,
-              selectedTrackedSearchId,
+              resolvedWorkspaceContext,
+              trackedSearchHint,
               activePersonId,
+              storedOpportunityResultId,
             );
 
           if (opportunityMatch) {
             opportunityResult =
               opportunityMatch.result;
+
             opportunityTrackedSearchDocumentId =
               opportunityMatch.trackedSearchDocumentId;
 
@@ -1980,84 +3042,16 @@ export default function PersonDetailPage() {
           }
         }
 
-        if (baseRelationship && !conversationRecord) {
-          const chatsReference = collection(
-            db,
-            "users",
-            activeUserId,
-            "redditChats",
-          );
-          const username =
-            hasListMemberUsername
-              ? listMemberUsername
-              : baseRelationship.redditUsername;
-          const possibleChats = await Promise.allSettled([
-            getDocs(
-              query(
-                chatsReference,
-                where("participantName", "==", username),
-                limit(1),
-              ),
-            ),
-            getDocs(
-              query(
-                chatsReference,
-                where("participantId", "==", username),
-                limit(1),
-              ),
-            ),
-            getDocs(
-              query(
-                chatsReference,
-                where("redditUsername", "==", username),
-                limit(1),
-              ),
-            ),
-          ]);
-
-          for (const result of possibleChats) {
-            if (result.status !== "fulfilled") continue;
-            const matchedChat = result.value.docs[0];
-            if (!matchedChat) continue;
-
-            conversationRecord = mapRelationshipDocument(matchedChat);
-            conversationId = matchedChat.id;
-            break;
-          }
-        }
-
-        if (!baseRelationship && conversationRecord) {
-          baseRelationship = {
-            ...conversationRecord,
-            id: resolvedRelationshipDocumentId,
-          };
-        }
-
         if (!baseRelationship) {
-          throw new Error("This relationship could not be found.");
+          throw new Error(
+            "This relationship could not be found in saved relationships, Reddit chats, or opportunity results.",
+          );
         }
 
-        const mergedRelationship = mergeRecords(
+        const resolvedRelationship = mergeRecords(
           baseRelationship,
           conversationRecord,
         );
-
-        const resolvedRelationship =
-          hasListMemberUsername
-            ? {
-                ...mergedRelationship,
-                redditUsername: listMemberUsername,
-                displayName:
-                  !mergedRelationship.displayName ||
-                  isPlaceholderRedditUsername(mergedRelationship.displayName)
-                    ? listMemberUsername
-                    : mergedRelationship.displayName,
-                profileUrl: redditProfileUrl(listMemberUsername),
-              }
-            : {
-                ...mergedRelationship,
-                profileUrl: redditProfileUrl(mergedRelationship.redditUsername),
-              };
 
         const loadedLists = listsSnapshot.docs
           .map((listDocument) => {
@@ -2108,9 +3102,12 @@ export default function PersonDetailPage() {
         // Render the opportunity as soon as the core Firestore record is ready.
         // AI analysis, messages, tasks, and notes load independently below.
         setRelationshipDocumentId(resolvedRelationshipDocumentId);
+        setRelationshipSaved(relationshipAlreadySaved);
         setOpportunityResultId(opportunityResult?.id || "");
         setResolvedTrackedSearchId(
-          opportunityTrackedSearchDocumentId || selectedTrackedSearchId,
+          opportunityTrackedSearchDocumentId ||
+            storedTrackedSearchId ||
+            selectedTrackedSearchId,
         );
         setOpportunityAnalysis(null);
         setAnalysisError(null);
@@ -2124,13 +3121,267 @@ export default function PersonDetailPage() {
         setLoading(false);
         coreLoaded = true;
 
+        /*
+         * AI CONTACT ENRICHMENT
+         *
+         * Do NOT gate this on conversationId. The backend already knows how to
+         * find the Reddit chat from relationshipId + redditUsername. The old
+         * conversationId guard could prevent the AI analyzer from running at all.
+         *
+         * When email is still empty, force one fresh AI pass so the new
+         * contactDetails schema is actually evaluated instead of accepting an
+         * older cached result.
+         */
+        if (
+          relationshipSnapshot?.exists() &&
+          resolvedRelationship.redditUsername
+        ) {
+          void (async () => {
+            try {
+              const analysisResponse =
+                await callAnalyzeRedditRelationship({
+                  workspaceContext:
+                    resolvedWorkspaceContext,
+                  relationshipId:
+                    resolvedRelationshipDocumentId,
+                  redditUsername:
+                    resolvedRelationship.redditUsername,
+                  forceRefresh:
+                    !resolvedRelationship.email ||
+                    !resolvedRelationship.phone ||
+                    !resolvedRelationship.company ||
+                    !resolvedRelationship.location ||
+                    resolvedRelationship.whoTheyAre === "Not identified yet",
+                });
+
+              if (cancelled) return;
+
+              const analyzedContactDetails =
+                getAnalyzedContactDetails(analysisResponse);
+
+              /*
+               * Re-read the relationship after AI finishes because the backend
+               * may persist contactDetails there. mapRelationshipDocument() now
+               * understands both flat fields and nested contactDetails.
+               */
+              const refreshedRelationshipSnapshot =
+                await getDoc(relationshipRef);
+
+              if (cancelled) return;
+
+              const refreshedRelationship =
+                refreshedRelationshipSnapshot.exists()
+                  ? mapRelationshipDocument(
+                      refreshedRelationshipSnapshot,
+                    )
+                  : null;
+
+              const contactPatch: Record<string, string> = {};
+              const nestedContactPatch: Record<string, string> = {};
+              const currentEmail =
+                refreshedRelationship?.email || resolvedRelationship.email;
+              const currentPhone =
+                refreshedRelationship?.phone || resolvedRelationship.phone;
+              const currentCompany =
+                refreshedRelationship?.company || resolvedRelationship.company;
+              const currentLocation =
+                refreshedRelationship?.location || resolvedRelationship.location;
+
+              if (!currentEmail && analyzedContactDetails.email) {
+                contactPatch.email = analyzedContactDetails.email;
+              }
+              if (!currentPhone && analyzedContactDetails.phone) {
+                contactPatch.phone = analyzedContactDetails.phone;
+              }
+              if (!currentCompany && analyzedContactDetails.company) {
+                contactPatch.company = analyzedContactDetails.company;
+              }
+              if (!currentLocation && analyzedContactDetails.location) {
+                contactPatch.location = analyzedContactDetails.location;
+              }
+              if (analyzedContactDetails.fullName) {
+                nestedContactPatch.fullName = analyzedContactDetails.fullName;
+              }
+              if (analyzedContactDetails.email) {
+                nestedContactPatch.email = analyzedContactDetails.email;
+              }
+              if (analyzedContactDetails.phone) {
+                nestedContactPatch.phone = analyzedContactDetails.phone;
+              }
+              if (analyzedContactDetails.company) {
+                nestedContactPatch.company = analyzedContactDetails.company;
+              }
+              if (analyzedContactDetails.website) {
+                nestedContactPatch.website = analyzedContactDetails.website;
+              }
+              if (analyzedContactDetails.role) {
+                nestedContactPatch.role = analyzedContactDetails.role;
+              }
+              if (analyzedContactDetails.location) {
+                nestedContactPatch.location = analyzedContactDetails.location;
+              }
+
+              // IMPORTANT: show extracted information immediately. A Firestore
+              // permissions/write error must never prevent the UI from displaying
+              // an email that was successfully extracted from the conversation.
+              setRelationship((current) => ({
+                ...current,
+                email:
+                  refreshedRelationship?.email ||
+                  analyzedContactDetails.email ||
+                  current.email,
+                phone:
+                  refreshedRelationship?.phone ||
+                  analyzedContactDetails.phone ||
+                  current.phone,
+                company:
+                  refreshedRelationship?.company ||
+                  analyzedContactDetails.company ||
+                  current.company,
+                location:
+                  refreshedRelationship?.location ||
+                  analyzedContactDetails.location ||
+                  current.location,
+                displayName:
+                  current.displayName !== current.redditUsername
+                    ? current.displayName
+                    : analyzedContactDetails.fullName || current.displayName,
+                whoTheyAre:
+                  refreshedRelationship?.whoTheyAre ||
+                  analysisResponse.analysis?.whoTheyAre ||
+                  analyzedContactDetails.role ||
+                  current.whoTheyAre,
+                relationshipSummary:
+                  refreshedRelationship?.relationshipSummary ||
+                  analysisResponse.analysis?.relationshipSummary ||
+                  current.relationshipSummary,
+                nextStep:
+                  refreshedRelationship?.nextStep ||
+                  analysisResponse.analysis?.nextStep ||
+                  current.nextStep,
+              }));
+
+              if (
+                Object.keys(contactPatch).length > 0 ||
+                Object.keys(nestedContactPatch).length > 0
+              ) {
+                try {
+                  const latestRawData = refreshedRelationshipSnapshot.exists()
+                    ? refreshedRelationshipSnapshot.data()
+                    : {};
+                  const existingNestedContact =
+                    latestRawData.contactDetails &&
+                    typeof latestRawData.contactDetails === "object"
+                      ? (latestRawData.contactDetails as Record<string, unknown>)
+                      : {};
+
+                  await setDoc(
+                    relationshipRef,
+                    {
+                      ...contactPatch,
+                      ...(analyzedContactDetails.website
+                        ? { website: analyzedContactDetails.website }
+                        : {}),
+                      ...(analyzedContactDetails.role
+                        ? { role: analyzedContactDetails.role }
+                        : {}),
+                      contactDetails: {
+                        ...existingNestedContact,
+                        ...nestedContactPatch,
+                      },
+                      updatedAt: serverTimestamp(),
+                    },
+                    { merge: true },
+                  );
+                } catch (contactPersistenceError) {
+                  console.error(
+                    "AI contact details were extracted but could not be persisted:",
+                    contactPersistenceError,
+                  );
+                }
+              }
+            } catch (error) {
+              console.error(
+                "AI relationship analysis/contact extraction failed:",
+                error,
+              );
+            }
+          })();
+        }
+
+        if (relationshipSnapshot?.exists()) {
+          const relationshipViewedKey = [
+            activeUserId,
+            resolvedRelationshipDocumentId,
+          ].join(":");
+
+          if (
+            relationshipViewedTrackedRef.current !==
+            relationshipViewedKey
+          ) {
+            relationshipViewedTrackedRef.current =
+              relationshipViewedKey;
+
+            identifyMixpanelUser(activeUserId);
+            trackMixpanel("Relationship Viewed", {
+              userId: activeUserId,
+              source: "relationship_detail",
+              platform: "reddit",
+              relationshipId:
+                resolvedRelationshipDocumentId,
+              redditUsername:
+                resolvedRelationship.redditUsername,
+              stage:
+                resolvedRelationship.stage,
+              relationshipSource:
+                resolvedRelationship.source,
+              listCount:
+                resolvedRelationship.listIds.length,
+              hasConversation:
+                Boolean(conversationId),
+            });
+          }
+        }
+
         if (opportunityResult && opportunityTrackedSearchDocumentId) {
+          const opportunityViewedKey = [
+            activeUserId,
+            opportunityTrackedSearchDocumentId,
+            opportunityResult.id,
+          ].join(":");
+
+          if (opportunityViewedTrackedRef.current !== opportunityViewedKey) {
+            opportunityViewedTrackedRef.current = opportunityViewedKey;
+
+            const opportunityData = opportunityResult.data();
+
+            identifyMixpanelUser(activeUserId);
+            trackMixpanel("Opportunity Viewed", {
+              userId: activeUserId,
+              source: "opportunity_detail",
+              platform: "reddit",
+              trackedSearchId: opportunityTrackedSearchDocumentId,
+              opportunityId: opportunityResult.id,
+              relationshipId: resolvedRelationshipDocumentId,
+              redditUsername: resolvedRelationship.redditUsername,
+              subreddit: readString(opportunityData.subreddit).replace(
+                /^r\//i,
+                "",
+              ),
+              matchScore: resolvedRelationship.matchScore,
+              intent: resolvedRelationship.intent,
+            });
+          }
+
           setAnalysisLoading(true);
 
           void callAnalyzeOpportunityAlert({
+            workspaceContext:
+              resolvedWorkspaceContext,
             trackedSearchId: opportunityTrackedSearchDocumentId,
             resultId: opportunityResult.id,
             redditUsername: resolvedRelationship.redditUsername,
+            relationshipId: resolvedRelationshipDocumentId,
             forceRefresh: false,
           })
             .then((analysisResponse) => {
@@ -2169,24 +3420,24 @@ export default function PersonDetailPage() {
         }
 
         void (async () => {
+          /*
+           * CONTACT EXTRACTION MUST NOT DEPEND ON TASKS/NOTES OR A FIRESTORE
+           * WRITE. Load the Reddit messages first, extract immediately, update
+           * the UI immediately, then persist in a separate best-effort step.
+           */
           try {
-            const [messagesSnapshot, tasksSnapshot, notesSnapshot] =
-              await Promise.all([
-                conversationId
-                  ? getDocs(
-                      collection(
-                        db,
-                        "users",
-                        activeUserId,
-                        "redditChats",
-                        conversationId,
-                        "messages",
-                      ),
-                    )
-                  : Promise.resolve(null),
-                getDocs(collection(relationshipRef, "tasks")),
-                getDocs(collection(relationshipRef, "notes")),
-              ]);
+            const messagesSnapshot = conversationId
+              ? await getDocs(
+                  collection(
+                    getWorkspaceDocumentRef(
+                      resolvedWorkspaceContext,
+                    ),
+                    "redditChats",
+                    conversationId,
+                    "messages",
+                  ),
+                )
+              : null;
 
             if (cancelled) return;
 
@@ -2199,27 +3450,172 @@ export default function PersonDetailPage() {
                 )
               : [];
 
+            // Also inspect the already-loaded last message as a fallback. This
+            // covers records where the message subcollection is temporarily
+            // unavailable but the chat document still contains the message text.
+            const extractionItems = [...messageItems];
+            if (resolvedRelationship.lastMessage) {
+              extractionItems.push({
+                id: "relationship-last-message-contact-fallback",
+                kind: "message",
+                direction: "incoming",
+                actor: `u/${resolvedRelationship.redditUsername}`,
+                action: "sent you a Reddit message",
+                body: resolvedRelationship.lastMessage,
+                timestampMs: resolvedRelationship.lastInteractionAtMs,
+              });
+            }
+
+            const messageContactDetails =
+              extractContactDetailsFromTimeline(extractionItems);
+
+            // Update React state BEFORE any Firestore write. For the message
+            // "Hey so here is my email: ebang087@gmail.com" this sets the email
+            // immediately on the right-hand Contact details panel.
+            setRelationship((current) => ({
+              ...current,
+              email: current.email || messageContactDetails.email,
+              phone: current.phone || messageContactDetails.phone,
+              company: current.company || messageContactDetails.company,
+              location: current.location || messageContactDetails.location,
+              displayName:
+                current.displayName !== current.redditUsername
+                  ? current.displayName
+                  : messageContactDetails.fullName || current.displayName,
+              whoTheyAre:
+                current.whoTheyAre !== "Not identified yet"
+                  ? current.whoTheyAre
+                  : messageContactDetails.role || current.whoTheyAre,
+            }));
+
             setTimeline(
               [...messageItems, ...initialTimelineItems].sort(
                 (first, second) => second.timestampMs - first.timestampMs,
               ),
             );
+
+            const hasExtractedContactDetails =
+              Object.values(messageContactDetails).some(Boolean);
+
+            if (hasExtractedContactDetails) {
+              try {
+                const latestRelationshipSnapshot = await getDoc(relationshipRef);
+                const latestData = latestRelationshipSnapshot.exists()
+                  ? latestRelationshipSnapshot.data()
+                  : {};
+                const existingContactDetails =
+                  latestData.contactDetails &&
+                  typeof latestData.contactDetails === "object"
+                    ? (latestData.contactDetails as Record<string, unknown>)
+                    : {};
+
+                const contactDetailsPatch: Record<string, string> = {};
+                const flatPatch: Record<string, string> = {};
+
+                if (messageContactDetails.fullName) {
+                  contactDetailsPatch.fullName = messageContactDetails.fullName;
+                  if (
+                    !readString(latestData.displayName) ||
+                    normalizeRedditIdentity(latestData.displayName) ===
+                      normalizeRedditIdentity(resolvedRelationship.redditUsername)
+                  ) {
+                    flatPatch.displayName = messageContactDetails.fullName;
+                  }
+                }
+                if (messageContactDetails.email) {
+                  contactDetailsPatch.email = messageContactDetails.email;
+                  if (!readString(latestData.email)) {
+                    flatPatch.email = messageContactDetails.email;
+                  }
+                }
+                if (messageContactDetails.phone) {
+                  contactDetailsPatch.phone = messageContactDetails.phone;
+                  if (!readString(latestData.phone)) {
+                    flatPatch.phone = messageContactDetails.phone;
+                  }
+                }
+                if (messageContactDetails.company) {
+                  contactDetailsPatch.company = messageContactDetails.company;
+                  if (!readString(latestData.company)) {
+                    flatPatch.company = messageContactDetails.company;
+                  }
+                }
+                if (messageContactDetails.website) {
+                  contactDetailsPatch.website = messageContactDetails.website;
+                  if (!readString(latestData.website)) {
+                    flatPatch.website = messageContactDetails.website;
+                  }
+                }
+                if (messageContactDetails.role) {
+                  contactDetailsPatch.role = messageContactDetails.role;
+                  if (!readString(latestData.role)) {
+                    flatPatch.role = messageContactDetails.role;
+                  }
+                  if (
+                    !readString(latestData.whoTheyAre) ||
+                    readString(latestData.whoTheyAre) === "Not identified yet"
+                  ) {
+                    flatPatch.whoTheyAre = messageContactDetails.role;
+                  }
+                }
+                if (messageContactDetails.location) {
+                  contactDetailsPatch.location = messageContactDetails.location;
+                  if (!readString(latestData.location)) {
+                    flatPatch.location = messageContactDetails.location;
+                  }
+                }
+
+                await setDoc(
+                  relationshipRef,
+                  {
+                    ...flatPatch,
+                    contactDetails: {
+                      ...existingContactDetails,
+                      ...contactDetailsPatch,
+                    },
+                    updatedAt: serverTimestamp(),
+                  },
+                  { merge: true },
+                );
+              } catch (contactPersistenceError) {
+                // Extraction already succeeded and is visible. Persistence can
+                // fail independently without wiping the extracted contact info.
+                console.error(
+                  "Extracted contact details could not be persisted:",
+                  contactPersistenceError,
+                );
+              }
+            }
+          } catch (messageLoadError) {
+            console.error(
+              "Reddit message loading/contact extraction failed:",
+              messageLoadError,
+            );
+          }
+
+          // Tasks and notes are unrelated to contact extraction. Load them
+          // independently so a permissions error here cannot block email/phone.
+          const [tasksResult, notesResult] = await Promise.allSettled([
+            getDocs(collection(relationshipRef, "tasks")),
+            getDocs(collection(relationshipRef, "notes")),
+          ]);
+
+          if (cancelled) return;
+
+          if (tasksResult.status === "fulfilled") {
             setTasks(
-              tasksSnapshot.docs
+              tasksResult.value.docs
                 .map(mapTask)
                 .sort((first, second) => second.createdAtMs - first.createdAtMs),
             );
+          }
+
+          if (notesResult.status === "fulfilled") {
             setNotes(
-              notesSnapshot.docs
+              notesResult.value.docs
                 .map(mapNote)
                 .sort((first, second) => second.createdAtMs - first.createdAtMs),
             );
-          } catch {
-            if (!cancelled) {
-              showAnalysisNotice(
-                "Some activity details are still unavailable. The opportunity itself is ready.",
-              );
-            }
           }
         })();
       } catch (error) {
@@ -2227,7 +3623,7 @@ export default function PersonDetailPage() {
           setLoadError(
             error instanceof Error
               ? error.message
-              : "This opportunity could not be loaded.",
+              : "This relationship could not be loaded.",
           );
         } else if (!cancelled) {
           showAnalysisNotice(
@@ -2247,7 +3643,17 @@ export default function PersonDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [personId, selectedTrackedSearchId, userId]);
+  }, [
+    personId,
+    selectedTrackedSearchId,
+    sourceCollection,
+    sourceId,
+    relationshipIdHint,
+    redditChatIdHint,
+    userId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2273,6 +3679,26 @@ export default function PersonDetailPage() {
     () => timeline.find((item) => item.kind === "message"),
     [timeline],
   );
+
+  const latestOutgoingConversationItem = useMemo(
+    () =>
+      timeline.find(
+        (item) =>
+          item.kind === "message" &&
+          item.direction === "outgoing",
+      ),
+    [timeline],
+  );
+
+  const previousInteractionLabel = latestConversationItem
+    ? `Reddit conversation · ${formatRelativeTime(
+        latestConversationItem.timestampMs,
+      )}`
+    : "No previous interaction";
+
+  const lastContactedLabel = latestOutgoingConversationItem
+    ? formatRelativeTime(latestOutgoingConversationItem.timestampMs)
+    : "—";
 
   const suggestionReason = useMemo(() => {
     const personName = `u/${relationship.redditUsername}`;
@@ -2549,12 +3975,16 @@ export default function PersonDetailPage() {
     try {
       const response =
         await callAnalyzeOpportunityAlert({
+          workspaceContext:
+            workspaceContext!,
           trackedSearchId:
             resolvedTrackedSearchId,
           resultId:
             opportunityResultId,
           redditUsername:
             relationship.redditUsername,
+          relationshipId:
+            relationshipDocumentId,
           forceRefresh: true,
         });
 
@@ -2719,6 +4149,8 @@ export default function PersonDetailPage() {
     try {
       const response =
         await callGenerateRedditOpportunityReply({
+          workspaceContext:
+            workspaceContext!,
           trackedSearchId: resolvedTrackedSearchId,
           opportunityId: opportunityResultId,
           redditUsername: relationship.redditUsername,
@@ -2822,6 +4254,8 @@ export default function PersonDetailPage() {
     try {
       const response =
         await callPostRedditOpportunityComment({
+          workspaceContext:
+            workspaceContext!,
           trackedSearchId:
             resolvedTrackedSearchId,
           resultId:
@@ -2830,6 +4264,9 @@ export default function PersonDetailPage() {
             relationship.redditUsername,
           relationshipId:
             relationshipDocumentId,
+          postUrl: getAbsoluteRedditUrl(
+            relationship.latestEvidenceUrl,
+          ),
           message,
         });
 
@@ -2904,16 +4341,61 @@ export default function PersonDetailPage() {
     );
   }
 
+  function trackRelationshipCreated(
+    source: string,
+    list?: RelationshipList,
+  ) {
+    if (!userId || !relationshipDocumentId) return;
+
+    const relationshipCreatedKey = `${userId}:${relationshipDocumentId}`;
+
+    if (relationshipCreatedTrackedRef.current === relationshipCreatedKey) {
+      return;
+    }
+
+    relationshipCreatedTrackedRef.current = relationshipCreatedKey;
+
+    identifyMixpanelUser(userId);
+    trackMixpanel("Relationship Created", {
+      userId,
+      relationshipId: relationshipDocumentId,
+      redditUsername: relationship.redditUsername,
+      source,
+      platform: "reddit",
+      organisationId:
+        workspaceContext?.organisationId || "",
+      workspaceId:
+        workspaceContext?.workspaceId || "",
+      trackedSearchId: resolvedTrackedSearchId || selectedTrackedSearchId,
+      opportunityId: opportunityResultId,
+      matchScore: relationship.matchScore,
+      intent: relationship.intent,
+      listId: list?.id || "",
+      listName: list?.name || "",
+    });
+  }
+
   async function ensureRelationshipDocument() {
-    if (!userId || !relationshipDocumentId) return null;
+    if (
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return null;
+    }
 
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
+      collection(
+        getWorkspaceDocumentRef(
+          workspaceContext,
+        ),
+        "relationships",
+      ),
       relationshipDocumentId,
     );
+
+    const existingRelationshipSnapshot = await getDoc(relationshipRef);
+    const relationshipAlreadyExists = existingRelationshipSnapshot.exists();
 
     await setDoc(
       relationshipRef,
@@ -2925,6 +4407,18 @@ export default function PersonDetailPage() {
         profileUrl: relationship.profileUrl,
         platform: "reddit",
         source: relationship.source.toLowerCase(),
+        ...(resolvedTrackedSearchId
+          ? {
+              trackedSearchId: resolvedTrackedSearchId,
+              opportunityFeedId: resolvedTrackedSearchId,
+            }
+          : {}),
+        ...(opportunityResultId
+          ? {
+              opportunityResultId,
+              resultId: opportunityResultId,
+            }
+          : {}),
         createdAt: relationship.createdAtMs
           ? new Date(relationship.createdAtMs)
           : serverTimestamp(),
@@ -2932,6 +4426,12 @@ export default function PersonDetailPage() {
       },
       { merge: true },
     );
+
+    setRelationshipSaved(true);
+
+    if (!relationshipAlreadyExists) {
+      trackRelationshipCreated("person_detail");
+    }
 
     return relationshipRef;
   }
@@ -2973,28 +4473,42 @@ export default function PersonDetailPage() {
   }
 
   async function toggleList(list: RelationshipList) {
-    if (!userId || !relationshipDocumentId) return;
+    if (
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return;
+    }
 
     const wasSelected = selectedListIds.includes(list.id);
     const nextListIds = wasSelected
       ? selectedListIds.filter((listId) => listId !== list.id)
       : [...selectedListIds, list.id];
+    const workspaceRef =
+      getWorkspaceDocumentRef(
+        workspaceContext,
+      );
+
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
+      collection(
+        workspaceRef,
+        "relationships",
+      ),
       relationshipDocumentId,
     );
+
     const memberRef = doc(
-      db,
-      "users",
-      userId,
-      "relationshipLists",
-      list.id,
-      "members",
+      collection(
+        workspaceRef,
+        "relationshipLists",
+        list.id,
+        "members",
+      ),
       relationshipDocumentId,
     );
+    const existingRelationshipSnapshot = await getDoc(relationshipRef);
+    const relationshipAlreadyExists = existingRelationshipSnapshot.exists();
     const batch = writeBatch(db);
 
     batch.set(
@@ -3026,6 +4540,12 @@ export default function PersonDetailPage() {
     }
 
     await batch.commit();
+    setRelationshipSaved(true);
+
+    if (!relationshipAlreadyExists && !wasSelected) {
+      trackRelationshipCreated("list_added", list);
+    }
+
     setSelectedListIds(nextListIds);
     setRelationship((current) => ({ ...current, listIds: nextListIds }));
   }
@@ -3065,7 +4585,14 @@ export default function PersonDetailPage() {
 
   async function createTask() {
     const title = taskDraft.trim();
-    if (!title || !userId || !relationshipDocumentId) return;
+    if (
+      !title ||
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return;
+    }
 
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
@@ -3090,15 +4617,23 @@ export default function PersonDetailPage() {
   }
 
   async function toggleTask(task: RelationshipTask) {
-    if (!userId || !relationshipDocumentId) return;
+    if (
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return;
+    }
 
     const taskRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
-      relationshipDocumentId,
-      "tasks",
+      collection(
+        getWorkspaceDocumentRef(
+          workspaceContext,
+        ),
+        "relationships",
+        relationshipDocumentId,
+        "tasks",
+      ),
       task.id,
     );
     const completed = !task.completed;
@@ -3118,7 +4653,14 @@ export default function PersonDetailPage() {
 
   async function createNote() {
     const body = noteDraft.trim();
-    if (!body || !userId || !relationshipDocumentId) return;
+    if (
+      !body ||
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return;
+    }
 
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
@@ -3137,16 +4679,24 @@ export default function PersonDetailPage() {
   }
 
   async function deleteNote(noteId: string) {
-    if (!userId || !relationshipDocumentId) return;
+    if (
+      !userId ||
+      !workspaceContext ||
+      !relationshipDocumentId
+    ) {
+      return;
+    }
 
     await deleteDoc(
       doc(
-        db,
-        "users",
-        userId,
-        "relationships",
-        relationshipDocumentId,
-        "notes",
+        collection(
+          getWorkspaceDocumentRef(
+            workspaceContext,
+          ),
+          "relationships",
+          relationshipDocumentId,
+          "notes",
+        ),
         noteId,
       ),
     );
@@ -3154,7 +4704,13 @@ export default function PersonDetailPage() {
     setNotes((current) => current.filter((note) => note.id !== noteId));
   }
 
-  if (loading) {
+  if (
+    loading ||
+    (
+      userId &&
+      !workspaceReady
+    )
+  ) {
     return (
       <main
         className="flex h-full min-h-[680px] w-full min-w-0 overflow-hidden bg-[#FAFAFA] text-[#303030]"
@@ -3264,17 +4820,17 @@ export default function PersonDetailPage() {
         <div className="max-w-[420px] text-center">
           <CircleUserRound className="mx-auto h-7 w-7 text-[#a0a0a0]" />
           <h1 className="mt-3 text-[16px] font-medium text-[#303030]">
-            Opportunity unavailable
+            Relationship unavailable
           </h1>
           <p className="mt-1 text-[13px] leading-5 text-[#777777]">
             {loadError}
           </p>
           <button
             type="button"
-            onClick={goBackToCurrentList}
+            onClick={() => router.back()}
             className="mt-4 h-[30px] rounded-[7px] border border-[#dedede] bg-white px-3 text-[12px] font-medium text-[#404040] hover:bg-[#f5f5f5]"
           >
-            Back to list
+            Back to relationships
           </button>
         </div>
       </div>
@@ -3531,6 +5087,39 @@ export default function PersonDetailPage() {
                 {summary}
               </p>
             )}
+          </section>
+
+          <section>
+            <SectionHeader title="Relationship context" />
+
+            <div className="overflow-hidden rounded-[8px] border border-[#F5F5F5] bg-white">
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Previous interaction
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {previousInteractionLabel}
+                </span>
+              </div>
+
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 border-t border-[#F5F5F5] px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Relationship
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {relationshipSaved ? relationship.stage : "Not saved"}
+                </span>
+              </div>
+
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 border-t border-[#F5F5F5] px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Last contacted
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {lastContactedLabel}
+                </span>
+              </div>
+            </div>
           </section>
 
           <section>
@@ -3835,12 +5424,12 @@ export default function PersonDetailPage() {
           <div className="flex min-w-0 flex-1 items-center gap-[6px]">
             <button
               type="button"
-              onClick={goBackToCurrentList}
+              onClick={() => router.back()}
               className="flex h-6 min-w-0 items-center gap-1.5 rounded-[6px] px-[2px] text-[12px] font-medium text-[#505050] hover:bg-black/[0.035]"
             >
               <PersonAvatar relationship={relationship} size={14} />
               <span className="max-w-[170px] truncate">
-                u/{relationship.redditUsername}
+                {relationship.displayName}
               </span>
             </button>
 
@@ -3935,7 +5524,7 @@ export default function PersonDetailPage() {
               <PersonAvatar relationship={relationship} size={48} />
               <div className="min-w-0 flex-1 pt-[4px]">
                 <h1 className="truncate text-[24px] font-medium leading-[31px] tracking-[-0.0125em] text-[#242424]">
-                  u/{relationship.redditUsername}
+                  {relationship.displayName}
                 </h1>
               </div>
             </div>
@@ -4162,11 +5751,11 @@ export default function PersonDetailPage() {
         <div className="min-h-0 flex-1 overflow-y-auto pb-8">
           <div className="py-[9px]">
             <DetailRow icon={<UserRound className="h-3.5 w-3.5" />} label="Name">
-              <div className="flex min-h-[28px] items-center px-[6px] text-[12px] text-[#303030]">
-                <span className="min-w-0 flex-1 truncate">
-                  u/{relationship.redditUsername}
-                </span>
-              </div>
+              <EditableDetailValue
+                value={relationship.displayName}
+                placeholder="Set name"
+                onSave={(value) => saveRelationshipField("displayName", value)}
+              />
             </DetailRow>
 
             <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Intent">
@@ -4192,7 +5781,7 @@ export default function PersonDetailPage() {
 
             <DetailRow icon={<ExternalLink className="h-3.5 w-3.5" />} label="Reddit">
               <a
-                href={redditProfileUrl(relationship.redditUsername)}
+                href={relationship.profileUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"

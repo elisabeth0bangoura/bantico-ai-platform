@@ -546,10 +546,206 @@ function normalizeRedditProfile(
   };
 }
 
-function getRedditProfileRef(uid, username) {
+function getWorkspaceRef(organisationId, workspaceId) {
   return db
-    .collection("users")
-    .doc(uid)
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId);
+}
+
+async function assertWorkspaceAccess({
+  organisationId,
+  workspaceId,
+  uid,
+}) {
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+  const workspaceRef = getWorkspaceRef(
+    organisationId,
+    workspaceId,
+  );
+  const personRef = workspaceRef
+    .collection("People")
+    .doc(uid);
+
+  const [organisationSnapshot, workspaceSnapshot, personSnapshot] =
+    await Promise.all([
+      organisationRef.get(),
+      workspaceRef.get(),
+      personRef.get(),
+    ]);
+
+  if (!organisationSnapshot.exists || !workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "The Bantico organisation or workspace could not be found.",
+    );
+  }
+
+  const organisationData = organisationSnapshot.data() || {};
+  const workspaceData = workspaceSnapshot.data() || {};
+  const personData = personSnapshot.exists
+    ? personSnapshot.data() || {}
+    : {};
+
+  const isOwner =
+    organisationData.ownerUid === uid ||
+    workspaceData.ownerUid === uid;
+
+  const isActivePerson =
+    personSnapshot.exists &&
+    personData.active !== false &&
+    personData.status !== "inactive" &&
+    personData.status !== "disabled";
+
+  if (!isOwner && !isActivePerson) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace.",
+    );
+  }
+
+  return workspaceRef;
+}
+
+function cleanString(value) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function extractZernioAccounts(payload) {
+  if (Array.isArray(payload?.accounts)) {
+    return payload.accounts;
+  }
+
+  if (Array.isArray(payload?.data?.accounts)) {
+    return payload.data.accounts;
+  }
+
+  if (Array.isArray(payload?.data)) {
+    return payload.data;
+  }
+
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+
+  return [];
+}
+
+function normalizeZernioRedditAccount(account) {
+  const accountId = cleanString(
+    account?._id ||
+      account?.id ||
+      account?.accountId,
+  );
+
+  const platform = cleanString(
+    account?.platform,
+  ).toLowerCase();
+
+  const username = cleanString(
+    account?.username ||
+      account?.displayName ||
+      account?.name,
+  ).replace(/^u\//i, "");
+
+  return {
+    accountId,
+    platform,
+    username,
+    displayName:
+      cleanString(account?.displayName) || null,
+    profileUrl:
+      cleanString(account?.profileUrl) || null,
+  };
+}
+
+async function resolveCurrentZernioRedditAccount({
+  workspaceRef,
+  requestedAccountId,
+}) {
+  const integrationRef = workspaceRef
+    .collection("Integrations")
+    .doc("reddit");
+
+  const integrationSnapshot =
+    await integrationRef.get();
+
+  if (!integrationSnapshot.exists) {
+    throw new HttpsError(
+      "failed-precondition",
+      "No connected Reddit account was found for this workspace. Connect Reddit first, then try again.",
+    );
+  }
+
+  const integration =
+    integrationSnapshot.data() || {};
+
+  const connected =
+    integration.connected === true ||
+    cleanString(integration.connectionStatus).toLowerCase() === "connected";
+
+  if (!connected) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Reddit is not connected for this workspace. Reconnect Reddit and try again.",
+    );
+  }
+
+  // Canonical source of truth:
+  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
+  //
+  // The Reddit connect flow updates these fields after a reconnect.
+  // Never use browser localStorage or legacy /users/{uid}/integrationSyncs.
+  const canonicalAccountId = cleanString(
+    integration.zernioAccountId ||
+      integration.accountId,
+  );
+
+  const accountId =
+    canonicalAccountId ||
+    cleanString(requestedAccountId);
+
+  if (!accountId) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The connected Reddit integration is missing its Zernio account ID. Reconnect Reddit and try again.",
+    );
+  }
+
+  return {
+    accountId,
+    profileId:
+      cleanString(
+        integration.zernioProfileId ||
+          integration.profileId,
+      ) || null,
+    platform: "reddit",
+    username:
+      cleanString(
+        integration.redditUsername ||
+          integration.username,
+      ) || null,
+    displayName:
+      cleanString(integration.displayName) || null,
+    profileUrl:
+      cleanString(integration.profileUrl) || null,
+  };
+}
+
+function getRedditProfileRef(
+  organisationId,
+  workspaceId,
+  username,
+) {
+  return getWorkspaceRef(
+    organisationId,
+    workspaceId,
+  )
     .collection("redditProfiles")
     .doc(
       createDocumentId(
@@ -559,11 +755,13 @@ function getRedditProfileRef(uid, username) {
 }
 
 async function getCachedRedditProfile(
-  uid,
+  organisationId,
+  workspaceId,
   username,
 ) {
   const snapshot = await getRedditProfileRef(
-    uid,
+    organisationId,
+    workspaceId,
     username,
   ).get();
 
@@ -588,13 +786,15 @@ async function getCachedRedditProfile(
 }
 
 async function cacheRedditProfile(
-  uid,
+  organisationId,
+  workspaceId,
   username,
   profile,
   ttlMs = REDDIT_PROFILE_CACHE_TTL_MS,
 ) {
   await getRedditProfileRef(
-    uid,
+    organisationId,
+    workspaceId,
     username,
   ).set(
     {
@@ -615,11 +815,14 @@ async function cacheRedditProfile(
 }
 
 async function fetchRedditProfile(
+  organisationId,
+  workspaceId,
   uid,
   username,
 ) {
   const cached = await getCachedRedditProfile(
-    uid,
+    organisationId,
+    workspaceId,
     username,
   );
 
@@ -638,7 +841,8 @@ async function fetchRedditProfile(
     );
 
     await cacheRedditProfile(
-      uid,
+      organisationId,
+      workspaceId,
       username,
       profile,
     );
@@ -677,7 +881,8 @@ async function fetchRedditProfile(
     };
 
     await cacheRedditProfile(
-      uid,
+      organisationId,
+      workspaceId,
       username,
       fallbackProfile,
       isNotFound
@@ -805,6 +1010,8 @@ function serializeRedditProfile(profile) {
 }
 
 async function enrichRedditUsernames({
+  organisationId,
+  workspaceId,
   uid,
   usernames,
 }) {
@@ -813,6 +1020,8 @@ async function enrichRedditUsernames({
     REDDIT_PROFILE_FETCH_CONCURRENCY,
     (username) =>
       fetchRedditProfile(
+        organisationId,
+        workspaceId,
         uid,
         username,
       ),
@@ -1244,7 +1453,7 @@ async function rankRedditPostsByIntent(
     batches.push(candidates.slice(index, index + 20));
   }
 
-  const rankedBatches = await Promise.all(
+  const rankedBatchResults = await Promise.allSettled(
     batches.map(async (batch) => {
       const response = await fetch(
         OPENAI_API_URL,
@@ -1427,6 +1636,22 @@ text: [
     }),
   );
 
+  const rankedBatches = rankedBatchResults.flatMap((result, batchIndex) => {
+    if (result.status === "fulfilled") {
+      return [result.value];
+    }
+
+    logger.warn(
+      "Skipping failed OpenAI Reddit ranking batch",
+      {
+        batchIndex,
+        error: getErrorMessage(result.reason),
+      },
+    );
+
+    return [];
+  });
+
   const scoreMap = new Map();
 
   rankedBatches
@@ -1591,14 +1816,16 @@ function normalizePost(post) {
 }
 
 async function saveSearchResults({
-  uid,
+  organisationId,
+  workspaceId,
   searchId,
   searchData,
   posts,
 }) {
-  const searchRef = db
-    .collection("users")
-    .doc(uid)
+  const searchRef = getWorkspaceRef(
+    organisationId,
+    workspaceId,
+  )
     .collection("redditSearches")
     .doc(searchId);
 
@@ -1682,11 +1909,27 @@ const searchRedditPostsFromZernio = onCall(
         ? request.data
         : {};
 
-    const accountId = getRequiredString(
-      data.accountId,
-      "accountId",
+    const organisationId = getRequiredString(
+      data.organisationId ??
+        data.organizationId ??
+        data.OrganisationId,
+      "organisationId",
       200,
     );
+
+    const workspaceId = getRequiredString(
+      data.workspaceId ??
+        data.workSpaceId ??
+        data.WorkSpaceId,
+      "workspaceId",
+      200,
+    );
+
+    const workspaceRef = await assertWorkspaceAccess({
+      organisationId,
+      workspaceId,
+      uid,
+    });
 
     const query = getRequiredString(
       data.query ?? data.q,
@@ -1735,8 +1978,23 @@ const searchRedditPostsFromZernio = onCall(
       );
     }
 
+    const requestedAccountId = getOptionalString(
+      data.accountId,
+      "accountId",
+      200,
+    );
+
+    const currentRedditAccount =
+      await resolveCurrentZernioRedditAccount({
+        workspaceRef,
+        requestedAccountId,
+      });
+
+    const accountId = currentRedditAccount.accountId;
+
     const searchId = createDocumentId(
-      uid,
+      organisationId,
+      workspaceId,
       accountId,
       query.toLowerCase(),
       subreddit || "all-reddit",
@@ -1745,9 +2003,10 @@ const searchRedditPostsFromZernio = onCall(
       after || "first-page",
     );
 
-    const searchRef = db
-      .collection("users")
-      .doc(uid)
+    const searchRef = getWorkspaceRef(
+      organisationId,
+      workspaceId,
+    )
       .collection("redditSearches")
       .doc(searchId);
 
@@ -1755,6 +2014,9 @@ const searchRedditPostsFromZernio = onCall(
       {
         provider: "zernio",
         platform: "reddit",
+        organisationId,
+        workspaceId,
+        requestedByUid: uid,
         accountId,
         query,
         generatedQueries: [],
@@ -1775,13 +2037,32 @@ const searchRedditPostsFromZernio = onCall(
     );
 
     try {
-      const generatedQueries =
-        await createRedditSearchQueries(
+      let generatedQueries;
+
+      try {
+        generatedQueries = await createRedditSearchQueries(
           query,
           openAiApiKey,
         );
+      } catch (error) {
+        // Do not take Discover down just because query expansion is unavailable.
+        // The user's original request is still a valid Reddit search query.
+        logger.warn(
+          "OpenAI Reddit query expansion failed; using original query",
+          {
+            uid,
+            organisationId,
+            workspaceId,
+            searchId,
+            query,
+            error: getErrorMessage(error),
+          },
+        );
 
-      const responses = await Promise.all(
+        generatedQueries = [query];
+      }
+
+      const settledResponses = await Promise.allSettled(
         generatedQueries.map((generatedQuery) =>
           searchZernioPosts({
             apiKey,
@@ -1797,9 +2078,27 @@ const searchRedditPostsFromZernio = onCall(
       );
 
       const postMap = new Map();
+      let successfulSearchRequestCount = 0;
 
-      responses.forEach((response, responseIndex) => {
+      settledResponses.forEach((settledResponse, responseIndex) => {
         const generatedQuery = generatedQueries[responseIndex];
+
+        if (settledResponse.status === "rejected") {
+          logger.warn(
+            "Skipping failed Zernio Reddit search query",
+            {
+              uid,
+              searchId,
+              query,
+              generatedQuery,
+              error: getErrorMessage(settledResponse.reason),
+            },
+          );
+          return;
+        }
+
+        successfulSearchRequestCount += 1;
+        const response = settledResponse.value;
         const rawItems = Array.isArray(response.items)
           ? response.items
           : Array.isArray(response.data)
@@ -1837,6 +2136,19 @@ const searchRedditPostsFromZernio = onCall(
           });
       });
 
+      if (successfulSearchRequestCount === 0) {
+        logger.error(
+          "All Zernio Reddit search queries failed",
+          {
+            uid,
+            accountId,
+            searchId,
+            query,
+            generatedQueries,
+          },
+        );
+      }
+
       const candidatePosts = [...postMap.values()]
         .sort((first, second) => {
           const dateDifference =
@@ -1859,13 +2171,44 @@ const searchRedditPostsFromZernio = onCall(
         })
         .slice(0, 80);
 
-      const rankedPosts = (
-        await rankRedditPostsByIntent(
-          query,
-          candidatePosts,
-          openAiApiKey,
-        )
-      ).slice(0, limit);
+      let rankedPosts;
+
+      try {
+        rankedPosts = (
+          await rankRedditPostsByIntent(
+            query,
+            candidatePosts,
+            openAiApiKey,
+          )
+        ).slice(0, limit);
+      } catch (error) {
+        // Search results are still useful when AI ranking is temporarily down.
+        // Keep Discover usable instead of returning an HTTP 500.
+        logger.warn(
+          "OpenAI Reddit ranking failed; using deterministic fallback ranking",
+          {
+            uid,
+            organisationId,
+            workspaceId,
+            searchId,
+            query,
+            error: getErrorMessage(error),
+          },
+        );
+
+        rankedPosts = candidatePosts
+          .filter((post) =>
+            !requestRequiresHelpSeeking(query) ||
+            postShowsHelpSeekingEvidence(post),
+          )
+          .map((post) => ({
+            ...post,
+            relevanceScore: 60,
+            relevanceReason: "Matched the requested Reddit search.",
+            matchesOriginalIntent: true,
+          }))
+          .slice(0, limit);
+      }
 
       const posts = rankedPosts
         .filter((post) =>
@@ -1885,11 +2228,15 @@ const searchRedditPostsFromZernio = onCall(
       const before = null;
 
       await saveSearchResults({
-        uid,
+        organisationId,
+        workspaceId,
         searchId,
         searchData: {
           provider: "zernio",
           platform: "reddit",
+          organisationId,
+          workspaceId,
+          requestedByUid: uid,
           accountId,
           query,
           generatedQueries,
@@ -1910,6 +2257,8 @@ const searchRedditPostsFromZernio = onCall(
         "Zernio Reddit search completed",
         {
           uid,
+          organisationId,
+          workspaceId,
           accountId,
           searchId,
           query,
@@ -1946,6 +2295,8 @@ const searchRedditPostsFromZernio = onCall(
         "Zernio Reddit search failed",
         {
           uid,
+          organisationId,
+          workspaceId,
           accountId,
           searchId,
           query,
@@ -2002,6 +2353,28 @@ const enrichRedditProfiles = onCall(
         ? request.data
         : {};
 
+    const organisationId = getRequiredString(
+      data.organisationId ??
+        data.organizationId ??
+        data.OrganisationId,
+      "organisationId",
+      200,
+    );
+
+    const workspaceId = getRequiredString(
+      data.workspaceId ??
+        data.workSpaceId ??
+        data.WorkSpaceId,
+      "workspaceId",
+      200,
+    );
+
+    await assertWorkspaceAccess({
+      organisationId,
+      workspaceId,
+      uid: request.auth.uid,
+    });
+
     const usernames =
       normalizeRequestedUsernames(
         data.usernames,
@@ -2016,6 +2389,8 @@ const enrichRedditProfiles = onCall(
 
     const profiles =
       await enrichRedditUsernames({
+        organisationId,
+        workspaceId,
         uid: request.auth.uid,
         usernames,
       });

@@ -64,6 +64,542 @@ function readString(value) {
     : "";
 }
 
+
+function getWorkspaceContextFromIntegrationSnapshot(
+  integrationSnapshot
+) {
+  if (!integrationSnapshot?.exists) {
+    return null;
+  }
+
+  const pathParts =
+    integrationSnapshot.ref.path.split("/");
+
+  if (
+    pathParts.length !== 6 ||
+    pathParts[0] !== "Organisation" ||
+    pathParts[2] !== "WorkSpace" ||
+    pathParts[4] !== "Integrations"
+  ) {
+    return null;
+  }
+
+  const integrationData =
+    integrationSnapshot.data() || {};
+
+  const platform =
+    readString(
+      integrationData.platform
+    ).toLowerCase();
+
+  const provider =
+    readString(
+      integrationData.provider
+    ).toLowerCase();
+
+  const connectionStatus =
+    readString(
+      integrationData.connectionStatus
+    ).toLowerCase();
+
+  if (
+    integrationSnapshot.id !== "reddit" &&
+    platform !== "reddit"
+  ) {
+    return null;
+  }
+
+  if (
+    provider &&
+    provider !== "zernio"
+  ) {
+    return null;
+  }
+
+  if (
+    integrationData.connected === false ||
+    [
+      "disconnected",
+      "disabled",
+      "inactive",
+    ].includes(connectionStatus)
+  ) {
+    return null;
+  }
+
+  const organisationId =
+    readString(pathParts[1]);
+
+  const workspaceId =
+    readString(pathParts[3]);
+
+  const connectedByUid =
+    readString(
+      integrationData.connectedByUid
+    ) ||
+    readString(
+      integrationData.oauthStartedByUid
+    );
+
+  const accountId =
+    readString(
+      integrationData.zernioAccountId
+    ) ||
+    readString(
+      integrationData.accountId
+    );
+
+  const profileId =
+    readString(
+      integrationData.zernioProfileId
+    ) ||
+    readString(
+      integrationData.profileId
+    );
+
+  if (
+    !organisationId ||
+    !workspaceId ||
+    !accountId
+  ) {
+    return null;
+  }
+
+  const organisationRef =
+    db
+      .collection("Organisation")
+      .doc(organisationId);
+
+  const workspaceRef =
+    organisationRef
+      .collection("WorkSpace")
+      .doc(workspaceId);
+
+  return {
+    organisationId,
+    workspaceId,
+    connectedByUid,
+    accountId,
+    profileId,
+    organisationRef,
+    workspaceRef,
+    integrationRef:
+      integrationSnapshot.ref,
+    integrationData,
+  };
+}
+
+async function validateWorkspaceAccess({
+  uid,
+  context,
+}) {
+  const {
+    organisationRef,
+    workspaceRef,
+    connectedByUid,
+  } = context;
+
+  const personRef =
+    workspaceRef
+      .collection("People")
+      .doc(uid);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    personSnapshot,
+  ] = await Promise.all([
+    organisationRef.get(),
+    workspaceRef.get(),
+    personRef.get(),
+  ]);
+
+  if (
+    !organisationSnapshot.exists ||
+    !workspaceSnapshot.exists
+  ) {
+    throw new HttpsError(
+      "not-found",
+      "Bantico Organisation or WorkSpace was not found."
+    );
+  }
+
+  const organisationData =
+    organisationSnapshot.data() || {};
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  const personData =
+    personSnapshot.exists
+      ? personSnapshot.data() || {}
+      : {};
+
+  const personStatus =
+    readString(
+      personData.status
+    ).toLowerCase();
+
+  const isOwner =
+    readString(
+      organisationData.ownerUid
+    ) === uid ||
+    readString(
+      workspaceData.ownerUid
+    ) === uid;
+
+  const isActiveWorkspacePerson =
+    personSnapshot.exists &&
+    personData.active !== false &&
+    ![
+      "disabled",
+      "inactive",
+    ].includes(personStatus);
+
+  const isConnectedUser =
+    connectedByUid === uid;
+
+  if (
+    !isOwner &&
+    !isActiveWorkspacePerson &&
+    !isConnectedUser
+  ) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace."
+    );
+  }
+
+  return context;
+}
+
+async function loadWorkspaceRedditIntegration({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const cleanOrganisationId =
+    readString(organisationId);
+
+  const cleanWorkspaceId =
+    readString(workspaceId);
+
+  if (
+    !cleanOrganisationId ||
+    !cleanWorkspaceId
+  ) {
+    return null;
+  }
+
+  const integrationRef =
+    db
+      .collection("Organisation")
+      .doc(cleanOrganisationId)
+      .collection("WorkSpace")
+      .doc(cleanWorkspaceId)
+      .collection("Integrations")
+      .doc("reddit");
+
+  const integrationSnapshot =
+    await integrationRef.get();
+
+  if (!integrationSnapshot.exists) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration is not connected for this workspace."
+    );
+  }
+
+  const context =
+    getWorkspaceContextFromIntegrationSnapshot(
+      integrationSnapshot
+    );
+
+  if (!context) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration does not contain a valid Zernio account."
+    );
+  }
+
+  return validateWorkspaceAccess({
+    uid,
+    context,
+  });
+}
+
+async function findWorkspaceFromConnectedRedditIntegration(
+  uid
+) {
+  const snapshots =
+    await Promise.allSettled([
+      db
+        .collectionGroup("Integrations")
+        .where(
+          "connectedByUid",
+          "==",
+          uid
+        )
+        .limit(20)
+        .get(),
+
+      db
+        .collectionGroup("Integrations")
+        .where(
+          "oauthStartedByUid",
+          "==",
+          uid
+        )
+        .limit(20)
+        .get(),
+    ]);
+
+  const candidates =
+    new Map();
+
+  for (const result of snapshots) {
+    if (result.status !== "fulfilled") {
+      continue;
+    }
+
+    for (const document of result.value.docs) {
+      candidates.set(
+        document.ref.path,
+        document
+      );
+    }
+  }
+
+  for (const document of candidates.values()) {
+    const context =
+      getWorkspaceContextFromIntegrationSnapshot(
+        document
+      );
+
+    if (
+      !context ||
+      context.connectedByUid !== uid
+    ) {
+      continue;
+    }
+
+    return validateWorkspaceAccess({
+      uid,
+      context,
+    });
+  }
+
+  return null;
+}
+
+async function findWorkspaceFromPeopleMembership(
+  uid
+) {
+  const peopleSnapshot =
+    await db
+      .collectionGroup("People")
+      .where(
+        "uid",
+        "==",
+        uid
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const personDocument
+    of peopleSnapshot.docs
+  ) {
+    const personData =
+      personDocument.data() || {};
+
+    const status =
+      readString(
+        personData.status
+      ).toLowerCase();
+
+    if (
+      personData.active === false ||
+      [
+        "disabled",
+        "inactive",
+      ].includes(status)
+    ) {
+      continue;
+    }
+
+    const workspaceRef =
+      personDocument.ref.parent.parent;
+
+    const organisationRef =
+      workspaceRef?.parent.parent;
+
+    if (
+      !workspaceRef ||
+      !organisationRef ||
+      workspaceRef.parent.id !== "WorkSpace" ||
+      organisationRef.parent.id !== "Organisation"
+    ) {
+      continue;
+    }
+
+    const integrationSnapshot =
+      await workspaceRef
+        .collection("Integrations")
+        .doc("reddit")
+        .get();
+
+    const context =
+      getWorkspaceContextFromIntegrationSnapshot(
+        integrationSnapshot
+      );
+
+    if (!context) {
+      continue;
+    }
+
+    return validateWorkspaceAccess({
+      uid,
+      context,
+    });
+  }
+
+  return null;
+}
+
+async function findWorkspaceFromOrganisationOwnership(
+  uid
+) {
+  const organisationsSnapshot =
+    await db
+      .collection("Organisation")
+      .where(
+        "ownerUid",
+        "==",
+        uid
+      )
+      .limit(10)
+      .get();
+
+  for (
+    const organisationDocument
+    of organisationsSnapshot.docs
+  ) {
+    const organisationData =
+      organisationDocument.data() || {};
+
+    const currentWorkspaceId =
+      readString(
+        organisationData.currentWorkspaceId
+      );
+
+    if (currentWorkspaceId) {
+      const integrationSnapshot =
+        await organisationDocument.ref
+          .collection("WorkSpace")
+          .doc(currentWorkspaceId)
+          .collection("Integrations")
+          .doc("reddit")
+          .get();
+
+      const context =
+        getWorkspaceContextFromIntegrationSnapshot(
+          integrationSnapshot
+        );
+
+      if (context) {
+        return validateWorkspaceAccess({
+          uid,
+          context,
+        });
+      }
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection("WorkSpace")
+        .limit(20)
+        .get();
+
+    for (
+      const workspaceDocument
+      of workspacesSnapshot.docs
+    ) {
+      const integrationSnapshot =
+        await workspaceDocument.ref
+          .collection("Integrations")
+          .doc("reddit")
+          .get();
+
+      const context =
+        getWorkspaceContextFromIntegrationSnapshot(
+          integrationSnapshot
+        );
+
+      if (!context) {
+        continue;
+      }
+
+      return validateWorkspaceAccess({
+        uid,
+        context,
+      });
+    }
+  }
+
+  return null;
+}
+
+async function resolveWorkspaceRedditContext({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const explicitContext =
+    await loadWorkspaceRedditIntegration({
+      uid,
+      organisationId,
+      workspaceId,
+    });
+
+  if (explicitContext) {
+    return explicitContext;
+  }
+
+  const connectedContext =
+    await findWorkspaceFromConnectedRedditIntegration(
+      uid
+    );
+
+  if (connectedContext) {
+    return connectedContext;
+  }
+
+  const membershipContext =
+    await findWorkspaceFromPeopleMembership(
+      uid
+    );
+
+  if (membershipContext) {
+    return membershipContext;
+  }
+
+  const ownerContext =
+    await findWorkspaceFromOrganisationOwnership(
+      uid
+    );
+
+  if (ownerContext) {
+    return ownerContext;
+  }
+
+  throw new HttpsError(
+    "failed-precondition",
+    "No connected Reddit integration was found in your Bantico Organisation/WorkSpace."
+  );
+}
+
+
 function normalizeZernioParticipantPicture(value) {
   const picture = readString(value)
     .replaceAll("&amp;", "&")
@@ -378,9 +914,370 @@ async function zernioGet(
   }
 }
 
-async function fetchAllRedditConversations(
+
+async function zernioPost(
+  path,
   apiKey,
-  accountId
+  payload
+) {
+  const controller =
+    new AbortController();
+
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(
+      `${ZERNIO_API_BASE_URL}${path}`,
+      {
+        method: "POST",
+
+        headers: {
+          Authorization:
+            `Bearer ${apiKey}`,
+
+          Accept:
+            "application/json",
+
+          "Content-Type":
+            "application/json",
+        },
+
+        body:
+          JSON.stringify(payload),
+
+        signal:
+          controller.signal,
+      }
+    );
+
+    const rawBody =
+      await response.text();
+
+    let body = null;
+
+    if (rawBody) {
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        body = rawBody;
+      }
+    }
+
+    if (!response.ok) {
+      const errorBody =
+        typeof body === "string"
+          ? body
+          : JSON.stringify(
+              body || {}
+            );
+
+      const error =
+        new Error(
+          `Zernio API returned HTTP ${response.status}: ${errorBody}`
+        );
+
+      error.status =
+        response.status;
+
+      throw error;
+    }
+
+    if (
+      body &&
+      typeof body === "object" &&
+      body.success === false
+    ) {
+      const error =
+        new Error(
+          readString(body.error) ||
+          readString(body.message) ||
+          "Zernio did not send the Reddit message."
+        );
+
+      error.status =
+        response.status;
+
+      throw error;
+    }
+
+    return body || {};
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getRequiredRequestString(
+  value,
+  fieldName,
+  maxLength
+) {
+  const result =
+    readString(value);
+
+  if (!result) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${fieldName} is required.`
+    );
+  }
+
+  if (
+    Number.isFinite(maxLength) &&
+    result.length > maxLength
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${fieldName} is too long.`
+    );
+  }
+
+  return result;
+}
+
+async function resolveStoredRedditChat({
+  workspaceRef,
+  conversationId,
+  accountId,
+}) {
+  const chatsRef =
+    workspaceRef
+      .collection("redditChats");
+
+  const matches =
+    await chatsRef
+      .where(
+        "zernioConversationId",
+        "==",
+        conversationId
+      )
+      .limit(5)
+      .get();
+
+  const candidate =
+    matches.docs.find((document) => {
+      const data =
+        document.data() || {};
+
+      const storedAccountId =
+        readString(
+          data.zernioAccountId ||
+          data.accountId
+        );
+
+      return (
+        !storedAccountId ||
+        storedAccountId === accountId
+      );
+    });
+
+  if (!candidate) {
+    throw new HttpsError(
+      "not-found",
+      "This Reddit conversation is not stored in the current Bantico workspace."
+    );
+  }
+
+  return {
+    chatRef:
+      candidate.ref,
+  };
+}
+
+async function sendRedditConversationMessage({
+  uid,
+  workspaceRef,
+  accountId,
+  apiKey,
+  conversationId,
+  message,
+}) {
+  const {
+    chatRef,
+  } = await resolveStoredRedditChat({
+    workspaceRef,
+    conversationId,
+    accountId,
+  });
+
+  const encodedConversationId =
+    encodeURIComponent(
+      conversationId
+    );
+
+  const response =
+    await zernioPost(
+      `/inbox/conversations/${encodedConversationId}/messages`,
+      apiKey,
+      {
+        accountId,
+        message,
+      }
+    );
+
+  const responseData =
+    response &&
+    typeof response === "object" &&
+    response.data &&
+    typeof response.data === "object"
+      ? response.data
+      : response;
+
+  const zernioMessageId =
+    readString(
+      responseData?.messageId ||
+      responseData?.id
+    ) ||
+    createDocumentId(
+      accountId,
+      conversationId,
+      message,
+      Date.now()
+    );
+
+  const sentAt =
+    readString(
+      responseData?.sentAt ||
+      responseData?.createdAt
+    ) ||
+    new Date().toISOString();
+
+  const messageRef =
+    chatRef
+      .collection("messages")
+      .doc(
+        createDocumentId(
+          accountId,
+          conversationId,
+          zernioMessageId
+        )
+      );
+
+  const batch =
+    db.batch();
+
+  batch.set(
+    messageRef,
+    {
+      id:
+        zernioMessageId,
+
+      zernioMessageId,
+
+      zernioConversationId:
+        conversationId,
+
+      zernioAccountId:
+        accountId,
+
+      provider:
+        "zernio",
+
+      platform:
+        "reddit",
+
+      message,
+
+      text:
+        message,
+
+      body:
+        message,
+
+      direction:
+        "outgoing",
+
+      isIncoming:
+        false,
+
+      incoming:
+        false,
+
+      isMine:
+        true,
+
+      fromMe:
+        true,
+
+      sentAt,
+
+      createdAt:
+        sentAt,
+
+      syncedAt:
+        FieldValue
+          .serverTimestamp(),
+    },
+    {
+      merge: true,
+    }
+  );
+
+  batch.set(
+    chatRef,
+    {
+      lastMessage:
+        message,
+
+      lastMessageAt:
+        sentAt,
+
+      lastMessageTimestamp:
+        sentAt,
+
+      lastMessageDirection:
+        "outgoing",
+
+      messageCount:
+        FieldValue.increment(1),
+
+      lastOutgoingMessageAt:
+        sentAt,
+
+      lastOutgoingMessage:
+        message,
+
+      needsReply:
+        false,
+
+      syncedAt:
+        FieldValue
+          .serverTimestamp(),
+    },
+    {
+      merge: true,
+    }
+  );
+
+  await batch.commit();
+
+  logger.info(
+    "Sent Zernio Reddit chat message",
+    {
+      uid,
+      workspacePath:
+        workspaceRef.path,
+      accountId,
+      conversationId,
+      zernioMessageId,
+    }
+  );
+
+  return {
+    success: true,
+    accountId,
+    conversationId,
+    messageId:
+      zernioMessageId,
+    sentAt,
+  };
+}
+
+async function fetchRedditConversationsByStatus(
+  apiKey,
+  accountId,
+  status
 ) {
   const conversations = [];
 
@@ -390,8 +1287,12 @@ async function fetchAllRedditConversations(
   const seenCursors =
     new Set();
 
+  const failedAccounts = [];
+
   let cursor;
   let pageNumber = 0;
+  let accountsQueried = 0;
+  let accountsFailed = 0;
 
   do {
     pageNumber += 1;
@@ -399,6 +1300,7 @@ async function fetchAllRedditConversations(
     const query =
       new URLSearchParams({
         platform: "reddit",
+        status,
         sortOrder: "desc",
         limit:
           String(PAGE_SIZE),
@@ -437,7 +1339,9 @@ async function fetchAllRedditConversations(
     ) {
       if (
         !conversation ||
-        conversation.platform !==
+        String(
+          conversation.platform || ""
+        ).toLowerCase() !==
           "reddit" ||
         !conversation.id ||
         !conversation.accountId
@@ -465,18 +1369,88 @@ async function fetchAllRedditConversations(
       );
     }
 
+    const pageAccountsQueried =
+      Number(
+        response.meta
+          ?.accountsQueried
+      );
+
+    if (
+      Number.isFinite(
+        pageAccountsQueried
+      )
+    ) {
+      accountsQueried =
+        Math.max(
+          accountsQueried,
+          pageAccountsQueried
+        );
+    }
+
+    const pageAccountsFailed =
+      Number(
+        response.meta
+          ?.accountsFailed
+      );
+
+    if (
+      Number.isFinite(
+        pageAccountsFailed
+      )
+    ) {
+      accountsFailed =
+        Math.max(
+          accountsFailed,
+          pageAccountsFailed
+        );
+    }
+
+    if (
+      Array.isArray(
+        response.meta
+          ?.failedAccounts
+      )
+    ) {
+      for (
+        const failedAccount
+        of response.meta
+          .failedAccounts
+      ) {
+        const key =
+          `${failedAccount?.accountId || ""}:${failedAccount?.code || ""}:${failedAccount?.error || ""}`;
+
+        if (
+          !failedAccounts.some(
+            (item) =>
+              `${item?.accountId || ""}:${item?.code || ""}:${item?.error || ""}` ===
+              key
+          )
+        ) {
+          failedAccounts.push(
+            failedAccount
+          );
+        }
+      }
+    }
+
     const nextCursor =
       response.pagination
         ?.nextCursor;
 
-    const hasMore =
-      response.pagination
-        ?.hasMore === true &&
+    // Continue whenever Zernio returns a cursor unless it explicitly says
+    // there are no more pages. This protects against a partial pagination
+    // response where nextCursor exists but hasMore is omitted.
+    const hasNextCursor =
       typeof nextCursor ===
         "string" &&
-      nextCursor.length > 0;
+      nextCursor.trim().length > 0;
 
-    if (!hasMore) {
+    const canContinue =
+      hasNextCursor &&
+      response.pagination
+        ?.hasMore !== false;
+
+    if (!canContinue) {
       cursor = undefined;
     } else if (
       seenCursors.has(
@@ -486,6 +1460,7 @@ async function fetchAllRedditConversations(
       logger.warn(
         "Stopping repeated Zernio conversation cursor",
         {
+          status,
           nextCursor,
         }
       );
@@ -503,6 +1478,8 @@ async function fetchAllRedditConversations(
     logger.info(
       "Fetched Zernio Reddit conversation page",
       {
+        status,
+
         pageNumber,
 
         pageSize:
@@ -514,21 +1491,165 @@ async function fetchAllRedditConversations(
         hasMore:
           Boolean(cursor),
 
-        accountsQueried:
-          response.meta
-            ?.accountsQueried ??
-          null,
+        accountsQueried,
 
-        accountsFailed:
-          response.meta
-            ?.accountsFailed ??
-          null,
+        accountsFailed,
+
+        failedAccounts:
+          failedAccounts.slice(
+            0,
+            20
+          ),
       }
     );
   } while (cursor);
 
-  return conversations;
+  return {
+    conversations,
+
+    pageCount:
+      pageNumber,
+
+    accountsQueried,
+
+    accountsFailed,
+
+    failedAccounts,
+  };
 }
+
+
+async function fetchAllRedditConversations(
+  apiKey,
+  accountId
+) {
+  // IMPORTANT:
+  // Fetch BOTH active and archived conversations. Older Reddit relationships
+  // can live in archived Zernio inbox threads and must still be mirrored into
+  // Bantico's canonical Organisation/WorkSpace redditChats collection.
+  const statuses = [
+    "active",
+    "archived",
+  ];
+
+  const conversations = [];
+
+  const seenConversationKeys =
+    new Set();
+
+  const statusResults = {};
+
+  for (
+    const status
+    of statuses
+  ) {
+    const result =
+      await fetchRedditConversationsByStatus(
+        apiKey,
+        accountId,
+        status
+      );
+
+    statusResults[status] = {
+      conversationsFound:
+        result
+          .conversations
+          .length,
+
+      pageCount:
+        result.pageCount,
+
+      accountsQueried:
+        result.accountsQueried,
+
+      accountsFailed:
+        result.accountsFailed,
+
+      failedAccounts:
+        result
+          .failedAccounts
+          .slice(0, 20),
+    };
+
+    for (
+      const conversation
+      of result.conversations
+    ) {
+      const key =
+        `${conversation.accountId}:${conversation.id}`;
+
+      if (
+        seenConversationKeys.has(
+          key
+        )
+      ) {
+        continue;
+      }
+
+      seenConversationKeys.add(
+        key
+      );
+
+      conversations.push(
+        conversation
+      );
+    }
+  }
+
+  conversations.sort(
+    (first, second) => {
+      const firstTime =
+        Date.parse(
+          first.updatedTime ||
+          first.lastMessageAt ||
+          first.updatedAt ||
+          ""
+        ) || 0;
+
+      const secondTime =
+        Date.parse(
+          second.updatedTime ||
+          second.lastMessageAt ||
+          second.updatedAt ||
+          ""
+        ) || 0;
+
+      if (
+        secondTime !==
+        firstTime
+      ) {
+        return (
+          secondTime -
+          firstTime
+        );
+      }
+
+      return String(
+        first.id
+      ).localeCompare(
+        String(
+          second.id
+        )
+      );
+    }
+  );
+
+  logger.info(
+    "Finished fetching all Zernio Reddit conversations",
+    {
+      conversationsFound:
+        conversations.length,
+
+      statusResults,
+    }
+  );
+
+  return {
+    conversations,
+    statusResults,
+  };
+}
+
 
 async function fetchAllConversationMessages(
   apiKey,
@@ -682,7 +1803,10 @@ async function fetchAllConversationMessages(
 }
 
 function saveConversationAndMessages({
-  uid,
+  workspaceRef,
+  organisationId,
+  workspaceId,
+  connectedByUid,
   conversation,
   messages,
   bulkWriter,
@@ -693,19 +1817,26 @@ function saveConversationAndMessages({
       conversation.id
     );
 
-  const chatRef = db
-    .collection("users")
-    .doc(uid)
-    .collection(
-      "redditChats"
-    )
-    .doc(chatId);
+  const chatRef =
+    workspaceRef
+      .collection(
+        "redditChats"
+      )
+      .doc(chatId);
 
-  const chatData =
-    buildZernioConversationData(
+  const chatData = {
+    ...buildZernioConversationData(
       conversation,
       messages.length
-    );
+    ),
+
+    organisationId,
+
+    workspaceId,
+
+    connectedByUid:
+      connectedByUid || null,
+  };
 
   bulkWriter.set(
     chatRef,
@@ -744,6 +1875,13 @@ function saveConversationAndMessages({
         platform:
           "reddit",
 
+        organisationId,
+
+        workspaceId,
+
+        connectedByUid:
+          connectedByUid || null,
+
         zernioAccountId:
           String(
             conversation.accountId
@@ -771,7 +1909,10 @@ function saveConversationAndMessages({
 }
 
 async function processConversation({
-  uid,
+  workspaceRef,
+  organisationId,
+  workspaceId,
+  connectedByUid,
   conversation,
   apiKey,
   bulkWriter,
@@ -783,7 +1924,10 @@ async function processConversation({
     );
 
   saveConversationAndMessages({
-    uid,
+    workspaceRef,
+    organisationId,
+    workspaceId,
+    connectedByUid,
     conversation,
     messages,
     bulkWriter,
@@ -831,12 +1975,17 @@ const syncRedditChatsFromZernio =
           ? request.data
           : {};
 
-      const accountId =
-        typeof data.accountId ===
-          "string" &&
-        data.accountId.trim()
-          ? data.accountId.trim()
-          : undefined;
+      const requestedOrganisationId =
+        readString(
+          data.organisationId ||
+          data.organizationId
+        );
+
+      const requestedWorkspaceId =
+        readString(
+          data.workspaceId ||
+          data.workSpaceId
+        );
 
       const apiKey =
         ZERNIO_API_KEY.value();
@@ -847,6 +1996,137 @@ const syncRedditChatsFromZernio =
 
           "The ZERNIO_API_KEY Firebase secret is missing."
         );
+      }
+
+      const workspaceContext =
+        await resolveWorkspaceRedditContext({
+          uid,
+          organisationId:
+            requestedOrganisationId,
+          workspaceId:
+            requestedWorkspaceId,
+        });
+
+      const {
+        organisationId,
+        workspaceId,
+        workspaceRef,
+        connectedByUid,
+        profileId,
+      } = workspaceContext;
+
+      // Source of truth for the Zernio Reddit account:
+      // Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
+      const accountId =
+        workspaceContext.accountId;
+
+      const action =
+        readString(
+          data.action
+        ).toLowerCase();
+
+      if (
+        action ===
+        "send_message"
+      ) {
+        const conversationId =
+          getRequiredRequestString(
+            data.conversationId,
+            "conversationId",
+            500
+          );
+
+        const message =
+          getRequiredRequestString(
+            data.message,
+            "message",
+            10000
+          );
+
+        try {
+          return await sendRedditConversationMessage({
+            uid,
+            workspaceRef,
+            accountId,
+            apiKey,
+            conversationId,
+            message,
+          });
+        } catch (error) {
+          logger.error(
+            "Could not send Zernio Reddit chat message",
+            {
+              uid,
+              conversationId,
+              organisationId,
+              workspaceId,
+              accountId,
+              error:
+                getErrorMessage(
+                  error
+                ),
+            }
+          );
+
+          if (
+            error instanceof
+            HttpsError
+          ) {
+            throw error;
+          }
+
+          const status =
+            Number(
+              error?.status
+            ) || 0;
+
+          if (
+            status === 401
+          ) {
+            throw new HttpsError(
+              "failed-precondition",
+              "The Zernio API key is invalid or expired."
+            );
+          }
+
+          if (
+            status === 403
+          ) {
+            throw new HttpsError(
+              "permission-denied",
+              "The connected Reddit account cannot send this message."
+            );
+          }
+
+          if (
+            status === 404
+          ) {
+            throw new HttpsError(
+              "not-found",
+              "The Reddit conversation could not be found."
+            );
+          }
+
+          if (
+            status === 429
+          ) {
+            throw new HttpsError(
+              "resource-exhausted",
+              "Reddit or Zernio is rate-limiting messages. Try again shortly."
+            );
+          }
+
+          throw new HttpsError(
+            "internal",
+            "Could not send the Reddit reply.",
+            {
+              originalError:
+                getErrorMessage(
+                  error
+                ),
+            }
+          );
+        }
       }
 
       const bulkWriter =
@@ -886,7 +2166,10 @@ const syncRedditChatsFromZernio =
       );
 
       try {
-        const conversations =
+        const {
+          conversations,
+          statusResults,
+        } =
           await fetchAllRedditConversations(
             apiKey,
             accountId
@@ -935,7 +2218,10 @@ const syncRedditChatsFromZernio =
                 ) =>
                   processConversation(
                     {
-                      uid,
+                      workspaceRef,
+                      organisationId,
+                      workspaceId,
+                      connectedByUid,
                       conversation,
                       apiKey,
                       bulkWriter,
@@ -994,15 +2280,14 @@ const syncRedditChatsFromZernio =
           );
         }
 
-        const syncRef = db
-          .collection("users")
-          .doc(uid)
-          .collection(
-            "integrationSyncs"
-          )
-          .doc(
-            "zernioReddit"
-          );
+        const syncRef =
+          workspaceRef
+            .collection(
+              "integrationSyncs"
+            )
+            .doc(
+              "zernioReddit"
+            );
 
         bulkWriter.set(
           syncRef,
@@ -1013,9 +2298,24 @@ const syncRedditChatsFromZernio =
             platform:
               "reddit",
 
+            organisationId,
+
+            workspaceId,
+
+            connectedByUid:
+              connectedByUid || null,
+
+            zernioAccountId:
+              accountId,
+
+            zernioProfileId:
+              profileId || null,
+
             requestedAccountId:
-              accountId ||
-              null,
+              accountId,
+
+            sourceBreakdown:
+              statusResults,
 
             conversationsFound:
               conversations.length,
@@ -1066,6 +2366,15 @@ const syncRedditChatsFromZernio =
             failedConversations
               .length === 0,
 
+          organisationId,
+
+          workspaceId,
+
+          accountId,
+
+          sourceBreakdown:
+            statusResults,
+
           conversationsFound:
             conversations.length,
 
@@ -1093,9 +2402,9 @@ const syncRedditChatsFromZernio =
           {
             uid,
 
-            requestedAccountId:
-              accountId ||
-              null,
+            organisationId,
+            workspaceId,
+            accountId,
 
             error:
               getErrorMessage(

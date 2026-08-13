@@ -2,27 +2,39 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useParams, useRouter } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import {
   arrayUnion,
   collection,
+  collectionGroup,
   doc,
+  getDoc,
   getDocs,
+  limit,
   onSnapshot,
+  query as firestoreQuery,
   serverTimestamp,
+  updateDoc,
+  where,
   writeBatch,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebaseClient";
 import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
+import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BookmarkPlus,
   Building2,
+  Calendar,
   Check,
   ChevronDown,
   Clock3,
@@ -32,6 +44,7 @@ import {
   EyeOff,
   GripVertical,
   FileText,
+  Globe2,
   Mail,
   MessageCircle,
   MoreHorizontal,
@@ -48,6 +61,12 @@ import {
   Zap,
 } from "lucide-react";
 
+type OpportunityIntent =
+  | "High intent"
+  | "Problem aware"
+  | "Relevant"
+  | "Unscored";
+
 type Stage =
   | "New"
   | "Contacted"
@@ -60,9 +79,9 @@ type Stage =
 
 type Person = {
   id: string;
-  relationshipId?: string;
   redditUsername: string;
   avatarUrl?: string;
+  email?: string;
   whoTheyAre: string;
   stage: Stage;
   tags: string[];
@@ -72,11 +91,28 @@ type Person = {
   addedAtMs?: number;
   source: string;
   lastMessage: string;
-  listIds?: string[];
   relationshipSummary?: string;
   aiMessageCount?: number;
   analysisLoading?: boolean;
   analysisError?: string;
+
+  // Exact canonical workspace source IDs. These are carried into the detail
+  // route so the detail page never has to guess which Firestore document
+  // produced this visible row.
+  relationshipDocumentId?: string;
+  redditChatId?: string;
+
+  // Opportunity Feed metadata. Relationships added from Opportunity Feed
+  // keep this context so the exact same hover card can be rendered here.
+  opportunityIntent?: OpportunityIntent;
+  opportunityMatchScore?: number | null;
+  opportunityReason?: string;
+  latestEvidence?: string;
+  latestEvidenceUrl?: string;
+  evidenceCount?: number;
+  trackedSearchNames?: string[];
+  subreddit?: string;
+  discoveredAtMs?: number;
 };
 
 type RelationshipCandidate = Person & {
@@ -163,6 +199,267 @@ const ANALYZE_ALL_REDDIT_PROFILES_FUNCTION =
   "redditProfileFunctions-analyzeAllRedditPeopleProfiles";
 const PROFILE_ANALYSIS_LIMIT = 250;
 
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+type RelationshipListView = "table" | "pipeline" | "watchlist";
+
+type RelationshipListMeta = {
+  id: string;
+  name: string;
+  view: RelationshipListView;
+  type: string;
+  recordType: string;
+};
+
+function normalizeRelationshipListView(data: DocumentData): RelationshipListView {
+  const type = readString(data.type).toLowerCase();
+  const recordType = readString(data.recordType).toLowerCase();
+  const view = readString(data.view).toLowerCase();
+
+  // `type` / `recordType` are also checked because older list creation code
+  // accidentally stored `view: "list"` even when the user selected Pipeline.
+  if (
+    view === "pipeline" ||
+    view === "board" ||
+    type === "pipeline" ||
+    recordType === "pipeline"
+  ) {
+    return "pipeline";
+  }
+
+  if (
+    view === "watchlist" ||
+    type === "watchlist" ||
+    recordType === "watchlist"
+  ) {
+    return "watchlist";
+  }
+
+  return "table";
+}
+
+function getRelationshipListName(data: DocumentData) {
+  return (
+    readString(data.name) ||
+    readString(data.title) ||
+    readString(data.listName) ||
+    "Untitled list"
+  );
+}
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(ORGANISATION_ID_KEY, ids.organisationId);
+    window.sessionStorage.setItem(WORKSPACE_ID_KEY, ids.workspaceId);
+    window.localStorage.setItem("banticoOrganisationId", ids.organisationId);
+    window.localStorage.setItem("organisationId", ids.organisationId);
+    window.localStorage.setItem("bantico:selectedWorkspaceId", ids.workspaceId);
+    window.localStorage.setItem("workspaceId", ids.workspaceId);
+  } catch {
+    // Browser storage must never block the relationship table.
+  }
+}
+
+function readStoredWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId || cleanStoredId(draft.organisationId);
+        workspaceId = workspaceId || cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable or malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const ids = { organisationId, workspaceId };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const stored = readStoredWorkspaceIds();
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) return stored;
+  }
+
+  const organisations = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+    const currentWorkspaceId = cleanStoredId(
+      organisationData.currentWorkspaceId,
+    );
+
+    for (const workspaceId of Array.from(
+      new Set([selectedWorkspaceHint, currentWorkspaceId].filter(Boolean)),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(db, "Organisation", organisationId, "WorkSpace"),
+        where("ownerUid", "==", uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people = await getDocs(
+    firestoreQuery(
+      collectionGroup(db, "People"),
+      where("uid", "==", uid),
+      limit(10),
+    ),
+  );
+
+  for (const personDocument of people.docs) {
+    const data = personDocument.data() as Record<string, unknown>;
+    const status = cleanStoredId(data.status).toLowerCase();
+    if (status === "disabled" || status === "inactive") continue;
+
+    const organisationId =
+      cleanStoredId(data.organisationId) ||
+      cleanStoredId(data.organizationId);
+    const workspaceId =
+      cleanStoredId(data.workspaceId) || cleanStoredId(data.workSpaceId);
+
+    if (!organisationId || !workspaceId) continue;
+
+    const ids = { organisationId, workspaceId };
+    persistWorkspaceIds(ids);
+    return ids;
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function getWorkspaceDocumentRef(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+  );
+}
+
 const COLUMN_STORAGE_KEY = "relationships-column-widths:v4";
 const COLUMN_ORDER_STORAGE_KEY = "relationships-column-order:v2";
 const HIDDEN_COLUMNS_STORAGE_KEY = "relationships-hidden-columns:v1";
@@ -246,6 +543,13 @@ const STAGE_PILL_STYLES: Record<Stage, string> = {
   Unqualified: "border-[#e7cbc7] bg-[#fbf1ef] text-[#702617]",
 };
 
+const INTENT_PILL_STYLES: Record<OpportunityIntent, string> = {
+  "High intent": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
+  "Problem aware": "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
+  Relevant: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
+  Unscored: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+};
+
 const TAG_PILL_STYLES = [
   "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
   "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
@@ -258,6 +562,72 @@ const NEUTRAL_TAG_PILL_STYLE =
   "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]";
 
 const INITIAL_PEOPLE: Person[] = [];
+const PEOPLE_SESSION_CACHE_PREFIX = "bantico:relationship-list-people:v1:";
+
+function loadCachedPeople(
+  userId?: string | null,
+  listId?: string | null,
+): Person[] {
+  if (!userId || !listId || typeof window === "undefined") return [];
+
+  try {
+    const raw = window.sessionStorage.getItem(
+      `${PEOPLE_SESSION_CACHE_PREFIX}${userId}:${listId}`,
+    );
+    if (!raw) return [];
+
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed
+      .filter(
+        (item): item is Person =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof item.id === "string" &&
+              typeof item.redditUsername === "string",
+          ),
+      )
+      .map((person) => ({
+        ...person,
+        tags: Array.isArray(person.tags)
+          ? person.tags.filter((tag): tag is string => typeof tag === "string")
+          : [],
+        lastInteractionAtMs:
+          typeof person.lastInteractionAtMs === "number" &&
+          Number.isFinite(person.lastInteractionAtMs)
+            ? person.lastInteractionAtMs
+            : 0,
+        addedAtMs:
+          typeof person.addedAtMs === "number" &&
+          Number.isFinite(person.addedAtMs)
+            ? person.addedAtMs
+            : 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedPeople(
+  userId: string,
+  listId: string,
+  people: Person[],
+) {
+  if (!userId || !listId || typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      `${PEOPLE_SESSION_CACHE_PREFIX}${userId}:${listId}`,
+      JSON.stringify(people),
+    );
+  } catch {
+    // The live Firestore table still works when browser storage is unavailable.
+  }
+}
+
+
 function escapeCsvCell(value: unknown) {
   const text = value === null || value === undefined ? "" : String(value);
   return `"${text.replaceAll('"', '""')}"`;
@@ -389,6 +759,35 @@ function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function readNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function normalizeOpportunityIntent(value: unknown): OpportunityIntent {
+  const normalized = readString(value).toLowerCase();
+
+  if (normalized === "high intent" || normalized === "high_intent") {
+    return "High intent";
+  }
+
+  if (normalized === "problem aware" || normalized === "problem_aware") {
+    return "Problem aware";
+  }
+
+  if (normalized === "relevant") return "Relevant";
+  return "Unscored";
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+
+  return Array.from(
+    new Set(value.map((item) => readString(item)).filter(Boolean)),
+  );
+}
+
 function normalizeRedditUsername(value: string) {
   return value.replace(/^u\//i, "").trim();
 }
@@ -446,6 +845,17 @@ function toShortRoleLabel(value: unknown) {
 }
 
 function resolveWhoTheyAreDisplay(value: unknown, _loading = false) {
+  const identity = normalizeIdentityValue(value);
+  const normalized = identity.toLowerCase();
+
+  if (normalized === "profile unavailable") {
+    return "Profile unavailable";
+  }
+
+  if (normalized === "analysis unavailable") {
+    return "Analysis unavailable";
+  }
+
   return toShortRoleLabel(value);
 }
 
@@ -994,7 +1404,6 @@ function mapConversationDocument(
 
   return {
     id: snapshot.id,
-    relationshipId: snapshot.id,
     redditUsername: username,
     avatarUrl: extractStoredAvatarUrl(data),
     whoTheyAre: deriveWhoTheyAre(data, lastMessage, outgoing),
@@ -1012,6 +1421,7 @@ function mapConversationDocument(
     addedAtMs,
     source: "Reddit",
     lastMessage,
+    redditChatId: snapshot.id,
   };
 }
 
@@ -1075,10 +1485,57 @@ function mapSavedRelationshipDocument(
   const whoTheyAre = deriveWhoTheyAre(data, "", false);
   const addedAtMs = readRelationshipAddedTimestamp(data);
 
+  const email =
+    readString(data.email) ||
+    readString(data.primaryEmail) ||
+    readString(data.contactEmail) ||
+    readString(data.workEmail) ||
+    readNestedString(data, [
+      ["contact", "email"],
+      ["person", "email"],
+      ["leadDetails", "email"],
+      ["capturedDetails", "email"],
+    ]);
+
+  const opportunityIntent = normalizeOpportunityIntent(
+    data.opportunityIntent ?? data.sourceIntent ?? data.intent,
+  );
+  const opportunityMatchScore =
+    readNumber(data.opportunityMatchScore) ??
+    readNumber(data.sourceMatchScore) ??
+    readNumber(data.relevanceScore);
+  const opportunityReason =
+    readString(data.opportunityReason) ||
+    readString(data.sourceWhyTheyMatch) ||
+    readString(data.relevanceReason);
+  const latestEvidence =
+    readString(data.latestEvidence) ||
+    readString(data.sourceEvidenceTitle);
+  const latestEvidenceUrl =
+    readString(data.latestEvidenceUrl) ||
+    readString(data.sourceEvidenceUrl) ||
+    readString(data.evidenceUrl);
+  const evidenceCount =
+    readNumber(data.evidenceCount) ?? (latestEvidence ? 1 : 0);
+  const trackedSearchNames =
+    readStringArray(data.trackedSearchNames).length > 0
+      ? readStringArray(data.trackedSearchNames)
+      : [
+          readString(data.trackedSearchName) ||
+            readString(data.originTrackedSearchName),
+        ].filter(Boolean);
+  const subreddit =
+    readString(data.subreddit) || readString(data.sourceSubreddit);
+  const discoveredAtMs =
+    toMillis(data.discoveredAtMs) ||
+    toMillis(data.opportunityDiscoveredAt) ||
+    toMillis(data.sourceDiscoveredAtMs);
+
   return {
     id: snapshot.id,
     redditUsername: username,
     avatarUrl: extractStoredAvatarUrl(data),
+    email: email || undefined,
     whoTheyAre,
     stage,
     tags: readTags(data),
@@ -1096,9 +1553,16 @@ function mapSavedRelationshipDocument(
         ? "Reddit"
         : readString(data.source) || "Reddit",
     lastMessage,
-    listIds: Array.isArray(data.listIds)
-      ? data.listIds.map((value: unknown) => readString(value)).filter(Boolean)
-      : [],
+    relationshipDocumentId: snapshot.id,
+    opportunityIntent,
+    opportunityMatchScore,
+    opportunityReason: opportunityReason || undefined,
+    latestEvidence: latestEvidence || undefined,
+    latestEvidenceUrl: latestEvidenceUrl || undefined,
+    evidenceCount,
+    trackedSearchNames,
+    subreddit: subreddit || undefined,
+    discoveredAtMs: discoveredAtMs || undefined,
   };
 }
 
@@ -1124,8 +1588,23 @@ function mergeRelationshipPeople(
     peopleByUsername.set(key, {
       ...savedPerson,
       ...conversationPerson,
+
+      // Keep the actual saved relationship Firestore document id.
+      // The Reddit chat document id must not overwrite this or /people/[id]
+      // will navigate to a non-existing relationship and return 404.
       id: savedPerson.id,
-      relationshipId: savedPerson.relationshipId || savedPerson.id,
+
+      relationshipDocumentId:
+        savedPerson.relationshipDocumentId ||
+        savedPerson.id,
+
+      redditChatId:
+        conversationPerson.redditChatId ||
+        conversationPerson.id,
+
+      // Keep relationship-owned contact details when chat data is merged in.
+      email: savedPerson.email || conversationPerson.email,
+
       avatarUrl:
         conversationPerson.avatarUrl ||
         savedPerson.avatarUrl,
@@ -1236,16 +1715,22 @@ function keepStableProfileRoles(
     const cachedRole = roleCache.get(username);
 
     const stableRole =
-      cachedRole ||
+      // Prefer the newest Firestore-derived row value first.
       (!isPlaceholderWhoTheyAre(person.whoTheyAre)
         ? person.whoTheyAre
         : "") ||
+      cachedRole ||
       (!isPlaceholderWhoTheyAre(currentRole) ? currentRole : "") ||
       "—";
 
-    const stableTags = tagCache.has(username)
-      ? [...(tagCache.get(username) || [])]
-      : person.tags;
+    // Prefer the newest Firestore-derived tags. Cached analyzer output is only
+    // a fallback before the live profile/relationship snapshot arrives.
+    const stableTags =
+      person.tags.length > 0
+        ? person.tags
+        : tagCache.has(username)
+          ? [...(tagCache.get(username) || [])]
+          : person.tags;
 
     if (
       stableRole === person.whoTheyAre &&
@@ -1276,9 +1761,9 @@ function arePeopleRowsEqual(first: Person[], second: Person[]) {
 
     return (
       person.id === other.id &&
-      person.relationshipId === other.relationshipId &&
       person.redditUsername === other.redditUsername &&
       person.avatarUrl === other.avatarUrl &&
+      person.email === other.email &&
       person.whoTheyAre === other.whoTheyAre &&
       person.stage === other.stage &&
       (
@@ -1294,7 +1779,19 @@ function arePeopleRowsEqual(first: Person[], second: Person[]) {
       person.relationshipSummary === other.relationshipSummary &&
       person.aiMessageCount === other.aiMessageCount &&
       person.analysisLoading === other.analysisLoading &&
-      person.analysisError === other.analysisError
+      person.analysisError === other.analysisError &&
+      person.relationshipDocumentId === other.relationshipDocumentId &&
+      person.redditChatId === other.redditChatId &&
+      person.opportunityIntent === other.opportunityIntent &&
+      person.opportunityMatchScore === other.opportunityMatchScore &&
+      person.opportunityReason === other.opportunityReason &&
+      person.latestEvidence === other.latestEvidence &&
+      person.latestEvidenceUrl === other.latestEvidenceUrl &&
+      person.evidenceCount === other.evidenceCount &&
+      (person.trackedSearchNames || []).join("\u0000") ===
+        (other.trackedSearchNames || []).join("\u0000") &&
+      person.subreddit === other.subreddit &&
+      person.discoveredAtMs === other.discoveredAtMs
     );
   });
 }
@@ -1368,13 +1865,13 @@ function readMessageDirection(data: DocumentData): ConversationMessageDirection 
 }
 
 async function fetchConversationMessageSummary(
-  userId: string,
+  organisationId: string,
+  workspaceId: string,
   conversationId: string,
 ): Promise<ConversationMessageSummary> {
+  const workspaceRef = getWorkspaceDocumentRef(organisationId, workspaceId);
   const messagesReference = collection(
-    db,
-    "users",
-    userId,
+    workspaceRef,
     "redditChats",
     conversationId,
     "messages",
@@ -1904,6 +2401,106 @@ function TagPill({
   );
 }
 
+function IntentPill({ intent }: { intent: OpportunityIntent }) {
+  return (
+    <span
+      className={[
+        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-md border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        INTENT_PILL_STYLES[intent],
+      ].join(" ")}
+      title={intent}
+    >
+      <span className="min-w-0 truncate leading-5">{intent}</span>
+    </span>
+  );
+}
+
+function MatchScoreIndicator({
+  score,
+  reason,
+  showTooltip = true,
+}: {
+  score: number;
+  reason: string;
+  showTooltip?: boolean;
+}) {
+  const normalizedScore = Math.max(0, Math.min(100, Math.round(score)));
+  const activeLineCount = Math.max(
+    0,
+    Math.min(10, Math.floor(normalizedScore / 10)),
+  );
+  const tooltipReason =
+    reason.trim() ||
+    "This match is based on how closely the Reddit conversation aligns with your tracked search.";
+  const tooltipRows = tooltipReason
+    .split(/\n+|\s*[•]\s*|\s*;\s*|\s+[—–]\s+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  return (
+    <div className="group/match relative inline-flex shrink-0">
+      <div
+        tabIndex={0}
+        aria-label={`Relevance score. ${tooltipReason}`}
+        className="inline-flex cursor-help items-center gap-[2px] rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-[#9a8cff]/40"
+      >
+        {Array.from({ length: 10 }).map((_, index) => (
+          <span
+            key={index}
+            aria-hidden="true"
+            className={[
+              "h-[13px] w-[2px] rounded-full",
+              index < activeLineCount ? "bg-[#67C467]" : "bg-[#D9D9DC]",
+            ].join(" ")}
+          />
+        ))}
+      </div>
+
+      {showTooltip ? (
+        <div
+          role="tooltip"
+          className="pointer-events-none absolute left-0 top-[calc(100%+7px)] z-[280] w-[300px] translate-y-1 overflow-hidden rounded-[10px] border border-black/[0.08] bg-white text-left opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.11)] transition-all duration-150 group-hover/match:translate-y-0 group-hover/match:opacity-100 group-focus-within/match:translate-y-0 group-focus-within/match:opacity-100"
+        >
+          <div className="px-[12px] py-[10px] text-[11px] font-semibold leading-[16px] text-[#303236]">
+            Why this may be relevant
+          </div>
+
+          <div className="border-t border-black/[0.06]">
+            {tooltipRows.map((row, index) => {
+              const labelledRow = row.match(/^([^:]{2,34}):\s*(.+)$/);
+
+              return (
+                <div
+                  key={`${row}-${index}`}
+                  className={[
+                    "px-[12px] py-[9px]",
+                    index > 0 ? "border-t border-black/[0.06]" : "",
+                  ].join(" ")}
+                >
+                  {labelledRow ? (
+                    <>
+                      <div className="text-[10px] font-semibold uppercase tracking-[0.035em] text-[#8a8c90]">
+                        {labelledRow[1]}
+                      </div>
+                      <div className="mt-[3px] text-[11px] leading-[16px] text-[#56585d]">
+                        {labelledRow[2]}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-[11px] leading-[16px] text-[#56585d]">
+                      {row}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function TextEditor({
   value,
   onSave,
@@ -1936,213 +2533,372 @@ function PersonHoverCard({
   card,
   onMouseEnter,
   onMouseLeave,
-  onOpenDetails,
+  onOpenPerson,
+  onOpenEvidence,
+  onPrepareListMenu,
+  onAddToList,
+  onAddWatchlist,
+  relationshipLists,
+  listMembershipIds,
+  listMembershipLoading,
+  listActionLoadingId,
+  isWatchlisted,
 }: {
   card: NonNullable<PersonHoverCardState>;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
-  onOpenDetails: (person: Person, focus?: PersonDetailFocus) => void;
+  onOpenPerson: (person: Person) => void;
+  onOpenEvidence: (person: Person) => void;
+  onPrepareListMenu: (person: Person) => void | Promise<void>;
+  onAddToList: (person: Person, targetListId: string) => void | Promise<void>;
+  onAddWatchlist: (person: Person) => void | Promise<void>;
+  relationshipLists: RelationshipListMeta[];
+  listMembershipIds: Set<string>;
+  listMembershipLoading: boolean;
+  listActionLoadingId: string | null;
+  isWatchlisted: boolean;
 }) {
   const { person } = card;
-  const profileUrl = `https://www.reddit.com/user/${encodeURIComponent(person.redditUsername)}`;
-  const profileLabel = `reddit.com/u/${person.redditUsername}`;
+  const [listMenuOpen, setListMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setListMenuOpen(false);
+  }, [person.id]);
+  const searchNames = person.trackedSearchNames || [];
+  const intent = person.opportunityIntent || "Unscored";
+  const reason =
+    person.opportunityReason ||
+    person.relationshipSummary ||
+    (person.lastMessage &&
+    !/^(no messages yet|added from discover|found in opportunity feed)$/i.test(
+      person.lastMessage.trim(),
+    )
+      ? person.lastMessage
+      : "") ||
+    "Saved relationship.";
+  const latestEvidence =
+    person.latestEvidence ||
+    (person.lastMessage &&
+    !/^(no messages yet|added from discover|found in opportunity feed)$/i.test(
+      person.lastMessage.trim(),
+    )
+      ? person.lastMessage
+      : "Open Reddit profile");
+  const subredditLabel = person.subreddit
+    ? `r/${person.subreddit.replace(/^r\//i, "")}`
+    : "Reddit";
+  const evidenceMeta = [
+    subredditLabel,
+    person.discoveredAtMs ? formatRelativeTime(person.discoveredAtMs) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const interactionLabel =
+    person.lastInteractionAtMs && person.lastInteractionAtMs > 0
+      ? formatRelativeTime(person.lastInteractionAtMs)
+      : "No previous interaction recorded";
+  const nextAction = person.latestEvidenceUrl
+    ? "Reply to this post"
+    : person.nextStep || "Review opportunity";
 
   return (
     <div
       role="dialog"
-      aria-label={`${person.redditUsername} quick preview`}
+      aria-label={`${person.redditUsername} opportunity preview`}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
-      className="fixed z-[200] w-[320px] bg-transparent text-[#303236]"
+      className="fixed z-[200] w-[356px] bg-transparent text-[#303236]"
       style={{
         top: card.top,
         left: card.left,
-        background: "transparent",
         filter:
-          "drop-shadow(0 14px 24px rgba(28, 40, 64, 0.18)) drop-shadow(0 2px 5px rgba(28, 40, 64, 0.10))",
-        isolation: "isolate",
+          "drop-shadow(0 10px 26px rgba(28, 40, 64, 0.11)) drop-shadow(0 2px 5px rgba(28, 40, 64, 0.05))",
       }}
     >
       <div
-        ref={(node) => {
-          if (!node) return;
-
-          // Force the radius with inline !important because the app's global
-          // styles can otherwise override normal rounded utilities.
-          node.style.setProperty("border-radius", "14px", "important");
-          node.style.setProperty("overflow", "hidden", "important");
-          node.style.setProperty(
-            "clip-path",
-            "inset(0 round 14px)",
-            "important",
-          );
-        }}
-        className="!overflow-hidden !rounded-[14px] border border-[#e1e2e5] bg-[#FAFAFA]"
-        style={{
-          borderRadius: "14px",
-          overflow: "hidden",
-          clipPath: "inset(0 round 14px)",
-          backgroundClip: "padding-box",
-          transform: "translateZ(0)",
-        }}
+        className="overflow-hidden border border-[#e1e2e5] bg-[#FAFAFA]"
+        style={{ borderRadius: 14 }}
       >
-      <div className="flex min-h-[62px] items-center gap-[10px] px-[12px] py-[10px]">
-        <span
-            ref={(node) => {
-            node?.style.setProperty("border-radius", "9999px", "important");
-            node?.style.setProperty("overflow", "hidden", "important");
-            }}
-            className="flex h-[32px] w-[32px] shrink-0 items-center justify-center overflow-hidden bg-[#f0f1f2] text-[#85878b]"
-            style={{
-            borderRadius: "9999px",
-            }}
-        >
-            <UserRound
-            className="h-[18px] w-[18px]"
-            strokeWidth={1.75}
-            />
-        </span>
+        <div className="flex min-h-[62px] items-center gap-[10px] px-[12px] py-[10px]">
+          <NeutralPersonAvatar
+            username={person.redditUsername}
+            avatarUrl={person.avatarUrl}
+            size={32}
+          />
 
-
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-[6px]">
+          <div className="min-w-0 flex-1">
             <button
               type="button"
-              onClick={() => onOpenDetails(person)}
-              className="min-w-0 truncate text-left text-[14px] font-[600] leading-[18px] text-[#242528] hover:underline"
+              onClick={() => onOpenPerson(person)}
+              className="block w-full truncate text-left text-[14px] font-[600] leading-[18px] text-[#242528] hover:underline"
             >
-              {person.redditUsername}
+              u/{person.redditUsername}
             </button>
-            <button
-              ref={(node) => forceRounded(node, "6px")}
-              type="button"
-              aria-label="Favorite person"
-              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center bg-transparent text-[#8c8e92] transition-colors hover:bg-black/[0.05]"
-              style={{ borderRadius: "6px" }}
-            >
-              <Star className="h-[13px] w-[13px]" strokeWidth={1.7} />
-            </button>
-          </div>
-
-          <div className="mt-[2px] truncate text-[12px] leading-[16px] text-[#85878b]">
-            {person.whoTheyAre}
+            <div className="mt-[2px] truncate text-[12px] leading-[16px] text-[#85878b]">
+              {searchNames.join(", ") || "Tracked opportunity"}
+            </div>
           </div>
         </div>
-      </div>
 
         <div className="border-y border-[#ececef] bg-[#FAFAFA] px-[12px] py-[9px]">
-          <div className="flex min-w-0 flex-wrap items-center gap-[6px]">
-            <StagePill stage={person.stage} />
+          <div className="flex flex-wrap items-center gap-[8px]">
+            <IntentPill intent={intent} />
+            {person.opportunityMatchScore !== null &&
+            person.opportunityMatchScore !== undefined ? (
+              <MatchScoreIndicator
+                score={person.opportunityMatchScore}
+                reason={reason}
+                showTooltip={false}
+              />
+            ) : null}
+          </div>
+          <p className="mt-[8px] line-clamp-3 text-[12px] leading-[18px] text-[#55575b]">
+            {reason}
+          </p>
+        </div>
 
-            {person.tags.map((tag) => (
-              <TagPill key={tag} tag={tag} />
-            ))}
+        <div className="px-[12px] py-[10px]">
+          <div className="mb-[5px] text-[10.5px] font-[600] uppercase tracking-[0.035em] text-[#9a9ca0]">
+            Latest evidence
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenEvidence(person)}
+            className="flex min-h-[30px] w-full items-center gap-[7px] text-left text-[13px] font-[500] text-[#266df0] transition-colors hover:text-[#1d5fd8]"
+          >
+            <ExternalLink
+              className="h-[13px] w-[13px] shrink-0 text-[#77797d]"
+              strokeWidth={1.8}
+            />
+            <span className="min-w-0 flex-1 truncate">{latestEvidence}</span>
+          </button>
+          <div className="mt-[2px] flex items-center gap-[5px] pl-[20px] text-[11px] leading-[16px] text-[#96989c]">
+            <span>{evidenceMeta}</span>
+            {(person.evidenceCount || 0) > 1 ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{(person.evidenceCount || 0) - 1} more evidence</span>
+              </>
+            ) : null}
           </div>
         </div>
 
-        <div className="px-[10px] py-[8px]">
-          {profileUrl ? (
-            <a
-              ref={(node) => forceRounded(node, "8px")}
-              href={profileUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="flex h-[34px] min-w-0 items-center gap-[8px] px-[8px] text-[13px] text-[#266df0] transition-colors hover:bg-[#FAFAFA]"
-              style={{ borderRadius: "8px" }}
-            >
-              <ExternalLink
-                className="h-[14px] w-[14px] shrink-0 text-[#65676b]"
-                strokeWidth={1.8}
-              />
-              <span className="min-w-0 flex-1 truncate">{profileLabel}</span>
-              <ExternalLink className="h-[12px] w-[12px] shrink-0 text-[#a0a2a6]" />
-            </a>
-          ) : (
-            <div
-              ref={(node) => forceRounded(node, "8px")}
-              className="flex h-[34px] min-w-0 items-center gap-[8px] px-[8px] text-[13px] text-[#8a8c90]"
-              style={{ borderRadius: "8px" }}
-            >
-              <ExternalLink
-                className="h-[14px] w-[14px] shrink-0 text-[#8a8c90]"
-                strokeWidth={1.8}
-              />
-              <span className="min-w-0 flex-1 truncate">{profileLabel}</span>
+        <div className="border-t border-[#ececef] bg-[#fcfcfc] px-[12px] py-[4px]">
+          <div className="grid min-h-[38px] grid-cols-[116px_minmax(0,1fr)] items-center gap-[10px]">
+            <div className="flex items-center gap-[7px] text-[11.5px] text-[#8a8c90]">
+              <Clock3 className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} />
+              <span>Last interaction</span>
             </div>
-          )}
+            <div className="truncate text-[12px] font-[500] text-[#4b4d51]">
+              {interactionLabel}
+            </div>
+          </div>
+
+          <div className="grid min-h-[38px] grid-cols-[116px_minmax(0,1fr)] items-center gap-[10px] border-t border-[#f0f0f1]">
+            <div className="flex items-center gap-[7px] text-[11.5px] text-[#8a8c90]">
+              <MessageCircle className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} />
+              <span>Next action</span>
+            </div>
+            <div className="truncate text-[12px] font-[500] text-[#303236]">
+              {nextAction}
+            </div>
+          </div>
         </div>
 
         <div className="flex h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
           <button
-            ref={(node) => forceRounded(node, "8px")}
             type="button"
-            aria-label="Open notes"
-            title="Open notes"
-            onClick={() => onOpenDetails(person, "notes")}
-            className="flex h-[30px] w-[30px] items-center justify-center border border-[#dfe0e3] bg-[#FAFAFA] text-[#626469] shadow-[0_1px_2px_rgba(16,17,18,0.04)] transition-colors hover:bg-[#FAFAFA]"
-            style={{ borderRadius: "8px" }}
+            aria-haspopup="menu"
+            aria-expanded={listMenuOpen}
+            onClick={() => {
+              const nextOpen = !listMenuOpen;
+              setListMenuOpen(nextOpen);
+
+              if (nextOpen) {
+                void onPrepareListMenu(person);
+              }
+            }}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500]",
+              listMenuOpen
+                ? "border-[#cfd1d5] bg-[#f3f3f4] text-[#303236]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{ borderRadius: 8 }}
           >
-            <FileText className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            Add to list
+            <ChevronDown
+              className={[
+                "h-[12px] w-[12px] transition-transform",
+                listMenuOpen ? "rotate-180" : "",
+              ].join(" ")}
+              strokeWidth={1.8}
+            />
           </button>
+
           <button
-            ref={(node) => forceRounded(node, "8px")}
             type="button"
-            aria-label="Open tasks"
-            title="Open tasks"
-            onClick={() => onOpenDetails(person, "tasks")}
-            className="flex h-[30px] w-[30px] items-center justify-center border border-[#dfe0e3] bg-[#FAFAFA] text-[#626469] shadow-[0_1px_2px_rgba(16,17,18,0.04)] transition-colors hover:bg-[#FAFAFA]"
-            style={{ borderRadius: "8px" }}
+            disabled={isWatchlisted}
+            onClick={() => {
+              if (!isWatchlisted) void onAddWatchlist(person);
+            }}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500]",
+              isWatchlisted
+                ? "cursor-default border-[#dfe0e3] bg-[#f5f5f6] text-[#8a8c90]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{ borderRadius: 8 }}
           >
-            <Check className="h-[14px] w-[14px]" strokeWidth={1.8} />
-          </button>
-          <button
-            ref={(node) => forceRounded(node, "8px")}
-            type="button"
-            aria-label="Open comments"
-            title="Open comments"
-            onClick={() => onOpenDetails(person, "comments")}
-            className="flex h-[30px] w-[30px] items-center justify-center border border-[#dfe0e3] bg-[#FAFAFA] text-[#626469] shadow-[0_1px_2px_rgba(16,17,18,0.04)] transition-colors hover:bg-[#FAFAFA]"
-            style={{ borderRadius: "8px" }}
-          >
-            <MessageCircle className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            {isWatchlisted ? (
+              <Check className="h-[14px] w-[14px]" strokeWidth={1.9} />
+            ) : (
+              <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {isWatchlisted ? "In watchlist" : "Add to watchlist"}
           </button>
         </div>
       </div>
+
+      {listMenuOpen ? (
+        <div
+          role="menu"
+          aria-label={`Add u/${person.redditUsername} to list`}
+          onMouseEnter={onMouseEnter}
+          onMouseLeave={onMouseLeave}
+          className="absolute left-[10px] top-[calc(100%+4px)] z-[230] w-[260px] overflow-hidden border border-[#dedfe2] bg-[#FAFAFA] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+          style={{ borderRadius: 10 }}
+        >
+          <div className="border-b border-[#ececef] px-[10px] py-[8px]">
+            <div className="text-[11px] font-[600] uppercase tracking-[0.035em] text-[#9a9ca0]">
+              Add to list
+            </div>
+          </div>
+
+          <div className="max-h-[220px] overflow-y-auto p-[5px]">
+            {listMembershipLoading ? (
+              <div className="px-[9px] py-[12px] text-[12px] text-[#8a8c90]">
+                Checking lists…
+              </div>
+            ) : relationshipLists.length === 0 ? (
+              <div className="px-[9px] py-[12px] text-[12px] text-[#8a8c90]">
+                No relationship lists yet.
+              </div>
+            ) : (
+              relationshipLists.map((list) => {
+                const alreadyAdded = listMembershipIds.has(list.id);
+                const adding = listActionLoadingId === list.id;
+
+                return (
+                  <button
+                    key={list.id}
+                    type="button"
+                    role="menuitem"
+                    disabled={alreadyAdded || adding}
+                    onClick={() => {
+                      if (!alreadyAdded && !adding) {
+                        void onAddToList(person, list.id);
+                      }
+                    }}
+                    className={[
+                      "flex min-h-[36px] w-full items-center gap-[8px] px-[8px] text-left",
+                      alreadyAdded
+                        ? "cursor-default bg-[#f5f5f6]"
+                        : "hover:bg-black/[0.04]",
+                    ].join(" ")}
+                    style={{ borderRadius: 7 }}
+                  >
+                    <Rows3
+                      className="h-[14px] w-[14px] shrink-0 text-[#77797d]"
+                      strokeWidth={1.8}
+                    />
+
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-[500] text-[#303236]">
+                      {list.name}
+                    </span>
+
+                    {alreadyAdded ? (
+                      <span className="inline-flex shrink-0 items-center gap-[4px] text-[11px] font-[500] text-[#7f8185]">
+                        <Check className="h-[12px] w-[12px]" strokeWidth={2} />
+                        Added
+                      </span>
+                    ) : adding ? (
+                      <span className="shrink-0 text-[11px] text-[#8a8c90]">
+                        Adding…
+                      </span>
+                    ) : (
+                      <Plus
+                        className="h-[13px] w-[13px] shrink-0 text-[#8a8c90]"
+                        strokeWidth={1.9}
+                      />
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
 export default function PeoplePage() {
   const router = useRouter();
-  const params = useParams<{ id: string }>();
-  const rawListId = String(params?.id || "").trim();
-  let listId = rawListId;
+  const params = useParams<Record<string, string | string[]>>();
+  const searchParams = useSearchParams();
 
-  try {
-    listId = decodeURIComponent(rawListId);
-  } catch {
-    listId = rawListId;
-  }
+  const listId = useMemo(() => {
+    const raw = params?.id;
+    const value = Array.isArray(raw) ? raw[0] : raw;
 
-  const [activeList, setActiveList] = useState<{
-    id: string;
-    name: string;
-    recordType: string;
-  } | null>(null);
-  const [listLoading, setListLoading] = useState(true);
-  const [listError, setListError] = useState("");
-  const [people, setPeople] = useState<Person[]>(INITIAL_PEOPLE);
+    if (!value) return "";
+
+    try {
+      return decodeURIComponent(value).trim();
+    } catch {
+      return String(value).trim();
+    }
+  }, [params]);
+
+  const requestedListView = useMemo<RelationshipListView | null>(() => {
+    const value = (searchParams.get("view") || "").trim().toLowerCase();
+
+    if (value === "pipeline") return "pipeline";
+    if (value === "watchlist") return "watchlist";
+    if (value === "table" || value === "relationships") return "table";
+
+    return null;
+  }, [searchParams]);
+
+  const [listMeta, setListMeta] = useState<RelationshipListMeta | null>(null);
+  const [listMetadataLoading, setListMetadataLoading] = useState(true);
+
+  const [people, setPeople] = useState<Person[]>(() =>
+    loadCachedPeople(auth.currentUser?.uid, listId),
+  );
   const [authenticatedUserId, setAuthenticatedUserId] = useState<string | null>(
     () => auth.currentUser?.uid ?? null,
   );
   const [authReady, setAuthReady] = useState(Boolean(auth.currentUser));
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState("");
   const [relationshipsLoading, setRelationshipsLoading] = useState(true);
+  const [bulkProfileAnalysisRunning, setBulkProfileAnalysisRunning] =
+    useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [relativeTimeNow, setRelativeTimeNow] = useState(() => Date.now());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [stageFilters, setStageFilters] = useState<Stage[]>([]);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [draggingPipelinePersonId, setDraggingPipelinePersonId] =
+    useState<string | null>(null);
+  const [dragOverPipelineStage, setDragOverPipelineStage] =
+    useState<Stage | null>(null);
+  const [pipelineMoveError, setPipelineMoveError] = useState("");
   const [openMenu, setOpenMenu] = useState<
     "view" | "filter" | "import" | null
   >(null);
@@ -2168,6 +2924,22 @@ export default function PeoplePage() {
   const [savedRelationshipUsernames, setSavedRelationshipUsernames] = useState<
     Set<string>
   >(new Set());
+
+  const [relationshipLists, setRelationshipLists] = useState<
+    RelationshipListMeta[]
+  >([]);
+  const [listMenuPerson, setListMenuPerson] = useState<Person | null>(null);
+  const [listMenuMembershipIds, setListMenuMembershipIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [listMenuLoading, setListMenuLoading] = useState(false);
+  const [listActionLoadingId, setListActionLoadingId] = useState<string | null>(
+    null,
+  );
+  const [watchlistedUsernames, setWatchlistedUsernames] = useState<Set<string>>(
+    new Set(),
+  );
+
   const [relationshipCandidateQuery, setRelationshipCandidateQuery] =
     useState("");
   const [relationshipCandidateSource, setRelationshipCandidateSource] =
@@ -2210,7 +2982,17 @@ export default function PeoplePage() {
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAnalyzingProfilesRef = useRef(false);
+
+  // While the bulk profile analyzer is running, Firestore profile snapshots
+  // are buffered instead of repainting the full 51-row table for every single
+  // profile write. The finished snapshot is committed once at the end.
+  const profileRenderingLockedRef = useRef(false);
+
   const pendingProfileUsernamesRef = useRef<Set<string>>(new Set());
+  const autoAnalysisUserRef = useRef<string | null>(null);
+  const cachedPeopleUserRef = useRef<string | null>(
+    auth.currentUser?.uid ?? null,
+  );
   const latestSnapshotPeopleRef = useRef<Person[]>([]);
   const visiblePeopleRef = useRef<Person[]>(people);
   const analyzedRolesRef = useRef<Map<string, string>>(new Map());
@@ -2228,10 +3010,230 @@ export default function PeoplePage() {
     return onAuthStateChanged(auth, (user) => {
       const nextUserId = user?.uid ?? null;
 
+      if (nextUserId && cachedPeopleUserRef.current !== nextUserId) {
+        const cachedPeople = loadCachedPeople(nextUserId, listId);
+
+        cachedPeopleUserRef.current = nextUserId;
+        visiblePeopleRef.current = cachedPeople;
+        latestSnapshotPeopleRef.current = cachedPeople;
+        setPeople(cachedPeople);
+
+        // Keep cached rows hidden behind the initial CRM skeleton until the
+        // canonical workspace snapshot is coherent. The cache is used only to
+        // preserve row ordering, not as a visibly half-loaded table.
+        setRelationshipsLoading(true);
+      } else if (!nextUserId) {
+        cachedPeopleUserRef.current = null;
+        setBulkProfileAnalysisRunning(false);
+      }
+
       setAuthenticatedUserId(nextUserId);
       setAuthReady(true);
+
     });
-  }, []);
+  }, [listId]);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setWorkspaceContext(null);
+      setWorkspaceLoadError("");
+      return;
+    }
+
+    let cancelled = false;
+    setWorkspaceLoadError("");
+
+    void resolveBanticoWorkspaceContext(currentUser)
+      .then((context) => {
+        if (cancelled) return;
+        setWorkspaceContext(context);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+
+        console.error(
+          "All relationships workspace could not be resolved",
+          error,
+        );
+        setWorkspaceContext(null);
+        setWorkspaceLoadError(
+          error instanceof Error
+            ? error.message
+            : "Your Bantico workspace could not be loaded.",
+        );
+        setRelationshipsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, authenticatedUserId]);
+
+  useEffect(() => {
+    if (!workspaceContext || !listId) {
+      setListMeta(null);
+      setListMetadataLoading(Boolean(listId));
+      return;
+    }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+    const listRef = doc(workspaceRef, "Lists", listId);
+
+    setListMetadataLoading(true);
+
+    return onSnapshot(
+      listRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setListMeta(null);
+          setListMetadataLoading(false);
+          setWorkspaceLoadError("This relationship list could not be found.");
+          return;
+        }
+
+        const data = snapshot.data();
+        const storedView = normalizeRelationshipListView(data);
+        const resolvedView = requestedListView || storedView;
+
+        setListMeta({
+          id: snapshot.id,
+          name: getRelationshipListName(data),
+          view: resolvedView,
+          type: readString(data.type),
+          recordType: readString(data.recordType),
+        });
+
+        // A newly-created list carries ?view=... from the sidebar. If an older
+        // write saved mismatched metadata, repair the Firestore document here.
+        if (requestedListView && storedView !== requestedListView) {
+          const repairedRecordType =
+            requestedListView === "table" ? "relationships" : requestedListView;
+
+          void updateDoc(listRef, {
+            type: repairedRecordType,
+            recordType: repairedRecordType,
+            view: requestedListView,
+            updatedAt: serverTimestamp(),
+          }).catch((error) => {
+            console.error("Relationship list view could not be repaired", error);
+          });
+        }
+
+        setListMetadataLoading(false);
+        setWorkspaceLoadError("");
+      },
+      (error) => {
+        console.error("Relationship list metadata could not be loaded", error);
+        setListMeta(null);
+        setListMetadataLoading(false);
+        setWorkspaceLoadError("This relationship list could not be loaded.");
+      },
+    );
+  }, [
+    listId,
+    requestedListView,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setRelationshipLists([]);
+      setWatchlistedUsernames(new Set());
+      return;
+    }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+
+    const listsReference = firestoreQuery(
+      collection(workspaceRef, "Lists"),
+      limit(100),
+    );
+
+    const unsubscribeLists = onSnapshot(
+      listsReference,
+      (snapshot) => {
+        const nextLists: RelationshipListMeta[] = snapshot.docs
+          .flatMap((listDocument): RelationshipListMeta[] => {
+            const data = listDocument.data();
+            const status = readString(data.status).toLowerCase();
+            const view = normalizeRelationshipListView(data);
+
+            const inactive =
+              data.active === false ||
+              data.archived === true ||
+              data.deleted === true ||
+              status === "inactive" ||
+              status === "archived" ||
+              status === "deleted";
+
+            if (inactive || view === "watchlist") return [];
+
+            return [
+              {
+                id: listDocument.id,
+                name: getRelationshipListName(data),
+                view,
+                type: readString(data.type),
+                recordType: readString(data.recordType),
+              },
+            ];
+          })
+          .sort((first, second) =>
+            first.name.localeCompare(second.name, undefined, {
+              sensitivity: "base",
+            }),
+          );
+
+        setRelationshipLists(nextLists);
+      },
+      (error) => {
+        console.error("Relationship lists could not be loaded", error);
+        setRelationshipLists([]);
+      },
+    );
+
+    const unsubscribeWatchlist = onSnapshot(
+      collection(workspaceRef, "relationshipWatchlist"),
+      (snapshot) => {
+        const nextWatchlistedUsernames = new Set<string>();
+
+        for (const watchlistDocument of snapshot.docs) {
+          const data = watchlistDocument.data();
+          const username = normalizeRedditUsername(
+            readString(data.redditUsername) ||
+              readString(data.username) ||
+              readString(data.displayName),
+          ).toLowerCase();
+
+          if (username) nextWatchlistedUsernames.add(username);
+        }
+
+        setWatchlistedUsernames(nextWatchlistedUsernames);
+      },
+      (error) => {
+        console.error("Relationship watchlist could not be loaded", error);
+        setWatchlistedUsernames(new Set());
+      },
+    );
+
+    return () => {
+      unsubscribeLists();
+      unsubscribeWatchlist();
+    };
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     const refreshRelativeTimes = () => setRelativeTimeNow(Date.now());
@@ -2257,66 +3259,22 @@ export default function PeoplePage() {
   }, [authReady, authenticatedUserId, router]);
 
   useEffect(() => {
-    if (!currentUserId || !listId) {
-      setActiveList(null);
-      setListLoading(Boolean(currentUserId));
-      setListError(listId ? "" : "List id is missing.");
-      return;
-    }
-
-    setListLoading(true);
-    setListError("");
-
-    const listReference = doc(
-      db,
-      "businesses",
-      currentUserId,
-      "Lists",
-      listId,
-    );
-
-    return onSnapshot(
-      listReference,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          setActiveList(null);
-          setListLoading(false);
-          setListError("List not found.");
-          return;
-        }
-
-        const data = snapshot.data();
-        setActiveList({
-          id: snapshot.id,
-          name:
-            readString(data.name) ||
-            readString(data.title) ||
-            readString(data.listName) ||
-            "Untitled list",
-          recordType:
-            readString(data.recordType) ||
-            readString(data.type) ||
-            "relationships",
-        });
-        setListLoading(false);
-        setListError("");
-      },
-      (error) => {
-        console.error("Relationship list could not be loaded", error);
-        setActiveList(null);
-        setListLoading(false);
-        setListError("This list could not be loaded.");
-      },
-    );
-  }, [currentUserId, listId]);
+    if (!currentUserId || relationshipsLoading) return;
+    saveCachedPeople(currentUserId, listId, people);
+  }, [currentUserId, listId, people, relationshipsLoading]);
 
   useEffect(() => {
-    if (!currentUserId || !listId) {
-      if (visiblePeopleRef.current.length === 0) {
+    if (!currentUserId || !workspaceContext || !listId) {
+      if (visiblePeopleRef.current.length === 0 && !workspaceLoadError) {
         setRelationshipsLoading(true);
       }
       return;
     }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
 
     let cancelled = false;
     let chatSnapshotVersion = 0;
@@ -2333,23 +3291,49 @@ export default function PeoplePage() {
     let savedRelationshipPeople: Person[] = [];
     let explicitListMemberIds = new Set<string>();
     let explicitListMemberUsernames = new Set<string>();
-    let explicitRelationshipIdByUsername = new Map<string, string>();
+    let listMemberStageByRelationshipId = new Map<string, Stage>();
+    let listMemberStageByUsername = new Map<string, Stage>();
     let profileAnalysisByUsername = new Map<string, StoredProfileAnalysis>();
     let previousSavedRelationshipUsernames: Set<string> | null = null;
 
+    // CUSTOM LISTS ARE MANUAL AND EMPTY BY DEFAULT.
+    // Never inherit All Relationships, chats, cached contacts, or old listIds.
+    // Only Lists/{listId}/members may make a person visible on this page.
     visiblePeopleRef.current = [];
     latestSnapshotPeopleRef.current = [];
     setPeople([]);
     setSavedRelationshipUsernames(new Set());
     setRelationshipsLoading(true);
 
+    // CRM-style first paint:
+    // keep skeleton rows visible until the initial workspace data is coherent.
+    // This prevents chats, saved relationships, message summaries and already
+    // stored profile data from appearing in separate visible passes.
+    //
+    // The long-running OpenAI analysis is NOT included here; unresolved AI
+    // cells get their own local skeleton after the table is visible.
+    const initialRelationshipSourcesReady = () =>
+      chatsReady &&
+      relationshipsReady &&
+      listMembersReady &&
+      profilesReady &&
+      messageSummariesReady;
+
     const getListMemberUsernames = () => {
       const usernames = new Set(explicitListMemberUsernames);
 
+      // STRICT MANUAL MEMBERSHIP:
+      // A custom list contains only people explicitly written to
+      // Lists/{listId}/members. Relationship.listIds is intentionally ignored.
       for (const person of savedRelationshipPeople) {
-        const belongsToList =
-          explicitListMemberIds.has(person.id) ||
-          Boolean(person.listIds?.includes(listId));
+        const relationshipIds = [
+          person.relationshipDocumentId,
+          person.id,
+        ].filter(Boolean) as string[];
+
+        const belongsToList = relationshipIds.some((id) =>
+          explicitListMemberIds.has(id),
+        );
 
         if (!belongsToList) continue;
 
@@ -2367,13 +3351,9 @@ export default function PeoplePage() {
       setSavedRelationshipUsernames(getListMemberUsernames());
     };
 
-    // This route is a custom list. Do not publish the user's entire relationship
-    // database while the list membership is still loading.
-    const coreRelationshipSourcesReady = () =>
-      chatsReady && relationshipsReady && listMembersReady;
-
     const buildCompletePeople = () => {
       const listMemberUsernames = getListMemberUsernames();
+
       const mergedPeople = mergeRelationshipPeople(
         conversationPeople,
         savedRelationshipPeople,
@@ -2388,25 +3368,25 @@ export default function PeoplePage() {
           person.redditUsername,
         ).toLowerCase();
         const storedAnalysis = profileAnalysisByUsername.get(username);
-        const memberRelationshipId =
-          explicitRelationshipIdByUsername.get(username) || "";
-        const relationshipId =
-          person.relationshipId || memberRelationshipId || person.id;
 
-        if (!storedAnalysis) {
-          return {
-            ...person,
-            relationshipId,
-          };
-        }
+        // Pipeline stage is LIST-SPECIFIC. A relationship can be in several
+        // lists and be in a different stage in each one.
+        const memberStage =
+          listMemberStageByRelationshipId.get(
+            person.relationshipDocumentId || person.id,
+          ) ||
+          listMemberStageByRelationshipId.get(person.id) ||
+          listMemberStageByUsername.get(username);
 
         return {
           ...person,
-          relationshipId,
-          whoTheyAre: storedAnalysis.role || person.whoTheyAre,
-          // The profile analyzer is the source of truth for this column.
-          // Empty removes old workflow labels that are not industry tags.
-          tags: [...storedAnalysis.tags],
+          ...(memberStage ? { stage: memberStage } : {}),
+          ...(storedAnalysis
+            ? {
+                whoTheyAre: storedAnalysis.role || person.whoTheyAre,
+                tags: [...storedAnalysis.tags],
+              }
+            : {}),
         };
       });
     };
@@ -2420,49 +3400,40 @@ export default function PeoplePage() {
 
       const nextPeople = buildCompletePeople();
 
-      // Always retain the newest combined Firestore state. While the profile
-      // analyzer is writing one document at a time, do not repaint those
-      // intermediate states into the table. They are committed once, together,
-      // when the analyzer finishes. The initial core relationship snapshot is
-      // still allowed through so the page never waits on AI before rendering.
+      // REALTIME: every Firestore snapshot becomes visible immediately.
+      // Do not suppress profile/relationship updates while AI analysis is running.
       latestSnapshotPeopleRef.current = nextPeople;
-
-      if (
-        isAnalyzingProfilesRef.current &&
-        !forceVisible &&
-        visiblePeopleRef.current.length > 0
-      ) {
-        return;
-      }
 
       setPeople((current) => {
         const orderedPeople = preserveVisiblePeopleOrder(
           nextPeople,
           current,
         );
-        const stablePeople = keepStableProfileRoles(
-          orderedPeople,
-          current,
-          analyzedRolesRef.current,
-          analyzedTagsRef.current,
-        );
 
-        if (arePeopleRowsEqual(current, stablePeople)) {
+        // Firestore is the source of truth. Do not let stale in-memory AI caches
+        // overwrite a newer snapshot for Who they are, Tags, email, stage, etc.
+        if (arePeopleRowsEqual(current, orderedPeople)) {
           visiblePeopleRef.current = current;
           return current;
         }
 
-        visiblePeopleRef.current = stablePeople;
-        return stablePeople;
+        visiblePeopleRef.current = orderedPeople;
+        return orderedPeople;
       });
     };
 
     const publishCompletedSnapshot = () => {
-      if (cancelled || !coreRelationshipSourcesReady()) return;
+      if (
+        cancelled ||
+        (
+          !initialTablePublished &&
+          !initialRelationshipSourcesReady()
+        )
+      ) {
+        return;
+      }
 
-      // Render as soon as chats and saved relationships are available. Profile
-      // analysis and message history continue in the background and update the
-      // already-visible rows when their snapshots arrive.
+      // Render the coherent initial workspace snapshot once.
       if (!initialTablePublished) {
         initialTablePublished = true;
 
@@ -2476,22 +3447,33 @@ export default function PeoplePage() {
         return;
       }
 
-      // Firestore can emit several snapshots within milliseconds. Coalesce
-      // them so React repaints the table once instead of once per collection.
+      // During a bulk profile scan, dozens of Firestore profile documents can
+      // be written one after another. Updating `people` for every write causes
+      // the entire React table to repaint and visibly flicker.
+      //
+      // Buffer the newest complete snapshot but keep the visible table frozen.
+      // The analyzer's finally block commits it once when the bulk run ends.
+      if (profileRenderingLockedRef.current) {
+        latestSnapshotPeopleRef.current =
+          buildCompletePeople();
+        return;
+      }
+
+      // Normal realtime changes outside bulk analysis are still coalesced.
       if (publishTimer) clearTimeout(publishTimer);
 
       publishTimer = setTimeout(() => {
         publishTimer = null;
         commitCompletePeople();
-      }, 140);
+      }, 180);
     };
 
     const forceInitialPublishAfterTimeout = () => {
       if (cancelled || initialTablePublished) return;
 
-      // Never leave the page loading because an optional enrichment is slow.
-      // Publish whatever core relationship data is available after the timeout.
-      if (!chatsReady && !relationshipsReady && !listMembersReady) return;
+      // Never leave the page loading forever if an optional enrichment
+      // listener stalls, but never reveal only half of the relationship list.
+      if (!chatsReady || !relationshipsReady || !listMembersReady) return;
 
       initialTablePublished = true;
       commitCompletePeople({ forceVisible: true });
@@ -2503,35 +3485,21 @@ export default function PeoplePage() {
       10_000,
     );
 
-    const chatsReference = collection(
-      db,
-      "users",
-      currentUserId,
-      "redditChats",
-    );
+    const chatsReference = collection(workspaceRef, "redditChats");
 
     const savedRelationshipsReference = collection(
-      db,
-      "users",
-      currentUserId,
+      workspaceRef,
       "relationships",
     );
 
     const listMembersReference = collection(
-      db,
-      "users",
-      currentUserId,
-      "relationshipLists",
+      workspaceRef,
+      "Lists",
       listId,
       "members",
     );
 
-    const redditProfilesReference = collection(
-      db,
-      "users",
-      currentUserId,
-      "redditProfiles",
-    );
+    const redditProfilesReference = collection(workspaceRef, "redditProfiles");
 
     const unsubscribeChats = onSnapshot(
       chatsReference,
@@ -2564,7 +3532,8 @@ export default function PeoplePage() {
           baseConversationPeople.map(async (person) => {
             try {
               const summary = await fetchConversationMessageSummary(
-                currentUserId,
+                workspaceContext.organisationId,
+                workspaceContext.workspaceId,
                 person.id,
               );
 
@@ -2602,6 +3571,8 @@ export default function PeoplePage() {
       },
     );
 
+    // Realtime relationship listener: email, stage, next step and relationship
+    // analysis fields update the visible row without refresh.
     const unsubscribeSavedRelationships = onSnapshot(
       savedRelationshipsReference,
       (snapshot) => {
@@ -2637,7 +3608,7 @@ export default function PeoplePage() {
       (error) => {
         relationshipsReady = true;
         previousSavedRelationshipUsernames = new Set();
-        setSavedRelationshipUsernames(new Set());
+        syncListMemberUsernames();
         publishCompletedSnapshot();
         console.error("Saved relationships could not be loaded", error);
       },
@@ -2647,52 +3618,62 @@ export default function PeoplePage() {
       listMembersReference,
       (snapshot) => {
         listMembersReady = true;
-        explicitListMemberIds = new Set(
-          snapshot.docs
-            .map((memberSnapshot) => {
-              const data = memberSnapshot.data();
-              return (
-                readString(data.relationshipId) ||
-                readString(data.personId) ||
-                memberSnapshot.id
+        explicitListMemberIds = new Set();
+        explicitListMemberUsernames = new Set();
+        listMemberStageByRelationshipId = new Map();
+        listMemberStageByUsername = new Map();
+
+        for (const memberDocument of snapshot.docs) {
+          const data = memberDocument.data();
+
+          const relationshipId =
+            readString(data.relationshipId) ||
+            readString(data.relationshipDocumentId) ||
+            readString(data.recordId) ||
+            memberDocument.id;
+
+          if (relationshipId) {
+            explicitListMemberIds.add(relationshipId);
+          }
+
+          const username = normalizeRedditUsername(
+            readString(data.redditUsername) ||
+              readString(data.username) ||
+              readString(data.personName),
+          ).toLowerCase();
+
+          if (username) {
+            explicitListMemberUsernames.add(username);
+          }
+
+          const listSpecificStage =
+            normalizeStage(
+              data.pipelineStage ||
+                data.stage ||
+                data.relationshipStage,
+            );
+
+          if (listSpecificStage) {
+            if (relationshipId) {
+              listMemberStageByRelationshipId.set(
+                relationshipId,
+                listSpecificStage,
               );
-            })
-            .filter(Boolean),
-        );
-        explicitListMemberUsernames = new Set(
-          snapshot.docs
-            .map((memberSnapshot) =>
-              normalizeRedditUsername(
-                readString(memberSnapshot.data().redditUsername) ||
-                readString(memberSnapshot.data().username),
-              ).toLowerCase(),
-            )
-            .filter(Boolean),
-        );
+            }
 
-        explicitRelationshipIdByUsername = new Map(
-          snapshot.docs
-            .map((memberSnapshot) => {
-              const data = memberSnapshot.data();
-              const username = normalizeRedditUsername(
-                readString(data.redditUsername) ||
-                  readString(data.username),
-              ).toLowerCase();
-              const relationshipId =
-                readString(data.relationshipId) ||
-                readString(data.personId) ||
-                memberSnapshot.id;
+            listMemberStageByRelationshipId.set(
+              memberDocument.id,
+              listSpecificStage,
+            );
 
-              return username && relationshipId
-                ? ([username, relationshipId] as const)
-                : null;
-            })
-            .filter(
-              (
-                item,
-              ): item is readonly [string, string] => Boolean(item),
-            ),
-        );
+            if (username) {
+              listMemberStageByUsername.set(
+                username,
+                listSpecificStage,
+              );
+            }
+          }
+        }
 
         syncListMemberUsernames();
         publishCompletedSnapshot();
@@ -2701,13 +3682,16 @@ export default function PeoplePage() {
         listMembersReady = true;
         explicitListMemberIds = new Set();
         explicitListMemberUsernames = new Set();
-        explicitRelationshipIdByUsername = new Map();
+        listMemberStageByRelationshipId = new Map();
+        listMemberStageByUsername = new Map();
         syncListMemberUsernames();
         publishCompletedSnapshot();
         console.error("Relationship list members could not be loaded", error);
       },
     );
 
+    // Realtime profile listener: backend changes to Who they are / Tags
+    // are pushed into the visible table without refresh.
     const unsubscribeRedditProfiles = onSnapshot(
       redditProfilesReference,
       (snapshot) => {
@@ -2723,7 +3707,7 @@ export default function PeoplePage() {
           ).toLowerCase();
 
           const status = readString(data.analysisStatus).toLowerCase();
-          if (!username || status === "failed") continue;
+          if (!username) continue;
 
           const rawRole = readNestedString(data, [
             ["whoTheyAre"],
@@ -2732,6 +3716,16 @@ export default function PeoplePage() {
             ["aiProfileAnalysis", "analysis", "personType"],
           ]);
           const shortRole = toShortRoleLabel(rawRole);
+
+          const resolvedRole =
+            shortRole !== "—"
+              ? shortRole
+              : status === "no_public_evidence"
+                ? "Profile unavailable"
+                : status === "failed"
+                  ? "Analysis unavailable"
+                  : undefined;
+
           const tags = normalizeAiTags(
             data.tags,
             data.industryTags,
@@ -2740,12 +3734,15 @@ export default function PeoplePage() {
           );
 
           nextAnalysis.set(username, {
-            role: shortRole !== "—" ? shortRole : undefined,
+            role: resolvedRole,
             tags,
           });
 
-          if (shortRole !== "—") {
-            analyzedRolesRef.current.set(username, shortRole);
+          if (resolvedRole) {
+            analyzedRolesRef.current.set(
+              username,
+              resolvedRole,
+            );
           }
 
           analyzedTagsRef.current.set(username, tags);
@@ -2772,7 +3769,13 @@ export default function PeoplePage() {
       unsubscribeListMembers();
       unsubscribeRedditProfiles();
     };
-  }, [currentUserId, listId]);
+  }, [
+    currentUserId,
+    listId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    workspaceLoadError,
+  ]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -2819,6 +3822,7 @@ export default function PeoplePage() {
       const searchableText = [
         person.redditUsername,
         `u/${person.redditUsername}`,
+        person.email || "",
         person.whoTheyAre,
         person.stage,
         person.tags.join(" "),
@@ -3006,8 +4010,8 @@ export default function PeoplePage() {
     const rect = anchor.getBoundingClientRect();
 
     hoverOpenTimerRef.current = setTimeout(() => {
-      const cardWidth = 320;
-      const estimatedCardHeight = 166;
+      const cardWidth = 340;
+      const estimatedCardHeight = 240;
       const viewportPadding = 12;
       const gap = 4;
 
@@ -3046,24 +4050,647 @@ export default function PeoplePage() {
     }, 150);
   }
 
-  function openPersonDetails(person: Person, focus?: PersonDetailFocus) {
-    if (hoverOpenTimerRef.current) {
-      clearTimeout(hoverOpenTimerRef.current);
-      hoverOpenTimerRef.current = null;
-    }
+function getCanonicalRelationshipDocumentId(person: Person) {
+  const redditUsername = normalizeRedditUsername(person.redditUsername)
+    .trim()
+    .toLowerCase();
 
-    if (hoverCloseTimerRef.current) {
-      clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
-    }
+  return (
+    person.relationshipDocumentId ||
+    encodeURIComponent(`reddit:${redditUsername}`)
+  );
+}
 
-    setPersonHoverCard(null);
-
-    const relationshipId = person.relationshipId || person.id;
-    const detailPath = `/records/${encodeURIComponent(listId)}/${encodeURIComponent(relationshipId)}`;
-    router.push(focus ? `${detailPath}?focus=${focus}` : detailPath);
+async function preparePersonListMenu(person: Person) {
+  if (!workspaceContext) {
+    setWorkspaceLoadError(
+      "Your Bantico organisation/workspace is not loaded yet.",
+    );
+    return;
   }
 
+  const redditUsername = normalizeRedditUsername(person.redditUsername)
+    .trim()
+    .toLowerCase();
+
+  if (!redditUsername) return;
+
+  setListMenuPerson(person);
+  setListMenuLoading(true);
+
+  // Every visible person on this page is already a member of the current list.
+  const membershipIds = new Set<string>();
+  if (listId) membershipIds.add(listId);
+
+  const relationshipDocumentId = getCanonicalRelationshipDocumentId(person);
+  const workspaceRef = getWorkspaceDocumentRef(
+    workspaceContext.organisationId,
+    workspaceContext.workspaceId,
+  );
+  try {
+    const memberChecks = await Promise.all(
+      relationshipLists.map(async (list) => {
+        const memberRef = doc(
+          workspaceRef,
+          "Lists",
+          list.id,
+          "members",
+          relationshipDocumentId,
+        );
+        const memberSnapshot = await getDoc(memberRef);
+        return memberSnapshot.exists() ? list.id : "";
+      }),
+    );
+
+    for (const memberListId of memberChecks) {
+      if (memberListId) membershipIds.add(memberListId);
+    }
+
+    setListMenuMembershipIds(membershipIds);
+    setWorkspaceLoadError("");
+  } catch (error) {
+    console.error("Relationship list membership could not be checked", error);
+    setWorkspaceLoadError(
+      error instanceof Error
+        ? error.message
+        : "Could not check this relationship's lists.",
+    );
+  } finally {
+    setListMenuLoading(false);
+  }
+}
+
+async function addPersonToList(person: Person, targetListId: string) {
+  if (
+    !workspaceContext ||
+    !authenticatedUserId ||
+    !targetListId ||
+    listActionLoadingId
+  ) {
+    return;
+  }
+
+  if (listMenuMembershipIds.has(targetListId)) return;
+
+  const redditUsername = normalizeRedditUsername(person.redditUsername).trim();
+  const normalizedUsername = redditUsername.toLowerCase();
+
+  if (!normalizedUsername) {
+    setWorkspaceLoadError("This relationship cannot be added to a list.");
+    return;
+  }
+
+  const relationshipDocumentId = getCanonicalRelationshipDocumentId(person);
+  const workspaceRef = getWorkspaceDocumentRef(
+    workspaceContext.organisationId,
+    workspaceContext.workspaceId,
+  );
+  const relationshipRef = doc(
+    collection(workspaceRef, "relationships"),
+    relationshipDocumentId,
+  );
+  const memberRef = doc(
+    workspaceRef,
+    "Lists",
+    targetListId,
+    "members",
+    relationshipDocumentId,
+  );
+
+  setListActionLoadingId(targetListId);
+
+  try {
+    const existingMember = await getDoc(memberRef);
+
+    if (existingMember.exists()) {
+      setListMenuMembershipIds((current) => {
+        if (current.has(targetListId)) return current;
+        const next = new Set(current);
+        next.add(targetListId);
+        return next;
+      });
+      return;
+    }
+
+    const batch = writeBatch(db);
+
+    // People shown in relationship lists are already relationships conceptually.
+    // If this is a legacy chat-only row, silently create/merge the canonical
+    // relationship document while adding it to another list.
+    batch.set(
+      relationshipRef,
+      {
+        personKey: `reddit:${normalizedUsername}`,
+        platform: "reddit",
+        source: person.source || "Reddit",
+        redditUsername,
+        username: redditUsername,
+        personName: redditUsername,
+        displayName: redditUsername,
+        profileUrl: `https://www.reddit.com/user/${encodeURIComponent(
+          redditUsername,
+        )}`,
+        avatarUrl: person.avatarUrl || null,
+        whoTheyAre: person.whoTheyAre || "",
+        role: person.whoTheyAre || "",
+        stage: person.stage,
+        tags: person.tags,
+        nextStep: person.nextStep || "",
+        redditChatId: person.redditChatId || "",
+        listIds: arrayUnion(targetListId),
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        savedByUid: authenticatedUserId,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    batch.set(
+      memberRef,
+      {
+        relationshipId: relationshipDocumentId,
+        relationshipDocumentId,
+        personKey: `reddit:${normalizedUsername}`,
+        redditUsername,
+        stage: person.stage,
+        pipelineStage: person.stage,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        addedByUid: authenticatedUserId,
+        addedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    await batch.commit();
+
+    setListMenuMembershipIds((current) => {
+      const next = new Set(current);
+      next.add(targetListId);
+      return next;
+    });
+
+    setWorkspaceLoadError("");
+
+    identifyMixpanelUser(authenticatedUserId);
+    trackMixpanel("Relationship Added To List", {
+      userId: authenticatedUserId,
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+      relationshipId: relationshipDocumentId,
+      redditUsername,
+      fromListId: listId,
+      targetListId,
+      source: "relationship_list_hover",
+    });
+  } catch (error) {
+    console.error("Relationship could not be added to list", error);
+    setWorkspaceLoadError(
+      error instanceof Error
+        ? error.message
+        : "Could not add this relationship to the list.",
+    );
+  } finally {
+    setListActionLoadingId(null);
+  }
+}
+
+function openPersonEvidence(person: Person) {
+  const profileUrl = `https://www.reddit.com/user/${encodeURIComponent(
+    normalizeRedditUsername(person.redditUsername),
+  )}`;
+  const url = person.latestEvidenceUrl || profileUrl;
+
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+async function addPersonToWatchlist(person: Person) {
+  if (!workspaceContext) {
+    setWorkspaceLoadError(
+      "Your Bantico organisation/workspace is not loaded yet.",
+    );
+    return;
+  }
+
+  const redditUsername = normalizeRedditUsername(
+    person.redditUsername,
+  ).trim();
+  const normalizedUsername = redditUsername.toLowerCase();
+
+  if (!redditUsername) {
+    setWorkspaceLoadError(
+      "This Reddit profile cannot be added to the watchlist.",
+    );
+    return;
+  }
+
+  if (watchlistedUsernames.has(normalizedUsername)) {
+    setWorkspaceLoadError("");
+    return;
+  }
+
+  const relationshipDocumentId =
+    person.relationshipDocumentId ||
+    encodeURIComponent(`reddit:${normalizedUsername}`);
+
+  const workspaceRef = getWorkspaceDocumentRef(
+    workspaceContext.organisationId,
+    workspaceContext.workspaceId,
+  );
+
+  const watchlistRef = doc(
+    collection(workspaceRef, "relationshipWatchlist"),
+    relationshipDocumentId,
+  );
+
+  try {
+    const existingWatchlistEntry = await getDoc(watchlistRef);
+    const batch = writeBatch(db);
+
+    batch.set(
+      watchlistRef,
+      {
+        relationshipId: relationshipDocumentId,
+        relationshipDocumentId: person.relationshipDocumentId || "",
+        redditChatId: person.redditChatId || "",
+        redditUsername,
+        username: redditUsername,
+        displayName: redditUsername,
+        avatarUrl: person.avatarUrl || "",
+        profileUrl: `https://www.reddit.com/user/${encodeURIComponent(
+          redditUsername,
+        )}`,
+        email: person.email || "",
+        whoTheyAre: person.whoTheyAre || "",
+        role: person.whoTheyAre || "",
+        stage: person.stage,
+        tags: person.tags,
+        nextStep: person.nextStep || "",
+        source: person.source || "Reddit",
+        platform: "reddit",
+        lastMessage: person.lastMessage || "",
+        lastInteractionAtMs: person.lastInteractionAtMs || 0,
+        addedAtMs: person.addedAtMs || 0,
+        opportunityIntent: person.opportunityIntent || "Unscored",
+        opportunityMatchScore: person.opportunityMatchScore ?? null,
+        opportunityReason: person.opportunityReason || "",
+        latestEvidence: person.latestEvidence || "",
+        latestEvidenceUrl: person.latestEvidenceUrl || "",
+        evidenceCount: person.evidenceCount || 0,
+        trackedSearchNames: person.trackedSearchNames || [],
+        sourceSubreddit: person.subreddit || "",
+        sourceDiscoveredAtMs: person.discoveredAtMs || null,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        savedByUid: auth.currentUser?.uid || null,
+        ...(existingWatchlistEntry.exists()
+          ? {}
+          : { createdAt: serverTimestamp(), addedAt: serverTimestamp() }),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    await batch.commit();
+
+    setWatchlistedUsernames((current) => {
+      if (current.has(normalizedUsername)) return current;
+      const next = new Set(current);
+      next.add(normalizedUsername);
+      return next;
+    });
+
+    window.dispatchEvent(
+      new CustomEvent("bantico:relationship-add-watchlist", {
+        detail: {
+          relationshipId: relationshipDocumentId,
+          redditUsername,
+        },
+      }),
+    );
+
+    setWorkspaceLoadError("");
+    setPersonHoverCard(null);
+  } catch (error) {
+    console.error("Relationship could not be added to watchlist", error);
+    setWorkspaceLoadError(
+      error instanceof Error
+        ? error.message
+        : "Could not add this relationship to the watchlist.",
+    );
+  }
+}
+
+function openPersonDetails(
+  person: Person,
+  focus?: PersonDetailFocus,
+) {
+  if (hoverOpenTimerRef.current) {
+    clearTimeout(hoverOpenTimerRef.current);
+    hoverOpenTimerRef.current = null;
+  }
+
+  if (hoverCloseTimerRef.current) {
+    clearTimeout(hoverCloseTimerRef.current);
+    hoverCloseTimerRef.current = null;
+  }
+
+  setPersonHoverCard(null);
+
+  const redditUsername = normalizeRedditUsername(
+    person.redditUsername,
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!redditUsername) {
+    return;
+  }
+
+  const relationshipIdentity = `reddit:${redditUsername}`;
+  const detailPath =
+    `/records/All-Relationships/${encodeURIComponent(
+      relationshipIdentity,
+    )}`;
+
+  const detailParams = new URLSearchParams();
+
+  if (workspaceContext) {
+    detailParams.set(
+      "organisationId",
+      workspaceContext.organisationId,
+    );
+    detailParams.set(
+      "workspaceId",
+      workspaceContext.workspaceId,
+    );
+  }
+
+  /*
+   * Carry the EXACT Firestore source that produced this visible row.
+   *
+   * This is the All Relationships equivalent of Opportunity Feed carrying a
+   * trackedSearchId. The detail page can now open the exact Organisation ->
+   * WorkSpace document first instead of guessing from a Reddit username.
+   *
+   * IMPORTANT: never manufacture a relationship id from person.id. For a
+   * chat-only row, person.id is the redditChats document id.
+   */
+  const relationshipId =
+    person.relationshipDocumentId || "";
+
+  const redditChatId =
+    person.redditChatId || "";
+
+  const sourceCollection = relationshipId
+    ? "relationships"
+    : redditChatId
+      ? "redditChats"
+      : "";
+
+  const sourceId =
+    relationshipId || redditChatId;
+
+  if (sourceCollection && sourceId) {
+    detailParams.set(
+      "sourceCollection",
+      sourceCollection,
+    );
+    detailParams.set(
+      "sourceId",
+      sourceId,
+    );
+  }
+
+  // Keep the older explicit hints too so old/bookmarked detail logic remains
+  // compatible. These are real Firestore IDs only.
+  if (relationshipId) {
+    detailParams.set(
+      "relationshipId",
+      relationshipId,
+    );
+  }
+
+  if (redditChatId) {
+    detailParams.set(
+      "redditChatId",
+      redditChatId,
+    );
+  }
+
+  if (focus) {
+    detailParams.set(
+      "focus",
+      focus,
+    );
+  }
+
+  /*
+   * Keep a short-lived copy of the exact visible row. Firestore remains the
+   * source of truth. Do not add or manufacture source IDs in this cache.
+   */
+  if (
+    typeof window !== "undefined" &&
+    workspaceContext
+  ) {
+    try {
+      window.sessionStorage.setItem(
+        `bantico:relationship-detail:${workspaceContext.organisationId}:${workspaceContext.workspaceId}:${redditUsername}`,
+        JSON.stringify(person),
+      );
+    } catch {
+      // Ignore browser storage failures.
+    }
+  }
+
+  const queryString = detailParams.toString();
+
+  router.push(
+    queryString
+      ? `${detailPath}?${queryString}`
+      : detailPath,
+  );
+}
+
+
+
+  async function analyzeAllProfiles(forceRefresh = false) {
+    if (!auth.currentUser || !workspaceContext) return;
+
+    /*
+     * Existing relationships were previously skipped on the first Firestore
+     * snapshot, so their Who they are / Tags cells could remain "—" forever.
+     *
+     * Run the existing bulk backend once for the authenticated user. The
+     * backend already caches profiles when forceRefresh is false, so this does
+     * not force a fresh OpenAI analysis for every row on every visit.
+     */
+    if (isAnalyzingProfilesRef.current) {
+      return;
+    }
+
+    isAnalyzingProfilesRef.current = true;
+    profileRenderingLockedRef.current = true;
+    setBulkProfileAnalysisRunning(true);
+
+    try {
+      const functions = getFunctions(auth.app, "europe-west1");
+      const analyzeAllRedditProfiles = httpsCallable<
+        {
+          forceRefresh: boolean;
+          limit: number;
+          organisationId: string;
+          workspaceId: string;
+        },
+        AnalyzeAllRedditPeopleProfilesResponse
+      >(
+        functions,
+        ANALYZE_ALL_REDDIT_PROFILES_FUNCTION,
+        { timeout: 540_000 },
+      );
+
+      const result = await analyzeAllRedditProfiles({
+        forceRefresh,
+        limit: PROFILE_ANALYSIS_LIMIT,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      });
+
+      if (!result.data?.success) {
+        throw new Error(
+          "Profile analysis did not return a successful result.",
+        );
+      }
+
+      const profiles = Array.isArray(result.data.profiles)
+        ? result.data.profiles
+        : [];
+
+      for (const profile of profiles) {
+        const username = normalizeRedditUsername(
+          profile.username || "",
+        ).toLowerCase();
+
+        if (!username) {
+          continue;
+        }
+
+        const shortRole = toShortRoleLabel(
+          profile.whoTheyAre || profile.personType,
+        );
+
+        const resolvedRole =
+          shortRole !== "—"
+            ? shortRole
+            : profile.status === "no_public_evidence"
+              ? "Profile unavailable"
+              : profile.status === "failed"
+                ? "Analysis unavailable"
+                : "";
+
+        const tags = normalizeAiTags(
+          profile.tags,
+          profile.industryTags,
+        );
+
+        if (resolvedRole) {
+          analyzedRolesRef.current.set(
+            username,
+            resolvedRole,
+          );
+        }
+
+        /*
+         * An empty array is meaningful: it clears old workflow/non-industry
+         * labels instead of leaving stale tags in the table.
+         */
+        analyzedTagsRef.current.set(
+          username,
+          tags,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "All Reddit profiles could not be analyzed",
+        error,
+      );
+    } finally {
+      /*
+       * Release the render lock and apply the buffered Firestore/callable
+       * results once. This is the only full-table profile update for the bulk
+       * run, so rows no longer flash repeatedly as each profile finishes.
+       */
+      profileRenderingLockedRef.current = false;
+
+      const latestPeople =
+        latestSnapshotPeopleRef.current;
+
+      setPeople((current) => {
+        const sourcePeople =
+          latestPeople.length
+            ? latestPeople
+            : current;
+
+        const orderedPeople =
+          preserveVisiblePeopleOrder(
+            sourcePeople,
+            current,
+          );
+
+        const completedPeople =
+          keepStableProfileRoles(
+            orderedPeople,
+            current,
+            analyzedRolesRef.current,
+            analyzedTagsRef.current,
+          );
+
+        if (
+          arePeopleRowsEqual(
+            current,
+            completedPeople,
+          )
+        ) {
+          visiblePeopleRef.current = current;
+          return current;
+        }
+
+        visiblePeopleRef.current =
+          completedPeople;
+
+        return completedPeople;
+      });
+
+      isAnalyzingProfilesRef.current = false;
+      setBulkProfileAnalysisRunning(false);
+
+      /*
+       * A relationship may have been added while the bulk scan was running.
+       * The saved-relationship snapshot queues those usernames. Process them
+       * after the initial bulk run completes.
+       */
+      const nextUsername =
+        pendingProfileUsernamesRef.current
+          .values()
+          .next()
+          .value as string | undefined;
+
+      if (nextUsername) {
+        pendingProfileUsernamesRef.current.delete(
+          nextUsername,
+        );
+
+        window.setTimeout(() => {
+          void analyzeProfile(
+            nextUsername,
+            false,
+          );
+        }, 0);
+      }
+    }
+  }
 
 
   async function analyzeProfile(
@@ -3071,7 +4698,7 @@ export default function PeoplePage() {
     forceRefresh = false,
   ) {
     const username = normalizeRedditUsername(requestedUsername).trim();
-    if (!auth.currentUser || !username) return;
+    if (!auth.currentUser || !workspaceContext || !username) return;
 
     const usernameKey = username.toLowerCase();
 
@@ -3089,6 +4716,8 @@ export default function PeoplePage() {
           forceRefresh: boolean;
           limit: number;
           username: string;
+          organisationId: string;
+          workspaceId: string;
         },
         AnalyzeAllRedditPeopleProfilesResponse
       >(
@@ -3101,6 +4730,8 @@ export default function PeoplePage() {
         forceRefresh,
         limit: 1,
         username,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
       });
 
       if (!result.data?.success) {
@@ -3116,18 +4747,31 @@ export default function PeoplePage() {
           profile.username || "",
         ).toLowerCase();
 
-        if (!analyzedUsername || profile.status === "failed") continue;
+        if (!analyzedUsername) continue;
 
         const shortRole = toShortRoleLabel(
           profile.whoTheyAre || profile.personType,
         );
+
+        const resolvedRole =
+          shortRole !== "—"
+            ? shortRole
+            : profile.status === "no_public_evidence"
+              ? "Profile unavailable"
+              : profile.status === "failed"
+                ? "Analysis unavailable"
+                : "";
+
         const tags = normalizeAiTags(
           profile.tags,
           profile.industryTags,
         );
 
-        if (shortRole !== "—") {
-          analyzedRolesRef.current.set(analyzedUsername, shortRole);
+        if (resolvedRole) {
+          analyzedRolesRef.current.set(
+            analyzedUsername,
+            resolvedRole,
+          );
         }
 
         analyzedTagsRef.current.set(analyzedUsername, tags);
@@ -3164,7 +4808,6 @@ export default function PeoplePage() {
       });
 
       isAnalyzingProfilesRef.current = false;
-      setRelationshipsLoading(false);
 
       const nextUsername = pendingProfileUsernamesRef.current.values().next()
         .value as string | undefined;
@@ -3179,11 +4822,53 @@ export default function PeoplePage() {
   }
 
   useEffect(() => {
-    if (authenticatedUserId) return;
+    if (!authenticatedUserId) {
+      autoAnalysisUserRef.current = null;
+      isAnalyzingProfilesRef.current = false;
+      profileRenderingLockedRef.current = false;
+      pendingProfileUsernamesRef.current.clear();
+      setBulkProfileAnalysisRunning(false);
+      return;
+    }
 
-    isAnalyzingProfilesRef.current = false;
-    pendingProfileUsernamesRef.current.clear();
-  }, [authenticatedUserId]);
+    /*
+     * IMPORTANT:
+     * Authentication becomes ready before the Organisation/WorkSpace resolver
+     * finishes. The old effect marked the user as already analyzed while
+     * workspaceContext was still null, so analyzeAllProfiles() returned early
+     * and never ran again.
+     *
+     * Wait for the actual workspace and key the automatic analysis by
+     * user + organisation + workspace. This also makes switching workspaces
+     * correctly trigger analysis for the newly selected workspace.
+     */
+    if (!workspaceContext) {
+      return;
+    }
+
+    const analysisKey =
+      `${authenticatedUserId}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
+
+    if (
+      autoAnalysisUserRef.current ===
+      analysisKey
+    ) {
+      return;
+    }
+
+    autoAnalysisUserRef.current =
+      analysisKey;
+
+    void analyzeAllProfiles(false);
+
+    // analyzeAllProfiles intentionally excluded. Its relevant workspace
+    // identity is represented explicitly in this dependency list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    authenticatedUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   function updatePerson(id: string, patch: Partial<Person>) {
     setPeople((current) => {
@@ -3194,6 +4879,87 @@ export default function PeoplePage() {
       visiblePeopleRef.current = next;
       return next;
     });
+  }
+
+
+  async function movePipelinePersonToStage(
+    person: Person,
+    nextStage: Stage,
+  ) {
+    if (
+      person.stage === nextStage ||
+      !workspaceContext ||
+      !authenticatedUserId ||
+      !listId
+    ) {
+      setDraggingPipelinePersonId(null);
+      setDragOverPipelineStage(null);
+      return;
+    }
+
+    const previousStage = person.stage;
+
+    // Optimistic move so drag/drop feels immediate.
+    updatePerson(person.id, { stage: nextStage });
+    setDraggingPipelinePersonId(null);
+    setDragOverPipelineStage(null);
+    setPipelineMoveError("");
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+
+    const relationshipDocumentId =
+      person.relationshipDocumentId || person.id;
+
+    const memberRef = doc(
+      workspaceRef,
+      "Lists",
+      listId,
+      "members",
+      relationshipDocumentId,
+    );
+
+    try {
+      const batch = writeBatch(db);
+
+      // Stage belongs to THIS list/pipeline, not globally to the relationship.
+      batch.set(
+        memberRef,
+        {
+          relationshipId: relationshipDocumentId,
+          relationshipDocumentId,
+          redditUsername: person.redditUsername,
+          stage: nextStage,
+          pipelineStage: nextStage,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          updatedByUid: authenticatedUserId,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      await batch.commit();
+
+      identifyMixpanelUser(authenticatedUserId);
+      trackMixpanel("Relationship Pipeline Stage Changed", {
+        userId: authenticatedUserId,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        listId,
+        relationshipId: relationshipDocumentId,
+        fromStage: previousStage,
+        toStage: nextStage,
+      });
+    } catch (error) {
+      console.error("Pipeline stage could not be updated", error);
+      updatePerson(person.id, { stage: previousStage });
+      setPipelineMoveError(
+        "Could not move this relationship. Try again.",
+      );
+    }
   }
 
   function toggleRow(id: string) {
@@ -3664,14 +5430,19 @@ export default function PeoplePage() {
   }
 
   async function loadOpportunityRelationshipCandidates() {
-    if (!authenticatedUserId) return;
+    if (!authenticatedUserId || !workspaceContext) return;
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
 
     setRelationshipCandidatesLoading(true);
     setRelationshipCandidateError("");
 
     try {
       const trackedSearchSnapshot = await getDocs(
-        collection(db, "users", authenticatedUserId, "trackedSearches"),
+        collection(workspaceRef, "trackedSearches"),
       );
       const candidateBuckets = await Promise.all(
         trackedSearchSnapshot.docs.map(async (trackedSearchDocument) => {
@@ -3695,9 +5466,7 @@ export default function PeoplePage() {
             "Opportunity feed";
           const resultSnapshot = await getDocs(
             collection(
-              db,
-              "users",
-              authenticatedUserId,
+              workspaceRef,
               "trackedSearches",
               trackedSearchDocument.id,
               "results",
@@ -3798,6 +5567,7 @@ export default function PeoplePage() {
   async function createRelationshipFromCandidate() {
     if (
       !authenticatedUserId ||
+      !workspaceContext ||
       !listId ||
       !selectedRelationshipCandidate ||
       relationshipCreating
@@ -3809,18 +5579,17 @@ export default function PeoplePage() {
     const relationshipDocumentId = encodeURIComponent(
       `reddit:${normalizeRedditUsername(candidate.redditUsername).toLowerCase()}`,
     );
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
     const relationshipRef = doc(
-      db,
-      "users",
-      authenticatedUserId,
-      "relationships",
+      collection(workspaceRef, "relationships"),
       relationshipDocumentId,
     );
     const listMemberRef = doc(
-      db,
-      "users",
-      authenticatedUserId,
-      "relationshipLists",
+      workspaceRef,
+      "Lists",
       listId,
       "members",
       relationshipDocumentId,
@@ -3831,6 +5600,9 @@ export default function PeoplePage() {
     setRelationshipCandidateError("");
 
     try {
+      const existingRelationship = await getDoc(relationshipRef);
+      const isNewRelationship = !existingRelationship.exists();
+
       batch.set(
         relationshipRef,
         {
@@ -3862,6 +5634,9 @@ export default function PeoplePage() {
               }),
           createdAt: serverTimestamp(),
           addedAt: serverTimestamp(),
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          savedByUid: authenticatedUserId,
           updatedAt: serverTimestamp(),
         },
         { merge: true },
@@ -3871,8 +5646,16 @@ export default function PeoplePage() {
         listMemberRef,
         {
           relationshipId: relationshipDocumentId,
-          personKey: `reddit:${normalizeRedditUsername(candidate.redditUsername).toLowerCase()}`,
+          relationshipDocumentId,
+          personKey: `reddit:${normalizeRedditUsername(
+            candidate.redditUsername,
+          ).toLowerCase()}`,
           redditUsername: candidate.redditUsername,
+          stage: candidate.stage,
+          pipelineStage: candidate.stage,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          addedByUid: authenticatedUserId,
           addedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -3880,6 +5663,30 @@ export default function PeoplePage() {
       );
 
       await batch.commit();
+
+      if (isNewRelationship) {
+        identifyMixpanelUser(authenticatedUserId);
+
+        trackMixpanel("Relationship Created", {
+          userId: authenticatedUserId,
+          relationshipId: relationshipDocumentId,
+          redditUsername: candidate.redditUsername,
+          source: "relationship_list",
+          listId,
+          relationshipOrigin: candidate.origin,
+          sourceDocumentId: candidate.sourceDocumentId,
+          trackedSearchId:
+            candidate.origin === "opportunity"
+              ? candidate.trackedSearchId || ""
+              : "",
+          opportunityResultId:
+            candidate.origin === "opportunity"
+              ? candidate.sourceDocumentId
+              : "",
+          stage: candidate.stage,
+        });
+      }
+
       setShowNewPersonModal(false);
       setSelectedRelationshipCandidate(null);
       setRelationshipCandidateQuery("");
@@ -3947,39 +5754,91 @@ export default function PeoplePage() {
   }
 
   async function persistImportedPeople(importedPeople: Person[]) {
-    if (!authenticatedUserId || importedPeople.length === 0) return;
+    if (
+      !authenticatedUserId ||
+      !workspaceContext ||
+      !listId ||
+      importedPeople.length === 0
+    ) {
+      return;
+    }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+    const trackedNewRelationshipIds = new Set<string>();
 
     for (let startIndex = 0; startIndex < importedPeople.length; startIndex += 400) {
       const batch = writeBatch(db);
       const chunk = importedPeople.slice(startIndex, startIndex + 400);
 
-      for (const person of chunk) {
-        const relationshipDocumentId = encodeURIComponent(
-          `reddit:${person.redditUsername.toLowerCase()}`,
+      const preparedChunk = await Promise.all(
+        chunk.map(async (person) => {
+          const relationshipDocumentId = encodeURIComponent(
+            `reddit:${person.redditUsername.toLowerCase()}`,
+          );
+          const relationshipRef = doc(
+            collection(workspaceRef, "relationships"),
+            relationshipDocumentId,
+          );
+          const existingRelationship = await getDoc(relationshipRef);
+
+          return {
+            person,
+            relationshipDocumentId,
+            relationshipRef,
+            isNewRelationship: !existingRelationship.exists(),
+          };
+        }),
+      );
+
+      for (const item of preparedChunk) {
+        batch.set(
+          item.relationshipRef,
+          {
+            redditUsername: item.person.redditUsername,
+            username: item.person.redditUsername,
+            displayName: item.person.redditUsername,
+            whoTheyAre: item.person.whoTheyAre,
+            role: item.person.whoTheyAre,
+            stage: item.person.stage,
+            tags: item.person.tags,
+            nextStep: item.person.nextStep,
+            source: item.person.source,
+            platform: item.person.source.toLowerCase(),
+            importedFromCsv: true,
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
+            savedByUid: authenticatedUserId,
+            listIds: arrayUnion(listId),
+            createdAt: serverTimestamp(),
+            addedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
         );
-        const relationshipRef = doc(
-          db,
-          "users",
-          authenticatedUserId,
-          "relationships",
-          relationshipDocumentId,
+
+        const listMemberRef = doc(
+          workspaceRef,
+          "Lists",
+          listId,
+          "members",
+          item.relationshipDocumentId,
         );
 
         batch.set(
-          relationshipRef,
+          listMemberRef,
           {
-            redditUsername: person.redditUsername,
-            username: person.redditUsername,
-            displayName: person.redditUsername,
-            whoTheyAre: person.whoTheyAre,
-            role: person.whoTheyAre,
-            stage: person.stage,
-            tags: person.tags,
-            nextStep: person.nextStep,
-            source: person.source,
-            platform: person.source.toLowerCase(),
-            importedFromCsv: true,
-            createdAt: serverTimestamp(),
+            relationshipId: item.relationshipDocumentId,
+            relationshipDocumentId: item.relationshipDocumentId,
+            personKey: `reddit:${item.person.redditUsername.toLowerCase()}`,
+            redditUsername: item.person.redditUsername,
+            stage: item.person.stage,
+            pipelineStage: item.person.stage,
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
+            addedByUid: authenticatedUserId,
             addedAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           },
@@ -3988,6 +5847,28 @@ export default function PeoplePage() {
       }
 
       await batch.commit();
+
+      identifyMixpanelUser(authenticatedUserId);
+
+      for (const item of preparedChunk) {
+        if (
+          !item.isNewRelationship ||
+          trackedNewRelationshipIds.has(item.relationshipDocumentId)
+        ) {
+          continue;
+        }
+
+        trackedNewRelationshipIds.add(item.relationshipDocumentId);
+
+        trackMixpanel("Relationship Created", {
+          userId: authenticatedUserId,
+          relationshipId: item.relationshipDocumentId,
+          redditUsername: item.person.redditUsername,
+          source: "csv_import",
+          relationshipOrigin: "csv_import",
+          stage: item.person.stage,
+        });
+      }
     }
   }
 
@@ -4295,11 +6176,35 @@ export default function PeoplePage() {
             rowBackground,
           ].join(" ")}
         >
-          {renderEditableText(
-            person,
-            "whoTheyAre",
-            resolveWhoTheyAreDisplay(person.whoTheyAre),
-            { muted: isPlaceholderWhoTheyAre(person.whoTheyAre) },
+          {bulkProfileAnalysisRunning &&
+          isPlaceholderWhoTheyAre(person.whoTheyAre) ? (
+            <div
+              className="h-[10px] w-[92px] animate-pulse rounded-[4px] bg-[#ececef]"
+              aria-label="Loading relationship profile"
+            />
+          ) : resolveWhoTheyAreDisplay(person.whoTheyAre) ===
+            "Profile unavailable" ? (
+            <span
+              className="text-[12.5px] text-[#9a9ca0]"
+              title="Reddit profile is unavailable or no usable public profile evidence was found."
+            >
+              Profile unavailable
+            </span>
+          ) : resolveWhoTheyAreDisplay(person.whoTheyAre) ===
+            "Analysis unavailable" ? (
+            <span
+              className="text-[12.5px] text-[#9a9ca0]"
+              title="Bantico could not complete profile analysis for this Reddit user."
+            >
+              Analysis unavailable
+            </span>
+          ) : (
+            renderEditableText(
+              person,
+              "whoTheyAre",
+              resolveWhoTheyAreDisplay(person.whoTheyAre),
+              { muted: isPlaceholderWhoTheyAre(person.whoTheyAre) },
+            )
           )}
         </td>
       );
@@ -4389,6 +6294,12 @@ export default function PeoplePage() {
             >
               {person.tags.length ? (
                 person.tags.map((tag) => <TagPill key={tag} tag={tag} />)
+              ) : bulkProfileAnalysisRunning &&
+                isPlaceholderWhoTheyAre(person.whoTheyAre) ? (
+                <div className="flex items-center gap-[5px]">
+                  <div className="h-[18px] w-[76px] animate-pulse rounded-[6px] bg-[#ececef]" />
+                  <div className="h-[18px] w-[58px] animate-pulse rounded-[6px] bg-[#ececef]" />
+                </div>
               ) : (
                 <span className="text-[13px] text-[#9a9ca0]">—</span>
               )}
@@ -4483,6 +6394,352 @@ export default function PeoplePage() {
     );
   }
 
+  const pipelineGroups = useMemo(
+    () =>
+      STAGES.map((stage) => ({
+        stage,
+        people: rows.filter((person) => person.stage === stage),
+      })),
+    [rows],
+  );
+
+  const PIPELINE_STAGE_DOTS: Record<string, string> = {
+    New: "#D4D4D8",
+    Contacted: "#8B9CF6",
+    Replied: "#D89A4A",
+    Interested: "#F2B51D",
+    Qualified: "#34B75B",
+    "Call booked": "#C084FC",
+    Customer: "#4593E6",
+    Unqualified: "#E65036",
+  };
+
+  const renderPipelineCard = (person: Person) => {
+    const isDragging = draggingPipelinePersonId === person.id;
+    const redditUsername = normalizeRedditUsername(
+      person.redditUsername,
+    );
+    const redditLabel = `u/${redditUsername}`;
+    const redditProfileUrl =
+      `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`;
+    const roleLabel = resolveWhoTheyAreDisplay(person.whoTheyAre);
+    const addedLabel = getAddedDisplay(person, relativeTimeNow);
+
+    return (
+      <article
+        key={person.id}
+        draggable
+        onDragStart={(event) => {
+          setDraggingPipelinePersonId(person.id);
+          setPipelineMoveError("");
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", person.id);
+        }}
+        onDragEnd={() => {
+          setDraggingPipelinePersonId(null);
+          setDragOverPipelineStage(null);
+        }}
+        onClick={() => openPersonDetails(person)}
+        className={[
+          "group relative select-none rounded-[8px] border border-[#E2E2E2] bg-white p-[8px]",
+          "shadow-[0_1px_2px_rgba(0,0,0,0.035)] transition-[border-color,box-shadow,opacity]",
+          "hover:border-[#D5D5D5] hover:shadow-[0_2px_6px_rgba(0,0,0,0.055)]",
+          isDragging ? "cursor-grabbing opacity-20" : "cursor-grab opacity-100",
+        ].join(" ")}
+      >
+        <div
+          className="absolute right-2 top-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+
+              const currentIndex = STAGES.indexOf(person.stage);
+              const nextStage =
+                STAGES[Math.min(currentIndex + 1, STAGES.length - 1)];
+
+              if (nextStage && nextStage !== person.stage) {
+                void movePipelinePersonToStage(person, nextStage);
+              }
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#A1A1AA] hover:bg-[#F5F5F5] hover:text-[#181925]"
+            aria-label="Move to next stage"
+          >
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openPersonDetails(person);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#A1A1AA] hover:bg-[#F5F5F5] hover:text-[#181925]"
+            aria-label="Open relationship"
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="flex min-w-0 items-center gap-2 pr-14">
+          <NeutralPersonAvatar
+            username={person.redditUsername}
+            avatarUrl={person.avatarUrl}
+            size={18}
+          />
+
+          <button
+            type="button"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openPersonDetails(person);
+            }}
+            className="min-w-0 truncate text-left text-[13px] font-medium leading-5 text-[#2F2F35] underline decoration-[#D8D8D8] underline-offset-[3px] hover:text-[#4F3BF4]"
+            title={`Open ${redditLabel}`}
+          >
+            {redditLabel}
+          </button>
+        </div>
+
+        <div className="mt-3 space-y-2 text-[12px] font-medium text-[#4B4B55]">
+          <div className="flex items-center gap-2">
+            <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-[#DADADA] text-[#777]">
+              <ArrowRight className="h-2.5 w-2.5" />
+            </span>
+            <span className="truncate">
+              {person.nextStep || "Review opportunity"}
+            </span>
+          </div>
+
+          <div className="flex min-w-0 items-center gap-2 rounded-[6px] text-[#666]">
+            <UserRound className="h-3.5 w-3.5 shrink-0 text-[#A1A1AA]" />
+            <span className="truncate">{redditLabel}</span>
+          </div>
+
+          <a
+            href={redditProfileUrl}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(event) => event.stopPropagation()}
+            className="flex min-w-0 items-center gap-2 rounded-[6px] text-[#666] hover:text-[#4F3BF4]"
+          >
+            <Globe2 className="h-3.5 w-3.5 shrink-0 text-[#A1A1AA]" />
+            <span className="truncate">{redditProfileUrl}</span>
+          </a>
+
+          {roleLabel && roleLabel !== "—" ? (
+            <div className="flex min-w-0 items-center gap-2 rounded-[6px] text-[#777]">
+              <FileText className="h-3.5 w-3.5 shrink-0 text-[#A1A1AA]" />
+              <span className="truncate">{roleLabel}</span>
+            </div>
+          ) : null}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="inline-flex h-[20px] items-center rounded-[5px] border border-[#F0D6CF] bg-[#FBEDE9] px-2 text-[10.5px] font-semibold text-[#8A493D]">
+                {person.source || "Reddit"}
+              </span>
+            </div>
+
+            <span className="flex shrink-0 items-center gap-1 text-[11px] text-[#9A9AA3]">
+              <Calendar className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {addedLabel === "—" ? "No activity" : addedLabel}
+              </span>
+            </span>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
+  const renderPipelineBoard = () => (
+    <div className="hide-scrollbar relative h-full min-h-0 flex-1 overflow-auto bg-[#FAFAFA] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+      {workspaceLoadError && rows.length === 0 ? (
+        <div className="mx-6 mt-3 rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
+          {workspaceLoadError}
+        </div>
+      ) : null}
+
+      {pipelineMoveError ? (
+        <div className="mx-6 mt-3 rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
+          {pipelineMoveError}
+        </div>
+      ) : null}
+
+      <div
+        className="inline-flex h-full min-h-full space-x-0 px-[4px] pb-0 pt-[6px] align-top md:pl-[24px] md:pr-[8px]"
+        style={{ minWidth: `${Math.max(1, STAGES.length) * 246 + 32}px` }}
+      >
+        {relationshipsLoading || listMetadataLoading
+          ? STAGES.map((stage, index) => (
+              <div
+                key={`${stage}-loading`}
+                className="flex h-full w-[246px] shrink-0 flex-col bg-[#FAFAFA] px-1.5"
+              >
+                <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="h-[9px] w-[9px] shrink-0 rounded-full"
+                      style={{
+                        backgroundColor:
+                          PIPELINE_STAGE_DOTS[stage] || "#94A3B8",
+                      }}
+                    />
+                    <span className="truncate text-[13px] font-semibold text-[#2F2F35]">
+                      {stage}
+                    </span>
+                    <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-[#F2F2F2] px-1 text-[10px] font-semibold text-[#8A8A8F]">
+                      0
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mb-[7px] flex h-[32px] items-center gap-2 rounded-[6px] border border-[#ECECEC] bg-white px-3 text-[12px] font-medium text-[#B8B8BE]">
+                  <Plus className="h-3.5 w-3.5 text-[#C9C9CF]" />
+                  Create opportunity
+                </div>
+
+                <div className="flex flex-col gap-2 pb-4">
+                  {Array.from({
+                    length: index === 0 ? 3 : index === 1 ? 2 : 1,
+                  }).map((_, cardIndex) => (
+                    <div
+                      key={`${stage}-shimmer-${cardIndex}`}
+                      className="rounded-[10px] border border-[#E9E9E9] bg-white p-[10px] shadow-[0_1px_2px_rgba(24,25,37,0.04)]"
+                    >
+                      <div className="flex items-center gap-2">
+                        <div className="h-[18px] w-[18px] shrink-0 animate-pulse rounded-[5px] bg-[#EFEFF2]" />
+                        <div className="h-3.5 w-[96px] animate-pulse rounded-full bg-[#EFEFF2]" />
+                      </div>
+                      <div className="mt-3 space-y-2">
+                        <div className="h-3 w-[92px] animate-pulse rounded-full bg-[#F1F1F3]" />
+                        <div className="h-3 w-[118px] animate-pulse rounded-full bg-[#F1F1F3]" />
+                        <div className="h-3 w-[84px] animate-pulse rounded-full bg-[#F1F1F3]" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="sticky bottom-0 mt-auto flex h-[36px] shrink-0 items-center justify-center bg-[#FAFAFA] px-2 text-[12px] font-medium text-[#C0C0C6]">
+                  <span>+ Add summary</span>
+                </div>
+              </div>
+            ))
+          : pipelineGroups.map(({ stage, people: stagePeople }) => {
+              const isDropTarget =
+                dragOverPipelineStage === stage &&
+                Boolean(draggingPipelinePersonId);
+
+              return (
+                <section
+                  key={stage}
+                  onDragOver={(event) => {
+                    if (!draggingPipelinePersonId) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setDragOverPipelineStage(stage);
+                  }}
+                  onDragEnter={(event) => {
+                    if (!draggingPipelinePersonId) return;
+                    event.preventDefault();
+                    setDragOverPipelineStage(stage);
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+
+                    const draggedId =
+                      draggingPipelinePersonId ||
+                      event.dataTransfer.getData("text/plain");
+
+                    const person = rows.find(
+                      (item) => item.id === draggedId,
+                    );
+
+                    if (person) {
+                      void movePipelinePersonToStage(person, stage);
+                    } else {
+                      setDraggingPipelinePersonId(null);
+                      setDragOverPipelineStage(null);
+                    }
+                  }}
+                  className={[
+                    "relative flex h-full w-[246px] shrink-0 flex-col overflow-x-hidden px-1.5 transition-colors duration-150",
+                    isDropTarget
+                      ? "bg-[#F7F7FF] ring-1 ring-inset ring-[#DAD7FF]"
+                      : "bg-[#FAFAFA]",
+                  ].join(" ")}
+                >
+                  <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5 hover:bg-[#F5F5F5]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-[12px] w-[12px] shrink-0 rounded-full border border-white shadow-[0_0_0_1px_rgba(0,0,0,0.10)]"
+                        style={{
+                          backgroundColor:
+                            PIPELINE_STAGE_DOTS[stage] || "#94A3B8",
+                        }}
+                      />
+                      <span className="truncate text-[12px] font-semibold text-[#343434]">
+                        {stage}
+                      </span>
+                      <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#F2F2F2] px-1 text-[10px] font-semibold text-[#777]">
+                        {stagePeople.length}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={openRelationshipPicker}
+                        className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#8A8A8F] hover:bg-[#F5F5F5] hover:text-[#181925]"
+                        aria-label={`Add relationship to ${stage}`}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#B1B1B7] hover:bg-[#F5F5F5] hover:text-[#181925]"
+                        aria-label={`${stage} column actions`}
+                      >
+                        <GripVertical className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={openRelationshipPicker}
+                    className="mb-[7px] flex h-[32px] w-full items-center gap-2 rounded-[6px] border border-[#E2E2E2] bg-white px-3 text-left text-[12px] font-medium text-[#777] shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#D8D8D8] hover:bg-[#F8F8F8] hover:text-[#333]"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[#999]" />
+                    Create opportunity
+                  </button>
+
+                  <div className="flex flex-col gap-[7px] pb-4">
+                    {stagePeople.map(renderPipelineCard)}
+                  </div>
+
+                  <div className="sticky bottom-0 mt-auto shrink-0 bg-[#FAFAFA]">
+                    <button
+                      type="button"
+                      className="flex h-[36px] w-full items-center justify-center rounded-[6px] px-2 text-[12px] font-medium text-[#8A8A8A] transition-colors hover:bg-[#F2F2F2] hover:text-[#343434]"
+                    >
+                      <span>+ Add summary</span>
+                    </button>
+                  </div>
+                </section>
+              );
+            })}
+      </div>
+    </div>
+  );
+
   return (
     <main
       className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
@@ -4510,7 +6767,7 @@ export default function PeoplePage() {
           <div className="flex min-w-0 items-center gap-[7px]">
             <UsersRound className="h-[15px] w-[15px] shrink-0 text-[#55575b]" strokeWidth={1.8} />
             <h1 className="truncate text-[14px] font-[500] text-[#26272a]">
-              {listLoading ? "Loading list…" : activeList?.name || "List"}
+              {listMeta?.name || (listMetadataLoading ? "Loading…" : "Relationships")}
             </h1>
           </div>
 
@@ -4520,11 +6777,11 @@ export default function PeoplePage() {
             style={{ borderRadius: 6 }}
           >
             <Rows3 className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            {activeList?.recordType === "pipeline"
+            {listMeta?.view === "pipeline"
               ? "Pipeline"
-              : activeList?.recordType === "watchlist"
+              : listMeta?.view === "watchlist"
                 ? "Watchlist"
-                : "Relationships"}
+                : "Table"}
           </button>
 
           <button
@@ -4608,16 +6865,10 @@ export default function PeoplePage() {
             style={{ borderRadius: 6 }}
           >
             <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Add relationship
+            Create relationship
           </button>
         </div>
       </header>
-
-      {listError ? (
-        <div className="flex h-[36px] shrink-0 items-center border-b border-[#f1d3d0] bg-[#fff7f6] px-[12px] text-[12px] text-[#9f2d26]">
-          {listError}
-        </div>
-      ) : null}
 
       <div className="relative flex h-[48px] shrink-0 items-center justify-between border-b border-[#ececef] bg-[#FAFAFA] px-[12px]">
         <div className="flex items-center gap-[8px]">
@@ -4769,7 +7020,9 @@ export default function PeoplePage() {
               style={{ borderRadius: 8 }}
             >
               <div className="px-[7px] py-[6px] text-[12px] font-[550] text-[#8a8c90]">
-                Table settings
+                {listMeta?.view === "pipeline"
+                  ? "Pipeline settings"
+                  : "Table settings"}
               </div>
               <button
                 type="button"
@@ -4793,13 +7046,29 @@ export default function PeoplePage() {
       </div>
 
       <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[#FAFAFA]">
+        {listMetadataLoading ? (
+          <div className="flex h-full w-full items-center justify-center bg-[#FAFAFA] text-[13px] text-[#8a8c90]">
+            Loading list view…
+          </div>
+        ) : listMeta?.view === "pipeline" ? (
+          renderPipelineBoard()
+        ) : listMeta ? (
+        <>
         <div
           ref={tableScrollRef}
           onScroll={() => {
             syncStickyFooter();
             setPersonHoverCard(null);
           }}
-          className="h-full w-full overflow-auto bg-[#FAFAFA]"
+          className={[
+            "h-full w-full bg-[#FAFAFA] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden",
+            !relationshipsLoading &&
+            !listMetadataLoading &&
+            !workspaceLoadError &&
+            rows.length === 0
+              ? "overflow-hidden"
+              : "overflow-auto",
+          ].join(" ")}
           style={{ paddingBottom: 36 }}
         >
           <table
@@ -4835,8 +7104,17 @@ export default function PeoplePage() {
           </thead>
 
           <tbody>
-            {relationshipsLoading && rows.length === 0
-              ? Array.from({ length: 8 }).map((_, index) => (
+            {workspaceLoadError && rows.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={visibleColumnOrder.length + 1}
+                  className="h-[90px] border-b border-[#ececef] bg-[#FAFAFA] px-[18px] text-[13px] text-[#b42318]"
+                >
+                  {workspaceLoadError}
+                </td>
+              </tr>
+            ) : relationshipsLoading
+              ? Array.from({ length: 12 }).map((_, index) => (
                   <tr key={`relationship-skeleton-${index}`}>
                     {visibleColumnOrder.map((column, cellIndex) => {
                       const width = columnWidths[column];
@@ -4847,7 +7125,7 @@ export default function PeoplePage() {
                           style={{ width }}
                         >
                           <div
-                            className="h-[10px] rounded-[4px] bg-[#ececef]"
+                            className="h-[10px] animate-pulse rounded-[4px] bg-[#ececef]"
                             style={{
                               width: `${Math.max(42, Math.min(130, width * (0.28 + ((index + cellIndex) % 4) * 0.08)))}px`,
                             }}
@@ -4858,7 +7136,9 @@ export default function PeoplePage() {
                     <td className="h-[36px] border-b border-[#ececef] bg-[#FAFAFA]" />
                   </tr>
                 ))
-              : rows.map((person) => {
+              : rows.length === 0
+                ? null
+                : rows.map((person) => {
                   const selected = selectedIds.has(person.id);
                   const rowBackground = selected
                     ? "bg-[#f3f1ff]"
@@ -4894,6 +7174,31 @@ export default function PeoplePage() {
         </table>
         </div>
 
+        {!relationshipsLoading &&
+        !listMetadataLoading &&
+        !workspaceLoadError &&
+        rows.length === 0 ? (
+          <div className="absolute inset-x-0 top-[40px] z-30 flex justify-center bg-[#FAFAFA] pt-[28px]">
+            <div className="w-full max-w-[420px] px-4 text-center">
+              <div className="text-[14px] font-[550] text-[#303236]">
+                This list is empty
+              </div>
+              <div className="mt-1 text-[12.5px] leading-5 text-[#8a8c90]">
+                Add only the relationships you want in{" "}
+                {listMeta?.name || "this list"}.
+              </div>
+              <button
+                type="button"
+                onClick={openRelationshipPicker}
+                className="mt-4 inline-flex h-[30px] items-center gap-[6px] rounded-[6px] border border-[#dedfe2] bg-white px-[10px] text-[13px] font-[500] text-[#303236] hover:bg-[#f6f6f6]"
+              >
+                <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                Add relationship
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div
           className="pointer-events-none absolute inset-x-0 bottom-0 z-50 h-[36px] overflow-hidden border-t border-[#ececef] bg-[#FAFAFA]"
           aria-label="Table calculations"
@@ -4919,9 +7224,11 @@ export default function PeoplePage() {
                 ].join(" ")}
               >
                 {index === 0
-                  ? relationshipsLoading && rows.length === 0
-                    ? "Loading…"
-                    : `${rows.length} count`
+                  ? workspaceLoadError && rows.length === 0
+                    ? "Load error"
+                    : relationshipsLoading || listMetadataLoading
+                      ? "Loading…"
+                      : `${rows.length} count`
                   : "+ Add calculation"}
               </div>
             ))}
@@ -4929,9 +7236,15 @@ export default function PeoplePage() {
             <div className="h-[36px] bg-[#FAFAFA]" />
           </div>
         </div>
+        </>
+        ) : (
+          <div className="flex h-full w-full items-center justify-center bg-[#FAFAFA] text-[13px] text-[#8a8c90]">
+            This list could not be loaded.
+          </div>
+        )}
       </div>
 
-      {selectedIds.size > 0 ? (
+      {selectedIds.size > 0 && listMeta?.view !== "pipeline" ? (
         <div
           className="pointer-events-auto absolute bottom-[62px] left-1/2 z-50 flex -translate-x-1/2 items-center border border-black/[0.08] bg-[#FAFAFA] p-[5px] shadow-[0_4px_12px_-2px_rgba(24,41,75,0.16),0_4px_8px_-4px_rgba(28,40,64,0.12)]"
           style={{ borderRadius: 14 }}
@@ -5155,7 +7468,39 @@ export default function PeoplePage() {
               card={personHoverCard}
               onMouseEnter={cancelHoverClose}
               onMouseLeave={scheduleHoverClose}
-              onOpenDetails={openPersonDetails}
+              onOpenPerson={openPersonDetails}
+              onOpenEvidence={openPersonEvidence}
+              onPrepareListMenu={preparePersonListMenu}
+              onAddToList={addPersonToList}
+              onAddWatchlist={addPersonToWatchlist}
+              relationshipLists={relationshipLists}
+              listMembershipIds={
+                listMenuPerson &&
+                normalizeRedditUsername(
+                  listMenuPerson.redditUsername,
+                ).toLowerCase() ===
+                  normalizeRedditUsername(
+                    personHoverCard.person.redditUsername,
+                  ).toLowerCase()
+                  ? listMenuMembershipIds
+                  : new Set<string>(listId ? [listId] : [])
+              }
+              listMembershipLoading={
+                Boolean(listMenuLoading) &&
+                Boolean(listMenuPerson) &&
+                normalizeRedditUsername(
+                  listMenuPerson?.redditUsername || "",
+                ).toLowerCase() ===
+                  normalizeRedditUsername(
+                    personHoverCard.person.redditUsername,
+                  ).toLowerCase()
+              }
+              listActionLoadingId={listActionLoadingId}
+              isWatchlisted={watchlistedUsernames.has(
+                normalizeRedditUsername(
+                  personHoverCard.person.redditUsername,
+                ).toLowerCase(),
+              )}
             />,
             document.body,
           )
@@ -5363,3 +7708,5 @@ export default function PeoplePage() {
     </main>
   );
 }
+
+

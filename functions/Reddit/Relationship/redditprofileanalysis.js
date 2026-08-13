@@ -53,6 +53,337 @@ function cleanString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+
+function getWorkspaceContextFromIntegrationSnapshot(integrationSnapshot) {
+  if (!integrationSnapshot?.exists) return null;
+
+  const pathParts = integrationSnapshot.ref.path.split("/");
+  if (
+    pathParts.length !== 6 ||
+    pathParts[0] !== "Organisation" ||
+    pathParts[2] !== "WorkSpace" ||
+    pathParts[4] !== "Integrations"
+  ) {
+    return null;
+  }
+
+  const integrationData = integrationSnapshot.data() || {};
+  const platform = cleanString(integrationData.platform).toLowerCase();
+  const provider = cleanString(integrationData.provider).toLowerCase();
+  const connectionStatus = cleanString(
+    integrationData.connectionStatus,
+  ).toLowerCase();
+
+  if (integrationSnapshot.id !== "reddit" && platform !== "reddit") {
+    return null;
+  }
+
+  if (provider && provider !== "zernio") {
+    return null;
+  }
+
+  if (
+    integrationData.connected === false ||
+    ["disconnected", "disabled", "inactive"].includes(connectionStatus)
+  ) {
+    return null;
+  }
+
+  const organisationId = cleanString(pathParts[1]);
+  const workspaceId = cleanString(pathParts[3]);
+  const connectedByUid =
+    cleanString(integrationData.connectedByUid) ||
+    cleanString(integrationData.oauthStartedByUid);
+  const accountId =
+    cleanString(integrationData.zernioAccountId) ||
+    cleanString(integrationData.accountId);
+  const profileId =
+    cleanString(integrationData.zernioProfileId) ||
+    cleanString(integrationData.profileId);
+
+  if (!organisationId || !workspaceId || !accountId) {
+    return null;
+  }
+
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  return {
+    organisationId,
+    workspaceId,
+    connectedByUid,
+    accountId,
+    profileId,
+    organisationRef,
+    workspaceRef,
+    integrationRef: integrationSnapshot.ref,
+    integrationData,
+  };
+}
+
+async function validateWorkspaceAccess({ uid, context }) {
+  const { organisationRef, workspaceRef, connectedByUid } = context;
+  const personRef = workspaceRef.collection("People").doc(uid);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    personSnapshot,
+  ] = await Promise.all([
+    organisationRef.get(),
+    workspaceRef.get(),
+    personRef.get(),
+  ]);
+
+  if (!organisationSnapshot.exists || !workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "Bantico Organisation or WorkSpace was not found.",
+    );
+  }
+
+  const organisationData = organisationSnapshot.data() || {};
+  const workspaceData = workspaceSnapshot.data() || {};
+  const personData = personSnapshot.exists
+    ? personSnapshot.data() || {}
+    : {};
+  const personStatus = cleanString(personData.status).toLowerCase();
+
+  const isOwner =
+    cleanString(organisationData.ownerUid) === uid ||
+    cleanString(workspaceData.ownerUid) === uid;
+
+  const isActiveWorkspacePerson =
+    personSnapshot.exists &&
+    personData.active !== false &&
+    !["disabled", "inactive"].includes(personStatus);
+
+  const isConnectedUser = connectedByUid === uid;
+
+  if (!isOwner && !isActiveWorkspacePerson && !isConnectedUser) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace.",
+    );
+  }
+
+  return context;
+}
+
+async function loadWorkspaceRedditIntegration({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const cleanOrganisationId = cleanString(organisationId);
+  const cleanWorkspaceId = cleanString(workspaceId);
+
+  if (!cleanOrganisationId || !cleanWorkspaceId) {
+    return null;
+  }
+
+  const integrationRef = db
+    .collection("Organisation")
+    .doc(cleanOrganisationId)
+    .collection("WorkSpace")
+    .doc(cleanWorkspaceId)
+    .collection("Integrations")
+    .doc("reddit");
+
+  const integrationSnapshot = await integrationRef.get();
+
+  if (!integrationSnapshot.exists) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration is not connected for this workspace.",
+    );
+  }
+
+  const context =
+    getWorkspaceContextFromIntegrationSnapshot(integrationSnapshot);
+
+  if (!context) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration does not contain a valid Zernio account.",
+    );
+  }
+
+  return validateWorkspaceAccess({ uid, context });
+}
+
+async function findWorkspaceFromConnectedRedditIntegration(uid) {
+  const snapshots = await Promise.allSettled([
+    db
+      .collectionGroup("Integrations")
+      .where("connectedByUid", "==", uid)
+      .limit(20)
+      .get(),
+    db
+      .collectionGroup("Integrations")
+      .where("oauthStartedByUid", "==", uid)
+      .limit(20)
+      .get(),
+  ]);
+
+  const candidates = new Map();
+
+  for (const result of snapshots) {
+    if (result.status !== "fulfilled") continue;
+
+    for (const document of result.value.docs) {
+      candidates.set(document.ref.path, document);
+    }
+  }
+
+  for (const document of candidates.values()) {
+    const context =
+      getWorkspaceContextFromIntegrationSnapshot(document);
+
+    if (!context || context.connectedByUid !== uid) {
+      continue;
+    }
+
+    return validateWorkspaceAccess({ uid, context });
+  }
+
+  return null;
+}
+
+async function findWorkspaceFromPeopleMembership(uid) {
+  const peopleSnapshot = await db
+    .collectionGroup("People")
+    .where("uid", "==", uid)
+    .limit(20)
+    .get();
+
+  for (const personDocument of peopleSnapshot.docs) {
+    const personData = personDocument.data() || {};
+    const status = cleanString(personData.status).toLowerCase();
+
+    if (
+      personData.active === false ||
+      ["disabled", "inactive"].includes(status)
+    ) {
+      continue;
+    }
+
+    const workspaceRef = personDocument.ref.parent.parent;
+    const organisationRef = workspaceRef?.parent.parent;
+
+    if (
+      !workspaceRef ||
+      !organisationRef ||
+      workspaceRef.parent.id !== "WorkSpace" ||
+      organisationRef.parent.id !== "Organisation"
+    ) {
+      continue;
+    }
+
+    const integrationSnapshot = await workspaceRef
+      .collection("Integrations")
+      .doc("reddit")
+      .get();
+
+    const context =
+      getWorkspaceContextFromIntegrationSnapshot(integrationSnapshot);
+
+    if (!context) continue;
+
+    return validateWorkspaceAccess({ uid, context });
+  }
+
+  return null;
+}
+
+async function findWorkspaceFromOrganisationOwnership(uid) {
+  const organisationsSnapshot = await db
+    .collection("Organisation")
+    .where("ownerUid", "==", uid)
+    .limit(10)
+    .get();
+
+  for (const organisationDocument of organisationsSnapshot.docs) {
+    const organisationData = organisationDocument.data() || {};
+    const currentWorkspaceId = cleanString(
+      organisationData.currentWorkspaceId,
+    );
+
+    if (currentWorkspaceId) {
+      const integrationSnapshot = await organisationDocument.ref
+        .collection("WorkSpace")
+        .doc(currentWorkspaceId)
+        .collection("Integrations")
+        .doc("reddit")
+        .get();
+
+      const context =
+        getWorkspaceContextFromIntegrationSnapshot(integrationSnapshot);
+
+      if (context) {
+        return validateWorkspaceAccess({ uid, context });
+      }
+    }
+
+    const workspacesSnapshot = await organisationDocument.ref
+      .collection("WorkSpace")
+      .limit(20)
+      .get();
+
+    for (const workspaceDocument of workspacesSnapshot.docs) {
+      const integrationSnapshot = await workspaceDocument.ref
+        .collection("Integrations")
+        .doc("reddit")
+        .get();
+
+      const context =
+        getWorkspaceContextFromIntegrationSnapshot(integrationSnapshot);
+
+      if (!context) continue;
+
+      return validateWorkspaceAccess({ uid, context });
+    }
+  }
+
+  return null;
+}
+
+async function resolveWorkspaceRedditContext({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const explicitContext = await loadWorkspaceRedditIntegration({
+    uid,
+    organisationId,
+    workspaceId,
+  });
+
+  if (explicitContext) return explicitContext;
+
+  const connectedContext =
+    await findWorkspaceFromConnectedRedditIntegration(uid);
+  if (connectedContext) return connectedContext;
+
+  const membershipContext =
+    await findWorkspaceFromPeopleMembership(uid);
+  if (membershipContext) return membershipContext;
+
+  const ownerContext =
+    await findWorkspaceFromOrganisationOwnership(uid);
+  if (ownerContext) return ownerContext;
+
+  throw new HttpsError(
+    "failed-precondition",
+    "No connected Reddit integration was found in your Bantico Organisation/WorkSpace.",
+  );
+}
+
+
 function normalizeUsername(value) {
   return cleanString(value).replace(/^u\//i, "").trim();
 }
@@ -163,84 +494,85 @@ async function zernioGet(path, apiKey) {
   return payload;
 }
 
-async function getConnectedRedditAccount(uid, apiKey) {
-  const accountIds = new Set();
-  const userRef = db.collection("users").doc(uid);
 
-  // Reuse the same account IDs already saved by the working Zernio chat/comment sync.
-  const [syncSnapshot, chatsSnapshot] = await Promise.all([
-    userRef.collection("integrationSyncs").get(),
-    userRef.collection("redditChats").limit(250).get(),
-  ]);
-
-  for (const document of syncSnapshot.docs) {
-    const data = document.data() || {};
-    if (cleanString(data.provider).toLowerCase() !== "zernio") continue;
-    if (cleanString(data.platform).toLowerCase() !== "reddit") continue;
-
-    const requestedAccountId = cleanString(data.requestedAccountId);
-    if (requestedAccountId) accountIds.add(requestedAccountId);
-
-    if (Array.isArray(data.accountIds)) {
-      data.accountIds
-        .map(cleanString)
-        .filter(Boolean)
-        .forEach((accountId) => accountIds.add(accountId));
-    }
-  }
-
-  for (const document of chatsSnapshot.docs) {
-    const data = document.data() || {};
-    const accountId = cleanString(data.zernioAccountId || data.accountId);
-    if (accountId) accountIds.add(accountId);
-  }
-
-  const storedAccountId = [...accountIds][0];
-  if (storedAccountId) {
-    return {
-      accountId: storedAccountId,
-      username: "",
-      profileUrl: null,
-    };
-  }
-
-  // Fallback only when Firestore has no account ID yet.
-  const payload = await zernioGet(
-    "/accounts?platform=reddit&status=connected&includeOverLimit=true",
-    apiKey,
-  );
-
-  const accounts = Array.isArray(payload?.accounts)
-    ? payload.accounts
-    : Array.isArray(payload?.data?.accounts)
-      ? payload.data.accounts
-      : Array.isArray(payload?.data)
-        ? payload.data
-        : Array.isArray(payload)
-          ? payload
-          : [];
-
-  const account = accounts.find(
-    (item) => cleanString(item?.platform).toLowerCase() === "reddit",
-  );
-
-  const accountId = cleanString(
-    account?._id || account?.id || account?.accountId,
-  );
+async function getConnectedRedditAccount(workspaceContext, apiKey) {
+  const accountId = cleanString(workspaceContext?.accountId);
 
   if (!accountId) {
     throw new HttpsError(
       "failed-precondition",
-      "No Reddit account ID was found in Firestore or returned by Zernio.",
+      "The connected Reddit integration is missing its Zernio account ID.",
     );
+  }
+
+  const integrationData = workspaceContext.integrationData || {};
+  let username = normalizeUsername(
+    integrationData.redditUsername ||
+      integrationData.zernioUsername ||
+      integrationData.accountUsername ||
+      integrationData.username ||
+      integrationData.displayName,
+  );
+  let profileUrl =
+    cleanString(integrationData.profileUrl) ||
+    cleanString(integrationData.redditProfileUrl) ||
+    null;
+
+  if (!username) {
+    try {
+      const payload = await zernioGet(
+        "/accounts?platform=reddit&status=connected&includeOverLimit=true",
+        apiKey,
+      );
+
+      const accounts = Array.isArray(payload?.accounts)
+        ? payload.accounts
+        : Array.isArray(payload?.data?.accounts)
+          ? payload.data.accounts
+          : Array.isArray(payload?.data)
+            ? payload.data
+            : Array.isArray(payload)
+              ? payload
+              : [];
+
+      const account = accounts.find((item) => {
+        const itemId = cleanString(
+          item?._id || item?.id || item?.accountId,
+        );
+        return (
+          itemId === accountId &&
+          cleanString(item?.platform).toLowerCase() === "reddit"
+        );
+      });
+
+      if (account) {
+        username = normalizeUsername(
+          account.username || account.displayName,
+        );
+        profileUrl =
+          cleanString(account.profileUrl) ||
+          profileUrl;
+      }
+    } catch (error) {
+      logger.warn(
+        "Could not load connected Reddit account metadata during profile analysis",
+        {
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          accountId,
+          error: errorMessage(error),
+        },
+      );
+    }
   }
 
   return {
     accountId,
-    username: normalizeUsername(account?.username || account?.displayName),
-    profileUrl: cleanString(account?.profileUrl) || null,
+    username,
+    profileUrl,
   };
 }
+
 
 function extractArray(payload, keys) {
   for (const keyPath of keys) {
@@ -461,11 +793,11 @@ async function mapWithConcurrency(values, concurrency, mapper) {
   return results;
 }
 
-async function loadPeople(uid) {
-  const userRef = db.collection("users").doc(uid);
+
+async function loadPeople(workspaceRef) {
   const [chats, relationships] = await Promise.all([
-    userRef.collection("redditChats").get(),
-    userRef.collection("relationships").get(),
+    workspaceRef.collection("redditChats").get(),
+    workspaceRef.collection("relationships").get(),
   ]);
 
   const people = new Map();
@@ -502,26 +834,34 @@ async function loadPeople(uid) {
     people.set(key, existing);
   }
 
-  chats.docs.forEach((doc) => {
-    const data = doc.data() || {};
+  chats.docs.forEach((document) => {
+    const data = document.data() || {};
     add(
-      data.participantName || data.participantId || data.redditUsername,
+      data.participantUsername ||
+        data.participantName ||
+        data.participantId ||
+        data.redditUsername ||
+        data.username,
       "redditChats",
-      doc,
+      document,
     );
   });
 
-  relationships.docs.forEach((doc) => {
-    const data = doc.data() || {};
+  relationships.docs.forEach((document) => {
+    const data = document.data() || {};
     add(
-      data.redditUsername || data.username || data.personName || data.displayName,
+      data.redditUsername ||
+        data.username ||
+        data.personName ||
+        data.displayName,
       "relationships",
-      doc,
+      document,
     );
   });
 
   return [...people.values()];
 }
+
 
 function readStoredPersonContext(data) {
   const contexts = [];
@@ -742,56 +1082,146 @@ async function loadConversationEvidence({ person, connectedUsername }) {
   };
 }
 
-async function loadStoredZernioCommentsByAuthor(uid) {
-  const userRef = db.collection("users").doc(uid);
-  const postSnapshot = await userRef.collection("redditCommentPosts").get();
+
+async function loadStoredZernioCommentsByAuthor(workspaceRef) {
   const commentsByAuthor = new Map();
+  const collectionNames = [
+    "redditInboxCommentPosts",
+    "redditCommentPosts",
+  ];
+
+  const collectionResults = await Promise.allSettled(
+    collectionNames.map((collectionName) =>
+      workspaceRef.collection(collectionName).get(),
+    ),
+  );
+
+  const postDocuments = [];
+
+  collectionResults.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      for (const document of result.value.docs) {
+        postDocuments.push({
+          document,
+          collectionName: collectionNames[index],
+        });
+      }
+      return;
+    }
+
+    logger.warn(
+      "Stored Reddit comment collection could not be loaded for profile analysis",
+      {
+        workspacePath: workspaceRef.path,
+        collectionName: collectionNames[index],
+        error: errorMessage(result.reason),
+      },
+    );
+  });
 
   await mapWithConcurrency(
-    postSnapshot.docs,
+    postDocuments,
     STORED_COMMENT_POST_CONCURRENCY,
-    async (postDoc) => {
-      const commentsSnapshot = await postDoc.ref.collection("comments").get();
-      for (const commentDoc of commentsSnapshot.docs) {
-        const data = commentDoc.data() || {};
-        const author = normalizeUsername(
-          typeof data.author === "object"
-            ? data.author?.name ||
-                data.author?.username ||
-                data.author?.displayName
-            : data.author ||
-                data.username ||
-                data.userName ||
-                data.name,
-        );
-        const body = readMessageText(data);
-        if (!author || !body) continue;
+    async ({ document: postDoc, collectionName }) => {
+      try {
+        const commentsSnapshot = await postDoc.ref
+          .collection("comments")
+          .get();
 
-        const key = author.toLowerCase();
-        const list = commentsByAuthor.get(key) || [];
-        list.push({
-          id: cleanString(data.id || data.commentId || data.zernioCommentId) || commentDoc.id,
-          author,
-          body,
-          subreddit: cleanString(data.subreddit),
-          permalink: cleanString(data.permalink || data.url),
-          createdUtc:
-            Number(data.createdUtc || data.created_utc || data.createdAt || data.timestamp) ||
-            null,
-          provider: "zernio_firestore_sync",
-        });
-        commentsByAuthor.set(key, list);
+        for (const commentDoc of commentsSnapshot.docs) {
+          const data = commentDoc.data() || {};
+          const author = normalizeUsername(
+            typeof data.author === "object"
+              ? data.author?.name ||
+                  data.author?.username ||
+                  data.author?.displayName
+              : data.author ||
+                  data.username ||
+                  data.userName ||
+                  data.name,
+          );
+          const body = readMessageText(data);
+          if (!author || !body) continue;
+
+          const key = author.toLowerCase();
+          const list = commentsByAuthor.get(key) || [];
+
+          list.push({
+            id:
+              cleanString(
+                data.id ||
+                  data.commentId ||
+                  data.zernioCommentId,
+              ) || commentDoc.id,
+            author,
+            body,
+            subreddit: cleanString(data.subreddit),
+            permalink: cleanString(data.permalink || data.url),
+            createdUtc:
+              Number(
+                data.createdUtc ||
+                  data.created_utc ||
+                  data.createdAt ||
+                  data.timestamp,
+              ) || null,
+            provider: `zernio_firestore_${collectionName}`,
+          });
+
+          commentsByAuthor.set(key, list);
+        }
+      } catch (error) {
+        logger.warn(
+          "Stored Reddit comment post could not be read for profile analysis",
+          {
+            workspacePath: workspaceRef.path,
+            collectionName,
+            postDocumentId: postDoc.id,
+            error: errorMessage(error),
+          },
+        );
       }
     },
   );
 
   for (const [key, comments] of commentsByAuthor) {
-    comments.sort((a, b) => Number(b.createdUtc || 0) - Number(a.createdUtc || 0));
-    commentsByAuthor.set(key, comments.slice(0, 25));
+    const deduplicated = new Map();
+
+    for (const comment of comments) {
+      const dedupeKey =
+        cleanString(comment.id) ||
+        crypto
+          .createHash("sha1")
+          .update(
+            `${comment.author}:${cleanString(comment.body)}`,
+          )
+          .digest("hex");
+
+      const current = deduplicated.get(dedupeKey);
+
+      if (
+        !current ||
+        Number(comment.createdUtc || 0) >
+          Number(current.createdUtc || 0)
+      ) {
+        deduplicated.set(dedupeKey, comment);
+      }
+    }
+
+    commentsByAuthor.set(
+      key,
+      [...deduplicated.values()]
+        .sort(
+          (a, b) =>
+            Number(b.createdUtc || 0) -
+            Number(a.createdUtc || 0),
+        )
+        .slice(0, 25),
+    );
   }
 
   return commentsByAuthor;
 }
+
 
 function buildProfileMetadata(username, posts) {
   const post = posts.find((item) => item.authorProfile || item.authorAvatarUrl);
@@ -1205,7 +1635,9 @@ async function generateConversationTopicTags({
 }
 
 async function saveProfileResult({
-  uid,
+  workspaceRef,
+  organisationId,
+  workspaceId,
   username,
   profile,
   posts,
@@ -1215,9 +1647,7 @@ async function saveProfileResult({
   status,
   error,
 }) {
-  const ref = db
-    .collection("users")
-    .doc(uid)
+  const ref = workspaceRef
     .collection("redditProfiles")
     .doc(profileDocumentId(username));
 
@@ -1232,6 +1662,8 @@ async function saveProfileResult({
   const profilePatch = {
     platform: "reddit",
     provider: "zernio",
+    organisationId,
+    workspaceId,
     username,
     profile,
     recentPosts:
@@ -1526,6 +1958,28 @@ const analyzeAllRedditPeopleProfiles = onCall(
       throw new HttpsError("failed-precondition", "OPENAI_API_KEY is missing.");
     }
 
+    const requestedOrganisationId = cleanString(
+      request.data?.organisationId ||
+        request.data?.organizationId,
+    );
+    const requestedWorkspaceId = cleanString(
+      request.data?.workspaceId ||
+        request.data?.workSpaceId,
+    );
+
+    const workspaceContext =
+      await resolveWorkspaceRedditContext({
+        uid,
+        organisationId: requestedOrganisationId,
+        workspaceId: requestedWorkspaceId,
+      });
+
+    const {
+      organisationId,
+      workspaceId,
+      workspaceRef,
+    } = workspaceContext;
+
     const requestedLimit = Number(request.data?.limit);
     const limit = Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(MAX_PEOPLE, Math.floor(requestedLimit)))
@@ -1535,9 +1989,7 @@ const analyzeAllRedditPeopleProfiles = onCall(
     // only that person; omitting it preserves the existing analyze-all behavior.
     const requestedUsername = normalizeUsername(request.data?.username);
 
-    const syncRef = db
-      .collection("users")
-      .doc(uid)
+    const syncRef = workspaceRef
       .collection("integrationSyncs")
       .doc("redditProfileAnalysis");
 
@@ -1546,6 +1998,8 @@ const analyzeAllRedditPeopleProfiles = onCall(
         status: "running",
         provider: "zernio",
         platform: "reddit",
+        organisationId,
+        workspaceId,
         mode: requestedUsername ? "single_person" : "all_people",
         requestedUsername: requestedUsername || null,
         startedAt: FieldValue.serverTimestamp(),
@@ -1559,8 +2013,8 @@ const analyzeAllRedditPeopleProfiles = onCall(
       { merge: true },
     );
 
-    const account = await getConnectedRedditAccount(uid, zernioApiKey);
-    const allPeople = await loadPeople(uid);
+    const account = await getConnectedRedditAccount(workspaceContext, zernioApiKey);
+    const allPeople = await loadPeople(workspaceRef);
     const requestedPerson = requestedUsername
       ? allPeople.find(
           (person) =>
@@ -1580,7 +2034,7 @@ const analyzeAllRedditPeopleProfiles = onCall(
       : allPeople.slice(0, limit);
 
     const storedCommentsByAuthor =
-      await loadStoredZernioCommentsByAuthor(uid);
+      await loadStoredZernioCommentsByAuthor(workspaceRef);
 
     let processedCount = 0;
     let analyzedCount = 0;
@@ -1662,7 +2116,9 @@ const analyzeAllRedditPeopleProfiles = onCall(
 
           if (evidence.length === 0) {
             await saveProfileResult({
-              uid,
+              workspaceRef,
+              organisationId,
+              workspaceId,
               username,
               profile,
               posts,
@@ -1739,7 +2195,9 @@ const analyzeAllRedditPeopleProfiles = onCall(
           const status = analysis.summary ? "analyzed" : "no_public_evidence";
 
           await saveProfileResult({
-            uid,
+            workspaceRef,
+            organisationId,
+            workspaceId,
             username,
             profile,
             posts,
@@ -1796,7 +2254,9 @@ const analyzeAllRedditPeopleProfiles = onCall(
           failures.push({ username, error: message });
 
           await saveProfileResult({
-            uid,
+            workspaceRef,
+            organisationId,
+            workspaceId,
             username,
             profile: {
               username,
@@ -1837,6 +2297,8 @@ const analyzeAllRedditPeopleProfiles = onCall(
           if (processedCount % 5 === 0 || processedCount === people.length) {
             await syncRef.set(
               {
+                organisationId,
+                workspaceId,
                 accountId: account.accountId,
                 processedCount,
                 analyzedCount,
@@ -1855,6 +2317,8 @@ const analyzeAllRedditPeopleProfiles = onCall(
     await syncRef.set(
       {
         status: failedCount > 0 ? "completed_with_errors" : "completed",
+        organisationId,
+        workspaceId,
         accountId: account.accountId,
         connectedRedditUsername: account.username || null,
         totalPeopleFound: people.length,
@@ -1871,6 +2335,8 @@ const analyzeAllRedditPeopleProfiles = onCall(
 
     return {
       success: true,
+      organisationId,
+      workspaceId,
       mode: requestedUsername ? "single_person" : "all_people",
       requestedUsername: requestedUsername || null,
       totalPeopleFound: people.length,

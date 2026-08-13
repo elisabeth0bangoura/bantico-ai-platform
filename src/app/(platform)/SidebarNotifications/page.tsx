@@ -13,23 +13,27 @@ import {
 } from "lucide-react";
 import {
   collection,
+  collectionGroup,
   doc,
+  getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
   query as firestoreQuery,
   serverTimestamp,
   updateDoc,
-  writeBatch,
+  where,
   type DocumentData,
 } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
+import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
 
 
-const NOTIFICATION_REFRESH_INTERVAL_MS = 5 * 60_000;
-const NOTIFICATION_REFRESH_THROTTLE_MS = 60_000;
+const NOTIFICATION_REFRESH_INTERVAL_MS = 60_000; // refresh every 1 minute
+const NOTIFICATION_REFRESH_THROTTLE_MS = 55_000; // prevents duplicate refreshes inside the same minute
 
 const FALLBACK_REDDIT_AVATAR_DATA_URI =
   "data:image/svg+xml;charset=UTF-8," +
@@ -44,6 +48,11 @@ const FALLBACK_REDDIT_AVATAR_DATA_URI =
       <circle cx="41" cy="10" r="3" fill="#7C94D8"/>
     </svg>`,
   );
+
+type RefreshRedditNotificationsRequest = {
+  organisationId: string;
+  workspaceId: string;
+};
 
 type RefreshRedditNotificationsResponse = {
   success: boolean;
@@ -94,6 +103,7 @@ type NotificationDoc = {
   snoovatarImg?: string;
   unread?: boolean;
   read?: boolean;
+  readAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 };
@@ -104,6 +114,253 @@ type SidebarNotificationsProps = {
   userId?: string | null;
   onTriggerClick?: () => void;
 };
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(ORGANISATION_ID_KEY, ids.organisationId);
+    window.sessionStorage.setItem(WORKSPACE_ID_KEY, ids.workspaceId);
+    window.localStorage.setItem("banticoOrganisationId", ids.organisationId);
+    window.localStorage.setItem("organisationId", ids.organisationId);
+    window.localStorage.setItem("bantico:selectedWorkspaceId", ids.workspaceId);
+    window.localStorage.setItem("workspaceId", ids.workspaceId);
+  } catch {
+    // Browser storage must never block notifications.
+  }
+}
+
+function readStoredWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId || cleanStoredId(draft.organisationId);
+        workspaceId = workspaceId || cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable or malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  if (typeof window !== "undefined") {
+    const routeParams = new URLSearchParams(window.location.search);
+    const organisationId =
+      routeParams.get("organisationId")?.trim() ||
+      routeParams.get("organizationId")?.trim() ||
+      "";
+    const workspaceId =
+      routeParams.get("workspaceId")?.trim() ||
+      routeParams.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+  }
+
+  const stored = readStoredWorkspaceIds();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) {
+      return stored;
+    }
+  }
+
+  const organisations = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+    const currentWorkspaceId = cleanStoredId(
+      organisationData.currentWorkspaceId,
+    );
+
+    for (const workspaceId of Array.from(
+      new Set([selectedWorkspaceHint, currentWorkspaceId].filter(Boolean)),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(db, "Organisation", organisationId, "WorkSpace"),
+        limit(10),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people = await getDocs(
+    firestoreQuery(
+      collectionGroup(db, "People"),
+      where("uid", "==", uid),
+      limit(10),
+    ),
+  );
+
+  for (const personDocument of people.docs) {
+    const data = personDocument.data() as Record<string, unknown>;
+    const status = cleanStoredId(data.status).toLowerCase();
+
+    if (status === "disabled" || status === "inactive") continue;
+
+    const workspaceDocument = personDocument.ref.parent.parent;
+    const organisationDocument = workspaceDocument?.parent.parent;
+
+    if (
+      workspaceDocument &&
+      organisationDocument &&
+      workspaceDocument.parent.id === "WorkSpace" &&
+      organisationDocument.parent.id === "Organisation"
+    ) {
+      const ids = {
+        organisationId: organisationDocument.id,
+        workspaceId: workspaceDocument.id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+
+    const organisationId =
+      cleanStoredId(data.organisationId) ||
+      cleanStoredId(data.organizationId);
+    const workspaceId =
+      cleanStoredId(data.workspaceId) || cleanStoredId(data.workSpaceId);
+
+    if (organisationId && workspaceId) {
+      const ids = { organisationId, workspaceId };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function getWorkspaceDocumentRef(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+  );
+}
 
 type RedditAvatarLookup = Record<string, string>;
 
@@ -476,7 +733,22 @@ function getTimestampMilliseconds(value: unknown) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function isNotificationUnread(notification: NotificationDoc) {
+function isNotificationUnread(
+  notification: NotificationDoc,
+  notificationsReadThroughAtMs = 0,
+) {
+  const notificationCreatedAtMs =
+    getTimestampMilliseconds(notification.createdAt) ||
+    getTimestampMilliseconds(notification.updatedAt);
+
+  if (
+    notificationsReadThroughAtMs > 0 &&
+    notificationCreatedAtMs > 0 &&
+    notificationCreatedAtMs <= notificationsReadThroughAtMs
+  ) {
+    return false;
+  }
+
   if (typeof notification.unread === "boolean") {
     return notification.unread;
   }
@@ -634,6 +906,7 @@ function NotificationsPopover({
   notifications,
   avatarLookup,
   loading,
+  notificationsReadThroughAtMs,
   onOpenNotification,
   onMarkAllAsRead,
 }: {
@@ -643,6 +916,7 @@ function NotificationsPopover({
   notifications: NotificationDoc[];
   avatarLookup: RedditAvatarLookup;
   loading: boolean;
+  notificationsReadThroughAtMs: number;
   onOpenNotification: (
     notification: NotificationDoc,
     avatarUrl: string,
@@ -651,7 +925,12 @@ function NotificationsPopover({
 }) {
   if (!open) return null;
 
-  const unreadCount = notifications.filter(isNotificationUnread).length;
+  const unreadCount = notifications.filter((notification) =>
+    isNotificationUnread(
+      notification,
+      notificationsReadThroughAtMs,
+    ),
+  ).length;
 
   return (
     <div
@@ -715,7 +994,10 @@ function NotificationsPopover({
               const NotificationIcon = avatarUrl
                 ? null
                 : getNotificationIcon(notification);
-              const unread = isNotificationUnread(notification);
+              const unread = isNotificationUnread(
+                notification,
+                notificationsReadThroughAtMs,
+              );
               const title = getNotificationTitle(notification);
               const preview = getNotificationPreview(notification);
 
@@ -846,11 +1128,21 @@ export default function SidebarNotifications({
   const [notificationsTop, setNotificationsTop] = useState(76);
   const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
   const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const [
+    notificationsReadThroughAtMs,
+    setNotificationsReadThroughAtMs,
+  ] = useState(0);
   const [redditAvatarLookup, setRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [redditAvatarsLoading, setRedditAvatarsLoading] = useState(true);
+  const [authUserId, setAuthUserId] = useState<string | null>(
+    () => auth.currentUser?.uid ?? null,
+  );
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
 
   const combinedRedditAvatarLookup = useMemo(
     () => ({ ...redditAvatarLookup, ...remoteRedditAvatarLookup }),
@@ -858,11 +1150,76 @@ export default function SidebarNotifications({
   );
 
   const cleanUserId = cleanId(userId);
+  const activeUserId = cleanId(authUserId) || cleanUserId;
+
+  const workspaceRef = useMemo(() => {
+    if (!workspaceContext) return null;
+
+    return getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+  }, [workspaceContext]);
+
+  const personRef = useMemo(() => {
+    if (!workspaceRef || !activeUserId) return null;
+    return doc(workspaceRef, "People", activeUserId);
+  }, [workspaceRef, activeUserId]);
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, (user) => {
+      setAuthUserId(user?.uid ?? null);
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const currentUser = auth.currentUser;
+
+    if (!activeUserId || !currentUser || currentUser.uid !== activeUserId) {
+      setWorkspaceContext(null);
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setWorkspaceLoading(true);
+
+    void resolveBanticoWorkspaceContext(currentUser)
+      .then((context) => {
+        if (cancelled) return;
+        setWorkspaceContext(context);
+      })
+      .catch((error) => {
+        console.error(
+          "Failed to resolve Organisation WorkSpace for notifications:",
+          error,
+        );
+
+        if (!cancelled) {
+          setWorkspaceContext(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorkspaceLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUserId]);
 
   const refreshRedditNotifications = useCallback(async (force = false) => {
     const user = auth.currentUser;
 
-    if (!user || notificationRefreshInFlightRef.current) return;
+    if (
+      !user ||
+      !workspaceContext ||
+      notificationRefreshInFlightRef.current
+    ) {
+      return;
+    }
 
     const now = Date.now();
 
@@ -879,7 +1236,7 @@ export default function SidebarNotifications({
     try {
       const functions = getFunctions(auth.app, "europe-west1");
       const refreshNotifications = httpsCallable<
-        Record<string, never>,
+        RefreshRedditNotificationsRequest,
         RefreshRedditNotificationsResponse
       >(
         functions,
@@ -887,17 +1244,28 @@ export default function SidebarNotifications({
         { timeout: 180_000 },
       );
 
-      await refreshNotifications({});
+      const result = await refreshNotifications({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      });
       lastNotificationRefreshAtRef.current = Date.now();
+
+      console.log("[SidebarNotifications] Reddit notification refresh:", {
+        uid: user.uid,
+        success: result.data?.success,
+        accountsProcessed: result.data?.accountsProcessed,
+        notificationsCreated: result.data?.notificationsCreated,
+        summaries: result.data?.summaries,
+      });
     } catch (error) {
       console.error("Failed to refresh Reddit notifications:", error);
     } finally {
       notificationRefreshInFlightRef.current = false;
     }
-  }, []);
+  }, [workspaceContext]);
 
   useEffect(() => {
-    if (!cleanUserId) return;
+    if (!activeUserId || !workspaceContext) return;
 
     void refreshRedditNotifications(true);
 
@@ -923,12 +1291,46 @@ export default function SidebarNotifications({
       document.removeEventListener("visibilitychange", refreshWhenVisible);
       window.removeEventListener("focus", refreshWhenFocused);
     };
-  }, [cleanUserId, refreshRedditNotifications]);
+  }, [activeUserId, workspaceContext, refreshRedditNotifications]);
 
   useEffect(() => {
-    if (!cleanUserId) {
-      setNotifications([]);
-      setNotificationsLoading(false);
+    setNotificationsReadThroughAtMs(0);
+
+    if (!personRef) return;
+
+    const unsubscribe = onSnapshot(
+      personRef,
+      (snapshot) => {
+        const data = snapshot.exists()
+          ? (snapshot.data() as DocumentData)
+          : {};
+
+        const readThroughAtMs =
+          getTimestampMilliseconds(data.notificationsReadAt) ||
+          getTimestampMilliseconds(data.notificationsReadThroughAt) ||
+          0;
+
+        setNotificationsReadThroughAtMs((current) =>
+          Math.max(current, readThroughAtMs),
+        );
+      },
+      (error) => {
+        console.error(
+          "Failed to load notification read state:",
+          error,
+        );
+      },
+    );
+
+    return () => unsubscribe();
+  }, [personRef]);
+
+  useEffect(() => {
+    if (!personRef) {
+      if (!workspaceLoading) {
+        setNotifications([]);
+        setNotificationsLoading(false);
+      }
       return;
     }
 
@@ -936,7 +1338,7 @@ export default function SidebarNotifications({
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(db, "users", cleanUserId, "notifications"),
+        collection(personRef, "notifications"),
         orderBy("createdAt", "desc"),
         limit(100),
       ),
@@ -960,6 +1362,15 @@ export default function SidebarNotifications({
             return secondTimestamp - firstTimestamp;
           });
 
+        console.log("[SidebarNotifications] Firestore notification snapshot:", {
+          uid: activeUserId,
+          count: nextNotifications.length,
+          newestId: nextNotifications[0]?.id ?? null,
+          newestType: nextNotifications[0]
+            ? getNotificationKind(nextNotifications[0])
+            : null,
+        });
+
         setNotifications(nextNotifications);
         setNotificationsLoading(false);
       },
@@ -971,10 +1382,10 @@ export default function SidebarNotifications({
     );
 
     return () => unsubscribe();
-  }, [cleanUserId]);
+  }, [personRef, workspaceLoading, activeUserId]);
 
   useEffect(() => {
-    if (!cleanUserId) {
+    if (!workspaceRef) {
       setRedditAvatarLookup({});
       setRemoteRedditAvatarLookup({});
       setRedditAvatarsLoading(false);
@@ -1007,7 +1418,7 @@ export default function SidebarNotifications({
 
     const unsubscribeChats = onSnapshot(
       firestoreQuery(
-        collection(db, "users", cleanUserId, "redditChats"),
+        collection(workspaceRef, "redditChats"),
         limit(500),
       ),
       (snapshot) => {
@@ -1028,7 +1439,7 @@ export default function SidebarNotifications({
 
     const unsubscribeProfiles = onSnapshot(
       firestoreQuery(
-        collection(db, "users", cleanUserId, "redditProfiles"),
+        collection(workspaceRef, "redditProfiles"),
         limit(500),
       ),
       (snapshot) => {
@@ -1049,7 +1460,7 @@ export default function SidebarNotifications({
 
     const unsubscribeInboxComments = onSnapshot(
       firestoreQuery(
-        collection(db, "users", cleanUserId, "redditInboxComments"),
+        collection(workspaceRef, "redditInboxComments"),
         limit(500),
       ),
       (snapshot) => {
@@ -1073,7 +1484,7 @@ export default function SidebarNotifications({
       unsubscribeProfiles();
       unsubscribeInboxComments();
     };
-  }, [cleanUserId]);
+  }, [workspaceRef]);
 
   useEffect(() => {
     const usernames = Array.from(
@@ -1097,7 +1508,11 @@ export default function SidebarNotifications({
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ usernames: usernames.slice(0, 50) }),
+      body: JSON.stringify({
+        usernames: usernames.slice(0, 50),
+        organisationId: workspaceContext?.organisationId || "",
+        workspaceId: workspaceContext?.workspaceId || "",
+      }),
       signal: controller.signal,
     })
       .then(async (response) => {
@@ -1134,7 +1549,12 @@ export default function SidebarNotifications({
       });
 
     return () => controller.abort();
-  }, [notifications, redditAvatarLookup, remoteRedditAvatarLookup]);
+  }, [
+    notifications,
+    redditAvatarLookup,
+    remoteRedditAvatarLookup,
+    workspaceContext,
+  ]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -1167,7 +1587,11 @@ export default function SidebarNotifications({
   }, []);
 
   const unreadNotificationCount = notifications.filter(
-    isNotificationUnread,
+    (notification) =>
+      isNotificationUnread(
+        notification,
+        notificationsReadThroughAtMs,
+      ),
   ).length;
 
   function toggleNotifications() {
@@ -1197,7 +1621,10 @@ export default function SidebarNotifications({
     notification: NotificationDoc,
     avatarUrl: string,
   ) {
-    const wasUnread = isNotificationUnread(notification);
+    const wasUnread = isNotificationUnread(
+      notification,
+      notificationsReadThroughAtMs,
+    );
 
     if (wasUnread) {
       setNotifications((current) =>
@@ -1208,10 +1635,10 @@ export default function SidebarNotifications({
         ),
       );
 
-      if (cleanUserId) {
+      if (personRef) {
         try {
           await updateDoc(
-            doc(db, "users", cleanUserId, "notifications", notification.id),
+            doc(personRef, "notifications", notification.id),
             {
               unread: false,
               read: true,
@@ -1230,12 +1657,23 @@ export default function SidebarNotifications({
   }
 
   async function markAllNotificationsAsRead() {
-    const unreadNotifications = notifications.filter(isNotificationUnread);
+    if (!personRef) return;
 
-    if (!cleanUserId || unreadNotifications.length === 0) return;
+    const markedReadAtMs = Date.now();
+    const unreadNotifications = notifications.filter(
+      (notification) =>
+        isNotificationUnread(
+          notification,
+          notificationsReadThroughAtMs,
+        ),
+    );
 
-    const previousNotifications = notifications;
+    if (unreadNotifications.length === 0) return;
 
+    // Update the UI immediately.
+    setNotificationsReadThroughAtMs((current) =>
+      Math.max(current, markedReadAtMs),
+    );
     setNotifications((current) =>
       current.map((notification) => ({
         ...notification,
@@ -1244,25 +1682,50 @@ export default function SidebarNotifications({
       })),
     );
 
-    try {
-      const batch = writeBatch(db);
+    const readPayload = {
+      unread: false,
+      read: true,
+      readAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
 
-      unreadNotifications.forEach((notification) => {
-        batch.update(
-          doc(db, "users", cleanUserId, "notifications", notification.id),
-          {
-            unread: false,
-            read: true,
-            readAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-        );
-      });
+    // Persist both:
+    // 1. a user-level "everything before this point is read" marker
+    // 2. each visible notification's own read state
+    //
+    // Promise.allSettled is intentional: one stale/deleted notification must
+    // never make the entire "Mark all as read" operation fail.
+    const results = await Promise.allSettled([
+      updateDoc(personRef, {
+        notificationsReadAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      ...unreadNotifications.map((notification) =>
+        updateDoc(
+          doc(personRef, "notifications", notification.id),
+          readPayload,
+        ),
+      ),
+    ]);
 
-      await batch.commit();
-    } catch (error) {
-      console.error("Failed to mark notifications as read:", error);
-      setNotifications(previousNotifications);
+    const failedWrites = results.filter(
+      (result) => result.status === "rejected",
+    );
+
+    if (failedWrites.length > 0) {
+      console.warn(
+        `Mark all as read completed with ${failedWrites.length} failed write(s).`,
+        failedWrites,
+      );
+    }
+
+    // If absolutely every Firestore write failed, allow the live snapshot to
+    // become authoritative again rather than pretending the change persisted.
+    if (failedWrites.length === results.length) {
+      setNotificationsReadThroughAtMs(0);
+      console.error(
+        "Failed to persist Mark all as read. Check Firestore rules for the People document and notification documents.",
+      );
     }
   }
 
@@ -1315,7 +1778,10 @@ export default function SidebarNotifications({
         top={notificationsTop}
         notifications={notifications}
         avatarLookup={combinedRedditAvatarLookup}
-        loading={notificationsLoading || redditAvatarsLoading}
+        loading={
+          workspaceLoading || notificationsLoading || redditAvatarsLoading
+        }
+        notificationsReadThroughAtMs={notificationsReadThroughAtMs}
         onOpenNotification={(notification, avatarUrl) =>
           void openNotification(notification, avatarUrl)
         }

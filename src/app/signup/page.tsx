@@ -1,6 +1,6 @@
 "use client";
 
-import {
+import React, {
   useEffect,
   useMemo,
   useRef,
@@ -15,114 +15,169 @@ import {
   signInWithCustomToken,
   signInWithPopup,
 } from "firebase/auth";
-import axios from "axios";
 
 import { app } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  setMixpanelPeople,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
-const REQUEST_EMAIL_CODE_URL = process.env.NEXT_PUBLIC_REQUEST_EMAIL_CODE_URL;
-const GET_AUTH_TOKEN_URL = process.env.NEXT_PUBLIC_GET_AUTH_TOKEN_URL;
+const REQUEST_EMAIL_CODE_URL =
+  process.env.NEXT_PUBLIC_REQUEST_EMAIL_CODE_URL ||
+  "https://requestemailcode-d75swaux4a-ey.a.run.app";
 
-type Showcase = {
-  title: string;
-  description: string;
-};
+const GET_AUTH_TOKEN_URL =
+  process.env.NEXT_PUBLIC_GET_AUTH_TOKEN_URL ||
+  "https://getauthtoken-d75swaux4a-ey.a.run.app";
 
-const SHOWCASES: Showcase[] = [
+const SHOWCASES = [
   {
-    title: "Find businesses that need your services",
+    title:
+      "Find businesses that need your services",
     description:
       "Search by location and industry. Bantico finds companies with outdated websites, poor SEO, and clear opportunities to improve.",
   },
   {
-    title: "See exactly why they are a good prospect",
+    title:
+      "See exactly why they are a good prospect",
     description:
       "Each opportunity includes website and SEO evidence you can use to explain the problem and show how your service can help.",
   },
   {
-    title: "Turn opportunities into new clients",
+    title:
+      "Turn opportunities into new clients",
     description:
       "Bantico personalizes and sends the outreach for you, then notifies you when a business wants to learn more.",
   },
 ];
 
-function isValidEmail(value: string) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+function BanticoWordmark() {
+  return (
+    <button
+      type="button"
+      aria-label="Bantico home"
+      className="inline-flex items-center gap-2.5"
+    >
+      <img
+        src="/Bantico_logo.svg"
+        alt=""
+        className="h-7 w-7 object-contain"
+        draggable={false}
+      />
+
+    </button>
+  );
 }
 
-function getRequestEmailCodeUrl(): string {
-  if (!REQUEST_EMAIL_CODE_URL) {
-    throw new Error(
-      "Missing public env var: NEXT_PUBLIC_REQUEST_EMAIL_CODE_URL",
-    );
-  }
+function ShowcasePanel() {
+  const [active, setActive] =
+    useState(0);
 
-  return REQUEST_EMAIL_CODE_URL;
-}
+  const [paused, setPaused] =
+    useState(false);
 
-function getAuthTokenUrl(): string {
-  if (!GET_AUTH_TOKEN_URL) {
-    throw new Error("Missing public env var: NEXT_PUBLIC_GET_AUTH_TOKEN_URL");
-  }
+  useEffect(() => {
+    window.sessionStorage.removeItem("bantico_signup_progress");
+    if (paused) return;
 
-  return GET_AUTH_TOKEN_URL;
-}
+    const interval =
+      window.setInterval(() => {
+        setActive(
+          (current) =>
+            (current + 1) %
+            SHOWCASES.length,
+        );
+      }, 7000);
 
-function getAxiosError(error: unknown): string {
-  if (axios.isAxiosError(error)) {
-    const data = error.response?.data as
-      | { error?: string; message?: string }
-      | undefined;
+    return () =>
+      window.clearInterval(
+        interval,
+      );
+  }, [paused]);
 
-    return (
-      data?.error ||
-      data?.message ||
-      error.message ||
-      "Something went wrong."
-    );
-  }
+  return (
+    <aside className="hidden h-screen shrink-0 items-center justify-end p-8 lg:flex">
+      <div
+        className="relative h-full w-[450px] overflow-hidden rounded-xl bg-black"
+        onMouseEnter={() =>
+          setPaused(true)
+        }
+        onMouseLeave={() =>
+          setPaused(false)
+        }
+      >
+        <video
+          className="absolute inset-0 h-full w-full object-cover"
+          autoPlay
+          muted
+          loop
+          playsInline
+          preload="auto"
+          aria-hidden="true"
+        >
+          <source
+            src="/vecteezy_abstract-ethereal-liquid-fluid-gradient-soft-waves_80847932 (1).mp4"
+            type="video/mp4"
+          />
+        </video>
 
-  if (error instanceof Error) {
-    return error.message;
-  }
+        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/15 to-transparent" />
 
-  return "Something went wrong.";
-}
+        <div className="absolute inset-x-0 top-8 z-10 flex justify-center">
+          <span className="text-[7px] font-semibold tracking-[0.42em] text-white/85">
+            CLIENT ACQUISITION
+          </span>
+        </div>
 
-function getFirebaseError(error: unknown): string {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof (error as { code?: unknown }).code === "string"
-  ) {
-    const code = (error as { code: string }).code;
+        <div className="absolute bottom-12 left-8 right-8 z-10 text-white">
+          <div
+            key={
+              SHOWCASES[active]
+                .title
+            }
+            className="animate-[signupSlideText_500ms_ease-out]"
+          >
+            <h2 className="text-[18px] font-semibold leading-6 tracking-[-0.015em]">
+              {
+                SHOWCASES[active]
+                  .title
+              }
+            </h2>
 
-    if (code === "auth/popup-closed-by-user") {
-      return "The sign-in popup was closed before finishing.";
-    }
+            <p className="mt-2 max-w-[350px] text-[13px] leading-[1.45] text-white/80">
+              {
+                SHOWCASES[active]
+                  .description
+              }
+            </p>
+          </div>
+        </div>
 
-    if (code === "auth/account-exists-with-different-credential") {
-      return "An account already exists with a different sign-in method.";
-    }
-
-    if (code === "auth/cancelled-popup-request") {
-      return "Another sign-in popup is already open.";
-    }
-
-    if (code === "auth/popup-blocked") {
-      return "Your browser blocked the popup. Please allow popups and try again.";
-    }
-
-    if (code === "auth/operation-not-allowed") {
-      return "This sign-in provider is not enabled in Firebase yet.";
-    }
-  }
-
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Something went wrong.";
+        <div className="absolute bottom-4 left-0 right-0 z-10 flex justify-center gap-2">
+          {SHOWCASES.map(
+            (item, index) => (
+              <button
+                key={item.title}
+                type="button"
+                aria-label={`Show slide ${
+                  index + 1
+                }`}
+                onClick={() =>
+                  setActive(index)
+                }
+                className={`h-2 rounded-full transition-all duration-300 ${
+                  index === active
+                    ? "w-9 bg-white"
+                    : "w-3 bg-neutral-400 hover:bg-neutral-300"
+                }`}
+              />
+            ),
+          )}
+        </div>
+      </div>
+    </aside>
+  );
 }
 
 function GoogleIcon() {
@@ -154,213 +209,461 @@ function GoogleIcon() {
   );
 }
 
-function BanticoWordmark() {
-  return (
-    <button
-      type="button"
-      aria-label="Bantico home"
-      className="inline-flex items-center gap-2.5"
-    >
-      <img
-        src="/Bantico_logo.svg"
-        alt=""
-        className="h-7 w-7 object-contain"
-        draggable={false}
-      />
-      <span className="text-[19px] font-bold tracking-[-0.035em] text-[#2f3437]">
-        Bantico
-      </span>
-    </button>
+function isValidEmail(
+  value: string,
+) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+    value.trim(),
   );
 }
 
-function ShowcasePanel() {
-  const [active, setActive] = useState(0);
-  const [paused, setPaused] = useState(false);
+type JsonObject =
+  Record<string, unknown>;
 
-  useEffect(() => {
-    if (paused) return;
+async function postJson<T extends JsonObject>(
+  url: string,
+  body: JsonObject,
+): Promise<T> {
+  const response =
+    await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type":
+          "application/json",
+      },
+      body: JSON.stringify(body),
+    });
 
-    const interval = window.setInterval(() => {
-      setActive((current) => (current + 1) % SHOWCASES.length);
-    }, 7000);
+  let data:
+    | JsonObject
+    | null = null;
 
-    return () => window.clearInterval(interval);
-  }, [paused]);
+  try {
+    data =
+      (await response.json()) as
+        JsonObject;
+  } catch {
+    data = null;
+  }
 
-  return (
-    <aside className="hidden min-h-0 shrink-0 items-stretch justify-end p-8 pl-0 lg:flex">
-      <div
-        className="relative h-full w-[450px] overflow-hidden rounded-xl bg-black"
-        onMouseEnter={() => setPaused(true)}
-        onMouseLeave={() => setPaused(false)}
-      >
-        <video
-          className="absolute inset-0 h-full w-full object-cover"
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="auto"
-          aria-hidden="true"
-        >
-          <source src="/vecteezy_abstract-ethereal-liquid-fluid-gradient-soft-waves_80847932 (1).mp4" type="video/mp4" />
-        </video>
+  if (!response.ok) {
+    const message =
+      typeof data?.error ===
+      "string"
+        ? data.error
+        : typeof data?.details ===
+            "string"
+          ? data.details
+          : `Request failed (${response.status}).`;
 
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/15 to-transparent" />
+    throw new Error(message);
+  }
 
-        <div className="absolute inset-x-0 top-8 z-10 flex justify-center">
-          <div className="flex flex-col items-center text-white">
- 
+  return (data || {}) as T;
+}
 
-            <span className="mt-1 text-[7px] font-semibold tracking-[0.42em] text-white/85">
-              CLIENT ACQUISITION
-            </span>
-          </div>
-        </div>
+function getErrorMessage(
+  error: unknown,
+) {
+  if (error instanceof Error) {
+    return error.message;
+  }
 
-        <div className="absolute bottom-12 left-8 right-8 z-10 text-white">
-          <div
-            key={SHOWCASES[active].title}
-            className="animate-[signupSlideText_500ms_ease-out]"
-          >
-            <h2 className="text-[18px] font-semibold leading-6 tracking-[-0.015em]">
-              {SHOWCASES[active].title}
-            </h2>
-            <p className="mt-2 max-w-[350px] text-[13px] leading-[1.45] text-white/80">
-              {SHOWCASES[active].description}
-            </p>
-          </div>
-        </div>
-
-        <div className="absolute bottom-4 left-0 right-0 z-10 flex justify-center gap-2">
-          {SHOWCASES.map((showcase, index) => (
-            <button
-              key={showcase.title}
-              type="button"
-              aria-label={`Show slide ${index + 1}`}
-              onClick={() => setActive(index)}
-              className={`h-2 rounded-full transition-all duration-300 ${
-                index === active
-                  ? "w-9 bg-white"
-                  : "w-3 bg-neutral-400 hover:bg-neutral-300"
-              }`}
-            />
-          ))}
-        </div>
-      </div>
-    </aside>
-  );
+  return "Something went wrong. Please try again.";
 }
 
 export default function SignUpPage() {
   const router = useRouter();
 
-  const [step, setStep] = useState<"email" | "verify">("email");
-  const [email, setEmail] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [oauthBusy, setOauthBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [digits, setDigits] = useState<string[]>(["", "", "", "", "", ""]);
+  const auth =
+    useMemo(
+      () => getAuth(app),
+      [],
+    );
 
-  const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
-  const verifyingRef = useRef(false);
-  const auth = useMemo(() => getAuth(app), []);
-  const cleanEmail = email.trim().toLowerCase();
-  const isAnyBusy = busy || oauthBusy;
-  const canContinue = isValidEmail(email) && !isAnyBusy;
+  const [step, setStep] =
+    useState<
+      "email" | "verify"
+    >("email");
 
-  async function signInWithGoogle() {
-    setErr(null);
-    setOauthBusy(true);
+  const [email, setEmail] =
+    useState("");
 
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: "select_account" });
+  const [digits, setDigits] =
+    useState([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
 
-      const result = await signInWithPopup(auth, provider);
-      const signedInEmail = result.user.email?.trim().toLowerCase() || "";
+  const [busy, setBusy] =
+    useState(false);
 
-      window.bantico?.track("signup", {
-        userId: result.user.uid,
-        email: signedInEmail,
-        provider: "google",
-      });
+  const [googleBusy, setGoogleBusy] =
+    useState(false);
 
-      router.push("/signup/add-businessname");
-    } catch (error: unknown) {
-      setErr(getFirebaseError(error));
-    } finally {
-      setOauthBusy(false);
-    }
-  }
+  const [error, setError] =
+    useState<string | null>(
+      null,
+    );
 
-  async function requestVerificationCode() {
-    if (!isValidEmail(cleanEmail)) {
-      setErr("Please enter a valid email address.");
+  const inputRefs =
+    useRef<
+      Array<HTMLInputElement | null>
+    >([]);
+
+  const verifyingRef =
+    useRef(false);
+
+  const signupStartedRef =
+    useRef(false);
+
+  const signupViewedRef =
+    useRef(false);
+
+  useEffect(() => {
+    if (
+      typeof window ===
+      "undefined"
+    ) {
       return;
     }
 
-    setBusy(true);
-    setErr(null);
-    verifyingRef.current = false;
+    window.sessionStorage.removeItem(
+      "bantico_signup_progress",
+    );
+
+    if (
+      !signupViewedRef.current
+    ) {
+      signupViewedRef.current =
+        true;
+
+      trackMixpanel(
+        "Signup Viewed",
+        {
+          page: "/signup",
+        },
+      );
+    }
+
+    const storedEmail =
+      window.sessionStorage.getItem(
+        "bantico.signup.email",
+      );
+
+    if (storedEmail) {
+      setEmail(storedEmail);
+    }
+  }, []);
+
+  const cleanEmail =
+    email
+      .trim()
+      .toLowerCase();
+
+  const canContinue =
+    isValidEmail(cleanEmail) &&
+    !busy &&
+    !googleBusy;
+
+  const enteredCode =
+    digits.join("");
+
+  function saveAuthenticatedUser(
+    uid: string,
+    verifiedEmail: string,
+    authMethod:
+      | "email"
+      | "google",
+  ) {
+    if (
+      typeof window ===
+      "undefined"
+    ) {
+      return;
+    }
+
+    window.sessionStorage.setItem(
+      "bantico.signup.uid",
+      uid,
+    );
+
+    window.sessionStorage.setItem(
+      "bantico.signup.email",
+      verifiedEmail,
+    );
+
+    window.sessionStorage.setItem(
+      "bantico.signup.authMethod",
+      authMethod,
+    );
+
+    let currentDraft:
+      Record<string, unknown> = {};
 
     try {
-      await axios.post(
-        getRequestEmailCodeUrl(),
-        { email: cleanEmail },
-        { headers: { "Content-Type": "application/json" } },
+      const storedDraft =
+        window.sessionStorage.getItem(
+          "bantico_signup_draft",
+        );
+
+      if (storedDraft) {
+        currentDraft =
+          JSON.parse(
+            storedDraft,
+          ) as Record<
+            string,
+            unknown
+          >;
+      }
+    } catch {
+      currentDraft = {};
+    }
+
+    window.sessionStorage.setItem(
+      "bantico_signup_draft",
+      JSON.stringify({
+        ...currentDraft,
+        uid,
+        email:
+          verifiedEmail,
+        authMethod,
+      }),
+    );
+  }
+
+  async function requestVerificationCode(
+    reason:
+      | "initial"
+      | "resend" = "initial",
+  ) {
+    if (
+      !isValidEmail(
+        cleanEmail,
+      )
+    ) {
+      setError(
+        "Please enter a valid email address.",
+      );
+
+      return;
+    }
+
+    if (busy) return;
+
+    setBusy(true);
+    setError(null);
+
+    if (
+      reason === "initial" &&
+      !signupStartedRef.current
+    ) {
+      signupStartedRef.current =
+        true;
+
+      trackMixpanel(
+        "Signup Started",
+        {
+          authMethod:
+            "email",
+          page: "/signup",
+        },
+      );
+    }
+
+    try {
+      await postJson<{
+        ok?: boolean;
+      }>(
+        REQUEST_EMAIL_CODE_URL,
+        {
+          email:
+            cleanEmail,
+        },
+      );
+
+      window.sessionStorage.setItem(
+        "bantico.signup.email",
+        cleanEmail,
       );
 
       setEmail(cleanEmail);
-      setStep("verify");
-      setDigits(["", "", "", "", "", ""]);
-      window.setTimeout(() => inputRefs.current[0]?.focus(), 50);
 
-      window.bantico?.track("signup_started", { email: cleanEmail });
-    } catch (error: unknown) {
-      setErr(getAxiosError(error));
+      trackMixpanel(
+        reason === "resend"
+          ? "Email Code Resent"
+          : "Email Code Sent",
+        {
+          authMethod:
+            "email",
+        },
+      );
+
+      setDigits([
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+      ]);
+
+      verifyingRef.current =
+        false;
+
+      setStep("verify");
+
+      window.setTimeout(
+        () =>
+          inputRefs.current[
+            0
+          ]?.focus(),
+        50,
+      );
+    } catch (caught) {
+      setError(
+        getErrorMessage(
+          caught,
+        ),
+      );
     } finally {
       setBusy(false);
     }
   }
 
-  async function verifyCodeAndContinue(codeOverride?: string) {
-    const enteredCode = (codeOverride ?? digits.join("")).trim();
+  async function verifyCodeAndContinue(
+    codeOverride?: string,
+  ) {
+    const code =
+      (
+        codeOverride ??
+        digits.join("")
+      ).trim();
 
-    if (verifyingRef.current) return;
-
-    if (!/^\d{6}$/.test(enteredCode)) {
-      setErr("Please enter the 6-digit code.");
+    if (
+      verifyingRef.current ||
+      busy
+    ) {
       return;
     }
 
-    verifyingRef.current = true;
-    setBusy(true);
-    setErr(null);
-
-    try {
-      const response = await axios.post(
-        getAuthTokenUrl(),
-        { email: cleanEmail, code: enteredCode },
-        { headers: { "Content-Type": "application/json" } },
+    if (
+      !/^\d{6}$/.test(
+        code,
+      )
+    ) {
+      setError(
+        "Please enter the 6-digit code.",
       );
 
-      const customToken = response?.data?.customToken as string | undefined;
-      if (!customToken) throw new Error("Missing custom token.");
+      return;
+    }
 
-      await signInWithCustomToken(auth, customToken);
+    verifyingRef.current =
+      true;
 
-      window.bantico?.track("signup", {
-        userId: auth.currentUser?.uid,
-        email: cleanEmail,
-        provider: "email_code",
+    setBusy(true);
+    setError(null);
+
+    try {
+      const result =
+        await postJson<{
+          ok?: boolean;
+          customToken?: string;
+          uid?: string;
+          email?: string;
+        }>(
+          GET_AUTH_TOKEN_URL,
+          {
+            email:
+              cleanEmail,
+            code,
+          },
+        );
+
+      if (
+        !result.customToken
+      ) {
+        throw new Error(
+          "Authentication token was not returned.",
+        );
+      }
+
+      /*
+       * getAuthToken already created/loaded the Firebase Auth user.
+       * This signs the browser into that exact Firebase account.
+       */
+      const credential =
+        await signInWithCustomToken(
+          auth,
+          result.customToken,
+        );
+
+      const uid =
+        credential.user.uid;
+
+      const verifiedEmail =
+        credential.user.email
+          ?.trim()
+          .toLowerCase() ||
+        result.email
+          ?.trim()
+          .toLowerCase() ||
+        cleanEmail;
+
+      saveAuthenticatedUser(
+        uid,
+        verifiedEmail,
+        "email",
+      );
+
+      identifyMixpanelUser(
+        uid,
+      );
+
+      setMixpanelPeople({
+        $email:
+          verifiedEmail,
+        authMethod:
+          "email",
+        signupStatus:
+          "email_verified",
       });
 
-      router.push("/signup/onboarding");
-    } catch (error: unknown) {
-      setErr(getAxiosError(error));
-      verifyingRef.current = false;
+      trackMixpanel(
+        "Email Verified",
+        {
+          authMethod:
+            "email",
+          userId: uid,
+        },
+      );
+
+      /*
+       * Do NOT create the People Firestore document here.
+       *
+       * That document belongs at:
+       * Organisation/{OrganisationId}/WorkSpace/{WorkSpaceId}/People/{uid}
+       *
+       * OrganisationId + WorkSpaceId are created later in onboarding.
+       */
+
+      router.push(
+        "/signup/owner",
+      );
+    } catch (caught) {
+      verifyingRef.current =
+        false;
+
+      setError(
+        getErrorMessage(
+          caught,
+        ),
+      );
     } finally {
       setBusy(false);
     }
@@ -368,280 +671,628 @@ export default function SignUpPage() {
 
   async function resendCode() {
     if (busy) return;
-    verifyingRef.current = false;
-    setDigits(["", "", "", "", "", ""]);
-    await requestVerificationCode();
+
+    verifyingRef.current =
+      false;
+
+    setDigits([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+
+    await requestVerificationCode("resend");
   }
 
-  function handleDigitChange(index: number, value: string) {
-    const onlyDigit = value.replace(/\D/g, "").slice(-1);
-    const next = [...digits];
+  function changeEmail() {
+    verifyingRef.current =
+      false;
 
-    next[index] = onlyDigit;
+    setDigits([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+
+    setError(null);
+    setStep("email");
+  }
+
+  function handleDigitChange(
+    index: number,
+    value: string,
+  ) {
+    const digit =
+      value
+        .replace(/\D/g, "")
+        .slice(-1);
+
+    const next = [
+      ...digits,
+    ];
+
+    next[index] =
+      digit;
+
     setDigits(next);
-    setErr(null);
+    setError(null);
 
-    if (onlyDigit && index < 5) {
-      inputRefs.current[index + 1]?.focus();
+    verifyingRef.current =
+      false;
+
+    if (
+      digit &&
+      index < 5
+    ) {
+      inputRefs.current[
+        index + 1
+      ]?.focus();
     }
 
-    const joined = next.join("");
+    const joined =
+      next.join("");
 
     if (
       joined.length === 6 &&
       !next.includes("") &&
-      !busy &&
-      !verifyingRef.current
+      !busy
     ) {
-      void verifyCodeAndContinue(joined);
+      void verifyCodeAndContinue(
+        joined,
+      );
     }
   }
 
-  function handleKeyDown(index: number, event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "Backspace") {
+  function handleKeyDown(
+    index: number,
+    event:
+      KeyboardEvent<HTMLInputElement>,
+  ) {
+    if (
+      event.key ===
+      "Backspace"
+    ) {
       if (digits[index]) {
-        const next = [...digits];
+        const next = [
+          ...digits,
+        ];
+
         next[index] = "";
+
         setDigits(next);
-        verifyingRef.current = false;
+
+        verifyingRef.current =
+          false;
+
         return;
       }
 
       if (index > 0) {
-        inputRefs.current[index - 1]?.focus();
-        const next = [...digits];
-        next[index - 1] = "";
+        const next = [
+          ...digits,
+        ];
+
+        next[
+          index - 1
+        ] = "";
+
         setDigits(next);
-        verifyingRef.current = false;
+
+        inputRefs.current[
+          index - 1
+        ]?.focus();
+
+        verifyingRef.current =
+          false;
       }
     }
 
-    if (event.key === "ArrowLeft" && index > 0) {
-      inputRefs.current[index - 1]?.focus();
+    if (
+      event.key ===
+        "ArrowLeft" &&
+      index > 0
+    ) {
+      inputRefs.current[
+        index - 1
+      ]?.focus();
     }
 
-    if (event.key === "ArrowRight" && index < 5) {
-      inputRefs.current[index + 1]?.focus();
+    if (
+      event.key ===
+        "ArrowRight" &&
+      index < 5
+    ) {
+      inputRefs.current[
+        index + 1
+      ]?.focus();
     }
   }
 
-  function handlePaste(event: ClipboardEvent<HTMLInputElement>) {
+  function handlePaste(
+    event:
+      ClipboardEvent<HTMLInputElement>,
+  ) {
     event.preventDefault();
 
-    const pasted = event.clipboardData
-      .getData("text")
-      .replace(/\D/g, "")
-      .slice(0, 6);
+    const pasted =
+      event.clipboardData
+        .getData("text")
+        .replace(/\D/g, "")
+        .slice(0, 6);
 
     if (!pasted) return;
 
-    const next = ["", "", "", "", "", ""];
-    pasted.split("").forEach((character, index) => {
-      next[index] = character;
-    });
+    const next = [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ];
+
+    pasted
+      .split("")
+      .forEach(
+        (
+          character,
+          index,
+        ) => {
+          next[index] =
+            character;
+        },
+      );
 
     setDigits(next);
-    setErr(null);
-    verifyingRef.current = false;
+    setError(null);
 
-    const focusIndex = Math.min(Math.max(pasted.length - 1, 0), 5);
-    inputRefs.current[focusIndex]?.focus();
+    verifyingRef.current =
+      false;
 
-    if (pasted.length === 6 && !busy && !verifyingRef.current) {
-      void verifyCodeAndContinue(next.join(""));
+    const focusIndex =
+      Math.min(
+        Math.max(
+          pasted.length -
+            1,
+          0,
+        ),
+        5,
+      );
+
+    inputRefs.current[
+      focusIndex
+    ]?.focus();
+
+    if (
+      pasted.length === 6 &&
+      !busy
+    ) {
+      void verifyCodeAndContinue(
+        next.join(""),
+      );
+    }
+  }
+
+  async function continueWithGoogle() {
+    if (
+      busy ||
+      googleBusy
+    ) {
+      return;
+    }
+
+    setGoogleBusy(true);
+    setError(null);
+
+    if (
+      !signupStartedRef.current
+    ) {
+      signupStartedRef.current =
+        true;
+
+      trackMixpanel(
+        "Signup Started",
+        {
+          authMethod:
+            "google",
+          page: "/signup",
+        },
+      );
+    }
+
+    try {
+      const provider =
+        new GoogleAuthProvider();
+
+      provider.setCustomParameters({
+        prompt:
+          "select_account",
+      });
+
+      const credential =
+        await signInWithPopup(
+          auth,
+          provider,
+        );
+
+      const googleEmail =
+        credential.user.email
+          ?.trim()
+          .toLowerCase();
+
+      if (!googleEmail) {
+        throw new Error(
+          "Google did not return an email address.",
+        );
+      }
+
+      saveAuthenticatedUser(
+        credential.user.uid,
+        googleEmail,
+        "google",
+      );
+
+      identifyMixpanelUser(
+        credential.user.uid,
+      );
+
+      setMixpanelPeople({
+        $email:
+          googleEmail,
+        authMethod:
+          "google",
+        signupStatus:
+          "email_verified",
+      });
+
+      trackMixpanel(
+        "Email Verified",
+        {
+          authMethod:
+            "google",
+          userId:
+            credential.user.uid,
+        },
+      );
+
+      /*
+       * Same rule for Google:
+       * the People document is created later when OrganisationId
+       * and WorkSpaceId exist.
+       */
+
+      router.push(
+        "/signup/owner",
+      );
+    } catch (caught) {
+      setError(
+        getErrorMessage(
+          caught,
+        ),
+      );
+    } finally {
+      setGoogleBusy(false);
     }
   }
 
   return (
-    <div className="flex min-h-screen bg-white font-sans text-[#414141]">
-      <div className="flex min-w-0 flex-1 flex-col p-6 sm:p-8">
-        <div className="flex items-center justify-start">
-          <BanticoWordmark />
-        </div>
+    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
+      <div className="flex h-screen overflow-hidden bg-white">
+        <div className="flex min-w-0 flex-grow flex-col overflow-hidden">
+          <div className="shrink-0 bg-white px-8 pt-8">
+            <BanticoWordmark />
+          </div>
 
-        <div className="mx-auto flex w-full max-w-sm flex-1 flex-col items-center justify-center py-10">
-          <div className="w-full">
-            <h1 className="mb-8 text-left text-2xl font-semibold tracking-[-0.025em] text-[#414141]">
-              {step === "email" ? "Sign Up" : "Check your email"}
-            </h1>
-
-            {step === "email" ? (
-              <>
-                <form
-                  className="w-full space-y-6"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void requestVerificationCode();
-                  }}
-                >
-                  <div className="w-full">
-                    <label
-                      htmlFor="email"
-                      className="mb-2 block text-left text-[13px] font-normal text-[#666a68]"
-                    >
-                      Your work email
-                    </label>
-                    <input
-                      id="email"
-                      type="email"
-                      autoComplete="email"
-                      placeholder="user@company.com"
-                      value={email}
-                      disabled={isAnyBusy}
-                      onChange={(event) => {
-                        setEmail(event.target.value);
-                        setErr(null);
-                      }}
-                      className="h-[38px] w-full rounded-md border border-[#d9dddb] bg-white px-3 text-[13px] text-[#414141] outline-none transition duration-200 placeholder:text-[#adb1af] hover:border-[#c2c0f9] focus:border-[#c2c0f9] focus:ring-1 focus:ring-[#50c985]/15 disabled:cursor-not-allowed disabled:bg-[#fafafa]"
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={!canContinue}
-                    className="flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#c2c0f9] focus:outline-none disabled:cursor-not-allowed disabled:bg-[#c2c0f9]"
-                  >
-                    {busy ? "Sending..." : "Continue"}
-                  </button>
-                </form>
-
-                <div className="relative my-6 h-px w-full">
-                  <div className="absolute inset-0 flex items-center">
-                    <div className="w-full border-t border-[#e4e6e5]" />
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => void signInWithGoogle()}
-                  disabled={isAnyBusy}
-                  className="flex h-[36px] w-full items-center justify-center rounded-md border border-[#e2e4e3] bg-white px-3 text-[12px] font-medium text-[#414141] transition duration-200 hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <span className="mr-2">
-                    <GoogleIcon />
-                  </span>
-                  {oauthBusy ? "Connecting..." : "Continue with Google"}
-                </button>
-              </>
-            ) : (
+          <div className="min-h-0 flex-1 overflow-hidden px-8">
+            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col items-center justify-center py-8">
               <div className="w-full">
-                <p className="text-[13px] leading-5 text-[#666a68]">
-                  Enter the 6-digit verification code sent to{" "}
-                  <span className="font-medium text-[#414141]">{cleanEmail}</span>.
-                </p>
+                <h1 className="mb-8 text-left text-2xl font-semibold tracking-[-0.025em] text-[#414141]">
+                  {step ===
+                  "email"
+                    ? "Sign Up"
+                    : "Check your email"}
+                </h1>
 
-                <div className="mt-6 grid grid-cols-6 gap-2">
-                  {digits.map((digit, index) => (
-                    <input
-                      key={index}
-                      ref={(element) => {
-                        inputRefs.current[index] = element;
+                {step ===
+                "email" ? (
+                  <>
+                    <form
+                      className="w-full space-y-6"
+                      onSubmit={(
+                        event,
+                      ) => {
+                        event.preventDefault();
+
+                        void requestVerificationCode();
                       }}
-                      value={digit}
-                      onChange={(event) =>
-                        handleDigitChange(index, event.target.value)
+                    >
+                      <div className="w-full">
+                        <label
+                          htmlFor="email"
+                          className="mb-2 block text-left text-[13px] font-normal text-[#666a68]"
+                        >
+                          Your work email
+                        </label>
+
+                        <input
+                          id="email"
+                          type="email"
+                          required
+                          autoComplete="email"
+                          placeholder="user@company.com"
+                          value={
+                            email
+                          }
+                          disabled={
+                            busy ||
+                            googleBusy
+                          }
+                          onChange={(
+                            event,
+                          ) => {
+                            setEmail(
+                              event
+                                .target
+                                .value,
+                            );
+
+                            setError(
+                              null,
+                            );
+                          }}
+                          className="h-[38px] w-full rounded-md border border-[#d9dddb] bg-white px-3 text-[13px] text-[#414141] outline-none transition duration-200 placeholder:text-[#adb1af] hover:border-[#c2c0f9] focus:border-[#c2c0f9] focus:ring-1 focus:ring-[#7A74FF]/15 disabled:cursor-not-allowed disabled:bg-[#fafafa]"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={
+                          !canContinue
+                        }
+                        className="flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#6B64F5] focus:outline-none disabled:cursor-not-allowed disabled:bg-[#c2c0f9]"
+                      >
+                        {busy
+                          ? "Sending..."
+                          : "Continue"}
+                      </button>
+                    </form>
+
+                    <div className="relative my-6 h-px w-full">
+                      <div className="absolute inset-0 flex items-center">
+                        <div className="w-full border-t border-[#e4e6e5]" />
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void continueWithGoogle()
                       }
-                      onKeyDown={(event) => handleKeyDown(index, event)}
-                      onPaste={handlePaste}
-                      inputMode="numeric"
-                      autoComplete={index === 0 ? "one-time-code" : "off"}
-                      maxLength={1}
-                      disabled={busy}
-                      aria-label={`Verification digit ${index + 1}`}
-                      className="h-[44px] min-w-0 rounded-md border border-[#d9dddb] bg-white text-center text-[18px] font-semibold text-[#414141] outline-none transition hover:border-[#a09bfc] focus:border-[#a09bfc] focus:ring-1 focus:ring-[#50c985]/15 disabled:opacity-50"
-                    />
-                  ))}
-                </div>
+                      disabled={
+                        busy ||
+                        googleBusy
+                      }
+                      className="flex h-[36px] w-full items-center justify-center rounded-md border border-[#e2e4e3] bg-white px-3 text-[12px] font-medium text-[#414141] transition duration-200 hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="mr-2">
+                        <GoogleIcon />
+                      </span>
 
-                <button
-                  type="button"
-                  onClick={() => void verifyCodeAndContinue()}
-                  disabled={busy || digits.join("").length !== 6}
-                  className="mt-6 flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#a09bfc] disabled:cursor-not-allowed disabled:bg-[#a09bfc]"
+                      {googleBusy
+                        ? "Connecting..."
+                        : "Continue with Google"}
+                    </button>
+                  </>
+                ) : (
+                  <div className="w-full">
+                    <p className="text-[13px] leading-5 text-[#666a68]">
+                      Enter the
+                      6-digit
+                      verification
+                      code sent to{" "}
+                      <span className="font-medium text-[#414141]">
+                        {
+                          cleanEmail
+                        }
+                      </span>
+                      .
+                    </p>
+
+                    <div className="mt-6 grid grid-cols-6 gap-2">
+                      {digits.map(
+                        (
+                          digit,
+                          index,
+                        ) => (
+                          <input
+                            key={
+                              index
+                            }
+                            ref={(
+                              element,
+                            ) => {
+                              inputRefs.current[
+                                index
+                              ] =
+                                element;
+                            }}
+                            value={
+                              digit
+                            }
+                            onChange={(
+                              event,
+                            ) =>
+                              handleDigitChange(
+                                index,
+                                event
+                                  .target
+                                  .value,
+                              )
+                            }
+                            onKeyDown={(
+                              event,
+                            ) =>
+                              handleKeyDown(
+                                index,
+                                event,
+                              )
+                            }
+                            onPaste={
+                              handlePaste
+                            }
+                            inputMode="numeric"
+                            autoComplete={
+                              index ===
+                              0
+                                ? "one-time-code"
+                                : "off"
+                            }
+                            maxLength={
+                              1
+                            }
+                            disabled={
+                              busy
+                            }
+                            aria-label={`Verification digit ${
+                              index +
+                              1
+                            }`}
+                            className="h-[44px] min-w-0 rounded-md border border-[#d9dddb] bg-white text-center text-[18px] font-semibold text-[#414141] outline-none transition hover:border-[#c2c0f9] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/15 disabled:opacity-50"
+                          />
+                        ),
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void verifyCodeAndContinue()
+                      }
+                      disabled={
+                        busy ||
+                        enteredCode
+                          .length !==
+                          6
+                      }
+                      className="mt-6 flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:bg-[#c2c0f9]"
+                    >
+                      {busy
+                        ? "Verifying..."
+                        : "Continue"}
+                    </button>
+
+                    <div className="mt-5 flex items-center justify-between text-[12px]">
+                      <button
+                        type="button"
+                        onClick={
+                          changeEmail
+                        }
+                        disabled={
+                          busy
+                        }
+                        className="text-[#666a68] transition hover:text-[#414141] disabled:opacity-50"
+                      >
+                        Change email
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void resendCode()
+                        }
+                        disabled={
+                          busy
+                        }
+                        className="font-medium text-[#7A74FF] transition hover:text-[#6B64F5] disabled:opacity-50"
+                      >
+                        Resend code
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  className={`grid transition-all duration-300 ease-out ${
+                    error
+                      ? "mt-4 grid-rows-[1fr]"
+                      : "grid-rows-[0fr]"
+                  }`}
                 >
-                  {busy ? "Verifying..." : "Continue"}
-                </button>
-
-                <div className="mt-5 flex items-center justify-between text-[12px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStep("email");
-                      setDigits(["", "", "", "", "", ""]);
-                      setErr(null);
-                      verifyingRef.current = false;
-                    }}
-                    className="text-[#666a68] transition hover:text-[#414141]"
-                  >
-                    Change email
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void resendCode()}
-                    disabled={busy}
-                    className="font-medium text-[#7A74FF] transition hover:text-[#918bfc] disabled:opacity-50"
-                  >
-                    Resend code
-                  </button>
+                  <div className="overflow-hidden">
+                    <p className="text-center text-[12px] leading-5 text-red-500">
+                      {error}
+                    </p>
+                  </div>
                 </div>
-              </div>
-            )}
-
-            <div
-              className={`grid transition-all duration-300 ease-out ${
-                err ? "mt-4 grid-rows-[1fr]" : "grid-rows-[0fr]"
-              }`}
-            >
-              <div className="overflow-hidden">
-                <p className="text-center text-[12px] leading-5 text-red-500">
-                  {err}
-                </p>
               </div>
             </div>
           </div>
+
+          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
+            <div>
+              Already have an account?{" "}
+
+              <button
+                type="button"
+                onClick={() =>
+                  router.push(
+                    "/login",
+                  )
+                }
+                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
+              >
+                Log In
+              </button>
+            </div>
+
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Privacy
+              </button>
+
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Terms
+              </button>
+
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Learn
+              </button>
+            </div>
+          </footer>
         </div>
 
-        <footer className="mt-8 flex w-full flex-col items-center justify-between gap-5 text-[12px] text-[#777b79] sm:flex-row">
-          <div className="text-left">
-            Already have an account?{" "}
-            <button
-              type="button"
-              onClick={() => router.push("/login")}
-              className="text-[#7A74FF] transition hover:text-[#a7a3ff]"
-            >
-              Log In
-            </button>
-          </div>
-
-          <div className="flex gap-4">
-            <a
-              href="/privacy"
-              className="transition hover:text-[#414141]"
-            >
-              Privacy
-            </a>
-            <a href="/terms" className="transition hover:text-[#414141]">
-              Terms
-            </a>
-            <a href="/learn" className="transition hover:text-[#414141]">
-              Learn
-            </a>
-          </div>
-        </footer>
+        <ShowcasePanel />
       </div>
-
-      <ShowcasePanel />
 
       <style jsx global>{`
         @keyframes signupSlideText {
           from {
             opacity: 0;
-            transform: translateY(8px);
+            transform: translateY(
+              8px
+            );
           }
+
           to {
             opacity: 1;
-            transform: translateY(0);
+            transform: translateY(
+              0
+            );
           }
         }
       `}</style>

@@ -1,7 +1,12 @@
 // index.js
 
-const { requestEmailCode } = require("./Onboarding/requestEmailCode");
-const { getAuthToken } = require("./Onboarding/getAuthToken");
+const {
+  requestEmailCode,
+} = require("./Onboarding/requestEmailCode");
+
+const {
+  getAuthToken,
+} = require("./Onboarding/getAuthToken");
 
 const {
   requestLogInEmailCode,
@@ -58,14 +63,24 @@ const {
   acceptTeamInvite,
 } = require("./Onboarding/acceptTeamInvite");
 
+// Gmail OAuth onboarding
+const {
+  startGmailOAuth,
+  gmailOAuthCallback,
+  getGmailConnection,
+  disconnectGmail,
+} = require("./Onboarding/gmailOAuth");
+
 const {
   connectSlack,
   sendSlackLeadActivityNotification,
   onTargetVisited,
 } = require("./Integrations/slack/sendSlackLeadActivityNotification");
 
+// Gmail
 const {
   connectGmail,
+  syncGmailInbox,
 } = require("./Integrations/gmail/connectGmail");
 
 const {
@@ -124,6 +139,11 @@ const {
   analyzeOpportunityAlert,
 } = require("./Reddit/Relationship/analyzeOpportunityAlert");
 
+// Website / Offering AI Agent
+const {
+  analyzeOfferingWebsite,
+} = require("./Reddit/Relationship/website_Offering");
+
 const {
   generateRedditOpportunityReply,
 } = require("./Reddit/Relationship/generateRedditOpportunityReply");
@@ -140,6 +160,13 @@ const {
   generateRedditOpportunityDmDraft,
 } = require("./Reddit/Relationship/generateRedditOpportunityDmDraft");
 
+// Reddit / Zernio OAuth connection
+const {
+  startZernioRedditConnect,
+  getMyZernioRedditConnection,
+  disconnectMyZernioReddit,
+} = require("./Onboarding/zernioRedditConnect");
+
 const {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
@@ -150,7 +177,7 @@ const {
 // Keep the analyzer grouped so Firebase exposes:
 // redditProfileFunctions-analyzeAllRedditPeopleProfiles
 const redditProfileFunctions = require(
-  "./Reddit/Relationship/redditprofileanalysis"
+  "./Reddit/Relationship/redditprofileanalysis",
 );
 
 const {
@@ -158,13 +185,18 @@ const {
   refreshRelationshipWatchlistUser,
 } = require("./Reddit/watchlists/watchListMonitor");
 
-
 module.exports = {
   // Reddit Watchlists
-    monitorRelationshipWatchlistsHourly,
+  monitorRelationshipWatchlistsHourly,
   refreshRelationshipWatchlistUser,
+
   // Reddit profile analyzer group
   redditProfileFunctions,
+
+  // Reddit / Zernio OAuth connection
+  startZernioRedditConnect,
+  getMyZernioRedditConnection,
+  disconnectMyZernioReddit,
 
   // Reddit
   refreshMyZernioRedditNotifications,
@@ -182,6 +214,9 @@ module.exports = {
   searchRedditPostsFromZernio,
   syncRedditCommentsFromZernio,
   syncRedditChatsFromZernio,
+
+  // Website / Offering AI Agent
+  analyzeOfferingWebsite,
 
   // Overview
   generateOverviewVisibility,
@@ -206,6 +241,12 @@ module.exports = {
   sendTeamInviteEmail,
   acceptTeamInvite,
 
+  // Gmail OAuth onboarding
+  startGmailOAuth,
+  gmailOAuthCallback,
+  getGmailConnection,
+  disconnectGmail,
+
   // Stripe
   connectStripe,
   syncStripeHttp,
@@ -224,6 +265,7 @@ module.exports = {
 
   // Gmail
   connectGmail,
+  syncGmailInbox,
   composeFollowUpEmail,
   sendGmail,
 

@@ -1,4 +1,4 @@
-// app/(platform)/components/BanticoSidebarShell.tsx
+// src/app/(platform)/BanticoSidebarShell.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +38,7 @@ import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDocs,
@@ -60,6 +61,7 @@ import { Comment, LinkSquare } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+
 
 type SidebarSubItem = {
   label: string;
@@ -268,99 +270,6 @@ function getTrackedPipelineAliases(pipeline: TrackedPipelineStateDoc) {
   ].filter(Boolean);
 }
 
-const SIDEBAR_SECTIONS: SidebarSection[] = [
-  /*{
-    label: "Workspace",
-    items: [
-      {
-        label: "Home",
-        href: "/dashboard",
-        icon: LayoutDashboard,
-        exact: true,
-      },
-    ],
-  },*/
-  {
-    label: "Find",
-    items: [],
-  },
-  {
-    label: "Opportunity feed",
-    items: [],
-  },
-  {
-    label: "Pipeline",
-    items: [
-      {
-        label: "Opportunities",
-        href: "/pipeline",
-        icon: LinkSquare,
-      },
-    ],
-  },
-  {
-    label: "Conversations",
-    items: [
-      {
-        label: "Chats",
-        href: "/inbox/chats",
-        icon: MessagesSquare,
-      },
-      {
-        label: "Comments",
-        href: "/inbox/comments",
-        icon: Comment,
-      },
-      {
-        label: "Email",
-        href: "/inbox/email",
-        icon: Inbox,
-      },
-    ],
-  },
-  {
-    label: "Relationships",
-    items: [
-      {
-        label: "All relationships",
-        href: "/records/All-Realtionships",
-        icon: Users,
-      },
-       {
-        label: "Watchlists",
-        href: "/watchlists",
-        icon: BookmarkPlus,
-      },
-    
-    ],
-  },
-  {
-    label: "Follow-up",
-    items: [
-      {
-        label: "Tasks",
-        href: "/tasks",
-        icon: ListTodo,
-      },
-      {
-        label: "Notes",
-        href: "/notes",
-        icon: NotebookPen,
-      },
-    ],
-  },
-  {
-    label: "Integration",
-    items: [
-      {
-        label: "Integrations",
-        href: "/integrations",
-        icon: Plug,
-      },
-    ],
-  },
-];
-
 function cleanId(value: unknown): string {
   if (Array.isArray(value)) return cleanId(value[0]);
 
@@ -397,6 +306,211 @@ function normalizeStatusKey(value: unknown) {
     .replace(/^_+|_+$/g, "");
 }
 
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function readWorkspaceContextFromBrowser(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+
+    organisationId =
+      cleanId(params.get("organisationId")) ||
+      cleanId(params.get("organizationId")) ||
+      cleanId(window.sessionStorage.getItem(ORGANISATION_ID_KEY)) ||
+      cleanId(window.localStorage.getItem("banticoOrganisationId")) ||
+      cleanId(window.localStorage.getItem("organisationId"));
+
+    workspaceId =
+      cleanId(params.get("workspaceId")) ||
+      cleanId(params.get("workSpaceId")) ||
+      cleanId(window.sessionStorage.getItem(WORKSPACE_ID_KEY)) ||
+      cleanId(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
+      cleanId(window.localStorage.getItem("workspaceId"));
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          organizationId?: unknown;
+          workspaceId?: unknown;
+          workSpaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanId(draft.organisationId) ||
+          cleanId(draft.organizationId);
+
+        workspaceId =
+          workspaceId ||
+          cleanId(draft.workspaceId) ||
+          cleanId(draft.workSpaceId);
+      }
+    }
+  } catch {
+    // Browser storage should never prevent the sidebar from loading.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+function persistWorkspaceContext(context: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage should never prevent the sidebar from loading.
+  }
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const stored = readWorkspaceContextFromBrowser();
+
+  // Prefer the workspace selected by the app/router when both IDs are known.
+  if (stored.organisationId && stored.workspaceId) {
+    persistWorkspaceContext(stored);
+    return stored;
+  }
+
+  // Team/member resolution stays entirely inside the canonical Organisation tree:
+  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{personId}
+  try {
+    const peopleSnapshot = await getDocs(
+      firestoreQuery(
+        collectionGroup(db, "People"),
+        where("uid", "==", currentUser.uid),
+        limit(20),
+      ),
+    );
+
+    for (const personDocument of peopleSnapshot.docs) {
+      const person = personDocument.data() as Record<string, unknown>;
+      const status = normalizeStatusKey(person.status);
+
+      if (
+        person.active === false ||
+        status === "disabled" ||
+        status === "inactive" ||
+        status === "deleted"
+      ) {
+        continue;
+      }
+
+      const workspaceDocument = personDocument.ref.parent.parent;
+      const organisationDocument = workspaceDocument?.parent.parent;
+
+      if (
+        workspaceDocument &&
+        organisationDocument &&
+        workspaceDocument.parent.id === "WorkSpace" &&
+        organisationDocument.parent.id === "Organisation"
+      ) {
+        const context = {
+          organisationId: organisationDocument.id,
+          workspaceId: workspaceDocument.id,
+        };
+
+        persistWorkspaceContext(context);
+        return context;
+      }
+    }
+  } catch (error) {
+    console.warn(
+      "Could not resolve workspace membership from Organisation/WorkSpace/People:",
+      error,
+    );
+  }
+
+  // Owner fallback also stays inside Organisation.
+  const organisationsSnapshot = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", currentUser.uid),
+      limit(10),
+    ),
+  );
+
+  for (const organisationDocument of organisationsSnapshot.docs) {
+    const workspacesSnapshot = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationDocument.id,
+          "WorkSpace",
+        ),
+        limit(20),
+      ),
+    );
+
+    if (workspacesSnapshot.empty) continue;
+
+    const preferredWorkspace = stored.workspaceId
+      ? workspacesSnapshot.docs.find(
+          (workspaceDocument) =>
+            workspaceDocument.id === stored.workspaceId,
+        )
+      : null;
+
+    const workspaceDocument =
+      preferredWorkspace || workspacesSnapshot.docs[0];
+
+    const context = {
+      organisationId: organisationDocument.id,
+      workspaceId: workspaceDocument.id,
+    };
+
+    persistWorkspaceContext(context);
+    return context;
+  }
+
+  throw new Error(
+    "Your Bantico Organisation or WorkSpace could not be found.",
+  );
+}
 
 function normalizeDomain(domain: string) {
   return domain
@@ -694,15 +808,40 @@ function useShellTopPx() {
 }
 
 function BanticoLogoMark({ size = 28 }: { size?: number }) {
+  const fixedSize = Math.max(1, Number(size) || 28);
+
   return (
     <span
       className="flex shrink-0 mt-0.5 items-center justify-center"
-      style={{ width: size, height: size }}
+      style={{
+        display: "inline-flex",
+        width: `${fixedSize}px`,
+        height: `${fixedSize}px`,
+        minWidth: `${fixedSize}px`,
+        minHeight: `${fixedSize}px`,
+        maxWidth: `${fixedSize}px`,
+        maxHeight: `${fixedSize}px`,
+        flex: "0 0 auto",
+        overflow: "hidden",
+      }}
     >
       <img
         src="/Bantico_Logo.svg"
         alt="Bantico"
+        width={fixedSize}
+        height={fixedSize}
+        draggable={false}
         className="block h-full w-full object-contain"
+        style={{
+          display: "block",
+          width: `${fixedSize}px`,
+          height: `${fixedSize}px`,
+          minWidth: `${fixedSize}px`,
+          minHeight: `${fixedSize}px`,
+          maxWidth: `${fixedSize}px`,
+          maxHeight: `${fixedSize}px`,
+          objectFit: "contain",
+        }}
       />
     </span>
   );
@@ -745,77 +884,47 @@ function ProjectDropdownRow({
   );
 }
 
-function LightfieldSidebarLink({
+function SimpleSidebarItem({
   item,
-  href,
   active,
   collapsed,
-  onClick,
-  trackedSearchMenuOpen = false,
-  deletingTrackedSearch = false,
-  onToggleTrackedSearchMenu,
-  onDeleteTrackedSearch,
-  discoverSearchMenuOpen = false,
-  deletingDiscoverSearch = false,
-  renamingDiscoverSearch = false,
-  editingDiscoverSearch = false,
-  renameDiscoverValue = "",
-  renameDiscoverError = null,
-  onRenameDiscoverValueChange,
-  onCommitDiscoverSearchRename,
-  onCancelDiscoverSearchRename,
-  onToggleDiscoverSearchMenu,
-  onRenameDiscoverSearch,
-  onDeleteDiscoverSearch,
-  relationshipListMenuOpen = false,
-  deletingRelationshipList = false,
-  onToggleRelationshipListMenu,
-  onDeleteRelationshipList,
+  menuOpen = false,
+  deleting = false,
+  renaming = false,
+  editing = false,
+  renameValue = "",
+  renameError = null,
+  onRenameValueChange,
+  onCommitRename,
+  onCancelRename,
+  onToggleMenu,
+  onRename,
+  onDelete,
 }: {
   item: SidebarItem;
-  href: string;
-  active?: boolean;
+  active: boolean;
   collapsed?: boolean;
-  onClick?: () => void;
-  trackedSearchMenuOpen?: boolean;
-  deletingTrackedSearch?: boolean;
-  onToggleTrackedSearchMenu?: () => void;
-  onDeleteTrackedSearch?: () => void;
-  discoverSearchMenuOpen?: boolean;
-  deletingDiscoverSearch?: boolean;
-  renamingDiscoverSearch?: boolean;
-  editingDiscoverSearch?: boolean;
-  renameDiscoverValue?: string;
-  renameDiscoverError?: string | null;
-  onRenameDiscoverValueChange?: (value: string) => void;
-  onCommitDiscoverSearchRename?: () => void;
-  onCancelDiscoverSearchRename?: () => void;
-  onToggleDiscoverSearchMenu?: () => void;
-  onRenameDiscoverSearch?: () => void;
-  onDeleteDiscoverSearch?: () => void;
-  relationshipListMenuOpen?: boolean;
-  deletingRelationshipList?: boolean;
-  onToggleRelationshipListMenu?: () => void;
-  onDeleteRelationshipList?: () => void;
+  menuOpen?: boolean;
+  deleting?: boolean;
+  renaming?: boolean;
+  editing?: boolean;
+  renameValue?: string;
+  renameError?: string | null;
+  onRenameValueChange?: (value: string) => void;
+  onCommitRename?: () => void;
+  onCancelRename?: () => void;
+  onToggleMenu?: () => void;
+  onRename?: () => void;
+  onDelete?: () => void;
 }) {
   const Icon = item.icon;
-  const hasTrackedSearchMenu = Boolean(
-    item.trackedSearchDocumentId && !collapsed && onToggleTrackedSearchMenu,
-  );
-  const hasDiscoverSearchMenu = Boolean(
-    item.discoverSearchId && !collapsed && onToggleDiscoverSearchMenu,
-  );
-  const hasRelationshipListMenu = Boolean(
-    item.relationshipListId && !collapsed && onToggleRelationshipListMenu,
-  );
-  const hasActionMenu =
-    hasTrackedSearchMenu || hasDiscoverSearchMenu || hasRelationshipListMenu;
+  const hasMenu = Boolean(onToggleMenu);
 
-  const className = [
+  const rowClassName = [
     "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
     collapsed
       ? "justify-center px-0"
-      : hasActionMenu
+      : hasMenu
         ? "justify-between py-0 pl-2 pr-[34px]"
         : "justify-between px-2",
     active
@@ -823,661 +932,147 @@ function LightfieldSidebarLink({
       : "text-[#404040] hover:bg-black/[0.045]",
   ].join(" ");
 
-  const content = (
-    <>
-      <span
-        className={[
-          "flex min-w-0 items-center",
-          collapsed ? "justify-center" : "gap-2",
-        ].join(" ")}
-      >
-        <Icon
+  if (editing) {
+    return (
+      <div className="relative" data-discover-search-renaming>
+        <div
           className={[
-            "h-[16px] w-[16px] shrink-0",
-            active ? "text-[#303030]" : "text-[#555555]",
-          ].join(" ")}
-          strokeWidth={1.75}
-        />
-
-        {!collapsed ? <span className="truncate">{item.label}</span> : null}
-      </span>
-
-      {!collapsed && item.count ? (
-        <span
-          className={[
-            "flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]",
-            hasActionMenu ? "mr-[2px]" : "",
+            "flex h-[30px] w-full items-center gap-2 rounded-[6px] bg-white px-2 shadow-[0_0_0_1px_rgba(0,0,0,0.13),0_1px_2px_rgba(0,0,0,0.04)]",
+            renameError ? "shadow-[0_0_0_1px_#d92d20]" : "",
           ].join(" ")}
         >
-          {item.count}
-        </span>
-      ) : null}
-    </>
-  );
+          <Icon
+            className="h-[16px] w-[16px] shrink-0 text-[#555555]"
+            strokeWidth={1.75}
+          />
 
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        aria-expanded={active}
-        title={collapsed ? item.label : undefined}
-        className={className}
-      >
-        {content}
-      </button>
+          <input
+            autoFocus
+            value={renameValue}
+            disabled={renaming}
+            aria-label={`Rename ${item.label}`}
+            aria-invalid={Boolean(renameError)}
+            onFocus={(event) => event.currentTarget.select()}
+            onChange={(event) => onRenameValueChange?.(event.target.value)}
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                onCommitRename?.();
+              }
+
+              if (event.key === "Escape") {
+                event.preventDefault();
+                onCancelRename?.();
+              }
+            }}
+            onBlur={() => {
+              if (!renaming) onCommitRename?.();
+            }}
+            className="min-w-0 flex-1 bg-transparent text-[13px] font-[450] text-[#272727] outline-none placeholder:text-[#9a9a9a] disabled:cursor-wait disabled:opacity-60"
+          />
+        </div>
+
+        {renameError ? (
+          <div className="mt-[3px] px-2 text-[10.5px] leading-[14px] text-[#b42318]">
+            {renameError}
+          </div>
+        ) : null}
+      </div>
     );
   }
 
-  if (hasDiscoverSearchMenu) {
-    if (editingDiscoverSearch) {
-      return (
-        <div
-          className="relative"
-          data-discover-search-menu
-          data-discover-search-renaming
-        >
-          <div
-            className={[
-              "flex h-[30px] w-full items-center gap-2 rounded-[6px] bg-white px-2 shadow-[0_0_0_1px_rgba(0,0,0,0.13),0_1px_2px_rgba(0,0,0,0.04)]",
-              renameDiscoverError ? "shadow-[0_0_0_1px_#d92d20]" : "",
-            ].join(" ")}
-          >
-            <Icon
-              className="h-[16px] w-[16px] shrink-0 text-[#555555]"
-              strokeWidth={1.75}
-            />
-
-            <input
-              autoFocus
-              value={renameDiscoverValue}
-              disabled={renamingDiscoverSearch}
-              aria-label={`Rename ${item.label}`}
-              aria-invalid={Boolean(renameDiscoverError)}
-              onFocus={(event) => event.currentTarget.select()}
-              onChange={(event) =>
-                onRenameDiscoverValueChange?.(event.target.value)
-              }
-              onClick={(event) => event.stopPropagation()}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  onCommitDiscoverSearchRename?.();
-                }
-
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  onCancelDiscoverSearchRename?.();
-                }
-              }}
-              onBlur={() => {
-                if (!renamingDiscoverSearch) {
-                  onCommitDiscoverSearchRename?.();
-                }
-              }}
-              className="min-w-0 flex-1 bg-transparent text-[13px] font-[450] text-[#272727] outline-none placeholder:text-[#9a9a9a] disabled:cursor-wait disabled:opacity-60"
-            />
-          </div>
-
-          {renameDiscoverError ? (
-            <div className="mt-[3px] px-2 text-[10.5px] leading-[14px] text-[#b42318]">
-              {renameDiscoverError}
-            </div>
-          ) : null}
-        </div>
-      );
-    }
-
-    return (
-      <div
-        className="group/discover-history relative"
-        data-discover-search-menu
+  return (
+    <div className="group/sidebar-item relative">
+      <Link
+        href={item.href}
+        aria-current={active ? "page" : undefined}
+        title={collapsed ? item.label : undefined}
+        className={rowClassName}
       >
-        <Link
-          href={href}
-          aria-current={active ? "page" : undefined}
-          className={className}
+        <span
+          className={[
+            "flex min-w-0 items-center",
+            collapsed ? "justify-center" : "gap-2",
+          ].join(" ")}
         >
-          {content}
-        </Link>
+          <Icon
+            className={[
+              "h-[16px] w-[16px] shrink-0",
+              active ? "text-[#303030]" : "text-[#555555]",
+            ].join(" ")}
+            strokeWidth={1.75}
+          />
 
+          {!collapsed ? <span className="truncate">{item.label}</span> : null}
+        </span>
+
+        {!collapsed && item.count ? (
+          <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]">
+            {item.count}
+          </span>
+        ) : null}
+      </Link>
+
+      {!collapsed && hasMenu ? (
         <button
           type="button"
           aria-label={`More options for ${item.label}`}
-          aria-expanded={discoverSearchMenuOpen}
+          aria-expanded={menuOpen}
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            onToggleDiscoverSearchMenu?.();
+            onToggleMenu?.();
           }}
           className={[
             "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
-            discoverSearchMenuOpen
+            menuOpen
               ? "bg-black/[0.055] opacity-100"
-              : "opacity-0 group-hover/discover-history:opacity-100",
+              : "opacity-0 group-hover/sidebar-item:opacity-100",
           ].join(" ")}
         >
           <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
         </button>
+      ) : null}
 
-        {discoverSearchMenuOpen ? (
-          <div
-            role="menu"
-            className="absolute right-[2px] top-[31px] z-[130] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
-          >
+      {!collapsed && hasMenu && menuOpen ? (
+        <div
+          role="menu"
+          className="absolute right-[2px] top-[31px] z-[140] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+        >
+          {onRename ? (
             <button
               type="button"
               role="menuitem"
-              disabled={renamingDiscoverSearch}
+              disabled={renaming}
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                onRenameDiscoverSearch?.();
+                onRename();
               }}
               className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
             >
               <SquarePen className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{renamingDiscoverSearch ? "Renaming…" : "Rename"}</span>
+              <span>{renaming ? "Renaming…" : "Rename"}</span>
             </button>
+          ) : null}
 
+          {onDelete ? (
             <button
               type="button"
               role="menuitem"
-              disabled={deletingDiscoverSearch}
+              disabled={deleting}
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                onDeleteDiscoverSearch?.();
+                onDelete();
               }}
               className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
             >
               <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{deletingDiscoverSearch ? "Deleting…" : "Delete"}</span>
+              <span>{deleting ? "Deleting…" : "Delete"}</span>
             </button>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  if (hasRelationshipListMenu) {
-    return (
-      <div
-        className="group/relationship-list relative"
-        data-relationship-list-menu
-      >
-        <Link
-          href={href}
-          aria-current={active ? "page" : undefined}
-          className={className}
-        >
-          {content}
-        </Link>
-
-        <button
-          type="button"
-          aria-label={`More options for ${item.label}`}
-          aria-expanded={relationshipListMenuOpen}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onToggleRelationshipListMenu?.();
-          }}
-          className={[
-            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
-            relationshipListMenuOpen ? "bg-black/[0.055]" : "",
-          ].join(" ")}
-        >
-          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
-        </button>
-
-        {relationshipListMenuOpen ? (
-          <div
-            role="menu"
-            className="absolute right-[2px] top-[31px] z-[140] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={deletingRelationshipList}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onDeleteRelationshipList?.();
-              }}
-              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
-            >
-              <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{deletingRelationshipList ? "Deleting…" : "Delete list"}</span>
-            </button>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  if (hasTrackedSearchMenu) {
-    return (
-      <div
-        className="group/tracked-search relative"
-        data-tracked-search-menu
-      >
-        <Link
-          href={href}
-          aria-current={active ? "page" : undefined}
-          className={className}
-        >
-          {content}
-        </Link>
-
-        <button
-          type="button"
-          aria-label={`More options for ${item.label}`}
-          aria-expanded={trackedSearchMenuOpen}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onToggleTrackedSearchMenu?.();
-          }}
-          className={[
-            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
-            trackedSearchMenuOpen
-              ? "bg-black/[0.055] opacity-100"
-              : "opacity-100",
-          ].join(" ")}
-        >
-          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
-        </button>
-
-        {trackedSearchMenuOpen ? (
-          <div
-            role="menu"
-            className="absolute right-[2px] top-[31px] z-[120] w-[188px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={deletingTrackedSearch}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onDeleteTrackedSearch?.();
-              }}
-              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
-            >
-              <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{deletingTrackedSearch ? "Deleting…" : "Delete saved search"}</span>
-            </button>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  return (
-    <Link
-      href={href}
-      aria-current={active ? "page" : undefined}
-      title={collapsed ? item.label : undefined}
-      className={className}
-    >
-      {content}
-    </Link>
-  );
-}
-
-function LightfieldSidebarGroup({
-  item,
-  pathname,
-  currentDiscoverSearchId,
-  currentTrackedSearchId,
-  currentPipelineId,
-  collapsed,
-  open,
-  onToggle,
-  trackedSearchMenuOpen,
-  deletingTrackedSearch,
-  onToggleTrackedSearchMenu,
-  onDeleteTrackedSearch,
-  openDiscoverSearchMenuId,
-  deletingDiscoverSearchId,
-  renamingDiscoverSearchId,
-  editingDiscoverSearchId,
-  renameDiscoverValue,
-  renameDiscoverError,
-  onRenameDiscoverValueChange,
-  onCommitDiscoverSearchRename,
-  onCancelDiscoverSearchRename,
-  onToggleDiscoverSearchMenu,
-  onRenameDiscoverSearch,
-  onDeleteDiscoverSearch,
-  relationshipListMenuOpen,
-  deletingRelationshipList,
-  onToggleRelationshipListMenu,
-  onDeleteRelationshipList,
-}: {
-  item: SidebarItem;
-  pathname: string;
-  currentDiscoverSearchId?: string;
-  currentTrackedSearchId?: string;
-  currentPipelineId?: string;
-  collapsed?: boolean;
-  open: boolean;
-  onToggle: () => void;
-  trackedSearchMenuOpen?: boolean;
-  deletingTrackedSearch?: boolean;
-  onToggleTrackedSearchMenu?: () => void;
-  onDeleteTrackedSearch?: () => void;
-  openDiscoverSearchMenuId?: string | null;
-  deletingDiscoverSearchId?: string | null;
-  renamingDiscoverSearchId?: string | null;
-  editingDiscoverSearchId?: string | null;
-  renameDiscoverValue?: string;
-  renameDiscoverError?: string | null;
-  onRenameDiscoverValueChange?: (value: string) => void;
-  onCommitDiscoverSearchRename?: () => void;
-  onCancelDiscoverSearchRename?: () => void;
-  onToggleDiscoverSearchMenu?: (child: SidebarSubItem) => void;
-  onRenameDiscoverSearch?: (child: SidebarSubItem) => void;
-  onDeleteDiscoverSearch?: (child: SidebarSubItem) => void;
-  relationshipListMenuOpen?: boolean;
-  deletingRelationshipList?: boolean;
-  onToggleRelationshipListMenu?: () => void;
-  onDeleteRelationshipList?: () => void;
-}) {
-  const discoverSearchId = cleanId(item.discoverSearchId);
-  const trackedSearchDocumentId = cleanId(item.trackedSearchDocumentId);
-  const trackedSearchCanonicalId = cleanId(item.trackedSearchCanonicalId);
-  const trackedSearchHrefId = getTrackedSearchIdFromHref(item.href);
-
-  const isOpportunityFeedRoute =
-    pathname === "/opportunity-feed/alerts" ||
-    /^\/opportunity-feed\/[^/]+$/.test(pathname);
-
-  const trackedSearchAliases = new Set(
-    [
-      trackedSearchDocumentId,
-      trackedSearchCanonicalId,
-      trackedSearchHrefId,
-    ].filter(Boolean),
-  );
-
-  const isTrackedSearchActive = Boolean(
-    currentTrackedSearchId &&
-      isOpportunityFeedRoute &&
-      trackedSearchAliases.has(currentTrackedSearchId),
-  );
-
-  const isPipelineOverviewItem =
-    item.href.split("?")[0] === "/pipeline" &&
-    item.label === "Opportunities";
-
-  const itemActive = discoverSearchId
-    ? pathname === "/discover" &&
-      currentDiscoverSearchId === discoverSearchId
-    : trackedSearchAliases.size > 0
-      ? isTrackedSearchActive
-      : isPipelineOverviewItem
-        ? pathname === "/pipeline" &&
-          !currentTrackedSearchId &&
-          !currentPipelineId
-        : isSidebarItemActive(pathname, item);
-  const hasChildren = Boolean(item.children?.length);
-
-  if (!hasChildren) {
-    return (
-      <LightfieldSidebarLink
-        item={item}
-        href={item.href}
-        active={itemActive}
-        collapsed={collapsed}
-        trackedSearchMenuOpen={trackedSearchMenuOpen}
-        deletingTrackedSearch={deletingTrackedSearch}
-        onToggleTrackedSearchMenu={onToggleTrackedSearchMenu}
-        onDeleteTrackedSearch={onDeleteTrackedSearch}
-        discoverSearchMenuOpen={
-          Boolean(discoverSearchId) &&
-          openDiscoverSearchMenuId === discoverSearchId
-        }
-        deletingDiscoverSearch={
-          Boolean(discoverSearchId) &&
-          deletingDiscoverSearchId === discoverSearchId
-        }
-        renamingDiscoverSearch={
-          Boolean(discoverSearchId) &&
-          renamingDiscoverSearchId === discoverSearchId
-        }
-        editingDiscoverSearch={
-          Boolean(discoverSearchId) &&
-          editingDiscoverSearchId === discoverSearchId
-        }
-        renameDiscoverValue={renameDiscoverValue}
-        renameDiscoverError={
-          editingDiscoverSearchId === discoverSearchId
-            ? renameDiscoverError
-            : null
-        }
-        onRenameDiscoverValueChange={onRenameDiscoverValueChange}
-        onCommitDiscoverSearchRename={onCommitDiscoverSearchRename}
-        onCancelDiscoverSearchRename={onCancelDiscoverSearchRename}
-        onToggleDiscoverSearchMenu={
-          discoverSearchId
-            ? () => onToggleDiscoverSearchMenu?.(item)
-            : undefined
-        }
-        onRenameDiscoverSearch={
-          discoverSearchId
-            ? () => onRenameDiscoverSearch?.(item)
-            : undefined
-        }
-        onDeleteDiscoverSearch={
-          discoverSearchId
-            ? () => onDeleteDiscoverSearch?.(item)
-            : undefined
-        }
-        relationshipListMenuOpen={relationshipListMenuOpen}
-        deletingRelationshipList={deletingRelationshipList}
-        onToggleRelationshipListMenu={onToggleRelationshipListMenu}
-        onDeleteRelationshipList={onDeleteRelationshipList}
-      />
-    );
-  }
-
-  return (
-    <div>
-      <div className="relative">
-        <LightfieldSidebarLink
-          item={item}
-          href={item.href}
-          active={itemActive}
-          collapsed={collapsed}
-        />
-
-        {!collapsed ? (
-          <button
-            type="button"
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onToggle();
-            }}
-            aria-label={`${open ? "Collapse" : "Expand"} ${item.label}`}
-            aria-expanded={open}
-            className="absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#8b8b8b] hover:bg-black/[0.045] hover:text-[#555555]"
-          >
-            <ChevronDown
-              className={[
-                "h-[12px] w-[12px] transition-transform duration-150",
-                open ? "rotate-0" : "-rotate-90",
-              ].join(" ")}
-              strokeWidth={1.8}
-            />
-          </button>
-        ) : null}
-      </div>
-
-      {!collapsed ? (
-        <div
-          className="grid transition-[grid-template-rows,opacity] duration-150 ease-out"
-          style={{
-            gridTemplateRows: open ? "1fr" : "0fr",
-            opacity: open ? 1 : 0,
-          }}
-        >
-          <div className="min-h-0 overflow-hidden">
-            <div className="mt-[2px] space-y-[1px] pb-[3px] pl-0">
-              {item.children?.map((child) => {
-                const ChildIcon = child.icon;
-                const discoverSearchId = cleanId(child.discoverSearchId);
-                const pipelineTrackedSearchId = cleanId(
-                  child.trackedSearchId,
-                );
-                const childPipelineId = cleanId(child.pipelineId);
-                const hasDiscoverSearchMenu = Boolean(discoverSearchId);
-                const discoverSearchMenuOpen =
-                  hasDiscoverSearchMenu &&
-                  openDiscoverSearchMenuId === discoverSearchId;
-                const childActive = discoverSearchId
-                  ? pathname === "/discover" &&
-                    currentDiscoverSearchId === discoverSearchId
-                  : pipelineTrackedSearchId
-                    ? pathname === "/pipeline" &&
-                      currentTrackedSearchId === pipelineTrackedSearchId
-                    : childPipelineId
-                      ? pathname === "/pipeline" &&
-                        currentPipelineId === childPipelineId
-                      : isSidebarHrefActive(
-                          pathname,
-                          child.href,
-                          child.exact,
-                        );
-
-                const childLink = (
-                  <Link
-                    href={child.href}
-                    aria-current={childActive ? "page" : undefined}
-                    className={[
-                      "group flex h-[28px] w-full items-center gap-[7px] rounded-[6px] py-0 pl-[7px] text-[12.5px] font-[430] transition-colors duration-100",
-                      hasDiscoverSearchMenu ? "pr-[34px]" : "pr-[7px]",
-                      childActive
-                        ? "bg-black/[0.05] text-[#303030]"
-                        : "text-[#686868] hover:bg-black/[0.04] hover:text-[#3f3f3f]",
-                    ].join(" ")}
-                  >
-                    {ChildIcon ? (
-                      <ChildIcon
-                        className="h-[14px] w-[14px] shrink-0 text-[#777777]"
-                        strokeWidth={1.7}
-                      />
-                    ) : (
-                      <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
-                    )}
-
-                    <span className="min-w-0 flex-1 truncate">
-                      {child.label}
-                    </span>
-
-                    {child.count ? (
-                      <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[10px] font-medium text-[#4b8fe6]">
-                        {child.count}
-                      </span>
-                    ) : null}
-                  </Link>
-                );
-
-                if (!hasDiscoverSearchMenu) {
-                  return (
-                    <React.Fragment key={`${child.label}-${child.href}`}>
-                      {childLink}
-                    </React.Fragment>
-                  );
-                }
-
-                return (
-                  <div
-                    key={discoverSearchId}
-                    className="group/discover-history relative"
-                    data-discover-search-menu
-                  >
-                    {childLink}
-
-                    <button
-                      type="button"
-                      aria-label={`More options for ${child.label}`}
-                      aria-expanded={discoverSearchMenuOpen}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onToggleDiscoverSearchMenu?.(child);
-                      }}
-                      className={[
-                        "absolute right-[4px] top-[2px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
-                        discoverSearchMenuOpen
-                          ? "bg-black/[0.055] opacity-100"
-                          : "opacity-0 group-hover/discover-history:opacity-100",
-                      ].join(" ")}
-                    >
-                      <MoreHorizontal
-                        className="h-[15px] w-[15px]"
-                        strokeWidth={1.8}
-                      />
-                    </button>
-
-                    {discoverSearchMenuOpen ? (
-                      <div
-                        role="menu"
-                        className="absolute right-[2px] top-[29px] z-[130] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={renamingDiscoverSearchId === discoverSearchId}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            onRenameDiscoverSearch?.(child);
-                          }}
-                          className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
-                        >
-                          <SquarePen
-                            className="h-[14px] w-[14px] shrink-0 text-[#67696d]"
-                            strokeWidth={1.75}
-                          />
-                          <span>
-                            {renamingDiscoverSearchId === discoverSearchId
-                              ? "Renaming…"
-                              : "Rename"}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={deletingDiscoverSearchId === discoverSearchId}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            onDeleteDiscoverSearch?.(child);
-                          }}
-                          className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
-                        >
-                          <Trash2
-                            className="h-[14px] w-[14px] shrink-0"
-                            strokeWidth={1.75}
-                          />
-                          <span>
-                            {deletingDiscoverSearchId === discoverSearchId
-                              ? "Deleting…"
-                              : "Delete"}
-                          </span>
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -1561,6 +1156,14 @@ function DesktopSidebar() {
   const [roadmapOpen, setRoadmapOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+
+  // Records pages should never arrive with only the 48px collapsed rail.
+  // This also fixes Fast Refresh preserving a previously-collapsed state.
+  useEffect(() => {
+    if (pathname.startsWith("/records")) {
+      setCollapsed(false);
+    }
+  }, [pathname]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [business, setBusiness] = useState<BusinessDoc | null>(null);
   const [projects, setProjects] = useState<ProjectDoc[]>([]);
@@ -1583,34 +1186,46 @@ function DesktopSidebar() {
   const [renameDiscoverValue, setRenameDiscoverValue] = useState("");
   const [renameDiscoverError, setRenameDiscoverError] = useState<string | null>(null);
 
-  const workspaceReadId = cleanId(currentUser?.uid);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+
+  const organisationId = cleanId(workspaceContext?.organisationId);
+  const workspaceId = cleanId(workspaceContext?.workspaceId);
   const effectiveProjectId = cleanId(selectedProjectId);
-  const effectiveWorkspaceId = effectiveProjectId || workspaceReadId;
+  const effectiveWorkspaceId = workspaceId;
+
+  const workspaceRef = useMemo(() => {
+    if (!organisationId || !workspaceId) return null;
+
+    return doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+  }, [organisationId, workspaceId]);
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
-    const discoverHistoryItems: SidebarItem[] = discoverHistory.map(
-      (savedSearch) => ({
-        label: getDiscoverHistoryDisplayName(savedSearch),
-        href: `/discover?searchId=${encodeURIComponent(savedSearch.id)}`,
-        icon: History,
-        discoverSearchId: savedSearch.id,
-      }),
-    );
+    // Every sidebar destination is a normal object with a literal href.
+    // Only user-created records use their Firestore document ID in the URL.
 
-    const relationshipListItems: SidebarItem[] = lists.map((list) => ({
-      label: getListDisplayName(list),
-      href: `/records/${encodeURIComponent(list.id)}`,
-      icon: getListIcon(list),
-      relationshipListId: cleanId(list.id),
+    const discoverItems: SidebarItem[] = discoverHistory.map((savedSearch) => ({
+      label: getDiscoverHistoryDisplayName(savedSearch),
+      href: `/discover?searchId=${encodeURIComponent(savedSearch.id)}`,
+      icon: History,
+      discoverSearchId: savedSearch.id,
     }));
 
-    const trackedSearchItems: SidebarItem[] = trackedSearches.map(
+    const opportunityFeedItems: SidebarItem[] = trackedSearches.map(
       (trackedSearch) => {
         const unreadCount = Number(trackedSearch.unreadCount);
 
         return {
           label: getTrackedSearchDisplayName(trackedSearch),
-          href: getTrackedSearchHref(trackedSearch),
+          href: `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
+            cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id),
+          )}`,
           icon: BookmarkPlus,
           trackedSearchDocumentId: cleanId(trackedSearch.id),
           trackedSearchCanonicalId:
@@ -1623,115 +1238,90 @@ function DesktopSidebar() {
       },
     );
 
+    const customRelationshipItems: SidebarItem[] = lists
+      .filter((list) => {
+        const id = cleanId(list.id).toLowerCase();
+        const name = getListDisplayName(list)
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "");
+
+        return id !== "all-relationships" && name !== "allrelationships";
+      })
+      .map((list) => {
+        const id = cleanId(list.id);
+
+        return {
+          label: getListDisplayName(list),
+          href: `/records/${encodeURIComponent(id)}`,
+          icon: getListIcon(list),
+          relationshipListId: id,
+        };
+      })
+      .filter((item) => Boolean(item.href));
+
     const trackedSearchByAlias = new Map<string, TrackedSearchDoc>();
 
     trackedSearches.forEach((trackedSearch) => {
-      const aliases = [
-        cleanId(trackedSearch.id),
-        cleanId(trackedSearch.searchId),
-      ].filter(Boolean);
-
-      aliases.forEach((alias) => {
-        trackedSearchByAlias.set(alias, trackedSearch);
-      });
+      [cleanId(trackedSearch.id), cleanId(trackedSearch.searchId)]
+        .filter(Boolean)
+        .forEach((alias) => trackedSearchByAlias.set(alias, trackedSearch));
     });
 
-    const pipelineResultsByTrackedSearch = new Map<
-      string,
-      Set<string>
-    >();
+    const pipelineResultsByTrackedSearch = new Map<string, Set<string>>();
 
     pipelinePostings.forEach((posting) => {
-      if (normalizeStatusKey(posting.status) !== "posted") {
-        return;
-      }
+      if (normalizeStatusKey(posting.status) !== "posted") return;
 
-      const postingTrackedSearchId =
-        cleanId(posting.trackedSearchId);
-      const trackedSearch =
-        trackedSearchByAlias.get(postingTrackedSearchId);
-
-      if (!trackedSearch) {
-        return;
-      }
-
-      const canonicalTrackedSearchId =
-        cleanId(trackedSearch.searchId) ||
-        cleanId(trackedSearch.id);
-
-      if (!canonicalTrackedSearchId) {
-        return;
-      }
-
-      const resultKey =
-        cleanId(posting.resultId) ||
-        cleanId(posting.id);
-
-      if (!resultKey) {
-        return;
-      }
-
-      const currentResults =
-        pipelineResultsByTrackedSearch.get(
-          canonicalTrackedSearchId,
-        ) || new Set<string>();
-
-      currentResults.add(resultKey);
-
-      pipelineResultsByTrackedSearch.set(
-        canonicalTrackedSearchId,
-        currentResults,
+      const trackedSearch = trackedSearchByAlias.get(
+        cleanId(posting.trackedSearchId),
       );
+      if (!trackedSearch) return;
+
+      const trackedSearchId =
+        cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id);
+      const resultId = cleanId(posting.resultId) || cleanId(posting.id);
+
+      if (!trackedSearchId || !resultId) return;
+
+      const resultIds =
+        pipelineResultsByTrackedSearch.get(trackedSearchId) || new Set<string>();
+      resultIds.add(resultId);
+      pipelineResultsByTrackedSearch.set(trackedSearchId, resultIds);
     });
 
-    const pipelineOpportunityChildren: SidebarSubItem[] =
-      trackedSearches.flatMap((trackedSearch) => {
-        const canonicalTrackedSearchId =
-          cleanId(trackedSearch.searchId) ||
-          cleanId(trackedSearch.id);
+    const trackedPipelineItems: SidebarSubItem[] = trackedSearches.flatMap(
+      (trackedSearch) => {
+        const trackedSearchId =
+          cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id);
         const trackedSearchDocumentId = cleanId(trackedSearch.id);
-        const contactedResults =
-          pipelineResultsByTrackedSearch.get(
-            canonicalTrackedSearchId,
-          );
-        const pipelineWasDeleted =
-          hiddenTrackedPipelineIds.has(canonicalTrackedSearchId) ||
-          hiddenTrackedPipelineIds.has(trackedSearchDocumentId);
+        const resultIds = pipelineResultsByTrackedSearch.get(trackedSearchId);
 
         if (
-          !canonicalTrackedSearchId ||
-          pipelineWasDeleted ||
-          !contactedResults ||
-          contactedResults.size === 0
+          !trackedSearchId ||
+          hiddenTrackedPipelineIds.has(trackedSearchId) ||
+          hiddenTrackedPipelineIds.has(trackedSearchDocumentId) ||
+          !resultIds?.size
         ) {
           return [];
         }
 
         return [
           {
-            label:
-              getTrackedSearchDisplayName(trackedSearch),
-            href:
-              `/pipeline?trackedSearchId=${encodeURIComponent(
-                canonicalTrackedSearchId,
-              )}`,
+            label: getTrackedSearchDisplayName(trackedSearch),
+            href: `/pipeline?trackedSearchId=${encodeURIComponent(
+              trackedSearchId,
+            )}`,
             icon: LinkSquare,
-            trackedSearchId:
-              canonicalTrackedSearchId,
-            count:
-              contactedResults.size,
+            trackedSearchId,
+            count: resultIds.size,
           },
         ];
-      });
+      },
+    );
 
-    const workspacePipelineChildren: SidebarSubItem[] = workspacePipelines.map(
+    const workspacePipelineItems: SidebarSubItem[] = workspacePipelines.map(
       (pipeline) => {
-        const leadCount = Math.max(
-          Number(pipeline.leadCount) || 0,
-          Number(pipeline.contactCount) || 0,
-          Number(pipeline.totalContacts) || 0,
-        );
-
         const params = new URLSearchParams();
         params.set("pipelineId", pipeline.id);
         params.set("view", "detail");
@@ -1739,6 +1329,12 @@ function DesktopSidebar() {
         if (effectiveWorkspaceId) {
           params.set("workspaceId", effectiveWorkspaceId);
         }
+
+        const leadCount = Math.max(
+          Number(pipeline.leadCount) || 0,
+          Number(pipeline.contactCount) || 0,
+          Number(pipeline.totalContacts) || 0,
+        );
 
         return {
           label: getWorkspacePipelineDisplayName(pipeline),
@@ -1750,64 +1346,124 @@ function DesktopSidebar() {
       },
     );
 
-    const combinedPipelineChildren = Array.from(
+    const pipelineChildren = Array.from(
       new Map(
-        [...workspacePipelineChildren, ...pipelineOpportunityChildren].map(
-          (child) => [child.href, child],
-        ),
+        [...workspacePipelineItems, ...trackedPipelineItems].map((item) => [
+          item.href,
+          item,
+        ]),
       ).values(),
     );
 
-    const pipelineOpportunityCount =
-      combinedPipelineChildren.reduce(
-        (total, child) =>
-          total + (Number(child.count) || 0),
-        0,
-      );
+    const pipelineCount = pipelineChildren.reduce(
+      (total, item) => total + (Number(item.count) || 0),
+      0,
+    );
 
-    return SIDEBAR_SECTIONS.map((section) => {
-      if (section.label === "Find") {
+    return [
+      {
+        label: "Find",
+        items: discoverItems,
+      },
+      {
+        label: "Opportunity feed",
+        items: opportunityFeedItems,
+      },
+      {
+        label: "Pipeline",
+        items: [
+          {
+            label: "Opportunities",
+            href: "/pipeline",
+            icon: LinkSquare,
+            count: pipelineCount > 0 ? pipelineCount : undefined,
+            children: pipelineChildren,
+          },
+        ],
+      },
+      {
+        label: "Conversations",
+        items: [
+          {
+            label: "Chats",
+            href: "/inbox/chats",
+            icon: MessagesSquare,
+          },
+          {
+            label: "Comments",
+            href: "/inbox/comments",
+            icon: Comment,
+          },
+        ],
+      },
+    {
+  label: "Relationships",
+  items: [
+    {
+      label: "All relationships",
+      href: "/records/All-Relationships",
+      icon: Users,
+    },
+    {
+      label: "Watchlists",
+      href: "/watchlists",
+      icon: BookmarkPlus,
+    },
+
+    // Dynamic relationship lists from Firestore
+    ...lists
+      .filter((list) => {
+        const id = cleanId(list.id).toLowerCase();
+
+        const name = getListDisplayName(list)
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "");
+
+        return (
+          id !== "all-relationships" &&
+          name !== "allrelationships"
+        );
+      })
+      .map((list) => {
+        const id = cleanId(list.id);
+
         return {
-          ...section,
-          items: discoverHistoryItems,
+          label: getListDisplayName(list),
+          href: `/records/${encodeURIComponent(id)}`,
+          icon: getListIcon(list),
+          relationshipListId: id,
         };
-      }
-
-      if (section.label === "Opportunity feed") {
-        return {
-          ...section,
-          items: [...section.items, ...trackedSearchItems],
-        };
-      }
-
-      if (section.label === "Pipeline") {
-        return {
-          ...section,
-          items: section.items.map((item) =>
-            item.label === "Opportunities"
-              ? {
-                  ...item,
-                  count:
-                    pipelineOpportunityCount > 0
-                      ? pipelineOpportunityCount
-                      : undefined,
-                  children:
-                    combinedPipelineChildren,
-                }
-              : item,
-          ),
-        };
-      }
-
-      if (section.label === "Relationships") {
-        return {
-          ...section,
-          items: [...section.items, ...relationshipListItems],
-        };
-      }
-
-      return section;
-    });
+      })
+      .filter((item) => Boolean(item.href)),
+  ],
+},
+      {
+        label: "Follow-up",
+        items: [
+          {
+            label: "Tasks",
+            href: "/tasks",
+            icon: ListTodo,
+          },
+          {
+            label: "Notes",
+            href: "/notes",
+            icon: NotebookPen,
+          },
+        ],
+      },
+      {
+        label: "Integration",
+        items: [
+          {
+            label: "Integrations",
+            href: "/integrations",
+            icon: Plug,
+          },
+        ],
+      },
+    ];
   }, [
     lists,
     workspacePipelines,
@@ -1844,24 +1500,54 @@ function DesktopSidebar() {
   }, []);
 
   useEffect(() => {
-    const uid = cleanId(currentUser?.uid);
-    const workspaceId = cleanId(effectiveWorkspaceId);
+    let cancelled = false;
 
-    if (!uid || !workspaceId) {
+    if (!currentUser) {
+      setWorkspaceContext(null);
+      return;
+    }
+
+    setWorkspaceContext(null);
+
+    void resolveBanticoWorkspaceContext(currentUser)
+      .then((context) => {
+        if (!cancelled) {
+          setWorkspaceContext(context);
+        }
+      })
+      .catch((error) => {
+        console.error(
+          "Failed to resolve Organisation WorkSpace for sidebar:",
+          error,
+        );
+
+        if (!cancelled) {
+          setWorkspaceContext(null);
+          setBusiness(null);
+          setProjects([]);
+          setLists([]);
+          setWorkspacePipelines([]);
+          setTrackedSearches([]);
+          setPipelinePostings([]);
+          setHiddenTrackedPipelineIds(new Set());
+          setDiscoverHistory([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    if (!workspaceRef) {
       setWorkspacePipelines([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "users",
-          uid,
-          "WorkSpace",
-          workspaceId,
-          "Pipeline",
-        ),
+        collection(workspaceRef, "Pipeline"),
         limit(100),
       ),
       (snapshot) => {
@@ -1900,24 +1586,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [currentUser?.uid, effectiveWorkspaceId]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    const uid = cleanId(currentUser?.uid);
-
-    if (!uid) {
+    if (!workspaceRef) {
       setTrackedSearches([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "users",
-          uid,
-          "trackedSearches",
-        ),
+        collection(workspaceRef, "trackedSearches"),
         limit(100),
       ),
       (snapshot) => {
@@ -1950,19 +1629,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [currentUser?.uid]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    const uid = cleanId(currentUser?.uid);
-
-    if (!uid) {
+    if (!workspaceRef) {
       setHiddenTrackedPipelineIds(new Set());
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(db, "users", uid, "pipelines"),
+        collection(workspaceRef, "pipelines"),
         limit(250),
       ),
       (snapshot) => {
@@ -1993,24 +1670,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [currentUser?.uid]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    const uid = cleanId(currentUser?.uid);
-
-    if (!uid) {
+    if (!workspaceRef) {
       setPipelinePostings([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "users",
-          uid,
-          "redditCommentPosts",
-        ),
+        collection(workspaceRef, "redditCommentPosts"),
         where("status", "==", "posted"),
         limit(250),
       ),
@@ -2054,24 +1724,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [currentUser?.uid]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    const uid = cleanId(currentUser?.uid);
-
-    if (!uid) {
+    if (!workspaceRef) {
       setDiscoverHistory([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "users",
-          uid,
-          "redditSearches",
-        ),
+        collection(workspaceRef, "redditSearches"),
         where("status", "==", "completed"),
         limit(25),
       ),
@@ -2115,7 +1778,7 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [currentUser?.uid]);
+  }, [workspaceRef]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -2165,13 +1828,13 @@ function DesktopSidebar() {
   }, []);
 
   useEffect(() => {
-    if (!workspaceReadId) {
+    if (!workspaceRef) {
       setBusiness(null);
       return;
     }
 
     const unsubscribe = onSnapshot(
-      doc(db, "businesses", workspaceReadId),
+      workspaceRef,
       (snap) => {
         setBusiness(snap.exists() ? (snap.data() as BusinessDoc) : null);
       },
@@ -2182,22 +1845,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [workspaceReadId]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    if (!workspaceReadId) {
+    if (!workspaceRef) {
       setProjects([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "businesses",
-          workspaceReadId,
-          "Projects",
-        ),
+        collection(workspaceRef, "Projects"),
         limit(100),
       ),
       (snap) => {
@@ -2222,22 +1880,17 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [workspaceReadId]);
+  }, [workspaceRef]);
 
   useEffect(() => {
-    if (!workspaceReadId) {
+    if (!workspaceRef) {
       setLists([]);
       return;
     }
 
     const unsubscribe = onSnapshot(
       firestoreQuery(
-        collection(
-          db,
-          "businesses",
-          workspaceReadId,
-          "Lists",
-        ),
+        collection(workspaceRef, "Lists"),
         limit(100),
       ),
       (snap) => {
@@ -2260,7 +1913,7 @@ function DesktopSidebar() {
     );
 
     return () => unsubscribe();
-  }, [workspaceReadId]);
+  }, [workspaceRef]);
 
   const selectedProject = useMemo(() => {
     return findSelectedProject(projects, effectiveProjectId);
@@ -2296,13 +1949,27 @@ function DesktopSidebar() {
     null;
 
   function renderAvatar(sizeClass = "h-[20px] w-[20px]") {
+    const avatarSize = sizeClass.includes("30px") ? 30 : 20;
+
     if (profileAvatar) {
       return (
         <img
           src={profileAvatar}
           alt=""
+          width={avatarSize}
+          height={avatarSize}
+          draggable={false}
           className={`${sizeClass} shrink-0 object-cover`}
           style={{
+            display: "block",
+            width: `${avatarSize}px`,
+            height: `${avatarSize}px`,
+            minWidth: `${avatarSize}px`,
+            minHeight: `${avatarSize}px`,
+            maxWidth: `${avatarSize}px`,
+            maxHeight: `${avatarSize}px`,
+            flex: "0 0 auto",
+            objectFit: "cover",
             borderRadius: "6px",
             clipPath: "inset(0 round 6px)",
           }}
@@ -2314,6 +1981,14 @@ function DesktopSidebar() {
       <span
         className={`${sizeClass} flex shrink-0 items-center justify-center bg-[#FAFAFA] text-[9px] font-semibold uppercase text-[#858585]`}
         style={{
+          display: "inline-flex",
+          width: `${avatarSize}px`,
+          height: `${avatarSize}px`,
+          minWidth: `${avatarSize}px`,
+          minHeight: `${avatarSize}px`,
+          maxWidth: `${avatarSize}px`,
+          maxHeight: `${avatarSize}px`,
+          flex: "0 0 auto",
           borderRadius: "6px",
           clipPath: "inset(0 round 6px)",
         }}
@@ -2391,10 +2066,9 @@ function DesktopSidebar() {
   }
 
   async function createRelationshipList() {
-    const uid = cleanId(currentUser?.uid);
     const name = relationshipListName.trim().replace(/\s+/g, " ");
 
-    if (!uid || creatingRelationshipList) return;
+    if (!currentUser || !workspaceRef || creatingRelationshipList) return;
 
     if (!name) {
       setRelationshipListError("Enter a list name.");
@@ -2406,15 +2080,26 @@ function DesktopSidebar() {
 
     try {
       const listRef = await addDoc(
-        collection(db, "businesses", uid, "Lists"),
+        collection(workspaceRef, "Lists"),
         {
           name,
           title: name,
           listName: name,
           type: relationshipListRecordType,
           recordType: relationshipListRecordType,
-          view: "list",
+          view:
+            relationshipListRecordType === "pipeline"
+              ? "pipeline"
+              : relationshipListRecordType === "watchlist"
+                ? "watchlist"
+                : "table",
+          membershipMode: "manual",
+          autoPopulate: false,
+          memberCount: 0,
           active: true,
+          organisationId,
+          workspaceId,
+          createdByUid: currentUser.uid,
           archived: false,
           deleted: false,
           status: "active",
@@ -2437,20 +2122,23 @@ function DesktopSidebar() {
   }
 
   async function deleteRelationshipList(item: SidebarItem) {
-    const uid = cleanId(currentUser?.uid);
     const listId = cleanId(item.relationshipListId);
 
-    if (!uid || !listId || deletingRelationshipListId) return;
+    if (!workspaceRef || !listId || deletingRelationshipListId) return;
 
     setDeletingRelationshipListId(listId);
 
     try {
-      await deleteDoc(doc(db, "businesses", uid, "Lists", listId));
+      await deleteDoc(doc(workspaceRef, "Lists", listId));
       setOpenRelationshipListMenuId(null);
 
       const activeListPath = `/records/${encodeURIComponent(listId)}`;
-      if (pathname === activeListPath) {
-        router.replace("/records/All-Realtionships");
+
+      if (
+        pathname === activeListPath ||
+        pathname.startsWith(`${activeListPath}/`)
+      ) {
+        router.replace("/records/All-Relationships");
       }
     } catch (error) {
       console.error("Failed to delete relationship list:", error);
@@ -2459,7 +2147,7 @@ function DesktopSidebar() {
     }
   }
 
-  function openRenameDiscoverSearch(child: SidebarSubItem) {
+  function openRenameDiscoverSearch(child: SidebarSubItem | SidebarItem) {
     const discoverSearchId = cleanId(child.discoverSearchId);
 
     if (!discoverSearchId || renamingDiscoverSearchId) {
@@ -2481,7 +2169,6 @@ function DesktopSidebar() {
   }
 
   async function saveDiscoverSearchRename() {
-    const uid = cleanId(currentUser?.uid);
     const discoverSearchId = cleanId(editingDiscoverSearchId);
     const cleanedName = renameDiscoverValue.trim().replace(/\s+/g, " ");
     const currentSearch = discoverHistory.find(
@@ -2491,7 +2178,7 @@ function DesktopSidebar() {
       ? getDiscoverHistoryDisplayName(currentSearch)
       : "";
 
-    if (!uid || !discoverSearchId || renamingDiscoverSearchId) {
+    if (!workspaceRef || !discoverSearchId || renamingDiscoverSearchId) {
       return;
     }
 
@@ -2510,7 +2197,7 @@ function DesktopSidebar() {
 
     try {
       await updateDoc(
-        doc(db, "users", uid, "redditSearches", discoverSearchId),
+        doc(workspaceRef, "redditSearches", discoverSearchId),
         { name: cleanedName },
       );
 
@@ -2527,11 +2214,10 @@ function DesktopSidebar() {
     }
   }
 
-  async function deleteDiscoverSearch(child: SidebarSubItem) {
-    const uid = cleanId(currentUser?.uid);
+  async function deleteDiscoverSearch(child: SidebarSubItem | SidebarItem) {
     const discoverSearchId = cleanId(child.discoverSearchId);
 
-    if (!uid || !discoverSearchId || deletingDiscoverSearchId) {
+    if (!workspaceRef || !discoverSearchId || deletingDiscoverSearchId) {
       return;
     }
 
@@ -2549,9 +2235,7 @@ function DesktopSidebar() {
 
     try {
       const searchRef = doc(
-        db,
-        "users",
-        uid,
+        workspaceRef,
         "redditSearches",
         discoverSearchId,
       );
@@ -2587,10 +2271,9 @@ function DesktopSidebar() {
   }
 
   async function deleteTrackedSearch(item: SidebarItem) {
-    const uid = cleanId(currentUser?.uid);
     const trackedSearchDocumentId = cleanId(item.trackedSearchDocumentId);
 
-    if (!uid || !trackedSearchDocumentId || deletingTrackedSearchId) {
+    if (!workspaceRef || !trackedSearchDocumentId || deletingTrackedSearchId) {
       return;
     }
 
@@ -2608,9 +2291,7 @@ function DesktopSidebar() {
 
     try {
       const trackedSearchRef = doc(
-        db,
-        "users",
-        uid,
+        workspaceRef,
         "trackedSearches",
         trackedSearchDocumentId,
       );
@@ -2934,100 +2615,198 @@ function DesktopSidebar() {
 
             <nav className="space-y-[1px]" aria-label={section.label}>
               {section.items.map((item) => {
+                const discoverSearchId = cleanId(item.discoverSearchId);
                 const trackedSearchDocumentId = cleanId(
                   item.trackedSearchDocumentId,
                 );
+                const trackedSearchCanonicalId = cleanId(
+                  item.trackedSearchCanonicalId,
+                );
                 const relationshipListId = cleanId(item.relationshipListId);
 
+                const trackedSearchHrefId = getTrackedSearchIdFromHref(item.href);
+                const trackedSearchAliases = new Set(
+                  [
+                    trackedSearchDocumentId,
+                    trackedSearchCanonicalId,
+                    trackedSearchHrefId,
+                  ].filter(Boolean),
+                );
+
+                const isPipelineOverview =
+                  item.href === "/pipeline" && item.label === "Opportunities";
+
+                const active = discoverSearchId
+                  ? pathname === "/discover" &&
+                    currentDiscoverSearchId === discoverSearchId
+                  : trackedSearchAliases.size > 0
+                    ? pathname === "/opportunity-feed/alerts" &&
+                      Boolean(currentTrackedSearchId) &&
+                      trackedSearchAliases.has(currentTrackedSearchId)
+                    : isPipelineOverview
+                      ? pathname === "/pipeline" &&
+                        !currentTrackedSearchId &&
+                        !currentPipelineId
+                      : isSidebarHrefActive(pathname, item.href, item.exact);
+
+                const discoverMenuOpen =
+                  Boolean(discoverSearchId) &&
+                  openDiscoverSearchMenuId === discoverSearchId;
+                const trackedMenuOpen =
+                  Boolean(trackedSearchDocumentId) &&
+                  openTrackedSearchMenuId === trackedSearchDocumentId;
+                const relationshipMenuOpen =
+                  Boolean(relationshipListId) &&
+                  openRelationshipListMenuId === relationshipListId;
+
+                const menuOpen =
+                  discoverMenuOpen || trackedMenuOpen || relationshipMenuOpen;
+
+                const editing =
+                  Boolean(discoverSearchId) &&
+                  editingDiscoverSearchId === discoverSearchId;
+
+                const deleting = trackedSearchDocumentId
+                  ? deletingTrackedSearchId === trackedSearchDocumentId
+                  : relationshipListId
+                    ? deletingRelationshipListId === relationshipListId
+                    : discoverSearchId
+                      ? deletingDiscoverSearchId === discoverSearchId
+                      : false;
+
+                const renaming =
+                  Boolean(discoverSearchId) &&
+                  renamingDiscoverSearchId === discoverSearchId;
+
                 return (
-                  <LightfieldSidebarGroup
-                    key={`${section.label}-${item.label}`}
-                    item={item}
-                    pathname={pathname}
-                    currentDiscoverSearchId={currentDiscoverSearchId}
-                    currentTrackedSearchId={currentTrackedSearchId}
-                    currentPipelineId={currentPipelineId}
-                    collapsed={collapsed}
-                    open={true}
-                    onToggle={() => undefined}
-                    trackedSearchMenuOpen={
-                      Boolean(trackedSearchDocumentId) &&
-                      openTrackedSearchMenuId === trackedSearchDocumentId
-                    }
-                    deletingTrackedSearch={
-                      Boolean(trackedSearchDocumentId) &&
-                      deletingTrackedSearchId === trackedSearchDocumentId
-                    }
-                    onToggleTrackedSearchMenu={
-                      trackedSearchDocumentId
-                        ? () =>
-                            setOpenTrackedSearchMenuId((current) =>
-                              current === trackedSearchDocumentId
-                                ? null
-                                : trackedSearchDocumentId,
-                            )
-                        : undefined
-                    }
-                    onDeleteTrackedSearch={
-                      trackedSearchDocumentId
-                        ? () => deleteTrackedSearch(item)
-                        : undefined
-                    }
-                    relationshipListMenuOpen={
-                      Boolean(relationshipListId) &&
-                      openRelationshipListMenuId === relationshipListId
-                    }
-                    deletingRelationshipList={
-                      Boolean(relationshipListId) &&
-                      deletingRelationshipListId === relationshipListId
-                    }
-                    onToggleRelationshipListMenu={
-                      relationshipListId
-                        ? () =>
-                            setOpenRelationshipListMenuId((current) =>
-                              current === relationshipListId
-                                ? null
-                                : relationshipListId,
-                            )
-                        : undefined
-                    }
-                    onDeleteRelationshipList={
-                      relationshipListId
-                        ? () => void deleteRelationshipList(item)
-                        : undefined
-                    }
-                    openDiscoverSearchMenuId={openDiscoverSearchMenuId}
-                    deletingDiscoverSearchId={deletingDiscoverSearchId}
-                    renamingDiscoverSearchId={renamingDiscoverSearchId}
-                    editingDiscoverSearchId={editingDiscoverSearchId}
-                    renameDiscoverValue={renameDiscoverValue}
-                    renameDiscoverError={renameDiscoverError}
-                    onRenameDiscoverValueChange={(value) => {
-                      setRenameDiscoverValue(value);
-                      if (renameDiscoverError) setRenameDiscoverError(null);
-                    }}
-                    onCommitDiscoverSearchRename={() =>
-                      void saveDiscoverSearchRename()
-                    }
-                    onCancelDiscoverSearchRename={cancelDiscoverSearchRename}
-                    onToggleDiscoverSearchMenu={(child) => {
-                      const discoverSearchId = cleanId(child.discoverSearchId);
+                  <React.Fragment key={`${section.label}-${item.label}-${item.href}`}>
+                    <SimpleSidebarItem
+                      item={item}
+                      active={active}
+                      collapsed={collapsed}
+                      menuOpen={menuOpen}
+                      deleting={deleting}
+                      renaming={renaming}
+                      editing={editing}
+                      renameValue={renameDiscoverValue}
+                      renameError={
+                        editing ? renameDiscoverError : null
+                      }
+                      onRenameValueChange={
+                        discoverSearchId
+                          ? (value) => {
+                              setRenameDiscoverValue(value);
+                              if (renameDiscoverError) {
+                                setRenameDiscoverError(null);
+                              }
+                            }
+                          : undefined
+                      }
+                      onCommitRename={
+                        discoverSearchId
+                          ? () => void saveDiscoverSearchRename()
+                          : undefined
+                      }
+                      onCancelRename={
+                        discoverSearchId ? cancelDiscoverSearchRename : undefined
+                      }
+                      onToggleMenu={
+                        discoverSearchId
+                          ? () =>
+                              setOpenDiscoverSearchMenuId((current) =>
+                                current === discoverSearchId
+                                  ? null
+                                  : discoverSearchId,
+                              )
+                          : trackedSearchDocumentId
+                            ? () =>
+                                setOpenTrackedSearchMenuId((current) =>
+                                  current === trackedSearchDocumentId
+                                    ? null
+                                    : trackedSearchDocumentId,
+                                )
+                            : relationshipListId
+                              ? () =>
+                                  setOpenRelationshipListMenuId((current) =>
+                                    current === relationshipListId
+                                      ? null
+                                      : relationshipListId,
+                                  )
+                              : undefined
+                      }
+                      onRename={
+                        discoverSearchId
+                          ? () => openRenameDiscoverSearch(item)
+                          : undefined
+                      }
+                      onDelete={
+                        discoverSearchId
+                          ? () => void deleteDiscoverSearch(item)
+                          : trackedSearchDocumentId
+                            ? () => void deleteTrackedSearch(item)
+                            : relationshipListId
+                              ? () => void deleteRelationshipList(item)
+                              : undefined
+                      }
+                    />
 
-                      if (!discoverSearchId) return;
+                    {!collapsed && item.children?.length ? (
+                      <div className="mt-[1px] space-y-[1px]">
+                        {item.children.map((child) => {
+                          const ChildIcon = child.icon;
+                          const childTrackedSearchId = cleanId(
+                            child.trackedSearchId,
+                          );
+                          const childPipelineId = cleanId(child.pipelineId);
 
-                      setOpenDiscoverSearchMenuId((current) =>
-                        current === discoverSearchId
-                          ? null
-                          : discoverSearchId,
-                      );
-                    }}
-                    onRenameDiscoverSearch={(child) =>
-                      openRenameDiscoverSearch(child)
-                    }
-                    onDeleteDiscoverSearch={(child) =>
-                      void deleteDiscoverSearch(child)
-                    }
-                  />
+                          const childActive = childTrackedSearchId
+                            ? pathname === "/pipeline" &&
+                              currentTrackedSearchId === childTrackedSearchId
+                            : childPipelineId
+                              ? pathname === "/pipeline" &&
+                                currentPipelineId === childPipelineId
+                              : isSidebarHrefActive(
+                                  pathname,
+                                  child.href,
+                                  child.exact,
+                                );
+
+                          return (
+                            <Link
+                              key={`${child.label}-${child.href}`}
+                              href={child.href}
+                              aria-current={childActive ? "page" : undefined}
+                              className={[
+                                "flex h-[28px] w-full items-center gap-[7px] rounded-[6px] py-0 pl-[7px] pr-[7px] text-[12.5px] font-[430] transition-colors duration-100",
+                                childActive
+                                  ? "bg-black/[0.05] text-[#303030]"
+                                  : "text-[#686868] hover:bg-black/[0.04] hover:text-[#3f3f3f]",
+                              ].join(" ")}
+                            >
+                              {ChildIcon ? (
+                                <ChildIcon
+                                  className="h-[14px] w-[14px] shrink-0 text-[#777777]"
+                                  strokeWidth={1.7}
+                                />
+                              ) : (
+                                <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
+                              )}
+
+                              <span className="min-w-0 flex-1 truncate">
+                                {child.label}
+                              </span>
+
+                              {child.count ? (
+                                <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[10px] font-medium text-[#4b8fe6]">
+                                  {child.count}
+                                </span>
+                              ) : null}
+                            </Link>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </React.Fragment>
                 );
               })}
             </nav>
@@ -3075,7 +2854,22 @@ function DesktopSidebar() {
             src={selectedProjectLogo}
             alt={selectedProjectName}
             title={selectedProjectName}
+            width={20}
+            height={20}
+            draggable={false}
             className="h-[20px] w-[20px] rounded-[5px] object-cover"
+            style={{
+              display: "block",
+              width: "20px",
+              height: "20px",
+              minWidth: "20px",
+              minHeight: "20px",
+              maxWidth: "20px",
+              maxHeight: "20px",
+              objectFit: "cover",
+              borderRadius: "5px",
+              flex: "0 0 auto",
+            }}
           />
         ) : null}
       </div>
@@ -3351,8 +3145,15 @@ function MobileTopShell() {
 export default function BanticoSidebarShell() {
   return (
     <>
-      <DesktopSidebar />
-      <MobileTopShell />
+      <style>{`
+        .bantico-sidebar-shell-safe img {
+          max-width: 100%;
+        }
+      `}</style>
+      <div className="bantico-sidebar-shell-safe contents">
+        <DesktopSidebar />
+        <MobileTopShell />
+      </div>
     </>
   );
 }

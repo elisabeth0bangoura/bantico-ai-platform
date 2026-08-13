@@ -90,6 +90,7 @@ type AddLeadModalProps = {
   relationships?: OpportunityRelationshipOption[];
   relationshipsLoading?: boolean;
   userId?: string;
+  organisationId?: string;
   workspaceId?: string;
   pipelineId?: string;
   onClose: () => void;
@@ -190,6 +191,7 @@ export default function AddLeadModal({
   relationships = [],
   relationshipsLoading = false,
   userId,
+  organisationId,
   workspaceId,
   pipelineId,
   onClose,
@@ -431,6 +433,11 @@ export default function AddLeadModal({
       const resolvedUserId = clean(
         userId || auth.currentUser?.uid || authenticatedUserId,
       );
+      const resolvedOrganisationId = clean(
+        organisationId ||
+          urlSearchParams.get("organisationId") ||
+          urlSearchParams.get("organizationId"),
+      );
       const resolvedWorkspaceId = clean(
         workspaceId ||
           urlSearchParams.get("workspaceId") ||
@@ -441,7 +448,9 @@ export default function AddLeadModal({
       );
 
       const isWorkspacePipeline =
-        Boolean(resolvedWorkspaceId) && Boolean(resolvedPipelineId);
+        Boolean(resolvedOrganisationId) &&
+        Boolean(resolvedWorkspaceId) &&
+        Boolean(resolvedPipelineId);
 
       if (isWorkspacePipeline) {
         if (!resolvedUserId) {
@@ -455,8 +464,8 @@ export default function AddLeadModal({
 
         const stagePeopleCollection = collection(
           db,
-          "users",
-          resolvedUserId,
+          "Organisation",
+          resolvedOrganisationId,
           "WorkSpace",
           resolvedWorkspaceId,
           "Pipeline",
@@ -499,6 +508,7 @@ export default function AddLeadModal({
             : {}),
           relationshipOptionId: selectedRelationship.id,
           pipelineId: resolvedPipelineId,
+          organisationId: resolvedOrganisationId,
           workspaceId: resolvedWorkspaceId,
           ownerUid: resolvedUserId,
           ownerUidForReads: resolvedUserId,
@@ -510,7 +520,8 @@ export default function AddLeadModal({
           createdAt,
           updatedAt: createdAt,
           firestorePath:
-            `users/${resolvedUserId}/WorkSpace/${resolvedWorkspaceId}/` +
+            `Organisation/${resolvedOrganisationId}/` +
+            `WorkSpace/${resolvedWorkspaceId}/` +
             `Pipeline/${resolvedPipelineId}/Stages/${selectedStageId}/` +
             `People/${opportunityRef.id}`,
         };
@@ -521,8 +532,8 @@ export default function AddLeadModal({
           await updateDoc(
             doc(
               db,
-              "users",
-              resolvedUserId,
+              "Organisation",
+              resolvedOrganisationId,
               "WorkSpace",
               resolvedWorkspaceId,
               "Pipeline",

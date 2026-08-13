@@ -1,425 +1,1724 @@
-// Integrations/gmail/connectGmail.js
+"use strict";
 
-const { onRequest } = require("firebase-functions/v2/https");
-const { defineSecret } = require("firebase-functions/params");
-const admin = require("firebase-admin");
+const {
+  getApps,
+  initializeApp,
+} = require("firebase-admin/app");
 
-if (!admin.apps.length) admin.initializeApp();
+const {
+  FieldValue,
+  getFirestore,
+} = require("firebase-admin/firestore");
 
-const db = admin.firestore();
+const {
+  defineSecret,
+} = require("firebase-functions/params");
 
-const GOOGLE_CLIENT_ID = defineSecret("GOOGLE_CLIENT_ID");
-const GOOGLE_CLIENT_SECRET = defineSecret("GOOGLE_CLIENT_SECRET");
+const {
+  HttpsError,
+  onCall,
+} = require("firebase-functions/v2/https");
 
-const APP_BASE_URL = "https://app.bantico.com";
-const REDIRECT_URI = "https://connectgmail-snzoakuexq-ey.a.run.app";
-const GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
-
-function setCors(res) {
-  res.set("Access-Control-Allow-Origin", "*");
-  res.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+if (getApps().length === 0) {
+  initializeApp();
 }
 
-function encodeState(payload) {
-  return Buffer.from(JSON.stringify(payload)).toString("base64url");
+const db = getFirestore();
+
+const REGION = "europe-west3";
+
+const GOOGLE_GMAIL_CLIENT_ID =
+  defineSecret("GOOGLE_GMAIL_CLIENT_ID");
+
+const GOOGLE_GMAIL_CLIENT_SECRET =
+  defineSecret("GOOGLE_GMAIL_CLIENT_SECRET");
+
+const GOOGLE_TOKEN_URL =
+  "https://oauth2.googleapis.com/token";
+
+const GMAIL_API_ROOT =
+  "https://gmail.googleapis.com/gmail/v1/users/me";
+
+const MAX_THREAD_RESULTS = 100;
+const DEFAULT_THREAD_RESULTS = 50;
+const MAX_BODY_CHARS = 200_000;
+const GOOGLE_REQUEST_CONCURRENCY = 6;
+
+function cleanString(value) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
 }
 
-function decodeState(rawState) {
-  if (!rawState) {
-    return {
-      uid: "",
-      from: "settings",
-      returnTo: "",
-      errorReturnTo: "",
-    };
+function requireAuth(request) {
+  const uid = request.auth?.uid;
+
+  if (!uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "You must be signed in to sync Gmail.",
+    );
   }
 
-  const value = String(rawState);
+  return uid;
+}
 
-  try {
-    const decoded = Buffer.from(value, "base64url").toString("utf8");
-    const parsed = JSON.parse(decoded);
+function requireId(value, name) {
+  const id = cleanString(value);
 
-    return {
-      uid: parsed.uid || "",
-      from: parsed.from || "settings",
-      returnTo: parsed.returnTo || "",
-      errorReturnTo: parsed.errorReturnTo || "",
-    };
-  } catch {}
+  if (
+    !id ||
+    id.length > 300 ||
+    id.includes("/")
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${name} is invalid.`,
+    );
+  }
 
-  try {
-    const parsed = JSON.parse(value);
+  return id;
+}
 
-    return {
-      uid: parsed.uid || "",
-      from: parsed.from || "settings",
-      returnTo: parsed.returnTo || "",
-      errorReturnTo: parsed.errorReturnTo || "",
-    };
-  } catch {}
+function clampThreadLimit(value) {
+  const parsed = Number(value);
+
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_THREAD_RESULTS;
+  }
+
+  return Math.max(
+    1,
+    Math.min(
+      MAX_THREAD_RESULTS,
+      Math.floor(parsed),
+    ),
+  );
+}
+
+function getRefs({
+  organisationId,
+  workspaceId,
+  uid,
+}) {
+  const organisationRef =
+    db
+      .collection("Organisation")
+      .doc(organisationId);
+
+  const workspaceRef =
+    organisationRef
+      .collection("WorkSpace")
+      .doc(workspaceId);
+
+  const personRef =
+    workspaceRef
+      .collection("People")
+      .doc(uid);
+
+  const integrationRef =
+    workspaceRef
+      .collection("Integrations")
+      .doc("gmail");
+
+  /*
+   * Keep OAuth tokens outside client-readable Firestore paths.
+   * This mirrors the existing Gmail OAuth backend.
+   */
+  const privateTokenRef =
+    db
+      .collection("PrivateIntegrationTokens")
+      .doc(
+        `${organisationId}__${workspaceId}__${uid}__gmail`,
+      );
+
+  const userRef =
+    db
+      .collection("users")
+      .doc(uid);
 
   return {
-    uid: value,
-    from: "settings",
-    returnTo: "",
-    errorReturnTo: "",
+    organisationRef,
+    workspaceRef,
+    personRef,
+    integrationRef,
+    privateTokenRef,
+    userRef,
   };
 }
 
-function isAllowedRedirectUrl(url) {
-  if (!url) return false;
+async function requireWorkspaceAccess({
+  organisationId,
+  workspaceId,
+  uid,
+}) {
+  const refs =
+    getRefs({
+      organisationId,
+      workspaceId,
+      uid,
+    });
 
-  try {
-    const parsed = new URL(url);
+  const [
+    organisationSnap,
+    workspaceSnap,
+    personSnap,
+  ] = await Promise.all([
+    refs.organisationRef.get(),
+    refs.workspaceRef.get(),
+    refs.personRef.get(),
+  ]);
 
-    return (
-      parsed.origin === "https://app.bantico.com" ||
-      parsed.origin === "https://bantico.com" ||
-      parsed.origin === "http://localhost:3000" ||
-      parsed.origin === "http://localhost:3001" ||
-      parsed.origin === "http://localhost:3002" ||
-      parsed.origin === "http://localhost:3003" ||
-      parsed.origin === "http://localhost:3004"
+  if (
+    !organisationSnap.exists ||
+    !workspaceSnap.exists
+  ) {
+    throw new HttpsError(
+      "not-found",
+      "Workspace not found.",
     );
-  } catch {
-    return false;
-  }
-}
-
-function appendParams(url, paramsToAdd) {
-  const parsed = new URL(url);
-
-  Object.entries(paramsToAdd).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== "") {
-      parsed.searchParams.set(key, String(value));
-    }
-  });
-
-  return parsed.toString();
-}
-
-function buildRedirectUrl({ from, gmail, reason, email, returnTo, errorReturnTo }) {
-  const isError = gmail === "error";
-
-  const preferredUrl = isError ? errorReturnTo : returnTo;
-
-  if (isAllowedRedirectUrl(preferredUrl)) {
-    return appendParams(preferredUrl, {
-      gmail,
-      reason,
-      email,
-    });
   }
 
-  if (from === "onboarding") {
-    const params = new URLSearchParams({
-      step: isError ? "connectGmail" : "connectSlack",
-      gmail,
-    });
+  const organisation =
+    organisationSnap.data() || {};
 
-    if (reason) params.set("reason", reason);
-    if (email) params.set("email", email);
+  const workspace =
+    workspaceSnap.data() || {};
 
-    return `${APP_BASE_URL}/signup/add-username?${params.toString()}`;
+  const person =
+    personSnap.exists
+      ? personSnap.data() || {}
+      : {};
+
+  const owner =
+    organisation.ownerUid === uid ||
+    workspace.ownerUid === uid;
+
+  const activePerson =
+    personSnap.exists &&
+    person.active !== false &&
+    person.status !== "disabled";
+
+  if (!owner && !activePerson) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this workspace.",
+    );
   }
 
-  const params = new URLSearchParams({
-    gmail,
-  });
-
-  if (reason) params.set("reason", reason);
-  if (email) params.set("email", email);
-
-  return `${APP_BASE_URL}/settings?${params.toString()}`;
+  return refs;
 }
 
-function buildGoogleOAuthUrl({ uid, from, returnTo, errorReturnTo }) {
-  const state = encodeState({
-    uid,
-    from,
-    returnTo,
-    errorReturnTo,
-  });
+async function parseJson(response) {
+  const text =
+    await response.text();
 
-  const params = new URLSearchParams({
-    client_id: GOOGLE_CLIENT_ID.value(),
-    redirect_uri: REDIRECT_URI,
-    response_type: "code",
-    access_type: "offline",
-    prompt: "consent",
-    include_granted_scopes: "true",
-    scope: GMAIL_SEND_SCOPE,
-    state,
-  });
+  if (!text) {
+    return {};
+  }
 
-  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-}
-
-async function getGmailEmail(accessToken) {
   try {
-    const profileRes = await fetch(
-      "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+    return JSON.parse(text);
+  } catch {
+    return {
+      raw: text,
+    };
+  }
+}
+
+async function refreshAccessToken({
+  refreshToken,
+  clientId,
+  clientSecret,
+}) {
+  const body =
+    new URLSearchParams({
+      refresh_token:
+        refreshToken,
+      client_id:
+        clientId,
+      client_secret:
+        clientSecret,
+      grant_type:
+        "refresh_token",
+    });
+
+  const response =
+    await fetch(
+      GOOGLE_TOKEN_URL,
+      {
+        method:
+          "POST",
+        headers: {
+          "Content-Type":
+            "application/x-www-form-urlencoded",
+        },
+        body:
+          body.toString(),
+      },
+    );
+
+  const data =
+    await parseJson(response);
+
+  if (!response.ok) {
+    throw new HttpsError(
+      "failed-precondition",
+      cleanString(
+        data.error_description,
+      ) ||
+        cleanString(
+          data.error,
+        ) ||
+        "Could not refresh Gmail access.",
+    );
+  }
+
+  return data;
+}
+
+async function getVerifiedAccess({
+  refs,
+  clientId,
+  clientSecret,
+}) {
+  const tokenSnap =
+    await refs.privateTokenRef.get();
+
+  if (!tokenSnap.exists) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Gmail is not connected.",
+    );
+  }
+
+  const tokenData =
+    tokenSnap.data() || {};
+
+  let accessToken =
+    cleanString(
+      tokenData.accessToken,
+    );
+
+  const refreshToken =
+    cleanString(
+      tokenData.refreshToken,
+    );
+
+  const expiresAtMs =
+    Number(
+      tokenData.expiresAtMs,
+    ) || 0;
+
+  if (
+    !accessToken ||
+    expiresAtMs <
+      Date.now() + 60_000
+  ) {
+    if (!refreshToken) {
+      throw new HttpsError(
+        "failed-precondition",
+        "The Gmail connection expired. Reconnect Gmail.",
+      );
+    }
+
+    const refreshed =
+      await refreshAccessToken({
+        refreshToken,
+        clientId,
+        clientSecret,
+      });
+
+    accessToken =
+      cleanString(
+        refreshed.access_token,
+      );
+
+    if (!accessToken) {
+      throw new HttpsError(
+        "internal",
+        "Google did not return a refreshed Gmail access token.",
+      );
+    }
+
+    await refs.privateTokenRef.set(
+      {
+        accessToken,
+        expiresAtMs:
+          Date.now() +
+          (
+            Number(
+              refreshed.expires_in,
+            ) || 3600
+          ) *
+            1000,
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      {
+        merge:
+          true,
+      },
+    );
+  }
+
+  const profileResponse =
+    await fetch(
+      `${GMAIL_API_ROOT}/profile`,
       {
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          Authorization:
+            `Bearer ${accessToken}`,
+          Accept:
+            "application/json",
         },
-      }
+      },
     );
 
-    const profileData = await profileRes.json();
+  const profile =
+    await parseJson(
+      profileResponse,
+    );
 
-    if (profileRes.ok && profileData?.emailAddress) {
-      return profileData.emailAddress;
-    }
-
-    console.error("[connectGmail] Gmail profile failed", profileData);
-  } catch (error) {
-    console.error("[connectGmail] Gmail profile error", error?.message || error);
+  if (!profileResponse.ok) {
+    throw new HttpsError(
+      "failed-precondition",
+      cleanString(
+        profile.error?.message,
+      ) ||
+        "Could not verify the Gmail connection.",
+    );
   }
 
-  return "";
+  const accountEmail =
+    normalizeEmail(
+      profile.emailAddress,
+    );
+
+  if (!accountEmail) {
+    throw new HttpsError(
+      "internal",
+      "Gmail did not return the connected account email.",
+    );
+  }
+
+  return {
+    accessToken,
+    accountEmail,
+  };
 }
 
-exports.connectGmail = onRequest(
-  {
-    region: "europe-west3",
-    timeoutSeconds: 60,
-    secrets: [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET],
-  },
-  async (req, res) => {
-    setCors(res);
+function normalizeEmail(value) {
+  const email =
+    cleanString(value)
+      .replace(/^mailto:/i, "")
+      .toLowerCase();
 
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
+  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(
+    email,
+  )
+    ? email
+    : "";
+}
+
+function extractEmails(value) {
+  const raw =
+    cleanString(value);
+
+  if (!raw) {
+    return [];
+  }
+
+  const matches =
+    raw.match(
+      /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
+    ) || [];
+
+  return Array.from(
+    new Set(
+      matches
+        .map(normalizeEmail)
+        .filter(Boolean),
+    ),
+  );
+}
+
+function extractDisplayName(value) {
+  const raw =
+    cleanString(value);
+
+  if (!raw) {
+    return "";
+  }
+
+  const bracketIndex =
+    raw.indexOf("<");
+
+  const name =
+    (
+      bracketIndex >= 0
+        ? raw.slice(
+            0,
+            bracketIndex,
+          )
+        : raw.replace(
+            /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
+            "",
+          )
+    )
+      .replace(
+        /^["'\s]+|["'\s,;]+$/g,
+        "",
+      )
+      .trim();
+
+  return name;
+}
+
+function headerMap(message) {
+  const headers =
+    message?.payload?.headers;
+
+  if (!Array.isArray(headers)) {
+    return {};
+  }
+
+  const result = {};
+
+  for (const header of headers) {
+    const name =
+      cleanString(
+        header?.name,
+      ).toLowerCase();
+
+    if (
+      name &&
+      result[name] === undefined
+    ) {
+      result[name] =
+        cleanString(
+          header?.value,
+        );
     }
+  }
 
-    try {
-      if (req.method === "GET" && !req.query.code) {
-        const uid = String(req.query.uid || "");
-        const from = String(req.query.from || "settings");
-        const returnTo = String(req.query.returnTo || "");
-        const errorReturnTo = String(req.query.errorReturnTo || "");
+  return result;
+}
 
-        if (!uid) {
-          return res.status(400).send("Missing uid");
-        }
+function decodeBase64Url(value) {
+  const raw =
+    cleanString(value);
 
-        const authUrl = buildGoogleOAuthUrl({
-          uid,
-          from,
-          returnTo,
-          errorReturnTo,
-        });
+  if (!raw) {
+    return "";
+  }
 
-        return res.redirect(authUrl);
-      }
-
-      if (
-        req.method === "POST" &&
-        (req.body?.action === "start_gmail_oauth" ||
-          req.body?.action === "start_oauth")
-      ) {
-        const uid = String(req.body.uid || "");
-        const from = String(req.body.from || "settings");
-        const returnTo = String(req.body.returnTo || "");
-        const errorReturnTo = String(req.body.errorReturnTo || "");
-
-        if (!uid) {
-          return res.status(400).json({
-            error: "Missing uid.",
-          });
-        }
-
-        const authUrl = buildGoogleOAuthUrl({
-          uid,
-          from,
-          returnTo,
-          errorReturnTo,
-        });
-
-        return res.status(200).json({
-          authUrl,
-        });
-      }
-
-      if (req.method === "GET" && req.query.code) {
-        const code = String(req.query.code || "");
-        const state = decodeState(req.query.state);
-
-        const uid = state.uid;
-        const from = state.from || "settings";
-        const returnTo = state.returnTo || "";
-        const errorReturnTo = state.errorReturnTo || "";
-
-        if (!uid) {
-          return res.redirect(
-            buildRedirectUrl({
-              from,
-              gmail: "error",
-              reason: "missing_uid",
-              returnTo,
-              errorReturnTo,
-            })
-          );
-        }
-
-        const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            code,
-            client_id: GOOGLE_CLIENT_ID.value(),
-            client_secret: GOOGLE_CLIENT_SECRET.value(),
-            redirect_uri: REDIRECT_URI,
-            grant_type: "authorization_code",
-          }),
-        });
-
-        const tokenData = await tokenRes.json();
-
-        if (!tokenRes.ok || tokenData.error) {
-          console.error("[connectGmail] token exchange failed", tokenData);
-
-          return res.redirect(
-            buildRedirectUrl({
-              from,
-              gmail: "error",
-              reason: tokenData.error || "token_exchange_failed",
-              returnTo,
-              errorReturnTo,
-            })
-          );
-        }
-
-        const accessToken = tokenData.access_token || "";
-        const refreshToken = tokenData.refresh_token || "";
-        const expiresIn = Number(tokenData.expires_in || 3600);
-        const scope = tokenData.scope || GMAIL_SEND_SCOPE;
-
-        if (!accessToken) {
-          return res.redirect(
-            buildRedirectUrl({
-              from,
-              gmail: "error",
-              reason: "missing_access_token",
-              returnTo,
-              errorReturnTo,
-            })
-          );
-        }
-
-        const gmailEmail = await getGmailEmail(accessToken);
-
-        const expiresAt = admin.firestore.Timestamp.fromMillis(
-          Date.now() + expiresIn * 1000
+  try {
+    const normalized =
+      raw
+        .replace(
+          /-/g,
+          "+",
+        )
+        .replace(
+          /_/g,
+          "/",
         );
 
-        const integrationPayload = {
-          provider: "gmail",
-          connected: true,
-          email: gmailEmail,
-          scope,
-          accessToken,
-          expiresAt,
-          connectedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        };
+    const padding =
+      normalized.length % 4;
 
-        if (refreshToken) {
-          integrationPayload.refreshToken = refreshToken;
-        }
+    const padded =
+      padding
+        ? normalized +
+          "=".repeat(
+            4 - padding,
+          )
+        : normalized;
 
-        await Promise.all([
-          db.collection("businesses").doc(uid).set(
-            {
-              gmailConnected: true,
-              gmailEmail,
-              gmailConnectedAt: admin.firestore.FieldValue.serverTimestamp(),
+    return Buffer
+      .from(
+        padded,
+        "base64",
+      )
+      .toString(
+        "utf8",
+      );
+  } catch {
+    return "";
+  }
+}
 
-              integrations: {
-                gmail: {
-                  connected: true,
-                  email: gmailEmail,
-                  accessToken,
-                  ...(refreshToken ? { refreshToken } : {}),
-                  scope,
-                  expiresAt,
-                  connectedAt: admin.firestore.FieldValue.serverTimestamp(),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-                },
-              },
+function collectBodies(part, result) {
+  if (
+    !part ||
+    typeof part !== "object"
+  ) {
+    return;
+  }
 
-              onboarding: {
-                step: "connect-gmail",
-                gmailConnected: true,
-                connectGmailConnectedAt:
-                  admin.firestore.FieldValue.serverTimestamp(),
-              },
+  const mimeType =
+    cleanString(
+      part.mimeType,
+    ).toLowerCase();
 
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          ),
+  const bodyData =
+    cleanString(
+      part.body?.data,
+    );
 
-          db
-            .collection("businesses")
-            .doc(uid)
-            .collection("integrations")
-            .doc("gmail")
-            .set(integrationPayload, { merge: true }),
+  if (bodyData) {
+    const decoded =
+      decodeBase64Url(
+        bodyData,
+      );
 
-          db.collection("users").doc(uid).set(
-            {
-              gmailConnected: true,
-              gmailEmail,
-              onboarding: {
-                step: "connect-gmail",
-                gmailConnected: true,
-                connectGmailConnectedAt:
-                  admin.firestore.FieldValue.serverTimestamp(),
-              },
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          ),
-        ]);
-
-        console.log("[connectGmail] connected", {
-          uid,
-          gmailEmail,
-          from,
-        });
-
-        return res.redirect(
-          buildRedirectUrl({
-            from,
-            gmail: "connected",
-            email: gmailEmail,
-            returnTo,
-            errorReturnTo,
-          })
-        );
-      }
-
-      return res.status(405).json({
-        error: "Method not allowed.",
-      });
-    } catch (error) {
-      console.error("[connectGmail] error", error?.message || error);
-
-      return res.redirect(
-        buildRedirectUrl({
-          from: "onboarding",
-          gmail: "error",
-          reason: "server_error",
-          errorReturnTo: "",
-          returnTo: "",
-        })
+    if (
+      decoded &&
+      mimeType === "text/plain"
+    ) {
+      result.text.push(
+        decoded,
+      );
+    } else if (
+      decoded &&
+      mimeType === "text/html"
+    ) {
+      result.html.push(
+        decoded,
       );
     }
   }
-);
+
+  if (
+    cleanString(
+      part.filename,
+    )
+  ) {
+    result.attachments.push({
+      filename:
+        cleanString(
+          part.filename,
+        ),
+      mimeType:
+        cleanString(
+          part.mimeType,
+        ),
+      attachmentId:
+        cleanString(
+          part.body?.attachmentId,
+        ),
+      size:
+        Number(
+          part.body?.size,
+        ) || 0,
+    });
+  }
+
+  const parts =
+    Array.isArray(
+      part.parts,
+    )
+      ? part.parts
+      : [];
+
+  for (const child of parts) {
+    collectBodies(
+      child,
+      result,
+    );
+  }
+}
+
+function stripHtml(value) {
+  return cleanString(value)
+    .replace(
+      /<style[\s\S]*?<\/style>/gi,
+      " ",
+    )
+    .replace(
+      /<script[\s\S]*?<\/script>/gi,
+      " ",
+    )
+    .replace(
+      /<br\s*\/?>/gi,
+      "\n",
+    )
+    .replace(
+      /<\/p>/gi,
+      "\n",
+    )
+    .replace(
+      /<[^>]+>/g,
+      " ",
+    )
+    .replace(
+      /&nbsp;/gi,
+      " ",
+    )
+    .replace(
+      /&amp;/gi,
+      "&",
+    )
+    .replace(
+      /&lt;/gi,
+      "<",
+    )
+    .replace(
+      /&gt;/gi,
+      ">",
+    )
+    .replace(
+      /&quot;/gi,
+      '"',
+    )
+    .replace(
+      /&#39;/gi,
+      "'",
+    )
+    .replace(
+      /\r/g,
+      "",
+    )
+    .replace(
+      /\n{3,}/g,
+      "\n\n",
+    )
+    .replace(
+      /[ \t]{2,}/g,
+      " ",
+    )
+    .trim();
+}
+
+function truncate(value, max = MAX_BODY_CHARS) {
+  const text =
+    cleanString(value);
+
+  if (
+    text.length <= max
+  ) {
+    return text;
+  }
+
+  return text.slice(
+    0,
+    max,
+  );
+}
+
+function parseGmailMessage({
+  message,
+  accountEmail,
+}) {
+  const headers =
+    headerMap(
+      message,
+    );
+
+  const from =
+    cleanString(
+      headers.from,
+    );
+
+  const to =
+    cleanString(
+      headers.to,
+    );
+
+  const cc =
+    cleanString(
+      headers.cc,
+    );
+
+  const fromEmails =
+    extractEmails(
+      from,
+    );
+
+  const toEmails =
+    extractEmails(
+      to,
+    );
+
+  const ccEmails =
+    extractEmails(
+      cc,
+    );
+
+  const senderEmail =
+    fromEmails[0] || "";
+
+  const senderName =
+    extractDisplayName(
+      from,
+    );
+
+  const bodyParts = {
+    text: [],
+    html: [],
+    attachments: [],
+  };
+
+  collectBodies(
+    message?.payload,
+    bodyParts,
+  );
+
+  const htmlBody =
+    bodyParts.html.join(
+      "\n",
+    );
+
+  const plainBody =
+    bodyParts.text.join(
+      "\n",
+    ) ||
+    stripHtml(
+      htmlBody,
+    ) ||
+    cleanString(
+      message?.snippet,
+    );
+
+  const internalDateMs =
+    Number(
+      message?.internalDate,
+    ) || 0;
+
+  const labelIds =
+    Array.isArray(
+      message?.labelIds,
+    )
+      ? message.labelIds
+          .map(cleanString)
+          .filter(Boolean)
+      : [];
+
+  const direction =
+    senderEmail &&
+    senderEmail === accountEmail
+      ? "outgoing"
+      : "incoming";
+
+  return {
+    id:
+      cleanString(
+        message?.id,
+      ),
+    threadId:
+      cleanString(
+        message?.threadId,
+      ),
+    subject:
+      cleanString(
+        headers.subject,
+      ) ||
+      "(no subject)",
+    from,
+    to,
+    cc,
+    senderEmail,
+    senderName,
+    toEmails,
+    ccEmails,
+    direction,
+    snippet:
+      cleanString(
+        message?.snippet,
+      ),
+    textBody:
+      truncate(
+        plainBody,
+      ),
+    htmlBody:
+      truncate(
+        htmlBody,
+      ),
+    internalDateMs,
+    dateHeader:
+      cleanString(
+        headers.date,
+      ),
+    messageIdHeader:
+      cleanString(
+        headers["message-id"],
+      ),
+    inReplyTo:
+      cleanString(
+        headers["in-reply-to"],
+      ),
+    references:
+      cleanString(
+        headers.references,
+      ),
+    labelIds,
+    unread:
+      labelIds.includes(
+        "UNREAD",
+      ),
+    inbox:
+      labelIds.includes(
+        "INBOX",
+      ),
+    sent:
+      labelIds.includes(
+        "SENT",
+      ),
+    draft:
+      labelIds.includes(
+        "DRAFT",
+      ),
+    attachments:
+      bodyParts.attachments,
+    hasAttachments:
+      bodyParts.attachments.length > 0,
+  };
+}
+
+function getRelationshipEmails(data) {
+  const result =
+    new Set();
+
+  const directValues = [
+    data?.email,
+    data?.primaryEmail,
+    data?.contactEmail,
+    data?.workEmail,
+  ];
+
+  for (
+    const value
+    of directValues
+  ) {
+    const email =
+      normalizeEmail(
+        value,
+      );
+
+    if (email) {
+      result.add(
+        email,
+      );
+    }
+  }
+
+  const arrays = [
+    data?.emails,
+    data?.emailAddresses,
+  ];
+
+  for (
+    const value
+    of arrays
+  ) {
+    if (
+      !Array.isArray(
+        value,
+      )
+    ) {
+      continue;
+    }
+
+    for (
+      const item
+      of value
+    ) {
+      const email =
+        normalizeEmail(
+          typeof item === "string"
+            ? item
+            : item?.email ||
+              item?.value,
+        );
+
+      if (email) {
+        result.add(
+          email,
+        );
+      }
+    }
+  }
+
+  return Array.from(
+    result,
+  );
+}
+
+async function loadRelationshipEmailMap(uid) {
+  const snapshot =
+    await db
+      .collection(
+        "users",
+      )
+      .doc(uid)
+      .collection(
+        "relationships",
+      )
+      .get();
+
+  const emailMap =
+    new Map();
+
+  for (
+    const document
+    of snapshot.docs
+  ) {
+    const data =
+      document.data() || {};
+
+    const relationship = {
+      id:
+        document.id,
+      redditUsername:
+        cleanString(
+          data.redditUsername,
+        ) ||
+        cleanString(
+          data.username,
+        ),
+      displayName:
+        cleanString(
+          data.displayName,
+        ) ||
+        cleanString(
+          data.fullName,
+        ) ||
+        cleanString(
+          data.name,
+        ),
+    };
+
+    for (
+      const email
+      of getRelationshipEmails(
+        data,
+      )
+    ) {
+      if (
+        !emailMap.has(
+          email,
+        )
+      ) {
+        emailMap.set(
+          email,
+          relationship,
+        );
+      }
+    }
+  }
+
+  return emailMap;
+}
+
+function chooseParticipant({
+  messages,
+  accountEmail,
+  relationshipEmailMap,
+}) {
+  const latest =
+    messages.at(-1);
+
+  const candidates =
+    [];
+
+  if (
+    latest?.direction ===
+      "incoming" &&
+    latest.senderEmail
+  ) {
+    candidates.push(
+      latest.senderEmail,
+    );
+  }
+
+  for (
+    const message
+    of messages
+  ) {
+    const values = [
+      message.senderEmail,
+      ...message.toEmails,
+      ...message.ccEmails,
+    ];
+
+    for (
+      const email
+      of values
+    ) {
+      if (
+        email &&
+        email !== accountEmail &&
+        !candidates.includes(
+          email,
+        )
+      ) {
+        candidates.push(
+          email,
+        );
+      }
+    }
+  }
+
+  const matchedEmail =
+    candidates.find(
+      (email) =>
+        relationshipEmailMap.has(
+          email,
+        ),
+    );
+
+  const participantEmail =
+    matchedEmail ||
+    candidates[0] ||
+    "";
+
+  const relationship =
+    participantEmail
+      ? relationshipEmailMap.get(
+          participantEmail,
+        ) || null
+      : null;
+
+  let participantName =
+    "";
+
+  if (participantEmail) {
+    const matchingIncoming =
+      [...messages]
+        .reverse()
+        .find(
+          (message) =>
+            message.senderEmail ===
+            participantEmail,
+        );
+
+    participantName =
+      matchingIncoming?.senderName ||
+      "";
+  }
+
+  return {
+    participantEmail,
+    participantName:
+      relationship?.displayName ||
+      participantName,
+    relationship,
+  };
+}
+
+async function gmailFetchJson({
+  accessToken,
+  url,
+}) {
+  const response =
+    await fetch(
+      url,
+      {
+        headers: {
+          Authorization:
+            `Bearer ${accessToken}`,
+          Accept:
+            "application/json",
+        },
+      },
+    );
+
+  const data =
+    await parseJson(
+      response,
+    );
+
+  if (!response.ok) {
+    throw new Error(
+      cleanString(
+        data.error?.message,
+      ) ||
+        `Gmail API request failed (${response.status}).`,
+    );
+  }
+
+  return data;
+}
+
+async function mapWithConcurrency(
+  items,
+  concurrency,
+  mapper,
+) {
+  const results =
+    new Array(
+      items.length,
+    );
+
+  let index = 0;
+
+  async function worker() {
+    while (true) {
+      const current =
+        index++;
+
+      if (
+        current >=
+        items.length
+      ) {
+        return;
+      }
+
+      results[current] =
+        await mapper(
+          items[current],
+          current,
+        );
+    }
+  }
+
+  const workers =
+    Array.from(
+      {
+        length:
+          Math.min(
+            concurrency,
+            items.length,
+          ),
+      },
+      () =>
+        worker(),
+    );
+
+  await Promise.all(
+    workers,
+  );
+
+  return results;
+}
+
+async function fetchRecentThreads({
+  accessToken,
+  maxResults,
+  searchQuery,
+}) {
+  const params =
+    new URLSearchParams({
+      maxResults:
+        String(
+          maxResults,
+        ),
+    });
+
+  if (searchQuery) {
+    params.set(
+      "q",
+      searchQuery,
+    );
+  }
+
+  const list =
+    await gmailFetchJson({
+      accessToken,
+      url:
+        `${GMAIL_API_ROOT}/threads?${params.toString()}`,
+    });
+
+  const threadRefs =
+    Array.isArray(
+      list.threads,
+    )
+      ? list.threads
+      : [];
+
+  const threads =
+    await mapWithConcurrency(
+      threadRefs,
+      GOOGLE_REQUEST_CONCURRENCY,
+      async (
+        threadRef,
+      ) => {
+        const id =
+          cleanString(
+            threadRef?.id,
+          );
+
+        if (!id) {
+          return null;
+        }
+
+        const params =
+          new URLSearchParams({
+            format:
+              "full",
+          });
+
+        return gmailFetchJson({
+          accessToken,
+          url:
+            `${GMAIL_API_ROOT}/threads/${encodeURIComponent(id)}?${params.toString()}`,
+        });
+      },
+    );
+
+  return {
+    threads:
+      threads.filter(
+        Boolean,
+      ),
+    nextPageToken:
+      cleanString(
+        list.nextPageToken,
+      ) ||
+      null,
+    resultSizeEstimate:
+      Number(
+        list.resultSizeEstimate,
+      ) || 0,
+  };
+}
+
+async function persistThread({
+  uid,
+  accountEmail,
+  rawThread,
+  relationshipEmailMap,
+}) {
+  const threadId =
+    cleanString(
+      rawThread?.id,
+    );
+
+  if (!threadId) {
+    return null;
+  }
+
+  const messages =
+    (
+      Array.isArray(
+        rawThread.messages,
+      )
+        ? rawThread.messages
+        : []
+    )
+      .map(
+        (message) =>
+          parseGmailMessage({
+            message,
+            accountEmail,
+          }),
+      )
+      .filter(
+        (message) =>
+          message.id,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) =>
+          first.internalDateMs -
+          second.internalDateMs,
+      );
+
+  if (
+    messages.length === 0
+  ) {
+    return null;
+  }
+
+  const firstMessage =
+    messages[0];
+
+  const latestMessage =
+    messages.at(-1);
+
+  const {
+    participantEmail,
+    participantName,
+    relationship,
+  } =
+    chooseParticipant({
+      messages,
+      accountEmail,
+      relationshipEmailMap,
+    });
+
+  const unread =
+    messages.some(
+      (message) =>
+        message.unread,
+    );
+
+  const latestMessageDirection =
+    latestMessage.direction;
+
+  const needsReply =
+    latestMessageDirection ===
+      "incoming";
+
+  const labels =
+    Array.from(
+      new Set(
+        messages.flatMap(
+          (message) =>
+            message.labelIds,
+        ),
+      ),
+    );
+
+  const threadRef =
+    db
+      .collection(
+        "users",
+      )
+      .doc(uid)
+      .collection(
+        "gmailThreads",
+      )
+      .doc(threadId);
+
+  const batch =
+    db.batch();
+
+  batch.set(
+    threadRef,
+    {
+      gmailThreadId:
+        threadId,
+      accountEmail,
+      subject:
+        latestMessage.subject ||
+        firstMessage.subject ||
+        "(no subject)",
+      snippet:
+        cleanString(
+          rawThread.snippet,
+        ) ||
+        latestMessage.snippet ||
+        "",
+      preview:
+        latestMessage.textBody ||
+        latestMessage.snippet ||
+        "",
+      participantEmail,
+      participantName,
+      relationshipId:
+        relationship?.id ||
+        null,
+      redditUsername:
+        relationship?.redditUsername ||
+        null,
+      sourceRelationshipPlatform:
+        relationship?.redditUsername
+          ? "reddit"
+          : null,
+      messageCount:
+        messages.length,
+      latestMessageId:
+        latestMessage.id,
+      latestMessageDirection,
+      lastActivityAtMs:
+        latestMessage.internalDateMs,
+      lastActivityAt:
+        latestMessage.internalDateMs
+          ? new Date(
+              latestMessage.internalDateMs,
+            )
+          : null,
+      needsReply,
+      unread,
+      labelIds:
+        labels,
+      hasAttachments:
+        messages.some(
+          (message) =>
+            message.hasAttachments,
+        ),
+      provider:
+        "google",
+      platform:
+        "gmail",
+      syncedAt:
+        FieldValue.serverTimestamp(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge:
+        true,
+    },
+  );
+
+  for (
+    const message
+    of messages
+  ) {
+    const messageRef =
+      threadRef
+        .collection(
+          "messages",
+        )
+        .doc(
+          message.id,
+        );
+
+    batch.set(
+      messageRef,
+      {
+        ...message,
+        createdAt:
+          message.internalDateMs
+            ? new Date(
+                message.internalDateMs,
+              )
+            : null,
+        syncedAt:
+          FieldValue.serverTimestamp(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      {
+        merge:
+          true,
+      },
+    );
+  }
+
+  await batch.commit();
+
+  return {
+    threadId,
+    relationshipId:
+      relationship?.id ||
+      null,
+    redditUsername:
+      relationship?.redditUsername ||
+      null,
+    participantEmail,
+    messageCount:
+      messages.length,
+    needsReply,
+    unread,
+  };
+}
+
+const syncGmailInbox =
+  onCall(
+    {
+      region:
+        REGION,
+      timeoutSeconds:
+        300,
+      memory:
+        "512MiB",
+      secrets: [
+        GOOGLE_GMAIL_CLIENT_ID,
+        GOOGLE_GMAIL_CLIENT_SECRET,
+      ],
+    },
+    async (request) => {
+      const uid =
+        requireAuth(
+          request,
+        );
+
+      const organisationId =
+        requireId(
+          request.data
+            ?.organisationId,
+          "organisationId",
+        );
+
+      const workspaceId =
+        requireId(
+          request.data
+            ?.workspaceId,
+          "workspaceId",
+        );
+
+      const maxResults =
+        clampThreadLimit(
+          request.data
+            ?.maxResults,
+        );
+
+      /*
+       * Optional Gmail search syntax, e.g.:
+       * "newer_than:90d" or "in:inbox".
+       *
+       * Keep empty by default so the Email category can show recent
+       * conversations regardless of Gmail labels.
+       */
+      const searchQuery =
+        cleanString(
+          request.data
+            ?.query,
+        ).slice(
+          0,
+          500,
+        );
+
+      const refs =
+        await requireWorkspaceAccess({
+          organisationId,
+          workspaceId,
+          uid,
+        });
+
+      const clientId =
+        GOOGLE_GMAIL_CLIENT_ID.value();
+
+      const clientSecret =
+        GOOGLE_GMAIL_CLIENT_SECRET.value();
+
+      if (
+        !clientId ||
+        !clientSecret
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Gmail OAuth secrets are missing.",
+        );
+      }
+
+      const {
+        accessToken,
+        accountEmail,
+      } =
+        await getVerifiedAccess({
+          refs,
+          clientId,
+          clientSecret,
+        });
+
+      try {
+        const relationshipEmailMap =
+          await loadRelationshipEmailMap(
+            uid,
+          );
+
+        const fetched =
+          await fetchRecentThreads({
+            accessToken,
+            maxResults,
+            searchQuery,
+          });
+
+        const stored =
+          [];
+
+        /*
+         * Persist one thread at a time. This keeps every Firestore batch
+         * comfortably below the 500-write limit even for long inboxes.
+         */
+        for (
+          const rawThread
+          of fetched.threads
+        ) {
+          const result =
+            await persistThread({
+              uid,
+              accountEmail,
+              rawThread,
+              relationshipEmailMap,
+            });
+
+          if (result) {
+            stored.push(
+              result,
+            );
+          }
+        }
+
+        await refs.integrationRef.set(
+          {
+            connected:
+              true,
+            connectionStatus:
+              "connected",
+            email:
+              accountEmail,
+            lastInboxSyncAt:
+              FieldValue.serverTimestamp(),
+            lastInboxSyncThreadCount:
+              stored.length,
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge:
+              true,
+          },
+        );
+
+        await refs.userRef.set(
+          {
+            gmail: {
+              connected:
+                true,
+              email:
+                accountEmail,
+              lastSyncAt:
+                FieldValue.serverTimestamp(),
+            },
+          },
+          {
+            merge:
+              true,
+          },
+        );
+
+        return {
+          success:
+            true,
+          accountEmail,
+          threadsFetched:
+            fetched.threads.length,
+          threadsStored:
+            stored.length,
+          relationshipsMatched:
+            stored.filter(
+              (thread) =>
+                Boolean(
+                  thread.relationshipId,
+                ),
+            ).length,
+          needsReplyCount:
+            stored.filter(
+              (thread) =>
+                thread.needsReply,
+            ).length,
+          unreadCount:
+            stored.filter(
+              (thread) =>
+                thread.unread,
+            ).length,
+          nextPageToken:
+            fetched.nextPageToken,
+          resultSizeEstimate:
+            fetched.resultSizeEstimate,
+        };
+      } catch (error) {
+        console.error(
+          "syncGmailInbox failed:",
+          error,
+        );
+
+        if (
+          error instanceof
+          HttpsError
+        ) {
+          throw error;
+        }
+
+        throw new HttpsError(
+          "internal",
+          error instanceof
+          Error
+            ? error.message
+            : "Could not sync Gmail.",
+        );
+      }
+    },
+  );
+
+module.exports = {
+  syncGmailInbox,
+};

@@ -3,21 +3,30 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query as firestoreQuery,
   serverTimestamp,
   setDoc,
   type DocumentData,
   type QueryDocumentSnapshot,
   type Unsubscribe,
+  where,
 } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 import {
   Activity,
   ArrowDown,
@@ -62,6 +71,279 @@ import {
   Youtube,
   Zap,
 } from "lucide-react";
+
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanStoredWorkspaceId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWatchlistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Storage must never block Watchlists.
+  }
+}
+
+function readStoredWatchlistWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage
+        .getItem(ORGANISATION_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("banticoOrganisationId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("organisationId")
+        ?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage
+        .getItem(WORKSPACE_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("bantico:selectedWorkspaceId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("workspaceId")
+        ?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanStoredWorkspaceId(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanStoredWorkspaceId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveWatchlistWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const ids = { organisationId, workspaceId };
+      persistWatchlistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const stored = readStoredWatchlistWorkspaceIds();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) return stored;
+  }
+
+  const organisations = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem(
+            "bantico:selectedWorkspaceId",
+          ) ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanStoredWorkspaceId(
+        organisationData.currentWorkspaceId,
+      );
+
+    for (const workspaceId of Array.from(
+      new Set(
+        [
+          selectedWorkspaceHint,
+          currentWorkspaceId,
+        ].filter(Boolean),
+      ),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWatchlistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWatchlistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people = await getDocs(
+    firestoreQuery(
+      collectionGroup(db, "People"),
+      where("uid", "==", uid),
+      limit(10),
+    ),
+  );
+
+  for (const personDocument of people.docs) {
+    const data =
+      personDocument.data() as Record<string, unknown>;
+    const status =
+      cleanStoredWorkspaceId(data.status).toLowerCase();
+
+    if (status === "disabled" || status === "inactive") {
+      continue;
+    }
+
+    const organisationId =
+      cleanStoredWorkspaceId(data.organisationId) ||
+      cleanStoredWorkspaceId(data.organizationId);
+
+    const workspaceId =
+      cleanStoredWorkspaceId(data.workspaceId) ||
+      cleanStoredWorkspaceId(data.workSpaceId);
+
+    if (!organisationId || !workspaceId) continue;
+
+    const ids = { organisationId, workspaceId };
+    persistWatchlistWorkspaceIds(ids);
+    return ids;
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function getWatchlistWorkspaceRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
 
 type OpportunityIntent =
   | "High intent"
@@ -528,6 +810,40 @@ function formatRelativeTime(timestamp: number) {
   return `${Math.floor(days / 7)}w ago`;
 }
 
+function formatWatchingSince(timestamp: number) {
+  if (!timestamp) return "—";
+
+  const watchedDate = new Date(timestamp);
+  const now = new Date();
+
+  const watchedDay = new Date(
+    watchedDate.getFullYear(),
+    watchedDate.getMonth(),
+    watchedDate.getDate(),
+  ).getTime();
+  const today = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+
+  const dayDifference = Math.round(
+    (today - watchedDay) / 86_400_000,
+  );
+
+  if (dayDifference === 0) return "Today";
+  if (dayDifference === 1) return "Yesterday";
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    year:
+      watchedDate.getFullYear() !== now.getFullYear()
+        ? "numeric"
+        : undefined,
+  }).format(watchedDate);
+}
+
 function normalizeAvatarUrl(value: string) {
   const cleaned = value
     .replaceAll("&amp;", "&")
@@ -568,6 +884,7 @@ function getWatchlistRefreshUrl() {
 
 async function refreshWatchlistFromBackend(
   watchlistId: string,
+  workspaceContext: BanticoWorkspaceContext,
 ): Promise<WatchlistBackendSyncResult> {
   const currentUser = auth.currentUser;
 
@@ -589,7 +906,11 @@ async function refreshWatchlistFromBackend(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      data: { watchlistId },
+      data: {
+        watchlistId,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      },
     }),
   });
   const rawBody = await response.text();
@@ -702,6 +1023,9 @@ function buildOpportunityWatchlistData(
     ...(isNewWatchlistEntry
       ? {
           createdAt: serverTimestamp(),
+          watchTimingVersion: 2,
+          watchStartedAt: serverTimestamp(),
+          addedToWatchlistAt: serverTimestamp(),
           watchingSince: serverTimestamp(),
           postsSinceAdded: 0,
           commentsSinceAdded: 0,
@@ -709,6 +1033,9 @@ function buildOpportunityWatchlistData(
           newActivityCount: 0,
           relevantMatchCount: 0,
           latestActivity: "",
+          latestActivityAt: null,
+          lastActivityAt: null,
+          lastActiveAt: null,
           lastSyncStatus: "pending",
         }
       : {}),
@@ -785,6 +1112,7 @@ function watchlistSourceLabel(value: string) {
 
 function summarizeWatchlistActivities(
   documents: QueryDocumentSnapshot<DocumentData>[],
+  watchingSinceMs = 0,
 ): WatchlistActivitySummary {
   const activities = documents
     .map((snapshot) => {
@@ -842,6 +1170,11 @@ function summarizeWatchlistActivities(
           data.dismissed !== true,
       };
     })
+    .filter(
+      (activity) =>
+        !watchingSinceMs ||
+        (activity.createdAt > 0 && activity.createdAt >= watchingSinceMs),
+    )
     .sort((first, second) => second.createdAt - first.createdAt);
 
   const latest = activities[0] || null;
@@ -950,12 +1283,11 @@ function mapWatchlistDocument(
     "lastActiveAt",
     "latestActivity.createdAt",
     "latestActivity.redditCreatedAt",
-    "updatedAt",
   ]);
   const watchingSince = readFirstMillis(data, [
+    "watchStartedAt",
+    "addedToWatchlistAt",
     "watchingSince",
-    "createdAt",
-    "addedAt",
   ]);
   const source = readFirstString(data, ["addedFrom", "source", "origin"]);
   const searchNames = readStringArray(data, [
@@ -1939,6 +2271,8 @@ export default function WatchlistsPage() {
   }, []);
 
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
   const [trackedSearches, setTrackedSearches] = useState<TrackedSearch[]>([]);
   const [storedResults, setStoredResults] = useState<StoredResult[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -2020,6 +2354,7 @@ export default function WatchlistsPage() {
   const backendRefreshAttemptedIdsRef = useRef<Set<string>>(new Set());
   const backendRefreshInFlightIdsRef = useRef<Set<string>>(new Set());
   const activityUnsubscribersRef = useRef<Map<string, Unsubscribe>>(new Map());
+  const activityWatchStartRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
@@ -2031,11 +2366,35 @@ export default function WatchlistsPage() {
       setCurrentUserId(user?.uid ?? null);
 
       if (!user) {
+        setWorkspaceContext(null);
         setTrackedSearches([]);
         setStoredResults([]);
         setWatchlistEntries([]);
         setIsLoading(false);
+        return;
       }
+
+      setIsLoading(true);
+
+      void resolveWatchlistWorkspaceContext(user)
+        .then((context) => {
+          setWorkspaceContext(context);
+          setLoadError(null);
+        })
+        .catch((error) => {
+          console.error(
+            "Watchlist organisation/workspace could not be resolved",
+            error,
+          );
+          setWorkspaceContext(null);
+          setWatchlistEntries([]);
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico organisation/workspace could not be found.",
+          );
+          setIsLoading(false);
+        });
     });
   }, []);
 
@@ -2081,26 +2440,30 @@ export default function WatchlistsPage() {
       unsubscribe();
     }
     activityUnsubscribersRef.current.clear();
+    activityWatchStartRef.current.clear();
     setActivitySummaries({});
 
-    if (!currentUserId) {
-      setSavedRelationshipIds(new Set());
-      setWatchedRelationshipIds(new Set());
-      setWatchlistEntries([]);
-      setIsLoading(false);
+    if (!currentUserId || !workspaceContext) {
+      if (!currentUserId) {
+        setSavedRelationshipIds(new Set());
+        setWatchedRelationshipIds(new Set());
+        setWatchlistEntries([]);
+        setIsLoading(false);
+      }
       return;
     }
 
+    const resolvedWorkspaceContext = workspaceContext;
+    const workspaceRef =
+      getWatchlistWorkspaceRef(resolvedWorkspaceContext);
+
     const relationshipsReference = collection(
-      db,
-      "users",
-      currentUserId,
+      workspaceRef,
       "relationships",
     );
+
     const watchlistReference = collection(
-      db,
-      "users",
-      currentUserId,
+      workspaceRef,
       "relationshipWatchlist",
     );
 
@@ -2117,19 +2480,59 @@ export default function WatchlistsPage() {
     const unsubscribeWatchlist = onSnapshot(
       watchlistReference,
       (snapshot) => {
-        const activeEntries = snapshot.docs
-          .filter((item) => {
-            const data = item.data();
-            const status = readString(data.status).toLowerCase();
+        const activeDocuments = snapshot.docs.filter((item) => {
+          const data = item.data();
+          const status = readString(data.status).toLowerCase();
 
-            return (
-              data.active !== false &&
-              status !== "paused" &&
-              status !== "removed" &&
-              status !== "deleted"
-            );
-          })
-          .map(mapWatchlistDocument);
+          return (
+            data.active !== false &&
+            status !== "paused" &&
+            status !== "removed" &&
+            status !== "deleted"
+          );
+        });
+
+        // One-time v2 timing repair.
+        // The previous implementation could preserve old document timestamps,
+        // so people added to the Watchlist together appeared to have different
+        // "Watching since" dates. Version 2 establishes one real watch-session
+        // start and clears fake activity timestamps exactly once.
+        for (const item of activeDocuments) {
+          const data = item.data();
+          const timingVersion = Number(data.watchTimingVersion || 0);
+
+          if (timingVersion < 2) {
+            void setDoc(
+              item.ref,
+              {
+                watchTimingVersion: 2,
+                watchStartedAt: serverTimestamp(),
+                addedToWatchlistAt: serverTimestamp(),
+                watchingSince: serverTimestamp(),
+                latestActivityAt: null,
+                lastActivityAt: null,
+                lastActiveAt: null,
+                postsSinceAdded: 0,
+                commentsSinceAdded: 0,
+                unseenActivityCount: 0,
+                newActivityCount: 0,
+                relevantMatchCount: 0,
+                latestActivity: "",
+                latestActivityUrl: "",
+                latestActivityType: "",
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true },
+            ).catch((error) => {
+              console.error(
+                `Could not repair Watchlist timing for ${item.id}`,
+                error,
+              );
+            });
+          }
+        }
+
+        const activeEntries = activeDocuments.map(mapWatchlistDocument);
 
         const activeIds = new Set(activeEntries.map((entry) => entry.id));
 
@@ -2137,6 +2540,7 @@ export default function WatchlistsPage() {
           if (activeIds.has(watchlistId)) continue;
           unsubscribe();
           activityUnsubscribersRef.current.delete(watchlistId);
+          activityWatchStartRef.current.delete(watchlistId);
           setActivitySummaries((current) => {
             const next = { ...current };
             delete next[watchlistId];
@@ -2145,12 +2549,30 @@ export default function WatchlistsPage() {
         }
 
         for (const entry of activeEntries) {
-          if (activityUnsubscribersRef.current.has(entry.id)) continue;
+          const existingStart =
+            activityWatchStartRef.current.get(entry.id) || 0;
+          const existingUnsubscribe =
+            activityUnsubscribersRef.current.get(entry.id);
+
+          if (
+            existingUnsubscribe &&
+            existingStart === entry.watchingSince
+          ) {
+            continue;
+          }
+
+          if (existingUnsubscribe) {
+            existingUnsubscribe();
+            activityUnsubscribersRef.current.delete(entry.id);
+          }
+
+          activityWatchStartRef.current.set(
+            entry.id,
+            entry.watchingSince,
+          );
 
           const activitiesReference = collection(
-            db,
-            "users",
-            currentUserId,
+            workspaceRef,
             "relationshipWatchlist",
             entry.id,
             "activities",
@@ -2161,6 +2583,7 @@ export default function WatchlistsPage() {
             (activitySnapshot) => {
               const summary = summarizeWatchlistActivities(
                 activitySnapshot.docs,
+                entry.watchingSince,
               );
 
               setActivitySummaries((current) => ({
@@ -2203,7 +2626,7 @@ export default function WatchlistsPage() {
           backendRefreshAttemptedIdsRef.current.add(watchlistId);
           backendRefreshInFlightIdsRef.current.add(watchlistId);
 
-          void refreshWatchlistFromBackend(watchlistId)
+          void refreshWatchlistFromBackend(watchlistId, resolvedWorkspaceContext)
             .then((result) => {
               setWatchlistEntries((currentEntries) =>
                 currentEntries.map((entry) =>
@@ -2254,8 +2677,9 @@ export default function WatchlistsPage() {
         unsubscribe();
       }
       activityUnsubscribersRef.current.clear();
+      activityWatchStartRef.current.clear();
     };
-  }, [currentUserId]);
+  }, [currentUserId, workspaceContext]);
 
   const watchlistRefreshKey = useMemo(
     () => watchlistEntries.map((entry) => entry.id).sort().join("|"),
@@ -2263,7 +2687,9 @@ export default function WatchlistsPage() {
   );
 
   useEffect(() => {
-    if (!currentUserId || !watchlistRefreshKey) return;
+    if (!currentUserId || !watchlistRefreshKey || !workspaceContext) return;
+
+    const resolvedWorkspaceContext = workspaceContext;
 
     const refreshVisibleWatchlists = () => {
       const watchlistIds = watchlistRefreshKey.split("|").filter(Boolean);
@@ -2272,7 +2698,10 @@ export default function WatchlistsPage() {
         if (backendRefreshInFlightIdsRef.current.has(watchlistId)) continue;
 
         backendRefreshInFlightIdsRef.current.add(watchlistId);
-        void refreshWatchlistFromBackend(watchlistId)
+        void refreshWatchlistFromBackend(
+          watchlistId,
+          resolvedWorkspaceContext,
+        )
           .catch((error) => {
             console.error(
               `Scheduled Watchlist refresh failed for ${watchlistId}`,
@@ -2291,7 +2720,7 @@ export default function WatchlistsPage() {
     );
 
     return () => window.clearInterval(intervalId);
-  }, [currentUserId, watchlistRefreshKey]);
+  }, [currentUserId, watchlistRefreshKey, workspaceContext]);
 
   useEffect(() => {
     return () => {
@@ -2331,44 +2760,19 @@ export default function WatchlistsPage() {
           ...entry,
           ...(activitySummary
             ? {
-                newActivityCount: Math.max(
-                  entry.newActivityCount,
-                  activitySummary.newActivityCount,
-                ),
-                postsSinceAdded: Math.max(
-                  entry.postsSinceAdded,
-                  activitySummary.postsSinceAdded,
-                ),
-                commentsSinceAdded: Math.max(
-                  entry.commentsSinceAdded,
-                  activitySummary.commentsSinceAdded,
-                ),
-                latestActivity:
-                  activitySummary.latestActivity || entry.latestActivity,
-                latestActivityUrl:
-                  activitySummary.latestActivityUrl || entry.latestActivityUrl,
-                latestActivityType:
-                  activitySummary.latestActivityType ||
-                  entry.latestActivityType,
-                lastActiveAt: Math.max(
-                  entry.lastActiveAt,
-                  activitySummary.lastActiveAt,
-                ),
-                activeSubreddits: Array.from(
-                  new Set([
-                    ...entry.activeSubreddits,
-                    ...activitySummary.activeSubreddits,
-                  ]),
-                ),
+                // These fields mean "since I started watching", so only the
+                // filtered activity subcollection is allowed to populate them.
+                newActivityCount: activitySummary.newActivityCount,
+                postsSinceAdded: activitySummary.postsSinceAdded,
+                commentsSinceAdded: activitySummary.commentsSinceAdded,
+                latestActivity: activitySummary.latestActivity,
+                latestActivityUrl: activitySummary.latestActivityUrl,
+                latestActivityType: activitySummary.latestActivityType,
+                lastActiveAt: activitySummary.lastActiveAt,
+                activeSubreddits: activitySummary.activeSubreddits,
                 evidenceCount:
-                  Math.max(
-                    entry.postsSinceAdded,
-                    activitySummary.postsSinceAdded,
-                  ) +
-                  Math.max(
-                    entry.commentsSinceAdded,
-                    activitySummary.commentsSinceAdded,
-                  ),
+                  activitySummary.postsSinceAdded +
+                  activitySummary.commentsSinceAdded,
               }
             : {}),
           isRelationship:
@@ -3319,6 +3723,26 @@ export default function WatchlistsPage() {
   function openOpportunityPerson(opportunity: Opportunity) {
     setHoverCard(null);
 
+    const userId = auth.currentUser?.uid || currentUserId;
+
+    if (userId) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Watchlist Result Viewed", {
+        userId,
+        watchlistId: opportunity.id,
+        relationshipId: opportunity.relationshipId,
+        redditUsername: opportunity.redditUsername,
+        source: "watchlists",
+        platform: "reddit",
+        newActivityCount: opportunity.newActivityCount,
+        postsSinceAdded: opportunity.postsSinceAdded,
+        commentsSinceAdded: opportunity.commentsSinceAdded,
+        latestActivityType: opportunity.latestActivityType,
+        trackedSearchIds: opportunity.searchIds,
+        trackedSearchNames: opportunity.searchNames,
+      });
+    }
+
     // The route ID is the Firestore relationshipWatchlist document ID.
     // The detail page can therefore read:
     // users/{userId}/relationshipWatchlist/{watchlistId}
@@ -3398,23 +3822,50 @@ export default function WatchlistsPage() {
     setRelationshipSaving(relationshipDocumentId, true);
 
     try {
+      if (!workspaceContext) {
+        throw new Error(
+          "Your Bantico organisation/workspace is not loaded yet.",
+        );
+      }
+
+      const workspaceRef =
+        getWatchlistWorkspaceRef(workspaceContext);
+
       const relationshipRef = doc(
-        db,
-        "users",
-        userId,
-        "relationships",
+        collection(workspaceRef, "relationships"),
         relationshipDocumentId,
       );
       const existingRelationship = await getDoc(relationshipRef);
+      const isNewRelationship = !existingRelationship.exists();
 
       await setDoc(
         relationshipRef,
-        buildOpportunityRelationshipData(
-          opportunity,
-          !existingRelationship.exists(),
-        ),
+        {
+          ...buildOpportunityRelationshipData(
+            opportunity,
+            isNewRelationship,
+          ),
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          savedByUid: auth.currentUser?.uid || null,
+        },
         { merge: true },
       );
+
+      if (isNewRelationship) {
+        identifyMixpanelUser(userId);
+        trackMixpanel("Relationship Created", {
+          userId,
+          relationshipId: relationshipDocumentId,
+          redditUsername: opportunity.redditUsername,
+          personKey: opportunity.personKey,
+          source: "watchlists",
+          platform: "reddit",
+          trackedSearchIds: opportunity.searchIds,
+          trackedSearchNames: opportunity.searchNames,
+          subreddit: opportunity.subreddit || opportunity.activeSubreddits[0] || "",
+        });
+      }
 
       setSavedRelationshipIds((current) => {
         const next = new Set(current);
@@ -3476,25 +3927,83 @@ export default function WatchlistsPage() {
     setWatchlistSaving(relationshipDocumentId, true);
 
     try {
+      if (!workspaceContext) {
+        throw new Error(
+          "Your Bantico organisation/workspace is not loaded yet.",
+        );
+      }
+
+      const workspaceRef =
+        getWatchlistWorkspaceRef(workspaceContext);
+
       const watchlistRef = doc(
-        db,
-        "users",
-        userId,
-        "relationshipWatchlist",
+        collection(workspaceRef, "relationshipWatchlist"),
         relationshipDocumentId,
       );
 
       if (shouldWatch) {
         const existingWatchlistEntry = await getDoc(watchlistRef);
+        const existingData = existingWatchlistEntry.exists()
+          ? existingWatchlistEntry.data()
+          : null;
+        const existingStatus = readString(existingData?.status).toLowerCase();
+        const isNewWatchlistEntry = !existingWatchlistEntry.exists();
+        const isRestartingWatch =
+          isNewWatchlistEntry ||
+          existingData?.active === false ||
+          existingStatus === "paused" ||
+          existingStatus === "removed" ||
+          existingStatus === "deleted";
+
         await setDoc(
           watchlistRef,
-          buildOpportunityWatchlistData(
-            opportunity,
-            relationshipDocumentId,
-            !existingWatchlistEntry.exists(),
-          ),
+          {
+            ...buildOpportunityWatchlistData(
+              opportunity,
+              relationshipDocumentId,
+              isNewWatchlistEntry,
+            ),
+            ...(isRestartingWatch
+              ? {
+                  watchTimingVersion: 2,
+                  watchStartedAt: serverTimestamp(),
+                  addedToWatchlistAt: serverTimestamp(),
+                  watchingSince: serverTimestamp(),
+                  postsSinceAdded: 0,
+                  commentsSinceAdded: 0,
+                  unseenActivityCount: 0,
+                  newActivityCount: 0,
+                  relevantMatchCount: 0,
+                  latestActivity: "",
+                  latestActivityAt: null,
+                  lastActivityAt: null,
+                  lastActiveAt: null,
+                  lastSyncStatus: "pending",
+                }
+              : {}),
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
+            savedByUid: auth.currentUser?.uid || null,
+          },
           { merge: true },
         );
+
+        if (isNewWatchlistEntry) {
+          identifyMixpanelUser(userId);
+          trackMixpanel("Person Added To Watchlist", {
+            userId,
+            watchlistId: relationshipDocumentId,
+            relationshipId: relationshipDocumentId,
+            redditUsername: opportunity.redditUsername,
+            personKey: opportunity.personKey,
+            source: "watchlists",
+            addedFrom: opportunity.addedFrom,
+            platform: "reddit",
+            trackedSearchIds: opportunity.searchIds,
+            trackedSearchNames: opportunity.searchNames,
+            subreddit: opportunity.subreddit || opportunity.activeSubreddits[0] || "",
+          });
+        }
       } else {
         await deleteDoc(watchlistRef);
       }
@@ -3856,17 +4365,7 @@ export default function WatchlistsPage() {
 
     if (column === "watchingSince") {
       return renderSimpleText(
-        opportunity.watchingSince
-          ? new Intl.DateTimeFormat(undefined, {
-              month: "short",
-              day: "numeric",
-              year:
-                new Date(opportunity.watchingSince).getFullYear() !==
-                new Date().getFullYear()
-                  ? "numeric"
-                  : undefined,
-            }).format(new Date(opportunity.watchingSince))
-          : "—",
+        formatWatchingSince(opportunity.watchingSince),
       );
     }
 
@@ -4472,18 +4971,40 @@ export default function WatchlistsPage() {
             setAddColumnMenu(null);
             setCalculationMenu(null);
           }}
-          className="h-full w-full overflow-auto bg-[#FAFAFA]"
-          style={{ paddingBottom: 36 }}
+          className={[
+            "h-full w-full bg-[#FAFAFA]",
+            !isLoading && rows.length === 0
+              ? "overflow-y-auto overflow-x-hidden"
+              : "overflow-auto",
+          ].join(" ")}
+          style={{ paddingBottom: !isLoading && rows.length === 0 ? 0 : 36 }}
         >
           <table
             className="table-fixed border-separate border-spacing-0 text-[13px]"
-            style={{ width: totalTableWidth, minWidth: "100%" }}
+            style={
+              !isLoading && rows.length === 0
+                ? { width: "100%", minWidth: "100%" }
+                : { width: totalTableWidth, minWidth: "100%" }
+            }
           >
             <colgroup>
               {visibleColumnOrder.map((column) => (
-                <col key={column} style={{ width: columnWidths[column] }} />
+                <col
+                  key={column}
+                  style={
+                    !isLoading && rows.length === 0
+                      ? undefined
+                      : { width: columnWidths[column] }
+                  }
+                />
               ))}
-              <col style={{ width: 340 }} />
+              <col
+                style={
+                  !isLoading && rows.length === 0
+                    ? undefined
+                    : { width: 340 }
+                }
+              />
             </colgroup>
 
             <thead className="sticky top-0 z-40 bg-[#FAFAFA]">
@@ -4518,18 +5039,7 @@ export default function WatchlistsPage() {
                     Loading watchlist from Firebase…
                   </td>
                 </tr>
-              ) : rows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={visibleColumnOrder.length + 1}
-                    className="h-[140px] border-b border-[#ececef] px-[16px] text-center text-[13px] text-[#8a8c90]"
-                  >
-                    {watchlistEntries.length > 0
-                      ? "No watched people match the current filters."
-                      : "Add someone from Opportunity feed or All relationships to start your watchlist."}
-                  </td>
-                </tr>
-              ) : (
+              ) : rows.length === 0 ? null : (
                 rows.map((opportunity) => {
                   const selected = selectedIds.has(opportunity.id);
 
@@ -4564,10 +5074,21 @@ export default function WatchlistsPage() {
           </table>
         </div>
 
-        <div
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-50 h-[36px] overflow-hidden border-t border-[#ececef] bg-[#FAFAFA]"
-          aria-label="Table calculations"
-        >
+        {!isLoading && rows.length === 0 ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 top-[40px] flex items-center justify-center px-[24px]">
+            <p className="text-center text-[13px] text-[#8a8c90]">
+              {watchlistEntries.length > 0
+                ? "No people match your filters."
+                : "No people in this watchlist yet."}
+            </p>
+          </div>
+        ) : null}
+
+        {isLoading || rows.length > 0 ? (
+          <div
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-50 h-[36px] overflow-hidden border-t border-[#ececef] bg-[#FAFAFA]"
+            aria-label="Table calculations"
+          >
           <div
             ref={footerTrackRef}
             className="grid h-[36px] will-change-transform"
@@ -4621,6 +5142,7 @@ export default function WatchlistsPage() {
             <div className="h-[36px] bg-[#FAFAFA]" />
           </div>
         </div>
+        ) : null}
       </div>
 
 

@@ -13,9 +13,14 @@ import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   doc,
+  getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
+  where,
   type DocumentData,
 } from "firebase/firestore";
 import {
@@ -52,6 +57,12 @@ type RecordItem = {
   logoUrl?: string;
   source?: string;
   profileUrl?: string;
+  firestoreRecordId?: string;
+  firestoreRecordCollection?:
+    | "relationships"
+    | "relationshipWatchlist"
+    | "redditChats"
+    | "trackedSearches";
 };
 
 type NotePreviewTable = {
@@ -79,6 +90,7 @@ type NoteItem = {
   updatedByUid?: string;
   authorName?: string;
   authorSeed?: string;
+  firestorePath?: string;
 };
 
 type NotesViewMode = "cards" | "table";
@@ -399,6 +411,8 @@ function chatDocumentToRecord(id: string, data: DocumentData): RecordItem | null
     type: "Person",
     logoUrl: extractPersonAvatarUrl(data),
     source: "Chat",
+    firestoreRecordId: id,
+    firestoreRecordCollection: "redditChats",
     profileUrl:
       readFirstString(data, ["profileUrl", "participantProfileUrl"]) ||
       `https://www.reddit.com/user/${encodeURIComponent(username)}`,
@@ -431,10 +445,103 @@ function opportunityDocumentToRecord(
     type: "Person",
     logoUrl: extractPersonAvatarUrl(data),
     source: "Opportunity feed",
+    firestoreRecordId: id,
+    firestoreRecordCollection: "trackedSearches",
     profileUrl:
       readFirstString(data, ["authorProfileUrl", "profileUrl"]) ||
       `https://www.reddit.com/user/${encodeURIComponent(username)}`,
   };
+}
+
+function relationshipDocumentToRecord(
+  id: string,
+  data: DocumentData,
+  source: "Relationship" | "Watchlist",
+): RecordItem | null {
+  const username = normalizeRedditUsername(
+    readFirstString(data, [
+      "redditUsername",
+      "username",
+      "personName",
+      "displayName",
+      "author",
+    ]),
+  );
+
+  const displayName =
+    cleanText(data.displayName) ||
+    cleanText(data.personName) ||
+    cleanText(data.name) ||
+    cleanText(data.companyName) ||
+    cleanText(data.company) ||
+    username;
+
+  if (!displayName) return null;
+
+  const website =
+    cleanText(data.websiteUrl) ||
+    cleanText(data.website) ||
+    cleanText(data.companyWebsite) ||
+    cleanText(data.domain);
+  const domain = normalizeDomain(website || "");
+  const hasDomain =
+    Boolean(domain) &&
+    /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain);
+  const isPerson = Boolean(username) || !hasDomain;
+
+  return {
+    id: `${source.toLowerCase()}_${id}`,
+    name: isPerson ? username || displayName : displayName,
+    domain: isPerson ? "" : domain,
+    type: isPerson ? "Person" : "Company",
+    logoUrl: extractPersonAvatarUrl(data),
+    source,
+    profileUrl:
+      readFirstString(data, ["profileUrl", "redditProfileUrl"]) ||
+      (username
+        ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+        : ""),
+    firestoreRecordId: id,
+    firestoreRecordCollection:
+      source === "Relationship"
+        ? "relationships"
+        : "relationshipWatchlist",
+  };
+}
+
+function getNoteFirestorePath(
+  context: BanticoWorkspaceContext,
+  record: RecordItem,
+  noteId: string,
+  mode: NotesTab,
+) {
+  const root =
+    `Organisation/${context.organisationId}` +
+    `/WorkSpace/${context.workspaceId}`;
+
+  if (
+    mode === "notes" &&
+    record.firestoreRecordId &&
+    record.firestoreRecordCollection === "relationships"
+  ) {
+    return (
+      `${root}/relationships/${record.firestoreRecordId}` +
+      `/notes/${noteId}`
+    );
+  }
+
+  if (
+    mode === "notes" &&
+    record.firestoreRecordId &&
+    record.firestoreRecordCollection === "relationshipWatchlist"
+  ) {
+    return (
+      `${root}/relationshipWatchlist/${record.firestoreRecordId}` +
+      `/notes/${noteId}`
+    );
+  }
+
+  return `${root}/notes/${noteId}`;
 }
 
 function mergeRecordSources(first = "", second = "") {
@@ -477,6 +584,12 @@ function mergeRecords(records: RecordItem[]) {
       name: existing.name || record.name,
       logoUrl: existing.logoUrl || record.logoUrl,
       profileUrl: existing.profileUrl || record.profileUrl,
+      firestoreRecordId:
+        existing.firestoreRecordId ||
+        record.firestoreRecordId,
+      firestoreRecordCollection:
+        existing.firestoreRecordCollection ||
+        record.firestoreRecordCollection,
       source: mergeRecordSources(existing.source, record.source),
     });
   }
@@ -486,9 +599,17 @@ function mergeRecords(records: RecordItem[]) {
   );
 }
 
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
 function getSearchParamValue(name: string) {
   if (typeof window === "undefined") return "";
-
   return new URLSearchParams(window.location.search).get(name) || "";
 }
 
@@ -498,59 +619,261 @@ function getLocalStorageValue(keys: string[]) {
   for (const key of keys) {
     try {
       const value = window.localStorage.getItem(key);
-      if (value && value.trim()) return value.trim();
+      if (value?.trim()) return value.trim();
     } catch {
-      // Ignore storage access failures.
+      // Ignore storage failures.
     }
   }
 
   return "";
 }
 
-function resolveOwnerUid(authUser: User | null) {
-  return (
-    getSearchParamValue("ownerUidForReads") ||
-    getSearchParamValue("ownerId") ||
-    getSearchParamValue("ownerUid") ||
-    getSearchParamValue("businessId") ||
-    getSearchParamValue("workspaceId") ||
-    getLocalStorageValue([
+function cleanWorkspaceId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceContext(context: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
       "bantico:selectedWorkspaceId",
-      "selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
       "workspaceId",
-      "businessId",
-      "ownerUid",
-    ]) ||
-    authUser?.uid ||
-    ""
+      context.workspaceId,
+    );
+  } catch {
+    // Storage must not block Notes.
+  }
+}
+
+function readStoredWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      getSearchParamValue("organisationId").trim() ||
+      getSearchParamValue("organizationId").trim() ||
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      getSearchParamValue("workspaceId").trim() ||
+      getSearchParamValue("workSpaceId").trim() ||
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceId(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveWorkspaceContext(
+  user: User,
+): Promise<BanticoWorkspaceContext> {
+  const stored = readStoredWorkspaceContext();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) {
+      persistWorkspaceContext(stored);
+      return stored;
+    }
+  }
+
+  const ownedOrganisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", user.uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of ownedOrganisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanWorkspaceId(organisationData.currentWorkspaceId);
+
+    for (const workspaceId of Array.from(
+      new Set(
+        [selectedWorkspaceHint, currentWorkspaceId].filter(Boolean),
+      ),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const context = { organisationId, workspaceId };
+        persistWorkspaceContext(context);
+        return context;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", user.uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  const organisations = await getDocs(
+    query(collection(db, "Organisation"), limit(25)),
+  );
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        limit(25),
+      ),
+    );
+
+    for (const workspaceDocument of workspaces.docs) {
+      const memberSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceDocument.id,
+          "People",
+          user.uid,
+        ),
+      );
+
+      if (!memberSnapshot.exists()) continue;
+
+      const memberData =
+        memberSnapshot.data() as Record<string, unknown>;
+      const status =
+        cleanText(memberData.status).toLowerCase();
+
+      if (
+        status === "inactive" ||
+        status === "disabled" ||
+        status === "removed"
+      ) {
+        continue;
+      }
+
+      const context = {
+        organisationId,
+        workspaceId: workspaceDocument.id,
+      };
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation / WorkSpace could not be found.",
   );
 }
 
-function resolveProjectId(ownerUid: string) {
-  const scopedKeys = ownerUid
-    ? [
-        `bantico:${ownerUid}:selectedProjectId`,
-        `bantico:${ownerUid}:projectId`,
-        `bantico:${ownerUid}:activeProjectId`,
-      ]
-    : [];
-
-  return (
-    getSearchParamValue("projectId") ||
-    getSearchParamValue("ProjectsID") ||
-    getSearchParamValue("selectedProjectId") ||
-    getSearchParamValue("activeProjectId") ||
-    getSearchParamValue("currentProjectId") ||
-    getSearchParamValue("workspaceId") ||
-    getLocalStorageValue([
-      ...scopedKeys,
-      "bantico:selectedProjectId",
-      "selectedProjectId",
-      "projectId",
-      "activeProjectId",
-      "currentProjectId",
-    ]) ||
-    "workspace-notes"
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
   );
 }
 
@@ -656,9 +979,22 @@ function normalizeRecordFromFirestore(data: DocumentData): RecordItem {
       cleanText(data.logoUrl) ||
       cleanText(data.companyLogoUrl) ||
       "",
-    source: cleanText(rawRecord?.source) || cleanText(data.recordSource),
+    source:
+      cleanText(rawRecord?.source) ||
+      cleanText(data.recordSource),
     profileUrl:
-      cleanText(rawRecord?.profileUrl) || cleanText(data.recordProfileUrl),
+      cleanText(rawRecord?.profileUrl) ||
+      cleanText(data.recordProfileUrl),
+    firestoreRecordId:
+      cleanText(rawRecord?.firestoreRecordId) ||
+      cleanText(data.firestoreRecordId) ||
+      cleanText(data.relationshipId) ||
+      cleanText(data.watchlistId),
+    firestoreRecordCollection:
+      (
+        cleanText(rawRecord?.firestoreRecordCollection) ||
+        cleanText(data.firestoreRecordCollection)
+      ) as RecordItem["firestoreRecordCollection"],
   };
 }
 
@@ -759,7 +1095,14 @@ function getFirstPreviewTableFromBlocks(value: unknown): NotePreviewTable | unde
   return undefined;
 }
 
-function normalizeNoteFromFirestore(id: string, data: DocumentData): NoteItem {
+function normalizeNoteFromFirestore(
+  id: string,
+  data: DocumentData,
+  options?: {
+    firestorePath?: string;
+    fallbackRecord?: RecordItem;
+  },
+): NoteItem {
   const rawKind = cleanText(data.kind) || cleanText(data.noteKind);
   const isTemplate =
     rawKind === "templates" ||
@@ -770,7 +1113,13 @@ function normalizeNoteFromFirestore(id: string, data: DocumentData): NoteItem {
     timestampToMs(data.createdAt) || timestampToMs(data.createdAtMs);
   const updatedAtMs =
     timestampToMs(data.updatedAt) || timestampToMs(data.updatedAtMs);
-  const record = isTemplate ? TEMPLATE_RECORD : normalizeRecordFromFirestore(data);
+  const storedRecord = normalizeRecordFromFirestore(data);
+  const record =
+    isTemplate
+      ? TEMPLATE_RECORD
+      : storedRecord.name !== "No record"
+        ? storedRecord
+        : options?.fallbackRecord || storedRecord;
   const defaultTitle = isTemplate ? "Untitled template" : "Untitled note";
 
   return {
@@ -808,6 +1157,7 @@ function normalizeNoteFromFirestore(id: string, data: DocumentData): NoteItem {
     updatedByUid: cleanText(data.updatedByUid),
     authorName: cleanText(data.authorName),
     authorSeed: cleanText(data.authorSeed),
+    firestorePath: options?.firestorePath,
   };
 }
 
@@ -825,6 +1175,9 @@ function cleanRecordForFirestore(record: RecordItem) {
     logoUrl: cleanText(record.logoUrl),
     source: cleanText(record.source),
     profileUrl: cleanText(record.profileUrl),
+    firestoreRecordId: cleanText(record.firestoreRecordId),
+    firestoreRecordCollection:
+      record.firestoreRecordCollection || "",
   };
 }
 
@@ -970,49 +1323,65 @@ function buildNoteTakeItem(
   record: RecordItem,
   noteId: string,
   mode: NotesTab = "notes",
-  ownerUidOverride = "",
-  projectIdOverride = "",
+  context?: BanticoWorkspaceContext | null,
+  firestorePath = "",
 ) {
-  const ownerUid =
-    cleanText(ownerUidOverride) ||
-    getSearchParamValue("ownerUidForReads") ||
-    getSearchParamValue("ownerId") ||
-    getSearchParamValue("ownerUid") ||
-    getSearchParamValue("businessId");
+  const organisationId =
+    context?.organisationId ||
+    getSearchParamValue("organisationId") ||
+    getSearchParamValue("organizationId") ||
+    getLocalStorageValue([
+      "banticoOrganisationId",
+      "organisationId",
+    ]);
 
-  const projectId =
-    cleanText(projectIdOverride) ||
-    getSearchParamValue("projectId") ||
-    getSearchParamValue("ProjectsID") ||
-    getSearchParamValue("selectedProjectId") ||
-    getSearchParamValue("activeProjectId") ||
-    getSearchParamValue("currentProjectId") ||
-    getSearchParamValue("workspaceId");
+  const workspaceId =
+    context?.workspaceId ||
+    getSearchParamValue("workspaceId") ||
+    getLocalStorageValue([
+      "bantico:selectedWorkspaceId",
+      "workspaceId",
+    ]);
+
   const isTemplate = mode === "templates";
-  const defaultTitle = isTemplate ? "Untitled template" : "Untitled note";
+  const defaultTitle =
+    isTemplate ? "Untitled template" : "Untitled note";
 
   return {
     id: noteId,
     workId: noteId,
     clientWorkId: noteId,
     clientId: record.id,
-    projectId,
-    workspaceId: projectId,
-    ownerUid,
-    businessId: ownerUid,
+    organisationId,
+    workspaceId,
+    firestorePath:
+      firestorePath ||
+      (organisationId && workspaceId
+        ? `Organisation/${organisationId}/WorkSpace/${workspaceId}/notes/${noteId}`
+        : ""),
+
+    // Compatibility fields for the existing editor UI.
+    projectId: workspaceId,
+    ownerUid: auth.currentUser?.uid || "",
+    businessId: auth.currentUser?.uid || "",
+
     activeWork: defaultTitle,
     workName: defaultTitle,
     serviceName: defaultTitle,
     projectName: defaultTitle,
     name: defaultTitle,
     clientName:
-      record.type === "Person" ? normalizeRedditUsername(record.name) : "",
+      record.type === "Person"
+        ? normalizeRedditUsername(record.name)
+        : "",
     companyName: record.type === "Company" ? record.name : "",
     companyDomain: record.type === "Company" ? record.domain : "",
     logoUrl: record.logoUrl || "",
-    recordId: record.id,
+    recordId: record.firestoreRecordId || record.id,
     recordName:
-      record.type === "Person" ? normalizeRedditUsername(record.name) : record.name,
+      record.type === "Person"
+        ? normalizeRedditUsername(record.name)
+        : record.name,
     recordType: record.type,
     recordLogoUrl: record.logoUrl || "",
     recordSource: record.source || "",
@@ -1454,13 +1823,13 @@ function RecordPickerModal({
 
 function NoteEditorModal({
   record,
+  note,
   noteId,
   mode,
   open,
   onClose,
   onNoteChange,
-  ownerUidForReads,
-  projectIdForReads,
+  workspaceContext,
 }: {
   record: RecordItem | null;
   note?: NoteItem | null;
@@ -1469,8 +1838,7 @@ function NoteEditorModal({
   open: boolean;
   onClose: () => void;
   onNoteChange?: (noteId: string, patch: Partial<NoteItem>, kind: NotesTab) => void;
-  ownerUidForReads?: string;
-  projectIdForReads?: string;
+  workspaceContext?: BanticoWorkspaceContext | null;
 }) {
   if (!open || !record) return null;
 
@@ -1478,8 +1846,8 @@ function NoteEditorModal({
     record,
     noteId,
     mode,
-    ownerUidForReads,
-    projectIdForReads,
+    workspaceContext,
+    note?.firestorePath || "",
   );
 
   return (
@@ -2428,6 +2796,9 @@ export default function NotesPage() {
   const [showSortMenu, setShowSortMenu] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
   const [authReady, setAuthReady] = useState(false);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceError, setWorkspaceError] = useState("");
   const [signedInUserName, setSignedInUserName] = useState(
     resolveSignedInUserName({}, auth.currentUser),
   );
@@ -2436,6 +2807,10 @@ export default function NotesPage() {
   );
   const [chatPeople, setChatPeople] = useState<RecordItem[]>([]);
   const [opportunityPeople, setOpportunityPeople] = useState<RecordItem[]>([]);
+  const [relationshipPeople, setRelationshipPeople] =
+    useState<RecordItem[]>([]);
+  const [watchlistPeople, setWatchlistPeople] =
+    useState<RecordItem[]>([]);
   const [chatPeopleLoading, setChatPeopleLoading] = useState(true);
   const [opportunityPeopleLoading, setOpportunityPeopleLoading] = useState(true);
   const [chatPeopleError, setChatPeopleError] = useState("");
@@ -2444,10 +2819,11 @@ export default function NotesPage() {
     Record<string, string>
   >({});
 
-  const currentUserName = signedInUserName || resolveSignedInUserName({}, authUser);
-  const currentUserSeed = authUser?.email || authUser?.uid || currentUserName;
-  const ownerUidForReads = resolveOwnerUid(authUser);
-  const projectIdForReads = resolveProjectId(ownerUidForReads);
+  const currentUserName =
+    signedInUserName || resolveSignedInUserName({}, authUser);
+  const currentUserSeed =
+    authUser?.email || authUser?.uid || currentUserName;
+
   const selfRecord = useMemo<RecordItem | null>(() => {
     if (!authUser?.uid) return null;
 
@@ -2462,8 +2838,19 @@ export default function NotesPage() {
     };
   }, [authUser?.uid, currentUserName, signedInUserAvatar]);
   const baseAvailableRecords = useMemo(
-    () => mergeRecords([...chatPeople, ...opportunityPeople]),
-    [chatPeople, opportunityPeople],
+    () =>
+      mergeRecords([
+        ...relationshipPeople,
+        ...watchlistPeople,
+        ...chatPeople,
+        ...opportunityPeople,
+      ]),
+    [
+      chatPeople,
+      opportunityPeople,
+      relationshipPeople,
+      watchlistPeople,
+    ],
   );
   const availableRecords = useMemo(() => {
     const people = baseAvailableRecords.map((record) => ({
@@ -2507,8 +2894,16 @@ export default function NotesPage() {
       ).sort((first, second) => first.localeCompare(second)),
     [baseAvailableRecords, redditAvatarOverrides],
   );
-  const recordsLoading = chatPeopleLoading || opportunityPeopleLoading;
-  const recordsLoadError = [chatPeopleError, opportunityPeopleError]
+  const recordsLoading =
+    !authReady ||
+    !workspaceContext ||
+    chatPeopleLoading ||
+    opportunityPeopleLoading;
+  const recordsLoadError = [
+    workspaceError,
+    chatPeopleError,
+    opportunityPeopleError,
+  ]
     .filter(Boolean)
     .join(" ");
 
@@ -2532,7 +2927,45 @@ export default function NotesPage() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setAuthUser(nextUser);
-      setAuthReady(true);
+      setWorkspaceContext(null);
+      setWorkspaceError("");
+
+      if (!nextUser) {
+        setAuthReady(true);
+        setNotes([]);
+        setTemplates([]);
+        setChatPeople([]);
+        setOpportunityPeople([]);
+        setRelationshipPeople([]);
+        setWatchlistPeople([]);
+        setChatPeopleLoading(false);
+        setOpportunityPeopleLoading(false);
+        return;
+      }
+
+      setAuthReady(false);
+
+      void resolveWorkspaceContext(nextUser)
+        .then((context) => {
+          setWorkspaceContext(context);
+          setWorkspaceError("");
+          setAuthReady(true);
+        })
+        .catch((error) => {
+          console.error(
+            "Notes Organisation / WorkSpace could not be resolved:",
+            error,
+          );
+          setWorkspaceContext(null);
+          setWorkspaceError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico Organisation / WorkSpace could not be found.",
+          );
+          setChatPeopleLoading(false);
+          setOpportunityPeopleLoading(false);
+          setAuthReady(true);
+        });
     });
 
     return () => unsubscribe();
@@ -2541,32 +2974,43 @@ export default function NotesPage() {
   useEffect(() => {
     const uid = authUser?.uid;
 
-    if (!uid) {
+    if (!uid || !workspaceContext) {
       setSignedInUserName(resolveSignedInUserName({}, authUser));
       setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
       return;
     }
 
-    setSignedInUserName(resolveSignedInUserName({}, authUser));
-    setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
-
     const unsubscribe = onSnapshot(
-      doc(db, "users", uid),
+      doc(getWorkspaceRef(workspaceContext), "People", uid),
       (snapshot) => {
         const profileData = snapshot.exists() ? snapshot.data() : {};
 
-        setSignedInUserName(resolveSignedInUserName(profileData, authUser));
-        setSignedInUserAvatar(resolveSignedInUserAvatar(profileData, authUser));
+        setSignedInUserName(
+          resolveSignedInUserName(profileData, authUser),
+        );
+        setSignedInUserAvatar(
+          resolveSignedInUserAvatar(profileData, authUser),
+        );
       },
       (error) => {
-        console.warn("Signed-in profile could not be loaded for Notes.", error);
+        console.warn(
+          "Organisation profile could not be loaded for Notes.",
+          error,
+        );
         setSignedInUserName(resolveSignedInUserName({}, authUser));
         setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
       },
     );
 
     return () => unsubscribe();
-  }, [authUser?.displayName, authUser?.email, authUser?.photoURL, authUser?.uid]);
+  }, [
+    authUser?.displayName,
+    authUser?.email,
+    authUser?.photoURL,
+    authUser?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
 
   useEffect(() => {
@@ -2622,12 +3066,14 @@ export default function NotesPage() {
   useEffect(() => {
     if (!authReady) return;
 
-    const uid = authUser?.uid;
-
-    if (!uid) {
+    if (!authUser?.uid || !workspaceContext) {
       setChatPeople([]);
       setChatPeopleLoading(false);
-      setChatPeopleError("Sign in to load people from your chats.");
+
+      if (!authUser?.uid) {
+        setChatPeopleError("Sign in to load people from your chats.");
+      }
+
       return;
     }
 
@@ -2635,43 +3081,59 @@ export default function NotesPage() {
     setChatPeopleError("");
 
     return onSnapshot(
-      collection(db, "users", uid, "redditChats"),
+      collection(getWorkspaceRef(workspaceContext), "redditChats"),
       (snapshot) => {
         setChatPeople(
           snapshot.docs
             .map((conversation) =>
-              chatDocumentToRecord(conversation.id, conversation.data()),
+              chatDocumentToRecord(
+                conversation.id,
+                conversation.data(),
+              ),
             )
-            .filter((record): record is RecordItem => Boolean(record)),
+            .filter(
+              (record): record is RecordItem => Boolean(record),
+            ),
         );
         setChatPeopleLoading(false);
       },
       (error) => {
-        console.error("People could not be loaded from chats:", error);
+        console.error(
+          "People could not be loaded from Organisation chats:",
+          error,
+        );
         setChatPeople([]);
         setChatPeopleLoading(false);
         setChatPeopleError("People from Chats could not be loaded.");
       },
     );
-  }, [authReady, authUser?.uid]);
+  }, [
+    authReady,
+    authUser?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!authReady) return;
 
-    const uid = authUser?.uid;
-
-    if (!uid) {
+    if (!authUser?.uid || !workspaceContext) {
       setOpportunityPeople([]);
       setOpportunityPeopleLoading(false);
-      setOpportunityPeopleError(
-        "Sign in to load people from your Opportunity feed.",
-      );
+
+      if (!authUser?.uid) {
+        setOpportunityPeopleError(
+          "Sign in to load people from your Opportunity feed.",
+        );
+      }
+
       return;
     }
 
     setOpportunityPeopleLoading(true);
     setOpportunityPeopleError("");
 
+    const workspaceRef = getWorkspaceRef(workspaceContext);
     let resultUnsubscribers: Array<() => void> = [];
     const resultBuckets = new Map<string, RecordItem[]>();
     const loadedSearches = new Set<string>();
@@ -2687,7 +3149,7 @@ export default function NotesPage() {
     };
 
     const trackedSearchesUnsubscribe = onSnapshot(
-      collection(db, "users", uid, "trackedSearches"),
+      collection(workspaceRef, "trackedSearches"),
       (snapshot) => {
         resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
         resultUnsubscribers = [];
@@ -2695,8 +3157,9 @@ export default function NotesPage() {
         loadedSearches.clear();
 
         const visibleSearches = snapshot.docs.filter((trackedSearch) => {
-          const data = trackedSearch.data();
-          const status = cleanText(data.status).toLowerCase();
+          const status =
+            cleanText(trackedSearch.data().status).toLowerCase();
+
           return status !== "deleted" && status !== "archived";
         });
 
@@ -2706,14 +3169,10 @@ export default function NotesPage() {
           return;
         }
 
-        setOpportunityPeopleLoading(true);
-
         resultUnsubscribers = visibleSearches.map((trackedSearch) =>
           onSnapshot(
             collection(
-              db,
-              "users",
-              uid,
+              workspaceRef,
               "trackedSearches",
               trackedSearch.id,
               "results",
@@ -2723,9 +3182,14 @@ export default function NotesPage() {
                 trackedSearch.id,
                 resultsSnapshot.docs
                   .map((result) =>
-                    opportunityDocumentToRecord(result.id, result.data()),
+                    opportunityDocumentToRecord(
+                      result.id,
+                      result.data(),
+                    ),
                   )
-                  .filter((record): record is RecordItem => Boolean(record)),
+                  .filter(
+                    (record): record is RecordItem => Boolean(record),
+                  ),
               );
               loadedSearches.add(trackedSearch.id);
               publish(visibleSearches.length);
@@ -2746,7 +3210,10 @@ export default function NotesPage() {
         );
       },
       (error) => {
-        console.error("Tracked searches could not be loaded:", error);
+        console.error(
+          "Organisation tracked searches could not be loaded:",
+          error,
+        );
         setOpportunityPeople([]);
         setOpportunityPeopleLoading(false);
         setOpportunityPeopleError(
@@ -2759,45 +3226,309 @@ export default function NotesPage() {
       trackedSearchesUnsubscribe();
       resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
     };
-  }, [authReady, authUser?.uid]);
+  }, [
+    authReady,
+    authUser?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setRelationshipPeople([]);
+      setWatchlistPeople([]);
+      return;
+    }
+
+    const workspaceRef = getWorkspaceRef(workspaceContext);
+
+    const unsubscribeRelationships = onSnapshot(
+      collection(workspaceRef, "relationships"),
+      (snapshot) => {
+        setRelationshipPeople(
+          snapshot.docs
+            .map((item) =>
+              relationshipDocumentToRecord(
+                item.id,
+                item.data(),
+                "Relationship",
+              ),
+            )
+            .filter(
+              (record): record is RecordItem => Boolean(record),
+            ),
+        );
+      },
+      (error) => {
+        console.error(
+          "Organisation relationships could not be loaded for Notes:",
+          error,
+        );
+        setRelationshipPeople([]);
+      },
+    );
+
+    const unsubscribeWatchlist = onSnapshot(
+      collection(workspaceRef, "relationshipWatchlist"),
+      (snapshot) => {
+        setWatchlistPeople(
+          snapshot.docs
+            .filter((item) => {
+              const data = item.data();
+              const status = cleanText(data.status).toLowerCase();
+
+              return (
+                data.active !== false &&
+                status !== "paused" &&
+                status !== "removed" &&
+                status !== "deleted"
+              );
+            })
+            .map((item) =>
+              relationshipDocumentToRecord(
+                item.id,
+                item.data(),
+                "Watchlist",
+              ),
+            )
+            .filter(
+              (record): record is RecordItem => Boolean(record),
+            ),
+        );
+      },
+      (error) => {
+        console.error(
+          "Organisation Watchlist could not be loaded for Notes:",
+          error,
+        );
+        setWatchlistPeople([]);
+      },
+    );
+
+    return () => {
+      unsubscribeRelationships();
+      unsubscribeWatchlist();
+    };
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!authReady) return;
 
-    if (!ownerUidForReads || !projectIdForReads) {
+    if (!workspaceContext) {
       setNotes([]);
       setTemplates([]);
       return;
     }
 
-    const notesRef = collection(
-      db,
-      "businesses",
-      ownerUidForReads,
-      "Projects",
-      projectIdForReads,
-      "Notes",
-    );
+    const workspaceRef = getWorkspaceRef(workspaceContext);
+    const noteBuckets = new Map<string, NoteItem[]>();
+    const relationshipNoteListeners =
+      new Map<string, () => void>();
+    const watchlistNoteListeners =
+      new Map<string, () => void>();
 
-    const unsubscribe = onSnapshot(
-      notesRef,
+    const publishNotes = () => {
+      const deduped = new Map<string, NoteItem>();
+
+      for (const item of Array.from(noteBuckets.values()).flat()) {
+        const key =
+          item.firestorePath ||
+          `${item.kind || "notes"}:${item.id}`;
+        deduped.set(key, item);
+      }
+
+      const all = Array.from(deduped.values()).sort(
+        (first, second) =>
+          (second.updatedAtMs || second.createdAtMs || 0) -
+          (first.updatedAtMs || first.createdAtMs || 0),
+      );
+
+      setNotes(all.filter((item) => item.kind !== "templates"));
+      setTemplates(all.filter((item) => item.kind === "templates"));
+    };
+
+    const clearNested = (
+      listeners: Map<string, () => void>,
+      prefix: string,
+    ) => {
+      listeners.forEach((unsubscribe) => unsubscribe());
+      listeners.clear();
+
+      Array.from(noteBuckets.keys()).forEach((key) => {
+        if (key.startsWith(prefix)) {
+          noteBuckets.delete(key);
+        }
+      });
+    };
+
+    const unsubscribeWorkspaceNotes = onSnapshot(
+      collection(workspaceRef, "notes"),
       (snapshot) => {
-        const rows = snapshot.docs.map((item) =>
-          normalizeNoteFromFirestore(item.id, item.data()),
+        noteBuckets.set(
+          "workspace",
+          snapshot.docs.map((item) =>
+            normalizeNoteFromFirestore(
+              item.id,
+              item.data(),
+              { firestorePath: item.ref.path },
+            ),
+          ),
         );
-
-        setNotes(rows.filter((item) => item.kind !== "templates"));
-        setTemplates(rows.filter((item) => item.kind === "templates"));
+        publishNotes();
       },
       (error) => {
-        console.error("Failed to load notes from Firebase:", error);
-        setNotes([]);
-        setTemplates([]);
+        console.error(
+          "Organisation workspace notes could not be loaded:",
+          error,
+        );
+        noteBuckets.set("workspace", []);
+        publishNotes();
       },
     );
 
-    return () => unsubscribe();
-  }, [authReady, ownerUidForReads, projectIdForReads]);
+    const unsubscribeRelationships = onSnapshot(
+      collection(workspaceRef, "relationships"),
+      (snapshot) => {
+        clearNested(
+          relationshipNoteListeners,
+          "relationship:",
+        );
+
+        snapshot.docs.forEach((relationshipDocument) => {
+          const fallbackRecord =
+            relationshipDocumentToRecord(
+              relationshipDocument.id,
+              relationshipDocument.data(),
+              "Relationship",
+            ) || undefined;
+
+          const bucketKey =
+            `relationship:${relationshipDocument.id}`;
+
+          const unsubscribe = onSnapshot(
+            collection(
+              workspaceRef,
+              "relationships",
+              relationshipDocument.id,
+              "notes",
+            ),
+            (notesSnapshot) => {
+              noteBuckets.set(
+                bucketKey,
+                notesSnapshot.docs.map((item) =>
+                  normalizeNoteFromFirestore(
+                    item.id,
+                    item.data(),
+                    {
+                      firestorePath: item.ref.path,
+                      fallbackRecord,
+                    },
+                  ),
+                ),
+              );
+              publishNotes();
+            },
+            (error) => {
+              console.error(
+                `Relationship notes could not be loaded for ${relationshipDocument.id}:`,
+                error,
+              );
+              noteBuckets.set(bucketKey, []);
+              publishNotes();
+            },
+          );
+
+          relationshipNoteListeners.set(
+            relationshipDocument.id,
+            unsubscribe,
+          );
+        });
+
+        publishNotes();
+      },
+    );
+
+    const unsubscribeWatchlist = onSnapshot(
+      collection(workspaceRef, "relationshipWatchlist"),
+      (snapshot) => {
+        clearNested(
+          watchlistNoteListeners,
+          "watchlist:",
+        );
+
+        snapshot.docs.forEach((watchlistDocument) => {
+          const fallbackRecord =
+            relationshipDocumentToRecord(
+              watchlistDocument.id,
+              watchlistDocument.data(),
+              "Watchlist",
+            ) || undefined;
+
+          const bucketKey =
+            `watchlist:${watchlistDocument.id}`;
+
+          const unsubscribe = onSnapshot(
+            collection(
+              workspaceRef,
+              "relationshipWatchlist",
+              watchlistDocument.id,
+              "notes",
+            ),
+            (notesSnapshot) => {
+              noteBuckets.set(
+                bucketKey,
+                notesSnapshot.docs.map((item) =>
+                  normalizeNoteFromFirestore(
+                    item.id,
+                    item.data(),
+                    {
+                      firestorePath: item.ref.path,
+                      fallbackRecord,
+                    },
+                  ),
+                ),
+              );
+              publishNotes();
+            },
+            (error) => {
+              console.error(
+                `Watchlist notes could not be loaded for ${watchlistDocument.id}:`,
+                error,
+              );
+              noteBuckets.set(bucketKey, []);
+              publishNotes();
+            },
+          );
+
+          watchlistNoteListeners.set(
+            watchlistDocument.id,
+            unsubscribe,
+          );
+        });
+
+        publishNotes();
+      },
+    );
+
+    return () => {
+      unsubscribeWorkspaceNotes();
+      unsubscribeRelationships();
+      unsubscribeWatchlist();
+      relationshipNoteListeners.forEach(
+        (unsubscribe) => unsubscribe(),
+      );
+      watchlistNoteListeners.forEach(
+        (unsubscribe) => unsubscribe(),
+      );
+    };
+  }, [
+    authReady,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     function closeFloatingMenus(event: MouseEvent) {
@@ -2833,22 +3564,25 @@ export default function NotesPage() {
     kind: NotesTab,
     options: { isNew?: boolean } = {},
   ) {
-    if (!ownerUidForReads || !projectIdForReads || !note.id) return;
+    if (!workspaceContext || !note.id) return;
 
     const isTemplate = kind === "templates";
-    const activeUserUid = authUser?.uid || ownerUidForReads;
+    const activeUserUid = authUser?.uid || "";
     const cleanRecord = cleanRecordForFirestore(note.record);
     const isSelfRecord =
-      cleanRecord.source === "You" || cleanRecord.id.startsWith("self_");
-    const noteRef = doc(
-      db,
-      "businesses",
-      ownerUidForReads,
-      "Projects",
-      projectIdForReads,
-      "Notes",
-      note.id,
-    );
+      cleanRecord.source === "You" ||
+      cleanRecord.id.startsWith("self_");
+
+    const firestorePath =
+      note.firestorePath ||
+      getNoteFirestorePath(
+        workspaceContext,
+        note.record,
+        note.id,
+        kind,
+      );
+
+    const noteRef = doc(db, firestorePath);
 
     const payload: Record<string, unknown> = {
       id: note.id,
@@ -2857,35 +3591,67 @@ export default function NotesPage() {
       noteKind: isTemplate ? "template" : "note",
       type: isTemplate ? "template" : "client_note",
       templateMode: isTemplate,
-      title: note.title || (isTemplate ? "Untitled template" : "Untitled note"),
+      title:
+        note.title ||
+        (isTemplate ? "Untitled template" : "Untitled note"),
       titleHtml: note.titleHtml || "",
       body: note.body || "",
       bodyHtml: note.bodyHtml || note.htmlPreview || "",
       htmlPreview: note.htmlPreview || note.bodyHtml || "",
       textPreview:
-        note.textPreview || stripHtml(note.htmlPreview || note.bodyHtml || note.body || ""),
+        note.textPreview ||
+        stripHtml(
+          note.htmlPreview ||
+            note.bodyHtml ||
+            note.body ||
+            "",
+        ),
       favorite: note.favorite === true,
       record: cleanRecord,
       recordId: cleanRecord.id,
       recordName: cleanRecord.name,
       recordType: cleanRecord.type,
       recordDomain: cleanRecord.domain,
-      relatedTo: cleanRecord.type === "Person" ? cleanRecord.name : "Unassigned",
+      firestoreRecordId: cleanRecord.firestoreRecordId,
+      firestoreRecordCollection:
+        cleanRecord.firestoreRecordCollection,
+      relationshipId:
+        cleanRecord.firestoreRecordCollection === "relationships"
+          ? cleanRecord.firestoreRecordId
+          : "",
+      watchlistId:
+        cleanRecord.firestoreRecordCollection ===
+        "relationshipWatchlist"
+          ? cleanRecord.firestoreRecordId
+          : "",
+      relatedTo:
+        cleanRecord.type === "Person"
+          ? cleanRecord.name
+          : "Unassigned",
       redditUsername:
-        cleanRecord.type === "Person" && !isSelfRecord ? cleanRecord.name : "",
-      company: cleanRecord.type === "Company" ? cleanRecord.name : "No company",
-      companyName: cleanRecord.type === "Company" ? cleanRecord.name : "",
-      companyDomain: cleanRecord.type === "Company" ? cleanRecord.domain : "",
+        cleanRecord.type === "Person" && !isSelfRecord
+          ? cleanRecord.name
+          : "",
+      company:
+        cleanRecord.type === "Company"
+          ? cleanRecord.name
+          : "No company",
+      companyName:
+        cleanRecord.type === "Company"
+          ? cleanRecord.name
+          : "",
+      companyDomain:
+        cleanRecord.type === "Company"
+          ? cleanRecord.domain
+          : "",
       logoUrl: cleanRecord.logoUrl,
       recordSource: cleanRecord.source,
       recordProfileUrl: cleanRecord.profileUrl,
       createdLabel: note.createdLabel || "Today",
       authorName: currentUserName,
       authorSeed: currentUserSeed,
-      ownerUid: ownerUidForReads,
-      businessId: ownerUidForReads,
-      workspaceId: ownerUidForReads,
-      projectId: projectIdForReads,
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
       updatedAt: serverTimestamp(),
       updatedByUid: activeUserUid,
     };
@@ -2898,7 +3664,10 @@ export default function NotesPage() {
     try {
       await setDoc(noteRef, payload, { merge: true });
     } catch (error) {
-      console.error("Failed to save note to Firebase:", error);
+      console.error(
+        "Failed to save Organisation note to Firebase:",
+        error,
+      );
     }
   }
 
@@ -2931,6 +3700,15 @@ export default function NotesPage() {
       updatedAtMs: Date.now(),
       authorName: currentUserName,
       authorSeed: currentUserSeed,
+      firestorePath:
+        workspaceContext
+          ? getNoteFirestorePath(
+              workspaceContext,
+              TEMPLATE_RECORD,
+              templateId,
+              "templates",
+            )
+          : "",
     };
 
     setRecordPickerOpen(false);
@@ -2962,6 +3740,15 @@ export default function NotesPage() {
       updatedAtMs: Date.now(),
       authorName: currentUserName,
       authorSeed: currentUserSeed,
+      firestorePath:
+        workspaceContext
+          ? getNoteFirestorePath(
+              workspaceContext,
+              record,
+              noteId,
+              "notes",
+            )
+          : "",
     };
 
     setSelectedRecord(record);
@@ -3250,8 +4037,7 @@ export default function NotesPage() {
         open={editorOpen}
         onClose={() => setEditorOpen(false)}
         onNoteChange={updateOpenNotePreview}
-        ownerUidForReads={ownerUidForReads}
-        projectIdForReads={projectIdForReads}
+        workspaceContext={workspaceContext}
       />
     </div>
   );

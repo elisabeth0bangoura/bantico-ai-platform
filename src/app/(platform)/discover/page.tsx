@@ -3,7 +3,7 @@
 import type { ComponentType, FormEvent } from "react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   doc,
@@ -12,10 +12,15 @@ import {
   limit,
   query as firestoreQuery,
   serverTimestamp,
+  where,
   writeBatch,
 } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 import {
   ArrowRight,
   BookmarkPlus,
@@ -27,12 +32,10 @@ import {
   History,
   ExternalLink,
   Link2,
-  ListPlus,
   LoaderCircle,
   Paperclip,
   Plus,
   SlidersHorizontal,
-  UserPlus,
   UsersRound,
 } from "lucide-react";
 import { Send12 } from "reicon-react";
@@ -174,6 +177,17 @@ type RedditProfileEnrichmentResponse = {
 function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
 }
+
+// Shared Bantico button language, based on the compact Lightfield controls:
+// 30px high, 6px radius, subtle gray border, white surface, no heavy shadow.
+const LIGHTFIELD_BUTTON_CLASS =
+  "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border border-[#DEDEDE] bg-white px-[10px] text-[12px] font-medium leading-none text-[#333333] transition-colors hover:bg-[#F7F7F7] focus:outline-none focus-visible:ring-2 focus-visible:ring-black/10 disabled:pointer-events-none disabled:opacity-50";
+
+const LIGHTFIELD_ICON_BUTTON_CLASS =
+  "inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[6px] border border-[#DEDEDE] bg-white text-[#555555] transition-colors hover:bg-[#F7F7F7] hover:text-[#222222] focus:outline-none focus-visible:ring-2 focus-visible:ring-black/10 disabled:pointer-events-none disabled:opacity-50";
+
+const LIGHTFIELD_MENU_ITEM_CLASS =
+  "flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[12px] text-[#444444] transition-colors hover:bg-[#F7F7F7] disabled:pointer-events-none disabled:opacity-50";
 
 function createTrackedSearchName(value: string) {
   let name = value.trim().replace(/\s+/g, " ");
@@ -338,57 +352,338 @@ function getCallableErrorMessage(payload: unknown, fallback: string) {
   );
 }
 
-async function resolveZernioAccountId(uid: string) {
-  const urlAccountId = new URLSearchParams(window.location.search)
-    .get("accountId")
-    ?.trim();
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
 
-  if (urlAccountId) return urlAccountId;
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 
-  const storedAccountId = window.localStorage
-    .getItem("zernioRedditAccountId")
-    ?.trim();
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
 
-  if (storedAccountId) return storedAccountId;
+function persistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
 
-  const syncSnapshot = await getDoc(
-    doc(db, "users", uid, "integrationSyncs", "zernioReddit"),
-  );
-
-  const syncAccountId = syncSnapshot.exists()
-    ? syncSnapshot.data().requestedAccountId
-    : null;
-
-  if (typeof syncAccountId === "string" && syncAccountId.trim()) {
-    window.localStorage.setItem(
-      "zernioRedditAccountId",
-      syncAccountId.trim(),
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
     );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage should never block Discover.
+  }
+}
 
-    return syncAccountId.trim();
+function readStoredWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
   }
 
-  const chatsSnapshot = await getDocs(
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId || cleanStoredId(draft.organisationId);
+        workspaceId =
+          workspaceId || cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable/malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  // 1. Explicit route IDs, when a route supplies them.
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const ids = { organisationId, workspaceId };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  // 2. IDs already established by Bantico signup/integrations/workspace selection.
+  const stored = readStoredWorkspaceIds();
+  if (stored.organisationId && stored.workspaceId) {
+    return stored;
+  }
+
+  // 3. Canonical IDs stored on /users/{uid}.
+  try {
+    const userSnapshot = await getDoc(doc(db, "users", uid));
+
+    if (userSnapshot.exists()) {
+      const userData = userSnapshot.data() as Record<string, unknown>;
+      const onboarding =
+        userData.onboarding && typeof userData.onboarding === "object"
+          ? (userData.onboarding as Record<string, unknown>)
+          : {};
+
+      const organisationId =
+        cleanStoredId(userData.organisationId) ||
+        cleanStoredId(userData.organizationId) ||
+        cleanStoredId(userData.defaultOrganisationId) ||
+        cleanStoredId(onboarding.organisationId) ||
+        cleanStoredId(onboarding.organizationId);
+
+      const workspaceId =
+        cleanStoredId(userData.workspaceId) ||
+        cleanStoredId(userData.currentWorkspaceId) ||
+        cleanStoredId(userData.defaultWorkspaceId) ||
+        cleanStoredId(onboarding.workspaceId) ||
+        cleanStoredId(onboarding.currentWorkspaceId);
+
+      if (organisationId && workspaceId) {
+        const ids = { organisationId, workspaceId };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+  } catch {
+    // Continue to membership/owner resolution.
+  }
+
+  // 4. Team/member compatibility.
+  for (const membershipCollection of [
+    "workspaceMemberships",
+    "WorkspaceMemberships",
+  ]) {
+    try {
+      const membershipSnapshot = await getDocs(
+        collection(db, "users", uid, membershipCollection),
+      );
+
+      for (const membershipDocument of membershipSnapshot.docs) {
+        const data = membershipDocument.data() as Record<string, unknown>;
+        const active =
+          data.active !== false &&
+          cleanStoredId(data.status).toLowerCase() !== "disabled" &&
+          cleanStoredId(data.status).toLowerCase() !== "inactive";
+
+        if (!active) continue;
+
+        const organisationId =
+          cleanStoredId(data.organisationId) ||
+          cleanStoredId(data.organizationId);
+        const workspaceId =
+          cleanStoredId(data.workspaceId) ||
+          cleanStoredId(data.workSpaceId) ||
+          membershipDocument.id;
+
+        if (organisationId && workspaceId) {
+          const ids = { organisationId, workspaceId };
+          persistWorkspaceIds(ids);
+          return ids;
+        }
+      }
+    } catch {
+      // Try the next supported membership shape.
+    }
+  }
+
+  // 5. Owner fallback for Bantico's canonical Firestore structure:
+  // /Organisation/{organisationId}/WorkSpace/{workspaceId}
+  const organisations = await getDocs(
     firestoreQuery(
-      collection(db, "users", uid, "redditChats"),
-      limit(1),
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
     ),
   );
 
-  const chatAccountId = chatsSnapshot.docs[0]?.data()?.zernioAccountId;
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
 
-  if (typeof chatAccountId === "string" && chatAccountId.trim()) {
-    window.localStorage.setItem(
-      "zernioRedditAccountId",
-      chatAccountId.trim(),
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+    const currentWorkspaceId =
+      cleanStoredId(organisationData.currentWorkspaceId);
+
+    for (const workspaceId of Array.from(
+      new Set([selectedWorkspaceHint, currentWorkspaceId].filter(Boolean)),
+    )) {
+      try {
+        const workspaceSnapshot = await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+          ),
+        );
+
+        if (workspaceSnapshot.exists()) {
+          const ids = { organisationId, workspaceId };
+          persistWorkspaceIds(ids);
+          return ids;
+        }
+      } catch {
+        // Fall through to the owned workspace query.
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", uid),
+        limit(5),
+      ),
     );
 
-    return chatAccountId.trim();
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
   }
 
   throw new Error(
-    "No connected Reddit account was found. Connect Reddit first, then try the search again.",
+    "Your Bantico organisation or workspace could not be found.",
   );
+}
+
+function getWorkspaceDocumentRef(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+  );
+}
+
+
+type CanonicalRedditIntegration = {
+  accountId: string;
+  profileId: string;
+  username: string | null;
+};
+
+async function resolveCanonicalRedditIntegration(
+  organisationId: string,
+  workspaceId: string,
+): Promise<CanonicalRedditIntegration> {
+  const integrationRef = doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+    "Integrations",
+    "reddit",
+  );
+
+  const integrationSnapshot = await getDoc(integrationRef);
+
+  if (!integrationSnapshot.exists()) {
+    throw new Error(
+      "Reddit is not connected for this workspace. Open Integrations and connect Reddit first.",
+    );
+  }
+
+  const integration = integrationSnapshot.data() as Record<string, unknown>;
+
+  const connected =
+    integration.connected === true ||
+    cleanStoredId(integration.connectionStatus).toLowerCase() === "connected";
+
+  const accountId =
+    cleanStoredId(integration.zernioAccountId) ||
+    cleanStoredId(integration.accountId);
+
+  const profileId =
+    cleanStoredId(integration.zernioProfileId) ||
+    cleanStoredId(integration.profileId);
+
+  const username =
+    cleanStoredId(integration.redditUsername) ||
+    cleanStoredId(integration.username) ||
+    null;
+
+  if (!connected) {
+    throw new Error(
+      "Reddit is not connected for this workspace. Open Integrations and reconnect Reddit.",
+    );
+  }
+
+  if (!accountId) {
+    throw new Error(
+      "The connected Reddit integration is missing its Zernio account ID. Reconnect Reddit and try again.",
+    );
+  }
+
+  return {
+    accountId,
+    profileId,
+    username,
+  };
 }
 
 function getRedditPostUrl(post: RedditPost) {
@@ -775,9 +1070,17 @@ function isRedditSystemUsername(username: string) {
   );
 }
 
-async function loadAttentionData(uid: string): Promise<AttentionData> {
+async function loadAttentionData(currentUser: User): Promise<AttentionData> {
+  const uid = currentUser.uid;
+  const { organisationId, workspaceId } =
+    await resolveBanticoWorkspaceContext(currentUser);
+  const workspaceRef = getWorkspaceDocumentRef(
+    organisationId,
+    workspaceId,
+  );
+
   const trackedSearchSnapshot = await getDocs(
-    collection(db, "users", uid, "trackedSearches"),
+    collection(workspaceRef, "trackedSearches"),
   );
 
   const trackedSearches = trackedSearchSnapshot.docs
@@ -809,9 +1112,7 @@ async function loadAttentionData(uid: string): Promise<AttentionData> {
       const resultsSnapshot = await getDocs(
         firestoreQuery(
           collection(
-            db,
-            "users",
-            uid,
+            workspaceRef,
             "trackedSearches",
             trackedSearch.id,
             "results",
@@ -1100,60 +1401,79 @@ function RedditAuthorAvatar({
   post: RedditPost;
   size?: number;
 }) {
-  const avatarUrl = getPostAvatarCandidate(post);
-  const [failed, setFailed] = useState(false);
+  const realAvatarUrl = getPostAvatarCandidate(post);
+  const fallbackAvatarUrl = getRedditDefaultAvatar(
+    post.author || "reddit",
+  );
+  const [avatarSource, setAvatarSource] = useState(
+    realAvatarUrl || fallbackAvatarUrl,
+  );
+  const [showInitials, setShowInitials] = useState(false);
 
   useEffect(() => {
-    setFailed(false);
-  }, [avatarUrl]);
+    setAvatarSource(realAvatarUrl || fallbackAvatarUrl);
+    setShowInitials(false);
+  }, [realAvatarUrl, fallbackAvatarUrl]);
 
-  if (avatarUrl && !failed) {
-    const isSnoovatar =
-      post.authorAvatarType === "snoovatar" ||
-      avatarUrl ===
-        normalizeRedditImageUrl(
-          post.authorProfile?.snoovatarImg,
-        ) ||
-      avatarUrl ===
-        normalizeRedditImageUrl(
-          post.authorSnoovatarImg,
-        );
-
+  if (showInitials) {
     return (
-      // eslint-disable-next-line @next/next/no-img-element
-      <img
-        src={avatarUrl}
-        alt={post.author ? `u/${post.author} profile` : "Reddit profile"}
-        width={size}
-        height={size}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
-        className={cn(
-          "relative z-10 shrink-0 rounded-full bg-[#efefef] shadow-[0_0_0_3px_#FAFAFA]",
-          isSnoovatar
-            ? "object-contain p-[2px]"
-            : "object-cover",
-        )}
+      <div
+        className="relative z-10 flex shrink-0 items-center justify-center rounded-full bg-[#efefef] text-[10px] font-medium text-[#666666] shadow-[0_0_0_3px_#FAFAFA]"
         style={{ width: size, height: size }}
-      />
+        aria-label={
+          post.author
+            ? `u/${post.author} Reddit avatar`
+            : "Reddit user avatar"
+        }
+      >
+        {getAuthorInitials(post.author)}
+      </div>
     );
   }
 
-  const fallbackAvatarNumber = post.author
-    ? ([...post.author].reduce((total, character) => total + character.charCodeAt(0), 0) % 7) + 1
-    : 1;
+  const isUsingRealAvatar =
+    Boolean(realAvatarUrl) && avatarSource === realAvatarUrl;
+
+  const isSnoovatar =
+    isUsingRealAvatar &&
+    (post.authorAvatarType === "snoovatar" ||
+      avatarSource ===
+        normalizeRedditImageUrl(
+          post.authorProfile?.snoovatarImg,
+        ) ||
+      avatarSource ===
+        normalizeRedditImageUrl(
+          post.authorSnoovatarImg,
+        ));
 
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      src={`https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${fallbackAvatarNumber}.png`}
-      alt={post.author ? `u/${post.author} Reddit avatar` : "Reddit user avatar"}
+      src={avatarSource}
+      alt={
+        post.author
+          ? `u/${post.author} Reddit avatar`
+          : "Reddit user avatar"
+      }
       width={size}
       height={size}
       loading="lazy"
       referrerPolicy="no-referrer"
-      className="relative z-10 shrink-0 rounded-full bg-[#efefef] object-cover shadow-[0_0_0_3px_#FAFAFA]"
+      onError={() => {
+        // Real Reddit avatars can disappear or return 404. Fall back to a
+        // deterministic Reddit default avatar instead of leaving a broken image.
+        if (avatarSource !== fallbackAvatarUrl) {
+          setAvatarSource(fallbackAvatarUrl);
+          return;
+        }
+
+        // Extremely defensive final fallback if redditstatic is unavailable too.
+        setShowInitials(true);
+      }}
+      className={cn(
+        "relative z-10 shrink-0 rounded-full bg-[#efefef] shadow-[0_0_0_3px_#FAFAFA]",
+        isSnoovatar ? "object-contain p-[2px]" : "object-cover",
+      )}
       style={{ width: size, height: size }}
     />
   );
@@ -1171,9 +1491,13 @@ function chunkValues<T>(values: T[], size: number) {
 
 async function requestRedditProfileBatch({
   idToken,
+  organisationId,
+  workspaceId,
   usernames,
 }: {
   idToken: string;
+  organisationId: string;
+  workspaceId: string;
   usernames: string[];
 }) {
   const controller = new AbortController();
@@ -1192,7 +1516,11 @@ async function requestRedditProfileBatch({
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          data: { usernames },
+          data: {
+            organisationId,
+            workspaceId,
+            usernames,
+          },
         }),
       },
     );
@@ -1223,10 +1551,14 @@ async function requestRedditProfileBatch({
 
 async function enrichRedditProfilesInBackground({
   idToken,
+  organisationId,
+  workspaceId,
   posts,
   onBatch,
 }: {
   idToken: string;
+  organisationId: string;
+  workspaceId: string;
   posts: RedditPost[];
   onBatch: (
     profiles: RedditProfileEnrichmentItem[],
@@ -1248,6 +1580,8 @@ async function enrichRedditProfilesInBackground({
       const profiles =
         await requestRedditProfileBatch({
           idToken,
+          organisationId,
+          workspaceId,
           usernames: batch,
         });
 
@@ -1873,153 +2207,156 @@ function RedditProfileHoverCard({
     .filter((list) => selectedListIds.includes(list.id))
     .map((list) => list.name);
 
+  const normalizedUsername = username.replace(/^u\//i, "");
+  const normalizedDisplayName = displayName?.trim() || "";
+  const hasDistinctDisplayName =
+    Boolean(normalizedDisplayName) &&
+    normalizedDisplayName.toLowerCase() !== normalizedUsername.toLowerCase();
+  const primaryName = hasDistinctDisplayName
+    ? normalizedDisplayName
+    : username;
+  const secondaryName = hasDistinctDisplayName ? username : "Reddit profile";
+
+  const totalKarmaValue = Number(post.authorProfile?.totalKarma);
+  const totalKarma = Number.isFinite(totalKarmaValue)
+    ? totalKarmaValue
+    : null;
+  const accountAgeDaysValue = Number(post.authorProfile?.accountAgeDays);
+  const accountAgeLabel =
+    Number.isFinite(accountAgeDaysValue) && accountAgeDaysValue > 0
+      ? accountAgeDaysValue >= 365
+        ? `${Math.max(1, Math.floor(accountAgeDaysValue / 365))}y`
+        : accountAgeDaysValue >= 30
+          ? `${Math.max(1, Math.floor(accountAgeDaysValue / 30))}mo`
+          : `${Math.max(1, Math.floor(accountAgeDaysValue))}d`
+      : null;
+
   return (
     <div
       role="dialog"
       aria-label={`${username} profile actions`}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
-      className="absolute left-[-8px] top-[27px] z-[70] w-[318px] overflow-visible rounded-[12px] border border-black/[0.08] bg-white p-[14px] shadow-[0_18px_45px_rgba(0,0,0,0.14),0_3px_12px_rgba(0,0,0,0.07)]"
+      className="absolute left-[-18px] top-[31px] z-[70] w-[326px] overflow-visible rounded-[16px] border border-black/[0.08] bg-white p-[16px] shadow-[0_10px_30px_rgba(0,0,0,0.09),0_2px_6px_rgba(0,0,0,0.035)]"
     >
-      <div className="flex items-start gap-[10px]">
-        <RedditAuthorAvatar post={post} size={42} />
-        <div className="min-w-0 flex-1 pt-[1px]">
-          <div className="truncate text-[14px] font-semibold leading-[19px] text-[#1f1f1f]">
-            {username}
-          </div>
-          {displayName && displayName !== username ? (
-            <div className="mt-[1px] truncate text-[12px] leading-[17px] text-[#777777]">
-              {displayName}
-            </div>
-          ) : null}
-          <div className="mt-[3px] flex flex-wrap items-center gap-x-2 text-[11px] leading-[16px] text-[#9a9a9a]">
-            <span>Reddit profile</span>
-            {Number.isFinite(Number(post.authorProfile?.totalKarma)) ? (
-              <span>{Number(post.authorProfile?.totalKarma).toLocaleString()} karma</span>
-            ) : null}
-          </div>
-        </div>
-      </div>
+      {/* X-style profile header: avatar left, primary action right. */}
+      <div className="flex items-start justify-between gap-4">
+        <RedditAuthorAvatar post={post} size={50} />
 
-      {description ? (
-        <p className="mt-[11px] line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
-          {description}
-        </p>
-      ) : post.authorProfileStatus === "pending" ? (
-        <p className="mt-[11px] text-[12px] leading-[18px] text-[#8b8b8b]">
-          Loading public Reddit profile…
-        </p>
-      ) : post.authorProfileStatus === "not_found" ? (
-        <p className="mt-[11px] text-[12px] leading-[18px] text-[#8b8b8b]">
-          This Reddit profile could not be found or is no longer available.
-        </p>
-      ) : post.authorProfileStatus === "temporarily_unavailable" ? null : (
-        <p className="mt-[11px] text-[12px] leading-[18px] text-[#8b8b8b]">
-          No public bio was provided. Save the person to begin building a relationship profile from their conversations.
-        </p>
-      )}
-
-      <div className="mt-[13px] flex flex-wrap items-center gap-[6px]">
         <button
           type="button"
           onClick={() => void addRelationshipOrOpenListPicker()}
           disabled={isLoadingLists || isSavingRelationship}
           className={cn(
-            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-70",
-            relationshipAdded
-              ? "border-[#d8eadf] bg-[#edf8f1] text-[#37704b]"
-              : showLists
-                ? "border-[#d9d3fb] bg-[#f5f2ff] text-[#6651a6]"
-                : "border-[#dddddd] bg-white text-[#414141] hover:bg-[#f7f7f7]",
+            LIGHTFIELD_BUTTON_CLASS,
+            "shrink-0",
+            relationshipAdded &&
+              "border-[#CFE2D5] bg-[#F2F8F4] text-[#386148] hover:bg-[#EDF5F0]",
           )}
         >
           {isSavingRelationship ? (
             <LoaderCircle
               className="h-[14px] w-[14px] animate-spin"
-              strokeWidth={1.8}
+              strokeWidth={1.9}
             />
           ) : relationshipAdded ? (
-            <Check className="h-[14px] w-[14px]" strokeWidth={2} />
-          ) : (
-            <UserPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-          )}
-          {isSavingRelationship
-            ? "Saving…"
-            : relationshipAdded
-              ? "Added"
-              : "Add relationship"}
-          <ChevronRight
-            className={cn(
-              "h-[12px] w-[12px] transition-transform",
-              showLists && "rotate-90",
-            )}
-            strokeWidth={1.8}
-          />
-        </button>
+            <Check className="h-[14px] w-[14px]" strokeWidth={2.1} />
+          ) : null}
 
-        <button
-          type="button"
-          onClick={() => void toggleWatchlist()}
-          disabled={isSavingWatchlist}
-          className={cn(
-            "inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border px-[9px] text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-70",
-            watching
-              ? "border-[#ddd8fa] bg-[#f3f0ff] text-[#6952ad]"
-              : "border-[#dddddd] bg-white text-[#414141] hover:bg-[#f7f7f7]",
-          )}
-        >
-          {isSavingWatchlist ? (
-            <LoaderCircle
-              className="h-[14px] w-[14px] animate-spin"
-              strokeWidth={1.8}
+          <span>
+            {isSavingRelationship
+              ? "Saving…"
+              : relationshipAdded
+                ? "Added"
+                : "Add relationship"}
+          </span>
+
+          {(relationshipAdded || lists.length > 0) && !isSavingRelationship ? (
+            <ChevronRight
+              className={cn(
+                "h-[12px] w-[12px] transition-transform",
+                showLists && "rotate-90",
+              )}
+              strokeWidth={2}
             />
-          ) : watching ? (
-            <Check className="h-[14px] w-[14px]" strokeWidth={2} />
-          ) : (
-            <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-          )}
-          {watching ? "Watching" : "Watchlist"}
+          ) : null}
         </button>
-
-        {relationshipAdded ? (
-          <button
-            type="button"
-            onClick={openRelationshipListPicker}
-            className="inline-flex h-[30px] items-center justify-center gap-[6px] rounded-[6px] border border-[#dddddd] bg-white px-[9px] text-[12px] font-medium text-[#414141] transition-colors hover:bg-[#f7f7f7]"
-          >
-            <ListPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            <span className="max-w-[108px] truncate">
-              {selectedListNames.length === 0
-                ? "Add to list"
-                : selectedListNames.length === 1
-                  ? selectedListNames[0]
-                  : `${selectedListNames.length} lists`}
-            </span>
-          </button>
-        ) : null}
       </div>
 
+      {/* Name + handle, matching the information hierarchy of X hover cards. */}
+      <div className="mt-[10px] min-w-0">
+        <div className="truncate text-[16px] font-bold leading-[20px] tracking-[-0.015em] text-[#0f1419]">
+          {primaryName}
+        </div>
+        <div className="mt-[1px] truncate text-[13px] leading-[18px] text-[#687684]">
+          {secondaryName}
+        </div>
+      </div>
+
+      {description ? (
+        <p className="mt-[10px] line-clamp-4 text-[13px] leading-[18px] text-[#0f1419]">
+          {description}
+        </p>
+      ) : post.authorProfileStatus === "pending" ? (
+        <p className="mt-[10px] text-[12px] leading-[18px] text-[#687684]">
+          Loading public Reddit profile…
+        </p>
+      ) : post.authorProfileStatus === "not_found" ? (
+        <p className="mt-[10px] text-[12px] leading-[18px] text-[#687684]">
+          Reddit profile unavailable.
+        </p>
+      ) : null}
+
+      {(totalKarma !== null || accountAgeLabel) ? (
+        <div className="mt-[11px] flex flex-wrap items-center gap-x-[14px] gap-y-[4px] text-[12px] leading-[18px] text-[#687684]">
+          {totalKarma !== null ? (
+            <span>
+              <span className="font-semibold text-[#0f1419]">
+                {totalKarma.toLocaleString()}
+              </span>{" "}
+              karma
+            </span>
+          ) : null}
+
+          {accountAgeLabel ? (
+            <span>
+              <span className="font-semibold text-[#0f1419]">
+                {accountAgeLabel}
+              </span>{" "}
+              on Reddit
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {selectedListNames.length > 0 ? (
+        <div className="mt-[9px] text-[11px] leading-[16px] text-[#687684]">
+          Saved in{" "}
+          <span className="font-medium text-[#3f454a]">
+            {selectedListNames.length === 1
+              ? selectedListNames[0]
+              : `${selectedListNames.length} lists`}
+          </span>
+        </div>
+      ) : null}
+
       {actionError ? (
-        <p className="mt-[8px] rounded-[6px] bg-red-50 px-[8px] py-[6px] text-[11px] leading-[16px] text-red-700">
+        <p className="mt-[10px] rounded-[8px] bg-red-50 px-[9px] py-[7px] text-[11px] leading-[16px] text-red-700">
           {actionError}
         </p>
       ) : null}
 
       {showLists ? (
-        <div className="mt-[8px] w-full rounded-[9px] border border-black/[0.09] bg-white p-[5px] shadow-[0_8px_22px_rgba(0,0,0,0.09)]">
-          <div className="flex h-[31px] items-center justify-between px-[7px]">
-            <span className="text-[12px] font-semibold text-[#3f3f3f]">
+        <div className="mt-[11px] w-full rounded-[12px] border border-black/[0.09] bg-white p-[5px] shadow-[0_8px_22px_rgba(0,0,0,0.08)]">
+          <div className="flex h-[32px] items-center justify-between px-[8px]">
+            <span className="text-[12px] font-semibold text-[#0f1419]">
               Add to list
             </span>
-            {relationshipAdded ? (
-              <span className="text-[10px] text-[#999999]">
-                {selectedListIds.length} selected
-              </span>
-            ) : (
-              <span className="text-[10px] text-[#999999]">
-                Choose a list
-              </span>
-            )}
+            <span className="text-[10px] text-[#8a949c]">
+              {relationshipAdded
+                ? `${selectedListIds.length} selected`
+                : "Choose a list"}
+            </span>
           </div>
 
           <div className="max-h-[188px] overflow-y-auto">
@@ -2041,14 +2378,14 @@ function RedditProfileHoverCard({
                     type="button"
                     disabled={Boolean(savingListId)}
                     onClick={() => void toggleRelationshipList(list)}
-                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[7px] text-left text-[12px] text-[#484848] transition-colors hover:bg-[#f5f5f5] disabled:cursor-default disabled:opacity-70"
+                    className={LIGHTFIELD_MENU_ITEM_CLASS}
                   >
                     <span
                       className={cn(
-                        "flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[3px] border",
+                        "flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[4px] border",
                         selected
-                          ? "border-[#8172f4] bg-[#8172f4] text-white"
-                          : "border-[#d5d5d5] bg-white",
+                          ? "border-[#0f1419] bg-[#0f1419] text-white"
+                          : "border-[#cfd3d7] bg-white",
                       )}
                     >
                       {saving ? (
@@ -2070,13 +2407,13 @@ function RedditProfileHoverCard({
                 );
               })
             ) : (
-              <div className="px-[8px] py-[12px] text-[11px] leading-[16px] text-[#8b8b8b]">
-                This person is saved in All relationships. Create a list to organize them further.
+              <div className="px-[8px] py-[11px] text-[11px] leading-[16px] text-[#687684]">
+                No custom lists yet.
               </div>
             )}
           </div>
 
-          <div className="mt-[4px] border-t border-[#eeeeee] pt-[4px]">
+          <div className="mt-[4px] border-t border-[#eff3f4] pt-[4px]">
             {showNewListInput ? (
               <form
                 onSubmit={(event) => {
@@ -2090,12 +2427,15 @@ function RedditProfileHoverCard({
                   value={newListName}
                   onChange={(event) => setNewListName(event.target.value)}
                   placeholder="List name"
-                  className="h-[29px] min-w-0 flex-1 rounded-[6px] border border-[#dddddd] bg-white px-[7px] text-[12px] text-[#383838] outline-none focus:border-[#9b8ff4]"
+                  className="h-[30px] min-w-0 flex-1 rounded-[6px] border border-[#DEDEDE] bg-white px-[8px] text-[12px] text-[#333333] outline-none focus:border-[#BEBEBE]"
                 />
                 <button
                   type="submit"
                   disabled={!newListName.trim() || Boolean(savingListId)}
-                  className="flex h-[29px] w-[29px] shrink-0 items-center justify-center rounded-[6px] bg-[#8172f4] text-white disabled:cursor-default disabled:bg-[#d8d3f7]"
+                  className={cn(
+                    LIGHTFIELD_ICON_BUTTON_CLASS,
+                    "text-[#333333]",
+                  )}
                   aria-label="Create relationship list"
                 >
                   {savingListId ? (
@@ -2118,7 +2458,7 @@ function RedditProfileHoverCard({
                   setNewListName("");
                   setShowNewListInput(true);
                 }}
-                className="flex h-[31px] w-full items-center gap-[7px] rounded-[6px] px-[7px] text-left text-[12px] font-medium text-[#4f4f4f] hover:bg-[#f5f5f5]"
+                className={cn(LIGHTFIELD_MENU_ITEM_CLASS, "font-medium text-[#333333]")}
               >
                 <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
                 Create new list
@@ -2128,15 +2468,42 @@ function RedditProfileHoverCard({
         </div>
       ) : null}
 
-      <a
-        href={profileUrl}
-        target="_blank"
-        rel="noreferrer"
-        className="mt-[8px] flex h-[29px] items-center justify-between rounded-[6px] px-[7px] text-[12px] text-[#696969] hover:bg-[#f6f6f6] hover:text-[#303030]"
-      >
-        <span>View Reddit profile</span>
-        <ExternalLink className="h-[13px] w-[13px]" strokeWidth={1.7} />
-      </a>
+      {/* Secondary actions are separated from profile information, as on X. */}
+      <div className="mt-[13px] grid grid-cols-2 gap-[8px] border-t border-[#eff3f4] pt-[12px]">
+        <button
+          type="button"
+          onClick={() => void toggleWatchlist()}
+          disabled={isSavingWatchlist}
+          className={cn(
+            LIGHTFIELD_BUTTON_CLASS,
+            "w-full",
+            watching &&
+              "border-[#D9D3F5] bg-[#F5F2FF] text-[#6555A4] hover:bg-[#F0ECFF]",
+          )}
+        >
+          {isSavingWatchlist ? (
+            <LoaderCircle
+              className="h-[14px] w-[14px] animate-spin"
+              strokeWidth={1.8}
+            />
+          ) : watching ? (
+            <Check className="h-[14px] w-[14px]" strokeWidth={2} />
+          ) : (
+            <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+          )}
+          {watching ? "Watching" : "Watchlist"}
+        </button>
+
+        <a
+          href={profileUrl}
+          target="_blank"
+          rel="noreferrer"
+          className={cn(LIGHTFIELD_BUTTON_CLASS, "w-full")}
+        >
+          Reddit profile
+          <ExternalLink className="h-[13px] w-[13px]" strokeWidth={1.8} />
+        </a>
+      </div>
     </div>
   );
 }
@@ -2410,7 +2777,10 @@ function RedditTimelinePost({
           </p>
 
           <div className="flex shrink-0 items-center gap-[9px] pt-[1px]">
-            <RelevanceScoreLines score={post.relevanceScore} />
+            <RelevanceScoreLines
+              score={post.relevanceScore}
+              reason={post.relevanceReason}
+            />
 
             <a
               href={getRedditPostUrl(post)}
@@ -2524,7 +2894,7 @@ function RedditAuthorResultGroup({
           <button
             type="button"
             onClick={() => setExpanded((current) => !current)}
-            className="inline-flex h-[30px] items-center gap-[6px] rounded-[7px] border border-[#e1e1e1] bg-white px-[9px] text-[12px] font-[500] text-[#5f6165] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:bg-[#f7f7f7] hover:text-[#303236]"
+            className={cn(LIGHTFIELD_BUTTON_CLASS, "text-[#5F6165] hover:text-[#303236]")}
           >
             <ChevronRight
               className={cn(
@@ -2565,41 +2935,94 @@ function getStrongestAuthorResult(results: RedditPost[]) {
 
 function RelevanceScoreLines({
   score,
+  reason,
 }: {
   score?: number | null;
+  reason?: string | null;
 }) {
   const numericScore = Number(score);
 
   if (!Number.isFinite(numericScore)) return null;
 
   const normalizedScore = Math.max(0, Math.min(100, Math.round(numericScore)));
-  const activeLineCount = normalizedScore > 0
-    ? Math.max(1, Math.ceil(normalizedScore / 10))
-    : 0;
+
+  // 10 total lines = 100%. Any remainder stays gray.
+  // Examples: 98 => 9 green / 1 gray, 85 => 8 green / 2 gray, 100 => 10 green.
+  const activeLineCount =
+    normalizedScore === 100
+      ? 10
+      : Math.max(0, Math.min(9, Math.floor(normalizedScore / 10)));
+
+  const tooltipReason =
+    reason?.trim() ||
+    "This match is based on how closely the conversation aligns with your search.";
+
+  // Keep every relevance explanation visually separate instead of rendering
+  // the whole AI reason as one dense paragraph. The backend may return reasons
+  // separated by new lines, bullets, semicolons, or an em/en dash.
+  const tooltipRows = tooltipReason
+    .split(/\n+|\s*[•]\s*|\s*;\s*|\s+[—–]\s+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
 
   return (
-    <div
-      className="inline-flex items-center gap-[7px]"
-      aria-label={`Relevance score ${normalizedScore} percent`}
-      title={`Relevance score: ${normalizedScore}%`}
-    >
-      <div className="flex items-center gap-[2px]" aria-hidden="true">
-        {Array.from({ length: 10 }).map((_, lineIndex) => (
+    <div className="group/match relative inline-flex shrink-0">
+      <div
+        tabIndex={0}
+        aria-label={`${activeLineCount} of 10 relevance indicators. ${tooltipReason}`}
+        className="inline-flex cursor-help items-center gap-[2px] rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-[#9a8cff]/40"
+      >
+        {Array.from({ length: 10 }).map((_, index) => (
           <span
-            key={lineIndex}
+            key={index}
+            aria-hidden="true"
             className={cn(
-              "h-[12px] w-[2px] rounded-full",
-              lineIndex < activeLineCount
-                ? "bg-[#67C467]"
-                : "bg-[#67C467]/20",
+              "h-[13px] w-[2px] rounded-full",
+              index < activeLineCount ? "bg-[#67C467]" : "bg-[#D9D9DC]",
             )}
           />
         ))}
       </div>
 
-      <span className="text-[11px] font-[500] tabular-nums text-[#6f7377]">
-        {normalizedScore}%
-      </span>
+      <div
+        role="tooltip"
+        className="pointer-events-none absolute right-0 top-[calc(100%+7px)] z-50 w-[300px] translate-y-1 overflow-hidden rounded-[10px] border border-black/[0.08] bg-white text-left opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.11)] transition-all duration-150 group-hover/match:translate-y-0 group-hover/match:opacity-100 group-focus-within/match:translate-y-0 group-focus-within/match:opacity-100"
+      >
+        <div className="px-[12px] py-[10px] text-[11px] font-semibold leading-[16px] text-[#303236]">
+          Why this may be relevant
+        </div>
+
+        <div className="border-t border-black/[0.06]">
+          {tooltipRows.map((row, index) => {
+            const labelledRow = row.match(/^([^:]{2,34}):\s*(.+)$/);
+
+            return (
+              <div
+                key={`${row}-${index}`}
+                className={cn(
+                  "px-[12px] py-[9px]",
+                  index > 0 && "border-t border-black/[0.06]",
+                )}
+              >
+                {labelledRow ? (
+                  <>
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.035em] text-[#8a8c90]">
+                      {labelledRow[1]}
+                    </div>
+                    <div className="mt-[3px] text-[11px] leading-[16px] text-[#56585d]">
+                      {labelledRow[2]}
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-[11px] leading-[16px] text-[#56585d]">
+                    {row}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -2751,7 +3174,10 @@ function RedditPersonResultCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-[10px]">
-          <RelevanceScoreLines score={post.relevanceScore} />
+          <RelevanceScoreLines
+            score={post.relevanceScore}
+            reason={post.relevanceReason}
+          />
 
           <a
             href={profileUrl}
@@ -2769,13 +3195,6 @@ function RedditPersonResultCard({
         <p className="mt-[11px] line-clamp-2 text-[12px] leading-[18px] text-[#5f6165]">
           {description}
         </p>
-      ) : null}
-
-      {relevanceReason ? (
-        <div className="mt-[12px] rounded-[9px] bg-[#f6f6f6] px-[11px] py-[9px] text-[12px] leading-[18px] text-[#505257]">
-          <span className="font-semibold text-[#303236]">Why this person matched: </span>
-          {relevanceReason}
-        </div>
       ) : null}
 
       <div className="mt-[12px] rounded-[10px] bg-[#fcfcfc] px-[12px] py-[10px]">
@@ -3010,7 +3429,7 @@ function AttentionMiniCard({
           <button
             type="button"
             onClick={onEmptyAction}
-            className="mt-[12px] inline-flex h-[30px] items-center gap-[5px] rounded-[7px] border border-[#dedfe2] bg-white px-[9px] text-[12px] font-[500] text-[#3f4145] shadow-[0_1px_2px_rgba(16,17,18,0.04)] hover:bg-[#f7f7f7]"
+            className={cn(LIGHTFIELD_BUTTON_CLASS, "mt-[12px]")}
           >
             {emptyActionLabel}
             <ArrowRight className="h-[12px] w-[12px]" />
@@ -3117,7 +3536,11 @@ export default function DiscoverPage() {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadSavedSearch(uid: string, searchId: string) {
+    async function loadSavedSearch(
+      currentUser: User,
+      searchId: string,
+    ) {
+      const uid = currentUser.uid;
       if (loadedSavedSearchIdRef.current === searchId) return;
 
       const loadId = activeSearchIdRef.current + 1;
@@ -3135,11 +3558,16 @@ export default function DiscoverPage() {
       // home state between saved searches.
 
       try {
+        const { organisationId, workspaceId } =
+          await resolveBanticoWorkspaceContext(currentUser);
+
+        const workspaceRef = getWorkspaceDocumentRef(
+          organisationId,
+          workspaceId,
+        );
+
         const searchRef = doc(
-          db,
-          "users",
-          uid,
-          "redditSearches",
+          collection(workspaceRef, "redditSearches"),
           searchId,
         );
 
@@ -3148,7 +3576,15 @@ export default function DiscoverPage() {
             getDoc(searchRef),
             getDocs(collection(searchRef, "posts")),
             getDoc(
-              doc(db, "users", uid, "trackedSearches", searchId),
+              doc(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+                workspaceId,
+                "trackedSearches",
+                searchId,
+              ),
             ),
           ]);
 
@@ -3238,7 +3674,7 @@ export default function DiscoverPage() {
         return;
       }
 
-      void loadSavedSearch(user.uid, savedSearchIdFromUrl);
+      void loadSavedSearch(user, savedSearchIdFromUrl);
     });
 
     return () => {
@@ -3250,12 +3686,12 @@ export default function DiscoverPage() {
   useEffect(() => {
     let cancelled = false;
 
-    async function refreshAttentionData(uid: string) {
+    async function refreshAttentionData(currentUser: User) {
       setIsAttentionLoading(true);
       setAttentionError(null);
 
       try {
-        const nextAttentionData = await loadAttentionData(uid);
+        const nextAttentionData = await loadAttentionData(currentUser);
 
         if (!cancelled) {
           setAttentionData(nextAttentionData);
@@ -3284,12 +3720,12 @@ export default function DiscoverPage() {
         return;
       }
 
-      void refreshAttentionData(user.uid);
+      void refreshAttentionData(user);
     });
 
     const handleTrackedSearchChange = () => {
-      const uid = auth.currentUser?.uid;
-      if (uid) void refreshAttentionData(uid);
+      const currentUser = auth.currentUser;
+      if (currentUser) void refreshAttentionData(currentUser);
     };
 
     window.addEventListener(
@@ -3348,18 +3784,26 @@ export default function DiscoverPage() {
     }
 
     const nextTrackedState = !isSearchTracked;
-    const trackedSearchRef = doc(
-      db,
-      "users",
-      currentUser.uid,
-      "trackedSearches",
-      currentSearchId,
-    );
 
     setIsUpdatingTrackedSearch(true);
     setTrackSearchError(null);
 
     try {
+      const { organisationId, workspaceId } =
+        await resolveBanticoWorkspaceContext(currentUser);
+
+      // Canonical Bantico tracking location:
+      // /Organisation/{organisationId}/WorkSpace/{workspaceId}/trackedSearches/{searchId}
+      const trackedSearchRef = doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "trackedSearches",
+        currentSearchId,
+      );
+
       const existingSnapshot = await getDoc(trackedSearchRef);
       const existingData = existingSnapshot.exists()
         ? existingSnapshot.data()
@@ -3383,6 +3827,8 @@ export default function DiscoverPage() {
         ),
       ];
       const trackedSearchData: Record<string, unknown> = {
+        organisationId,
+        workspaceId,
         searchId: currentSearchId,
         name: savedName,
         sidebarLabel: savedName,
@@ -3396,7 +3842,7 @@ export default function DiscoverPage() {
         type: "opportunity_feed",
         sidebarSection: "opportunity_feed",
         showInSidebar: true,
-        route: `/opportunity-feed?trackedSearchId=${encodeURIComponent(currentSearchId)}`,
+        route: `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(currentSearchId)}`,
         isActive: nextTrackedState,
         status: nextTrackedState ? "active" : "paused",
         resultCount: posts.length,
@@ -3449,6 +3895,21 @@ export default function DiscoverPage() {
 
       await batch.commit();
 
+      if (nextTrackedState && !existingSnapshot.exists()) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Tracked Search Created", {
+          userId: currentUser.uid,
+          source: "discover",
+          platform: "reddit",
+          trackedSearchId: currentSearchId,
+          query: currentSearchQuery,
+          name: savedName,
+          resultCount: posts.length,
+          peopleCount: people.length,
+          resultView: currentResultView,
+        });
+      }
+
       setIsSearchTracked(nextTrackedState);
 
       window.dispatchEvent(
@@ -3459,7 +3920,7 @@ export default function DiscoverPage() {
             name: savedName,
             isActive: nextTrackedState,
             platform: "reddit",
-            route: `/opportunity-feed?trackedSearchId=${encodeURIComponent(currentSearchId)}`,
+            route: `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(currentSearchId)}`,
           },
         }),
       );
@@ -3513,10 +3974,20 @@ export default function DiscoverPage() {
     }, 75000);
 
     try {
-      const [idToken, accountId] = await Promise.all([
+      const [idToken, workspaceContext] = await Promise.all([
         currentUser.getIdToken(),
-        resolveZernioAccountId(currentUser.uid),
+        resolveBanticoWorkspaceContext(currentUser),
       ]);
+
+      const { organisationId, workspaceId } = workspaceContext;
+
+      // Source of truth for the Reddit connection:
+      // /Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
+      const redditIntegration =
+        await resolveCanonicalRedditIntegration(
+          organisationId,
+          workspaceId,
+        );
 
       const response = await fetch(REDDIT_SEARCH_ENDPOINT, {
         method: "POST",
@@ -3527,7 +3998,9 @@ export default function DiscoverPage() {
         },
         body: JSON.stringify({
           data: {
-            accountId,
+            organisationId,
+            workspaceId,
+            accountId: redditIntegration.accountId,
             query: cleanedQuery,
             sort: "new",
             limit: 25,
@@ -3571,10 +4044,25 @@ export default function DiscoverPage() {
       loadedSavedSearchIdRef.current = result.searchId;
       replaceDiscoverSearchId(result.searchId);
 
+      identifyMixpanelUser(currentUser.uid);
+      trackMixpanel("Opportunity Search Performed", {
+        userId: currentUser.uid,
+        source: "discover",
+        platform: "reddit",
+        searchId: result.searchId,
+        query: result.query || cleanedQuery,
+        resultCount: immediatePosts.length,
+        resultView: inferDiscoverResultView(result.query || cleanedQuery),
+        sort: result.sort || "new",
+        subreddit: result.subreddit || "",
+      });
+
       const trackedSearchRef = doc(
         db,
-        "users",
-        currentUser.uid,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
         "trackedSearches",
         result.searchId,
       );
@@ -3596,6 +4084,8 @@ export default function DiscoverPage() {
 
       void enrichRedditProfilesInBackground({
         idToken,
+        organisationId,
+        workspaceId,
         posts: immediatePosts,
         onBatch: (profiles) => {
           if (
@@ -3759,7 +4249,7 @@ export default function DiscoverPage() {
           <button
             type="button"
             aria-label="Search history"
-            className="flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#474747] hover:bg-black/[0.045]"
+            className={LIGHTFIELD_ICON_BUTTON_CLASS}
           >
             <History className="h-[16px] w-[16px]" strokeWidth={1.7} />
           </button>
@@ -3767,7 +4257,7 @@ export default function DiscoverPage() {
           <button
             type="button"
             aria-label="Search settings"
-            className="flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#474747] hover:bg-black/[0.045]"
+            className={LIGHTFIELD_ICON_BUTTON_CLASS}
           >
             <SlidersHorizontal
               className="h-[16px] w-[16px]"
@@ -3780,20 +4270,19 @@ export default function DiscoverPage() {
           <button
             type="button"
             aria-label="Attach file"
-            className="flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#474747] hover:bg-black/[0.045]"
+            className={LIGHTFIELD_ICON_BUTTON_CLASS}
           >
             <Paperclip className="h-[16px] w-[16px]" strokeWidth={1.7} />
           </button>
 
           <button
-            ref={(node) => {
-              node?.style.setProperty("border-radius", "10px", "important");
-            }}
             type="submit"
             aria-label="Search for opportunities"
             disabled={!canSubmit}
-            className="flex h-[28px] w-[28px] items-center justify-center !rounded-[10px] bg-[#e1ddf6] text-white transition-colors enabled:bg-[#8677FF] enabled:text-white enabled:hover:bg-[#7868f2] disabled:cursor-default"
-            style={{ borderRadius: "10px" }}
+            className={cn(
+              LIGHTFIELD_ICON_BUTTON_CLASS,
+              "border-[#8677FF] bg-[#8677FF] text-white hover:bg-[#7868F2] hover:text-white disabled:border-[#E1DDF6] disabled:bg-[#E1DDF6] disabled:text-white",
+            )}
           >
             {isSearching ? (
               <LoaderCircle className="h-[15px] w-[15px] animate-spin" strokeWidth={1.8} />
@@ -3813,7 +4302,7 @@ export default function DiscoverPage() {
           <button
             type="button"
             aria-label="Copy page link"
-            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] hover:bg-black/[0.045]"
+            className={LIGHTFIELD_ICON_BUTTON_CLASS}
           >
             <Link2 className="h-[16px] w-[16px]" strokeWidth={1.75} />
           </button>
@@ -3831,10 +4320,10 @@ export default function DiscoverPage() {
                     : "Send new matching people to the Opportunity Feed"
               }
               className={cn(
-                "inline-flex h-[30px] shrink-0 items-center gap-[6px] rounded-[7px] border px-[9px] text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-75",
-                isSearchTracked
-                  ? "border-[#d9c547] bg-[#EAD54B] text-[#000] hover:bg-[#ece8ff]"
-                  : "border-[#d7d7d7] bg-white text-[#404040] shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:bg-[#f6f6f6]",
+                LIGHTFIELD_BUTTON_CLASS,
+                "shrink-0",
+                isSearchTracked &&
+                  "border-[#D8C44A] bg-[#EAD54B] text-[#111111] hover:bg-[#E4CF45]",
               )}
             >
               {isUpdatingTrackedSearch ? (
@@ -3863,7 +4352,7 @@ export default function DiscoverPage() {
           <button
             type="button"
             onClick={createNewSearch}
-            className="flex h-[30px] items-center gap-[5px] rounded-[7px] border-[0.5px] border-[#d7d7d7] bg-white px-[9px] text-[13px] font-medium text-[#303030] shadow-[0_1px_2px_rgba(0,0,0,0.06)] hover:bg-[#f6f6f6]"
+            className={LIGHTFIELD_BUTTON_CLASS}
           >
             <Plus className="h-[15px] w-[15px]" strokeWidth={1.8} />
 

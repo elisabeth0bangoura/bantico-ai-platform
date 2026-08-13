@@ -38,13 +38,18 @@ import {
 } from "lucide-react";
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from "firebase/firestore";
 import { useRouter } from "next/navigation";
@@ -69,6 +74,275 @@ type EnrichRedditProfilesResponse = {
 };
 
 const REDDIT_PROFILE_BATCH_SIZE = 12;
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanWorkspaceScopeValue(value: unknown) {
+  return String(value ?? "").trim();
+}
+
+function persistPipelineWorkspaceContext(
+  context: BanticoWorkspaceContext,
+) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block the pipeline.
+  }
+}
+
+function readStoredPipelineWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const draftRaw =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (draftRaw) {
+        const draft = JSON.parse(draftRaw) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceScopeValue(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceScopeValue(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolvePipelineWorkspaceContext(
+  user: User,
+): Promise<BanticoWorkspaceContext> {
+  const url =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search)
+      : null;
+
+  const urlOrganisationId =
+    url?.get("organisationId")?.trim() ||
+    url?.get("organizationId")?.trim() ||
+    "";
+
+  const urlWorkspaceId =
+    url?.get("workspaceId")?.trim() ||
+    url?.get("workspaceIdForReads")?.trim() ||
+    url?.get("workSpaceId")?.trim() ||
+    "";
+
+  if (urlOrganisationId && urlWorkspaceId) {
+    const snapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        urlOrganisationId,
+        "WorkSpace",
+        urlWorkspaceId,
+      ),
+    );
+
+    if (snapshot.exists()) {
+      const context = {
+        organisationId: urlOrganisationId,
+        workspaceId: urlWorkspaceId,
+      };
+      persistPipelineWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  const stored = readStoredPipelineWorkspaceContext();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const snapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (snapshot.exists()) {
+      persistPipelineWorkspaceContext(stored);
+      return stored;
+    }
+  }
+
+  const organisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", user.uid),
+      limit(10),
+    ),
+  );
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanWorkspaceScopeValue(
+        organisationData.currentWorkspaceId,
+      );
+
+    if (currentWorkspaceId) {
+      const snapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          currentWorkspaceId,
+        ),
+      );
+
+      if (snapshot.exists()) {
+        const context = {
+          organisationId,
+          workspaceId: currentWorkspaceId,
+        };
+        persistPipelineWorkspaceContext(context);
+        return context;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        limit(10),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistPipelineWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  const memberMatches = await getDocs(
+    query(
+      collectionGroup(db, "People"),
+      where("uid", "==", user.uid),
+      limit(20),
+    ),
+  );
+
+  for (const memberDocument of memberMatches.docs) {
+    const data =
+      memberDocument.data() as Record<string, unknown>;
+    const status =
+      cleanWorkspaceScopeValue(data.status).toLowerCase();
+
+    if (
+      status === "inactive" ||
+      status === "disabled" ||
+      status === "removed"
+    ) {
+      continue;
+    }
+
+    const organisationId =
+      cleanWorkspaceScopeValue(data.organisationId) ||
+      cleanWorkspaceScopeValue(data.organizationId);
+
+    const workspaceId =
+      cleanWorkspaceScopeValue(data.workspaceId) ||
+      cleanWorkspaceScopeValue(data.workSpaceId);
+
+    if (!organisationId || !workspaceId) continue;
+
+    const context = { organisationId, workspaceId };
+    persistPipelineWorkspaceContext(context);
+    return context;
+  }
+
+  throw new Error(
+    "Your Bantico Organisation / WorkSpace could not be resolved.",
+  );
+}
+
+function getPipelineWorkspaceRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
+
 
 type Stage = string;
 
@@ -741,31 +1015,25 @@ function removeUndefinedFields<T extends Record<string, unknown>>(value: T) {
 }
 
 function getLeadCollectionRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
 ) {
   return collection(
-    db,
-    "users",
-    ownerUidForReads,
-    getPipelineCollectionName(pipelineId),
+    getPipelineWorkspaceRef(workspaceContext),
+    "pipelines",
     pipelineId,
     "people",
   );
 }
 
 function getLeadDocRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
   leadId: string,
 ) {
   return doc(
-    db,
-    "users",
-    ownerUidForReads,
-    getPipelineCollectionName(pipelineId),
+    getPipelineWorkspaceRef(workspaceContext),
+    "pipelines",
     pipelineId,
     "people",
     leadId,
@@ -773,27 +1041,21 @@ function getLeadDocRef(
 }
 
 function getOutreachListCollectionRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
 ) {
   return collection(
-    db,
-    "users",
-    ownerUidForReads,
+    getPipelineWorkspaceRef(workspaceContext),
     "pipelines",
   );
 }
 
 function getOutreachListDocRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
 ) {
   return doc(
-    db,
-    "users",
-    ownerUidForReads,
-    getPipelineCollectionName(pipelineId),
+    getPipelineWorkspaceRef(workspaceContext),
+    "pipelines",
     pipelineId,
   );
 }
@@ -968,16 +1230,22 @@ function hasContactActivity(data: Record<string, unknown>) {
 }
 
 async function ensurePipelineDocument(
+  workspaceContext: BanticoWorkspaceContext,
   ownerUidForReads: string,
-  projectId: string,
   pipelineId: string,
   opportunityFeedList?: OpportunityFeedListDoc | null,
 ) {
-  if (!ownerUidForReads || !pipelineId) return;
+  if (
+    !workspaceContext.organisationId ||
+    !workspaceContext.workspaceId ||
+    !ownerUidForReads ||
+    !pipelineId
+  ) {
+    return;
+  }
 
   const pipelineRef = getOutreachListDocRef(
-    ownerUidForReads,
-    projectId,
+    workspaceContext,
     pipelineId,
   );
   const pipelineSnapshot = await getDoc(pipelineRef);
@@ -1062,12 +1330,12 @@ async function ensurePipelineDocument(
       deleted: false,
       ownerUid: ownerUidForReads,
       ownerUidForReads,
-      businessId: ownerUidForReads,
-      workspaceId: ownerUidForReads,
-      projectId,
-      firestorePath: isDefaultPipeline
-        ? `users/${ownerUidForReads}/Pipelines/Oppertunity`
-        : `users/${ownerUidForReads}/pipelines/${pipelineId}`,
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+      firestorePath:
+        `Organisation/${workspaceContext.organisationId}` +
+        `/WorkSpace/${workspaceContext.workspaceId}` +
+        `/pipelines/${pipelineId}`,
       createdAt: pipelineSnapshot.exists()
         ? existingData.createdAt
         : now,
@@ -1080,15 +1348,15 @@ async function ensurePipelineDocument(
 }
 
 async function syncOpportunityFeedPersonToPipeline({
+  workspaceContext,
   ownerUidForReads,
-  projectId,
   match,
   sourceData,
   relationshipDocumentId,
   conversationDocumentId,
 }: {
+  workspaceContext: BanticoWorkspaceContext;
   ownerUidForReads: string;
-  projectId: string;
   match: OpportunityFeedResultMatch;
   sourceData: Record<string, unknown>;
   relationshipDocumentId?: string | null;
@@ -1103,8 +1371,8 @@ async function syncOpportunityFeedPersonToPipeline({
   if (!isSelectableRedditRelationship(redditUsername)) return;
 
   const pipelineAvailable = await ensurePipelineDocument(
+    workspaceContext,
     ownerUidForReads,
-    projectId,
     match.list.id,
     match.list,
   );
@@ -1118,8 +1386,7 @@ async function syncOpportunityFeedPersonToPipeline({
   const leadId = encodeURIComponent(personKey);
 
   const leadRef = getLeadDocRef(
-    ownerUidForReads,
-    projectId,
+    workspaceContext,
     match.list.id,
     leadId,
   );
@@ -1239,37 +1506,33 @@ async function syncOpportunityFeedPersonToPipeline({
           : sourceData.createdAt || serverTimestamp(),
       updatedAt: serverTimestamp(),
       ownerUid: ownerUidForReads,
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
     }),
     { merge: true },
   );
 }
 
 function getListIntegrationsCollectionRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
 ) {
   return collection(
-    db,
-    "users",
-    ownerUidForReads,
-    getPipelineCollectionName(pipelineId),
+    getPipelineWorkspaceRef(workspaceContext),
+    "pipelines",
     pipelineId,
     "integrations",
   );
 }
 
 function getListIntegrationDocRef(
-  ownerUidForReads: string,
-  _projectId: string,
+  workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
   integrationId: string,
 ) {
   return doc(
-    db,
-    "users",
-    ownerUidForReads,
-    getPipelineCollectionName(pipelineId),
+    getPipelineWorkspaceRef(workspaceContext),
+    "pipelines",
     pipelineId,
     "integrations",
     integrationId,
@@ -4534,6 +4797,9 @@ export default function DetailPage() {
 
   const [currentUser, setCurrentUser] =
     useState<User | null>(auth.currentUser);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState("");
   const [availablePipelines, setAvailablePipelines] =
     useState<OutreachListDoc[]>([]);
   const [pipelinesLoaded, setPipelinesLoaded] = useState(false);
@@ -4541,10 +4807,38 @@ export default function DetailPage() {
   useEffect(() => {
     return onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
+      setWorkspaceContext(null);
+      setWorkspaceLoadError("");
+
+      if (!user) {
+        return;
+      }
+
+      void resolvePipelineWorkspaceContext(user)
+        .then((context) => {
+          setWorkspaceContext(context);
+          setWorkspaceLoadError("");
+        })
+        .catch((error) => {
+          console.error(
+            "Pipeline Organisation / WorkSpace could not be resolved:",
+            error,
+          );
+          setWorkspaceContext(null);
+          setWorkspaceLoadError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico Organisation / WorkSpace could not be found.",
+          );
+        });
     });
   }, []);
 
   const ownerUidForReads = cleanText(currentUser?.uid);
+  const organisationId =
+    cleanText(workspaceContext?.organisationId);
+  const workspaceId =
+    cleanText(workspaceContext?.workspaceId);
 
   const requestedPipelineId = cleanText(
     urlSearchParams.get("pipelineId") ||
@@ -4558,19 +4852,23 @@ export default function DetailPage() {
   const selectedOutreachListId =
     requestedPipelineId || DEFAULT_PIPELINE_ID;
 
-  const workspaceId = cleanText(
-    urlSearchParams.get("workspaceId") ||
-      urlSearchParams.get("workspaceIdForReads") ||
-      urlSearchParams.get("projectId") ||
-      urlSearchParams.get("projectIdForReads"),
-  );
+  const requestedPipelineCollection =
+    cleanText(
+      urlSearchParams.get("pipelineCollection"),
+    ).toLowerCase();
+
+  // Legacy stage-subcollection pipelines are still supported when a route
+  // explicitly names the singular `Pipeline` collection. Normal pipelines
+  // now live in the canonical workspace `pipelines` collection.
   const isWorkspacePipeline = Boolean(
-    workspaceId &&
+    workspaceContext &&
       requestedPipelineId &&
-      selectedOutreachListId !== DEFAULT_PIPELINE_ID,
+      selectedOutreachListId !== DEFAULT_PIPELINE_ID &&
+      requestedPipelineCollection === "pipeline",
   );
 
-  // Kept for the built-in and Opportunity Feed pipeline helpers.
+  // Kept as UI/backward-compat metadata only. It is no longer a Firestore
+  // path segment.
   const projectId = "pipelines";
 
   const [leads, setLeads] = useState<OutreachLead[]>([]);
@@ -4640,10 +4938,13 @@ export default function DetailPage() {
     setRelationshipOptions([]);
     setRelationshipsLoaded(false);
 
-    if (!ownerUidForReads) {
-      setRelationshipsLoaded(true);
+    if (!ownerUidForReads || !workspaceContext) {
+      setRelationshipsLoaded(Boolean(!currentUser));
       return;
     }
+
+    const workspaceRef =
+      getPipelineWorkspaceRef(workspaceContext);
 
     let cancelled = false;
     let chatsReady = false;
@@ -4688,21 +4989,15 @@ export default function DetailPage() {
     };
 
     const chatsRef = collection(
-      db,
-      "users",
-      ownerUidForReads,
+      workspaceRef,
       "redditChats",
     );
     const savedRelationshipsRef = collection(
-      db,
-      "users",
-      ownerUidForReads,
+      workspaceRef,
       "relationships",
     );
     const trackedSearchesRef = collection(
-      db,
-      "users",
-      ownerUidForReads,
+      workspaceRef,
       "trackedSearches",
     );
 
@@ -4807,9 +5102,7 @@ export default function DetailPage() {
           (trackedSearch) =>
             onSnapshot(
               collection(
-                db,
-                "users",
-                ownerUidForReads,
+                workspaceRef,
                 "trackedSearches",
                 trackedSearch.id,
                 "results",
@@ -4868,7 +5161,11 @@ export default function DetailPage() {
       unsubscribeTrackedSearches();
       opportunityResultUnsubscribers.forEach((unsubscribe) => unsubscribe());
     };
-  }, [ownerUidForReads]);
+  }, [
+    currentUser,
+    ownerUidForReads,
+    workspaceContext,
+  ]);
 
   const relationshipUsernamesKey = useMemo(
     () =>
@@ -5031,16 +5328,13 @@ export default function DetailPage() {
     setPipelinesLoaded(false);
     setAvailablePipelines([]);
 
-    if (!ownerUidForReads) {
-      setPipelinesLoaded(true);
+    if (!ownerUidForReads || !workspaceContext) {
+      setPipelinesLoaded(Boolean(!currentUser));
       return;
     }
 
-    const pipelinesRef = collection(
-      db,
-      "users",
-      ownerUidForReads,
-      "pipelines",
+    const pipelinesRef = getOutreachListCollectionRef(
+      workspaceContext,
     );
 
     const unsubscribe = onSnapshot(
@@ -5073,23 +5367,33 @@ export default function DetailPage() {
     );
 
     return () => unsubscribe();
-  }, [ownerUidForReads]);
+  }, [
+    currentUser,
+    ownerUidForReads,
+    workspaceContext,
+  ]);
 
   useEffect(() => {
-    if (!ownerUidForReads) return;
+    if (!ownerUidForReads || !workspaceContext) return;
 
     void ensurePipelineDocument(
+      workspaceContext,
       ownerUidForReads,
-      projectId,
       DEFAULT_PIPELINE_ID,
     ).catch((error) => {
       console.error("Default Opportunities pipeline could not be created", error);
     });
-  }, [ownerUidForReads, projectId]);
+  }, [
+    ownerUidForReads,
+    workspaceContext,
+  ]);
 
 
   useEffect(() => {
-    if (!ownerUidForReads) return;
+    if (!ownerUidForReads || !workspaceContext) return;
+
+    const workspaceRef =
+      getPipelineWorkspaceRef(workspaceContext);
 
     let cancelled = false;
     let syncTimer: number | null = null;
@@ -5204,8 +5508,8 @@ export default function DetailPage() {
 
           jobs.push(
             syncOpportunityFeedPersonToPipeline({
+              workspaceContext,
               ownerUidForReads,
-              projectId,
               match,
               sourceData,
               relationshipDocumentId:
@@ -5233,7 +5537,7 @@ export default function DetailPage() {
     };
 
     const unsubscribeTrackedSearches = onSnapshot(
-      collection(db, "users", ownerUidForReads, "trackedSearches"),
+      collection(workspaceRef, "trackedSearches"),
       (snapshot) => {
         resultUnsubscribers.forEach((unsubscribe) => unsubscribe());
         resultUnsubscribers = [];
@@ -5259,8 +5563,8 @@ export default function DetailPage() {
         void Promise.allSettled(
           opportunityFeedLists.map((trackedSearch) =>
             ensurePipelineDocument(
+              workspaceContext,
               ownerUidForReads,
-              projectId,
               trackedSearch.id,
               trackedSearch,
             ),
@@ -5270,9 +5574,7 @@ export default function DetailPage() {
         resultUnsubscribers = opportunityFeedLists.map((trackedSearch) =>
           onSnapshot(
             collection(
-              db,
-              "users",
-              ownerUidForReads,
+              workspaceRef,
               "trackedSearches",
               trackedSearch.id,
               "results",
@@ -5312,7 +5614,7 @@ export default function DetailPage() {
     );
 
     const unsubscribeChats = onSnapshot(
-      collection(db, "users", ownerUidForReads, "redditChats"),
+      collection(workspaceRef, "redditChats"),
       (snapshot) => {
         chatRecords = snapshot.docs.map((chatDocument) => ({
           id: chatDocument.id,
@@ -5330,7 +5632,7 @@ export default function DetailPage() {
     );
 
     const unsubscribeRelationships = onSnapshot(
-      collection(db, "users", ownerUidForReads, "relationships"),
+      collection(workspaceRef, "relationships"),
       (snapshot) => {
         relationshipRecords = snapshot.docs.map((relationshipDocument) => ({
           id: relationshipDocument.id,
@@ -5358,13 +5660,16 @@ export default function DetailPage() {
       unsubscribeChats();
       unsubscribeRelationships();
     };
-  }, [ownerUidForReads, projectId]);
+  }, [
+    ownerUidForReads,
+    workspaceContext,
+  ]);
 
   useEffect(() => {
     setOutreachListLoaded(false);
     setOutreachListExists(false);
 
-    if (!ownerUidForReads || !selectedOutreachListId) {
+    if (!ownerUidForReads || !workspaceContext || !selectedOutreachListId) {
       setOutreachList({
         ...DEFAULT_OUTREACH_LIST,
         id: DEFAULT_PIPELINE_ID,
@@ -5376,17 +5681,12 @@ export default function DetailPage() {
 
     const listRef = isWorkspacePipeline
       ? doc(
-          db,
-          "users",
-          ownerUidForReads,
-          "WorkSpace",
-          workspaceId,
+          getPipelineWorkspaceRef(workspaceContext),
           "Pipeline",
           selectedOutreachListId,
         )
       : getOutreachListDocRef(
-          ownerUidForReads,
-          projectId,
+          workspaceContext,
           selectedOutreachListId,
         );
 
@@ -5435,6 +5735,7 @@ export default function DetailPage() {
     pipelinesLoaded,
     projectId,
     selectedOutreachListId,
+    workspaceContext,
     workspaceId,
   ]);
 
@@ -5443,15 +5744,14 @@ export default function DetailPage() {
 
     if (
       !ownerUidForReads ||
-      !projectId ||
+      !workspaceContext ||
       !selectedOutreachListId
     ) {
       return;
     }
 
     const integrationsRef = getListIntegrationsCollectionRef(
-      ownerUidForReads,
-      projectId,
+      workspaceContext,
       selectedOutreachListId,
     );
 
@@ -5473,7 +5773,11 @@ export default function DetailPage() {
     );
 
     return () => unsubscribe();
-  }, [ownerUidForReads, projectId, selectedOutreachListId]);
+  }, [
+    ownerUidForReads,
+    selectedOutreachListId,
+    workspaceContext,
+  ]);
 
   const pipelineColumns = useMemo(() => {
     return buildPipelineColumnsFromList(outreachList);
@@ -5494,10 +5798,17 @@ export default function DetailPage() {
     setLeadsLoaded(false);
     setLeads([]);
 
-    if (!ownerUidForReads || !selectedOutreachListId) {
-      setLeadsLoaded(true);
+    if (
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId
+    ) {
+      setLeadsLoaded(Boolean(!currentUser));
       return;
     }
+
+    const workspaceRef =
+      getPipelineWorkspaceRef(workspaceContext);
 
     if (isWorkspacePipeline) {
       if (!workspaceId || pipelineColumns.length === 0) {
@@ -5532,11 +5843,7 @@ export default function DetailPage() {
 
       const unsubscribers = pipelineColumns.map((column) => {
         const stagePeopleRef = collection(
-          db,
-          "users",
-          ownerUidForReads,
-          "WorkSpace",
-          workspaceId,
+          workspaceRef,
           "Pipeline",
           selectedOutreachListId,
           "Stages",
@@ -5562,7 +5869,11 @@ export default function DetailPage() {
           },
           (loadError) => {
             console.error("Could not fetch people from pipeline stage", {
-              path: `users/${ownerUidForReads}/WorkSpace/${workspaceId}/Pipeline/${selectedOutreachListId}/Stages/${column.id}/People`,
+              path:
+                `Organisation/${workspaceContext.organisationId}` +
+                `/WorkSpace/${workspaceContext.workspaceId}` +
+                `/Pipeline/${selectedOutreachListId}` +
+                `/Stages/${column.id}/People`,
               error: loadError,
             });
             stageBuckets.set(column.id, []);
@@ -5579,8 +5890,7 @@ export default function DetailPage() {
     }
 
     const leadCollectionRef = getLeadCollectionRef(
-      ownerUidForReads,
-      projectId,
+      workspaceContext,
       selectedOutreachListId,
     );
 
@@ -5629,6 +5939,7 @@ export default function DetailPage() {
     pipelineColumns,
     projectId,
     selectedOutreachListId,
+    workspaceContext,
     workspaceId,
   ]);
 
@@ -5642,9 +5953,19 @@ export default function DetailPage() {
 
   const handleAddLead = useCallback(
     async (_stage: Stage, data: Omit<OutreachLead, "id" | "createdAt">) => {
-      if (!ownerUidForReads || !selectedOutreachListId) {
+      if (
+        !ownerUidForReads ||
+        !workspaceContext ||
+        !selectedOutreachListId
+      ) {
         throw new Error("You must be signed in before creating an opportunity.");
       }
+
+      // Capture the resolved context once. This keeps TypeScript narrowed
+      // throughout the async callback and prevents ts(18047).
+      const resolvedWorkspaceContext = workspaceContext;
+      const workspaceRef =
+        getPipelineWorkspaceRef(resolvedWorkspaceContext);
 
       const redditUsername = cleanText(data.redditUsername).replace(/^u\//i, "");
 
@@ -5677,11 +5998,7 @@ export default function DetailPage() {
         }
 
         const stagePeopleRef = collection(
-          db,
-          "users",
-          ownerUidForReads,
-          "WorkSpace",
-          workspaceId,
+          workspaceRef,
           "Pipeline",
           selectedOutreachListId,
           "Stages",
@@ -5709,7 +6026,8 @@ export default function DetailPage() {
               cleanText(data.profileUrl) ||
               `https://www.reddit.com/user/${encodeURIComponent(redditUsername)}`,
             pipelineId: selectedOutreachListId,
-            workspaceId,
+            organisationId: resolvedWorkspaceContext.organisationId,
+            workspaceId: resolvedWorkspaceContext.workspaceId,
             ownerUid: ownerUidForReads,
             ownerUidForReads,
             source: "Reddit",
@@ -5723,15 +6041,14 @@ export default function DetailPage() {
       }
 
       await ensurePipelineDocument(
+        resolvedWorkspaceContext,
         ownerUidForReads,
-        projectId,
         selectedOutreachListId,
       );
 
       const pipelinePersonId = encodeURIComponent(personKey);
       const leadDocRef = getLeadDocRef(
-        ownerUidForReads,
-        projectId,
+        resolvedWorkspaceContext,
         selectedOutreachListId,
         pipelinePersonId,
       );
@@ -5755,6 +6072,8 @@ export default function DetailPage() {
           pipelineId: selectedOutreachListId,
           trackedSearchId: selectedOutreachListId,
           ownerUid: ownerUidForReads,
+          organisationId: resolvedWorkspaceContext.organisationId,
+          workspaceId: resolvedWorkspaceContext.workspaceId,
           source: data.source || "Reddit",
           stage: normalizePipelineStage(data.stage),
           createdAt: serverTimestamp(),
@@ -5769,6 +6088,7 @@ export default function DetailPage() {
       pipelineColumns,
       projectId,
       selectedOutreachListId,
+      workspaceContext,
       workspaceId,
     ],
   );
@@ -5782,7 +6102,16 @@ export default function DetailPage() {
 
   const handleUpdateLead = useCallback(
     async (id: string, data: Partial<OutreachLead>) => {
-      if (!ownerUidForReads || !selectedOutreachListId) return;
+      if (
+        !ownerUidForReads ||
+        !workspaceContext ||
+        !selectedOutreachListId
+      ) {
+        return;
+      }
+
+      const workspaceRef =
+        getPipelineWorkspaceRef(workspaceContext);
 
       if (isWorkspacePipeline) {
         if (!workspaceId) return;
@@ -5809,11 +6138,7 @@ export default function DetailPage() {
         if (!sourceColumn || !targetColumn) return;
 
         const sourceRef = doc(
-          db,
-          "users",
-          ownerUidForReads,
-          "WorkSpace",
-          workspaceId,
+          workspaceRef,
           "Pipeline",
           selectedOutreachListId,
           "Stages",
@@ -5828,11 +6153,7 @@ export default function DetailPage() {
             ? (sourceSnapshot.data() as Record<string, unknown>)
             : (currentLead as unknown as Record<string, unknown>);
           const targetRef = doc(
-            db,
-            "users",
-            ownerUidForReads,
-            "WorkSpace",
-            workspaceId,
+            workspaceRef,
             "Pipeline",
             selectedOutreachListId,
             "Stages",
@@ -5870,8 +6191,7 @@ export default function DetailPage() {
       }
 
       const leadDocRef = getLeadDocRef(
-        ownerUidForReads,
-        projectId,
+        workspaceContext,
         selectedOutreachListId,
         id,
       );
@@ -5885,13 +6205,23 @@ export default function DetailPage() {
       pipelineColumns,
       projectId,
       selectedOutreachListId,
+      workspaceContext,
       workspaceId,
     ],
   );
 
   const handleDeleteLead = useCallback(
     async (id: string) => {
-      if (!ownerUidForReads || !selectedOutreachListId) return;
+      if (
+        !ownerUidForReads ||
+        !workspaceContext ||
+        !selectedOutreachListId
+      ) {
+        return;
+      }
+
+      const workspaceRef =
+        getPipelineWorkspaceRef(workspaceContext);
 
       if (isWorkspacePipeline) {
         if (!workspaceId) return;
@@ -5906,11 +6236,7 @@ export default function DetailPage() {
 
         await deleteDoc(
           doc(
-            db,
-            "users",
-            ownerUidForReads,
-            "WorkSpace",
-            workspaceId,
+            workspaceRef,
             "Pipeline",
             selectedOutreachListId,
             "Stages",
@@ -5923,8 +6249,7 @@ export default function DetailPage() {
       }
 
       const leadDocRef = getLeadDocRef(
-        ownerUidForReads,
-        projectId,
+        workspaceContext,
         selectedOutreachListId,
         id,
       );
@@ -6676,13 +7001,13 @@ export default function DetailPage() {
 
       setLeads((previous) => applyLocalUpdates(previous));
 
-      if (!ownerUidForReads || !projectId) return;
+      if (!ownerUidForReads || !workspaceContext) return;
 
       const batch = writeBatch(db);
 
       updates.forEach((update, id) => {
         batch.update(
-          getLeadDocRef(ownerUidForReads, projectId, selectedOutreachListId, id),
+          getLeadDocRef(workspaceContext, selectedOutreachListId, id),
           {
             ...update,
             updatedAt: serverTimestamp(),
@@ -6881,14 +7206,21 @@ export default function DetailPage() {
     const name = values.name.trim();
     const emoji = cleanText(values.emoji) || "📌";
 
-    if (!name || !ownerUidForReads || !projectId || !selectedOutreachListId) return;
+    if (
+      !name ||
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId
+    ) {
+      return;
+    }
     if (savingListSettings) return;
 
     setSavingListSettings(true);
 
     try {
       await setDoc(
-        getOutreachListDocRef(ownerUidForReads, projectId, selectedOutreachListId),
+        getOutreachListDocRef(workspaceContext, selectedOutreachListId),
         {
           name,
           title: name,
@@ -6908,14 +7240,22 @@ export default function DetailPage() {
   }
 
   async function handleDuplicateList() {
-    if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+    if (
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId
+    ) {
+      return;
+    }
     if (duplicatingList) return;
 
     setDuplicatingList(true);
     setListSettingsOpen(false);
 
     try {
-      const newListRef = doc(getOutreachListCollectionRef(ownerUidForReads, projectId));
+      const newListRef = doc(
+        getOutreachListCollectionRef(workspaceContext),
+      );
       const now = serverTimestamp();
       const currentStages = normalizeStageDocs(outreachList);
       const duplicatedName = `${outreachListTitle} copy`;
@@ -6942,10 +7282,12 @@ export default function DetailPage() {
         totalContacts: 0,
         ownerUid: ownerUidForReads,
         ownerUidForReads,
-        businessId: ownerUidForReads,
-        workspaceId: ownerUidForReads,
-        projectId,
-        firestorePath: `users/${ownerUidForReads}/pipelines/${newListRef.id}`,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        firestorePath:
+          `Organisation/${workspaceContext.organisationId}` +
+          `/WorkSpace/${workspaceContext.workspaceId}` +
+          `/pipelines/${newListRef.id}`,
         active: true,
         archived: false,
         deleted: false,
@@ -6955,9 +7297,7 @@ export default function DetailPage() {
 
       currentStages.forEach((stage) => {
         const stageRef = doc(
-          db,
-          "users",
-          ownerUidForReads,
+          getPipelineWorkspaceRef(workspaceContext),
           "pipelines",
           newListRef.id,
           "stages",
@@ -6970,7 +7310,8 @@ export default function DetailPage() {
           trackedSearchId: newListRef.id,
           ownerUid: ownerUidForReads,
           ownerUidForReads,
-          projectId,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
           createdAt: now,
           updatedAt: now,
         });
@@ -7001,7 +7342,13 @@ export default function DetailPage() {
     channel: string;
     webhookUrl: string;
   }) {
-    if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+    if (
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId
+    ) {
+      return;
+    }
     if (savingSlackIntegration) return;
 
     setSavingSlackIntegration(true);
@@ -7010,8 +7357,7 @@ export default function DetailPage() {
       const cleanChannel = cleanText(values.channel) || "#sales";
       const cleanWebhookUrl = cleanText(values.webhookUrl);
       const integrationRef = getListIntegrationDocRef(
-        ownerUidForReads,
-        projectId,
+        workspaceContext,
         selectedOutreachListId,
         "slack_notification",
       );
@@ -7029,7 +7375,8 @@ export default function DetailPage() {
           deleted: false,
           ownerUid: ownerUidForReads,
           ownerUidForReads,
-          projectId,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
           outreachListId: selectedOutreachListId,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -7068,23 +7415,23 @@ export default function DetailPage() {
     };
 
     try {
+      if (!workspaceContext) {
+        throw new Error("The Organisation / WorkSpace could not be resolved.");
+      }
+
       const selectedPipelineRef = getOutreachListDocRef(
-        ownerUidForReads,
-        projectId,
+        workspaceContext,
         selectedOutreachListId,
       );
 
       await setDoc(selectedPipelineRef, deletedState, { merge: true });
 
       // Tracked-search pipelines are rendered by the sidebar from contact
-      // activity, so persist a tombstone in users/{uid}/pipelines/{pipelineId}.
-      // This remains separate from the Opportunity Feed trackedSearch document.
-if (!isWorkspacePipeline) {
-  await setDoc(
+      // activity. Persist the tombstone in the canonical workspace pipeline doc.
+      if (!isWorkspacePipeline) {
+        await setDoc(
           doc(
-            db,
-            "users",
-            ownerUidForReads,
+            getPipelineWorkspaceRef(workspaceContext),
             "pipelines",
             selectedOutreachListId,
           ),
@@ -7092,6 +7439,8 @@ if (!isWorkspacePipeline) {
             id: selectedOutreachListId,
             pipelineId: selectedOutreachListId,
             trackedSearchId: selectedOutreachListId,
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
             ...deletedState,
           },
           { merge: true },
@@ -7140,11 +7489,17 @@ if (!isWorkspacePipeline) {
       columnCalculations: nextCalculations,
     }));
 
-    if (!ownerUidForReads || !projectId || !selectedOutreachListId) return;
+    if (
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId
+    ) {
+      return;
+    }
 
     try {
       await setDoc(
-        getOutreachListDocRef(ownerUidForReads, projectId, selectedOutreachListId),
+        getOutreachListDocRef(workspaceContext, selectedOutreachListId),
         {
           columnCalculations: nextCalculations,
           updatedAt: serverTimestamp(),
@@ -7159,7 +7514,15 @@ if (!isWorkspacePipeline) {
   async function handleCreateStage() {
     const name = newStageName.trim();
 
-    if (!name || !ownerUidForReads || !projectId || !selectedOutreachListId || creatingStage) return;
+    if (
+      !name ||
+      !ownerUidForReads ||
+      !workspaceContext ||
+      !selectedOutreachListId ||
+      creatingStage
+    ) {
+      return;
+    }
 
     setCreatingStage(true);
 
@@ -7174,8 +7537,7 @@ if (!isWorkspacePipeline) {
       };
 
       const listRef = getOutreachListDocRef(
-        ownerUidForReads,
-        projectId,
+        workspaceContext,
         selectedOutreachListId,
       );
 
@@ -7373,6 +7735,11 @@ if (!isWorkspacePipeline) {
       `}</style>
 
       <div className="relative flex h-full min-h-0 min-w-0 cursor-default flex-col overflow-hidden text-[var(--fg-3)] antialiased">
+        {workspaceLoadError ? (
+          <div className="mx-4 mt-2 rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
+            {workspaceLoadError}
+          </div>
+        ) : null}
         <AnimatePresence>
           {showTemplates && (
             <TemplatesModal
@@ -7390,7 +7757,12 @@ if (!isWorkspacePipeline) {
           relationships={relationshipOptions}
           relationshipsLoading={!relationshipsLoaded}
           userId={ownerUidForReads}
-          workspaceId={isWorkspacePipeline ? workspaceId : undefined}
+          organisationId={
+            isWorkspacePipeline ? organisationId || undefined : undefined
+          }
+          workspaceId={
+            isWorkspacePipeline ? workspaceId || undefined : undefined
+          }
           pipelineId={selectedOutreachListId}
           onClose={() => setAddLeadStage(null)}
           onSave={handleAddLead}

@@ -11,7 +11,15 @@ import React, {
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query as firestoreQuery,
+  serverTimestamp,
+  setDoc,
+  where,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -54,11 +62,249 @@ import {
 import { Send12 } from "reicon-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
 
 const SYNCED_USERS_THIS_PAGE_LOAD = new Set<string>();
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_SESSION_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_SESSION_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanWorkspaceId(value: unknown) {
+  const raw = String(value ?? "").trim();
+
+  if (
+    !raw ||
+    raw === "." ||
+    raw === ".." ||
+    raw === "/" ||
+    raw === "null" ||
+    raw === "undefined" ||
+    raw === "false" ||
+    raw === "[object Object]"
+  ) {
+    return "";
+  }
+
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function persistWorkspaceContext(context: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_SESSION_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_SESSION_KEY,
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage should never block Reddit chats.
+  }
+}
+
+function readStoredWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+
+    organisationId =
+      cleanWorkspaceId(params.get("organisationId")) ||
+      cleanWorkspaceId(params.get("organizationId")) ||
+      cleanWorkspaceId(
+        window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem("banticoOrganisationId"),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem("organisationId"),
+      );
+
+    workspaceId =
+      cleanWorkspaceId(params.get("workspaceId")) ||
+      cleanWorkspaceId(params.get("workSpaceId")) ||
+      cleanWorkspaceId(
+        window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem("bantico:selectedWorkspaceId"),
+      ) ||
+      cleanWorkspaceId(
+        window.localStorage.getItem("workspaceId"),
+      );
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          organizationId?: unknown;
+          workspaceId?: unknown;
+          workSpaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceId(draft.organisationId) ||
+          cleanWorkspaceId(draft.organizationId);
+
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceId(draft.workspaceId) ||
+          cleanWorkspaceId(draft.workSpaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable or malformed browser storage.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+async function resolveWorkspaceContext(
+  user: User,
+): Promise<BanticoWorkspaceContext> {
+  const stored = readStoredWorkspaceContext();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const storedWorkspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (storedWorkspaceSnapshot.exists()) {
+      persistWorkspaceContext(stored);
+      return stored;
+    }
+  }
+
+  const organisations = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", user.uid),
+      limit(5),
+    ),
+  );
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanWorkspaceId(organisationData.currentWorkspaceId);
+
+    if (currentWorkspaceId) {
+      const currentWorkspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          currentWorkspaceId,
+        ),
+      );
+
+      if (currentWorkspaceSnapshot.exists()) {
+        const context = {
+          organisationId,
+          workspaceId: currentWorkspaceId,
+        };
+
+        persistWorkspaceContext(context);
+        return context;
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", user.uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation/WorkSpace could not be resolved.",
+  );
+}
+
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
 
 export type ConversationItem = {
   id: string;
@@ -110,6 +356,14 @@ type SyncResult = {
   conversationsSynced?: number;
   messagesSynced?: number;
   failedConversations?: Array<unknown> | number;
+};
+
+type SendRedditChatMessageResult = {
+  success?: boolean;
+  accountId?: string;
+  conversationId?: string;
+  messageId?: string;
+  sentAt?: string;
 };
 
 type CallableResponse<T> = {
@@ -215,6 +469,162 @@ function readNestedString(
 
 function normalizeRedditUsername(value: string) {
   return value.replace(/^\/?u\//i, "").trim();
+}
+
+function getRedditRelationshipDocumentId(username: string) {
+  const normalized = normalizeRedditUsername(username).toLowerCase();
+
+  if (!normalized) {
+    return "";
+  }
+
+  // Same deterministic relationship ID used elsewhere in Bantico.
+  return encodeURIComponent(`reddit:${normalized}`);
+}
+
+function buildRedditChatRelationshipData(
+  conversation: ConversationItem,
+  leadDetails: LeadDetails,
+  isNewRelationship: boolean,
+) {
+  const username = normalizeRedditUsername(conversation.username);
+  const personKey = `reddit:${username.toLowerCase()}`;
+
+  const data: Record<string, unknown> = {
+    personKey,
+    platform: "reddit",
+    source: "reddit_chat",
+    relationshipOrigin: "reddit_chat",
+    redditUsername: username,
+    username,
+    displayName: leadDetails.fullName || username,
+    redditChatId: conversation.firestoreId,
+    stage: leadDetails.stage,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (conversation.avatarUrl) {
+    data.avatarUrl = conversation.avatarUrl;
+  }
+
+  if (leadDetails.fullName) {
+    data.fullName = leadDetails.fullName;
+    data.personName = leadDetails.fullName;
+  }
+
+  if (leadDetails.email) {
+    const email = leadDetails.email.toLowerCase();
+    data.email = email;
+    data.primaryEmail = email;
+  }
+
+  if (leadDetails.company) {
+    data.company = leadDetails.company;
+  }
+
+  if (leadDetails.website) {
+    data.website = leadDetails.website;
+  }
+
+  if (leadDetails.role) {
+    data.role = leadDetails.role;
+  }
+
+  if (leadDetails.location) {
+    data.location = leadDetails.location;
+  }
+
+  if (leadDetails.need) {
+    data.need = leadDetails.need;
+  }
+
+  if (leadDetails.source) {
+    data.redditSource = leadDetails.source;
+  }
+
+  if (isNewRelationship) {
+    data.createdAt = serverTimestamp();
+  }
+
+  return data;
+}
+
+async function persistRedditChatRelationship({
+  workspaceContext,
+  conversation,
+  leadDetails,
+  createIfMissing,
+}: {
+  workspaceContext: BanticoWorkspaceContext;
+  conversation: ConversationItem;
+  leadDetails: LeadDetails;
+  createIfMissing: boolean;
+}) {
+  const relationshipDocumentId =
+    getRedditRelationshipDocumentId(conversation.username);
+
+  if (!relationshipDocumentId) {
+    throw new Error("This Reddit relationship cannot be saved.");
+  }
+
+  const relationshipRef = doc(
+    collection(
+      getWorkspaceRef(workspaceContext),
+      "relationships",
+    ),
+    relationshipDocumentId,
+  );
+
+  const existingSnapshot = await getDoc(relationshipRef);
+  const isNewRelationship = !existingSnapshot.exists();
+
+  if (isNewRelationship && !createIfMissing) {
+    return {
+      relationshipDocumentId,
+      saved: false,
+      created: false,
+      emailChanged: false,
+    };
+  }
+
+  const existingData = existingSnapshot.exists()
+    ? existingSnapshot.data()
+    : {};
+
+  const normalizedEmail = leadDetails.email?.trim().toLowerCase() || "";
+  const existingEmail =
+    readString(existingData.email).toLowerCase() ||
+    readString(existingData.primaryEmail).toLowerCase();
+
+  const emailChanged =
+    Boolean(normalizedEmail) &&
+    normalizedEmail !== existingEmail;
+
+  if (!isNewRelationship && !createIfMissing && !emailChanged) {
+    return {
+      relationshipDocumentId,
+      saved: true,
+      created: false,
+      emailChanged: false,
+    };
+  }
+
+  await setDoc(
+    relationshipRef,
+    buildRedditChatRelationshipData(
+      conversation,
+      leadDetails,
+      isNewRelationship,
+    ),
+    { merge: true },
+  );
+
+  return {
+    relationshipDocumentId,
+    saved: true,
+    created: isNewRelationship,
+    emailChanged,
+  };
 }
 
 function normalizeAvatarUrl(value: string) {
@@ -510,7 +920,10 @@ function isRedditSystemConversation(conversation: ConversationItem) {
   );
 }
 
-async function callRedditChatSync(user: User): Promise<SyncResult> {
+async function callRedditChatSync(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<SyncResult> {
   const idToken = await user.getIdToken();
   const response = await fetch(SYNC_REDDIT_CHATS_URL, {
     method: "POST",
@@ -518,7 +931,12 @@ async function callRedditChatSync(user: User): Promise<SyncResult> {
       Authorization: `Bearer ${idToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ data: {} }),
+    body: JSON.stringify({
+      data: {
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      },
+    }),
   });
   const payload = (await response.json().catch(() => ({}))) as CallableResponse<
     SyncResult
@@ -532,6 +950,57 @@ async function callRedditChatSync(user: User): Promise<SyncResult> {
   }
 
   return payload.result ?? {};
+}
+
+async function callSendRedditChatMessage({
+  user,
+  workspaceContext,
+  conversation,
+  message,
+}: {
+  user: User;
+  workspaceContext: BanticoWorkspaceContext;
+  conversation: ConversationItem;
+  message: string;
+}): Promise<SendRedditChatMessageResult> {
+  const conversationId = conversation.zernioConversationId;
+
+  if (!conversationId) {
+    throw new Error("This Reddit conversation is missing its Zernio ID.");
+  }
+
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(SYNC_REDDIT_CHATS_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      data: {
+        action: "send_message",
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        conversationId,
+        accountId: conversation.zernioAccountId || undefined,
+        message,
+      },
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
+    SendRedditChatMessageResult
+  >;
+
+  if (!response.ok || payload.error || !payload.result?.success) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit reply failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result;
 }
 
 function cleanExtractedValue(value?: string) {
@@ -1195,9 +1664,8 @@ function MessageActivityItem({
           <div className="min-w-0 flex-1 pb-[3px] pr-3 pt-[5px] text-left">
             <span className="block min-w-0 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/75">
               <span className="font-[500] text-black/[0.85]">
-                {outgoing ? "You" : `u/${displayUsername}`}
+                {outgoing ? "You sent a message" : `u/${displayUsername} sent you a message`}
               </span>{" "}
-              <span>{outgoing ? "replied" : "sent a message"}</span>{" "}
               {message.createdAt ? (
                 <span className="text-black/50">
                   · {formatMessageTimestamp(message.createdAt)}
@@ -1220,17 +1688,6 @@ function MessageActivityItem({
 
         <RedditMarkdown value={message.message} />
 
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          <span
-            className={`inline-flex h-[20px] items-center rounded-[6px] px-[7px] text-[10.5px] font-[500] ${
-              outgoing
-                ? "bg-[#eee7ff] text-[#6046a5]"
-                : "bg-black/[0.04] text-black/55"
-            }`}
-          >
-            {outgoing ? "Sent" : "Incoming"}
-          </span>
-        </div>
       </div>
     </article>
   );
@@ -1261,6 +1718,7 @@ function EmptyTab({
 }
 
 function ChatMessagesView({
+  workspaceContext,
   conversation,
   messages,
   leadDetails,
@@ -1269,6 +1727,7 @@ function ChatMessagesView({
   onToggleSaved,
   onToggleResolved,
 }: {
+  workspaceContext: BanticoWorkspaceContext;
   conversation: ConversationItem;
   messages: RedditMessageItem[];
   leadDetails: LeadDetails;
@@ -1281,6 +1740,10 @@ function ChatMessagesView({
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyText, setReplyText] = useState("");
   const [replyNotice, setReplyNotice] = useState("");
+  const [replyNoticeTone, setReplyNoticeTone] = useState<"success" | "error">(
+    "success",
+  );
+  const [isSendingReply, setIsSendingReply] = useState(false);
   const [relationshipMenuOpen, setRelationshipMenuOpen] = useState(false);
 
   const incomingMessages = useMemo(
@@ -1335,6 +1798,8 @@ function ChatMessagesView({
   useEffect(() => {
     setReplyText("");
     setReplyNotice("");
+    setReplyNoticeTone("success");
+    setIsSendingReply(false);
     setRelationshipMenuOpen(false);
 
     const frame = window.requestAnimationFrame(() => {
@@ -1346,22 +1811,63 @@ function ChatMessagesView({
     return () => window.cancelAnimationFrame(frame);
   }, [conversation.id]);
 
-  const submitReply = (event: FormEvent<HTMLFormElement>) => {
+  const submitReply = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
     const cleanedReply = replyText.trim();
 
-    if (!cleanedReply) {
+    if (!cleanedReply || isSendingReply) {
       return;
     }
 
-    console.log("Reddit reply ready to send:", {
-      conversationId:
-        conversation.zernioConversationId || conversation.id,
-      accountId: conversation.zernioAccountId,
-      message: cleanedReply,
-    });
+    const currentUser = auth.currentUser;
 
-    setReplyNotice("Reply sending is not connected yet. Your draft was kept.");
+    if (!currentUser) {
+      setReplyNoticeTone("error");
+      setReplyNotice("You must be signed in to send a Reddit reply.");
+      return;
+    }
+
+    setIsSendingReply(true);
+    setReplyNotice("");
+
+    try {
+      const sendResult = await callSendRedditChatMessage({
+        user: currentUser,
+        workspaceContext,
+        conversation,
+        message: cleanedReply,
+      });
+
+      identifyMixpanelUser(currentUser.uid);
+      trackMixpanel("Reply Sent", {
+        userId: currentUser.uid,
+        source: "reddit_chats",
+        platform: "reddit",
+        conversationId:
+          sendResult.conversationId ||
+          conversation.zernioConversationId ||
+          conversation.id,
+        firestoreConversationId: conversation.firestoreId,
+        redditUsername: conversation.username,
+        messageId: sendResult.messageId || "",
+        messageLength: cleanedReply.length,
+      });
+
+      setReplyText("");
+      setReplyNoticeTone("success");
+      setReplyNotice("Sent on Reddit.");
+    } catch (error) {
+      console.error("Could not send Reddit reply:", error);
+      setReplyNoticeTone("error");
+      setReplyNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not send the Reddit reply.",
+      );
+    } finally {
+      setIsSendingReply(false);
+    }
   };
 
   const copyMessage = async (message: RedditMessageItem) => {
@@ -1467,14 +1973,17 @@ function ChatMessagesView({
                     </button>
                     <button
                       type="button"
+                      disabled={relationshipSaved}
                       onClick={() => {
                         onToggleSaved();
                         setRelationshipMenuOpen(false);
                       }}
-                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
+                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035] disabled:cursor-default disabled:opacity-55 disabled:hover:bg-transparent"
                     >
                       <ListPlus className="h-[13px] w-[13px]" />
-                      {relationshipSaved ? "Remove relationship" : "Save relationship"}
+                      {relationshipSaved
+                        ? "Relationship saved"
+                        : "Save relationship"}
                     </button>
                     <button
                       type="button"
@@ -1576,7 +2085,8 @@ function ChatMessagesView({
               }}
               rows={1}
               placeholder="Write a Reddit reply"
-              className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30"
+              disabled={isSendingReply}
+              className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30 disabled:cursor-wait"
             />
 
             <div className="flex h-7 items-center justify-between">
@@ -1608,17 +2118,27 @@ function ChatMessagesView({
                 <button
                   type="submit"
                   aria-label="Send Reddit reply"
-                  disabled={!replyText.trim()}
+                  disabled={!replyText.trim() || isSendingReply}
                   className="grid h-7 w-7 place-items-center rounded-[7px] bg-[#6250EE] text-white transition enabled:hover:bg-[#5745dc] disabled:cursor-default disabled:bg-black/[0.05] disabled:text-black/20"
                 >
-                  <Send12 className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  {isSendingReply ? (
+                    <LoaderCircle className="h-[14px] w-[14px] animate-spin" />
+                  ) : (
+                    <Send12 className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  )}
                 </button>
               </div>
             </div>
           </form>
 
           {replyNotice ? (
-            <p className="mt-1.5 px-1 text-[11px] text-[#9A6B35]">
+            <p
+              className={`mt-1.5 px-1 text-[11px] ${
+                replyNoticeTone === "error"
+                  ? "text-[#A94442]"
+                  : "text-[#4D744F]"
+              }`}
+            >
               {replyNotice}
             </p>
           ) : null}
@@ -1935,6 +2455,9 @@ function LoadingChats() {
 export default function ChatsRecordPage() {
   const [activeTab, setActiveTab] = useState<RightTab>("messages");
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState("");
@@ -1950,8 +2473,10 @@ export default function ChatsRecordPage() {
   const [rightPanelWidth, setRightPanelWidth] = useState(1050);
   const [relationshipSaved, setRelationshipSaved] = useState(false);
   const [relationshipResolved, setRelationshipResolved] = useState(false);
+  const [savingRelationship, setSavingRelationship] = useState(false);
 
   const autoSyncedUidRef = useRef<string | null>(null);
+  const persistedRelationshipEmailRef = useRef("");
 
   const runChatSync = useCallback(async (force = false) => {
     const user = auth.currentUser;
@@ -1961,17 +2486,28 @@ export default function ChatsRecordPage() {
       return;
     }
 
-    if (!force && SYNCED_USERS_THIS_PAGE_LOAD.has(user.uid)) {
+    if (!workspaceContext) {
+      setLoadError("Bantico workspace is still loading.");
       return;
     }
 
-    SYNCED_USERS_THIS_PAGE_LOAD.add(user.uid);
+    const syncKey =
+      `${user.uid}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
+
+    if (!force && SYNCED_USERS_THIS_PAGE_LOAD.has(syncKey)) {
+      return;
+    }
+
+    SYNCED_USERS_THIS_PAGE_LOAD.add(syncKey);
     setSyncingChats(true);
     setLoadError("");
     setSyncSummary("");
 
     try {
-      const result = await callRedditChatSync(user);
+      const result = await callRedditChatSync(
+        user,
+        workspaceContext,
+      );
       const syncedConversations = result.conversationsSynced ?? 0;
       const syncedMessages = result.messagesSynced ?? 0;
 
@@ -1979,7 +2515,7 @@ export default function ChatsRecordPage() {
         `${syncedConversations} conversations and ${syncedMessages} messages synced`,
       );
     } catch (error) {
-      SYNCED_USERS_THIS_PAGE_LOAD.delete(user.uid);
+      SYNCED_USERS_THIS_PAGE_LOAD.delete(syncKey);
       setLoadError(
         error instanceof Error
           ? error.message
@@ -1988,22 +2524,46 @@ export default function ChatsRecordPage() {
     } finally {
       setSyncingChats(false);
     }
-  }, []);
+  }, [workspaceContext]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(
       auth,
       (user) => {
         setCurrentUserId(user?.uid ?? null);
-        setAuthReady(true);
+        setWorkspaceContext(null);
+        setWorkspaceReady(false);
 
         if (!user) {
+          setAuthReady(true);
+          setWorkspaceReady(true);
           setConversations([]);
           setSelectedConversationId("");
           setSelectedMessages([]);
           setLoadingChats(false);
           setLoadError("Sign in to load your Reddit chats.");
+          return;
         }
+
+        setAuthReady(true);
+        setLoadingChats(true);
+        setLoadError("");
+
+        void resolveWorkspaceContext(user)
+          .then((context) => {
+            setWorkspaceContext(context);
+            setWorkspaceReady(true);
+          })
+          .catch((error) => {
+            setWorkspaceContext(null);
+            setWorkspaceReady(true);
+            setLoadingChats(false);
+            setLoadError(
+              error instanceof Error
+                ? error.message
+                : "Could not resolve the Bantico workspace.",
+            );
+          });
       },
       (error) => {
         setAuthReady(true);
@@ -2016,7 +2576,10 @@ export default function ChatsRecordPage() {
   }, []);
 
   useEffect(() => {
-    if (!currentUserId) {
+    if (!currentUserId || !workspaceContext) {
+      if (workspaceReady) {
+        setLoadingChats(false);
+      }
       return;
     }
 
@@ -2024,9 +2587,7 @@ export default function ChatsRecordPage() {
     setLoadError("");
 
     const chatsReference = collection(
-      db,
-      "users",
-      currentUserId,
+      getWorkspaceRef(workspaceContext),
       "redditChats",
     );
 
@@ -2051,7 +2612,12 @@ export default function ChatsRecordPage() {
         setLoadError(`Could not load Reddit chats: ${error.message}`);
       },
     );
-  }, [currentUserId]);
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    workspaceReady,
+  ]);
 
   useEffect(() => {
     if (conversations.length === 0) {
@@ -2077,7 +2643,11 @@ export default function ChatsRecordPage() {
   );
 
   useEffect(() => {
-    if (!currentUserId || !selectedConversation?.firestoreId) {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      !selectedConversation?.firestoreId
+    ) {
       setSelectedMessages([]);
       setLoadingMessages(false);
       return;
@@ -2086,13 +2656,12 @@ export default function ChatsRecordPage() {
     setLoadingMessages(true);
 
     const messagesReference = collection(
-      db,
-      "users",
-      currentUserId,
+      getWorkspaceRef(workspaceContext),
       "redditChats",
       selectedConversation.firestoreId,
       "messages",
     );
+    let hasTrackedConversationOpen = false;
 
     return onSnapshot(
       messagesReference,
@@ -2101,6 +2670,22 @@ export default function ChatsRecordPage() {
           .map(mapMessageDocument)
           .filter((message) => message.message)
           .sort((first, second) => first.createdAt - second.createdAt);
+
+        if (!hasTrackedConversationOpen) {
+          hasTrackedConversationOpen = true;
+
+          identifyMixpanelUser(currentUserId);
+          trackMixpanel("Conversation Opened", {
+            userId: currentUserId,
+            source: "reddit_chats",
+            platform: "reddit",
+            conversationId: selectedConversation.firestoreId,
+            zernioConversationId:
+              selectedConversation.zernioConversationId || "",
+            redditUsername: selectedConversation.username,
+            messageCount: messages.length,
+          });
+        }
 
         setSelectedMessages(messages);
         setLoadingMessages(false);
@@ -2111,21 +2696,92 @@ export default function ChatsRecordPage() {
         setLoadError(`Could not load Reddit messages: ${error.message}`);
       },
     );
-  }, [currentUserId, selectedConversation?.firestoreId]);
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    selectedConversation?.firestoreId,
+  ]);
 
   useEffect(() => {
-    if (!currentUserId || autoSyncedUidRef.current === currentUserId) {
+    if (!currentUserId || !workspaceContext) {
       return;
     }
 
-    autoSyncedUidRef.current = currentUserId;
+    const syncKey =
+      `${currentUserId}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
+
+    if (autoSyncedUidRef.current === syncKey) {
+      return;
+    }
+
+    autoSyncedUidRef.current = syncKey;
     void runChatSync();
-  }, [currentUserId, runChatSync]);
+  }, [
+    currentUserId,
+    runChatSync,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
-    setRelationshipSaved(false);
     setRelationshipResolved(false);
-  }, [selectedConversationId]);
+    persistedRelationshipEmailRef.current = "";
+
+    if (!currentUserId || !workspaceContext || !selectedConversation) {
+      setRelationshipSaved(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const relationshipDocumentId =
+      getRedditRelationshipDocumentId(selectedConversation.username);
+
+    if (!relationshipDocumentId) {
+      setRelationshipSaved(false);
+      return;
+    }
+
+    void getDoc(
+      doc(
+        collection(
+          getWorkspaceRef(workspaceContext),
+          "relationships",
+        ),
+        relationshipDocumentId,
+      ),
+    )
+      .then((snapshot) => {
+        if (cancelled) {
+          return;
+        }
+
+        setRelationshipSaved(snapshot.exists());
+
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          persistedRelationshipEmailRef.current =
+            readString(data.email).toLowerCase() ||
+            readString(data.primaryEmail).toLowerCase();
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.error("Could not load relationship state:", error);
+          setRelationshipSaved(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentUserId,
+    selectedConversation,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const filteredConversations = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -2153,6 +2809,133 @@ export default function ChatsRecordPage() {
         : null,
     [selectedConversation, selectedMessages],
   );
+
+  /*
+   * If an email address appears in a Reddit chat and this person is already
+   * a saved relationship, persist that address on the relationship.
+   *
+   * The Gmail sync then uses the relationship email to connect incoming
+   * Gmail threads back to the same Reddit person.
+   *
+   * Important: seeing an email in a chat does NOT automatically create a
+   * relationship.
+   */
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      !selectedConversation ||
+      !leadDetails?.email ||
+      !relationshipSaved
+    ) {
+      return;
+    }
+
+    const normalizedEmail = leadDetails.email.trim().toLowerCase();
+
+    if (
+      !normalizedEmail ||
+      persistedRelationshipEmailRef.current === normalizedEmail
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void persistRedditChatRelationship({
+      workspaceContext,
+      conversation: selectedConversation,
+      leadDetails,
+      createIfMissing: false,
+    })
+      .then((result) => {
+        if (
+          !cancelled &&
+          result.saved &&
+          result.emailChanged
+        ) {
+          persistedRelationshipEmailRef.current = normalizedEmail;
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.error(
+            "Could not persist captured Reddit email to relationship:",
+            error,
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentUserId,
+    leadDetails,
+    relationshipSaved,
+    selectedConversation,
+    workspaceContext,
+  ]);
+
+  const saveSelectedRelationship = useCallback(async () => {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      !selectedConversation ||
+      !leadDetails ||
+      savingRelationship ||
+      relationshipSaved
+    ) {
+      return;
+    }
+
+    setSavingRelationship(true);
+    setLoadError("");
+
+    try {
+      const result = await persistRedditChatRelationship({
+        workspaceContext,
+        conversation: selectedConversation,
+        leadDetails,
+        createIfMissing: true,
+      });
+
+      setRelationshipSaved(result.saved);
+
+      if (leadDetails.email) {
+        persistedRelationshipEmailRef.current =
+          leadDetails.email.trim().toLowerCase();
+      }
+
+      if (result.created) {
+        identifyMixpanelUser(currentUserId);
+        trackMixpanel("Relationship Created", {
+          userId: currentUserId,
+          relationshipId: result.relationshipDocumentId,
+          redditUsername: selectedConversation.username,
+          source: "reddit_chats",
+          platform: "reddit",
+          conversationId: selectedConversation.firestoreId,
+          hasEmail: Boolean(leadDetails.email),
+        });
+      }
+    } catch (error) {
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : "Could not save this relationship.",
+      );
+    } finally {
+      setSavingRelationship(false);
+    }
+  }, [
+    currentUserId,
+    leadDetails,
+    relationshipSaved,
+    savingRelationship,
+    selectedConversation,
+    workspaceContext,
+  ]);
 
   const latestMessage = selectedMessages.at(-1);
   const needsReply = Boolean(
@@ -2256,14 +3039,24 @@ export default function ChatsRecordPage() {
     }
 
     if (activeTab === "messages") {
+      if (!workspaceContext) {
+        return (
+          <div className="flex h-full items-center justify-center text-[12.5px] text-[#777a80]">
+            <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
+            Loading workspace…
+          </div>
+        );
+      }
+
       return (
         <ChatMessagesView
+          workspaceContext={workspaceContext}
           conversation={selectedConversation}
           messages={selectedMessages}
           leadDetails={leadDetails}
           relationshipSaved={relationshipSaved}
           relationshipResolved={relationshipResolved}
-          onToggleSaved={() => setRelationshipSaved((current) => !current)}
+          onToggleSaved={() => void saveSelectedRelationship()}
           onToggleResolved={() =>
             setRelationshipResolved((current) => !current)
           }
@@ -2288,7 +3081,7 @@ export default function ChatsRecordPage() {
           leadDetails={leadDetails}
           relationshipSaved={relationshipSaved}
           relationshipResolved={relationshipResolved}
-          onToggleSaved={() => setRelationshipSaved((current) => !current)}
+          onToggleSaved={() => void saveSelectedRelationship()}
           onToggleResolved={() =>
             setRelationshipResolved((current) => !current)
           }
@@ -2578,7 +3371,7 @@ export default function ChatsRecordPage() {
           <div className="grid min-h-0 flex-1 overflow-hidden grid-cols-1 xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
             <section className="min-h-0 overflow-hidden bg-[#FAFAFA]">
               <div className="h-full min-h-0 overflow-y-auto overscroll-contain touch-pan-y">
-                {!authReady || loadingChats ? (
+                {!authReady || !workspaceReady || loadingChats ? (
                   <LoadingChats />
                 ) : !currentUserId ? (
                   <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">

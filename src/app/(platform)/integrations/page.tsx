@@ -1,15 +1,37 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Plus,
   Check,
   CircleDot,
+  LoaderCircle,
   MessageCircle,
   MessagesSquare,
   Search,
   Users,
 } from "lucide-react";
+
+import { onAuthStateChanged } from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query as firestoreQuery,
+  where,
+} from "firebase/firestore";
+import {
+  getFunctions,
+  httpsCallable,
+} from "firebase/functions";
+
+import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type IntegrationCategory = "Social" | "Messaging" | "Email";
 
@@ -148,6 +170,405 @@ const INTEGRATIONS: Integration[] = [
   },
 ];
 
+
+type SupportedIntegrationId = "reddit" | "gmail";
+
+type WorkspaceIds = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+type PendingIntegrationConnect = WorkspaceIds & {
+  integration: SupportedIntegrationId;
+  startedAt: number;
+};
+
+type StartIntegrationResponse = {
+  authUrl?: string;
+};
+
+type RedditConnectionResponse = {
+  connected?: boolean;
+  accountId?: string | null;
+  username?: string | null;
+  profileId?: string | null;
+};
+
+type GmailConnectionResponse = {
+  connected?: boolean;
+  email?: string | null;
+  scope?: string | null;
+};
+
+type DisconnectIntegrationResponse = {
+  success?: boolean;
+  connected?: boolean;
+};
+
+type ConnectionDetails = Partial<Record<SupportedIntegrationId, string>>;
+
+const FIREBASE_FUNCTIONS_REGION = "europe-west3";
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+const PENDING_CONNECT_KEY = "bantico:pending-integration-connect";
+const PENDING_CONNECT_TTL_MS = 30 * 60 * 1000;
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceIds(ids: WorkspaceIds) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage should never block integrations.
+  }
+}
+
+function readStoredWorkspaceIds(): WorkspaceIds {
+  if (typeof window === "undefined") {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() || "";
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() || "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanStoredId(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable/malformed browser storage.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+async function resolveWorkspaceIds(uid: string): Promise<WorkspaceIds | null> {
+  const stored = readStoredWorkspaceIds();
+
+  if (stored.organisationId && stored.workspaceId) {
+    return stored;
+  }
+
+  // Some existing Bantico user documents may already carry the canonical IDs.
+  try {
+    const userSnapshot = await getDoc(
+      doc(db, "users", uid),
+    );
+
+    if (userSnapshot.exists()) {
+      const userData = userSnapshot.data() as Record<string, unknown>;
+      const onboarding =
+        userData.onboarding &&
+        typeof userData.onboarding === "object"
+          ? (userData.onboarding as Record<string, unknown>)
+          : {};
+
+      const organisationId =
+        cleanStoredId(userData.organisationId) ||
+        cleanStoredId(onboarding.organisationId);
+      const workspaceId =
+        cleanStoredId(userData.workspaceId) ||
+        cleanStoredId(onboarding.workspaceId);
+
+      if (organisationId && workspaceId) {
+        const ids = {
+          organisationId,
+          workspaceId,
+        };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+  } catch {
+    // Continue to membership/owner resolution.
+  }
+
+  // Team/member compatibility: accept canonical IDs when a user membership
+  // contains both organisationId and workspaceId.
+  for (const membershipCollection of [
+    "workspaceMemberships",
+    "WorkspaceMemberships",
+  ]) {
+    try {
+      const membershipSnapshot = await getDocs(
+        collection(
+          db,
+          "users",
+          uid,
+          membershipCollection,
+        ),
+      );
+
+      for (const membershipDocument of membershipSnapshot.docs) {
+        const data = membershipDocument.data() as Record<string, unknown>;
+        const active =
+          data.active !== false &&
+          cleanStoredId(data.status).toLowerCase() !== "disabled";
+
+        if (!active) continue;
+
+        const organisationId =
+          cleanStoredId(data.organisationId);
+        const workspaceId =
+          cleanStoredId(data.workspaceId) ||
+          membershipDocument.id;
+
+        if (organisationId && workspaceId) {
+          const ids = {
+            organisationId,
+            workspaceId,
+          };
+          persistWorkspaceIds(ids);
+          return ids;
+        }
+      }
+    } catch {
+      // Try the next supported membership shape.
+    }
+  }
+
+  // Owner fallback used by Bantico's current canonical onboarding:
+  // Organisation/{organisationId}/WorkSpace/{workspaceId}.
+  const organisations = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+    const currentWorkspaceId =
+      cleanStoredId(organisationData.currentWorkspaceId);
+
+    if (selectedWorkspaceHint || currentWorkspaceId) {
+      const candidateWorkspaceIds = Array.from(
+        new Set(
+          [
+            selectedWorkspaceHint,
+            currentWorkspaceId,
+          ].filter(Boolean),
+        ),
+      );
+
+      for (const workspaceId of candidateWorkspaceIds) {
+        try {
+          const workspaceSnapshot = await getDoc(
+            doc(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+            ),
+          );
+
+          if (workspaceSnapshot.exists()) {
+            const ids = {
+              organisationId,
+              workspaceId,
+            };
+            persistWorkspaceIds(ids);
+            return ids;
+          }
+        } catch {
+          // Fall through to the owned workspace query.
+        }
+      }
+    }
+
+    const workspaces = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  return null;
+}
+
+function writePendingConnect(
+  integration: SupportedIntegrationId,
+  ids: WorkspaceIds,
+) {
+  if (typeof window === "undefined") return;
+
+  const pending: PendingIntegrationConnect = {
+    integration,
+    organisationId: ids.organisationId,
+    workspaceId: ids.workspaceId,
+    startedAt: Date.now(),
+  };
+
+  try {
+    window.sessionStorage.setItem(
+      PENDING_CONNECT_KEY,
+      JSON.stringify(pending),
+    );
+  } catch {
+    // Analytics dedupe storage should not block OAuth.
+  }
+}
+
+function readPendingConnect(): PendingIntegrationConnect | null {
+  if (typeof window === "undefined") return null;
+
+  try {
+    const raw =
+      window.sessionStorage.getItem(PENDING_CONNECT_KEY);
+
+    if (!raw) return null;
+
+    const parsed =
+      JSON.parse(raw) as Partial<PendingIntegrationConnect>;
+
+    if (
+      (parsed.integration !== "reddit" &&
+        parsed.integration !== "gmail") ||
+      !cleanStoredId(parsed.organisationId) ||
+      !cleanStoredId(parsed.workspaceId) ||
+      typeof parsed.startedAt !== "number"
+    ) {
+      window.sessionStorage.removeItem(PENDING_CONNECT_KEY);
+      return null;
+    }
+
+    if (
+      Date.now() - parsed.startedAt >
+      PENDING_CONNECT_TTL_MS
+    ) {
+      window.sessionStorage.removeItem(PENDING_CONNECT_KEY);
+      return null;
+    }
+
+    return {
+      integration: parsed.integration,
+      organisationId: cleanStoredId(parsed.organisationId),
+      workspaceId: cleanStoredId(parsed.workspaceId),
+      startedAt: parsed.startedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingConnect() {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.removeItem(PENDING_CONNECT_KEY);
+  } catch {
+    // Ignore browser storage failures.
+  }
+}
+
+function buildIntegrationReturnUrl() {
+  const url = new URL(window.location.href);
+
+  // Do not send old Gmail callback state into a new OAuth flow.
+  url.searchParams.delete("gmail");
+  url.searchParams.delete("reason");
+  url.searchParams.delete("email");
+
+  return url.toString();
+}
+
+function cleanGmailCallbackParams() {
+  if (typeof window === "undefined") return;
+
+  const url = new URL(window.location.href);
+
+  if (
+    !url.searchParams.has("gmail") &&
+    !url.searchParams.has("reason") &&
+    !url.searchParams.has("email")
+  ) {
+    return;
+  }
+
+  url.searchParams.delete("gmail");
+  url.searchParams.delete("reason");
+  url.searchParams.delete("email");
+
+  window.history.replaceState(
+    window.history.state,
+    "",
+    `${url.pathname}${url.search}${url.hash}`,
+  );
+}
+
+function isSupportedIntegrationId(
+  value: string,
+): value is SupportedIntegrationId {
+  return value === "reddit" || value === "gmail";
+}
+
 function BrandLogo({ integration }: { integration: Integration }) {
   const [failed, setFailed] = useState(false);
 
@@ -214,13 +635,22 @@ function StatusBadge({ status }: { status: IntegrationStatus }) {
 function IntegrationCard({
   integration,
   connected,
+  busy,
+  checking,
+  detail,
   onConnect,
+  onDisconnect,
 }: {
   integration: Integration;
   connected: boolean;
-  onConnect: (integration: Integration) => void;
+  busy: boolean;
+  checking: boolean;
+  detail?: string;
+  onConnect: (integration: Integration) => Promise<void>;
+  onDisconnect: (integration: Integration) => Promise<void>;
 }) {
   const comingSoon = integration.status === "coming_soon";
+  const supported = isSupportedIntegrationId(integration.id);
 
   const effectiveStatus: IntegrationStatus = connected
     ? "connected"
@@ -258,6 +688,12 @@ function IntegrationCard({
         {integration.description}
       </p>
 
+      {connected && detail ? (
+        <p className="-mt-2 mb-2 truncate text-[12px] text-[#7A7A7A]">
+          Connected as {detail}
+        </p>
+      ) : null}
+
       <div className="mt-auto flex items-end justify-between gap-3 pt-5">
         <div className="flex items-center gap-1.5">
           {integration.capabilities.map((capability) => (
@@ -268,9 +704,17 @@ function IntegrationCard({
         {connected ? (
           <button
             type="button"
-            className="inline-flex h-[34px] items-center justify-center rounded-[8px] border border-[#E4E5E7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353A] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#FAFAFA]"
+            disabled={busy || checking || !supported}
+            onClick={() => void onDisconnect(integration)}
+            className="inline-flex h-[34px] items-center justify-center gap-[6px] rounded-[8px] border border-[#E4E5E7] bg-white px-[11px] text-[12.5px] font-[500] text-[#33353A] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#FAFAFA] disabled:cursor-wait disabled:opacity-50"
           >
-            Manage
+            {busy ? (
+              <LoaderCircle
+                className="h-[13px] w-[13px] animate-spin"
+                strokeWidth={1.8}
+              />
+            ) : null}
+            {busy ? "Disconnecting..." : "Disconnect"}
           </button>
         ) : comingSoon ? (
           <button
@@ -283,11 +727,23 @@ function IntegrationCard({
         ) : (
           <button
             type="button"
-            onClick={() => onConnect(integration)}
-            className="inline-flex h-[34px] items-center justify-center gap-[6px] rounded-[8px] border border-[#E4E5E7] bg-white px-[11px] text-[12.5px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#FAFAFA]"
+            disabled={busy || checking || !supported}
+            onClick={() => void onConnect(integration)}
+            className="inline-flex h-[34px] items-center justify-center gap-[6px] rounded-[8px] border border-[#E4E5E7] bg-white px-[11px] text-[12.5px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-[#FAFAFA] disabled:cursor-wait disabled:opacity-50"
           >
-            <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Connect
+            {busy || checking ? (
+              <LoaderCircle
+                className="h-[13px] w-[13px] animate-spin"
+                strokeWidth={1.8}
+              />
+            ) : (
+              <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {busy
+              ? "Connecting..."
+              : checking
+                ? "Checking..."
+                : "Connect"}
           </button>
         )}
       </div>
@@ -301,7 +757,29 @@ export default function IntegrationsPage() {
   const [category, setCategory] =
     useState<(typeof CATEGORY_OPTIONS)[number]>("All");
 
-  const [connectedIds, setConnectedIds] = useState<string[]>([]);
+  const [currentUserId, setCurrentUserId] =
+    useState<string | null>(auth.currentUser?.uid || null);
+
+  const [authReady, setAuthReady] =
+    useState(Boolean(auth.currentUser));
+
+  const [workspaceIds, setWorkspaceIds] =
+    useState<WorkspaceIds | null>(null);
+
+  const [connectedIds, setConnectedIds] =
+    useState<string[]>([]);
+
+  const [connectionDetails, setConnectionDetails] =
+    useState<ConnectionDetails>({});
+
+  const [checkingConnections, setCheckingConnections] =
+    useState(true);
+
+  const [busyIntegrationId, setBusyIntegrationId] =
+    useState<SupportedIntegrationId | null>(null);
+
+  const [integrationError, setIntegrationError] =
+    useState<string | null>(null);
 
   const filteredIntegrations = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -320,14 +798,554 @@ export default function IntegrationsPage() {
     });
   }, [category, query]);
 
-  function handleConnect(integration: Integration) {
-    setConnectedIds((current) =>
-      current.includes(integration.id)
-        ? current
-        : [...current, integration.id],
+  const markConnected = useCallback(
+    (
+      integration: SupportedIntegrationId,
+      connected: boolean,
+      detail?: string | null,
+    ) => {
+      setConnectedIds((current) => {
+        if (connected) {
+          return current.includes(integration)
+            ? current
+            : [...current, integration];
+        }
+
+        return current.filter(
+          (integrationId) =>
+            integrationId !== integration,
+        );
+      });
+
+      setConnectionDetails((current) => {
+        const next = {
+          ...current,
+        };
+
+        if (connected && detail) {
+          next[integration] = detail;
+        } else {
+          delete next[integration];
+        }
+
+        return next;
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return onAuthStateChanged(
+      auth,
+      (user) => {
+        setCurrentUserId(user?.uid || null);
+        setAuthReady(true);
+
+        if (!user) {
+          setWorkspaceIds(null);
+          setConnectedIds([]);
+          setConnectionDetails({});
+          setCheckingConnections(false);
+          setIntegrationError(
+            "Sign in to manage integrations.",
+          );
+        }
+      },
+      (error) => {
+        setAuthReady(true);
+        setCheckingConnections(false);
+        setIntegrationError(
+          error.message ||
+          "Bantico could not read your sign-in state.",
+        );
+      },
     );
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    if (!currentUserId) {
+      setCheckingConnections(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadIntegrationState(uid: string) {
+      setCheckingConnections(true);
+      setIntegrationError(null);
+
+      try {
+        const ids =
+          await resolveWorkspaceIds(uid);
+
+        if (!ids) {
+          throw new Error(
+            "Bantico could not resolve your Organisation and Workspace.",
+          );
+        }
+
+        if (cancelled) return;
+
+        setWorkspaceIds(ids);
+
+        const functions =
+          getFunctions(
+            auth.app,
+            FIREBASE_FUNCTIONS_REGION,
+          );
+
+        const getRedditConnection =
+          httpsCallable<
+            WorkspaceIds,
+            RedditConnectionResponse
+          >(
+            functions,
+            "getMyZernioRedditConnection",
+          );
+
+        const getGmailConnection =
+          httpsCallable<
+            WorkspaceIds,
+            GmailConnectionResponse
+          >(
+            functions,
+            "getGmailConnection",
+          );
+
+        const pending =
+          readPendingConnect();
+
+        const shouldRetryReddit =
+          pending?.integration === "reddit" &&
+          pending.organisationId ===
+            ids.organisationId &&
+          pending.workspaceId ===
+            ids.workspaceId;
+
+        let redditResult:
+          | RedditConnectionResponse
+          | null = null;
+
+        let redditError:
+          | unknown = null;
+
+        const redditAttempts =
+          shouldRetryReddit ? 4 : 1;
+
+        for (
+          let attempt = 0;
+          attempt < redditAttempts;
+          attempt += 1
+        ) {
+          try {
+            const response =
+              await getRedditConnection(ids);
+
+            redditResult =
+              response.data;
+
+            if (
+              redditResult.connected ||
+              attempt ===
+                redditAttempts - 1
+            ) {
+              break;
+            }
+
+            await new Promise((resolve) =>
+              window.setTimeout(
+                resolve,
+                900,
+              ),
+            );
+          } catch (error) {
+            redditError = error;
+            break;
+          }
+        }
+
+        const gmailSettled =
+          await Promise.allSettled([
+            getGmailConnection(ids),
+          ]);
+
+        const gmailResult =
+          gmailSettled[0].status ===
+          "fulfilled"
+            ? gmailSettled[0].value.data
+            : null;
+
+        const redditConnected =
+          redditResult?.connected === true;
+
+        const gmailConnected =
+          gmailResult?.connected === true;
+
+        if (cancelled) return;
+
+        markConnected(
+          "reddit",
+          redditConnected,
+          redditResult?.username
+            ? `u/${redditResult.username}`
+            : null,
+        );
+
+        markConnected(
+          "gmail",
+          gmailConnected,
+          gmailResult?.email || null,
+        );
+
+        const callbackParams =
+          new URLSearchParams(
+            window.location.search,
+          );
+
+        const gmailCallbackStatus =
+          callbackParams.get("gmail");
+
+        if (
+          gmailCallbackStatus === "error"
+        ) {
+          if (
+            pending?.integration ===
+            "gmail"
+          ) {
+            clearPendingConnect();
+          }
+
+          setIntegrationError(
+            "Gmail was not connected. You can try again.",
+          );
+        }
+
+        if (
+          pending &&
+          pending.organisationId ===
+            ids.organisationId &&
+          pending.workspaceId ===
+            ids.workspaceId
+        ) {
+          const confirmed =
+            pending.integration ===
+            "reddit"
+              ? redditConnected
+              : gmailConnected;
+
+          if (confirmed) {
+            identifyMixpanelUser(uid);
+
+            trackMixpanel(
+              "Integration Connected",
+              {
+                userId: uid,
+                integration:
+                  pending.integration,
+                source:
+                  "integrations",
+                organisationId:
+                  ids.organisationId,
+                workspaceId:
+                  ids.workspaceId,
+              },
+            );
+
+            clearPendingConnect();
+          }
+        }
+
+        if (
+          redditError &&
+          gmailSettled[0].status ===
+            "rejected"
+        ) {
+          throw new Error(
+            "Bantico could not check your Reddit or Gmail connection.",
+          );
+        }
+
+        cleanGmailCallbackParams();
+      } catch (error) {
+        if (!cancelled) {
+          setIntegrationError(
+            error instanceof Error
+              ? error.message
+              : "Bantico could not load your integrations.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setCheckingConnections(false);
+        }
+      }
+    }
+
+    void loadIntegrationState(
+      currentUserId,
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    currentUserId,
+    markConnected,
+  ]);
+
+  async function getReadyWorkspaceIds() {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      throw new Error(
+        "You must be signed in to manage integrations.",
+      );
+    }
+
+    if (workspaceIds) {
+      return {
+        userId: currentUser.uid,
+        ids: workspaceIds,
+      };
+    }
+
+    const ids =
+      await resolveWorkspaceIds(
+        currentUser.uid,
+      );
+
+    if (!ids) {
+      throw new Error(
+        "Bantico could not resolve your Organisation and Workspace.",
+      );
+    }
+
+    setWorkspaceIds(ids);
+
+    return {
+      userId: currentUser.uid,
+      ids,
+    };
   }
 
+  async function handleConnect(
+    integration: Integration,
+  ) {
+    if (
+      !isSupportedIntegrationId(
+        integration.id,
+      ) ||
+      busyIntegrationId
+    ) {
+      return;
+    }
+
+    setBusyIntegrationId(
+      integration.id,
+    );
+    setIntegrationError(null);
+
+    try {
+      const {
+        ids,
+      } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const returnUrl =
+        buildIntegrationReturnUrl();
+
+      writePendingConnect(
+        integration.id,
+        ids,
+      );
+
+      if (
+        integration.id === "reddit"
+      ) {
+        const startRedditConnect =
+          httpsCallable<
+            WorkspaceIds & {
+              returnUrl: string;
+            },
+            StartIntegrationResponse
+          >(
+            functions,
+            "startZernioRedditConnect",
+          );
+
+        const result =
+          await startRedditConnect({
+            ...ids,
+            returnUrl,
+          });
+
+        const authUrl =
+          cleanStoredId(
+            result.data?.authUrl,
+          );
+
+        if (!authUrl) {
+          throw new Error(
+            "Reddit did not return an authorization URL.",
+          );
+        }
+
+        window.location.assign(
+          authUrl,
+        );
+        return;
+      }
+
+      const startGmailConnect =
+        httpsCallable<
+          WorkspaceIds & {
+            returnUrl: string;
+          },
+          StartIntegrationResponse
+        >(
+          functions,
+          "startGmailOAuth",
+        );
+
+      const result =
+        await startGmailConnect({
+          ...ids,
+          returnUrl,
+        });
+
+      const authUrl =
+        cleanStoredId(
+          result.data?.authUrl,
+        );
+
+      if (!authUrl) {
+        throw new Error(
+          "Gmail did not return an authorization URL.",
+        );
+      }
+
+      window.location.assign(
+        authUrl,
+      );
+    } catch (error) {
+      clearPendingConnect();
+
+      setIntegrationError(
+        error instanceof Error
+          ? error.message
+          : `Could not connect ${integration.name}.`,
+      );
+
+      setBusyIntegrationId(null);
+    }
+  }
+
+  async function handleDisconnect(
+    integration: Integration,
+  ) {
+    if (
+      !isSupportedIntegrationId(
+        integration.id,
+      ) ||
+      busyIntegrationId
+    ) {
+      return;
+    }
+
+    const confirmed =
+      window.confirm(
+        `Disconnect ${integration.name} from Bantico?`,
+      );
+
+    if (!confirmed) return;
+
+    setBusyIntegrationId(
+      integration.id,
+    );
+    setIntegrationError(null);
+
+    try {
+      const {
+        userId,
+        ids,
+      } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const functionName =
+        integration.id === "reddit"
+          ? "disconnectMyZernioReddit"
+          : "disconnectGmail";
+
+      const disconnect =
+        httpsCallable<
+          WorkspaceIds,
+          DisconnectIntegrationResponse
+        >(
+          functions,
+          functionName,
+        );
+
+      const result =
+        await disconnect(ids);
+
+      if (
+        result.data?.success === false ||
+        result.data?.connected === true
+      ) {
+        throw new Error(
+          `${integration.name} did not confirm the disconnect.`,
+        );
+      }
+
+      markConnected(
+        integration.id,
+        false,
+      );
+
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Integration Disconnected",
+        {
+          userId,
+          integration:
+            integration.id,
+          source:
+            "integrations",
+          organisationId:
+            ids.organisationId,
+          workspaceId:
+            ids.workspaceId,
+        },
+      );
+    } catch (error) {
+      setIntegrationError(
+        error instanceof Error
+          ? error.message
+          : `Could not disconnect ${integration.name}.`,
+      );
+    } finally {
+      setBusyIntegrationId(null);
+    }
+  }
 
   return (
     <main className="min-h-screen bg-[#fff] px-5 pb-16 pt-7 sm:px-7 lg:px-10">
@@ -382,6 +1400,12 @@ export default function IntegrationsPage() {
           })}
         </div>
 
+        {integrationError ? (
+          <div className="mt-4 rounded-[10px] border border-[#F0CECB] bg-[#FFF8F7] px-3 py-2 text-[12.5px] leading-5 text-[#9D3B33]">
+            {integrationError}
+          </div>
+        ) : null}
+
         {filteredIntegrations.length > 0 ? (
           <section className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {filteredIntegrations.map((integration) => (
@@ -389,7 +1413,24 @@ export default function IntegrationsPage() {
                 key={integration.id}
                 integration={integration}
                 connected={connectedIds.includes(integration.id)}
+                busy={busyIntegrationId === integration.id}
+                checking={
+                  checkingConnections &&
+                  isSupportedIntegrationId(
+                    integration.id,
+                  )
+                }
+                detail={
+                  isSupportedIntegrationId(
+                    integration.id,
+                  )
+                    ? connectionDetails[
+                        integration.id
+                      ]
+                    : undefined
+                }
                 onConnect={handleConnect}
+                onDisconnect={handleDisconnect}
               />
             ))}
           </section>

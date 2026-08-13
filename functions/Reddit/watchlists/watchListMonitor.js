@@ -22,11 +22,13 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
 const REGION = "europe-west1";
 const ZERNIO_BASE_URL = "https://zernio.com/api/v1";
+const REDDIT_PUBLIC_BASE_URL = "https://www.reddit.com";
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 const OPENAI_RELEVANCE_MODEL = "gpt-5-mini";
 const WATCHLIST_COLLECTION = "relationshipWatchlist";
 const ACTIVITY_COLLECTION = "activities";
 const MAX_POSTS_PER_SYNC = 100;
+const MAX_REDDIT_OVERVIEW_ITEMS = 100;
 const MAX_PARALLEL_SYNCS = 6;
 const MAX_ACTIVITIES_PER_ANALYSIS_RUN = 100;
 const ANALYSIS_BATCH_SIZE = 20;
@@ -119,9 +121,168 @@ function getAbsoluteRedditUrl(value) {
   return `https://www.reddit.com/${url.replace(/^\/+/, "")}`;
 }
 
-function getUserIdFromWatchlistSnapshot(snapshot) {
-  // users/{userId}/relationshipWatchlist/{relationshipWatchlistUserId}
-  return snapshot.ref.parent.parent?.id || "";
+function getWatchlistPathContext(snapshot, data = {}) {
+  const segments = snapshot.ref.path.split("/").filter(Boolean);
+
+  if (
+    segments[0] === "Organisation" &&
+    segments[2] === "WorkSpace" &&
+    segments[4] === WATCHLIST_COLLECTION
+  ) {
+    return {
+      storage: "organisation",
+      organisationId: readString(data.organisationId) || segments[1] || "",
+      workspaceId: readString(data.workspaceId) || segments[3] || "",
+      userId: readString(
+        data.savedByUid ||
+          data.userId ||
+          data.ownerUid ||
+          data.createdByUid ||
+          data.updatedByUid,
+      ),
+    };
+  }
+
+  if (
+    segments[0] === "users" &&
+    segments[2] === WATCHLIST_COLLECTION
+  ) {
+    return {
+      storage: "legacy_user",
+      organisationId: readString(data.organisationId),
+      workspaceId: readString(data.workspaceId),
+      userId: segments[1] || "",
+    };
+  }
+
+  return {
+    storage: "unknown",
+    organisationId: readString(data.organisationId),
+    workspaceId: readString(data.workspaceId),
+    userId: readString(
+      data.savedByUid ||
+        data.userId ||
+        data.ownerUid ||
+        data.createdByUid ||
+        data.updatedByUid,
+    ),
+  };
+}
+
+function getOrganisationWorkspaceRef(context) {
+  if (!context?.organisationId || !context?.workspaceId) return null;
+
+  return db.doc(
+    `Organisation/${context.organisationId}/WorkSpace/${context.workspaceId}`,
+  );
+}
+
+async function resolveWatchlistContext(snapshot) {
+  const data = snapshot.data() || {};
+  const context = getWatchlistPathContext(snapshot, data);
+
+  if (context.userId || context.storage !== "organisation") {
+    return context;
+  }
+
+  const workspaceRef = getOrganisationWorkspaceRef(context);
+
+  if (workspaceRef) {
+    try {
+      const workspaceSnapshot = await workspaceRef.get();
+
+      if (workspaceSnapshot.exists) {
+        const workspaceData = workspaceSnapshot.data() || {};
+        context.userId = readString(
+          workspaceData.ownerUid ||
+            workspaceData.createdByUid ||
+            workspaceData.userId,
+        );
+      }
+    } catch (error) {
+      logger.warn("Could not resolve Watchlist workspace owner", {
+        organisationId: context.organisationId,
+        workspaceId: context.workspaceId,
+        error: error instanceof Error ? error.message : error,
+      });
+    }
+  }
+
+  if (!context.userId && context.organisationId) {
+    try {
+      const organisationSnapshot = await db
+        .doc(`Organisation/${context.organisationId}`)
+        .get();
+
+      if (organisationSnapshot.exists) {
+        const organisationData = organisationSnapshot.data() || {};
+        context.userId = readString(
+          organisationData.ownerUid ||
+            organisationData.createdByUid ||
+            organisationData.userId,
+        );
+      }
+    } catch (error) {
+      logger.warn("Could not resolve Watchlist organisation owner", {
+        organisationId: context.organisationId,
+        error: error instanceof Error ? error.message : error,
+      });
+    }
+  }
+
+  return context;
+}
+
+async function userCanAccessOrganisationWorkspace(
+  userId,
+  organisationId,
+  workspaceId,
+) {
+  if (!userId || !organisationId || !workspaceId) return false;
+
+  const organisationRef = db.doc(`Organisation/${organisationId}`);
+  const workspaceRef = organisationRef.collection("WorkSpace").doc(workspaceId);
+  const personRef = workspaceRef.collection("People").doc(userId);
+
+  const [organisationResult, workspaceResult, personResult] =
+    await Promise.allSettled([
+      organisationRef.get(),
+      workspaceRef.get(),
+      personRef.get(),
+    ]);
+
+  if (
+    organisationResult.status === "fulfilled" &&
+    organisationResult.value.exists
+  ) {
+    const data = organisationResult.value.data() || {};
+    if (readString(data.ownerUid) === userId) return true;
+  }
+
+  if (
+    workspaceResult.status === "fulfilled" &&
+    workspaceResult.value.exists
+  ) {
+    const data = workspaceResult.value.data() || {};
+    if (readString(data.ownerUid) === userId) return true;
+  }
+
+  if (
+    personResult.status === "fulfilled" &&
+    personResult.value.exists
+  ) {
+    const data = personResult.value.data() || {};
+    const status = readString(data.status).toLowerCase();
+
+    return (
+      readString(data.uid || data.personId) === userId &&
+      status !== "disabled" &&
+      status !== "inactive" &&
+      status !== "removed"
+    );
+  }
+
+  return false;
 }
 
 function addAccountId(target, value) {
@@ -203,8 +364,12 @@ function normalizePost(rawPost) {
   return {
     ...rawPost,
     id,
-    fullname: readString(rawPost.fullname),
+    fullname: readString(rawPost.fullname) || readString(rawPost.name),
+    type: "post",
     title: readString(rawPost.title),
+    body: readString(
+      rawPost.selftext ?? rawPost.body ?? rawPost.text ?? rawPost.message,
+    ),
     selftext: readString(
       rawPost.selftext ?? rawPost.body ?? rawPost.text ?? rawPost.message,
     ),
@@ -231,21 +396,245 @@ function normalizePost(rawPost) {
   };
 }
 
-function getActivityDocumentId(post) {
-  const fullname = readString(post.fullname);
-  if (fullname) return fullname.replaceAll("/", "_");
+function normalizeRedditOverviewThing(thing) {
+  if (!thing || typeof thing !== "object") return null;
 
-  const id = readString(post.id);
-  if (id) {
-    return (id.startsWith("t3_") ? id : `t3_${id}`).replaceAll("/", "_");
-  }
+  const kind = readString(thing.kind).toLowerCase();
+  const data =
+    thing.data && typeof thing.data === "object"
+      ? thing.data
+      : thing;
 
-  throw new Error("Zernio returned a Reddit post without an id.");
+  const fullname =
+    readString(data.name) ||
+    readString(data.fullname) ||
+    (kind && readString(data.id)
+      ? `${kind}_${readString(data.id)}`
+      : "");
+
+  const id = readString(data.id) || fullname;
+  if (!id) return null;
+
+  const type =
+    kind === "t1" || fullname.startsWith("t1_")
+      ? "comment"
+      : "post";
+
+  const createdUtc = normalizeCreatedUtc(
+    data.created_utc ??
+      data.createdUtc ??
+      data.created ??
+      data.createdAt,
+  );
+
+  const author = normalizeRedditUsername(
+    data.author ||
+      data.authorName ||
+      data.username,
+  );
+
+  const subreddit = readString(
+    data.subreddit ??
+      data.subreddit_name_prefixed ??
+      data.community,
+  ).replace(/^r\//i, "");
+
+  const permalink = readString(data.permalink);
+  const body =
+    type === "comment"
+      ? readString(data.body ?? data.text ?? data.content)
+      : readString(data.selftext ?? data.body ?? data.text);
+
+  const linkTitle = readString(
+    data.link_title ??
+      data.linkTitle ??
+      data.parentTitle,
+  );
+
+  const title =
+    type === "comment"
+      ? linkTitle
+        ? `Comment on ${linkTitle}`
+        : "Reddit comment"
+      : readString(data.title) || "Reddit post";
+
+  return {
+    id,
+    fullname,
+    type,
+    title,
+    body,
+    selftext: body,
+    author,
+    subreddit,
+    permalink,
+    url:
+      readString(data.url) ||
+      readString(data.link_permalink) ||
+      permalink,
+    score: readNumber(data.score ?? data.ups),
+    numComments: readNumber(data.num_comments ?? data.numComments),
+    over18: readBoolean(data.over_18 ?? data.over18),
+    stickied: readBoolean(data.stickied),
+    flairText: readString(data.link_flair_text ?? data.flairText),
+    isGallery: readBoolean(data.is_gallery ?? data.isGallery),
+    createdUtc,
+    parentPostId: readString(data.link_id),
+    parentPostTitle: linkTitle,
+    parentId: readString(data.parent_id),
+    source: "reddit_user_overview",
+  };
 }
 
-function getPostCreatedAtMs(post) {
-  const createdUtc = normalizeCreatedUtc(post.createdUtc);
+function getActivityDocumentId(activity) {
+  const fullname = readString(activity.fullname);
+  if (fullname) return fullname.replaceAll("/", "_");
+
+  const id = readString(activity.id);
+  if (id) {
+    const type = readString(activity.type).toLowerCase();
+    const prefix = type === "comment" ? "t1_" : "t3_";
+    return (id.startsWith("t1_") || id.startsWith("t3_")
+      ? id
+      : `${prefix}${id}`
+    ).replaceAll("/", "_");
+  }
+
+  throw new Error("Reddit returned an activity without an id.");
+}
+
+function getActivityCreatedAtMs(activity) {
+  const createdUtc = normalizeCreatedUtc(activity.createdUtc);
   return createdUtc ? createdUtc * 1000 : 0;
+}
+
+function getActivityIdentity(activity) {
+  return (
+    readString(activity.fullname) ||
+    `${readString(activity.type) || "activity"}:${readString(activity.id)}`
+  );
+}
+
+function newestRedditActivity(activities) {
+  return [...activities]
+    .filter(Boolean)
+    .sort(
+      (first, second) =>
+        getActivityCreatedAtMs(second) -
+        getActivityCreatedAtMs(first),
+    )[0] || null;
+}
+
+async function fetchRedditUserOverview(redditUsername) {
+  const normalizedUsername = normalizeRedditUsername(redditUsername);
+
+  if (!normalizedUsername) {
+    return {
+      activities: [],
+      latestActivity: null,
+      status: "empty",
+      error: "",
+    };
+  }
+
+  const url = new URL(
+    `${REDDIT_PUBLIC_BASE_URL}/user/${encodeURIComponent(
+      normalizedUsername,
+    )}/overview.json`,
+  );
+
+  url.searchParams.set("sort", "new");
+  url.searchParams.set("limit", String(MAX_REDDIT_OVERVIEW_ITEMS));
+  url.searchParams.set("raw_json", "1");
+
+  let lastError = null;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent":
+            "BanticoWatchlist/1.0 (public Reddit relationship activity monitor)",
+        },
+        signal: controller.signal,
+      });
+
+      const rawBody = await response.text();
+      let body = null;
+
+      try {
+        body = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        body = null;
+      }
+
+      if (!response.ok) {
+        const error = new Error(
+          `Reddit user overview failed with HTTP ${response.status}.`,
+        );
+
+        if (
+          response.status !== 429 &&
+          response.status < 500
+        ) {
+          throw error;
+        }
+
+        lastError = error;
+      } else {
+        const children = Array.isArray(body?.data?.children)
+          ? body.data.children
+          : [];
+
+        const activities = children
+          .map(normalizeRedditOverviewThing)
+          .filter(Boolean)
+          .filter(
+            (activity) =>
+              normalizeRedditUsername(activity.author).toLowerCase() ===
+              normalizedUsername.toLowerCase(),
+          )
+          .sort(
+            (first, second) =>
+              getActivityCreatedAtMs(second) -
+              getActivityCreatedAtMs(first),
+          );
+
+        return {
+          activities,
+          latestActivity: activities[0] || null,
+          status: activities.length > 0 ? "success" : "empty",
+          error: "",
+        };
+      }
+    } catch (error) {
+      lastError =
+        error instanceof Error
+          ? error
+          : new Error("Reddit user overview request failed.");
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (attempt < 2) {
+      await sleep(750 * 2 ** attempt);
+    }
+  }
+
+  return {
+    activities: [],
+    latestActivity: null,
+    status: "error",
+    error:
+      lastError instanceof Error
+        ? lastError.message
+        : "Reddit user overview request failed.",
+  };
 }
 
 function sleep(milliseconds) {
@@ -323,66 +712,99 @@ async function zernioGet(path, query) {
   throw lastError || new Error("Zernio request failed.");
 }
 
-async function resolveZernioAccountIds(userId, watchlistData) {
+async function resolveZernioAccountIds(context, watchlistData) {
   const accountIds = new Set();
   addAccountIdsFromData(accountIds, watchlistData);
 
-  const [redditIntegration, zernioIntegration, userSnapshot] =
-    await Promise.allSettled([
+  const userId = readString(context?.userId);
+  const workspaceRef = getOrganisationWorkspaceRef(context);
+
+  const documentReads = [];
+
+  if (workspaceRef) {
+    documentReads.push(
+      workspaceRef.collection("integrations").doc("reddit").get(),
+      workspaceRef.collection("integrations").doc("zernio").get(),
+      workspaceRef.get(),
+    );
+  }
+
+  // Reddit/Zernio authentication may still be user-owned during the
+  // Organisation migration, so keep this as a fallback source.
+  if (userId) {
+    documentReads.push(
       db.doc(`users/${userId}/integrations/reddit`).get(),
       db.doc(`users/${userId}/integrations/zernio`).get(),
       db.doc(`users/${userId}`).get(),
-    ]);
+    );
+  }
 
-  for (const result of [redditIntegration, zernioIntegration, userSnapshot]) {
+  const documentResults = await Promise.allSettled(documentReads);
+
+  for (const result of documentResults) {
     if (result.status === "fulfilled" && result.value.exists) {
       addAccountIdsFromData(accountIds, result.value.data() || {});
     }
   }
 
-  try {
-    const syncDocuments = await db
-      .collection("users")
-      .doc(userId)
-      .collection("integrationSyncs")
-      .limit(100)
-      .get();
+  const collectionReads = [];
 
-    syncDocuments.docs.forEach((document) => {
-      const data = document.data() || {};
-      const provider = readString(data.provider).toLowerCase();
-      const platform = readString(data.platform).toLowerCase();
-
-      if (
-        (!provider || provider === "zernio") &&
-        (!platform || platform === "reddit")
-      ) {
-        addAccountIdsFromData(accountIds, data);
-      }
+  if (workspaceRef) {
+    collectionReads.push({
+      label: "Organisation integrationSyncs",
+      promise: workspaceRef.collection("integrationSyncs").limit(100).get(),
+      filterRedditIntegration: true,
     });
-  } catch (error) {
-    logger.warn("Could not load Zernio integration sync account IDs", {
-      userId,
-      error: error instanceof Error ? error.message : error,
+    collectionReads.push({
+      label: "Organisation redditChats",
+      promise: workspaceRef.collection("redditChats").limit(250).get(),
+      filterRedditIntegration: false,
     });
   }
 
-  try {
-    const chats = await db
-      .collection("users")
-      .doc(userId)
-      .collection("redditChats")
-      .limit(250)
-      .get();
+  if (userId) {
+    const userRef = db.collection("users").doc(userId);
+    collectionReads.push({
+      label: "legacy user integrationSyncs",
+      promise: userRef.collection("integrationSyncs").limit(100).get(),
+      filterRedditIntegration: true,
+    });
+    collectionReads.push({
+      label: "legacy user redditChats",
+      promise: userRef.collection("redditChats").limit(250).get(),
+      filterRedditIntegration: false,
+    });
+  }
 
-    chats.docs.forEach((document) => {
-      addAccountIdsFromData(accountIds, document.data() || {});
-    });
-  } catch (error) {
-    logger.warn("Could not load Reddit chat account IDs", {
-      userId,
-      error: error instanceof Error ? error.message : error,
-    });
+  for (const source of collectionReads) {
+    try {
+      const snapshot = await source.promise;
+
+      snapshot.docs.forEach((document) => {
+        const data = document.data() || {};
+
+        if (source.filterRedditIntegration) {
+          const provider = readString(data.provider).toLowerCase();
+          const platform = readString(data.platform).toLowerCase();
+
+          if (
+            (provider && provider !== "zernio") ||
+            (platform && platform !== "reddit")
+          ) {
+            return;
+          }
+        }
+
+        addAccountIdsFromData(accountIds, data);
+      });
+    } catch (error) {
+      logger.warn(`Could not load ${source.label} account IDs`, {
+        userId,
+        organisationId: readString(context?.organisationId),
+        workspaceId: readString(context?.workspaceId),
+        error: error instanceof Error ? error.message : error,
+      });
+    }
   }
 
   return Array.from(accountIds);
@@ -551,12 +973,25 @@ function getTrackedSearchName(data, fallbackId = "") {
   );
 }
 
-async function resolveTrackedSearchContext(userId, watchlistData) {
+async function resolveTrackedSearchContext(context, watchlistData) {
   const stored = getTrackedSearchContextFromWatchlist(watchlistData);
-  const trackedSearchesRef = db
-    .collection("users")
-    .doc(userId)
-    .collection("trackedSearches");
+  const workspaceRef = getOrganisationWorkspaceRef(context);
+  const userId = readString(context?.userId);
+
+  const trackedSearchesRef = workspaceRef
+    ? workspaceRef.collection("trackedSearches")
+    : userId
+      ? db.collection("users").doc(userId).collection("trackedSearches")
+      : null;
+
+  if (!trackedSearchesRef) {
+    return {
+      name: stored.name,
+      query: stored.query,
+      documentId: stored.documentId,
+      searchId: stored.searchId,
+    };
+  }
 
   let matchedDocument = null;
 
@@ -870,13 +1305,13 @@ async function analyzeActivitiesAgainstTrackedSearch({
 }
 
 async function analyzePendingWatchlistActivities({
-  userId,
+  watchlistContext,
   watchlistRef,
   watchlistData,
   watchingSinceMs,
 }) {
   const trackedSearchContext = await resolveTrackedSearchContext(
-    userId,
+    watchlistContext,
     watchlistData,
   );
   const contextFingerprint =
@@ -1200,18 +1635,18 @@ async function removeActivitiesOutsideWatchWindow(
 
 async function createActivityIfMissing({
   watchlistRef,
-  post,
+  activity,
   redditUsername,
   watchingSinceMs,
 }) {
-  const createdAtMs = getPostCreatedAtMs(post);
+  const createdAtMs = getActivityCreatedAtMs(activity);
 
-  // Never save historical or undated Reddit posts to a Watchlist. A post is
-  // eligible only when Reddit confirms it was published at or after the exact
-  // timestamp at which this person was added to the Watchlist.
+  // The activity subcollection represents activity that happened AFTER the
+  // user started watching this person. Historical activity is used only for
+  // the parent document's "Last active" / "Latest activity" fields.
   if (!createdAtMs || createdAtMs < watchingSinceMs) return false;
 
-  const documentId = getActivityDocumentId(post);
+  const documentId = getActivityDocumentId(activity);
   const activityRef = watchlistRef
     .collection(ACTIVITY_COLLECTION)
     .doc(documentId);
@@ -1221,34 +1656,48 @@ async function createActivityIfMissing({
     if (existing.exists) return false;
 
     const createdAt = Timestamp.fromMillis(createdAtMs);
-    const title = readString(post.title) || "Reddit post";
-    const body = readString(post.selftext);
+    const type =
+      readString(activity.type).toLowerCase() === "comment"
+        ? "comment"
+        : "post";
+    const body = readString(activity.body || activity.selftext);
+    const title =
+      readString(activity.title) ||
+      (type === "comment" ? "Reddit comment" : "Reddit post");
 
     transaction.create(activityRef, {
       platform: "reddit",
       platformActivityId: documentId,
-      redditId: readString(post.id),
-      fullname: readString(post.fullname) || documentId,
-      type: "post",
-      author: normalizeRedditUsername(post.author) || redditUsername,
+      redditId: readString(activity.id),
+      fullname: readString(activity.fullname) || documentId,
+      type,
+      author:
+        normalizeRedditUsername(activity.author) ||
+        redditUsername,
       redditUsername,
       title,
       body,
       selftext: body,
-      subreddit: readString(post.subreddit).replace(/^r\//i, ""),
-      url: getAbsoluteRedditUrl(post.permalink || post.url),
-      permalink: getAbsoluteRedditUrl(post.permalink),
-      externalUrl: getAbsoluteRedditUrl(post.url),
-      score: readNumber(post.score),
-      upvotes: readNumber(post.score),
-      numComments: readNumber(post.numComments),
-      over18: readBoolean(post.over18),
-      stickied: readBoolean(post.stickied),
-      flairText: readString(post.flairText) || null,
-      isGallery: readBoolean(post.isGallery),
+      subreddit: readString(activity.subreddit).replace(/^r\//i, ""),
+      url: getAbsoluteRedditUrl(
+        activity.permalink ||
+          activity.url,
+      ),
+      permalink: getAbsoluteRedditUrl(activity.permalink),
+      externalUrl: getAbsoluteRedditUrl(activity.url),
+      parentPostId: readString(activity.parentPostId) || null,
+      parentPostTitle: readString(activity.parentPostTitle) || null,
+      parentId: readString(activity.parentId) || null,
+      score: readNumber(activity.score),
+      upvotes: readNumber(activity.score),
+      numComments: readNumber(activity.numComments),
+      over18: readBoolean(activity.over18),
+      stickied: readBoolean(activity.stickied),
+      flairText: readString(activity.flairText) || null,
+      isGallery: readBoolean(activity.isGallery),
       createdAt,
       createdAtMs,
-      createdUtc: normalizeCreatedUtc(post.createdUtc),
+      createdUtc: normalizeCreatedUtc(activity.createdUtc),
       fetchedAt: FieldValue.serverTimestamp(),
 
       publishedSinceAdded: true,
@@ -1261,8 +1710,12 @@ async function createActivityIfMissing({
       intent: "unknown",
       relevanceReason: "",
       suggestedAction: "",
-      analysisStatus: "pending",
-      source: "zernio_reddit_search",
+      analysisStatus: type === "comment" ? "skipped" : "pending",
+      source:
+        readString(activity.source) ||
+        (type === "comment"
+          ? "reddit_user_overview"
+          : "zernio_reddit_search"),
     });
 
     return true;
@@ -1281,8 +1734,16 @@ async function updateWatchlistSummary(watchlistRef, syncMetadata = {}) {
   const watchlistData = watchlistSnapshot.data() || {};
   const watchingSinceMs = getWatchingSinceMs(watchlistData);
   const lastViewedAtMs = toMillis(watchlistData.lastViewedAt);
-  const latestDocument = activitiesSnapshot.docs[0] || null;
-  const latest = latestDocument?.data() || null;
+  const latestSinceWatchingDocument =
+    activitiesSnapshot.docs[0] || null;
+  const latestSinceWatching =
+    latestSinceWatchingDocument?.data() || null;
+
+  const latestPublicActivity =
+    syncMetadata.latestPublicActivity &&
+    typeof syncMetadata.latestPublicActivity === "object"
+      ? syncMetadata.latestPublicActivity
+      : null;
 
   let postsSinceAdded = 0;
   let commentsSinceAdded = 0;
@@ -1325,23 +1786,52 @@ async function updateWatchlistSummary(watchlistRef, syncMetadata = {}) {
     }
   }
 
+  const activityForPresence =
+    latestPublicActivity || latestSinceWatching;
+
   const latestActivity =
-    readString(latest?.title) || readString(latest?.body) || "";
+    readString(activityForPresence?.title) ||
+    readString(activityForPresence?.body) ||
+    "";
   const latestActivityUrl = getAbsoluteRedditUrl(
-    latest?.url || latest?.permalink || latest?.externalUrl,
+    activityForPresence?.permalink ||
+      activityForPresence?.url ||
+      activityForPresence?.externalUrl,
   );
   const latestActivityType =
-    readString(latest?.type).toLowerCase() || "activity";
-  const latestActivitySubreddit = readString(latest?.subreddit).replace(
-    /^r\//i,
-    "",
-  );
+    readString(activityForPresence?.type).toLowerCase() || "activity";
+  const latestActivitySubreddit = readString(
+    activityForPresence?.subreddit,
+  ).replace(/^r\//i, "");
+  const latestActivityAtMs =
+    getActivityCreatedAtMs(activityForPresence) ||
+    toMillis(activityForPresence?.createdAt) ||
+    toMillis(activityForPresence?.createdAtMs);
+
   const fetchedPosts = readNumber(syncMetadata.fetchedPosts);
-  const lastSyncStatus = fetchedPosts > 0 ? "success" : "empty";
+  const fetchedComments = readNumber(syncMetadata.fetchedComments);
+  const fetchedActivityCount = fetchedPosts + fetchedComments;
+
+  const lastSyncStatus =
+    syncMetadata.overviewStatus === "error" &&
+    fetchedActivityCount === 0
+      ? "partial"
+      : fetchedActivityCount > 0
+        ? "success"
+        : "empty";
+
   const lastSyncMessage =
-    fetchedPosts > 0
-      ? `Captured ${fetchedPosts} Reddit post${fetchedPosts === 1 ? "" : "s"}.`
-      : "Zernio returned no posts for this Reddit username.";
+    fetchedActivityCount > 0
+      ? `Captured ${fetchedPosts} new Reddit post${
+          fetchedPosts === 1 ? "" : "s"
+        } and ${fetchedComments} new comment${
+          fetchedComments === 1 ? "" : "s"
+        } since watching started.`
+      : latestActivityAtMs > 0
+        ? "No new Reddit activity since watching started. Last public activity was found."
+        : syncMetadata.overviewStatus === "error"
+          ? "No new Reddit posts were found and Reddit public activity could not be checked."
+          : "No public Reddit activity was found.";
 
   await watchlistRef.set(
     {
@@ -1362,21 +1852,47 @@ async function updateWatchlistSummary(watchlistRef, syncMetadata = {}) {
       totalActivityCaptured: totalPostsCaptured + totalCommentsCaptured,
 
       latestActivity,
-      latestActivityId: latestDocument?.id || "",
+      latestActivityId:
+        readString(activityForPresence?.fullname) ||
+        readString(activityForPresence?.id) ||
+        latestSinceWatchingDocument?.id ||
+        "",
       latestActivityUrl,
       latestActivityType,
       latestActivitySubreddit,
-      latestActivityAt: latest?.createdAt || null,
-      lastActivityAt: latest?.createdAt || null,
-      lastActiveAt: latest?.createdAt || null,
+      latestActivityAt:
+        latestActivityAtMs > 0
+          ? Timestamp.fromMillis(latestActivityAtMs)
+          : null,
+      lastActivityAt:
+        latestActivityAtMs > 0
+          ? Timestamp.fromMillis(latestActivityAtMs)
+          : null,
+      lastActiveAt:
+        latestActivityAtMs > 0
+          ? Timestamp.fromMillis(latestActivityAtMs)
+          : null,
+      lastActiveType: latestActivityType,
+      lastActiveUrl: latestActivityUrl,
+      lastActiveSubreddit: latestActivitySubreddit,
+      lastActiveCheckedAt: FieldValue.serverTimestamp(),
+      lastActiveSource:
+        latestPublicActivity
+          ? "reddit_user_overview"
+          : latestSinceWatching
+            ? "watchlist_activity"
+            : null,
       activeSubreddits: Array.from(activeSubreddits),
 
       lastFetchedPostCount: fetchedPosts,
+      lastFetchedCommentCount: fetchedComments,
       lastSyncAccountId: readString(syncMetadata.accountId) || null,
       lastSyncQuery: readString(syncMetadata.query) || null,
       lastSyncAttempts: Array.isArray(syncMetadata.attempts)
         ? syncMetadata.attempts.slice(0, 10)
         : [],
+      lastOverviewStatus: readString(syncMetadata.overviewStatus) || null,
+      lastOverviewError: readString(syncMetadata.overviewError) || null,
       lastSyncedAt: FieldValue.serverTimestamp(),
       lastSyncStatus,
       lastSyncMessage,
@@ -1396,7 +1912,9 @@ async function updateWatchlistSummary(watchlistRef, syncMetadata = {}) {
     latestActivity,
     latestActivityUrl,
     latestActivityType,
-    latestActivityAtMs: toMillis(latest?.createdAt),
+    latestActivityAtMs,
+    lastActiveAtMs: latestActivityAtMs,
+    lastActiveType: latestActivityType,
     activeSubreddits: Array.from(activeSubreddits),
     lastSyncStatus,
     lastSyncMessage,
@@ -1424,7 +1942,8 @@ async function markWatchlistSyncError(watchlistRef, error) {
 async function syncWatchlistDocument(watchlistSnapshot) {
   const watchlistData = watchlistSnapshot.data() || {};
   const watchlistRef = watchlistSnapshot.ref;
-  const userId = getUserIdFromWatchlistSnapshot(watchlistSnapshot);
+  const watchlistContext = await resolveWatchlistContext(watchlistSnapshot);
+  const userId = readString(watchlistContext.userId);
   const watchlistId = watchlistSnapshot.id;
   const redditUsername = getWatchlistUsername(watchlistData);
 
@@ -1440,46 +1959,128 @@ async function syncWatchlistDocument(watchlistSnapshot) {
     );
   }
 
-  const accountIds = await resolveZernioAccountIds(userId, watchlistData);
+  const accountIds = await resolveZernioAccountIds(
+    watchlistContext,
+    watchlistData,
+  );
 
   if (accountIds.length === 0) {
+    const locationLabel =
+      watchlistContext.storage === "organisation"
+        ? `Organisation/${watchlistContext.organisationId}/WorkSpace/${watchlistContext.workspaceId}`
+        : `users/${userId}`;
+
     throw new Error(
-      `No Zernio Reddit account ID was found for users/${userId}. The existing integration normally stores it in integrationSyncs or redditChats.`,
+      `No Zernio Reddit account ID was found for ${locationLabel}. Bantico checks the Organisation workspace first and the user integration as a fallback.`,
     );
   }
 
   const watchingSinceMs = getWatchingSinceMs(watchlistData);
+
+  // Zernio search remains the reliable post-search source.
   const searchResult = await searchRedditPostsByAuthor(
     accountIds,
     redditUsername,
   );
-  const posts = searchResult.posts;
 
-  // Remove historical documents created by older versions of the monitor.
-  // This makes the existing Watchlist immediately match the intended rule:
-  // only activity published after this person was added is retained.
+  // Reddit's public user overview contains BOTH posts and comments.
+  // We use it for:
+  //   1) the person's true latest public Reddit activity
+  //   2) comments/posts published after watching started
+  // If Reddit overview temporarily fails, post monitoring still continues
+  // through Zernio rather than failing the entire Watchlist sync.
+  const overviewResult = await fetchRedditUserOverview(
+    redditUsername,
+  );
+
+  if (overviewResult.status === "error") {
+    logger.warn("Could not fetch Reddit user overview for Watchlist", {
+      userId,
+      organisationId: watchlistContext.organisationId,
+      workspaceId: watchlistContext.workspaceId,
+      watchlistId,
+      redditUsername,
+      error: overviewResult.error,
+    });
+  }
+
+  const zernioPosts = searchResult.posts
+    .map((post) => ({
+      ...post,
+      type: "post",
+      source: "zernio_reddit_search",
+    }))
+    .filter(Boolean);
+
+  const combinedByIdentity = new Map();
+
+  for (const activity of [
+    ...zernioPosts,
+    ...overviewResult.activities,
+  ]) {
+    const identity = getActivityIdentity(activity);
+    if (!identity) continue;
+
+    const existing = combinedByIdentity.get(identity);
+
+    if (
+      !existing ||
+      getActivityCreatedAtMs(activity) >
+        getActivityCreatedAtMs(existing)
+    ) {
+      combinedByIdentity.set(identity, activity);
+    }
+  }
+
+  const combinedActivities = Array.from(
+    combinedByIdentity.values(),
+  ).sort(
+    (first, second) =>
+      getActivityCreatedAtMs(second) -
+      getActivityCreatedAtMs(first),
+  );
+
+  const latestPublicActivity =
+    overviewResult.latestActivity ||
+    newestRedditActivity(zernioPosts);
+
+  // The activity subcollection stays "since watching started".
+  // Historical public activity is NOT inserted there; it only powers
+  // Last active / Latest activity on the parent Watchlist document.
   const removedHistoricalActivities =
     await removeActivitiesOutsideWatchWindow(
       watchlistRef,
       watchingSinceMs,
     );
 
-  const eligiblePosts = posts.filter((post) => {
-    const createdAtMs = getPostCreatedAtMs(post);
-    return Boolean(createdAtMs) && createdAtMs >= watchingSinceMs;
-  });
+  const eligibleActivities = combinedActivities.filter(
+    (activity) => {
+      const createdAtMs = getActivityCreatedAtMs(activity);
+      return Boolean(createdAtMs) &&
+        createdAtMs >= watchingSinceMs;
+    },
+  );
 
   let newPosts = 0;
+  let newComments = 0;
 
-  for (const post of eligiblePosts) {
+  for (const activity of eligibleActivities) {
     const created = await createActivityIfMissing({
       watchlistRef,
-      post,
+      activity,
       redditUsername,
       watchingSinceMs,
     });
 
-    if (created) newPosts += 1;
+    if (!created) continue;
+
+    if (
+      readString(activity.type).toLowerCase() === "comment"
+    ) {
+      newComments += 1;
+    } else {
+      newPosts += 1;
+    }
   }
 
   let analysis = {
@@ -1493,7 +2094,7 @@ async function syncWatchlistDocument(watchlistSnapshot) {
 
   try {
     analysis = await analyzePendingWatchlistActivities({
-      userId,
+      watchlistContext,
       watchlistRef,
       watchlistData,
       watchingSinceMs,
@@ -1506,6 +2107,8 @@ async function syncWatchlistDocument(watchlistSnapshot) {
 
     logger.error("Watchlist relevance analysis failed", {
       userId,
+      organisationId: watchlistContext.organisationId,
+      workspaceId: watchlistContext.workspaceId,
       watchlistId,
       redditUsername,
       error: message,
@@ -1527,8 +2130,19 @@ async function syncWatchlistDocument(watchlistSnapshot) {
   // Recalculate after AI writes isRelevant/relevanceScore so the parent
   // Watchlist document and both frontend pages receive the new match count.
   const summary = await updateWatchlistSummary(watchlistRef, {
-    fetchedPosts: eligiblePosts.length,
-    zernioFetchedPosts: posts.length,
+    fetchedPosts: eligibleActivities.filter(
+      (activity) =>
+        readString(activity.type).toLowerCase() !== "comment",
+    ).length,
+    fetchedComments: eligibleActivities.filter(
+      (activity) =>
+        readString(activity.type).toLowerCase() === "comment",
+    ).length,
+    zernioFetchedPosts: zernioPosts.length,
+    overviewFetchedActivities: overviewResult.activities.length,
+    overviewStatus: overviewResult.status,
+    overviewError: overviewResult.error,
+    latestPublicActivity,
     accountId: searchResult.accountId,
     query: searchResult.query,
     attempts: searchResult.attempts,
@@ -1536,15 +2150,29 @@ async function syncWatchlistDocument(watchlistSnapshot) {
 
   return {
     userId,
+    organisationId: watchlistContext.organisationId,
+    workspaceId: watchlistContext.workspaceId,
+    storage: watchlistContext.storage,
     watchlistId,
     redditUsername,
     accountId: searchResult.accountId,
     accountIdsChecked: accountIds,
     query: searchResult.query,
     watchingSinceMs,
-    fetchedPosts: eligiblePosts.length,
-    zernioFetchedPosts: posts.length,
+    fetchedPosts: eligibleActivities.filter(
+      (activity) =>
+        readString(activity.type).toLowerCase() !== "comment",
+    ).length,
+    fetchedComments: eligibleActivities.filter(
+      (activity) =>
+        readString(activity.type).toLowerCase() === "comment",
+    ).length,
+    zernioFetchedPosts: zernioPosts.length,
+    overviewFetchedActivities: overviewResult.activities.length,
+    overviewStatus: overviewResult.status,
+    overviewError: overviewResult.error,
     newPosts,
+    newComments,
     removedHistoricalActivities,
     attempts: searchResult.attempts,
     analysis,
@@ -1591,6 +2219,7 @@ const monitorRelationshipWatchlistsHourly = onSchedule(
     let succeeded = 0;
     let failed = 0;
     let newPosts = 0;
+    let newComments = 0;
 
     await runInBatches(
       activeWatchlists,
@@ -1600,6 +2229,7 @@ const monitorRelationshipWatchlistsHourly = onSchedule(
 
           succeeded += 1;
           newPosts += result.newPosts;
+          newComments += result.newComments || 0;
 
           logger.info("Relationship watchlist synchronized", result);
         } catch (error) {
@@ -1632,6 +2262,160 @@ const monitorRelationshipWatchlistsHourly = onSchedule(
     });
   },
 );
+
+async function findWatchlistForAuthenticatedUser({
+  userId,
+  watchlistId,
+  organisationId,
+  workspaceId,
+}) {
+  if (organisationId && workspaceId) {
+    const allowed = await userCanAccessOrganisationWorkspace(
+      userId,
+      organisationId,
+      workspaceId,
+    );
+
+    if (!allowed) {
+      const error = new Error(
+        "You do not have access to this Bantico workspace.",
+      );
+      error.statusCode = 403;
+      throw error;
+    }
+
+    const ref = db.doc(
+      `Organisation/${organisationId}/WorkSpace/${workspaceId}/${WATCHLIST_COLLECTION}/${watchlistId}`,
+    );
+    const snapshot = await ref.get();
+
+    if (snapshot.exists) return snapshot;
+  }
+
+  // New canonical Organisation records store savedByUid. This lets the
+  // existing frontend continue sending only watchlistId while it migrates.
+  try {
+    const candidates = await db
+      .collectionGroup(WATCHLIST_COLLECTION)
+      .where("savedByUid", "==", userId)
+      .limit(250)
+      .get();
+
+    const matching = candidates.docs.find(
+      (document) =>
+        document.id === watchlistId &&
+        getWatchlistPathContext(document, document.data() || {}).storage ===
+          "organisation",
+    );
+
+    if (matching) {
+      const context = getWatchlistPathContext(
+        matching,
+        matching.data() || {},
+      );
+
+      const allowed = await userCanAccessOrganisationWorkspace(
+        userId,
+        context.organisationId,
+        context.workspaceId,
+      );
+
+      if (allowed) return matching;
+    }
+  } catch (error) {
+    logger.warn("Could not search Organisation watchlists by savedByUid", {
+      userId,
+      watchlistId,
+      error: error instanceof Error ? error.message : error,
+    });
+  }
+
+  // A workspace member may refresh a Watchlist that another team member
+  // originally created. Resolve the caller's Organisation memberships and
+  // try the same Watchlist id inside those workspaces.
+  try {
+    const peopleSnapshot = await db
+      .collectionGroup("People")
+      .where("uid", "==", userId)
+      .limit(50)
+      .get();
+
+    for (const personDocument of peopleSnapshot.docs) {
+      const personData = personDocument.data() || {};
+      const status = readString(personData.status).toLowerCase();
+
+      if (
+        status === "disabled" ||
+        status === "inactive" ||
+        status === "removed"
+      ) {
+        continue;
+      }
+
+      const organisationIdFromPerson =
+        readString(personData.organisationId) ||
+        readString(personData.organizationId);
+      const workspaceIdFromPerson =
+        readString(personData.workspaceId) ||
+        readString(personData.workSpaceId);
+
+      if (!organisationIdFromPerson || !workspaceIdFromPerson) continue;
+
+      const candidateRef = db.doc(
+        `Organisation/${organisationIdFromPerson}/WorkSpace/${workspaceIdFromPerson}/${WATCHLIST_COLLECTION}/${watchlistId}`,
+      );
+      const candidateSnapshot = await candidateRef.get();
+
+      if (candidateSnapshot.exists) return candidateSnapshot;
+    }
+  } catch (error) {
+    logger.warn("Could not resolve Watchlist through workspace membership", {
+      userId,
+      watchlistId,
+      error: error instanceof Error ? error.message : error,
+    });
+  }
+
+  // Organisation owners do not always need a separate People membership
+  // document. Check owned Organisations as a final canonical lookup.
+  try {
+    const ownedOrganisations = await db
+      .collection("Organisation")
+      .where("ownerUid", "==", userId)
+      .limit(20)
+      .get();
+
+    for (const organisationDocument of ownedOrganisations.docs) {
+      const workspaces = await organisationDocument.ref
+        .collection("WorkSpace")
+        .limit(50)
+        .get();
+
+      for (const workspaceDocument of workspaces.docs) {
+        const candidateSnapshot = await workspaceDocument.ref
+          .collection(WATCHLIST_COLLECTION)
+          .doc(watchlistId)
+          .get();
+
+        if (candidateSnapshot.exists) return candidateSnapshot;
+      }
+    }
+  } catch (error) {
+    logger.warn("Could not resolve Watchlist through Organisation ownership", {
+      userId,
+      watchlistId,
+      error: error instanceof Error ? error.message : error,
+    });
+  }
+
+  // Transitional fallback for Watchlists that still live under users/{uid}.
+  const legacyRef = db.doc(
+    `users/${userId}/${WATCHLIST_COLLECTION}/${watchlistId}`,
+  );
+  const legacySnapshot = await legacyRef.get();
+
+  return legacySnapshot.exists ? legacySnapshot : null;
+}
 
 const refreshRelationshipWatchlistUser = onRequest(
   {
@@ -1678,21 +2462,46 @@ const refreshRelationshipWatchlistUser = onRequest(
     const watchlistId = readString(
       data.watchlistId || data.relationshipWatchlistUserId,
     );
+    const organisationId = readString(
+      data.organisationId || data.organizationId,
+    );
+    const workspaceId = readString(
+      data.workspaceId || data.workSpaceId,
+    );
 
     if (!watchlistId) {
       response.status(400).json({ error: "watchlistId is required." });
       return;
     }
 
-    const watchlistRef = db.doc(
-      `users/${userId}/${WATCHLIST_COLLECTION}/${watchlistId}`,
-    );
-    const watchlistSnapshot = await watchlistRef.get();
+    let watchlistSnapshot = null;
 
-    if (!watchlistSnapshot.exists) {
-      response.status(404).json({ error: "Watchlist user not found." });
+    try {
+      watchlistSnapshot = await findWatchlistForAuthenticatedUser({
+        userId,
+        watchlistId,
+        organisationId,
+        workspaceId,
+      });
+    } catch (error) {
+      response.status(error?.statusCode || 500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "The Watchlist could not be resolved.",
+      });
       return;
     }
+
+    if (!watchlistSnapshot?.exists) {
+      response.status(404).json({
+        error:
+          "Watchlist user not found in the current Organisation workspace.",
+      });
+      return;
+    }
+
+    const watchlistRef = watchlistSnapshot.ref;
 
     try {
       const result = await syncWatchlistDocument(watchlistSnapshot);

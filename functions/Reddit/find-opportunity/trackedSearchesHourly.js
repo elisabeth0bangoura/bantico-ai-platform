@@ -1275,9 +1275,88 @@ async function collectRecentComments({
   return [...commentMap.values()];
 }
 
+function getWorkspaceContextFromTrackedSearchRef(
+  trackedSearchRef,
+) {
+  const workspaceRef =
+    trackedSearchRef.parent?.parent || null;
+
+  const organisationRef =
+    workspaceRef?.parent?.parent || null;
+
+  if (
+    !workspaceRef ||
+    workspaceRef.parent?.id !== "WorkSpace" ||
+    !organisationRef ||
+    organisationRef.parent?.id !== "Organisation"
+  ) {
+    return null;
+  }
+
+  return {
+    workspaceRef,
+    organisationRef,
+    organisationId: organisationRef.id,
+    workspaceId: workspaceRef.id,
+  };
+}
+
+async function getWorkspaceRedditIntegration(
+  workspaceRef,
+) {
+  const integrationRef = workspaceRef
+    .collection("Integrations")
+    .doc("reddit");
+
+  const integrationSnapshot =
+    await integrationRef.get();
+
+  if (!integrationSnapshot.exists) {
+    throw new Error(
+      `Reddit integration not found at ${integrationRef.path}.`,
+    );
+  }
+
+  const integrationData =
+    integrationSnapshot.data() || {};
+
+  const accountId =
+    readString(integrationData.zernioAccountId) ||
+    readString(integrationData.accountId);
+
+  if (!accountId) {
+    throw new Error(
+      `Reddit integration at ${integrationRef.path} is missing zernioAccountId/accountId.`,
+    );
+  }
+
+  const connectionStatus =
+    readString(integrationData.connectionStatus)
+      .toLowerCase();
+
+  if (
+    integrationData.connected === false ||
+    connectionStatus === "disconnected"
+  ) {
+    throw new Error(
+      `Reddit integration at ${integrationRef.path} is not connected.`,
+    );
+  }
+
+  return {
+    ...integrationData,
+    accountId,
+    zernioAccountId: accountId,
+    connectedByUid:
+      readString(integrationData.connectedByUid) ||
+      readString(integrationData.oauthStartedByUid),
+  };
+}
+
 async function hydrateTrackedSearch(
-  uid,
+  workspaceRef,
   trackedSearchSnapshot,
+  redditIntegration,
 ) {
   const trackedSearchData =
     trackedSearchSnapshot.data() || {};
@@ -1287,41 +1366,48 @@ async function hydrateTrackedSearch(
     readString(trackedSearchData.redditSearchId) ||
     readString(trackedSearchData.searchId);
 
-  if (!sourceSearchId) {
-    return trackedSearchData;
+  let sourceSearchData = {};
+
+  if (sourceSearchId) {
+    const sourceSearchSnapshot = await workspaceRef
+      .collection("redditSearches")
+      .doc(sourceSearchId)
+      .get();
+
+    if (sourceSearchSnapshot.exists) {
+      sourceSearchData =
+        sourceSearchSnapshot.data() || {};
+    }
   }
 
-  const sourceSearchSnapshot = await db
-    .collection("users")
-    .doc(uid)
-    .collection("redditSearches")
-    .doc(sourceSearchId)
-    .get();
-
-  if (!sourceSearchSnapshot.exists) {
-    return trackedSearchData;
-  }
+  const accountId =
+    readString(redditIntegration?.zernioAccountId) ||
+    readString(redditIntegration?.accountId);
 
   return {
-    ...(sourceSearchSnapshot.data() || {}),
+    ...sourceSearchData,
     ...trackedSearchData,
+
+    // The canonical Reddit/Zernio account always comes from:
+    // Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
+    accountId,
+    redditAccountId: accountId,
+    zernioAccountId: accountId,
+
+    redditUsername:
+      readString(redditIntegration?.redditUsername) ||
+      readString(redditIntegration?.username) ||
+      readString(trackedSearchData.redditUsername),
+
+    zernioProfileId:
+      readString(redditIntegration?.zernioProfileId) ||
+      readString(redditIntegration?.profileId) ||
+      readString(trackedSearchData.zernioProfileId),
+
+    connectedByUid:
+      readString(redditIntegration?.connectedByUid) ||
+      readString(trackedSearchData.connectedByUid),
   };
-}
-
-function getUserIdFromTrackedSearchRef(
-  trackedSearchRef,
-) {
-  const userRef =
-    trackedSearchRef.parent.parent;
-
-  if (
-    !userRef ||
-    userRef.parent?.id !== "users"
-  ) {
-    return "";
-  }
-
-  return userRef.id;
 }
 
 function isRunnableTrackedSearch(data) {
@@ -1651,13 +1737,17 @@ async function getNewRankedPosts({
 }
 
 async function saveNewTrackedSearchResults({
-  uid,
   trackedSearchSnapshot,
   trackedSearchData,
   searchRun,
 }) {
   const trackedSearchRef =
     trackedSearchSnapshot.ref;
+
+  const workspaceContext =
+    getWorkspaceContextFromTrackedSearchRef(
+      trackedSearchRef,
+    );
 
   const searchItems = [
     ...searchRun.posts,
@@ -1837,6 +1927,12 @@ async function saveNewTrackedSearchResults({
 
   const trackedSearchUpdate = {
     accountId: searchRun.accountId,
+    redditAccountId: searchRun.accountId,
+    zernioAccountId: searchRun.accountId,
+    organisationId:
+      workspaceContext?.organisationId || null,
+    workspaceId:
+      workspaceContext?.workspaceId || null,
     query: searchRun.query,
     generatedQueries:
       searchRun.generatedQueries,
@@ -1939,13 +2035,14 @@ async function runTrackedSearch({
   const trackedSearchRef =
     trackedSearchSnapshot.ref;
 
-  const uid = getUserIdFromTrackedSearchRef(
-    trackedSearchRef,
-  );
+  const workspaceContext =
+    getWorkspaceContextFromTrackedSearchRef(
+      trackedSearchRef,
+    );
 
-  if (!uid) {
+  if (!workspaceContext) {
     logger.warn(
-      "Skipping tracked search outside users/{uid}/trackedSearches",
+      "Skipping tracked search outside Organisation/{organisationId}/WorkSpace/{workspaceId}/trackedSearches",
       {
         path: trackedSearchRef.path,
       },
@@ -1953,9 +2050,15 @@ async function runTrackedSearch({
 
     return {
       skipped: true,
-      reason: "invalid_path",
+      reason: "invalid_workspace_path",
     };
   }
+
+  const {
+    workspaceRef,
+    organisationId,
+    workspaceId,
+  } = workspaceContext;
 
   const leaseAcquired = await acquireRunLease(
     trackedSearchRef,
@@ -1968,8 +2071,11 @@ async function runTrackedSearch({
     };
   }
 
+  let connectedByUid = "";
+
   try {
-    const freshSnapshot = await trackedSearchRef.get();
+    const freshSnapshot =
+      await trackedSearchRef.get();
 
     if (!freshSnapshot.exists) {
       return {
@@ -1978,10 +2084,21 @@ async function runTrackedSearch({
       };
     }
 
+    const redditIntegration =
+      await getWorkspaceRedditIntegration(
+        workspaceRef,
+      );
+
+    connectedByUid =
+      readString(
+        redditIntegration.connectedByUid,
+      );
+
     const trackedSearchData =
       await hydrateTrackedSearch(
-        uid,
+        workspaceRef,
         freshSnapshot,
+        redditIntegration,
       );
 
     const searchRun = await getNewRankedPosts({
@@ -1992,7 +2109,6 @@ async function runTrackedSearch({
 
     const saveResult =
       await saveNewTrackedSearchResults({
-        uid,
         trackedSearchSnapshot: freshSnapshot,
         trackedSearchData,
         searchRun,
@@ -2001,7 +2117,12 @@ async function runTrackedSearch({
     logger.info(
       "Hourly tracked Reddit search completed",
       {
-        uid,
+        organisationId,
+        workspaceId,
+        connectedByUid:
+          connectedByUid || null,
+        zernioAccountId:
+          searchRun.accountId,
         trackedSearchId:
           freshSnapshot.id,
         query: searchRun.query,
@@ -2026,7 +2147,10 @@ async function runTrackedSearch({
     logger.error(
       "Hourly tracked Reddit search failed",
       {
-        uid,
+        organisationId,
+        workspaceId,
+        connectedByUid:
+          connectedByUid || null,
         trackedSearchId:
           trackedSearchSnapshot.id,
         path: trackedSearchRef.path,

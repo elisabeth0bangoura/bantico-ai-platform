@@ -3,10 +3,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -54,6 +55,10 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type Stage =
   | "New"
@@ -253,6 +258,279 @@ type RelationshipList = {
   id: string;
   name: string;
 };
+
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanStoredWorkspaceId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWatchlistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block the Watchlist page.
+  }
+}
+
+function readStoredWatchlistWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage
+        .getItem(ORGANISATION_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("banticoOrganisationId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("organisationId")
+        ?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage
+        .getItem(WORKSPACE_ID_KEY)
+        ?.trim() ||
+      window.localStorage
+        .getItem("bantico:selectedWorkspaceId")
+        ?.trim() ||
+      window.localStorage
+        .getItem("workspaceId")
+        ?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanStoredWorkspaceId(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanStoredWorkspaceId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveWatchlistWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const ids = { organisationId, workspaceId };
+      persistWatchlistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const stored = readStoredWatchlistWorkspaceIds();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) return stored;
+  }
+
+  const organisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? (
+          window.localStorage.getItem(
+            "bantico:selectedWorkspaceId",
+          ) ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        ).trim()
+      : "";
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanStoredWorkspaceId(
+        organisationData.currentWorkspaceId,
+      );
+
+    for (const workspaceId of Array.from(
+      new Set(
+        [
+          selectedWorkspaceHint,
+          currentWorkspaceId,
+        ].filter(Boolean),
+      ),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWatchlistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWatchlistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people = await getDocs(
+    query(
+      collectionGroup(db, "People"),
+      where("uid", "==", uid),
+      limit(10),
+    ),
+  );
+
+  for (const personDocument of people.docs) {
+    const data =
+      personDocument.data() as Record<string, unknown>;
+    const status =
+      cleanStoredWorkspaceId(data.status).toLowerCase();
+
+    if (status === "disabled" || status === "inactive") {
+      continue;
+    }
+
+    const organisationId =
+      cleanStoredWorkspaceId(data.organisationId) ||
+      cleanStoredWorkspaceId(data.organizationId);
+
+    const workspaceId =
+      cleanStoredWorkspaceId(data.workspaceId) ||
+      cleanStoredWorkspaceId(data.workSpaceId);
+
+    if (!organisationId || !workspaceId) continue;
+
+    const ids = { organisationId, workspaceId };
+    persistWatchlistWorkspaceIds(ids);
+    return ids;
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function getWatchlistWorkspaceRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
 
 const STAGES: Stage[] = [
   "New",
@@ -1150,6 +1428,7 @@ function getWatchlistRefreshUrl() {
 
 async function refreshWatchlistFromBackend(
   watchlistId: string,
+  workspaceContext: BanticoWorkspaceContext,
 ): Promise<WatchlistBackendSyncResult> {
   const currentUser = auth.currentUser;
 
@@ -1170,7 +1449,13 @@ async function refreshWatchlistFromBackend(
       Authorization: `Bearer ${idToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ data: { watchlistId } }),
+    body: JSON.stringify({
+      data: {
+        watchlistId,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      },
+    }),
   });
   const rawBody = await response.text();
 
@@ -1360,13 +1645,11 @@ function mapOpportunityResultDocument(
 }
 
 async function resolveTrackedSearchDocumentIds(
-  userId: string,
+  workspaceContext: BanticoWorkspaceContext,
   trackedSearchId: string,
 ) {
   const trackedSearchesRef = collection(
-    db,
-    "users",
-    userId,
+    getWatchlistWorkspaceRef(workspaceContext),
     "trackedSearches",
   );
 
@@ -1400,7 +1683,7 @@ async function resolveTrackedSearchDocumentIds(
 }
 
 async function findOpportunityResult(
-  userId: string,
+  workspaceContext: BanticoWorkspaceContext,
   trackedSearchId: string,
   personKey: string,
 ) {
@@ -1409,15 +1692,13 @@ async function findOpportunityResult(
     ? `reddit:${username.toLowerCase()}`
     : decodeRouteValue(personKey).toLowerCase();
   const trackedSearchDocumentIds = await resolveTrackedSearchDocumentIds(
-    userId,
+    workspaceContext,
     trackedSearchId,
   );
 
   for (const searchDocumentId of trackedSearchDocumentIds) {
     const resultsRef = collection(
-      db,
-      "users",
-      userId,
+      getWatchlistWorkspaceRef(workspaceContext),
       "trackedSearches",
       searchDocumentId,
       "results",
@@ -1835,7 +2116,8 @@ function mapTimelineMessage(
     toMillis(data.sentAt) ||
     toMillis(data.timestamp) ||
     toMillis(data.messageCreatedAt) ||
-    toMillis(data.zernioCreatedAt);
+    toMillis(data.sourceCreatedAt) ||
+    toMillis(data.providerCreatedAt);
 
   return {
     id: snapshot.id,
@@ -2295,6 +2577,8 @@ export default function PersonDetailPage() {
     getCanonicalRelationshipDocumentId(personId);
 
   const [userId, setUserId] = useState<string | null>(null);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
   const [relationship, setRelationship] = useState<RelationshipRecord>(
     EMPTY_RELATIONSHIP,
   );
@@ -2385,14 +2669,41 @@ export default function PersonDetailPage() {
   useEffect(() => {
     return onAuthStateChanged(auth, (user) => {
       setUserId(user?.uid || null);
+
+      if (!user) {
+        setWorkspaceContext(null);
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+
+      void resolveWatchlistWorkspaceContext(user)
+        .then((context) => {
+          setWorkspaceContext(context);
+          setLoadError(null);
+        })
+        .catch((error) => {
+          console.error(
+            "Watchlist organisation/workspace could not be resolved",
+            error,
+          );
+          setWorkspaceContext(null);
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico organisation/workspace could not be found.",
+          );
+          setLoading(false);
+        });
     });
   }, []);
 
   useEffect(() => {
-    if (!userId || !personId) return;
+    if (!userId || !personId || !workspaceContext) return;
 
-    const resolvedUserId = userId;
     const resolvedRouteId = decodeRouteValue(personId);
+    const workspaceRef = getWatchlistWorkspaceRef(workspaceContext);
     let cancelled = false;
     let unsubscribeWatchlist: Unsubscribe = () => {};
     let unsubscribeActivities: Unsubscribe = () => {};
@@ -2411,10 +2722,7 @@ export default function PersonDetailPage() {
       for (const candidate of directCandidates) {
         const snapshot = await getDoc(
           doc(
-            db,
-            "users",
-            resolvedUserId,
-            "relationshipWatchlist",
+            collection(workspaceRef, "relationshipWatchlist"),
             candidate,
           ),
         );
@@ -2424,9 +2732,7 @@ export default function PersonDetailPage() {
 
       const username = getRedditUsernameFromPersonId(resolvedRouteId);
       const watchlistsReference = collection(
-        db,
-        "users",
-        resolvedUserId,
+        workspaceRef,
         "relationshipWatchlist",
       );
       const usernameCandidates = Array.from(
@@ -2466,9 +2772,7 @@ export default function PersonDetailPage() {
       username: string,
     ) {
       const relationshipsReference = collection(
-        db,
-        "users",
-        resolvedUserId,
+        workspaceRef,
         "relationships",
       );
       const relationshipId =
@@ -2533,10 +2837,7 @@ export default function PersonDetailPage() {
 
         const watchlistId = initialSnapshot.id;
         const watchlistRef = doc(
-          db,
-          "users",
-          resolvedUserId,
-          "relationshipWatchlist",
+          collection(workspaceRef, "relationshipWatchlist"),
           watchlistId,
         );
         const initialWatchlistData = initialSnapshot.data();
@@ -2558,9 +2859,7 @@ export default function PersonDetailPage() {
             ),
             getDocs(
               collection(
-                db,
-                "users",
-                resolvedUserId,
+                workspaceRef,
                 "relationshipLists",
               ),
             ),
@@ -2814,7 +3113,7 @@ export default function PersonDetailPage() {
       unsubscribeWatchlist();
       unsubscribeActivities();
     };
-  }, [personId, userId]);
+  }, [personId, userId, workspaceContext]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2948,10 +3247,10 @@ export default function PersonDetailPage() {
     const relevantCount = resolvedRelevantMatchCount;
 
     if (watchlistActivities.length === 0) {
-      return `${name} is being monitored through Zernio. No Reddit activity has been captured yet.`;
+      return `${name} is being monitored by Bantico. No Reddit activity has been captured yet.`;
     }
 
-    return `${name} is being monitored through Zernio. Bantico has captured ${postCount} ${postCount === 1 ? "post" : "posts"} and ${commentCount} ${commentCount === 1 ? "comment" : "comments"} since monitoring began${relevantCount ? `, including ${relevantCount} relevant ${relevantCount === 1 ? "match" : "matches"}` : ""}.`;
+    return `${name} is being monitored by Bantico. We have captured ${postCount} ${postCount === 1 ? "post" : "posts"} and ${commentCount} ${commentCount === 1 ? "comment" : "comments"} since monitoring began${relevantCount ? `, including ${relevantCount} relevant ${relevantCount === 1 ? "match" : "matches"}` : ""}.`;
   }, [
     commentActivities.length,
     postActivities.length,
@@ -3214,18 +3513,19 @@ export default function PersonDetailPage() {
   }
 
   async function refreshWatchlist() {
-    if (!relationshipDocumentId) return;
+    if (!relationshipDocumentId || !workspaceContext) return;
 
     setRefreshingWatchlist(true);
 
     try {
       const result = await refreshWatchlistFromBackend(
         relationshipDocumentId,
+        workspaceContext,
       );
       showAnalysisNotice(
         result.fetchedPosts > 0
-          ? `Watchlist refreshed. Zernio returned ${result.fetchedPosts} Reddit ${result.fetchedPosts === 1 ? "post" : "posts"}.`
-          : "Watchlist refreshed. Zernio returned no Reddit posts.",
+          ? `Watchlist refreshed. Found ${result.fetchedPosts} Reddit ${result.fetchedPosts === 1 ? "post" : "posts"}.`
+          : "Watchlist refreshed. No new Reddit posts found.",
       );
     } catch (error) {
       showAnalysisNotice(
@@ -3484,6 +3784,26 @@ export default function PersonDetailPage() {
 
       const postedAt = Date.now();
 
+      if (userId) {
+        identifyMixpanelUser(userId);
+        trackMixpanel("Comment Sent", {
+          userId,
+          source: "watchlist_detail",
+          platform: "reddit",
+          watchlistId: relationshipDocumentId,
+          relationshipId:
+            relationship.relationshipId || relationshipDocumentId,
+          redditUsername: relationship.redditUsername,
+          trackedSearchId: resolvedTrackedSearchId,
+          opportunityId: opportunityResultId,
+          postingId: response.postingId,
+          commentId:
+            response.commentId ||
+            response.response.commentId ||
+            "",
+        });
+      }
+
       setReplyPosted(true);
       setPostedCommentId(
         response.commentId ||
@@ -3554,13 +3874,11 @@ export default function PersonDetailPage() {
   }
 
   async function ensureRelationshipDocument() {
-    if (!userId || !relationshipDocumentId) return null;
+    if (!userId || !relationshipDocumentId || !workspaceContext) return null;
 
+    const workspaceRef = getWatchlistWorkspaceRef(workspaceContext);
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationshipWatchlist",
+      collection(workspaceRef, "relationshipWatchlist"),
       relationshipDocumentId,
     );
 
@@ -3574,6 +3892,9 @@ export default function PersonDetailPage() {
         profileUrl: relationship.profileUrl,
         platform: "reddit",
         source: relationship.source.toLowerCase(),
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        savedByUid: userId,
         createdAt: relationship.createdAtMs
           ? new Date(relationship.createdAtMs)
           : serverTimestamp(),
@@ -3609,6 +3930,7 @@ export default function PersonDetailPage() {
   }
 
   async function saveStage(stage: Stage) {
+    const previousStage = relationship.stage;
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
 
@@ -3618,27 +3940,38 @@ export default function PersonDetailPage() {
       { merge: true },
     );
 
+    if (userId && stage !== previousStage) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Relationship Stage Changed", {
+        userId,
+        source: "watchlist_detail",
+        platform: "reddit",
+        watchlistId: relationshipDocumentId,
+        relationshipId:
+          relationship.relationshipId || relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+        previousStage,
+        stage,
+      });
+    }
+
     setRelationship((current) => ({ ...current, stage }));
   }
 
   async function toggleList(list: RelationshipList) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !relationshipDocumentId || !workspaceContext) return;
 
+    const workspaceRef = getWatchlistWorkspaceRef(workspaceContext);
     const wasSelected = selectedListIds.includes(list.id);
     const nextListIds = wasSelected
       ? selectedListIds.filter((listId) => listId !== list.id)
       : [...selectedListIds, list.id];
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationshipWatchlist",
+      collection(workspaceRef, "relationshipWatchlist"),
       relationshipDocumentId,
     );
     const memberRef = doc(
-      db,
-      "users",
-      userId,
+      workspaceRef,
       "relationshipLists",
       list.id,
       "members",
@@ -3675,6 +4008,22 @@ export default function PersonDetailPage() {
     }
 
     await batch.commit();
+
+    if (userId && !wasSelected) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Relationship Added To List", {
+        userId,
+        source: "watchlist_detail",
+        platform: "reddit",
+        watchlistId: relationshipDocumentId,
+        relationshipId:
+          relationship.relationshipId || relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+        listId: list.id,
+        listName: list.name,
+      });
+    }
+
     setSelectedListIds(nextListIds);
     setRelationship((current) => ({ ...current, listIds: nextListIds }));
   }
@@ -3698,6 +4047,21 @@ export default function PersonDetailPage() {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (userId) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Task Created", {
+        userId,
+        source: "suggested_next_step",
+        platform: "reddit",
+        taskId: taskRef.id,
+        taskTitle: title,
+        watchlistId: relationshipDocumentId,
+        relationshipId:
+          relationship.relationshipId || relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+      });
+    }
 
     setTasks((current) => [
       {
@@ -3726,6 +4090,21 @@ export default function PersonDetailPage() {
       updatedAt: serverTimestamp(),
     });
 
+    if (userId) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Task Created", {
+        userId,
+        source: "manual",
+        platform: "reddit",
+        taskId: taskRef.id,
+        taskTitle: title,
+        watchlistId: relationshipDocumentId,
+        relationshipId:
+          relationship.relationshipId || relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+      });
+    }
+
     setTasks((current) => [
       {
         id: taskRef.id,
@@ -3739,12 +4118,11 @@ export default function PersonDetailPage() {
   }
 
   async function toggleTask(task: RelationshipTask) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !relationshipDocumentId || !workspaceContext) return;
 
+    const workspaceRef = getWatchlistWorkspaceRef(workspaceContext);
     const taskRef = doc(
-      db,
-      "users",
-      userId,
+      workspaceRef,
       "relationshipWatchlist",
       relationshipDocumentId,
       "tasks",
@@ -3757,6 +4135,21 @@ export default function PersonDetailPage() {
       status: completed ? "completed" : "open",
       updatedAt: serverTimestamp(),
     });
+
+    if (userId && completed) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Task Completed", {
+        userId,
+        source: "watchlist_detail",
+        platform: "reddit",
+        taskId: task.id,
+        taskTitle: task.title,
+        watchlistId: relationshipDocumentId,
+        relationshipId:
+          relationship.relationshipId || relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+      });
+    }
 
     setTasks((current) =>
       current.map((item) =>
@@ -3786,13 +4179,13 @@ export default function PersonDetailPage() {
   }
 
   async function deleteNote(noteId: string) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !relationshipDocumentId || !workspaceContext) return;
+
+    const workspaceRef = getWatchlistWorkspaceRef(workspaceContext);
 
     await deleteDoc(
       doc(
-        db,
-        "users",
-        userId,
+        workspaceRef,
         "relationshipWatchlist",
         relationshipDocumentId,
         "notes",

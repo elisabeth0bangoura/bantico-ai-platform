@@ -599,8 +599,70 @@ function resolveAccountId({
   );
 }
 
+async function resolveRedditChatAccountId({
+  uid,
+  redditUsername,
+}) {
+  const normalizedUsername = readString(redditUsername)
+    .replace(/^u\//i, "")
+    .trim();
+
+  if (!normalizedUsername) {
+    return "";
+  }
+
+  const chatsRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("redditChats");
+
+  const lookups = [
+    ["redditUsername", normalizedUsername],
+    ["participantUsername", normalizedUsername],
+    ["participantName", normalizedUsername],
+  ];
+
+  for (const [field, value] of lookups) {
+    const snapshot = await chatsRef
+      .where(field, "==", value)
+      .limit(1)
+      .get();
+
+    if (snapshot.empty) {
+      continue;
+    }
+
+    const chat = snapshot.docs[0].data() || {};
+    const accountId =
+      readString(chat.accountId) ||
+      readString(chat.zernioAccountId) ||
+      readString(chat.socialAccountId);
+
+    if (accountId) {
+      return accountId;
+    }
+  }
+
+  return "";
+}
+
+function extractRedditPostIdFromUrl(value) {
+  const raw = readString(value);
+
+  if (!raw) {
+    return "";
+  }
+
+  const match = raw.match(
+    /\/comments\/([a-z0-9]+)(?:\/|$|[?#])/i,
+  );
+
+  return match?.[1] || "";
+}
+
 function resolvePostId({
   requestPostId,
+  requestPostUrl,
   result,
 }) {
   return (
@@ -610,6 +672,10 @@ function resolvePostId({
     readString(result.redditPostId) ||
     readString(result.postId) ||
     readString(result.parentPostId) ||
+    extractRedditPostIdFromUrl(requestPostUrl) ||
+    extractRedditPostIdFromUrl(result.latestEvidenceUrl) ||
+    extractRedditPostIdFromUrl(result.permalink) ||
+    extractRedditPostIdFromUrl(result.url) ||
     readString(result.id)
   );
 }
@@ -837,6 +903,13 @@ const postRedditOpportunityComment = onCall(
         500,
       );
 
+    const requestPostUrl =
+      getOptionalString(
+        data.postUrl,
+        "postUrl",
+        2000,
+      );
+
     const requestCommentId =
       getOptionalString(
         data.commentId,
@@ -893,12 +966,19 @@ const postRedditOpportunityComment = onCall(
     const pipelineName =
       resolveTrackedSearchName(trackedSearch);
 
-    const accountId =
+    let accountId =
       resolveAccountId({
         requestAccountId,
         result,
         trackedSearch,
       });
+
+    if (!accountId) {
+      accountId = await resolveRedditChatAccountId({
+        uid,
+        redditUsername: normalizedRedditUsername,
+      });
+    }
 
     if (!accountId) {
       throw new HttpsError(
@@ -910,6 +990,7 @@ const postRedditOpportunityComment = onCall(
     const postId =
       resolvePostId({
         requestPostId,
+        requestPostUrl,
         result,
       });
 

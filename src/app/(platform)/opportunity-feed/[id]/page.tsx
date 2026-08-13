@@ -3,10 +3,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -51,6 +52,10 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type Stage =
   | "New"
@@ -242,6 +247,252 @@ function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
 }
 
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceIds(ids: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block the detail page.
+  }
+}
+
+function readStoredWorkspaceIds(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId || cleanStoredId(draft.organisationId);
+        workspaceId =
+          workspaceId || cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unavailable/malformed browser storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const uid = currentUser.uid;
+
+  if (typeof window !== "undefined") {
+    const routeParams = new URLSearchParams(window.location.search);
+    const organisationId =
+      routeParams.get("organisationId")?.trim() ||
+      routeParams.get("organizationId")?.trim() ||
+      "";
+    const workspaceId =
+      routeParams.get("workspaceId")?.trim() ||
+      routeParams.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const ids = { organisationId, workspaceId };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+  }
+
+  const stored = readStoredWorkspaceIds();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) {
+      return stored;
+    }
+  }
+
+  const organisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", uid),
+      limit(5),
+    ),
+  );
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+    const currentWorkspaceId = cleanStoredId(
+      organisationData.currentWorkspaceId,
+    );
+
+    if (currentWorkspaceId) {
+      const currentWorkspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          currentWorkspaceId,
+        ),
+      );
+
+      if (currentWorkspaceSnapshot.exists()) {
+        const ids = {
+          organisationId,
+          workspaceId: currentWorkspaceId,
+        };
+        persistWorkspaceIds(ids);
+        return ids;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        limit(10),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const ids = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  const people = await getDocs(
+    query(
+      collectionGroup(db, "People"),
+      where("uid", "==", uid),
+      limit(10),
+    ),
+  );
+
+  for (const personDocument of people.docs) {
+    const workspaceDocument = personDocument.ref.parent.parent;
+    const organisationDocument = workspaceDocument?.parent.parent;
+
+    if (
+      workspaceDocument &&
+      organisationDocument &&
+      workspaceDocument.parent.id === "WorkSpace" &&
+      organisationDocument.parent.id === "Organisation"
+    ) {
+      const ids = {
+        organisationId: organisationDocument.id,
+        workspaceId: workspaceDocument.id,
+      };
+      persistWorkspaceIds(ids);
+      return ids;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation or WorkSpace could not be found.",
+  );
+}
+
+function getWorkspaceDocumentRef(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+  );
+}
+
 function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -376,7 +627,13 @@ function normalizeOpportunityIntent(value: unknown) {
   if (
     normalized.includes("high") ||
     normalized.includes("buying") ||
-    normalized.includes("ready")
+    normalized.includes("ready") ||
+    normalized.includes("explicit request") ||
+    /\blooking for\b/.test(normalized) ||
+    /\basking for\b/.test(normalized) ||
+    /\basks? for\b/.test(normalized) ||
+    /\brecommend(?:ation|ations|ed|ing)?\b/.test(normalized) ||
+    /\bseeking\b/.test(normalized)
   ) {
     return "High intent";
   }
@@ -384,13 +641,45 @@ function normalizeOpportunityIntent(value: unknown) {
   if (
     normalized.includes("problem") ||
     normalized.includes("pain") ||
-    normalized.includes("aware")
+    normalized.includes("aware") ||
+    normalized.includes("struggling") ||
+    normalized.includes("frustrated")
   ) {
     return "Problem aware";
   }
 
   if (normalized) return "Relevant";
   return "Unknown";
+}
+
+function isGenericReviewAction(value: string) {
+  return /^(?:review(?: this)? opportunity|review relationship|review|check this opportunity)$/i.test(
+    value.trim(),
+  );
+}
+
+function getActionableMatchReason(value: string) {
+  const cleaned = cleanOpportunitySentence(value);
+
+  if (!cleaned) return "";
+
+  const parts = cleaned
+    .split(/\s+[—–]\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const bestPart = parts.length > 1 ? parts[parts.length - 1] : cleaned;
+
+  return bestPart
+    .replace(/^explicit request:\s*/i, "")
+    .replace(/^strong match:\s*/i, "")
+    .trim();
+}
+
+function capitalizeSentence(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
 }
 
 function cleanOpportunitySentence(value: string) {
@@ -438,15 +727,15 @@ function inferOpportunityValue(
 ) {
   if (intent === "High intent") {
     return likelyNeed
-      ? `A strong potential customer actively looking for ${likelyNeed.toLowerCase()}.`
-      : "A strong potential customer who appears ready to evaluate a solution.";
+      ? `Potential customer. They are actively evaluating ${likelyNeed.toLowerCase()}.`
+      : "Potential customer. They are actively evaluating solutions in this category.";
   }
 
   if (intent === "Problem aware") {
-    return "A potential customer or research contact who clearly understands the problem but may still be exploring options.";
+    return "Research or nurture opportunity. They clearly understand the problem but may still be exploring whether to act.";
   }
 
-  return "A potential customer or useful research contact worth reviewing before outreach.";
+  return "Research contact. Their conversation may be useful for understanding the problem before deciding whether outreach makes sense.";
 }
 
 function normalizeStage(value: unknown): Stage {
@@ -641,11 +930,14 @@ function mapRelationshipDocument(
     matchScore: readOpportunityScore(data),
     intent: normalizeOpportunityIntent(
       data.intent ||
-      data.intentLabel ||
-      data.intentType ||
-      data.intentLevel ||
-      data.matchIntent ||
-      data.classification?.intent,
+        data.intentLabel ||
+        data.intentType ||
+        data.intentLevel ||
+        data.matchIntent ||
+        data.classification?.intent ||
+        data.relevanceReason ||
+        data.title ||
+        data.text,
     ),
     whyTheyMatch:
       readString(data.whyTheyMatch) ||
@@ -750,7 +1042,25 @@ function mapOpportunityResultDocument(
       : "Reddit user",
     stage: "New",
     tags: subreddit ? [`r/${subreddit}`] : [],
-    nextStep: "Review this opportunity",
+    nextStep:
+      getAbsoluteRedditUrl(
+        readString(data.latestEvidenceUrl) ||
+          readString(data.url) ||
+          readString(data.permalink),
+      ) &&
+      normalizeOpportunityIntent(
+        data.intent ||
+          data.intentLabel ||
+          data.intentType ||
+          data.intentLevel ||
+          data.matchIntent ||
+          data.classification?.intent ||
+          data.relevanceReason ||
+          data.title ||
+          data.text,
+      ) === "High intent"
+        ? "Reply to this post"
+        : "Review this opportunity",
     source: "Discover",
     profileUrl,
     email: "",
@@ -765,11 +1075,14 @@ function mapOpportunityResultDocument(
     matchScore: readOpportunityScore(data),
     intent: normalizeOpportunityIntent(
       data.intent ||
-      data.intentLabel ||
-      data.intentType ||
-      data.intentLevel ||
-      data.matchIntent ||
-      data.classification?.intent,
+        data.intentLabel ||
+        data.intentType ||
+        data.intentLevel ||
+        data.matchIntent ||
+        data.classification?.intent ||
+        data.relevanceReason ||
+        data.title ||
+        data.text,
     ),
     whyTheyMatch:
       readString(data.whyTheyMatch) ||
@@ -795,13 +1108,16 @@ function mapOpportunityResultDocument(
 }
 
 async function resolveTrackedSearchDocumentIds(
-  userId: string,
+  organisationId: string,
+  workspaceId: string,
   trackedSearchId: string,
 ) {
+  const workspaceRef = getWorkspaceDocumentRef(
+    organisationId,
+    workspaceId,
+  );
   const trackedSearchesRef = collection(
-    db,
-    "users",
-    userId,
+    workspaceRef,
     "trackedSearches",
   );
 
@@ -835,7 +1151,8 @@ async function resolveTrackedSearchDocumentIds(
 }
 
 async function findOpportunityResult(
-  userId: string,
+  organisationId: string,
+  workspaceId: string,
   trackedSearchId: string,
   personKey: string,
 ) {
@@ -843,20 +1160,27 @@ async function findOpportunityResult(
   const normalizedPersonKey = username
     ? `reddit:${username.toLowerCase()}`
     : decodeRouteValue(personKey).toLowerCase();
-  const trackedSearchDocumentIds = await resolveTrackedSearchDocumentIds(
-    userId,
-    trackedSearchId,
+
+  const trackedSearchDocumentIds =
+    await resolveTrackedSearchDocumentIds(
+      organisationId,
+      workspaceId,
+      trackedSearchId,
+    );
+
+  const workspaceRef = getWorkspaceDocumentRef(
+    organisationId,
+    workspaceId,
   );
 
   for (const searchDocumentId of trackedSearchDocumentIds) {
     const resultsRef = collection(
-      db,
-      "users",
-      userId,
+      workspaceRef,
       "trackedSearches",
       searchDocumentId,
       "results",
     );
+
     const personKeySnapshot = await getDocs(
       query(
         resultsRef,
@@ -897,21 +1221,26 @@ function applyOpportunityAnalysis(
   relationship: RelationshipRecord,
   analysis: OpportunityAnalysis,
 ): RelationshipRecord {
+  const analyzedIntent = normalizeOpportunityIntent(analysis.intent);
+  const analyzedApproach = readString(analysis.suggestedApproach);
+
   return {
     ...relationship,
     whoTheyAre:
       analysis.whoTheyAre ||
       relationship.whoTheyAre,
     nextStep:
-      analysis.suggestedApproach ||
-      relationship.nextStep,
+      analyzedApproach && !isGenericReviewAction(analyzedApproach)
+        ? analyzedApproach
+        : relationship.nextStep,
     matchScore:
       Number.isFinite(analysis.matchScore)
         ? analysis.matchScore
         : relationship.matchScore,
     intent:
-      analysis.intent ||
-      relationship.intent,
+      analyzedIntent !== "Unknown" && analyzedIntent !== "Relevant"
+        ? analyzedIntent
+        : relationship.intent,
     whyTheyMatch:
       analysis.whyTheyMatch ||
       relationship.whyTheyMatch,
@@ -1476,45 +1805,87 @@ function DetailRow({
 
 function MatchScoreBars({
   score,
+  reason,
 }: {
   score: number;
+  reason?: string;
 }) {
   const normalizedScore = Math.max(
     0,
     Math.min(100, Math.round(score)),
   );
-  const activeBars = Math.round(
-    normalizedScore / 10,
-  );
+  const activeBars =
+    normalizedScore >= 100
+      ? 10
+      : Math.max(0, Math.floor(normalizedScore / 10));
+  const tooltipReason =
+    reason?.trim() ||
+    "This match is based on how closely the Reddit conversation aligns with the tracked search.";
+  const tooltipRows = tooltipReason
+    .split(/\n+|\s*[•]\s*|\s*;\s*|\s+[—–]\s+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
 
   return (
-    <div className="flex min-h-[28px] items-center gap-2 px-[6px]">
-      <span className="shrink-0 text-[12px] font-medium text-[#303030]">
-        {normalizedScore
-          ? `${normalizedScore}%`
-          : "—"}
-      </span>
+    <div className="group/match relative inline-flex min-h-[28px] items-center px-[6px]">
+      <div
+        tabIndex={0}
+        aria-label={`${activeBars} of 10 relevance indicators. ${tooltipReason}`}
+        className="inline-flex cursor-help items-center gap-[2px] rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-[#9a8cff]/40"
+      >
+        {Array.from({ length: 10 }).map((_, index) => (
+          <span
+            key={index}
+            aria-hidden="true"
+            className={cn(
+              "h-[11px] w-[3px] rounded-full",
+              index < activeBars
+                ? "bg-[#67C467]"
+                : "bg-[#e2e2e2]",
+            )}
+          />
+        ))}
+      </div>
 
-      {normalizedScore ? (
-        <div
-          className="flex items-center gap-[2px]"
-          aria-label={`${normalizedScore}% match score`}
-        >
-          {Array.from({ length: 10 }).map(
-            (_, index) => (
-              <span
-                key={index}
-                className={cn(
-                  "h-[11px] w-[3px] rounded-full",
-                  index < activeBars
-                    ? "bg-[#67C467]"
-                    : "bg-[#e2e2e2]",
-                )}
-              />
-            ),
-          )}
+      <div
+        role="tooltip"
+        className="pointer-events-none absolute right-0 top-[calc(100%+7px)] z-[80] w-[300px] translate-y-1 overflow-hidden rounded-[10px] border border-black/[0.08] bg-white text-left opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.11)] transition-all duration-150 group-hover/match:translate-y-0 group-hover/match:opacity-100 group-focus-within/match:translate-y-0 group-focus-within/match:opacity-100"
+      >
+        <div className="px-[12px] py-[10px] text-[11px] font-semibold leading-[16px] text-[#303236]">
+          Why this may be relevant
         </div>
-      ) : null}
+
+        <div className="border-t border-black/[0.06]">
+          {tooltipRows.map((row, index) => {
+            const labelledRow = row.match(/^([^:]{2,34}):\s*(.+)$/);
+
+            return (
+              <div
+                key={`${row}-${index}`}
+                className={cn(
+                  "px-[12px] py-[9px]",
+                  index > 0 && "border-t border-black/[0.06]",
+                )}
+              >
+                {labelledRow ? (
+                  <>
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.035em] text-[#8a8c90]">
+                      {labelledRow[1]}
+                    </div>
+                    <div className="mt-[3px] text-[11px] leading-[16px] text-[#56585d]">
+                      {labelledRow[2]}
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-[11px] leading-[16px] text-[#56585d]">
+                    {row}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -1620,12 +1991,15 @@ export default function PersonDetailPage() {
     getCanonicalRelationshipDocumentId(personId);
 
   const [userId, setUserId] = useState<string | null>(null);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
   const [relationship, setRelationship] = useState<RelationshipRecord>(
     EMPTY_RELATIONSHIP,
   );
   const [relationshipDocumentId, setRelationshipDocumentId] = useState(
     defaultRelationshipDocumentId,
   );
+  const [relationshipSaved, setRelationshipSaved] = useState(false);
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [tasks, setTasks] = useState<RelationshipTask[]>([]);
   const [notes, setNotes] = useState<RelationshipNote[]>([]);
@@ -1677,6 +2051,7 @@ export default function PersonDetailPage() {
   const replyTypingRunRef = useRef(0);
   const suggestedTaskRowRef = useRef<HTMLDivElement | null>(null);
   const taskExplanationCloseTimerRef = useRef<number | null>(null);
+  const opportunityViewedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -1703,15 +2078,53 @@ export default function PersonDetailPage() {
   }, []);
 
   useEffect(() => {
-    return onAuthStateChanged(auth, (user) => {
+    let cancelled = false;
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
       setUserId(user?.uid || null);
+
+      if (!user) {
+        setWorkspaceContext(null);
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+      setLoadError(null);
+
+      void resolveBanticoWorkspaceContext(user)
+        .then((context) => {
+          if (cancelled) return;
+          setWorkspaceContext(context);
+        })
+        .catch((error) => {
+          if (cancelled) return;
+
+          console.error(
+            "Opportunity detail workspace could not be resolved",
+            error,
+          );
+          setWorkspaceContext(null);
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico workspace could not be loaded.",
+          );
+          setLoading(false);
+        });
     });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
-    if (!userId || !personId) return;
+    if (!userId || !workspaceContext || !personId) return;
 
     const resolvedUserId = userId;
+    const resolvedWorkspaceContext = workspaceContext;
     const resolvedPersonId = personId;
     const canonicalRelationshipId =
       getCanonicalRelationshipDocumentId(resolvedPersonId);
@@ -1724,6 +2137,12 @@ export default function PersonDetailPage() {
     ) {
       setLoading(true);
       setLoadError(null);
+      setRelationshipSaved(false);
+
+      const workspaceRef = getWorkspaceDocumentRef(
+        resolvedWorkspaceContext.organisationId,
+        resolvedWorkspaceContext.workspaceId,
+      );
 
       try {
         const relationshipIdCandidates = Array.from(
@@ -1739,10 +2158,7 @@ export default function PersonDetailPage() {
           relationshipIdCandidates.map((candidateId) =>
             getDoc(
               doc(
-                db,
-                "users",
-                activeUserId,
-                "relationships",
+                collection(workspaceRef, "relationships"),
                 candidateId,
               ),
             ),
@@ -1750,16 +2166,14 @@ export default function PersonDetailPage() {
         );
         const relationshipSnapshot =
           relationshipSnapshots.find((snapshot) => snapshot.exists()) || null;
+        const relationshipAlreadySaved = Boolean(relationshipSnapshot?.exists());
         const resolvedRelationshipDocumentId =
           relationshipSnapshot?.id || canonicalRelationshipId;
         const directChatSnapshots = await Promise.all(
           relationshipIdCandidates.map((candidateId) =>
             getDoc(
               doc(
-                db,
-                "users",
-                activeUserId,
-                "redditChats",
+                collection(workspaceRef, "redditChats"),
                 candidateId,
               ),
             ),
@@ -1769,17 +2183,12 @@ export default function PersonDetailPage() {
           directChatSnapshots.find((snapshot) => snapshot.exists()) || null;
         const listsSnapshot = await getDocs(
           collection(
-            db,
-            "users",
-            activeUserId,
+            workspaceRef,
             "relationshipLists",
           ),
         );
         const relationshipRef = doc(
-          db,
-          "users",
-          activeUserId,
-          "relationships",
+          collection(workspaceRef, "relationships"),
           resolvedRelationshipDocumentId,
         );
 
@@ -1801,7 +2210,8 @@ export default function PersonDetailPage() {
         if (selectedTrackedSearchId || !baseRelationship) {
           const opportunityMatch =
             await findOpportunityResult(
-              activeUserId,
+              resolvedWorkspaceContext.organisationId,
+              resolvedWorkspaceContext.workspaceId,
               selectedTrackedSearchId,
               activePersonId,
             );
@@ -1829,9 +2239,7 @@ export default function PersonDetailPage() {
 
         if (baseRelationship && !conversationRecord) {
           const chatsReference = collection(
-            db,
-            "users",
-            activeUserId,
+            workspaceRef,
             "redditChats",
           );
           const username = baseRelationship.redditUsername;
@@ -1935,6 +2343,7 @@ export default function PersonDetailPage() {
         // Render the opportunity as soon as the core Firestore record is ready.
         // AI analysis, messages, tasks, and notes load independently below.
         setRelationshipDocumentId(resolvedRelationshipDocumentId);
+        setRelationshipSaved(relationshipAlreadySaved);
         setOpportunityResultId(opportunityResult?.id || "");
         setResolvedTrackedSearchId(
           opportunityTrackedSearchDocumentId || selectedTrackedSearchId,
@@ -1950,6 +2359,30 @@ export default function PersonDetailPage() {
         setSelectedListIds(resolvedRelationship.listIds);
         setLoading(false);
         coreLoaded = true;
+
+        if (opportunityResult) {
+          const opportunityData = opportunityResult.data();
+          const trackedSearchId =
+            opportunityTrackedSearchDocumentId || selectedTrackedSearchId;
+          const viewKey = `${trackedSearchId}:${opportunityResult.id}`;
+
+          if (!opportunityViewedKeysRef.current.has(viewKey)) {
+            opportunityViewedKeysRef.current.add(viewKey);
+
+            identifyMixpanelUser(activeUserId);
+            trackMixpanel("Opportunity Viewed", {
+              userId: activeUserId,
+              source: "opportunity_detail",
+              opportunityId: opportunityResult.id,
+              trackedSearchId,
+              relationshipId: resolvedRelationshipDocumentId,
+              redditUsername: resolvedRelationship.redditUsername,
+              subreddit: readString(opportunityData.subreddit).replace(/^r\//i, ""),
+              matchScore: resolvedRelationship.matchScore,
+              intent: resolvedRelationship.intent,
+            });
+          }
+        }
 
         if (opportunityResult && opportunityTrackedSearchDocumentId) {
           setAnalysisLoading(true);
@@ -2002,9 +2435,7 @@ export default function PersonDetailPage() {
                 conversationId
                   ? getDocs(
                       collection(
-                        db,
-                        "users",
-                        activeUserId,
+                        workspaceRef,
                         "redditChats",
                         conversationId,
                         "messages",
@@ -2074,7 +2505,7 @@ export default function PersonDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [personId, selectedTrackedSearchId, userId]);
+  }, [personId, selectedTrackedSearchId, userId, workspaceContext]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2086,20 +2517,72 @@ export default function PersonDetailPage() {
     [tasks],
   );
 
+  const latestConversationItem = useMemo(
+    () => timeline.find((item) => item.kind === "message"),
+    [timeline],
+  );
+
+  const latestOutgoingConversationItem = useMemo(
+    () =>
+      timeline.find(
+        (item) =>
+          item.kind === "message" &&
+          item.direction === "outgoing",
+      ),
+    [timeline],
+  );
+
+  const shouldReplyToPublicPost = useMemo(() => {
+    const context = [
+      relationship.intent,
+      relationship.whyTheyMatch,
+      relationship.latestEvidenceTitle,
+      relationship.lastMessage,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    return Boolean(
+      relationship.latestEvidenceUrl &&
+        (
+          relationship.intent === "High intent" ||
+          /explicit request|looking for|asking for|asks for|recommend|seeking/.test(
+            context,
+          )
+        ),
+    );
+  }, [relationship]);
+
+  const suggestedTaskTitle = useMemo(() => {
+    if (shouldReplyToPublicPost) {
+      return "Reply to this post";
+    }
+
+    const savedNextStep = relationship.nextStep.trim();
+
+    if (savedNextStep && !isGenericReviewAction(savedNextStep)) {
+      return savedNextStep;
+    }
+
+    return relationship.latestEvidenceUrl
+      ? "Review this opportunity"
+      : "Review relationship";
+  }, [
+    relationship.latestEvidenceUrl,
+    relationship.nextStep,
+    shouldReplyToPublicPost,
+  ]);
+
   const suggestedTaskAlreadyExists = useMemo(() => {
-    const normalizedNextStep = relationship.nextStep.trim().toLowerCase();
+    const normalizedNextStep = suggestedTaskTitle.trim().toLowerCase();
 
     if (!normalizedNextStep) return false;
 
     return tasks.some(
       (task) => task.title.trim().toLowerCase() === normalizedNextStep,
     );
-  }, [relationship.nextStep, tasks]);
-
-  const latestConversationItem = useMemo(
-    () => timeline.find((item) => item.kind === "message"),
-    [timeline],
-  );
+  }, [suggestedTaskTitle, tasks]);
 
   const suggestionReason = useMemo(() => {
     const personName = `u/${relationship.redditUsername}`;
@@ -2114,12 +2597,17 @@ export default function PersonDetailPage() {
       return `${personName}'s latest conversation indicates that this relationship still needs attention. ${shortenedContext}`;
     }
 
-    return `${personName} is currently in the ${relationship.stage} stage and no completed follow-up has been recorded. The saved next step is “${relationship.nextStep}”.`;
+    if (shouldReplyToPublicPost) {
+      return `${personName} is actively asking for help in a public Reddit conversation that strongly matches this tracked search. A helpful reply is the clearest next action.`;
+    }
+
+    return `${personName} is currently in the ${relationship.stage} stage and no completed follow-up has been recorded. The suggested next step is “${suggestedTaskTitle}”.`;
   }, [
     latestConversationItem,
-    relationship.nextStep,
     relationship.redditUsername,
     relationship.stage,
+    shouldReplyToPublicPost,
+    suggestedTaskTitle,
   ]);
 
   const suggestedDateMs =
@@ -2139,37 +2627,179 @@ export default function PersonDetailPage() {
     [relationship],
   );
 
-  const opportunityValue = useMemo(
-    () =>
-      relationship.possibleValue ||
-      inferOpportunityValue(
-        relationship.intent,
-        opportunityNeed,
-      ),
-    [opportunityNeed, relationship.intent, relationship.possibleValue],
-  );
+  const effectiveIntent = useMemo(() => {
+    const analyzedIntent = normalizeOpportunityIntent(
+      opportunityAnalysis?.intent,
+    );
+
+    if (
+      analyzedIntent !== "Unknown" &&
+      analyzedIntent !== "Relevant"
+    ) {
+      return analyzedIntent;
+    }
+
+    if (
+      relationship.intent !== "Unknown" &&
+      relationship.intent !== "Relevant"
+    ) {
+      return relationship.intent;
+    }
+
+    return normalizeOpportunityIntent(
+      [
+        relationship.whyTheyMatch,
+        relationship.latestEvidenceTitle,
+        relationship.lastMessage,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    );
+  }, [opportunityAnalysis?.intent, relationship]);
+
+  const opportunityValue = useMemo(() => {
+    const storedValue = readString(relationship.possibleValue);
+
+    if (
+      storedValue &&
+      !/potential customer or useful research contact|worth reviewing before outreach|useful research contact/i.test(
+        storedValue,
+      )
+    ) {
+      return storedValue;
+    }
+
+    return inferOpportunityValue(
+      effectiveIntent,
+      opportunityNeed,
+    );
+  }, [effectiveIntent, opportunityNeed, relationship.possibleValue]);
+
+  const opportunityValueText = useMemo(() => {
+    const analyzedValue = readString(
+      opportunityAnalysis?.possibleValue,
+    );
+
+    if (
+      analyzedValue &&
+      !/potential customer or useful research contact|worth reviewing before outreach|useful research contact/i.test(
+        analyzedValue,
+      )
+    ) {
+      return analyzedValue;
+    }
+
+    return opportunityValue;
+  }, [opportunityAnalysis?.possibleValue, opportunityValue]);
 
   const summary = useMemo(() => {
-    if (
-      opportunityAnalysis?.opportunitySummary
-    ) {
-      return opportunityAnalysis.opportunitySummary;
-    }
-
-    const name = `u/${relationship.redditUsername}`;
-    const intentLabel =
-      relationship.intent !== "Unknown"
-        ? `${relationship.intent.toLowerCase()} opportunity`
-        : "potential opportunity";
-
-    if (relationship.whyTheyMatch) {
-      return `${name} is a ${intentLabel}. ${cleanOpportunitySentence(
+    const need = opportunityNeed.trim();
+    const reason = getActionableMatchReason(
+      opportunityAnalysis?.whyTheyMatch ||
         relationship.whyTheyMatch,
-      )}`;
+    );
+    const normalizedReason = capitalizeSentence(reason);
+    const lead =
+      effectiveIntent === "High intent"
+        ? need
+          ? `Actively looking for ${need.toLowerCase()}.`
+          : "Actively looking for a solution in this category."
+        : need
+          ? `This conversation points to a need for ${need.toLowerCase()}.`
+          : "This Reddit conversation appears relevant to the tracked search.";
+
+    if (
+      normalizedReason &&
+      !lead.toLowerCase().includes(normalizedReason.toLowerCase())
+    ) {
+      return `${lead} ${normalizedReason}`;
     }
 
-    return `${name} is a ${intentLabel} discovered from recent Reddit activity.`;
-  }, [opportunityAnalysis, relationship]);
+    const analyzedSummary = readString(
+      opportunityAnalysis?.opportunitySummary,
+    );
+
+    if (
+      analyzedSummary &&
+      !/\bis (?:a )?(?:potential|possible) opportunity\b/i.test(
+        analyzedSummary,
+      )
+    ) {
+      return analyzedSummary;
+    }
+
+    return lead;
+  }, [
+    effectiveIntent,
+    opportunityAnalysis?.opportunitySummary,
+    opportunityAnalysis?.whyTheyMatch,
+    opportunityNeed,
+    relationship.whyTheyMatch,
+  ]);
+
+  const identitySummary = useMemo(() => {
+    const analyzedIdentity = readString(
+      opportunityAnalysis?.whoTheyAre,
+    );
+    const storedIdentity = readString(relationship.whoTheyAre);
+    const candidate = analyzedIdentity || storedIdentity;
+    const generic =
+      !candidate ||
+      /^(?:reddit user|reddit user active in r\/|not identified yet)/i.test(
+        candidate,
+      );
+
+    return {
+      meaningful: generic ? "" : candidate,
+      subreddit:
+        relationship.tags
+          .find((tag) => /^r\//i.test(tag))
+          ?.replace(/^r\//i, "") || "",
+    };
+  }, [
+    opportunityAnalysis?.whoTheyAre,
+    relationship.tags,
+    relationship.whoTheyAre,
+  ]);
+
+  const suggestedApproachText = useMemo(() => {
+    const analyzedApproach = readString(
+      opportunityAnalysis?.suggestedApproach,
+    );
+
+    if (
+      analyzedApproach &&
+      !isGenericReviewAction(analyzedApproach)
+    ) {
+      return analyzedApproach;
+    }
+
+    if (shouldReplyToPublicPost) {
+      return "Reply to their Reddit post with a helpful, non-salesy answer that addresses the question first. Mention your product only if it genuinely fits the conversation.";
+    }
+
+    const savedNextStep = relationship.nextStep.trim();
+
+    if (savedNextStep && !isGenericReviewAction(savedNextStep)) {
+      return savedNextStep;
+    }
+
+    return "Review the public evidence before deciding whether to engage.";
+  }, [
+    opportunityAnalysis?.suggestedApproach,
+    relationship.nextStep,
+    shouldReplyToPublicPost,
+  ]);
+
+  const previousInteractionLabel = latestConversationItem
+    ? `Reddit conversation · ${formatRelativeTime(
+        latestConversationItem.timestampMs,
+      )}`
+    : "No previous interaction";
+
+  const lastContactedLabel = latestOutgoingConversationItem
+    ? formatRelativeTime(latestOutgoingConversationItem.timestampMs)
+    : "—";
 
   const replySourceTitle = useMemo(
     () =>
@@ -2223,6 +2853,8 @@ export default function PersonDetailPage() {
       opportunityResultId,
       relationship.redditUsername,
       replySourceTitle,
+      effectiveIntent,
+      suggestedApproachText,
     ].join(":");
 
     if (replyRequestKeyRef.current === requestKey) {
@@ -2234,13 +2866,15 @@ export default function PersonDetailPage() {
     setReplyPosting(false);
     setReplyPostError(null);
     setPostedCommentId("");
-    void generateOpportunityReply(false);
+    void generateOpportunityReply(true);
   }, [
     loading,
+    effectiveIntent,
     opportunityResultId,
     relationship.redditUsername,
     replySourceTitle,
     resolvedTrackedSearchId,
+    suggestedApproachText,
     userId,
   ]);
 
@@ -2556,18 +3190,16 @@ export default function PersonDetailPage() {
           postTitle: replySourceTitle,
           postBody: replySourceBody,
           whyMatch: relationship.whyTheyMatch,
-          intent: relationship.intent,
+          intent: effectiveIntent,
           matchScore: relationship.matchScore,
           opportunitySummary: summary,
           whatTheyMayNeed: opportunityNeed,
-          suggestedApproach:
-            opportunityAnalysis?.suggestedApproach ||
-            relationship.nextStep,
+          suggestedApproach: suggestedApproachText,
           latestEvidence:
             relationship.lastMessage ||
             relationship.latestEvidenceTitle,
           replyInstructions:
-            "Write a genuinely helpful Reddit reply, not an advertisement. Answer the user's question first. Never begin with 'Use Bantico'. Mention Bantico only when it directly fits the stated need, explain its limitations honestly, and ask no more than one useful follow-up question.",
+            "Write a short, genuinely helpful Reddit reply in a natural human voice. Answer the person's actual question first. Do not open with a product pitch, do not list Bantico features, and never write phrases like 'Bantico is built for this'. Do not mention Bantico by default. Mention it only if the user explicitly asks for a tool recommendation and Bantico is a genuine fit; even then, keep the mention brief and useful. Prefer 2-4 sentences, avoid marketing language, and ask at most one useful follow-up question.",
           forceRefresh,
           signal: abortController.signal,
         });
@@ -2732,13 +3364,14 @@ export default function PersonDetailPage() {
   }
 
   async function ensureRelationshipDocument() {
-    if (!userId || !relationshipDocumentId) return null;
+    if (!userId || !workspaceContext || !relationshipDocumentId) return null;
 
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
+      collection(workspaceRef, "relationships"),
       relationshipDocumentId,
     );
 
@@ -2760,6 +3393,7 @@ export default function PersonDetailPage() {
       { merge: true },
     );
 
+    setRelationshipSaved(true);
     return relationshipRef;
   }
 
@@ -2800,26 +3434,28 @@ export default function PersonDetailPage() {
   }
 
   async function toggleList(list: RelationshipList) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !workspaceContext || !relationshipDocumentId) return;
 
     const wasSelected = selectedListIds.includes(list.id);
     const nextListIds = wasSelected
       ? selectedListIds.filter((listId) => listId !== list.id)
       : [...selectedListIds, list.id];
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
     const relationshipRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
+      collection(workspaceRef, "relationships"),
       relationshipDocumentId,
     );
     const memberRef = doc(
-      db,
-      "users",
-      userId,
-      "relationshipLists",
-      list.id,
-      "members",
+      collection(
+        workspaceRef,
+        "relationshipLists",
+        list.id,
+        "members",
+      ),
       relationshipDocumentId,
     );
     const batch = writeBatch(db);
@@ -2853,12 +3489,13 @@ export default function PersonDetailPage() {
     }
 
     await batch.commit();
+    setRelationshipSaved(true);
     setSelectedListIds(nextListIds);
     setRelationship((current) => ({ ...current, listIds: nextListIds }));
   }
 
   async function acceptSuggestedTask() {
-    const title = relationship.nextStep.trim();
+    const title = suggestedTaskTitle.trim();
 
     if (!title || suggestedTaskAlreadyExists) {
       setShowTaskExplanation(false);
@@ -2892,7 +3529,7 @@ export default function PersonDetailPage() {
 
   async function createTask() {
     const title = taskDraft.trim();
-    if (!title || !userId || !relationshipDocumentId) return;
+    if (!title || !userId || !workspaceContext || !relationshipDocumentId) return;
 
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
@@ -2917,15 +3554,19 @@ export default function PersonDetailPage() {
   }
 
   async function toggleTask(task: RelationshipTask) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !workspaceContext || !relationshipDocumentId) return;
 
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
     const taskRef = doc(
-      db,
-      "users",
-      userId,
-      "relationships",
-      relationshipDocumentId,
-      "tasks",
+      collection(
+        workspaceRef,
+        "relationships",
+        relationshipDocumentId,
+        "tasks",
+      ),
       task.id,
     );
     const completed = !task.completed;
@@ -2945,7 +3586,7 @@ export default function PersonDetailPage() {
 
   async function createNote() {
     const body = noteDraft.trim();
-    if (!body || !userId || !relationshipDocumentId) return;
+    if (!body || !userId || !workspaceContext || !relationshipDocumentId) return;
 
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
@@ -2964,16 +3605,21 @@ export default function PersonDetailPage() {
   }
 
   async function deleteNote(noteId: string) {
-    if (!userId || !relationshipDocumentId) return;
+    if (!userId || !workspaceContext || !relationshipDocumentId) return;
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
 
     await deleteDoc(
       doc(
-        db,
-        "users",
-        userId,
-        "relationships",
-        relationshipDocumentId,
-        "notes",
+        collection(
+          workspaceRef,
+          "relationships",
+          relationshipDocumentId,
+          "notes",
+        ),
         noteId,
       ),
     );
@@ -3131,19 +3777,18 @@ export default function PersonDetailPage() {
         !relationship.possibleValue;
       const approachIsLoading =
         analysisLoading &&
+        !shouldReplyToPublicPost &&
         !opportunityAnalysis?.suggestedApproach &&
         (!relationship.nextStep ||
-          /^(review this opportunity|review relationship)$/i.test(
-            relationship.nextStep,
-          ));
+          isGenericReviewAction(relationship.nextStep));
 
       return (
         <div className="flex flex-col gap-[18px] px-[6px]">
-          {relationship.nextStep &&
+          {suggestedTaskTitle &&
           !approachIsLoading &&
           !suggestionDismissed &&
           !suggestedTaskAlreadyExists &&
-          !/no action|maintain relationship/i.test(relationship.nextStep) ? (
+          !/no action|maintain relationship/i.test(suggestedTaskTitle) ? (
             <section className="group/suggested relative overflow-visible rounded-[8px] border-[0.5px] border-[#dedede] bg-[#f7f7f7]">
               <div className="flex h-[39px] items-center justify-between px-[13px]">
                 <span className="text-[12px] font-[425] text-[#777777]">
@@ -3194,7 +3839,7 @@ export default function PersonDetailPage() {
                     </span>
 
                     <span className="min-w-0 flex-1 truncate text-[13px] font-[425] text-[#363636]">
-                      {relationship.nextStep}
+                      {suggestedTaskTitle}
                     </span>
                   </button>
 
@@ -3253,7 +3898,7 @@ export default function PersonDetailPage() {
                         </span>
 
                         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[#404040]">
-                          {relationship.nextStep}
+                          {suggestedTaskTitle}
                         </span>
                       </div>
                     </div>
@@ -3361,15 +4006,56 @@ export default function PersonDetailPage() {
           </section>
 
           <section>
+            <SectionHeader title="Relationship context" />
+            <div className="overflow-hidden rounded-[8px] border border-[#f5f5f5] bg-white">
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Previous interaction
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {previousInteractionLabel}
+                </span>
+              </div>
+
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 border-t border-[#f5f5f5] px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Relationship
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {relationshipSaved ? relationship.stage : "Not saved"}
+                </span>
+              </div>
+
+              <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-3 border-t border-[#f5f5f5] px-[12px]">
+                <span className="text-[12px] text-[#858585]">
+                  Last contacted
+                </span>
+                <span className="truncate text-[13px] font-[450] text-[#404040]">
+                  {lastContactedLabel}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <section>
             <SectionHeader title="Who this person appears to be" />
             {identityIsLoading ? (
               <AnalysisTextSkeleton lines={2} />
-            ) : (
+            ) : identitySummary.meaningful ? (
               <p className="select-text whitespace-normal text-[15px] font-[425] leading-[24px] text-[#303030]">
-                {opportunityAnalysis?.whoTheyAre ||
-                  relationship.whoTheyAre ||
-                  "Bantico has not captured enough public information to identify this person yet."}
+                {identitySummary.meaningful}
               </p>
+            ) : (
+              <div>
+                <p className="select-text whitespace-normal text-[15px] font-[425] leading-[24px] text-[#303030]">
+                  Not enough profile context yet.
+                </p>
+                {identitySummary.subreddit ? (
+                  <p className="mt-1 text-[12px] leading-[18px] text-[#858585]">
+                    Active in r/{identitySummary.subreddit}
+                  </p>
+                ) : null}
+              </div>
             )}
           </section>
 
@@ -3416,7 +4102,7 @@ export default function PersonDetailPage() {
               <AnalysisTextSkeleton lines={3} />
             ) : (
               <p className="select-text whitespace-normal text-[15px] font-[425] leading-[24px] text-[#303030]">
-                {opportunityAnalysis?.possibleValue || opportunityValue}
+                {opportunityValueText}
               </p>
             )}
           </section>
@@ -3427,9 +4113,7 @@ export default function PersonDetailPage() {
               <AnalysisTextSkeleton lines={3} />
             ) : (
               <p className="select-text whitespace-normal text-[15px] font-[425] leading-[24px] text-[#303030]">
-                {opportunityAnalysis?.suggestedApproach ||
-                  relationship.nextStep ||
-                  "Review the public evidence before deciding whether to engage."}
+                {suggestedApproachText}
               </p>
             )}
           </section>
@@ -3997,8 +4681,19 @@ export default function PersonDetailPage() {
             </DetailRow>
 
             <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Intent">
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {relationship.intent}
+              <div className="px-[6px]">
+                <span
+                  className={cn(
+                    "inline-flex min-h-[22px] items-center rounded-[6px] px-[7px] text-[11px] font-medium",
+                    effectiveIntent === "High intent"
+                      ? "border border-[#ded7f6] bg-[#f5f1ff] text-[#5f4c9f]"
+                      : effectiveIntent === "Problem aware"
+                        ? "border border-[#e6dfc8] bg-[#fbf7ea] text-[#75652e]"
+                        : "border border-[#e4e4e4] bg-[#f7f7f7] text-[#666666]",
+                  )}
+                >
+                  {effectiveIntent}
+                </span>
               </div>
             </DetailRow>
 
@@ -4008,6 +4703,10 @@ export default function PersonDetailPage() {
             >
               <MatchScoreBars
                 score={relationship.matchScore}
+                reason={
+                  opportunityAnalysis?.whyTheyMatch ||
+                  relationship.whyTheyMatch
+                }
               />
             </DetailRow>
 
@@ -4039,12 +4738,7 @@ export default function PersonDetailPage() {
 
             <DetailRow icon={<CalendarDays className="h-3.5 w-3.5" />} label="Next step">
               <EditableDetailValue
-                value={
-                  opportunityAnalysis?.suggestedApproach ||
-                  (relationship.nextStep === "Review relationship"
-                    ? "Review this opportunity"
-                    : relationship.nextStep)
-                }
+                value={suggestedTaskTitle}
                 placeholder="Set next step"
                 onSave={(value) => saveRelationshipField("nextStep", value)}
               />

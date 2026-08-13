@@ -493,7 +493,7 @@ function buildOpportunityPayload({
   );
 
   const additionalInstructions = getOptionalString(
-    data.additionalInstructions,
+    data.additionalInstructions ?? data.replyInstructions,
     "additionalInstructions",
     MAX_INSTRUCTIONS_LENGTH,
   );

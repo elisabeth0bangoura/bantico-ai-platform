@@ -51,14 +51,49 @@ const ZERNIO_WEBHOOK_SECRET = defineSecret("ZERNIO_WEBHOOK_SECRET");
 const ZERNIO_API_BASE_URL = "https://zernio.com/api/v1";
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 4;
-const MAX_COMMENT_THREADS_PER_ACCOUNT = 20;
+// Notification polling must stay lightweight. Zernio webhooks remain the
+// realtime source for Reddit comments/DMs. The fallback repairs missed events:
+// DMs, post metrics, a bounded set of recent/changed comment threads, and exact
+// outbound comment IDs that Bantico stored. Thread fetching is capped per run
+// so we do not exhaust the Zernio request quota.
+const MAX_REDDIT_METRIC_POSTS_PER_ACCOUNT = 25;
+const MAX_REDDIT_COMMENT_POST_PAGES = 1;
+const REDDIT_COMMENT_REPLY_BACKFILL_VERSION = 3;
+const REPLY_CONCURRENCY = 4;
 const MAX_CONVERSATIONS_PER_ACCOUNT = 100;
 const MAX_MESSAGES_PER_CONVERSATION_POLL = 25;
 const INITIAL_UNREAD_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 const INITIAL_NOTIFICATION_BACKFILL_MS = 7 * 24 * 60 * 60_000;
 const INITIAL_UPVOTE_BACKFILL_MINIMUM = 5;
+
+// Versioned comment backfill lets existing users receive recent Reddit
+// comments once after this fix, even when older zernioNotificationState docs
+// were already marked as initialized by the previous webhook-only code.
+const REDDIT_COMMENT_NOTIFICATION_BACKFILL_VERSION = 1;
+
+// Keep the fallback bounded. Manual refresh scans recent changed/backfill
+// threads immediately; scheduled runs spread work across the existing
+// background buckets and only refetch threads when comment counts change.
+const MAX_REDDIT_COMMENT_THREAD_FETCHES_PER_BASE_RUN = 8;
+
 const MAX_USERS_PER_SCHEDULED_RUN = 100;
 const NOTIFICATION_BODY_LIMIT = 500;
+
+// Replies to comments Bantico itself posted can be fetched cheaply because
+// redditCommentPosts stores the exact Reddit postId + published commentId.
+// Poll one tracked thread per account in the background and a few on manual
+// refresh. This catches replies on third-party posts without crawling every
+// Reddit thread returned by /inbox/comments.
+const TRACKED_OUTBOUND_COMMENT_LOOKBACK_MS = 14 * 24 * 60 * 60_000;
+const INITIAL_TRACKED_REPLY_BACKFILL_MS = 7 * 24 * 60 * 60_000;
+const MAX_TRACKED_OUTBOUND_COMMENT_DOCS = 100;
+const MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT = 1;
+const MAX_MANUAL_TRACKED_COMMENT_POLLS_PER_ACCOUNT = 3;
+
+// Full Zernio DM/post fallback is deliberately spread across ten minute
+// buckets. Webhooks remain realtime; this fallback only repairs missed events
+// without every Bantico user hammering the 60 req/min Zernio quota at once.
+const BACKGROUND_FULL_FALLBACK_BUCKET_COUNT = 10;
 
 function sleep(milliseconds) {
   return new Promise((resolve) => {
@@ -319,7 +354,12 @@ function buildRedditAvatarFields(value) {
 
 const redditAvatarCache = new Map();
 
-async function resolveStoredRedditAvatar({ uid, username, sourceData = [] }) {
+async function resolveStoredRedditAvatar({
+  uid,
+  accountId = "",
+  username,
+  sourceData = [],
+}) {
   for (const value of sourceData) {
     const directAvatar = getRedditAvatarFromData(value);
     if (directAvatar) return directAvatar;
@@ -332,13 +372,15 @@ async function resolveStoredRedditAvatar({ uid, username, sourceData = [] }) {
     return "";
   }
 
-  const cacheKey = `${uid}:${comparableUsername}`;
+  const { workspaceRef, workspaceId } =
+    await requireWorkspaceContextForUid(uid, accountId);
+
+  const cacheKey = `${workspaceId}:${uid}:${comparableUsername}`;
 
   if (redditAvatarCache.has(cacheKey)) {
     return redditAvatarCache.get(cacheKey) || "";
   }
 
-  const userRef = db.collection("users").doc(uid);
   const personKey = `reddit:${comparableUsername}`;
   const candidateIds = Array.from(
     new Set([
@@ -352,7 +394,9 @@ async function resolveStoredRedditAvatar({ uid, username, sourceData = [] }) {
   const directReads = [];
   for (const collectionName of ["redditProfiles", "redditChats"]) {
     for (const documentId of candidateIds) {
-      directReads.push(userRef.collection(collectionName).doc(documentId).get());
+      directReads.push(
+        workspaceRef.collection(collectionName).doc(documentId).get(),
+      );
     }
   }
 
@@ -374,7 +418,11 @@ async function resolveStoredRedditAvatar({ uid, username, sourceData = [] }) {
     for (const [field, value] of queryDefinitions) {
       if (!readString(value)) continue;
       queryReads.push(
-        userRef.collection(collectionName).where(field, "==", value).limit(5).get(),
+        workspaceRef
+          .collection(collectionName)
+          .where(field, "==", value)
+          .limit(5)
+          .get(),
       );
     }
   }
@@ -725,112 +773,382 @@ function accountIdentifiersIntersect(first, second) {
   return false;
 }
 
-function getUserIdFromDocumentPath(path) {
-  const match = String(path).match(/^users\/([^/]+)\//);
-  return match?.[1] || "";
+const workspaceContextCacheByUid = new Map();
+const workspaceContextCacheByAccount = new Map();
+
+function getWorkspaceContextFromIntegrationDocument(document) {
+  if (!document?.exists) return null;
+
+  const pathParts = String(document.ref.path).split("/");
+
+  if (
+    pathParts.length < 6 ||
+    pathParts[0] !== "Organisation" ||
+    pathParts[2] !== "WorkSpace" ||
+    pathParts[4] !== "Integrations"
+  ) {
+    return null;
+  }
+
+  const data = document.data() || {};
+  const platform = readString(data.platform).toLowerCase();
+  const provider = readString(data.provider).toLowerCase();
+
+  if (
+    document.id !== "reddit" &&
+    platform !== "reddit"
+  ) {
+    return null;
+  }
+
+  if (provider && provider !== "zernio") {
+    return null;
+  }
+
+  if (
+    data.connected === false ||
+    ["disconnected", "disabled", "inactive"].includes(
+      readString(data.connectionStatus).toLowerCase(),
+    )
+  ) {
+    return null;
+  }
+
+  const organisationId = readString(pathParts[1]);
+  const workspaceId = readString(pathParts[3]);
+  const uid =
+    readString(data.connectedByUid) ||
+    readString(data.oauthStartedByUid);
+  const accountId =
+    readString(data.zernioAccountId) ||
+    readString(data.accountId);
+  const profileId =
+    readString(data.zernioProfileId) ||
+    readString(data.profileId);
+
+  if (!organisationId || !workspaceId || !uid) {
+    return null;
+  }
+
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(workspaceId);
+  const personRef = workspaceRef
+    .collection("People")
+    .doc(uid);
+
+  return {
+    organisationId,
+    workspaceId,
+    uid,
+    accountId,
+    profileId,
+    organisationRef,
+    workspaceRef,
+    personRef,
+    integrationRef: document.ref,
+    integrationData: data,
+  };
+}
+
+function cacheWorkspaceContext(context) {
+  if (!context) return;
+
+  workspaceContextCacheByUid.set(context.uid, context);
+
+  if (context.accountId) {
+    workspaceContextCacheByAccount.set(
+      normalizeAccountIdentifier(context.accountId),
+      context,
+    );
+  }
+
+  if (context.profileId) {
+    workspaceContextCacheByAccount.set(
+      normalizeAccountIdentifier(context.profileId),
+      context,
+    );
+  }
+}
+
+async function findIntegrationDocumentsForAccountIdentifiers(identifiers) {
+  const normalizedIdentifiers = Array.from(
+    new Set(
+      Array.from(identifiers || [])
+        .map(normalizeAccountIdentifier)
+        .filter(Boolean),
+    ),
+  );
+
+  if (normalizedIdentifiers.length === 0) return [];
+
+  const fields = [
+    "zernioAccountId",
+    "accountId",
+    "zernioProfileId",
+    "profileId",
+  ];
+
+  const results = await Promise.allSettled(
+    normalizedIdentifiers.flatMap((identifier) =>
+      fields.map((field) =>
+        db
+          .collectionGroup("Integrations")
+          .where(field, "==", identifier)
+          .limit(20)
+          .get(),
+      ),
+    ),
+  );
+
+  const documents = new Map();
+
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+
+    for (const document of result.value.docs) {
+      documents.set(document.ref.path, document);
+    }
+  }
+
+  return Array.from(documents.values());
+}
+
+async function findWorkspaceContextsForZernioAccount(accountId, payload = {}) {
+  const webhookIdentifiers = getWebhookAccountIdentifiers(payload);
+  addAccountIdentifier(webhookIdentifiers, accountId);
+
+  const cachedContexts = [];
+
+  for (const identifier of webhookIdentifiers) {
+    const cached = workspaceContextCacheByAccount.get(identifier);
+    if (cached) cachedContexts.push(cached);
+  }
+
+  if (cachedContexts.length > 0) {
+    return Array.from(
+      new Map(
+        cachedContexts.map((context) => [
+          `${context.organisationId}:${context.workspaceId}:${context.uid}`,
+          context,
+        ]),
+      ).values(),
+    );
+  }
+
+  const integrationDocuments =
+    await findIntegrationDocumentsForAccountIdentifiers(webhookIdentifiers);
+  const contexts = [];
+
+  for (const document of integrationDocuments) {
+    const context = getWorkspaceContextFromIntegrationDocument(document);
+    if (!context) continue;
+
+    if (
+      webhookIdentifiers.size > 0 &&
+      !accountIdentifiersIntersect(
+        webhookIdentifiers,
+        getStoredAccountIdentifiers(context.integrationData),
+      )
+    ) {
+      continue;
+    }
+
+    cacheWorkspaceContext(context);
+    contexts.push(context);
+  }
+
+  return Array.from(
+    new Map(
+      contexts.map((context) => [
+        `${context.organisationId}:${context.workspaceId}:${context.uid}`,
+        context,
+      ]),
+    ).values(),
+  );
+}
+
+async function findWorkspaceContextsForUid(uid) {
+  const cleanUid = readString(uid);
+  if (!cleanUid) return [];
+
+  const results = await Promise.allSettled([
+    db
+      .collectionGroup("Integrations")
+      .where("connectedByUid", "==", cleanUid)
+      .limit(20)
+      .get(),
+    db
+      .collectionGroup("Integrations")
+      .where("oauthStartedByUid", "==", cleanUid)
+      .limit(20)
+      .get(),
+  ]);
+
+  const documents = new Map();
+
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+    for (const document of result.value.docs) {
+      documents.set(document.ref.path, document);
+    }
+  }
+
+  const contexts = [];
+
+  for (const document of documents.values()) {
+    const context = getWorkspaceContextFromIntegrationDocument(document);
+    if (!context) continue;
+    cacheWorkspaceContext(context);
+    contexts.push(context);
+  }
+
+  return contexts;
+}
+
+async function requireWorkspaceContextForUid(uid, accountId = "") {
+  const cleanUid = readString(uid);
+  const normalizedAccountId = normalizeAccountIdentifier(accountId);
+
+  if (normalizedAccountId) {
+    const cachedByAccount =
+      workspaceContextCacheByAccount.get(normalizedAccountId);
+
+    if (cachedByAccount && cachedByAccount.uid === cleanUid) {
+      return cachedByAccount;
+    }
+
+    const contexts =
+      await findWorkspaceContextsForZernioAccount(normalizedAccountId);
+
+    const exact = contexts.find(
+      (context) => context.uid === cleanUid,
+    );
+
+    if (exact) return exact;
+  }
+
+  const cachedByUid = workspaceContextCacheByUid.get(cleanUid);
+  if (cachedByUid) return cachedByUid;
+
+  const contexts = await findWorkspaceContextsForUid(cleanUid);
+  const context = contexts[0] || null;
+
+  if (!context) {
+    throw new Error(
+      `No Organisation/WorkSpace Reddit integration was found for Firebase user ${cleanUid}.`,
+    );
+  }
+
+  return context;
+}
+
+async function resolveWorkspaceContextForRequest({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const cleanUid = readString(uid);
+  const cleanOrganisationId = readString(organisationId);
+  const cleanWorkspaceId = readString(workspaceId);
+
+  if (!cleanOrganisationId || !cleanWorkspaceId) {
+    return requireWorkspaceContextForUid(cleanUid);
+  }
+
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(cleanOrganisationId);
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(cleanWorkspaceId);
+  const integrationRef = workspaceRef
+    .collection("Integrations")
+    .doc("reddit");
+  const personRef = workspaceRef
+    .collection("People")
+    .doc(cleanUid);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    integrationSnapshot,
+    personSnapshot,
+  ] = await Promise.all([
+    organisationRef.get(),
+    workspaceRef.get(),
+    integrationRef.get(),
+    personRef.get(),
+  ]);
+
+  if (!organisationSnapshot.exists || !workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "Bantico Organisation or WorkSpace was not found.",
+    );
+  }
+
+  if (!integrationSnapshot.exists) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration is not connected for this workspace.",
+    );
+  }
+
+  const organisationData = organisationSnapshot.data() || {};
+  const workspaceData = workspaceSnapshot.data() || {};
+  const personData = personSnapshot.exists ? personSnapshot.data() || {} : {};
+  const integrationData = integrationSnapshot.data() || {};
+  const connectedByUid =
+    readString(integrationData.connectedByUid) ||
+    readString(integrationData.oauthStartedByUid);
+
+  const isOwner =
+    readString(organisationData.ownerUid) === cleanUid ||
+    readString(workspaceData.ownerUid) === cleanUid;
+  const isActivePerson =
+    personSnapshot.exists &&
+    personData.active !== false &&
+    !["disabled", "inactive"].includes(
+      readString(personData.status).toLowerCase(),
+    );
+  const isConnectedUser = connectedByUid === cleanUid;
+
+  if (!isOwner && !isActivePerson && !isConnectedUser) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace.",
+    );
+  }
+
+  const context =
+    getWorkspaceContextFromIntegrationDocument(integrationSnapshot);
+
+  if (!context) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Reddit integration does not contain a valid Zernio user mapping.",
+    );
+  }
+
+  cacheWorkspaceContext(context);
+  return context;
 }
 
 async function findUserIdsForZernioAccount(accountId, payload = {}) {
-  const userIds = new Set();
-  const candidateUserIds = new Set();
-  const webhookIdentifiers = getWebhookAccountIdentifiers(payload);
+  const contexts =
+    await findWorkspaceContextsForZernioAccount(accountId, payload);
 
-  addAccountIdentifier(webhookIdentifiers, accountId);
-
-  const inspectDocuments = (documents, collectionName) => {
-    documents.forEach((document) => {
-      const uid = getUserIdFromDocumentPath(document.ref.path);
-      if (!uid) return;
-
-      const data = document.data() || {};
-      const provider = readString(data.provider).toLowerCase();
-      const platform = readString(data.platform).toLowerCase();
-
-      if (
-        collectionName === "redditChats" ||
-        provider === "zernio" ||
-        platform === "reddit"
-      ) {
-        candidateUserIds.add(uid);
-      }
-
-      if (
-        webhookIdentifiers.size > 0 &&
-        accountIdentifiersIntersect(
-          webhookIdentifiers,
-          getStoredAccountIdentifiers(data),
-        )
-      ) {
-        userIds.add(uid);
-      }
-    });
-  };
-
-  const collectionResults = await Promise.allSettled([
-    db.collectionGroup("redditChats").limit(500).get(),
-    db.collectionGroup("integrationSyncs").limit(500).get(),
-  ]);
-
-  if (collectionResults[0].status === "fulfilled") {
-    inspectDocuments(collectionResults[0].value.docs, "redditChats");
-  } else {
-    logger.warn("Could not inspect redditChats while routing Zernio event", {
-      accountId,
-      error: getErrorMessage(collectionResults[0].reason),
-    });
-  }
-
-  if (collectionResults[1].status === "fulfilled") {
-    inspectDocuments(collectionResults[1].value.docs, "integrationSyncs");
-  } else {
-    logger.warn("Could not inspect integrationSyncs while routing Zernio event", {
-      accountId,
-      error: getErrorMessage(collectionResults[1].reason),
-    });
-  }
-
-  if (userIds.size > 0) {
-    return Array.from(userIds);
-  }
-
-  // Safe single-workspace fallback: when this Firebase project has exactly one
-  // user with a Reddit/Zernio integration, route the event to that user even if
-  // an older sync document did not persist the account ID field.
-  if (candidateUserIds.size === 1) {
-    const [uid] = candidateUserIds;
-
-    logger.warn("Routing Zernio event through single-integration fallback", {
-      uid,
-      accountId,
-    });
-
-    return [uid];
-  }
-
-  // Final fallback for this single-workspace Firebase project. This is only
-  // used when there is exactly one document in /users, so a webhook can never
-  // be routed ambiguously to the wrong workspace.
-  try {
-    const usersSnapshot = await db.collection("users").limit(2).get();
-
-    if (usersSnapshot.size === 1) {
-      const uid = usersSnapshot.docs[0].id;
-
-      logger.warn("Routing Zernio event through single-user project fallback", {
-        uid,
-        accountId,
-      });
-
-      return [uid];
-    }
-  } catch (error) {
-    logger.warn("Could not inspect users while routing Zernio event", {
-      accountId,
-      error: getErrorMessage(error),
-    });
-  }
-
-  return [];
+  return Array.from(
+    new Set(
+      contexts
+        .map((context) => context.uid)
+        .filter(Boolean),
+    ),
+  );
 }
 
 function buildNotificationData({
@@ -1016,10 +1334,9 @@ async function findCanonicalRedditChat({
   conversationId,
   username,
 }) {
-  const chatsRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("redditChats");
+  const { workspaceRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const chatsRef = workspaceRef.collection("redditChats");
   const generatedChatId = createDocumentId(accountId, conversationId);
   const generatedChatRef = chatsRef.doc(generatedChatId);
   const normalizedUsername = normalizeRedditUsername(username);
@@ -1157,13 +1474,12 @@ async function mergeDuplicateWebhookChatIntoCanonical({
 }) {
   if (duplicateChatRef.path === canonicalChatRef.path) return;
 
+  const { personRef } = await requireWorkspaceContextForUid(uid);
+
   const duplicateSnapshot = await duplicateChatRef.get();
   if (!duplicateSnapshot.exists) return;
 
-  const notificationsRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("notifications");
+  const notificationsRef = personRef.collection("notifications");
   const [messagesSnapshot, notificationsSnapshot] = await Promise.all([
     duplicateChatRef.collection("messages").get(),
     notificationsRef.where("chatId", "==", duplicateChatRef.id).get(),
@@ -1280,6 +1596,7 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
 
   const avatarUrl = await resolveStoredRedditAvatar({
     uid,
+    accountId,
     username,
     sourceData: [payload, payload.message, payload.conversation],
   });
@@ -1297,6 +1614,9 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
     canonicalChatRef: chatRef,
   });
 
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+
   const chatId = chatRef.id;
   const messageDocumentId = createDocumentId(
     accountId,
@@ -1307,15 +1627,11 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
     .collection("messages")
     .doc(messageDocumentId);
 
-  const notificationRef = db
-    .collection("users")
-    .doc(uid)
+  const notificationRef = personRef
     .collection("notifications")
     .doc(`zernio-${createDocumentId(eventId, uid)}`);
 
-  const eventRef = db
-    .collection("users")
-    .doc(uid)
+  const eventRef = personRef
     .collection("zernioWebhookEvents")
     .doc(createDocumentId(eventId));
 
@@ -1419,7 +1735,7 @@ async function saveIncomingMessageForUser({ uid, payload, eventId }) {
   );
 
   await batch.commit();
-  await markPersonReplied(uid, username, href, createdAt);
+  await markPersonReplied(uid, accountId, username, href, createdAt);
 }
 
 function getCommentId(payload) {
@@ -1465,6 +1781,7 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
   const username = getCommentAuthorUsername(payload) || "Reddit user";
   const avatarUrl = await resolveStoredRedditAvatar({
     uid,
+    accountId,
     username,
     sourceData: [payload, payload.comment, payload.comment?.from],
   });
@@ -1502,21 +1819,18 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
     ? "replied to your Reddit comment"
     : "commented on your Reddit post";
 
-  const notificationRef = db
-    .collection("users")
-    .doc(uid)
+  const { workspaceRef, personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+
+  const notificationRef = personRef
     .collection("notifications")
     .doc(`zernio-${createDocumentId(eventId, uid)}`);
 
-  const eventRef = db
-    .collection("users")
-    .doc(uid)
+  const eventRef = personRef
     .collection("zernioWebhookEvents")
     .doc(createDocumentId(eventId));
 
-  const commentRef = db
-    .collection("users")
-    .doc(uid)
+  const commentRef = workspaceRef
     .collection("redditInboxComments")
     .doc(createDocumentId(accountId, postId, commentId));
 
@@ -1586,7 +1900,7 @@ async function saveIncomingCommentForUser({ uid, payload, eventId }) {
   );
 
   await batch.commit();
-  await markPersonReplied(uid, username, href, createdAt);
+  await markPersonReplied(uid, accountId, username, href, createdAt);
 }
 
 function shouldAdvanceToReplied(stageValue) {
@@ -1602,14 +1916,17 @@ function shouldAdvanceToReplied(stageValue) {
   ].includes(stage);
 }
 
-async function collectPipelinePersonDocuments(uid, username) {
+async function collectPipelinePersonDocuments(uid, accountId, username) {
   const documents = new Map();
   const normalizedUsername = normalizeRedditUsername(username);
   const lowerUsername = normalizedUsername.toLowerCase();
   const personKey = `reddit:${lowerUsername}`;
-  const userPrefix = `users/${uid}/`;
 
   if (!normalizedUsername) return [];
+
+  const { workspaceRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const workspacePrefix = `${workspaceRef.path}/`;
 
   const candidateIds = Array.from(
     new Set([
@@ -1630,9 +1947,7 @@ async function collectPipelinePersonDocuments(uid, username) {
   const directSnapshots = await Promise.allSettled(
     collectionPaths.flatMap(([pipelineCollection, pipelineId]) =>
       candidateIds.map((candidateId) =>
-        db
-          .collection("users")
-          .doc(uid)
+        workspaceRef
           .collection(pipelineCollection)
           .doc(pipelineId)
           .collection("people")
@@ -1667,7 +1982,7 @@ async function collectPipelinePersonDocuments(uid, username) {
 
     result.value.docs.forEach((document) => {
       if (
-        document.ref.path.startsWith(userPrefix) &&
+        document.ref.path.startsWith(workspacePrefix) &&
         /\/(Pipelines|pipelines)\//.test(document.ref.path)
       ) {
         documents.set(document.ref.path, document);
@@ -1678,7 +1993,7 @@ async function collectPipelinePersonDocuments(uid, username) {
   return Array.from(documents.values());
 }
 
-async function collectRelationshipDocuments(uid, username) {
+async function collectRelationshipDocuments(uid, accountId, username) {
   const documents = new Map();
   const normalizedUsername = normalizeRedditUsername(username);
   const lowerUsername = normalizedUsername.toLowerCase();
@@ -1686,10 +2001,9 @@ async function collectRelationshipDocuments(uid, username) {
 
   if (!normalizedUsername) return [];
 
-  const relationshipsRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("relationships");
+  const { workspaceRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const relationshipsRef = workspaceRef.collection("relationships");
 
   const candidateIds = Array.from(
     new Set([
@@ -1729,13 +2043,13 @@ async function collectRelationshipDocuments(uid, username) {
   return Array.from(documents.values());
 }
 
-async function markPersonReplied(uid, username, href, happenedAt) {
+async function markPersonReplied(uid, accountId, username, href, happenedAt) {
   const normalizedUsername = normalizeRedditUsername(username);
   if (!normalizedUsername || normalizedUsername === "Reddit user") return;
 
   const [pipelineDocuments, relationshipDocuments] = await Promise.all([
-    collectPipelinePersonDocuments(uid, normalizedUsername),
-    collectRelationshipDocuments(uid, normalizedUsername),
+    collectPipelinePersonDocuments(uid, accountId, normalizedUsername),
+    collectRelationshipDocuments(uid, accountId, normalizedUsername),
   ]);
 
   const writableDocuments = [...pipelineDocuments, ...relationshipDocuments];
@@ -2074,42 +2388,11 @@ function addNotificationAccountIdsFromData(target, data) {
 }
 
 async function findNotificationAccountIdsForUser(uid) {
+  const contexts = await findWorkspaceContextsForUid(uid);
   const accountIds = new Set();
-  const userRef = db.collection("users").doc(uid);
-  const results = await Promise.allSettled([
-    userRef.collection("integrationSyncs").limit(100).get(),
-    userRef.collection("redditChats").limit(500).get(),
-  ]);
 
-  const collect = (snapshot, source) => {
-    snapshot.docs.forEach((document) => {
-      const data = document.data() || {};
-      const provider = readString(data.provider).toLowerCase();
-      const platform = readString(data.platform).toLowerCase();
-      const isRedditSource =
-        source === "redditChats" || platform === "reddit";
-
-      if (!isRedditSource) return;
-      addNotificationAccountIdsFromData(accountIds, data);
-    });
-  };
-
-  if (results[0].status === "fulfilled") {
-    collect(results[0].value, "integrationSyncs");
-  } else {
-    logger.warn("Could not load integration account IDs for notification refresh", {
-      uid,
-      error: getErrorMessage(results[0].reason),
-    });
-  }
-
-  if (results[1].status === "fulfilled") {
-    collect(results[1].value, "redditChats");
-  } else {
-    logger.warn("Could not load Reddit chat account IDs for notification refresh", {
-      uid,
-      error: getErrorMessage(results[1].reason),
-    });
+  for (const context of contexts) {
+    addAccountIdentifier(accountIds, context.accountId);
   }
 
   return Array.from(accountIds);
@@ -2200,13 +2483,13 @@ function buildPolledMessagePayload({ accountId, conversation, message }) {
 
 async function notificationExistsForMessage({
   uid,
+  accountId,
   eventId,
   messageId,
 }) {
-  const notificationsRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("notifications");
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const notificationsRef = personRef.collection("notifications");
   const [eventSnapshot, messageSnapshot] = await Promise.all([
     notificationsRef
       .doc(`zernio-${createDocumentId(eventId, uid)}`)
@@ -2217,12 +2500,16 @@ async function notificationExistsForMessage({
   return eventSnapshot.exists || !messageSnapshot.empty;
 }
 
-async function notificationExistsForComment({ uid, commentId }) {
+async function notificationExistsForComment({
+  uid,
+  accountId,
+  commentId,
+}) {
   if (!commentId) return false;
 
-  const snapshot = await db
-    .collection("users")
-    .doc(uid)
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const snapshot = await personRef
     .collection("notifications")
     .where("commentId", "==", commentId)
     .limit(1)
@@ -2239,6 +2526,249 @@ function getCommentCreatedAt(comment) {
   ]);
 }
 
+function getPolledCommentUsername(comment) {
+  return normalizeRedditUsername(
+    readString(comment?.from?.username) ||
+      readString(comment?.from?.name) ||
+      readString(comment?.author?.username) ||
+      readString(comment?.author?.name) ||
+      readString(comment?.authorUsername) ||
+      readString(comment?.username) ||
+      (typeof comment?.author === "string" ? readString(comment.author) : "") ||
+      (typeof comment?.from === "string" ? readString(comment.from) : ""),
+  );
+}
+
+function isOwnedRedditComment(comment, accountUsername = "") {
+  if (!comment || typeof comment !== "object") return false;
+
+  if (
+    readBoolean(comment?.from?.isOwner) ||
+    readBoolean(comment?.author?.isOwner) ||
+    readBoolean(comment?.isOwner) ||
+    readBoolean(comment?.owner) ||
+    readBoolean(comment?.is_owner)
+  ) {
+    return true;
+  }
+
+  const expectedUsername = normalizeComparableUsername(accountUsername);
+  const commentUsername = normalizeComparableUsername(
+    getPolledCommentUsername(comment),
+  );
+
+  return Boolean(
+    expectedUsername &&
+      commentUsername &&
+      expectedUsername === commentUsername,
+  );
+}
+
+function getRedditPostUsername(post) {
+  return normalizeRedditUsername(
+    readString(post?.from?.username) ||
+      readString(post?.from?.name) ||
+      readString(post?.author?.username) ||
+      readString(post?.author?.name) ||
+      readString(post?.authorUsername) ||
+      readString(post?.username) ||
+      readString(post?.redditUsername) ||
+      (typeof post?.author === "string" ? readString(post.author) : "") ||
+      (typeof post?.from === "string" ? readString(post.from) : ""),
+  );
+}
+
+function isOwnedRedditPost(post, accountUsername = "") {
+  if (!post || typeof post !== "object") return false;
+
+  if (
+    readBoolean(post?.from?.isOwner) ||
+    readBoolean(post?.author?.isOwner) ||
+    readBoolean(post?.isOwner) ||
+    readBoolean(post?.owner) ||
+    readBoolean(post?.is_owner)
+  ) {
+    return true;
+  }
+
+  const expectedUsername = normalizeComparableUsername(accountUsername);
+  const postUsername = normalizeComparableUsername(
+    getRedditPostUsername(post),
+  );
+
+  return Boolean(
+    expectedUsername &&
+      postUsername &&
+      expectedUsername === postUsername
+  );
+}
+
+function normalizeRedditThingId(value) {
+  return readString(value)
+    .replace(/^t[13]_/i, "")
+    .trim();
+}
+
+function getCommentParentId(comment) {
+  return (
+    readString(comment?.parentId) ||
+    readString(comment?.parentCommentId) ||
+    readString(comment?.parent_id)
+  );
+}
+
+function isTopLevelCommentOnPost(parentId, postId) {
+  const normalizedParentId = normalizeRedditThingId(parentId);
+  const normalizedPostId = normalizeRedditThingId(postId);
+
+  return (
+    !normalizedParentId ||
+    Boolean(
+      normalizedParentId &&
+        normalizedPostId &&
+        normalizedParentId === normalizedPostId
+    )
+  );
+}
+
+async function pollPostCommentNotifications({
+  uid,
+  accountId,
+  apiKey,
+  post,
+  accountUsername = "",
+  cutoffMs = 0,
+  initialBackfill = false,
+}) {
+  const postId = readString(post?.id);
+  if (!postId) {
+    return {
+      commentsChecked: 0,
+      notificationsCreated: 0,
+      threadFetched: false,
+    };
+  }
+
+  const thread = await fetchCompleteRedditCommentThread({
+    apiKey,
+    accountId,
+    postId,
+    subreddit: readString(post?.subreddit),
+    accountUsername,
+  });
+
+  const threadPost =
+    thread?.post && typeof thread.post === "object"
+      ? {
+          ...post,
+          ...thread.post,
+          id: postId,
+          accountId,
+        }
+      : {
+          ...post,
+          id: postId,
+          accountId,
+        };
+
+  const comments = Array.isArray(thread?.comments)
+    ? thread.comments
+    : [];
+
+  const commentById = new Map();
+  const ownedCommentIds = new Set();
+
+  for (const comment of comments) {
+    const commentId = normalizeRedditThingId(comment?.id);
+    if (!commentId) continue;
+
+    commentById.set(commentId, comment);
+
+    if (isOwnedRedditComment(comment, accountUsername)) {
+      ownedCommentIds.add(commentId);
+    }
+  }
+
+  const postOwned = isOwnedRedditPost(threadPost, accountUsername);
+  let commentsChecked = 0;
+  let notificationsCreated = 0;
+
+  for (const rawComment of comments) {
+    const commentId = normalizeRedditThingId(rawComment?.id);
+    if (!commentId) continue;
+
+    if (isOwnedRedditComment(rawComment, accountUsername)) {
+      continue;
+    }
+
+    const createdAtMs = parseDateMilliseconds(
+      getCommentCreatedAt(rawComment),
+    );
+
+    // If Zernio gives us a timestamp, respect the checkpoint/lookback. If it
+    // omits one, de-duplication by Reddit commentId still makes processing safe.
+    if (createdAtMs && cutoffMs && createdAtMs <= cutoffMs) {
+      continue;
+    }
+
+    const rawParentId = getCommentParentId(rawComment);
+    const normalizedParentId = normalizeRedditThingId(rawParentId);
+    const parentComment = normalizedParentId
+      ? commentById.get(normalizedParentId)
+      : null;
+
+    const parentIsOwned = Boolean(
+      normalizedParentId &&
+        (
+          ownedCommentIds.has(normalizedParentId) ||
+          (parentComment &&
+            isOwnedRedditComment(parentComment, accountUsername))
+        )
+    );
+
+    const isTopLevelOnOwnedPost = Boolean(
+      postOwned &&
+        isTopLevelCommentOnPost(rawParentId, postId)
+    );
+
+    // Reddit should notify the connected account for:
+    // 1) a top-level comment on a post owned by that account, or
+    // 2) a direct reply to a comment owned by that account.
+    //
+    // Do not turn unrelated discussion between third parties into Bantico
+    // notifications just because it lives in the same Reddit thread.
+    if (!isTopLevelOnOwnedPost && !parentIsOwned) {
+      continue;
+    }
+
+    commentsChecked += 1;
+
+    const comment = {
+      ...rawComment,
+      parentId: parentIsOwned ? rawParentId : "",
+    };
+
+    const created = await createPolledCommentNotification({
+      uid,
+      accountId,
+      post: threadPost,
+      comment,
+      initialBackfill,
+    });
+
+    if (created) {
+      notificationsCreated += 1;
+    }
+  }
+
+  return {
+    commentsChecked,
+    notificationsCreated,
+    threadFetched: true,
+    postOwned,
+  };
+}
+
 function getPostActivityAt(post) {
   return readPath(post, [
     ["updatedTime"],
@@ -2249,9 +2779,9 @@ function getPostActivityAt(post) {
 }
 
 async function pollAccountConversations({ uid, accountId, apiKey }) {
-  const stateRef = db
-    .collection("users")
-    .doc(uid)
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const stateRef = personRef
     .collection("zernioNotificationState")
     .doc(createDocumentId("reddit-dm-account", accountId));
   const stateSnapshot = await stateRef.get();
@@ -2316,6 +2846,7 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
       if (
         await notificationExistsForMessage({
           uid,
+          accountId,
           eventId,
           messageId,
         })
@@ -2357,13 +2888,15 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
 }
 
 async function fetchCommentedRedditPosts(apiKey, accountId) {
+  // One cheap request per account gives us the recent Reddit posts we need for
+  // post metrics and for bounded comment-notification backfill/delta checks.
   const query = new URLSearchParams({
     platform: "reddit",
     accountId,
     minComments: "0",
     sortBy: "date",
     sortOrder: "desc",
-    limit: "100",
+    limit: String(MAX_REDDIT_METRIC_POSTS_PER_ACCOUNT),
   });
 
   const response = await zernioGet(
@@ -2371,7 +2904,30 @@ async function fetchCommentedRedditPosts(apiKey, accountId) {
     apiKey,
   );
 
-  return Array.isArray(response.data) ? response.data : [];
+  const pagePosts = Array.isArray(response.data) ? response.data : [];
+  const seenPostKeys = new Set();
+  const posts = [];
+
+  for (const post of pagePosts) {
+    if (!post || typeof post !== "object") continue;
+
+    const postId = readString(post.id);
+    const returnedAccountId = readString(post.accountId) || accountId;
+    const platform = readString(post.platform).toLowerCase();
+
+    if (!postId || (platform && platform !== "reddit")) continue;
+
+    const key = `${returnedAccountId}:${postId}`;
+    if (seenPostKeys.has(key)) continue;
+
+    seenPostKeys.add(key);
+    posts.push({
+      ...post,
+      accountId: returnedAccountId,
+    });
+  }
+
+  return posts;
 }
 
 async function fetchRedditPostComments({
@@ -2379,12 +2935,15 @@ async function fetchRedditPostComments({
   accountId,
   postId,
   subreddit,
+  commentId = "",
 }) {
   const comments = [];
+  const seenCommentIds = new Set();
   const seenCursors = new Set();
   let cursor = "";
   let page = 0;
   let post = null;
+  let meta = null;
 
   do {
     page += 1;
@@ -2395,6 +2954,12 @@ async function fetchRedditPostComments({
     });
 
     if (subreddit) query.set("subreddit", subreddit);
+
+    // Zernio supports this for Reddit specifically. When supplied, the endpoint
+    // returns replies to this comment rather than forcing us to depend on
+    // whatever nested replies happened to be embedded in the parent response.
+    if (commentId) query.set("commentId", commentId);
+
     if (cursor) query.set("cursor", cursor);
 
     const response = await zernioGet(
@@ -2406,18 +2971,35 @@ async function fetchRedditPostComments({
       post = response.post;
     }
 
+    if (!meta && response.meta && typeof response.meta === "object") {
+      meta = response.meta;
+    }
+
     const pageComments = Array.isArray(response.comments)
       ? response.comments
       : [];
 
-    comments.push(...pageComments);
+    for (const comment of pageComments) {
+      if (!comment || typeof comment !== "object") continue;
+
+      const id = readString(comment.id);
+
+      if (id && seenCommentIds.has(id)) continue;
+      if (id) seenCommentIds.add(id);
+
+      comments.push(comment);
+    }
 
     const nextCursor = readString(
       response.pagination?.nextCursor || response.pagination?.cursor,
     );
     const hasMore = response.pagination?.hasMore === true && nextCursor;
 
-    if (!hasMore || seenCursors.has(nextCursor) || page >= 3) {
+    if (
+      !hasMore ||
+      seenCursors.has(nextCursor) ||
+      page >= MAX_REDDIT_COMMENT_POST_PAGES
+    ) {
       cursor = "";
     } else {
       seenCursors.add(nextCursor);
@@ -2425,7 +3007,187 @@ async function fetchRedditPostComments({
     }
   } while (cursor);
 
-  return { comments, post };
+  return { comments, post, meta };
+}
+
+function getRawEmbeddedReplies(comment) {
+  const replies = comment?.replies;
+
+  if (Array.isArray(replies)) return replies;
+
+  if (replies && typeof replies === "object") {
+    for (const key of ["data", "children", "comments", "items"]) {
+      if (Array.isArray(replies[key])) return replies[key];
+    }
+  }
+
+  return [];
+}
+
+function getEmbeddedReplies(comment) {
+  return getRawEmbeddedReplies(comment).filter(
+    (reply) => reply && typeof reply === "object" && readString(reply.id),
+  );
+}
+
+function getDeclaredReplyCount(comment) {
+  return Math.max(
+    readNumber(comment?.replyCount, 0),
+    readNumber(comment?.repliesCount, 0),
+    readNumber(comment?.numReplies, 0),
+    readNumber(comment?.num_replies, 0),
+    getRawEmbeddedReplies(comment).length,
+  );
+}
+
+function addCommentTree({
+  comments,
+  parentId = "",
+  storedComments,
+  seenCommentIds,
+  replyQueue,
+}) {
+  for (const comment of comments) {
+    if (!comment || typeof comment !== "object") continue;
+
+    const commentId = readString(comment.id);
+    if (!commentId) continue;
+
+    const embeddedReplies = getEmbeddedReplies(comment);
+    const normalizedComment = {
+      ...comment,
+      parentId: readString(comment.parentId) || parentId || "",
+    };
+
+    if (!seenCommentIds.has(commentId)) {
+      seenCommentIds.add(commentId);
+      storedComments.push(normalizedComment);
+    }
+
+    const declaredReplyCount = getDeclaredReplyCount(comment);
+
+    if (declaredReplyCount > embeddedReplies.length) {
+      replyQueue.push({ commentId });
+    }
+
+    if (embeddedReplies.length > 0) {
+      addCommentTree({
+        comments: embeddedReplies,
+        parentId: commentId,
+        storedComments,
+        seenCommentIds,
+        replyQueue,
+      });
+    }
+  }
+}
+
+async function fetchCompleteRedditCommentThread({
+  apiKey,
+  accountId,
+  postId,
+  subreddit,
+  accountUsername = "",
+}) {
+  const firstPage = await fetchRedditPostComments({
+    apiKey,
+    accountId,
+    postId,
+    subreddit,
+  });
+
+  const storedComments = [];
+  const seenCommentIds = new Set();
+  const fetchedReplyParents = new Set();
+  const replyQueue = [];
+
+  addCommentTree({
+    comments: firstPage.comments,
+    storedComments,
+    seenCommentIds,
+    replyQueue,
+  });
+
+  // Always ask Zernio directly for replies to comments owned by the connected
+  // Reddit account. Some Reddit responses omit replyCount/replies even though
+  // Reddit itself shows a reply notification, so relying only on replyCount can
+  // silently miss replies to our own comments on someone else's post.
+  // Some Zernio Reddit comment payloads put ownership on `comment.isOwner`
+  // or `comment.author.isOwner` instead of `comment.from.isOwner`. Also fall
+  // back to the connected Reddit username when an ownership flag is omitted.
+  for (const comment of storedComments) {
+    const ownerCommentId = readString(comment?.id);
+
+    if (
+      ownerCommentId &&
+      isOwnedRedditComment(comment, accountUsername)
+    ) {
+      replyQueue.push({ commentId: ownerCommentId });
+    }
+  }
+
+  // Reddit/Zernio does not always embed every nested reply in the top-level
+  // thread response. Follow comment reply counts with the documented
+  // ?commentId=... query so replies to OUR comments are not silently missed.
+  while (replyQueue.length > 0) {
+    const batch = [];
+
+    while (replyQueue.length > 0 && batch.length < REPLY_CONCURRENCY) {
+      const item = replyQueue.shift();
+
+      if (
+        !item ||
+        fetchedReplyParents.has(item.commentId)
+      ) {
+        continue;
+      }
+
+      fetchedReplyParents.add(item.commentId);
+      batch.push(item);
+    }
+
+    if (batch.length === 0) continue;
+
+    const results = await Promise.allSettled(
+      batch.map((item) =>
+        fetchRedditPostComments({
+          apiKey,
+          accountId,
+          postId,
+          subreddit,
+          commentId: item.commentId,
+        }),
+      ),
+    );
+
+    results.forEach((result, index) => {
+      const parent = batch[index];
+
+      if (result.status !== "fulfilled") {
+        logger.warn("Could not fetch Reddit comment replies for notification polling", {
+          accountId,
+          postId,
+          commentId: parent.commentId,
+          error: getErrorMessage(result.reason),
+        });
+        return;
+      }
+
+      addCommentTree({
+        comments: result.value.comments,
+        parentId: parent.commentId,
+        storedComments,
+        seenCommentIds,
+        replyQueue,
+      });
+    });
+  }
+
+  return {
+    comments: storedComments,
+    post: firstPage.post,
+    meta: firstPage.meta,
+  };
 }
 
 function flattenComments(comments) {
@@ -2453,49 +3215,39 @@ function flattenComments(comments) {
 }
 
 async function findScheduledNotificationUsers() {
-  const userIds = new Set();
-  const results = await Promise.allSettled([
-    db.collectionGroup("integrationSyncs").limit(500).get(),
-    db.collectionGroup("redditChats").limit(500).get(),
-  ]);
+  const snapshot = await db
+    .collectionGroup("Integrations")
+    .where("platform", "==", "reddit")
+    .limit(500)
+    .get();
 
-  if (results[0].status === "fulfilled") {
-    results[0].value.docs.forEach((document) => {
-      const data = document.data() || {};
-      if (readString(data.platform).toLowerCase() !== "reddit") return;
+  const grouped = new Map();
 
-      const uid = getUserIdFromDocumentPath(document.ref.path);
-      if (uid) userIds.add(uid);
-    });
-  } else {
-    logger.warn("Could not discover Reddit integrations for notification polling", {
-      error: getErrorMessage(results[0].reason),
-    });
+  for (const document of snapshot.docs) {
+    const context = getWorkspaceContextFromIntegrationDocument(document);
+    if (!context || !context.accountId) continue;
+
+    cacheWorkspaceContext(context);
+
+    const key = `${context.organisationId}:${context.workspaceId}:${context.uid}`;
+    const existing = grouped.get(key) || {
+      uid: context.uid,
+      organisationId: context.organisationId,
+      workspaceId: context.workspaceId,
+      accountIds: [],
+    };
+
+    if (!existing.accountIds.includes(context.accountId)) {
+      existing.accountIds.push(context.accountId);
+    }
+
+    grouped.set(key, existing);
   }
 
-  if (results[1].status === "fulfilled") {
-    results[1].value.docs.forEach((document) => {
-      const uid = getUserIdFromDocumentPath(document.ref.path);
-      if (uid) userIds.add(uid);
-    });
-  } else {
-    logger.warn("Could not discover Reddit chats for notification polling", {
-      error: getErrorMessage(results[1].reason),
-    });
-  }
-
-  const selectedUserIds = Array.from(userIds).slice(
+  return Array.from(grouped.values()).slice(
     0,
     MAX_USERS_PER_SCHEDULED_RUN,
   );
-  const users = [];
-
-  for (const uid of selectedUserIds) {
-    const accountIds = await findNotificationAccountIdsForUser(uid);
-    if (accountIds.length > 0) users.push({ uid, accountIds });
-  }
-
-  return users;
 }
 
 async function createPolledCommentNotification({
@@ -2508,14 +3260,10 @@ async function createPolledCommentNotification({
   const commentId = readString(comment.id);
   if (!commentId) return false;
 
-  const username = normalizeRedditUsername(
-    readString(comment.from?.username) ||
-      readString(comment.from?.name) ||
-      readString(comment.authorUsername) ||
-      readString(comment.author),
-  );
+  const username = getPolledCommentUsername(comment);
   const avatarUrl = await resolveStoredRedditAvatar({
     uid,
+    accountId,
     username,
     sourceData: [comment, comment.from, comment.author],
   });
@@ -2533,15 +3281,15 @@ async function createPolledCommentNotification({
     postId,
     commentId,
   )}`;
-  const notificationRef = db
-    .collection("users")
-    .doc(uid)
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const notificationRef = personRef
     .collection("notifications")
     .doc(notificationId);
 
   const [existing, duplicateByCommentId] = await Promise.all([
     notificationRef.get(),
-    notificationExistsForComment({ uid, commentId }),
+    notificationExistsForComment({ uid, accountId, commentId }),
   ]);
 
   if (existing.exists || duplicateByCommentId) return false;
@@ -2582,11 +3330,286 @@ async function createPolledCommentNotification({
 
   await markPersonReplied(
     uid,
+    accountId,
     username,
     href,
     commentCreatedAt || new Date(),
   );
   return true;
+}
+
+
+function getTrackedOutboundCommentId(data) {
+  return (
+    readString(data?.response?.commentId) ||
+    readString(data?.publishedCommentId) ||
+    readString(data?.commentId) ||
+    readString(data?.lastOutreachCommentId)
+  );
+}
+
+function getTrackedOutboundPostId(data) {
+  return (
+    readString(data?.postId) ||
+    readString(data?.response?.postId) ||
+    readString(data?.platformPostId)
+  );
+}
+
+function getTrackedOutboundPostedAtMs(data) {
+  return (
+    parseDateMilliseconds(data?.postedAt) ||
+    parseDateMilliseconds(data?.createdAt) ||
+    parseDateMilliseconds(data?.startedAt) ||
+    parseDateMilliseconds(data?.updatedAt)
+  );
+}
+
+function getTrackedOutboundLastPolledAtMs(data) {
+  return readNumber(data?.replyPollLastCheckedAtMs, 0);
+}
+
+async function findTrackedOutboundCommentsForAccount({
+  uid,
+  accountId,
+  limit,
+}) {
+  const { workspaceRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const snapshot = await workspaceRef
+    .collection("redditCommentPosts")
+    .where("accountId", "==", accountId)
+    .limit(MAX_TRACKED_OUTBOUND_COMMENT_DOCS)
+    .get();
+
+  const now = Date.now();
+  const cutoff = now - TRACKED_OUTBOUND_COMMENT_LOOKBACK_MS;
+
+  return snapshot.docs
+    .map((document) => {
+      const data = document.data() || {};
+      return {
+        document,
+        data,
+        postId: getTrackedOutboundPostId(data),
+        ownerCommentId: getTrackedOutboundCommentId(data),
+        postedAtMs: getTrackedOutboundPostedAtMs(data),
+        lastPolledAtMs: getTrackedOutboundLastPolledAtMs(data),
+      };
+    })
+    .filter((item) => {
+      if (readString(item.data.status).toLowerCase() !== "posted") return false;
+      if (!item.postId || !item.ownerCommentId) return false;
+
+      // Older documents without timestamps are still eligible; existing
+      // notification de-duplication prevents duplicate notifications.
+      return !item.postedAtMs || item.postedAtMs >= cutoff;
+    })
+    .sort((first, second) => {
+      // Round-robin active outbound comments by checking the least recently
+      // polled thread first. New/unpolled comments naturally come first.
+      if (first.lastPolledAtMs !== second.lastPolledAtMs) {
+        return first.lastPolledAtMs - second.lastPolledAtMs;
+      }
+      return second.postedAtMs - first.postedAtMs;
+    })
+    .slice(0, Math.max(0, limit));
+}
+
+async function pollTrackedOutboundCommentReplies({
+  uid,
+  accountId,
+  apiKey,
+  limit = MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
+}) {
+  const trackedComments = await findTrackedOutboundCommentsForAccount({
+    uid,
+    accountId,
+    limit,
+  });
+
+  let trackedCommentsChecked = 0;
+  let repliesChecked = 0;
+  let notificationsCreated = 0;
+
+  for (const tracked of trackedComments) {
+    const checkedAtMs = Date.now();
+    const postingRef = tracked.document.ref;
+
+    try {
+      const response = await fetchRedditPostComments({
+        apiKey,
+        accountId,
+        postId: tracked.postId,
+        subreddit:
+          readString(tracked.data.subreddit) ||
+          readString(tracked.data.response?.subreddit),
+        commentId: tracked.ownerCommentId,
+      });
+
+      trackedCommentsChecked += 1;
+
+      const comments = flattenComments(
+        Array.isArray(response.comments) ? response.comments : [],
+      );
+      const previousCheckedAtMs = tracked.lastPolledAtMs;
+      const initialCutoffMs = Math.max(
+        tracked.postedAtMs || 0,
+        checkedAtMs - INITIAL_TRACKED_REPLY_BACKFILL_MS,
+      );
+      const cutoffMs = previousCheckedAtMs || initialCutoffMs;
+      const notificationPost = {
+        ...(response.post && typeof response.post === "object"
+          ? response.post
+          : {}),
+        id: tracked.postId,
+        accountId,
+        subreddit:
+          readString(response.post?.subreddit) ||
+          readString(tracked.data.subreddit) ||
+          null,
+        permalink:
+          readString(response.post?.permalink) ||
+          readString(tracked.data.sourceUrl) ||
+          null,
+      };
+
+      for (const rawComment of comments) {
+        const replyId = readString(rawComment?.id);
+        if (!replyId || replyId === tracked.ownerCommentId) continue;
+        if (isOwnedRedditComment(rawComment)) continue;
+
+        const createdAtMs = parseDateMilliseconds(
+          getCommentCreatedAt(rawComment),
+        );
+
+        // If Zernio includes a timestamp, only process replies newer than our
+        // checkpoint. Payloads without a timestamp are safe because the
+        // notification layer de-duplicates by Reddit commentId.
+        if (createdAtMs && cutoffMs && createdAtMs <= cutoffMs) continue;
+
+        repliesChecked += 1;
+
+        const comment = {
+          ...rawComment,
+          parentId:
+            readString(rawComment.parentId) || tracked.ownerCommentId,
+        };
+
+        const created = await createPolledCommentNotification({
+          uid,
+          accountId,
+          post: notificationPost,
+          comment,
+          initialBackfill: !previousCheckedAtMs,
+        });
+
+        if (created) notificationsCreated += 1;
+      }
+
+      await postingRef.set(
+        {
+          replyPollLastCheckedAtMs: checkedAtMs,
+          replyPollLastCheckedAt: FieldValue.serverTimestamp(),
+          replyPollLastReplyCount: comments.length,
+          replyPollLastError: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    } catch (error) {
+      logger.warn("Could not poll replies to tracked Reddit outreach comment", {
+        uid,
+        accountId,
+        postId: tracked.postId,
+        commentId: tracked.ownerCommentId,
+        error: getErrorMessage(error),
+      });
+
+      await postingRef.set(
+        {
+          replyPollLastAttemptAtMs: checkedAtMs,
+          replyPollLastAttemptAt: FieldValue.serverTimestamp(),
+          replyPollLastError: truncate(getErrorMessage(error), 500),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
+  }
+
+  return {
+    trackedCommentsChecked,
+    repliesChecked,
+    notificationsCreated,
+  };
+}
+
+function stableBackgroundFallbackBucket(uid, accountId) {
+  const digest = createHash("sha256")
+    .update(`${uid}:${accountId}`)
+    .digest();
+
+  return digest.readUInt32BE(0) % BACKGROUND_FULL_FALLBACK_BUCKET_COUNT;
+}
+
+function shouldRunBackgroundFullFallback(uid, accountId, now = Date.now()) {
+  const minuteBucket =
+    Math.floor(now / 60_000) % BACKGROUND_FULL_FALLBACK_BUCKET_COUNT;
+
+  return stableBackgroundFallbackBucket(uid, accountId) === minuteBucket;
+}
+
+async function pollAccountBaseFallback({ uid, accountId, apiKey }) {
+  const context = await requireWorkspaceContextForUid(uid, accountId);
+  const integrationData = context.integrationData || {};
+  const accountUsername =
+    normalizeRedditUsername(integrationData.redditUsername) ||
+    normalizeRedditUsername(integrationData.username) ||
+    normalizeRedditUsername(integrationData.displayName);
+
+  const conversationSummary = await pollAccountConversations({
+    uid,
+    accountId,
+    apiKey,
+  });
+
+  const posts = await fetchCommentedRedditPosts(apiKey, accountId);
+  let notificationsCreated = conversationSummary.notificationsCreated;
+  let commentNotificationsCreated = 0;
+  let commentThreadsFetched = 0;
+  let commentsChecked = 0;
+
+  for (const post of posts) {
+    const result = await processPostMetrics({
+      uid,
+      accountId,
+      apiKey,
+      accountUsername,
+      post,
+      allowCommentThreadFetch:
+        commentThreadsFetched <
+        MAX_REDDIT_COMMENT_THREAD_FETCHES_PER_BASE_RUN,
+    });
+
+    notificationsCreated += result.notificationsCreated;
+    commentNotificationsCreated +=
+      readNumber(result.commentNotificationsCreated, 0);
+    commentsChecked += readNumber(result.commentsChecked, 0);
+
+    if (result.commentThreadFetched) {
+      commentThreadsFetched += 1;
+    }
+  }
+
+  return {
+    conversationsChecked: conversationSummary.conversationsChecked,
+    postsChecked: posts.length,
+    commentThreadsFetched,
+    commentsChecked,
+    commentNotificationsCreated,
+    notificationsCreated,
+  };
 }
 
 function isRedditPersonNotificationData(data) {
@@ -2606,11 +3629,10 @@ function isRedditPersonNotificationData(data) {
   );
 }
 
-async function backfillRedditNotificationAvatars(uid) {
-  const notificationsRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("notifications");
+async function backfillRedditNotificationAvatars(uid, accountId = "") {
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const notificationsRef = personRef.collection("notifications");
   const snapshot = await notificationsRef.limit(300).get();
 
   let batch = db.batch();
@@ -2642,6 +3664,7 @@ async function backfillRedditNotificationAvatars(uid) {
 
     const avatarUrl = await resolveStoredRedditAvatar({
       uid,
+      accountId: readString(data.accountId) || accountId,
       username,
       sourceData: [data],
     });
@@ -2670,26 +3693,46 @@ async function backfillRedditNotificationAvatars(uid) {
   return avatarsBackfilled;
 }
 
-async function processPostMetrics({ uid, accountId, apiKey, post }) {
+async function processPostMetrics({
+  uid,
+  accountId,
+  apiKey,
+  accountUsername = "",
+  post,
+  allowCommentThreadFetch = true,
+}) {
   const postId = readString(post.id);
-  if (!postId) return { notificationsCreated: 0 };
+  if (!postId) {
+    return {
+      notificationsCreated: 0,
+      commentNotificationsCreated: 0,
+      commentsChecked: 0,
+      commentThreadFetched: false,
+    };
+  }
 
-  const stateRef = db
-    .collection("users")
-    .doc(uid)
+  const { personRef } =
+    await requireWorkspaceContextForUid(uid, accountId);
+  const stateRef = personRef
     .collection("zernioNotificationState")
     .doc(createDocumentId("reddit-post", accountId, postId));
 
   const stateSnapshot = await stateRef.get();
   const previous = stateSnapshot.exists ? stateSnapshot.data() : null;
+
   const likeCount = readNumber(post.likeCount, 0);
   const commentCount = readNumber(post.commentCount, 0);
   const previousLikeCount = readNumber(previous?.likeCount, 0);
   const previousCommentCount = readNumber(previous?.commentCount, 0);
-  const previousCheckedAtMs = readNumber(previous?.checkedAtMs, 0);
-  const needsInitialBackfill = !readBoolean(
-    previous?.initialBackfillCompleted,
+  const needsInitialBackfill = !readBoolean(previous?.initialBackfillCompleted);
+  const previousCommentBackfillVersion = readNumber(
+    previous?.commentNotificationBackfillVersion,
+    0,
   );
+  const needsCommentBackfill =
+    previousCommentBackfillVersion <
+    REDDIT_COMMENT_NOTIFICATION_BACKFILL_VERSION;
+
   const checkedAtMs = Date.now();
   const postActivityAt = getPostActivityAt(post);
   const postActivityAtMs = parseDateMilliseconds(postActivityAt);
@@ -2697,11 +3740,15 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
     postActivityAtMs &&
       postActivityAtMs >= checkedAtMs - INITIAL_NOTIFICATION_BACKFILL_MS,
   );
-  let notificationsCreated = 0;
 
-  const hasNewUpvotes = Boolean(
-    previous && likeCount > previousLikeCount,
-  );
+  let notificationsCreated = 0;
+  let commentNotificationsCreated = 0;
+  let commentsChecked = 0;
+  let commentThreadFetched = false;
+  let commentThreadSucceeded = false;
+  let commentThreadError = "";
+
+  const hasNewUpvotes = Boolean(previous && likeCount > previousLikeCount);
   const shouldBackfillUpvotes = Boolean(
     needsInitialBackfill &&
       recentEnoughForBackfill &&
@@ -2717,9 +3764,7 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
       postId,
       likeCount,
     )}`;
-    const notificationRef = db
-      .collection("users")
-      .doc(uid)
+    const notificationRef = personRef
       .collection("notifications")
       .doc(notificationId);
     const existingNotification = await notificationRef.get();
@@ -2727,7 +3772,9 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
     if (!existingNotification.exists) {
       const label = delta === 1 ? "upvote" : "upvotes";
       const postPreview = truncate(
-        readString(post.content) || "Your Reddit activity",
+        readString(post.content) ||
+          readString(post.title) ||
+          "Your Reddit activity",
         140,
       );
 
@@ -2739,9 +3786,7 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
           href: readString(post.permalink) || "/inbox/comments",
           eventId: notificationId,
           accountId,
-          createdAt: shouldBackfillUpvotes
-            ? postActivityAt
-            : new Date(),
+          createdAt: shouldBackfillUpvotes ? postActivityAt : new Date(),
           extra: {
             postId,
             previousLikeCount: hasNewUpvotes ? previousLikeCount : 0,
@@ -2761,141 +3806,204 @@ async function processPostMetrics({ uid, accountId, apiKey, post }) {
 
   const hasNewComments = Boolean(
     previous &&
-      commentCount > previousCommentCount &&
-      previousCheckedAtMs > 0,
-  );
-  const shouldBackfillComments = Boolean(
-    needsInitialBackfill && commentCount > 0,
+      commentCount > previousCommentCount
   );
 
-  if (hasNewComments || shouldBackfillComments) {
-    const { comments, post: postDetails } = await fetchRedditPostComments({
-      apiKey,
-      accountId,
-      postId,
-      subreddit: readString(post.subreddit),
-    });
-    const flattened = flattenComments(comments);
-    const ownerCommentIds = new Set(
-      flattened
-        .filter((comment) => readBoolean(comment.from?.isOwner))
-        .map((comment) => readString(comment.id))
-        .filter(Boolean),
+  const shouldBackfillRecentComments = Boolean(
+    needsCommentBackfill &&
+      commentCount > 0 &&
+      recentEnoughForBackfill
+  );
+
+  const shouldFetchCommentThread = Boolean(
+    apiKey &&
+      allowCommentThreadFetch &&
+      commentCount > 0 &&
+      (shouldBackfillRecentComments || hasNewComments)
+  );
+
+  if (shouldFetchCommentThread) {
+    commentThreadFetched = true;
+
+    const previousCommentCheckedAtMs = readNumber(
+      previous?.commentThreadCheckedAtMs,
+      readNumber(previous?.checkedAtMs, 0),
     );
-    const accountUsername = normalizeComparableUsername(post.accountUsername);
-    const postAuthor = normalizeComparableUsername(postDetails?.author);
-    const postIsOwned = Boolean(
-      accountUsername && postAuthor && accountUsername === postAuthor,
-    );
-    const commentCutoffMs = shouldBackfillComments
+
+    const cutoffMs = shouldBackfillRecentComments
       ? checkedAtMs - INITIAL_NOTIFICATION_BACKFILL_MS
-      : previousCheckedAtMs;
+      : previousCommentCheckedAtMs;
 
-    for (const comment of flattened) {
-      if (readBoolean(comment.from?.isOwner)) continue;
-
-      const createdAtMs = parseDateMilliseconds(getCommentCreatedAt(comment));
-      if (!createdAtMs || createdAtMs <= commentCutoffMs) continue;
-
-      const parentId = readString(comment.parentId);
-      const isRelevant =
-        postIsOwned || (parentId && ownerCommentIds.has(parentId));
-      if (!isRelevant) continue;
-
-      const created = await createPolledCommentNotification({
+    try {
+      const commentSummary = await pollPostCommentNotifications({
         uid,
         accountId,
+        apiKey,
         post,
-        comment,
-        initialBackfill: shouldBackfillComments,
+        accountUsername,
+        cutoffMs,
+        initialBackfill: shouldBackfillRecentComments,
       });
 
-      if (created) notificationsCreated += 1;
+      commentThreadSucceeded = true;
+      commentsChecked = readNumber(commentSummary.commentsChecked, 0);
+      commentNotificationsCreated = readNumber(
+        commentSummary.notificationsCreated,
+        0,
+      );
+      notificationsCreated += commentNotificationsCreated;
+    } catch (error) {
+      commentThreadError = getErrorMessage(error);
+
+      logger.warn("Could not backfill Reddit comment notifications", {
+        uid,
+        accountId,
+        postId,
+        error: commentThreadError,
+      });
     }
   }
 
-  await stateRef.set(
-    {
-      provider: "zernio",
-      platform: "reddit",
-      accountId,
-      postId,
-      subreddit: readString(post.subreddit) || null,
-      permalink: readString(post.permalink) || null,
-      likeCount,
-      commentCount,
-      checkedAtMs,
-      checkedAt: FieldValue.serverTimestamp(),
-      initializedAt:
-        previous?.initializedAt || FieldValue.serverTimestamp(),
-      initialBackfillCompleted: true,
-      initialBackfillCompletedAt:
-        previous?.initialBackfillCompletedAt ||
-        FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
+  const stateUpdate = {
+    provider: "zernio",
+    platform: "reddit",
+    accountId,
+    postId,
+    subreddit: readString(post.subreddit) || null,
+    permalink: readString(post.permalink) || null,
+    likeCount,
+    commentCount,
+    checkedAtMs,
+    checkedAt: FieldValue.serverTimestamp(),
+    initializedAt:
+      previous?.initializedAt || FieldValue.serverTimestamp(),
+    initialBackfillCompleted: true,
+    initialBackfillCompletedAt:
+      previous?.initialBackfillCompletedAt || FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
 
-  return { notificationsCreated };
+  if (commentThreadSucceeded) {
+    stateUpdate.commentNotificationBackfillVersion =
+      REDDIT_COMMENT_NOTIFICATION_BACKFILL_VERSION;
+    stateUpdate.commentNotificationBackfillCompleted = true;
+    stateUpdate.commentNotificationBackfillCompletedAt =
+      previous?.commentNotificationBackfillCompletedAt ||
+      FieldValue.serverTimestamp();
+    stateUpdate.commentThreadCheckedAtMs = checkedAtMs;
+    stateUpdate.commentThreadCheckedAt = FieldValue.serverTimestamp();
+    stateUpdate.commentPollingMode = "webhook_plus_thread_delta";
+    stateUpdate.commentPollingReason =
+      "Webhooks remain realtime; recent/changed Reddit comment threads are also checked as a fallback.";
+    stateUpdate.commentThreadLastError = FieldValue.delete();
+  } else if (commentThreadFetched && commentThreadError) {
+    // Leave the version untouched so a later refresh retries the backfill.
+    stateUpdate.commentPollingMode = "webhook_plus_thread_retry";
+    stateUpdate.commentPollingReason =
+      "Comment thread fallback failed and will retry on a later refresh.";
+    stateUpdate.commentThreadLastAttemptAtMs = checkedAtMs;
+    stateUpdate.commentThreadLastAttemptAt = FieldValue.serverTimestamp();
+    stateUpdate.commentThreadLastError = truncate(commentThreadError, 500);
+  } else if (needsCommentBackfill && !recentEnoughForBackfill) {
+    // Old posts do not need to be crawled. Mark this version complete for that
+    // post so future refreshes only react to a real comment-count increase.
+    stateUpdate.commentNotificationBackfillVersion =
+      REDDIT_COMMENT_NOTIFICATION_BACKFILL_VERSION;
+    stateUpdate.commentNotificationBackfillCompleted = true;
+    stateUpdate.commentNotificationBackfillCompletedAt =
+      previous?.commentNotificationBackfillCompletedAt ||
+      FieldValue.serverTimestamp();
+    stateUpdate.commentPollingMode = "webhook_plus_thread_delta";
+    stateUpdate.commentPollingReason =
+      "Historical post is outside the notification backfill window; future comment-count changes remain eligible for fallback checks.";
+  } else if (
+    needsCommentBackfill &&
+    commentCount === 0
+  ) {
+    stateUpdate.commentNotificationBackfillVersion =
+      REDDIT_COMMENT_NOTIFICATION_BACKFILL_VERSION;
+    stateUpdate.commentNotificationBackfillCompleted = true;
+    stateUpdate.commentNotificationBackfillCompletedAt =
+      previous?.commentNotificationBackfillCompletedAt ||
+      FieldValue.serverTimestamp();
+    stateUpdate.commentPollingMode = "webhook_plus_thread_delta";
+    stateUpdate.commentPollingReason =
+      "No comments to backfill; future comment-count changes remain eligible for fallback checks.";
+  } else if (!needsCommentBackfill) {
+    stateUpdate.commentPollingMode =
+      readString(previous?.commentPollingMode) ||
+      "webhook_plus_thread_delta";
+    stateUpdate.commentPollingReason =
+      readString(previous?.commentPollingReason) ||
+      "Webhooks remain realtime; comment-count changes trigger a bounded thread fallback.";
+  }
+
+  await stateRef.set(stateUpdate, { merge: true });
+
+  return {
+    notificationsCreated,
+    commentNotificationsCreated,
+    commentsChecked,
+    commentThreadFetched,
+  };
 }
 
-async function pollAccountEngagement({ uid, accountId, apiKey }) {
-  const conversationSummary = await pollAccountConversations({
+async function pollAccountEngagement({
+  uid,
+  accountId,
+  apiKey,
+  trackedCommentLimit = MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
+  includeBaseFallback = false,
+}) {
+  // Exact targeted reply polling for comments posted through Bantico. This is
+  // the piece that catches "someone replied to my comment on another user's
+  // Reddit post" without scanning unrelated threads.
+  const trackedReplySummary = await pollTrackedOutboundCommentReplies({
     uid,
     accountId,
     apiKey,
+    limit: trackedCommentLimit,
   });
-  const posts = await fetchCommentedRedditPosts(apiKey, accountId);
-  let notificationsCreated = conversationSummary.notificationsCreated;
-  let commentThreadsFetched = 0;
 
-  for (const post of posts) {
-    const stateRef = db
-      .collection("users")
-      .doc(uid)
-      .collection("zernioNotificationState")
-      .doc(createDocumentId("reddit-post", accountId, readString(post.id)));
-    const state = await stateRef.get();
-    const stateData = state.data() || {};
-    const previousCommentCount = readNumber(stateData.commentCount, 0);
-    const commentCount = readNumber(post.commentCount, 0);
-    const needsInitialBackfill = !readBoolean(
-      stateData.initialBackfillCompleted,
-    );
-    const needsCommentThread = Boolean(
-      commentCount > 0 &&
-        (needsInitialBackfill ||
-          (state.exists && commentCount > previousCommentCount)),
-    );
+  let baseSummary = {
+    conversationsChecked: 0,
+    postsChecked: 0,
+    commentThreadsFetched: 0,
+    commentsChecked: 0,
+    commentNotificationsCreated: 0,
+    notificationsCreated: 0,
+  };
 
-    if (
-      needsCommentThread &&
-      commentThreadsFetched >= MAX_COMMENT_THREADS_PER_ACCOUNT
-    ) {
-      // Leave the checkpoint untouched so this post is retried on the next run
-      // instead of permanently skipping its missing or new comments.
-      continue;
-    }
-
-    if (needsCommentThread) {
-      commentThreadsFetched += 1;
-    }
-
-    const result = await processPostMetrics({
+  // DMs/comments delivered by Zernio webhooks remain realtime. The expensive
+  // API fallback is distributed over time so multiple users do not all consume
+  // the Zernio request quota in the same minute.
+  if (includeBaseFallback) {
+    baseSummary = await pollAccountBaseFallback({
       uid,
       accountId,
       apiKey,
-      post,
     });
-
-    notificationsCreated += result.notificationsCreated;
   }
 
   return {
-    conversationsChecked: conversationSummary.conversationsChecked,
-    postsChecked: posts.length,
-    notificationsCreated,
+    conversationsChecked: baseSummary.conversationsChecked,
+    postsChecked: baseSummary.postsChecked,
+    trackedCommentsChecked: trackedReplySummary.trackedCommentsChecked,
+    repliesChecked: trackedReplySummary.repliesChecked,
+    commentThreadsFetched:
+      readNumber(baseSummary.commentThreadsFetched, 0) +
+      trackedReplySummary.trackedCommentsChecked,
+    commentsChecked:
+      readNumber(baseSummary.commentsChecked, 0) +
+      trackedReplySummary.repliesChecked,
+    commentNotificationsCreated:
+      readNumber(baseSummary.commentNotificationsCreated, 0) +
+      trackedReplySummary.notificationsCreated,
+    commentPollingMode: "webhook_plus_bounded_thread_fallback",
+    baseFallbackRan: includeBaseFallback,
+    notificationsCreated:
+      baseSummary.notificationsCreated +
+      trackedReplySummary.notificationsCreated,
   };
 }
 
@@ -2925,15 +4033,38 @@ const refreshMyZernioRedditNotifications = onCall(
       );
     }
 
-    const accountIds = await findNotificationAccountIdsForUser(uid);
+    const requestContext = await resolveWorkspaceContextForRequest({
+      uid,
+      organisationId: request.data?.organisationId,
+      workspaceId: request.data?.workspaceId,
+    });
+    const targetUid = requestContext.uid;
+    const accountIds = requestContext.accountId
+      ? [requestContext.accountId]
+      : [];
+
+    logger.info("Manual Reddit notification refresh started", {
+      uid,
+      targetUid,
+      organisationId: requestContext.organisationId,
+      workspaceId: requestContext.workspaceId,
+      accountIds,
+      accountsProcessed: accountIds.length,
+    });
+
     const summaries = [];
 
     for (const accountId of accountIds) {
       try {
         const summary = await pollAccountEngagement({
-          uid,
+          uid: targetUid,
           accountId,
           apiKey,
+          trackedCommentLimit:
+            MAX_MANUAL_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
+          // A user-triggered refresh should actually fetch DMs/posts/comments
+          // immediately. The 10-minute bucket is only for the scheduled fallback.
+          includeBaseFallback: true,
         });
 
         summaries.push({
@@ -2942,7 +4073,7 @@ const refreshMyZernioRedditNotifications = onCall(
         });
       } catch (error) {
         logger.error("Manual Zernio Reddit notification refresh failed", {
-          uid,
+          uid: targetUid,
           accountId,
           error: getErrorMessage(error),
         });
@@ -2960,7 +4091,10 @@ const refreshMyZernioRedditNotifications = onCall(
     let avatarsBackfilled = 0;
 
     try {
-      avatarsBackfilled = await backfillRedditNotificationAvatars(uid);
+      avatarsBackfilled = await backfillRedditNotificationAvatars(
+        targetUid,
+        requestContext.accountId,
+      );
     } catch (error) {
       logger.error("Could not backfill Reddit notification avatars", {
         uid,
@@ -2968,14 +4102,23 @@ const refreshMyZernioRedditNotifications = onCall(
       });
     }
 
+    const notificationsCreated = summaries.reduce(
+      (total, summary) => total + readNumber(summary.notificationsCreated, 0),
+      0,
+    );
+
+    logger.info("Manual Reddit notification refresh completed", {
+      uid,
+      accountsProcessed: accountIds.length,
+      notificationsCreated,
+      summaries,
+    });
+
     return {
       success: true,
       accountsProcessed: accountIds.length,
       avatarsBackfilled,
-      notificationsCreated: summaries.reduce(
-        (total, summary) => total + readNumber(summary.notificationsCreated, 0),
-        0,
-      ),
+      notificationsCreated,
       summaries,
     };
   },
@@ -2983,7 +4126,7 @@ const refreshMyZernioRedditNotifications = onCall(
 
 const refreshZernioRedditNotificationFallback = onSchedule(
   {
-    schedule: "every 15 minutes",
+    schedule: "every 1 minutes",
     timeZone: "Europe/Berlin",
     region: "europe-west1",
     timeoutSeconds: 900,
@@ -3009,6 +4152,10 @@ const refreshZernioRedditNotificationFallback = onSchedule(
             uid: user.uid,
             accountId,
             apiKey,
+            trackedCommentLimit:
+              MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
+            includeBaseFallback:
+              shouldRunBackgroundFullFallback(user.uid, accountId),
           });
 
           summaries.push({
@@ -3028,6 +4175,7 @@ const refreshZernioRedditNotificationFallback = onSchedule(
       try {
         const avatarsBackfilled = await backfillRedditNotificationAvatars(
           user.uid,
+          user.accountIds[0] || "",
         );
 
         if (avatarsBackfilled > 0) {

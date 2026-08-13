@@ -838,6 +838,96 @@ async function analyzeOpportunityWithOpenAI({
   return JSON.parse(outputText);
 }
 
+async function syncOpportunityAnalysisToRelationship({
+  uid,
+  relationshipId,
+  trackedSearchId,
+  resultId,
+  analysis,
+  latestEvidence,
+}) {
+  if (!relationshipId) {
+    return;
+  }
+
+  const relationshipRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("relationships")
+    .doc(relationshipId);
+
+  const relationshipSnapshot =
+    await relationshipRef.get();
+
+  if (!relationshipSnapshot.exists) {
+    return;
+  }
+
+  const relationship =
+    relationshipSnapshot.data() || {};
+  const currentWhoTheyAre =
+    readString(relationship.whoTheyAre);
+  const currentNextStep =
+    readString(relationship.nextStep) ||
+    readString(relationship.nextAction);
+
+  await relationshipRef.set(
+    {
+      trackedSearchId,
+      opportunityFeedId: trackedSearchId,
+      opportunityResultId: resultId,
+      resultId,
+      opportunitySummary:
+        analysis.opportunitySummary,
+      whyTheyMatch:
+        analysis.whyTheyMatch,
+      likelyNeed:
+        analysis.likelyNeed,
+      possibleValue:
+        analysis.possibleValue,
+      intent:
+        analysis.intent,
+      intentLabel:
+        analysis.intent,
+      matchScore:
+        analysis.matchScore,
+      signals:
+        analysis.signals,
+      suggestedApproach:
+        analysis.suggestedApproach,
+      suggestedFirstMessage:
+        analysis.suggestedFirstMessage,
+      risksOrUnknowns:
+        analysis.risksOrUnknowns,
+      analysisConfidence:
+        analysis.confidence,
+      latestEvidenceTitle:
+        latestEvidence?.title || "",
+      latestEvidenceText:
+        latestEvidence?.text || "",
+      latestEvidenceUrl:
+        latestEvidence?.url || "",
+      ...(!currentWhoTheyAre ||
+      currentWhoTheyAre === "Not identified yet"
+        ? { whoTheyAre: analysis.whoTheyAre }
+        : {}),
+      ...(!currentNextStep ||
+      currentNextStep === "Review relationship" ||
+      currentNextStep === "Review this opportunity"
+        ? {
+            nextStep: analysis.suggestedApproach,
+            nextAction: analysis.suggestedApproach,
+          }
+        : {}),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+}
+
 const analyzeOpportunityAlert = onCall(
   {
     region: "europe-west1",
@@ -874,6 +964,13 @@ const analyzeOpportunityAlert = onCall(
         data.resultId,
         "resultId",
         300,
+      );
+
+    const relationshipId =
+      getOptionalString(
+        data.relationshipId,
+        "relationshipId",
+        500,
       );
 
     const redditUsername =
@@ -929,6 +1026,19 @@ const analyzeOpportunityAlert = onCall(
         evidence.length &&
       existingAnalysis.analysis
     ) {
+      await syncOpportunityAnalysisToRelationship({
+        uid,
+        relationshipId,
+        trackedSearchId:
+          resolvedTrackedSearchId,
+        resultId:
+          primaryResultId,
+        analysis:
+          existingAnalysis.analysis,
+        latestEvidence:
+          evidence[0] || null,
+      });
+
       return {
         success: true,
         cached: true,
@@ -1023,6 +1133,17 @@ const analyzeOpportunityAlert = onCall(
           merge: true,
         },
       );
+
+      await syncOpportunityAnalysisToRelationship({
+        uid,
+        relationshipId,
+        trackedSearchId:
+          resolvedTrackedSearchId,
+        resultId:
+          primaryResultId,
+        analysis,
+        latestEvidence,
+      });
 
       logger.info(
         "Opportunity alert analysis completed",

@@ -32,23 +32,29 @@ import {
 import {
   addDoc,
   collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   updateDoc,
-  doc,
+  where,
 } from "firebase/firestore";
-import { onAuthStateChanged, getAuth } from "firebase/auth";
+import { onAuthStateChanged, getAuth, type User } from "firebase/auth";
 import { usePathname, useSearchParams } from "next/navigation";
 import { db } from "@/lib/firebaseClient";
-import DeleteTaskButton from "./DeleteTaskButton";
 
 type RecordItem = {
   id: string;
   name: string;
   domain: string;
   logoUrl?: string;
+  source?: "relationship" | "watchlist" | "workspace" | "external";
+  recordId?: string;
 };
 
 type AssigneeItem = {
@@ -75,12 +81,15 @@ type TaskItem = {
   dueDate: string;
   recordName: string;
   recordDomain: string;
+  recordId?: string;
+  recordSource?: "relationship" | "watchlist" | "workspace" | "external";
   assignedTo: string;
   assignedToId?: string;
   assignedToEmail?: string;
   done: boolean;
   createdAt: unknown;
   updatedAt?: unknown;
+  firestorePath?: string;
 };
 
 type DueGroup =
@@ -152,18 +161,314 @@ const AVATAR_VARIANTS = [
   },
 ];
 
-const RECORDS: RecordItem[] = [
-  { id: "disney", name: "Disney", domain: "disney.com" },
-  { id: "intercom", name: "Intercom", domain: "intercom.com" },
-  { id: "lvmh", name: "LVMH", domain: "lvmh.com" },
-  { id: "attio", name: "Attio", domain: "attio.com" },
-  { id: "airbnb", name: "Airbnb", domain: "airbnb.com" },
-  { id: "apple", name: "Apple", domain: "apple.com" },
-  { id: "microsoft", name: "Microsoft", domain: "microsoft.com" },
-  { id: "google", name: "Google", domain: "google.com" },
-  { id: "united", name: "United Airlines", domain: "united.com" },
-  { id: "paypal", name: "PayPal", domain: "paypal.com" },
-];
+// Related records are loaded live from the active Organisation / WorkSpace.
+
+
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+function cleanWorkspaceId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function persistWorkspaceContext(context: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Storage must not block the Tasks page.
+  }
+}
+
+function readStoredWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanWorkspaceId(draft.organisationId);
+        workspaceId =
+          workspaceId ||
+          cleanWorkspaceId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Ignore malformed storage.
+  }
+
+  return { organisationId, workspaceId };
+}
+
+async function resolveWorkspaceContext(
+  user: User,
+): Promise<BanticoWorkspaceContext> {
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+
+    const organisationId =
+      params.get("organisationId")?.trim() ||
+      params.get("organizationId")?.trim() ||
+      "";
+
+    const workspaceId =
+      params.get("workspaceId")?.trim() ||
+      params.get("workSpaceId")?.trim() ||
+      "";
+
+    if (organisationId && workspaceId) {
+      const context = { organisationId, workspaceId };
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  const stored = readStoredWorkspaceContext();
+
+  if (stored.organisationId && stored.workspaceId) {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        stored.organisationId,
+        "WorkSpace",
+        stored.workspaceId,
+      ),
+    );
+
+    if (workspaceSnapshot.exists()) {
+      persistWorkspaceContext(stored);
+      return stored;
+    }
+  }
+
+  const organisations = await getDocs(
+    query(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", user.uid),
+      limit(5),
+    ),
+  );
+
+  for (const organisationDocument of organisations.docs) {
+    const organisationId = organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const selectedWorkspaceId =
+      typeof window !== "undefined"
+        ? (
+            window.localStorage.getItem(
+              "bantico:selectedWorkspaceId",
+            ) ||
+            window.localStorage.getItem("workspaceId") ||
+            ""
+          ).trim()
+        : "";
+
+    const currentWorkspaceId = cleanWorkspaceId(
+      organisationData.currentWorkspaceId,
+    );
+
+    for (const workspaceId of Array.from(
+      new Set(
+        [selectedWorkspaceId, currentWorkspaceId].filter(Boolean),
+      ),
+    )) {
+      const workspaceSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+      );
+
+      if (workspaceSnapshot.exists()) {
+        const context = { organisationId, workspaceId };
+        persistWorkspaceContext(context);
+        return context;
+      }
+    }
+
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        where("ownerUid", "==", user.uid),
+        limit(5),
+      ),
+    );
+
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId: workspaces.docs[0].id,
+      };
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  // Team members may not own the Organisation. Resolve membership through
+  // Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{uid}.
+  const allOrganisations = await getDocs(
+    query(collection(db, "Organisation"), limit(25)),
+  );
+
+  for (const organisationDocument of allOrganisations.docs) {
+    const organisationId = organisationDocument.id;
+    const workspaces = await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+        ),
+        limit(25),
+      ),
+    );
+
+    for (const workspaceDocument of workspaces.docs) {
+      const personSnapshot = await getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceDocument.id,
+          "People",
+          user.uid,
+        ),
+      );
+
+      if (!personSnapshot.exists()) continue;
+
+      const personData =
+        personSnapshot.data() as Record<string, unknown>;
+      const status = cleanText(personData.status).toLowerCase();
+
+      if (
+        status === "inactive" ||
+        status === "disabled" ||
+        status === "removed"
+      ) {
+        continue;
+      }
+
+      const context = {
+        organisationId,
+        workspaceId: workspaceDocument.id,
+      };
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation / WorkSpace could not be found.",
+  );
+}
+
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
+
+function toTimestampMillis(value: unknown) {
+  if (!value) return 0;
+
+  if (value instanceof Date) return value.getTime();
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+
+  if (typeof value === "object") {
+    const timestamp = value as {
+      seconds?: number;
+      _seconds?: number;
+      toMillis?: () => number;
+    };
+
+    if (typeof timestamp.toMillis === "function") {
+      return timestamp.toMillis();
+    }
+
+    const seconds = timestamp.seconds ?? timestamp._seconds;
+    if (typeof seconds === "number") return seconds * 1000;
+  }
+
+  return 0;
+}
 
 const GROUP_ORDER: DueGroup[] = [
   "Overdue",
@@ -538,7 +843,12 @@ function getTaskRecord(task: TaskItem): RecordItem | null {
   if (!name && !domain) return null;
 
   return {
-    id: domain || name,
+    id:
+      task.recordId && task.recordSource
+        ? `${task.recordSource}:${task.recordId}`
+        : domain || name,
+    recordId: task.recordId,
+    source: task.recordSource,
     name: name || domain,
     domain,
   };
@@ -650,6 +960,55 @@ function sortTasks(tasks: TaskItem[], sortBy: TasksSortBy) {
     if (!b.dueDate) return -1;
     return a.dueDate.localeCompare(b.dueDate);
   });
+}
+
+
+function getRelationshipRecord(
+  id: string,
+  data: Record<string, unknown>,
+  source: "relationship" | "watchlist",
+): RecordItem {
+  const redditUsername = cleanText(
+    data.redditUsername ||
+      data.username ||
+      data.authorUsername,
+  ).replace(/^u\//i, "");
+
+  const name =
+    cleanText(
+      data.displayName ||
+        data.personName ||
+        data.name ||
+        data.company ||
+        data.companyName,
+    ) ||
+    (redditUsername ? `u/${redditUsername}` : "Relationship");
+
+  const website = cleanText(
+    data.websiteUrl ||
+      data.website ||
+      data.companyWebsite ||
+      data.domain,
+  );
+
+  const domain = isLikelyDomain(website)
+    ? normalizeDomain(website)
+    : "";
+
+  const avatarUrl = cleanText(
+    data.avatarUrl ||
+      data.authorAvatarUrl ||
+      data.profileImage,
+  );
+
+  return {
+    id: `${source}:${id}`,
+    recordId: id,
+    source,
+    name,
+    domain,
+    logoUrl: avatarUrl || undefined,
+  };
 }
 
 function mergeRecords(records: RecordItem[]) {
@@ -1735,6 +2094,8 @@ function CreateTaskModal({
           dueDate,
           recordName: selectedRecord?.name || "",
           recordDomain: selectedRecord?.domain || "",
+          recordId: selectedRecord?.recordId || "",
+          recordSource: selectedRecord?.source || "workspace",
           assignedTo: selectedAssignee.name,
           assignedToId: selectedAssignee.id,
           assignedToEmail: selectedAssignee.email || "",
@@ -1935,13 +2296,11 @@ function CreateTaskModal({
 function TaskRow({
   task,
   onToggle,
-  ownerUidForReads,
-  projectId,
+  onDelete,
 }: {
   task: TaskItem;
   onToggle: () => void;
-  ownerUidForReads: string;
-  projectId: string;
+  onDelete: () => void;
 }) {
   const dueInfo = getDueInfo(task.dueDate, task.done);
   const displayDueInfo = task.done ? getDueInfo(task.dueDate, false) : dueInfo;
@@ -2006,13 +2365,23 @@ function TaskRow({
       </div>
 
       <div className="flex justify-end">
-        <DeleteTaskButton
-          ownerUidForReads={ownerUidForReads}
-          projectId={projectId}
-          taskId={task.id}
-          taskTitle={task.title || "Untitled task"}
-          variant="icon"
-        />
+        <button
+          type="button"
+          aria-label={`Delete ${task.title || "task"}`}
+          title="Delete task"
+          onClick={(event) => {
+            event.stopPropagation();
+
+            const confirmed = window.confirm(
+              `Delete "${task.title || "Untitled task"}"?`,
+            );
+
+            if (confirmed) onDelete();
+          }}
+          className="grid h-7 w-7 place-items-center rounded-[6px] text-black/30 opacity-0 transition hover:bg-black/[0.04] hover:text-black/65 group-hover:opacity-100"
+        >
+          <X size={13} strokeWidth={1.8} />
+        </button>
       </div>
     </div>
   );
@@ -2066,14 +2435,12 @@ function TaskTable({
   tasks,
   groupBy,
   onToggle,
-  ownerUidForReads,
-  projectId,
+  onDelete,
 }: {
   tasks: TaskItem[];
   groupBy: TasksGroupBy;
   onToggle: (task: TaskItem) => void;
-  ownerUidForReads: string;
-  projectId: string;
+  onDelete: (task: TaskItem) => void;
 }) {
   const groups = buildTaskGroups(tasks, groupBy);
 
@@ -2116,8 +2483,7 @@ function TaskTable({
               key={task.id}
               task={task}
               onToggle={() => onToggle(task)}
-              ownerUidForReads={ownerUidForReads}
-              projectId={projectId}
+              onDelete={() => onDelete(task)}
             />
           ))}
         </div>
@@ -2160,40 +2526,58 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
   );
 }
 
-function normalizeTaskDoc(id: string, data: any): TaskItem {
+function normalizeTaskDoc(
+  id: string,
+  data: any,
+  options?: {
+    firestorePath?: string;
+    recordName?: string;
+    recordDomain?: string;
+    recordId?: string;
+    recordSource?: TaskItem["recordSource"];
+  },
+): TaskItem {
   return {
     id,
     title: String(data.title || ""),
     dueDate: String(data.dueDate || ""),
-    recordName: String(data.recordName || data.leadName || ""),
-    recordDomain: String(data.recordDomain || data.leadDomain || ""),
-    assignedTo: String(
-      data.assignedTo || data.assigneeName || CURRENT_USER_NAME,
+    recordName: String(
+      data.recordName ||
+        data.leadName ||
+        options?.recordName ||
+        "",
     ),
-    assignedToId: String(data.assignedToId || data.assigneeId || ""),
-    assignedToEmail: String(data.assignedToEmail || data.assigneeEmail || ""),
-    done: data.done === true,
+    recordDomain: String(
+      data.recordDomain ||
+        data.leadDomain ||
+        options?.recordDomain ||
+        "",
+    ),
+    recordId: String(data.recordId || options?.recordId || ""),
+    recordSource:
+      data.recordSource ||
+      options?.recordSource ||
+      "workspace",
+    assignedTo: String(
+      data.assignedTo ||
+        data.assigneeName ||
+        CURRENT_USER_NAME,
+    ),
+    assignedToId: String(
+      data.assignedToId ||
+        data.assigneeId ||
+        "",
+    ),
+    assignedToEmail: String(
+      data.assignedToEmail ||
+        data.assigneeEmail ||
+        "",
+    ),
+    done: data.done === true || data.completed === true,
     createdAt: data.createdAt || null,
     updatedAt: data.updatedAt || null,
+    firestorePath: options?.firestorePath,
   };
-}
-
-function projectIdFromPathname(pathname: string) {
-  const parts = pathname.split("/").filter(Boolean);
-  const parentNames = new Set([
-    "project",
-    "projects",
-    "workspace",
-    "workspaces",
-  ]);
-
-  for (let index = 0; index < parts.length - 1; index += 1) {
-    if (parentNames.has(parts[index].toLowerCase())) {
-      return decodeURIComponent(parts[index + 1] || "");
-    }
-  }
-
-  return "";
 }
 
 function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
@@ -2235,64 +2619,27 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
 function TasksPageContent() {
   const searchParams = useSearchParams();
   const pathname = usePathname();
+
   const [authenticatedUid, setAuthenticatedUid] = useState("");
-  const [currentUserProfile, setCurrentUserProfile] = useState<AssigneeItem>({
-    id: "current-user",
-    name: CURRENT_USER_NAME,
-    email: CURRENT_USER_SEED,
-    role: "Owner",
-    seed: CURRENT_USER_SEED,
-  });
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceError, setWorkspaceError] = useState("");
 
-  useEffect(() => {
-    return onAuthStateChanged(getAuth(), (user) => {
-      setAuthenticatedUid(user?.uid || "");
-
-      if (!user) {
-        setCurrentUserProfile({
-          id: "current-user",
-          name: CURRENT_USER_NAME,
-          email: CURRENT_USER_SEED,
-          role: "Owner",
-          seed: CURRENT_USER_SEED,
-        });
-        return;
-      }
-
-      const email = cleanText(user.email);
-      const emailName = email
-        .split("@")[0]
-        .split(/[._-]+/)
-        .filter(Boolean)
-        .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
-        .join(" ");
-      const name = cleanText(user.displayName) || emailName || "User";
-
-      setCurrentUserProfile({
-        id: user.uid || "current-user",
-        name,
-        email,
-        role: "Owner",
-        seed: email || user.uid || name,
-      });
+  const [currentUserProfile, setCurrentUserProfile] =
+    useState<AssigneeItem>({
+      id: "current-user",
+      name: CURRENT_USER_NAME,
+      email: CURRENT_USER_SEED,
+      role: "Owner",
+      seed: CURRENT_USER_SEED,
     });
-  }, []);
-
-  const ownerUidForReads =
-    searchParams.get("ownerUidForReads") ||
-    searchParams.get("ownerUid") ||
-    searchParams.get("businessId") ||
-    authenticatedUid;
-
-  const projectId =
-    searchParams.get("workspaceId") ||
-    searchParams.get("projectId") ||
-    searchParams.get("ProjectsID") ||
-    projectIdFromPathname(pathname) ||
-    "workspace-tasks";
 
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [teamMembers, setTeamMembers] = useState<AssigneeItem[]>([]);
+  const [relationshipRecords, setRelationshipRecords] =
+    useState<RecordItem[]>([]);
+  const [watchlistRecords, setWatchlistRecords] =
+    useState<RecordItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [sortBy, setSortBy] = useState<TasksSortBy>("dueDate");
@@ -2313,6 +2660,67 @@ function TasksPageContent() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    return onAuthStateChanged(getAuth(), (user) => {
+      setAuthenticatedUid(user?.uid || "");
+
+      if (!user) {
+        setWorkspaceContext(null);
+        setWorkspaceError("");
+        setTasks([]);
+        setTeamMembers([]);
+        setRelationshipRecords([]);
+        setWatchlistRecords([]);
+        setLoading(false);
+        return;
+      }
+
+      const email = cleanText(user.email);
+      const emailName = email
+        .split("@")[0]
+        .split(/[._-]+/)
+        .filter(Boolean)
+        .map(
+          (part) =>
+            part.slice(0, 1).toUpperCase() + part.slice(1),
+        )
+        .join(" ");
+      const name =
+        cleanText(user.displayName) ||
+        emailName ||
+        "User";
+
+      setCurrentUserProfile({
+        id: user.uid,
+        name,
+        email,
+        role: "Owner",
+        seed: email || user.uid || name,
+      });
+
+      setLoading(true);
+
+      void resolveWorkspaceContext(user)
+        .then((context) => {
+          setWorkspaceContext(context);
+          setWorkspaceError("");
+        })
+        .catch((error) => {
+          console.error(
+            "Tasks Organisation / WorkSpace could not be resolved:",
+            error,
+          );
+          setWorkspaceContext(null);
+          setWorkspaceError(
+            error instanceof Error
+              ? error.message
+              : "Your Bantico Organisation / WorkSpace could not be found.",
+          );
+          setLoading(false);
+        });
+    });
+  }, []);
+
+  useEffect(() => {
     if (!searchOpen) return;
 
     const frame = window.requestAnimationFrame(() => {
@@ -2323,67 +2731,328 @@ function TasksPageContent() {
   }, [searchOpen]);
 
   useEffect(() => {
-    if (!ownerUidForReads || !projectId) {
-      setTasks([]);
-      setLoading(false);
-      return;
-    }
-
-    const taskQuery = query(
-      collection(
-        db,
-        "businesses",
-        ownerUidForReads,
-        "Projects",
-        projectId,
-        "Tasks",
-      ),
-      orderBy("createdAt", "desc"),
-    );
-
-    const unsubscribe = onSnapshot(
-      taskQuery,
-      (snapshot) => {
-        setTasks(
-          snapshot.docs.map((taskDoc) =>
-            normalizeTaskDoc(taskDoc.id, taskDoc.data()),
-          ),
-        );
-        setLoading(false);
-      },
-      (error) => {
-        console.error("Failed to load tasks:", error);
+    if (!workspaceContext) {
+      if (!authenticatedUid) {
         setTasks([]);
+        setTeamMembers([]);
+        setRelationshipRecords([]);
+        setWatchlistRecords([]);
+        setLoading(false);
+      }
+      return;
+    }
+
+    const workspaceRef = getWorkspaceRef(workspaceContext);
+
+    const taskBuckets = new Map<string, TaskItem[]>();
+    const relationshipTaskListeners = new Map<string, () => void>();
+    const watchlistTaskListeners = new Map<string, () => void>();
+
+    const publishTasks = () => {
+      const next = Array.from(taskBuckets.values())
+        .flat()
+        .sort(
+          (first, second) =>
+            toTimestampMillis(second.createdAt) -
+            toTimestampMillis(first.createdAt),
+        );
+
+      setTasks(next);
+    };
+
+    const clearNestedListeners = (
+      listeners: Map<string, () => void>,
+      bucketPrefix: string,
+    ) => {
+      listeners.forEach((unsubscribe) => unsubscribe());
+      listeners.clear();
+
+      Array.from(taskBuckets.keys()).forEach((key) => {
+        if (key.startsWith(bucketPrefix)) {
+          taskBuckets.delete(key);
+        }
+      });
+    };
+
+    const unsubscribeWorkspaceTasks = onSnapshot(
+      query(
+        collection(workspaceRef, "tasks"),
+        orderBy("createdAt", "desc"),
+      ),
+      (snapshot) => {
+        taskBuckets.set(
+          "workspace",
+          snapshot.docs.map((taskDocument) =>
+            normalizeTaskDoc(
+              `workspace:${taskDocument.id}`,
+              taskDocument.data(),
+              {
+                firestorePath: taskDocument.ref.path,
+                recordSource: "workspace",
+              },
+            ),
+          ),
+        );
+
+        publishTasks();
+        setWorkspaceError("");
+        setLoading(false);
+      },
+      (error) => {
+        console.error(
+          "Failed to load Organisation workspace tasks:",
+          error,
+        );
+        taskBuckets.set("workspace", []);
+        publishTasks();
+        setWorkspaceError(
+          error instanceof Error
+            ? error.message
+            : "Tasks could not be loaded.",
+        );
         setLoading(false);
       },
     );
 
-    return () => unsubscribe();
-  }, [ownerUidForReads, projectId]);
-
-  useEffect(() => {
-    if (!ownerUidForReads) {
-      setTeamMembers([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      collection(db, "businesses", ownerUidForReads, "TeamMembers"),
+    const unsubscribeRelationships = onSnapshot(
+      collection(workspaceRef, "relationships"),
       (snapshot) => {
-        setTeamMembers(
-          snapshot.docs.map((memberDoc) =>
-            normalizeTeamMemberDoc(memberDoc.id, memberDoc.data()),
+        clearNestedListeners(
+          relationshipTaskListeners,
+          "relationship:",
+        );
+
+        const records = snapshot.docs.map((relationshipDocument) =>
+          getRelationshipRecord(
+            relationshipDocument.id,
+            relationshipDocument.data() as Record<string, unknown>,
+            "relationship",
           ),
         );
+
+        setRelationshipRecords(records);
+
+        snapshot.docs.forEach((relationshipDocument) => {
+          const relationshipData =
+            relationshipDocument.data() as Record<string, unknown>;
+
+          const record = getRelationshipRecord(
+            relationshipDocument.id,
+            relationshipData,
+            "relationship",
+          );
+
+          const bucketKey =
+            `relationship:${relationshipDocument.id}`;
+
+          const unsubscribe = onSnapshot(
+            query(
+              collection(
+                workspaceRef,
+                "relationships",
+                relationshipDocument.id,
+                "tasks",
+              ),
+              orderBy("createdAt", "desc"),
+            ),
+            (taskSnapshot) => {
+              taskBuckets.set(
+                bucketKey,
+                taskSnapshot.docs.map((taskDocument) =>
+                  normalizeTaskDoc(
+                    `${bucketKey}:${taskDocument.id}`,
+                    taskDocument.data(),
+                    {
+                      firestorePath: taskDocument.ref.path,
+                      recordName: record.name,
+                      recordDomain: record.domain,
+                      recordId: relationshipDocument.id,
+                      recordSource: "relationship",
+                    },
+                  ),
+                ),
+              );
+              publishTasks();
+            },
+            (error) => {
+              console.error(
+                `Relationship tasks could not be loaded for ${relationshipDocument.id}:`,
+                error,
+              );
+              taskBuckets.set(bucketKey, []);
+              publishTasks();
+            },
+          );
+
+          relationshipTaskListeners.set(
+            relationshipDocument.id,
+            unsubscribe,
+          );
+        });
+
+        publishTasks();
       },
       (error) => {
-        console.error("Failed to load team members:", error);
+        console.error(
+          "Organisation relationships could not be loaded:",
+          error,
+        );
+        setRelationshipRecords([]);
+      },
+    );
+
+    const unsubscribeWatchlists = onSnapshot(
+      collection(workspaceRef, "relationshipWatchlist"),
+      (snapshot) => {
+        clearNestedListeners(
+          watchlistTaskListeners,
+          "watchlist:",
+        );
+
+        const activeDocuments = snapshot.docs.filter((document) => {
+          const data =
+            document.data() as Record<string, unknown>;
+          const status = cleanText(data.status).toLowerCase();
+
+          return (
+            data.active !== false &&
+            status !== "paused" &&
+            status !== "removed" &&
+            status !== "deleted"
+          );
+        });
+
+        const records = activeDocuments.map((watchlistDocument) =>
+          getRelationshipRecord(
+            watchlistDocument.id,
+            watchlistDocument.data() as Record<string, unknown>,
+            "watchlist",
+          ),
+        );
+
+        setWatchlistRecords(records);
+
+        activeDocuments.forEach((watchlistDocument) => {
+          const record = getRelationshipRecord(
+            watchlistDocument.id,
+            watchlistDocument.data() as Record<string, unknown>,
+            "watchlist",
+          );
+
+          const bucketKey = `watchlist:${watchlistDocument.id}`;
+
+          const unsubscribe = onSnapshot(
+            query(
+              collection(
+                workspaceRef,
+                "relationshipWatchlist",
+                watchlistDocument.id,
+                "tasks",
+              ),
+              orderBy("createdAt", "desc"),
+            ),
+            (taskSnapshot) => {
+              taskBuckets.set(
+                bucketKey,
+                taskSnapshot.docs.map((taskDocument) =>
+                  normalizeTaskDoc(
+                    `${bucketKey}:${taskDocument.id}`,
+                    taskDocument.data(),
+                    {
+                      firestorePath: taskDocument.ref.path,
+                      recordName: record.name,
+                      recordDomain: record.domain,
+                      recordId: watchlistDocument.id,
+                      recordSource: "watchlist",
+                    },
+                  ),
+                ),
+              );
+              publishTasks();
+            },
+            (error) => {
+              console.error(
+                `Watchlist tasks could not be loaded for ${watchlistDocument.id}:`,
+                error,
+              );
+              taskBuckets.set(bucketKey, []);
+              publishTasks();
+            },
+          );
+
+          watchlistTaskListeners.set(
+            watchlistDocument.id,
+            unsubscribe,
+          );
+        });
+
+        publishTasks();
+      },
+      (error) => {
+        console.error(
+          "Organisation Watchlist records could not be loaded:",
+          error,
+        );
+        setWatchlistRecords([]);
+      },
+    );
+
+    const unsubscribePeople = onSnapshot(
+      collection(workspaceRef, "People"),
+      (snapshot) => {
+        const members = snapshot.docs
+          .map((memberDocument) =>
+            normalizeTeamMemberDoc(
+              memberDocument.id,
+              memberDocument.data(),
+            ),
+          )
+          .filter((member) => member.id || member.email);
+
+        setTeamMembers(members);
+
+        const currentMember = members.find(
+          (member) =>
+            member.id === authenticatedUid ||
+            (
+              member.email &&
+              currentUserProfile.email &&
+              member.email.toLowerCase() ===
+                currentUserProfile.email.toLowerCase()
+            ),
+        );
+
+        if (currentMember) {
+          setCurrentUserProfile(currentMember);
+        }
+      },
+      (error) => {
+        console.error(
+          "Organisation People could not be loaded:",
+          error,
+        );
         setTeamMembers([]);
       },
     );
 
-    return () => unsubscribe();
-  }, [ownerUidForReads]);
+    return () => {
+      unsubscribeWorkspaceTasks();
+      unsubscribeRelationships();
+      unsubscribeWatchlists();
+      unsubscribePeople();
+
+      relationshipTaskListeners.forEach(
+        (unsubscribe) => unsubscribe(),
+      );
+      watchlistTaskListeners.forEach(
+        (unsubscribe) => unsubscribe(),
+      );
+    };
+  }, [
+    authenticatedUid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     function closeFloatingMenus(event: MouseEvent) {
@@ -2425,8 +3094,16 @@ function TasksPageContent() {
       .map(getTaskRecord)
       .filter((record): record is RecordItem => Boolean(record));
 
-    return mergeRecords([...taskRecords, ...RECORDS]);
-  }, [tasks]);
+    return mergeRecords([
+      ...relationshipRecords,
+      ...watchlistRecords,
+      ...taskRecords,
+    ]);
+  }, [
+    relationshipRecords,
+    tasks,
+    watchlistRecords,
+  ]);
 
   const assigneesForPicker = useMemo(() => {
     const seen = new Set<string>();
@@ -2455,8 +3132,19 @@ function TasksPageContent() {
       });
     };
 
-    // Keep the currently signed-in user first, matching the sidebar profile.
-    addAssignee(currentUserProfile);
+    // Organisation / WorkSpace / People is the source of truth.
+    const currentWorkspaceMember = teamMembers.find(
+      (member) =>
+        member.id === authenticatedUid ||
+        (
+          member.email &&
+          currentUserProfile.email &&
+          member.email.toLowerCase() ===
+            currentUserProfile.email.toLowerCase()
+        ),
+    );
+
+    addAssignee(currentWorkspaceMember || currentUserProfile);
     teamMembers.forEach(addAssignee);
 
     tasks.forEach((task) =>
@@ -2470,7 +3158,12 @@ function TasksPageContent() {
     );
 
     return output;
-  }, [currentUserProfile, tasks, teamMembers]);
+  }, [
+    authenticatedUid,
+    currentUserProfile,
+    tasks,
+    teamMembers,
+  ]);
 
   const visibleTasks = useMemo(() => {
     let output = [...tasks];
@@ -2518,74 +3211,142 @@ function TasksPageContent() {
       data: Omit<TaskItem, "id" | "createdAt" | "updatedAt">,
       createMore: boolean,
     ) => {
-      if (!ownerUidForReads) {
-        throw new Error("You must be signed in before creating a task.");
+      if (!workspaceContext) {
+        throw new Error(
+          "Your Bantico Organisation / WorkSpace is not loaded yet.",
+        );
       }
 
-      const createdAt = new Date();
-      const taskRef = await addDoc(
-        collection(
-          db,
-          "businesses",
-          ownerUidForReads,
-          "Projects",
-          projectId,
-          "Tasks",
-        ),
-        {
-          ...data,
-          kind: "task",
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-      );
+      const workspaceRef = getWorkspaceRef(workspaceContext);
 
-      // Firestore snapshots normally add local writes immediately. This fallback
-      // makes the new task visible even if the snapshot is briefly delayed.
-      setTasks((currentTasks) => {
-        if (currentTasks.some((task) => task.id === taskRef.id)) {
-          return currentTasks;
-        }
+      let targetCollection = collection(workspaceRef, "tasks");
+      let resolvedRecordSource: TaskItem["recordSource"] =
+        data.recordSource || "workspace";
 
-        return [
-          {
-            id: taskRef.id,
-            ...data,
-            createdAt,
-            updatedAt: createdAt,
-          },
-          ...currentTasks,
-        ];
+      if (
+        data.recordId &&
+        data.recordSource === "relationship"
+      ) {
+        targetCollection = collection(
+          workspaceRef,
+          "relationships",
+          data.recordId,
+          "tasks",
+        );
+      } else if (
+        data.recordId &&
+        data.recordSource === "watchlist"
+      ) {
+        targetCollection = collection(
+          workspaceRef,
+          "relationshipWatchlist",
+          data.recordId,
+          "tasks",
+        );
+      } else {
+        resolvedRecordSource = "workspace";
+      }
+
+      const taskRef = await addDoc(targetCollection, {
+        title: data.title,
+        dueDate: data.dueDate || "",
+        recordName: data.recordName || "",
+        recordDomain: data.recordDomain || "",
+        recordId: data.recordId || "",
+        recordSource: resolvedRecordSource,
+        assignedTo: data.assignedTo || currentUserProfile.name,
+        assignedToId:
+          data.assignedToId || currentUserProfile.id,
+        assignedToEmail:
+          data.assignedToEmail ||
+          currentUserProfile.email ||
+          "",
+        done: false,
+        completed: false,
+        status: "open",
+        kind: "task",
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        createdByUid: authenticatedUid || null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
+
+      // Realtime listeners above are the source of truth. Keep this fallback
+      // only for a top-level workspace task if a snapshot is briefly delayed.
+      if (resolvedRecordSource === "workspace") {
+        const createdAt = new Date();
+
+        setTasks((currentTasks) => {
+          const fallbackId = `workspace:${taskRef.id}`;
+
+          if (
+            currentTasks.some(
+              (task) => task.id === fallbackId,
+            )
+          ) {
+            return currentTasks;
+          }
+
+          return [
+            {
+              ...data,
+              id: fallbackId,
+              recordSource: "workspace",
+              createdAt,
+              updatedAt: createdAt,
+              firestorePath: taskRef.path,
+            },
+            ...currentTasks,
+          ];
+        });
+      }
 
       if (!createMore) {
         setShowCreate(false);
       }
     },
-    [ownerUidForReads, projectId],
+    [
+      authenticatedUid,
+      currentUserProfile,
+      workspaceContext,
+    ],
   );
 
   const handleToggleTask = useCallback(
     async (task: TaskItem) => {
-      if (!ownerUidForReads || !projectId) return;
+      if (!workspaceContext || !task.firestorePath) return;
+
+      const completed = !task.done;
 
       await updateDoc(
-        doc(
-          db,
-          "businesses",
-          ownerUidForReads,
-          "Projects",
-          projectId,
-          "Tasks",
-          task.id,
-        ),
+        doc(db, task.firestorePath),
         {
-          done: !task.done,
+          done: completed,
+          completed,
+          status: completed ? "completed" : "open",
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
           updatedAt: serverTimestamp(),
         },
       );
     },
-    [ownerUidForReads, projectId],
+    [workspaceContext],
+  );
+
+  const handleDeleteTask = useCallback(
+    async (task: TaskItem) => {
+      if (!task.firestorePath) return;
+
+      await deleteDoc(doc(db, task.firestorePath));
+
+      setTasks((currentTasks) =>
+        currentTasks.filter(
+          (currentTask) => currentTask.id !== task.id,
+        ),
+      );
+    },
+    [],
   );
 
 
@@ -2771,6 +3532,12 @@ function TasksPageContent() {
         </div>
 
         <main className="min-h-0 flex-1 overflow-auto">
+          {workspaceError ? (
+            <div className="mx-4 mt-4 rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
+              {workspaceError}
+            </div>
+          ) : null}
+
           {loading ? (
             <div className="flex min-h-[420px] items-center justify-center">
               <div className="h-5 w-5 animate-spin rounded-full border-2 border-black/[0.08] border-t-[#8677FF]" />
@@ -2782,8 +3549,7 @@ function TasksPageContent() {
               tasks={visibleTasks}
               groupBy={groupBy}
               onToggle={handleToggleTask}
-              ownerUidForReads={ownerUidForReads}
-              projectId={projectId}
+              onDelete={handleDeleteTask}
             />
           )}
         </main>

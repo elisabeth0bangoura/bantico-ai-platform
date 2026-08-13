@@ -581,6 +581,38 @@ async function generateRelationshipTagsWithOpenAI({
                       relationship.relationshipSummary ||
                       relationship.summary ||
                       null,
+                    existingContactDetails: {
+                      fullName:
+                        relationship.fullName ||
+                        relationship.name ||
+                        relationship.displayName ||
+                        null,
+                      email:
+                        relationship.email ||
+                        relationship.primaryEmail ||
+                        relationship.contactEmail ||
+                        null,
+                      phone:
+                        relationship.phone ||
+                        relationship.phoneNumber ||
+                        null,
+                      company:
+                        relationship.company ||
+                        relationship.companyName ||
+                        null,
+                      website:
+                        relationship.website ||
+                        relationship.websiteUrl ||
+                        null,
+                      role:
+                        relationship.role ||
+                        relationship.jobTitle ||
+                        relationship.title ||
+                        null,
+                      location:
+                        relationship.location ||
+                        null,
+                    },
                   },
                   conversation:
                     transcript,
@@ -714,6 +746,9 @@ async function analyzeRelationshipWithOpenAI({
                   "Do not create role, stage, intent, action, or CRM workflow tags. Do not use tags such as Potential Customer, Interested, Replied, Asked About Pricing, Follow Up, or Website Shared.",
                   "Tags must be dynamic and evidence-based, not selected from a fixed taxonomy.",
                   "Example: when the offer concerns UGC-style TikTok and Instagram campaign services and the relationship asks for deliverables and case studies, suitable tags include Social Media Marketing, UGC Content, and TikTok Marketing.",
+                  "Extract structured contact details only when the relationship explicitly shared them or they are unambiguously stated in the relationship's own messages.",
+                  "Never copy the signed-in user's own email, phone, company, website, name, role, or location from outgoing messages into the relationship's contact details.",
+                  "For contactDetails, return null for every unknown field. Do not infer an email, phone number, company, website, role, location, or real name from the Reddit username.",
                   "If there is not enough evidence for a field, return an empty array, null, or a cautious statement.",
                 ].join(" "),
               },
@@ -765,6 +800,63 @@ async function analyzeRelationshipWithOpenAI({
                   anyOf: [
                     { type: "string" },
                     { type: "null" },
+                  ],
+                },
+                contactDetails: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    fullName: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    email: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    phone: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    company: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    website: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    role: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                    location: {
+                      anyOf: [
+                        { type: "string" },
+                        { type: "null" },
+                      ],
+                    },
+                  },
+                  required: [
+                    "fullName",
+                    "email",
+                    "phone",
+                    "company",
+                    "website",
+                    "role",
+                    "location",
                   ],
                 },
                 tags: {
@@ -875,6 +967,7 @@ async function analyzeRelationshipWithOpenAI({
               required: [
                 "relationshipSummary",
                 "whoTheyAre",
+                "contactDetails",
                 "tags",
                 "whatTheyCareAbout",
                 "goals",
@@ -963,6 +1056,188 @@ async function analyzeRelationshipWithOpenAI({
   };
 }
 
+function cleanAiContactValue(value, maxLength = 500) {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const cleaned = value.trim();
+
+  if (!cleaned) {
+    return null;
+  }
+
+  return cleaned.slice(0, maxLength);
+}
+
+function normalizeAiEmail(value) {
+  const email = cleanAiContactValue(value, 254);
+
+  if (!email) {
+    return null;
+  }
+
+  const normalized = email.toLowerCase();
+
+  if (
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+      normalized,
+    )
+  ) {
+    return null;
+  }
+
+  return normalized;
+}
+
+function normalizeAiContactDetails(value) {
+  const contact =
+    value && typeof value === "object"
+      ? value
+      : {};
+
+  return {
+    fullName:
+      cleanAiContactValue(
+        contact.fullName,
+        200,
+      ),
+    email:
+      normalizeAiEmail(
+        contact.email,
+      ),
+    phone:
+      cleanAiContactValue(
+        contact.phone,
+        100,
+      ),
+    company:
+      cleanAiContactValue(
+        contact.company,
+        200,
+      ),
+    website:
+      cleanAiContactValue(
+        contact.website,
+        500,
+      ),
+    role:
+      cleanAiContactValue(
+        contact.role,
+        200,
+      ),
+    location:
+      cleanAiContactValue(
+        contact.location,
+        200,
+      ),
+  };
+}
+
+function buildAiContactPatch(
+  relationship,
+  contactDetails,
+) {
+  const patch = {};
+
+  /*
+   * AI may enrich empty relationship fields, but it must not silently replace
+   * contact details that the user already saved manually or that Bantico
+   * previously confirmed.
+   */
+  if (
+    contactDetails.fullName &&
+    !(
+      relationship.fullName ||
+      relationship.personName
+    )
+  ) {
+    patch.fullName =
+      contactDetails.fullName;
+    patch.personName =
+      contactDetails.fullName;
+  }
+
+  if (
+    contactDetails.email &&
+    !(
+      relationship.email ||
+      relationship.primaryEmail ||
+      relationship.contactEmail
+    )
+  ) {
+    patch.email =
+      contactDetails.email;
+    patch.primaryEmail =
+      contactDetails.email;
+    patch.emailSource =
+      "ai_reddit_relationship_analysis";
+  }
+
+  if (
+    contactDetails.phone &&
+    !(
+      relationship.phone ||
+      relationship.phoneNumber
+    )
+  ) {
+    patch.phone =
+      contactDetails.phone;
+  }
+
+  if (
+    contactDetails.company &&
+    !(
+      relationship.company ||
+      relationship.companyName
+    )
+  ) {
+    patch.company =
+      contactDetails.company;
+  }
+
+  if (
+    contactDetails.website &&
+    !(
+      relationship.website ||
+      relationship.websiteUrl
+    )
+  ) {
+    patch.website =
+      contactDetails.website;
+  }
+
+  if (
+    contactDetails.role &&
+    !(
+      relationship.role ||
+      relationship.jobTitle ||
+      relationship.title
+    )
+  ) {
+    patch.role =
+      contactDetails.role;
+  }
+
+  if (
+    contactDetails.location &&
+    !relationship.location
+  ) {
+    patch.location =
+      contactDetails.location;
+  }
+
+  if (Object.keys(patch).length > 0) {
+    patch.contactDetailsSource =
+      "openai_reddit_relationship_analysis";
+    patch.contactDetailsUpdatedAt =
+      FieldValue.serverTimestamp();
+  }
+
+  return patch;
+}
+
+
 const analyzeRedditRelationship = onCall(
   {
     region: "europe-west1",
@@ -1046,7 +1321,7 @@ const analyzeRedditRelationship = onCall(
     if (
       !forceRefresh &&
       existingAnalysis &&
-      existingAnalysis.analysisVersion === 3 &&
+      existingAnalysis.analysisVersion === 4 &&
       existingAnalysis.messageCount ===
         messages.length &&
       existingAnalysis.analysis &&
@@ -1076,10 +1351,24 @@ const analyzeRedditRelationship = onCall(
           signedInUserName,
         });
 
+      const contactDetails =
+        normalizeAiContactDetails(
+          analysis.contactDetails,
+        );
+
+      analysis.contactDetails =
+        contactDetails;
+
+      const contactPatch =
+        buildAiContactPatch(
+          relationship,
+          contactDetails,
+        );
+
       const analysisPayload = {
         provider: "openai",
         model: "gpt-5-mini",
-        analysisVersion: 3,
+        analysisVersion: 4,
         platform: "reddit",
         redditUsername,
         redditChatId,
@@ -1116,6 +1405,7 @@ const analyzeRedditRelationship = onCall(
         );
 
       const relationshipPatch = {
+        ...contactPatch,
         relationshipSummary:
           analysis.relationshipSummary,
         whoTheyAre:
@@ -1162,6 +1452,32 @@ const analyzeRedditRelationship = onCall(
       };
 
       const chatPatch = {
+        ...(contactDetails.email
+          ? {
+              capturedEmail:
+                contactDetails.email,
+              primaryEmail:
+                contactDetails.email,
+            }
+          : {}),
+        ...(contactDetails.fullName
+          ? {
+              fullName:
+                contactDetails.fullName,
+            }
+          : {}),
+        ...(contactDetails.company
+          ? {
+              company:
+                contactDetails.company,
+            }
+          : {}),
+        ...(contactDetails.role
+          ? {
+              role:
+                contactDetails.role,
+            }
+          : {}),
         whoTheyAre:
           analysis.whoTheyAre,
         tags,
@@ -1190,6 +1506,36 @@ const analyzeRedditRelationship = onCall(
       };
 
       const profilePatch = {
+        ...(contactDetails.fullName
+          ? {
+              fullName:
+                contactDetails.fullName,
+            }
+          : {}),
+        ...(contactDetails.company
+          ? {
+              company:
+                contactDetails.company,
+            }
+          : {}),
+        ...(contactDetails.role
+          ? {
+              role:
+                contactDetails.role,
+            }
+          : {}),
+        ...(contactDetails.website
+          ? {
+              website:
+                contactDetails.website,
+            }
+          : {}),
+        ...(contactDetails.location
+          ? {
+              location:
+                contactDetails.location,
+            }
+          : {}),
         platform: "reddit",
         provider: "zernio",
         username:
@@ -1247,6 +1593,22 @@ const analyzeRedditRelationship = onCall(
             analysis.confidence,
           relationshipStage:
             analysis.relationshipStage,
+          aiContactDetails: {
+            hasFullName:
+              Boolean(contactDetails.fullName),
+            hasEmail:
+              Boolean(contactDetails.email),
+            hasPhone:
+              Boolean(contactDetails.phone),
+            hasCompany:
+              Boolean(contactDetails.company),
+            hasWebsite:
+              Boolean(contactDetails.website),
+            hasRole:
+              Boolean(contactDetails.role),
+            hasLocation:
+              Boolean(contactDetails.location),
+          },
           tags,
           tagCount:
             tags.length,
@@ -1260,6 +1622,12 @@ const analyzeRedditRelationship = onCall(
         redditUsername,
         redditChatId,
         messageCount: messages.length,
+        contactDetails,
+        email:
+          contactDetails.email ||
+          relationship.email ||
+          relationship.primaryEmail ||
+          null,
         tagCount:
           tags.length,
         tags,

@@ -3171,5 +3171,9 @@ function TeamMembersPageContent() {
 }
 
 export default function TeamClient() {
-  return <TeamMembersPageContent />;
+  return (
+    <React.Suspense fallback={null}>
+      <TeamMembersPageContent />
+    </React.Suspense>
+  );
 }

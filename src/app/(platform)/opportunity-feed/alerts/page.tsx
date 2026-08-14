@@ -22,12 +22,17 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   BookmarkPlus,
   Check,
   ChevronDown,
   Clock3,
   Download,
   ExternalLink,
+  EyeOff,
   FileText,
   Filter,
   Flame,
@@ -113,6 +118,24 @@ type ColumnKey =
   | "discovered"
   | "source";
 
+type SortDirection = "asc" | "desc";
+
+type ColumnSortState = {
+  column: ColumnKey;
+  direction: SortDirection;
+} | null;
+
+type ColumnMenuState = {
+  column: ColumnKey;
+  top: number;
+  left: number;
+} | null;
+
+type AddColumnMenuState = {
+  top: number;
+  left: number;
+} | null;
+
 type OpportunityHoverCardState = {
   opportunity: Opportunity;
   top: number;
@@ -120,7 +143,30 @@ type OpportunityHoverCardState = {
 } | null;
 
 const COLUMN_STORAGE_KEY = "bantico:opportunity-feed-column-widths:v1";
+const COLUMN_ORDER_STORAGE_KEY = "bantico:opportunity-feed-column-order:v1";
+const HIDDEN_COLUMNS_STORAGE_KEY = "bantico:opportunity-feed-hidden-columns:v1";
 
+const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
+  "person",
+  "score",
+  "intent",
+  "reason",
+  "evidence",
+  "discovered",
+  "source",
+];
+
+const DEFAULT_HIDDEN_COLUMNS: ColumnKey[] = [];
+
+const COLUMN_LABELS: Record<ColumnKey, string> = {
+  person: "Person",
+  score: "Match score",
+  intent: "Intent",
+  reason: "Why they match",
+  evidence: "Latest evidence",
+  discovered: "Discovered",
+  source: "Source",
+};
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -819,6 +865,78 @@ function loadColumnWidths(): Record<ColumnKey, number> {
   }
 }
 
+function loadColumnOrder(): ColumnKey[] {
+  if (typeof window === "undefined") return DEFAULT_COLUMN_ORDER;
+
+  try {
+    const value = window.localStorage.getItem(COLUMN_ORDER_STORAGE_KEY);
+    if (!value) return DEFAULT_COLUMN_ORDER;
+
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return DEFAULT_COLUMN_ORDER;
+
+    const validColumns = parsed.filter(
+      (column): column is ColumnKey =>
+        typeof column === "string" &&
+        DEFAULT_COLUMN_ORDER.includes(column as ColumnKey),
+    );
+    const uniqueColumns = Array.from(new Set(validColumns));
+
+    return [
+      ...uniqueColumns,
+      ...DEFAULT_COLUMN_ORDER.filter(
+        (column) => !uniqueColumns.includes(column),
+      ),
+    ];
+  } catch {
+    return DEFAULT_COLUMN_ORDER;
+  }
+}
+
+function loadHiddenColumns(): ColumnKey[] {
+  if (typeof window === "undefined") return DEFAULT_HIDDEN_COLUMNS;
+
+  try {
+    const value = window.localStorage.getItem(HIDDEN_COLUMNS_STORAGE_KEY);
+    if (!value) return DEFAULT_HIDDEN_COLUMNS;
+
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return DEFAULT_HIDDEN_COLUMNS;
+
+    return Array.from(
+      new Set(
+        parsed.filter(
+          (column): column is ColumnKey =>
+            typeof column === "string" &&
+            DEFAULT_COLUMN_ORDER.includes(column as ColumnKey) &&
+            column !== "person",
+        ),
+      ),
+    );
+  } catch {
+    return DEFAULT_HIDDEN_COLUMNS;
+  }
+}
+
+function getColumnIcon(column: ColumnKey) {
+  switch (column) {
+    case "person":
+      return <UserRound className="h-[14px] w-[14px]" />;
+    case "score":
+      return <Zap className="h-[14px] w-[14px]" />;
+    case "intent":
+      return <Flame className="h-[14px] w-[14px]" />;
+    case "reason":
+      return <Target className="h-[14px] w-[14px]" />;
+    case "evidence":
+      return <FileText className="h-[14px] w-[14px]" />;
+    case "discovered":
+      return <Clock3 className="h-[14px] w-[14px]" />;
+    case "source":
+      return <MessageCircle className="h-[14px] w-[14px]" />;
+  }
+}
+
 function Checkbox({
   checked,
   indeterminate = false,
@@ -925,21 +1043,63 @@ function HeaderCell({
   column,
   icon,
   label,
+  isFirst,
+  sortDirection,
+  onOpenMenu,
   onResize,
   onReset,
+  children,
 }: {
   column: ColumnKey;
-  icon: React.ReactNode;
-  label: string;
+  icon?: React.ReactNode;
+  label?: string;
+  isFirst: boolean;
+  sortDirection?: SortDirection;
+  onOpenMenu: (column: ColumnKey, anchor: HTMLButtonElement) => void;
   onResize: (column: ColumnKey, delta: number) => void;
   onReset: (column: ColumnKey) => void;
+  children?: React.ReactNode;
 }) {
   return (
-    <th className="relative h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d]">
+    <th
+      className={[
+        "group/header relative h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d]",
+        isFirst ? "sticky left-0 z-50 shadow-[1px_0_0_#ececef]" : "z-40",
+      ].join(" ")}
+    >
       <div className="flex min-w-0 items-center gap-[7px]">
-        <span className="shrink-0 text-[#8b8d91]">{icon}</span>
-        <span className="truncate">{label}</span>
-        <MoreHorizontal className="ml-auto h-[13px] w-[13px] shrink-0 text-[#a2a4a7]" />
+        {children ?? (
+          <>
+            <span className="shrink-0 text-[#8b8d91]">{icon}</span>
+            <span className="min-w-0 flex-1 truncate">{label}</span>
+          </>
+        )}
+
+        {sortDirection === "asc" ? (
+          <ArrowUp
+            className="h-[13px] w-[13px] shrink-0 text-[#686a6f]"
+            strokeWidth={1.8}
+          />
+        ) : sortDirection === "desc" ? (
+          <ArrowDown
+            className="h-[13px] w-[13px] shrink-0 text-[#686a6f]"
+            strokeWidth={1.8}
+          />
+        ) : null}
+
+        <button
+          type="button"
+          data-column-menu-trigger="true"
+          aria-label={`Open ${COLUMN_LABELS[column]} column menu`}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenMenu(column, event.currentTarget);
+          }}
+          className="relative z-[70] ml-auto flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[6px] text-[#a2a4a7] hover:bg-black/[0.045] hover:text-[#55575b] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#80acff]"
+        >
+          <MoreHorizontal className="pointer-events-none h-[14px] w-[14px]" />
+        </button>
       </div>
       <ResizeHandle column={column} onResize={onResize} onReset={onReset} />
     </th>
@@ -1280,6 +1440,13 @@ function OpportunityFeedPageContent() {
   );
   const [columnWidths, setColumnWidths] =
     useState<Record<ColumnKey, number>>(DEFAULT_COLUMN_WIDTHS);
+  const [columnOrder, setColumnOrder] =
+    useState<ColumnKey[]>(DEFAULT_COLUMN_ORDER);
+  const [hiddenColumns, setHiddenColumns] = useState<ColumnKey[]>([]);
+  const [sortState, setSortState] = useState<ColumnSortState>(null);
+  const [columnMenu, setColumnMenu] = useState<ColumnMenuState>(null);
+  const [addColumnMenu, setAddColumnMenu] =
+    useState<AddColumnMenuState>(null);
   const [hydrated, setHydrated] = useState(false);
   const [hoverCard, setHoverCard] = useState<OpportunityHoverCardState>(null);
 
@@ -1290,6 +1457,8 @@ function OpportunityFeedPageContent() {
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
+    setColumnOrder(loadColumnOrder());
+    setHiddenColumns(loadHiddenColumns());
     setHydrated(true);
 
     let cancelled = false;
@@ -1345,6 +1514,22 @@ function OpportunityFeedPageContent() {
       JSON.stringify(columnWidths),
     );
   }, [columnWidths, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    window.localStorage.setItem(
+      COLUMN_ORDER_STORAGE_KEY,
+      JSON.stringify(columnOrder),
+    );
+  }, [columnOrder, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    window.localStorage.setItem(
+      HIDDEN_COLUMNS_STORAGE_KEY,
+      JSON.stringify(hiddenColumns),
+    );
+  }, [hiddenColumns, hydrated]);
 
   useEffect(() => {
     if (!workspaceContext) return;
@@ -1556,29 +1741,30 @@ function OpportunityFeedPageContent() {
   const rows = useMemo(() => {
     const normalizedSearch = searchText.trim().toLowerCase();
 
-    return opportunities
-      .filter((opportunity) => {
-        if (
-          intentFilters.length > 0 &&
-          !intentFilters.includes(opportunity.intent)
-        ) {
-          return false;
-        }
+    const filtered = opportunities.filter((opportunity) => {
+      if (
+        intentFilters.length > 0 &&
+        !intentFilters.includes(opportunity.intent)
+      ) {
+        return false;
+      }
 
-        if (!normalizedSearch) return true;
+      if (!normalizedSearch) return true;
 
-        return [
-          opportunity.redditUsername,
-          opportunity.displayName,
-          opportunity.reason,
-          opportunity.latestEvidence,
-          opportunity.searchNames.join(" "),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(normalizedSearch);
-      })
-      .sort((first, second) => {
+      return [
+        opportunity.redditUsername,
+        opportunity.displayName,
+        opportunity.reason,
+        opportunity.latestEvidence,
+        opportunity.searchNames.join(" "),
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedSearch);
+    });
+
+    if (!sortState) {
+      return [...filtered].sort((first, second) => {
         const scoreDifference =
           (second.matchScore ?? -1) - (first.matchScore ?? -1);
 
@@ -1591,7 +1777,72 @@ function OpportunityFeedPageContent() {
 
         return second.discoveredAt - first.discoveredAt;
       });
-  }, [opportunities, intentFilters, searchText]);
+    }
+
+    const direction = sortState.direction === "asc" ? 1 : -1;
+
+    return [...filtered].sort((first, second) => {
+      let comparison = 0;
+
+      switch (sortState.column) {
+        case "person":
+          comparison = first.redditUsername.localeCompare(
+            second.redditUsername,
+            undefined,
+            { sensitivity: "base", numeric: true },
+          );
+          break;
+        case "score":
+          comparison =
+            (first.matchScore ?? -1) - (second.matchScore ?? -1);
+          break;
+        case "intent":
+          comparison = INTENT_RANK[first.intent] - INTENT_RANK[second.intent];
+          break;
+        case "reason":
+          comparison = first.reason.localeCompare(second.reason, undefined, {
+            sensitivity: "base",
+          });
+          break;
+        case "evidence":
+          comparison = first.latestEvidence.localeCompare(
+            second.latestEvidence,
+            undefined,
+            { sensitivity: "base" },
+          );
+          break;
+        case "discovered":
+          comparison = first.discoveredAt - second.discoveredAt;
+          break;
+        case "source": {
+          const firstSource = `Reddit ${first.subreddit}`;
+          const secondSource = `Reddit ${second.subreddit}`;
+          comparison = firstSource.localeCompare(secondSource, undefined, {
+            sensitivity: "base",
+          });
+          break;
+        }
+      }
+
+      if (comparison === 0) {
+        comparison = first.redditUsername.localeCompare(
+          second.redditUsername,
+          undefined,
+          { sensitivity: "base", numeric: true },
+        );
+      }
+
+      return comparison * direction;
+    });
+  }, [opportunities, intentFilters, searchText, sortState]);
+
+  const visibleColumnOrder = useMemo<ColumnKey[]>(() => {
+    const visibleColumns = columnOrder.filter(
+      (column) => !hiddenColumns.includes(column),
+    );
+
+    return visibleColumns.length > 0 ? visibleColumns : ["person"];
+  }, [columnOrder, hiddenColumns]);
 
   const pageTitle = selectedTrackedSearch?.name || "Opportunity feed";
   const allVisibleSelected =
@@ -1600,8 +1851,16 @@ function OpportunityFeedPageContent() {
     !allVisibleSelected &&
     rows.some((opportunity) => selectedIds.has(opportunity.id));
   const totalTableWidth =
-    Object.values(columnWidths).reduce<number>((sum, width) => sum + width, 0) +
-    340;
+    visibleColumnOrder.reduce(
+      (sum, column) => sum + columnWidths[column],
+      0,
+    ) + 340;
+  const activeColumnMenuIndex = columnMenu
+    ? visibleColumnOrder.indexOf(columnMenu.column)
+    : -1;
+  const hiddenColumnItems = columnOrder.filter((column) =>
+    hiddenColumns.includes(column),
+  );
 
   function syncStickyFooter() {
     const scrollLeft = tableScrollRef.current?.scrollLeft ?? 0;
@@ -1613,7 +1872,7 @@ function OpportunityFeedPageContent() {
 
   useEffect(() => {
     syncStickyFooter();
-  }, [columnWidths]);
+  }, [columnWidths, visibleColumnOrder]);
 
   function resizeColumn(column: ColumnKey, delta: number) {
     setColumnWidths((current) => ({
@@ -1630,6 +1889,115 @@ function OpportunityFeedPageContent() {
       ...current,
       [column]: DEFAULT_COLUMN_WIDTHS[column],
     }));
+  }
+
+  function openColumnActionsMenu(
+    column: ColumnKey,
+    anchor: HTMLButtonElement,
+  ) {
+    const rectangle = anchor.getBoundingClientRect();
+    const menuWidth = 194;
+    const menuHeight = 238;
+    const viewportPadding = 8;
+    const gap = 5;
+
+    let left = rectangle.right - menuWidth;
+    left = Math.max(
+      viewportPadding,
+      Math.min(left, window.innerWidth - menuWidth - viewportPadding),
+    );
+
+    let top = rectangle.bottom + gap;
+
+    if (top + menuHeight > window.innerHeight - viewportPadding) {
+      top = rectangle.top - menuHeight - gap;
+    }
+
+    top = Math.max(
+      viewportPadding,
+      Math.min(top, window.innerHeight - menuHeight - viewportPadding),
+    );
+
+    setOpenMenu(null);
+    setAddColumnMenu(null);
+    setColumnMenu({ column, top, left });
+  }
+
+  function openAddColumnPicker(anchor: HTMLButtonElement) {
+    const rectangle = anchor.getBoundingClientRect();
+    const menuWidth = 220;
+    const menuHeight = Math.max(70, hiddenColumns.length * 34 + 46);
+    const viewportPadding = 8;
+    const gap = 5;
+
+    let left = rectangle.left;
+    left = Math.max(
+      viewportPadding,
+      Math.min(left, window.innerWidth - menuWidth - viewportPadding),
+    );
+
+    let top = rectangle.bottom + gap;
+
+    if (top + menuHeight > window.innerHeight - viewportPadding) {
+      top = rectangle.top - menuHeight - gap;
+    }
+
+    top = Math.max(
+      viewportPadding,
+      Math.min(top, window.innerHeight - menuHeight - viewportPadding),
+    );
+
+    setOpenMenu(null);
+    setColumnMenu(null);
+    setAddColumnMenu({ top, left });
+  }
+
+  function moveColumnOneStep(
+    column: ColumnKey,
+    direction: "left" | "right",
+  ) {
+    const currentIndex = visibleColumnOrder.indexOf(column);
+    const targetIndex =
+      direction === "left" ? currentIndex - 1 : currentIndex + 1;
+    const targetColumn = visibleColumnOrder[targetIndex];
+
+    if (!targetColumn) return;
+
+    setColumnOrder((currentOrder) => {
+      const nextOrder = [...currentOrder];
+      const columnIndex = nextOrder.indexOf(column);
+      const adjacentIndex = nextOrder.indexOf(targetColumn);
+
+      if (columnIndex === -1 || adjacentIndex === -1) return currentOrder;
+
+      [nextOrder[columnIndex], nextOrder[adjacentIndex]] = [
+        nextOrder[adjacentIndex],
+        nextOrder[columnIndex],
+      ];
+
+      return nextOrder;
+    });
+
+    setColumnMenu(null);
+  }
+
+  function hideColumn(column: ColumnKey) {
+    if (column === "person" || visibleColumnOrder.length <= 1) return;
+
+    setHiddenColumns((current) =>
+      current.includes(column) ? current : [...current, column],
+    );
+    setSortState((current) =>
+      current?.column === column ? null : current,
+    );
+    setColumnMenu(null);
+  }
+
+  function showColumn(column: ColumnKey) {
+    setHiddenColumns((current) =>
+      current.filter((hiddenColumn) => hiddenColumn !== column),
+    );
+    setAddColumnMenu(null);
   }
 
   function toggleRow(id: string) {
@@ -1879,14 +2247,212 @@ function OpportunityFeedPageContent() {
     }
   }
 
+  function renderHeader(column: ColumnKey, isFirst: boolean) {
+    return (
+      <HeaderCell
+        key={column}
+        column={column}
+        isFirst={isFirst}
+        sortDirection={
+          sortState?.column === column ? sortState.direction : undefined
+        }
+        onOpenMenu={openColumnActionsMenu}
+        onResize={resizeColumn}
+        onReset={resetColumn}
+        icon={column === "person" ? undefined : getColumnIcon(column)}
+        label={column === "person" ? undefined : COLUMN_LABELS[column]}
+      >
+        {column === "person" ? (
+          <>
+            <Checkbox
+              checked={allVisibleSelected}
+              indeterminate={someVisibleSelected}
+              label="Select all opportunities"
+              onChange={toggleAllVisible}
+            />
+            <span className="min-w-0 flex-1 truncate">Person</span>
+          </>
+        ) : undefined}
+      </HeaderCell>
+    );
+  }
+
+  function renderDataCell(
+    opportunity: Opportunity,
+    column: ColumnKey,
+    rowBackground: string,
+    isFirst: boolean,
+  ) {
+    const selected = selectedIds.has(opportunity.id);
+    const stickyClass = isFirst
+      ? "sticky left-0 z-20 shadow-[1px_0_0_#ececef]"
+      : "";
+
+    if (column === "person") {
+      return (
+        <td
+          key={column}
+          className={[
+            "h-[36px] border-b border-r border-[#ececef] px-[10px]",
+            stickyClass,
+            rowBackground,
+          ].join(" ")}
+        >
+          <div className="flex min-w-0 items-center gap-[9px]">
+            <Checkbox
+              checked={selected}
+              label={`Select ${opportunity.redditUsername}`}
+              onChange={() => toggleRow(opportunity.id)}
+            />
+            <button
+              type="button"
+              onClick={() => openOpportunityPerson(opportunity)}
+              className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
+              aria-current={
+                selectedPersonKey === opportunity.personKey ? "page" : undefined
+              }
+              onMouseEnter={(event) =>
+                scheduleHoverCard(opportunity, event.currentTarget)
+              }
+              onMouseLeave={scheduleHoverClose}
+            >
+              <NeutralPersonAvatar
+                username={opportunity.redditUsername}
+                avatarUrl={opportunity.avatarUrl}
+              />
+              <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-[#303236] hover:underline">
+                u/{opportunity.redditUsername}
+              </span>
+            </button>
+            <button
+              type="button"
+              aria-label={`Add ${opportunity.redditUsername} as a relationship`}
+              title="Add relationship"
+              onClick={() => void addRelationship(opportunity)}
+              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#9da0a5] opacity-0 transition-opacity hover:bg-black/[0.04] group-hover:opacity-100"
+              style={{ borderRadius: 6 }}
+            >
+              <UserRound className="h-[12px] w-[12px]" strokeWidth={1.8} />
+            </button>
+          </div>
+        </td>
+      );
+    }
+
+    if (column === "score") {
+      return (
+        <td
+          key={column}
+          className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+        >
+          {opportunity.matchScore !== null ? (
+            <MatchScoreIndicator
+              score={opportunity.matchScore}
+              reason={opportunity.reason}
+            />
+          ) : (
+            <span className="text-[13px] text-[#9a9ca0]">—</span>
+          )}
+        </td>
+      );
+    }
+
+    if (column === "intent") {
+      return (
+        <td
+          key={column}
+          className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+        >
+          <IntentPill intent={opportunity.intent} />
+        </td>
+      );
+    }
+
+    if (column === "reason") {
+      return (
+        <td
+          key={column}
+          className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+        >
+          <span
+            className="block truncate text-[13px] text-[#303236]"
+            title={opportunity.reason}
+          >
+            {opportunity.reason}
+          </span>
+        </td>
+      );
+    }
+
+    if (column === "evidence") {
+      return (
+        <td
+          key={column}
+          className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+        >
+          <a
+            href={opportunity.latestEvidenceUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236] hover:underline"
+            title={opportunity.latestEvidence}
+          >
+            <span className="min-w-0 flex-1 truncate">
+              {opportunity.latestEvidence}
+            </span>
+            {opportunity.evidenceCount > 1 ? (
+              <span className="shrink-0 text-[11px] text-[#8a8c90]">
+                +{opportunity.evidenceCount - 1}
+              </span>
+            ) : null}
+          </a>
+        </td>
+      );
+    }
+
+    if (column === "discovered") {
+      return (
+        <td
+          key={column}
+          className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+        >
+          <span className="text-[13px] text-[#303236]">
+            {formatRelativeTime(opportunity.discoveredAt)}
+          </span>
+        </td>
+      );
+    }
+
+    return (
+      <td
+        key={column}
+        className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${stickyClass} ${rowBackground}`}
+      >
+        <div className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236]">
+          <MessageCircle
+            className="h-[13px] w-[13px] shrink-0 text-[#77797d]"
+            strokeWidth={1.8}
+          />
+          <span className="truncate">
+            Reddit{opportunity.subreddit ? ` · r/${opportunity.subreddit}` : ""}
+          </span>
+        </div>
+      </td>
+    );
+  }
+
   return (
     <main
-      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
+      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112] md:ml-[250px] md:w-[calc(100%-250px)]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       }}
-      onClick={() => setOpenMenu(null)}
+      onClick={() => {
+        setOpenMenu(null);
+        setColumnMenu(null);
+        setAddColumnMenu(null);
+      }}
     >
       <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ececef] bg-[#FAFAFA] px-[12px]">
         <div className="flex min-w-0 items-center gap-[8px]">
@@ -2128,7 +2694,7 @@ function OpportunityFeedPageContent() {
             syncStickyFooter();
             setHoverCard(null);
           }}
-          className="h-full w-full overflow-auto bg-[#FAFAFA] [&::-webkit-scrollbar]:h-0"
+          className="h-full w-full overflow-auto bg-[#FAFAFA]"
           style={{ paddingBottom: 36 }}
         >
           <table
@@ -2136,80 +2702,24 @@ function OpportunityFeedPageContent() {
             style={{ width: totalTableWidth, minWidth: "100%" }}
           >
             <colgroup>
-              <col style={{ width: columnWidths.person }} />
-              <col style={{ width: columnWidths.score }} />
-              <col style={{ width: columnWidths.intent }} />
-              <col style={{ width: columnWidths.reason }} />
-              <col style={{ width: columnWidths.evidence }} />
-              <col style={{ width: columnWidths.discovered }} />
-              <col style={{ width: columnWidths.source }} />
+              {visibleColumnOrder.map((column) => (
+                <col key={column} style={{ width: columnWidths[column] }} />
+              ))}
               <col style={{ width: 340 }} />
             </colgroup>
 
             <thead className="sticky top-0 z-40 bg-[#FAFAFA]">
               <tr>
-                <th className="sticky left-0 z-50 h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d] shadow-[1px_0_0_#ececef]">
-                  <div className="flex items-center gap-[9px]">
-                    <Checkbox
-                      checked={allVisibleSelected}
-                      indeterminate={someVisibleSelected}
-                      label="Select all opportunities"
-                      onChange={toggleAllVisible}
-                    />
-                    <span className="truncate">Person</span>
-                  </div>
-                  <ResizeHandle
-                    column="person"
-                    onResize={resizeColumn}
-                    onReset={resetColumn}
-                  />
-                </th>
-
-                <HeaderCell
-                  column="score"
-                  icon={<Zap className="h-[14px] w-[14px]" />}
-                  label="Match score"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-                <HeaderCell
-                  column="intent"
-                  icon={<Flame className="h-[14px] w-[14px]" />}
-                  label="Intent"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-                <HeaderCell
-                  column="reason"
-                  icon={<Target className="h-[14px] w-[14px]" />}
-                  label="Why they match"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-                <HeaderCell
-                  column="evidence"
-                  icon={<FileText className="h-[14px] w-[14px]" />}
-                  label="Latest evidence"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-                <HeaderCell
-                  column="discovered"
-                  icon={<Clock3 className="h-[14px] w-[14px]" />}
-                  label="Discovered"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
-                <HeaderCell
-                  column="source"
-                  icon={<MessageCircle className="h-[14px] w-[14px]" />}
-                  label="Source"
-                  onResize={resizeColumn}
-                  onReset={resetColumn}
-                />
+                {visibleColumnOrder.map((column, index) =>
+                  renderHeader(column, index === 0),
+                )}
                 <th className="h-[40px] border-b border-[#ececef] bg-[#FAFAFA] px-[12px] text-left font-[450] text-[#77797d]">
                   <button
                     type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openAddColumnPicker(event.currentTarget);
+                    }}
                     className="inline-flex items-center gap-[7px] text-[13px] hover:text-[#303236]"
                   >
                     <Plus className="h-[14px] w-[14px]" strokeWidth={1.8} />
@@ -2223,7 +2733,7 @@ function OpportunityFeedPageContent() {
               {isLoading ? (
                 <tr>
                   <td
-                    colSpan={8}
+                    colSpan={visibleColumnOrder.length + 1}
                     className="h-[96px] border-b border-[#ececef] px-[16px] text-[13px] text-[#77797d]"
                   >
                     Loading opportunities from Firebase…
@@ -2232,7 +2742,7 @@ function OpportunityFeedPageContent() {
               ) : rows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={8}
+                    colSpan={visibleColumnOrder.length + 1}
                     className="h-[140px] border-b border-[#ececef] px-[16px] text-center text-[13px] text-[#8a8c90]"
                   >
                     {selectedTrackedSearch
@@ -2255,112 +2765,14 @@ function OpportunityFeedPageContent() {
                         selected ? "bg-[#f3f1ff]" : "hover:bg-[#FAFAFA]",
                       ].join(" ")}
                     >
-                      <td
-                        className={[
-                          "sticky left-0 z-20 h-[36px] border-b border-r border-[#ececef] px-[10px] shadow-[1px_0_0_#ececef]",
-                          selected
-                            ? "bg-[#f3f1ff]"
-                            : "bg-[#FAFAFA] group-hover:bg-[#FAFAFA]",
-                        ].join(" ")}
-                      >
-                        <div className="flex min-w-0 items-center gap-[9px]">
-                          <Checkbox
-                            checked={selected}
-                            label={`Select ${opportunity.redditUsername}`}
-                            onChange={() => toggleRow(opportunity.id)}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => openOpportunityPerson(opportunity)}
-                            className="flex min-w-0 flex-1 items-center gap-[9px] text-left"
-                            aria-current={
-                              selectedPersonKey === opportunity.personKey
-                                ? "page"
-                                : undefined
-                            }
-                            onMouseEnter={(event) =>
-                              scheduleHoverCard(opportunity, event.currentTarget)
-                            }
-                            onMouseLeave={scheduleHoverClose}
-                          >
-                            <NeutralPersonAvatar
-                              username={opportunity.redditUsername}
-                              avatarUrl={opportunity.avatarUrl}
-                            />
-                            <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-[#303236] hover:underline">
-                              u/{opportunity.redditUsername}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Add ${opportunity.redditUsername} as a relationship`}
-                            title="Add relationship"
-                            onClick={() => void addRelationship(opportunity)}
-                            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#9da0a5] opacity-0 transition-opacity hover:bg-black/[0.04] group-hover:opacity-100"
-                            style={{ borderRadius: 6 }}
-                          >
-                            <UserRound className="h-[12px] w-[12px]" strokeWidth={1.8} />
-                          </button>
-                        </div>
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        {opportunity.matchScore !== null ? (
-                          <MatchScoreIndicator
-                            score={opportunity.matchScore}
-                            reason={opportunity.reason}
-                          />
-                        ) : (
-                          <span className="text-[13px] text-[#9a9ca0]">—</span>
-                        )}
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        <IntentPill intent={opportunity.intent} />
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        <span
-                          className="block truncate text-[13px] text-[#303236]"
-                          title={opportunity.reason}
-                        >
-                          {opportunity.reason}
-                        </span>
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        <a
-                          href={opportunity.latestEvidenceUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236] hover:underline"
-                          title={opportunity.latestEvidence}
-                        >
-                          <span className="min-w-0 flex-1 truncate">
-                            {opportunity.latestEvidence}
-                          </span>
-                          {opportunity.evidenceCount > 1 ? (
-                            <span className="shrink-0 text-[11px] text-[#8a8c90]">
-                              +{opportunity.evidenceCount - 1}
-                            </span>
-                          ) : null}
-                        </a>
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        <span className="text-[13px] text-[#303236]">
-                          {formatRelativeTime(opportunity.discoveredAt)}
-                        </span>
-                      </td>
-
-                      <td className={`h-[36px] border-b border-r border-[#ececef] px-[10px] ${rowBackground}`}>
-                        <div className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236]">
-                          <MessageCircle className="h-[13px] w-[13px] shrink-0 text-[#77797d]" strokeWidth={1.8} />
-                          <span className="truncate">
-                            Reddit{opportunity.subreddit ? ` · r/${opportunity.subreddit}` : ""}
-                          </span>
-                        </div>
-                      </td>
+                      {visibleColumnOrder.map((column, index) =>
+                        renderDataCell(
+                          opportunity,
+                          column,
+                          rowBackground,
+                          index === 0,
+                        ),
+                      )}
 
                       <td
                         className={[
@@ -2385,21 +2797,24 @@ function OpportunityFeedPageContent() {
             className="grid h-[36px] will-change-transform"
             style={{
               width: totalTableWidth,
-              gridTemplateColumns: `${columnWidths.person}px ${columnWidths.score}px ${columnWidths.intent}px ${columnWidths.reason}px ${columnWidths.evidence}px ${columnWidths.discovered}px ${columnWidths.source}px 340px`,
+              gridTemplateColumns: `${visibleColumnOrder
+                .map((column) => `${columnWidths[column]}px`)
+                .join(" ")} 340px`,
             }}
           >
-            <div className="h-[36px] border-r border-[#ececef] bg-[#FAFAFA]" />
-
-            {["score", "intent", "reason", "evidence", "discovered", "source"].map(
-              (field) => (
-                <div
-                  key={field}
-                  className="flex h-[36px] items-center justify-center border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-center text-[13px] text-[#8a8c90]"
-                >
-                  + Add calculation
-                </div>
-              ),
-            )}
+            {visibleColumnOrder.map((column, index) => (
+              <div
+                key={column}
+                className={[
+                  "flex h-[36px] items-center border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-[13px]",
+                  index === 0
+                    ? "justify-end text-right font-[500] text-[#4e5054]"
+                    : "justify-center text-center text-[#8a8c90]",
+                ].join(" ")}
+              >
+                {index === 0 ? `${rows.length} count` : "+ Add calculation"}
+              </div>
+            ))}
 
             <div className="h-[36px] bg-[#FAFAFA]" />
           </div>
@@ -2454,6 +2869,156 @@ function OpportunityFeedPageContent() {
           </button>
         </div>
       ) : null}
+
+      {columnMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="menu"
+              aria-label={`${COLUMN_LABELS[columnMenu.column]} column actions`}
+              onClick={(event) => event.stopPropagation()}
+              className="fixed z-[400] w-[194px] rounded-[10px] border border-black/[0.08] bg-[#FAFAFA] p-[5px] text-[#4f5155] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+              style={{
+                top: columnMenu.top,
+                left: columnMenu.left,
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSortState({
+                    column: columnMenu.column,
+                    direction: "asc",
+                  });
+                  setColumnMenu(null);
+                }}
+                className={[
+                  "flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]",
+                  sortState?.column === columnMenu.column &&
+                  sortState.direction === "asc"
+                    ? "bg-black/[0.035] text-[#303236]"
+                    : "",
+                ].join(" ")}
+              >
+                <ArrowUp className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Sort ascending</span>
+                {sortState?.column === columnMenu.column &&
+                sortState.direction === "asc" ? (
+                  <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} />
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSortState({
+                    column: columnMenu.column,
+                    direction: "desc",
+                  });
+                  setColumnMenu(null);
+                }}
+                className={[
+                  "flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]",
+                  sortState?.column === columnMenu.column &&
+                  sortState.direction === "desc"
+                    ? "bg-black/[0.035] text-[#303236]"
+                    : "",
+                ].join(" ")}
+              >
+                <ArrowDown className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Sort descending</span>
+                {sortState?.column === columnMenu.column &&
+                sortState.direction === "desc" ? (
+                  <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} />
+                ) : null}
+              </button>
+
+              <div className="my-[4px] h-px bg-[#e5e6e8]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={activeColumnMenuIndex <= 0}
+                onClick={() => moveColumnOneStep(columnMenu.column, "left")}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowLeft className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Move left</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  activeColumnMenuIndex === -1 ||
+                  activeColumnMenuIndex >= visibleColumnOrder.length - 1
+                }
+                onClick={() => moveColumnOneStep(columnMenu.column, "right")}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowRight className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Move right</span>
+              </button>
+
+              <div className="my-[4px] h-px bg-[#e5e6e8]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  columnMenu.column === "person" ||
+                  visibleColumnOrder.length <= 1
+                }
+                onClick={() => hideColumn(columnMenu.column)}
+                className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <EyeOff className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">Hide column</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {addColumnMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="menu"
+              aria-label="Add column"
+              onClick={(event) => event.stopPropagation()}
+              className="fixed z-[400] w-[220px] rounded-[10px] border border-black/[0.08] bg-[#FAFAFA] p-[5px] text-[#4f5155] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+              style={{
+                top: addColumnMenu.top,
+                left: addColumnMenu.left,
+              }}
+            >
+              {hiddenColumnItems.length > 0 ? (
+                hiddenColumnItems.map((column) => (
+                  <button
+                    key={column}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => showColumn(column)}
+                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04]"
+                  >
+                    <span className="shrink-0 text-[#77797d]">
+                      {getColumnIcon(column)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {COLUMN_LABELS[column]}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <div className="px-[8px] py-[9px] text-[12px] text-[#8a8c90]">
+                  All Opportunity columns are visible.
+                </div>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
 
       {hoverCard && typeof document !== "undefined"
         ? createPortal(

@@ -1,5 +1,3 @@
-
-
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -4238,8 +4236,8 @@ function openPersonDetails(
 
   const relationshipIdentity = `reddit:${redditUsername}`;
   const detailPath =
-    `/records/All-Relationships/${encodeURIComponent(
-      relationshipIdentity,
+    `/records/people/${encodeURIComponent(
+      person.relationshipDocumentId || relationshipIdentity,
     )}`;
 
   const detailParams = new URLSearchParams();

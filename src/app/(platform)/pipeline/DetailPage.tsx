@@ -3,6 +3,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import React, {
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
+  BadgeCheck,
   Building2,
   Calendar,
   Check,
@@ -17,23 +19,30 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  CircleDashed,
   Copy,
   Filter,
   GamepadDirectional,
   Globe2,
   GripVertical,
+  Heart,
   History,
   Mail,
+  MessageCircle,
   MoreHorizontal,
   Plus,
   Search,
+  Send,
   Settings,
   StickyNote,
   Trash2,
+  UserCheck,
   UserRound,
   DollarSign,
   CalendarCheck2,
   Download,
+  XCircle,
+  type LucideIcon,
   X,
 } from "lucide-react";
 import {
@@ -56,6 +65,10 @@ import { useRouter } from "next/navigation";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 import AddLeadModal, {
   type OpportunityRelationshipOption,
 } from "./AddLeadModal";
@@ -343,6 +356,30 @@ function getPipelineWorkspaceRef(
   );
 }
 
+function getPipelineWorkspaceChildDocRef(
+  context: BanticoWorkspaceContext,
+  ...pathSegments: string[]
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    ...pathSegments,
+  );
+}
+
+function getPipelineStagesSettingsRef(
+  context: BanticoWorkspaceContext,
+) {
+  return getPipelineWorkspaceChildDocRef(
+    context,
+    "settings",
+    "pipelineStages",
+  );
+}
+
 
 type Stage = string;
 
@@ -415,12 +452,38 @@ type Template = {
   tag: string;
 };
 
+type StageGroup = "progress" | "done";
+
+type StageIconKey =
+  | "new"
+  | "contacted"
+  | "replied"
+  | "interested"
+  | "qualified"
+  | "customer"
+  | "unqualified"
+  | "circle";
+
 type PipelineStageColumn = {
   id: string;
   label: string;
   dot: string;
+  icon: StageIconKey;
+  description?: string;
+  group?: StageGroup;
+  locked?: boolean;
   stages: Stage[];
   defaultStage: Stage;
+};
+
+type WorkspacePipelineStageDoc = {
+  id: string;
+  name: string;
+  description: string;
+  color: string;
+  icon: StageIconKey;
+  group: StageGroup;
+  locked: boolean;
 };
 
 type OutreachListStageDoc = {
@@ -429,6 +492,10 @@ type OutreachListStageDoc = {
   label?: string;
   dot?: string;
   color?: string;
+  icon?: StageIconKey;
+  description?: string;
+  group?: StageGroup;
+  locked?: boolean;
   order?: number;
 };
 
@@ -551,23 +618,121 @@ type CalculationSubmenu =
   | "closeDate"
   | null;
 
-const STAGES: { name: Stage; dot: string; bg: string }[] = [
-  { name: "New", dot: "#D4D4D8", bg: "#FAFAFA" },
-  { name: "Contacted", dot: "#8B9CF6", bg: "#F5F7FF" },
-  { name: "Replied", dot: "#D89A4A", bg: "#FFF8EE" },
-  { name: "Interested", dot: "#F2B51D", bg: "#FFFBEB" },
-  { name: "Qualified", dot: "#34B75B", bg: "#F0FDF4" },
-  { name: "Customer", dot: "#4593E6", bg: "#EFF6FF" },
-  { name: "Unqualified", dot: "#E65036", bg: "#FEF2F2" },
+const DEFAULT_WORKSPACE_STAGES: WorkspacePipelineStageDoc[] = [
+  {
+    id: "new",
+    name: "New",
+    description: "A new relationship or opportunity.",
+    color: "#A8A8A8",
+    icon: "new",
+    group: "progress",
+    locked: false,
+  },
+  {
+    id: "contacted",
+    name: "Contacted",
+    description: "You have reached out to this person.",
+    color: "#8D8D8D",
+    icon: "contacted",
+    group: "progress",
+    locked: false,
+  },
+  {
+    id: "replied",
+    name: "Replied",
+    description: "The person has replied to your outreach.",
+    color: "#4F9BE8",
+    icon: "replied",
+    group: "progress",
+    locked: false,
+  },
+  {
+    id: "interested",
+    name: "Interested",
+    description: "They have shown clear interest.",
+    color: "#F0A23A",
+    icon: "interested",
+    group: "progress",
+    locked: false,
+  },
+  {
+    id: "qualified",
+    name: "Qualified",
+    description: "This relationship is a strong fit.",
+    color: "#43A95F",
+    icon: "qualified",
+    group: "progress",
+    locked: false,
+  },
+  {
+    id: "customer",
+    name: "Customer",
+    description: "The relationship converted into a customer.",
+    color: "#4F9BE8",
+    icon: "customer",
+    group: "done",
+    locked: true,
+  },
+  {
+    id: "unqualified",
+    name: "Unqualified",
+    description: "This relationship is not a fit right now.",
+    color: "#E45745",
+    icon: "unqualified",
+    group: "done",
+    locked: true,
+  },
 ];
 
-const PIPELINE_COLUMNS: PipelineStageColumn[] = STAGES.map((stage) => ({
-  id: stage.name.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
-  label: stage.name,
-  dot: stage.dot,
-  stages: [stage.name],
-  defaultStage: stage.name,
-}));
+const STAGE_ICON_MAP: Record<StageIconKey, LucideIcon> = {
+  new: CircleDashed,
+  contacted: Send,
+  replied: MessageCircle,
+  interested: Heart,
+  qualified: BadgeCheck,
+  customer: UserCheck,
+  unqualified: XCircle,
+  circle: Circle,
+};
+
+function PipelineStageIcon({
+  stage,
+  className = "h-[14px] w-[14px]",
+}: {
+  stage: Pick<PipelineStageColumn, "icon" | "dot">;
+  className?: string;
+}) {
+  const Icon = STAGE_ICON_MAP[stage.icon || "circle"];
+
+  return (
+    <Icon
+      className={className}
+      strokeWidth={1.9}
+      style={{ color: stage.dot || "#A8A8A8" }}
+    />
+  );
+}
+
+const STAGES: { name: Stage; dot: string; bg: string; icon: StageIconKey }[] =
+  DEFAULT_WORKSPACE_STAGES.map((stage) => ({
+    name: stage.name,
+    dot: stage.color,
+    bg: "#FAFAFA",
+    icon: stage.icon,
+  }));
+
+const PIPELINE_COLUMNS: PipelineStageColumn[] =
+  DEFAULT_WORKSPACE_STAGES.map((stage) => ({
+    id: stage.id,
+    label: stage.name,
+    dot: stage.color,
+    icon: stage.icon,
+    description: stage.description,
+    group: stage.group,
+    locked: stage.locked,
+    stages: [stage.name],
+    defaultStage: stage.name,
+  }));
 
 const STAGE_DOT_COLORS = [
   "#D4D4D8",
@@ -595,12 +760,130 @@ const DEFAULT_OUTREACH_LIST: OutreachListDoc = {
     name: column.label,
     label: column.label,
     dot: column.dot,
+    color: column.dot,
+    icon: column.icon,
+    description: column.description,
+    group: column.group,
+    locked: column.locked,
     order: index,
   })),
 };
 
 function cleanText(value: unknown) {
   return String(value ?? "").trim();
+}
+
+function isStageIconKey(value: unknown): value is StageIconKey {
+  return (
+    value === "new" ||
+    value === "contacted" ||
+    value === "replied" ||
+    value === "interested" ||
+    value === "qualified" ||
+    value === "customer" ||
+    value === "unqualified" ||
+    value === "circle"
+  );
+}
+
+function normalizeWorkspacePipelineStages(
+  value: unknown,
+): WorkspacePipelineStageDoc[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+
+    const raw = entry as Record<string, unknown>;
+    const name = cleanText(raw.name);
+    const id = cleanText(raw.id) || slugifyStage(name);
+    const color = cleanText(raw.color) || "#A8A8A8";
+    const icon = isStageIconKey(raw.icon) ? raw.icon : "circle";
+    const group: StageGroup = raw.group === "done" ? "done" : "progress";
+
+    if (!name || !id) return [];
+
+    return [{
+      id,
+      name,
+      description: cleanText(raw.description),
+      color,
+      icon,
+      group,
+      locked: raw.locked === true,
+    } satisfies WorkspacePipelineStageDoc];
+  });
+}
+
+function serializeWorkspacePipelineStages(stages: WorkspacePipelineStageDoc[]) {
+  return stages.map((stage) => ({
+    id: stage.id,
+    name: stage.name,
+    description: stage.description,
+    color: stage.color,
+    icon: stage.icon,
+    group: stage.group,
+    locked: stage.locked === true,
+  }));
+}
+
+function buildPipelineColumnsFromWorkspaceStages(
+  stages: WorkspacePipelineStageDoc[],
+): PipelineStageColumn[] {
+  return stages.map((stage) => ({
+    id: stage.id,
+    label: stage.name,
+    dot: stage.color,
+    icon: stage.icon,
+    description: stage.description,
+    group: stage.group,
+    locked: stage.locked,
+    stages: [stage.name],
+    defaultStage: stage.name,
+  }));
+}
+
+function workspaceStagesToListStages(
+  stages: WorkspacePipelineStageDoc[],
+): OutreachListStageDoc[] {
+  return stages.map((stage, index) => ({
+    id: stage.id,
+    name: stage.name,
+    label: stage.name,
+    dot: stage.color,
+    color: stage.color,
+    icon: stage.icon,
+    description: stage.description,
+    group: stage.group,
+    locked: stage.locked,
+    order: index,
+  }));
+}
+
+function trackPipelineClientError(
+  error: unknown,
+  context: string,
+  properties: Record<string, unknown> = {},
+) {
+  const normalizedError = error instanceof Error ? error : null;
+  const userId = cleanText(properties.userId);
+
+  if (userId) identifyMixpanelUser(userId);
+
+  trackMixpanel("Client Error", {
+    source: "pipeline",
+    page: "pipeline_detail",
+    context,
+    errorName: normalizedError?.name || "Error",
+    errorMessage: (
+      normalizedError?.message ||
+      (typeof error === "string" ? error : "Unknown client error")
+    ).slice(0, 1000),
+    errorStack: normalizedError?.stack?.slice(0, 4000),
+    pathname:
+      typeof window !== "undefined" ? window.location.pathname : undefined,
+    ...properties,
+  });
 }
 
 function readNestedText(
@@ -949,7 +1232,10 @@ function getOutreachListTitle(list: OutreachListDoc | null, fallbackId = "sales"
 
 function normalizeStageDocs(
   list: OutreachListDoc | null,
-): Required<Pick<OutreachListStageDoc, "id" | "name" | "label" | "dot" | "order">>[] {
+): Array<
+  Required<Pick<OutreachListStageDoc, "id" | "name" | "label" | "dot" | "order">> &
+    Pick<OutreachListStageDoc, "icon">
+> {
   const rawStages = Array.isArray(list?.stages) ? list?.stages || [] : [];
 
   const normalized = rawStages
@@ -968,6 +1254,7 @@ function normalizeStageDocs(
           cleanText(stage.dot) ||
           cleanText(stage.color) ||
           STAGE_DOT_COLORS[index % STAGE_DOT_COLORS.length],
+        icon: isStageIconKey(stage.icon) ? stage.icon : "circle",
         order: typeof stage.order === "number" ? stage.order : index,
       };
     })
@@ -987,6 +1274,7 @@ function normalizeStageDocs(
         cleanText(stage.dot) ||
         cleanText(stage.color) ||
         STAGE_DOT_COLORS[index % STAGE_DOT_COLORS.length],
+      icon: isStageIconKey(stage.icon) ? stage.icon : "circle",
       order: typeof stage.order === "number" ? stage.order : index,
     };
   });
@@ -997,6 +1285,7 @@ function buildPipelineColumnsFromList(list: OutreachListDoc | null) {
     id: stage.id,
     label: stage.label,
     dot: stage.dot,
+    icon: stage.icon || "circle",
     stages: [stage.label],
     defaultStage: stage.label,
   }));
@@ -1031,8 +1320,8 @@ function getLeadDocRef(
   pipelineId: string,
   leadId: string,
 ) {
-  return doc(
-    getPipelineWorkspaceRef(workspaceContext),
+  return getPipelineWorkspaceChildDocRef(
+    workspaceContext,
     "pipelines",
     pipelineId,
     "people",
@@ -1053,8 +1342,8 @@ function getOutreachListDocRef(
   workspaceContext: BanticoWorkspaceContext,
   pipelineId: string,
 ) {
-  return doc(
-    getPipelineWorkspaceRef(workspaceContext),
+  return getPipelineWorkspaceChildDocRef(
+    workspaceContext,
     "pipelines",
     pipelineId,
   );
@@ -1530,8 +1819,8 @@ function getListIntegrationDocRef(
   pipelineId: string,
   integrationId: string,
 ) {
-  return doc(
-    getPipelineWorkspaceRef(workspaceContext),
+  return getPipelineWorkspaceChildDocRef(
+    workspaceContext,
     "pipelines",
     pipelineId,
     "integrations",
@@ -3319,10 +3608,9 @@ function ListActionModal({
                   key={stage.id}
                   className="flex h-9 items-center gap-2 rounded-[10px] border border-[#ECECEF] bg-white px-3 text-[13px] font-medium text-[#2F2F35]"
                 >
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: stage.dot }}
-                  />
+                  <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center">
+                    <PipelineStageIcon stage={stage} className="h-[13px] w-[13px]" />
+                  </span>
                   <span className="min-w-0 flex-1 truncate">{stage.label}</span>
                   <span className="text-[11px] font-semibold text-[#AAA]">Stage</span>
                 </div>
@@ -4201,10 +4489,9 @@ function PipelineColumn({
     >
       <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5 hover:bg-[#F5F5F5]">
         <div className="flex min-w-0 items-center gap-2">
-          <span
-            className="h-[12px] w-[12px] shrink-0 rounded-full border border-white shadow-[0_0_0_1px_rgba(0,0,0,0.10)]"
-            style={{ backgroundColor: stage.dot }}
-          />
+          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center">
+            <PipelineStageIcon stage={stage} className="h-[14px] w-[14px]" />
+          </span>
           <span className="truncate text-[12px] font-semibold text-[#343434]">
             {stage.label}
           </span>
@@ -4529,10 +4816,9 @@ function PipelineColumnShimmer({
     <div className="flex h-full w-[246px] shrink-0 flex-col bg-[#FAFAFA] px-1.5">
       <div className="mb-[3px] flex h-[34px] items-center justify-between rounded-[8px] px-1.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
-          <span
-            className="h-[9px] w-[9px] shrink-0 rounded-full"
-            style={{ backgroundColor: stage.dot }}
-          />
+          <span className="flex h-[16px] w-[16px] shrink-0 items-center justify-center opacity-70">
+            <PipelineStageIcon stage={stage} className="h-[13px] w-[13px]" />
+          </span>
           <span className="truncate text-[13px] font-semibold text-[#2F2F35]">
             {stage.label}
           </span>
@@ -4824,6 +5110,9 @@ export default function DetailPage() {
             "Pipeline Organisation / WorkSpace could not be resolved:",
             error,
           );
+          trackPipelineClientError(error, "workspace_resolve_failed", {
+            userId: user.uid,
+          });
           setWorkspaceContext(null);
           setWorkspaceLoadError(
             error instanceof Error
@@ -4874,6 +5163,10 @@ export default function DetailPage() {
   const [leads, setLeads] = useState<OutreachLead[]>([]);
   const [outreachList, setOutreachList] =
     useState<OutreachListDoc>(DEFAULT_OUTREACH_LIST);
+  const [workspacePipelineStages, setWorkspacePipelineStages] =
+    useState<WorkspacePipelineStageDoc[]>(DEFAULT_WORKSPACE_STAGES);
+  const [workspacePipelineStagesLoaded, setWorkspacePipelineStagesLoaded] =
+    useState(false);
   const [outreachListLoaded, setOutreachListLoaded] = useState(false);
   const [outreachListExists, setOutreachListExists] = useState(false);
   const [leadsLoaded, setLeadsLoaded] = useState(false);
@@ -4931,6 +5224,51 @@ export default function DetailPage() {
   const sortMenuRef = useRef<HTMLDivElement>(null);
   const enrichedRelationshipAvatarsRef = useRef<Record<string, string>>({});
   const relationshipProfileRequestRef = useRef(0);
+  const pipelineBoardScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!ownerUidForReads) return;
+
+    identifyMixpanelUser(ownerUidForReads);
+
+    const handleWindowError = (event: ErrorEvent) => {
+      trackPipelineClientError(event.error || event.message, "window_error", {
+        userId: ownerUidForReads,
+        organisationId,
+        workspaceId,
+        pipelineId: selectedOutreachListId,
+        filename: event.filename || undefined,
+        lineNumber: event.lineno || undefined,
+        columnNumber: event.colno || undefined,
+      });
+    };
+
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      trackPipelineClientError(
+        event.reason,
+        "unhandled_promise_rejection",
+        {
+          userId: ownerUidForReads,
+          organisationId,
+          workspaceId,
+          pipelineId: selectedOutreachListId,
+        },
+      );
+    };
+
+    window.addEventListener("error", handleWindowError);
+    window.addEventListener("unhandledrejection", handleUnhandledRejection);
+
+    return () => {
+      window.removeEventListener("error", handleWindowError);
+      window.removeEventListener("unhandledrejection", handleUnhandledRejection);
+    };
+  }, [
+    organisationId,
+    ownerUidForReads,
+    selectedOutreachListId,
+    workspaceId,
+  ]);
 
   useEffect(() => {
     enrichedRelationshipAvatarsRef.current = {};
@@ -5666,6 +6004,93 @@ export default function DetailPage() {
   ]);
 
   useEffect(() => {
+    setWorkspacePipelineStages(DEFAULT_WORKSPACE_STAGES);
+    setWorkspacePipelineStagesLoaded(false);
+
+    if (!ownerUidForReads || !workspaceContext) {
+      setWorkspacePipelineStagesLoaded(Boolean(!currentUser));
+      return;
+    }
+
+    const stagesRef = getPipelineStagesSettingsRef(workspaceContext);
+
+    const unsubscribe = onSnapshot(
+      stagesRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setWorkspacePipelineStages(DEFAULT_WORKSPACE_STAGES);
+          setWorkspacePipelineStagesLoaded(true);
+
+          void setDoc(
+            stagesRef,
+            {
+              type: "pipeline_stages",
+              organisationId: workspaceContext.organisationId,
+              workspaceId: workspaceContext.workspaceId,
+              stages: serializeWorkspacePipelineStages(DEFAULT_WORKSPACE_STAGES),
+              stageCount: DEFAULT_WORKSPACE_STAGES.length,
+              updatedAt: serverTimestamp(),
+              updatedByUid: ownerUidForReads,
+            },
+            { merge: true },
+          ).catch((error) => {
+            trackPipelineClientError(error, "pipeline_stages_seed_failed", {
+              userId: ownerUidForReads,
+              organisationId: workspaceContext.organisationId,
+              workspaceId: workspaceContext.workspaceId,
+              pipelineId: selectedOutreachListId,
+            });
+          });
+
+          return;
+        }
+
+        const data = snapshot.data() as Record<string, unknown>;
+        const savedStages = normalizeWorkspacePipelineStages(data.stages);
+        const nextStages =
+          savedStages.length > 0 ? savedStages : DEFAULT_WORKSPACE_STAGES;
+
+        setWorkspacePipelineStages(nextStages);
+        setWorkspacePipelineStagesLoaded(true);
+
+        identifyMixpanelUser(ownerUidForReads);
+        trackMixpanel("Pipeline Stages Loaded", {
+          userId: ownerUidForReads,
+          source: "pipeline",
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          pipelineId: selectedOutreachListId,
+          stageCount: nextStages.length,
+          stageNames: nextStages.map((stage) => stage.name),
+          stageIcons: nextStages.map((stage) => stage.icon),
+          firestorePath:
+            `Organisation/${workspaceContext.organisationId}` +
+            `/WorkSpace/${workspaceContext.workspaceId}` +
+            `/settings/pipelineStages`,
+        });
+      },
+      (error) => {
+        console.error("Pipeline stages could not be loaded from Settings:", error);
+        setWorkspacePipelineStages(DEFAULT_WORKSPACE_STAGES);
+        setWorkspacePipelineStagesLoaded(true);
+        trackPipelineClientError(error, "pipeline_stages_settings_load_failed", {
+          userId: ownerUidForReads,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          pipelineId: selectedOutreachListId,
+        });
+      },
+    );
+
+    return () => unsubscribe();
+  }, [
+    currentUser,
+    ownerUidForReads,
+    selectedOutreachListId,
+    workspaceContext,
+  ]);
+
+  useEffect(() => {
     setOutreachListLoaded(false);
     setOutreachListExists(false);
 
@@ -5680,8 +6105,8 @@ export default function DetailPage() {
     }
 
     const listRef = isWorkspacePipeline
-      ? doc(
-          getPipelineWorkspaceRef(workspaceContext),
+      ? getPipelineWorkspaceChildDocRef(
+          workspaceContext,
           "Pipeline",
           selectedOutreachListId,
         )
@@ -5780,8 +6205,40 @@ export default function DetailPage() {
   ]);
 
   const pipelineColumns = useMemo(() => {
-    return buildPipelineColumnsFromList(outreachList);
-  }, [outreachList]);
+    if (!workspacePipelineStagesLoaded) return [];
+
+    return buildPipelineColumnsFromWorkspaceStages(
+      workspacePipelineStages.length > 0
+        ? workspacePipelineStages
+        : DEFAULT_WORKSPACE_STAGES,
+    );
+  }, [workspacePipelineStages, workspacePipelineStagesLoaded]);
+
+  const pipelineBoardKey = useMemo(
+    () =>
+      `${selectedOutreachListId}:${pipelineColumns
+        .map((stage) => `${stage.id}:${stage.icon}:${stage.dot}`)
+        .join("|")}`,
+    [pipelineColumns, selectedOutreachListId],
+  );
+
+  useLayoutEffect(() => {
+    if (!workspacePipelineStagesLoaded) return;
+
+    const board = pipelineBoardScrollRef.current;
+    if (!board) return;
+
+    board.scrollLeft = 0;
+    board.scrollTop = 0;
+
+    const frame = window.requestAnimationFrame(() => {
+      if (!pipelineBoardScrollRef.current) return;
+      pipelineBoardScrollRef.current.scrollLeft = 0;
+      pipelineBoardScrollRef.current.scrollTop = 0;
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [pipelineBoardKey, workspacePipelineStagesLoaded]);
 
   const columnCalculations = useMemo<Record<string, CalculationMode>>(() => {
     return outreachList.columnCalculations || {};
@@ -6528,6 +6985,7 @@ export default function DetailPage() {
 
   const boardIsLoading =
     !pipelinesLoaded ||
+    !workspacePipelineStagesLoaded ||
     !outreachListLoaded ||
     !leadsLoaded;
 
@@ -7257,7 +7715,11 @@ export default function DetailPage() {
         getOutreachListCollectionRef(workspaceContext),
       );
       const now = serverTimestamp();
-      const currentStages = normalizeStageDocs(outreachList);
+      const currentStages = workspaceStagesToListStages(
+        workspacePipelineStages.length > 0
+          ? workspacePipelineStages
+          : DEFAULT_WORKSPACE_STAGES,
+      );
       const duplicatedName = `${outreachListTitle} copy`;
       const batch = writeBatch(db);
 
@@ -7296,12 +7758,12 @@ export default function DetailPage() {
       });
 
       currentStages.forEach((stage) => {
-        const stageRef = doc(
-          getPipelineWorkspaceRef(workspaceContext),
+        const stageRef = getPipelineWorkspaceChildDocRef(
+          workspaceContext,
           "pipelines",
           newListRef.id,
           "stages",
-          stage.id,
+          cleanText(stage.id),
         );
 
         batch.set(stageRef, {
@@ -7430,8 +7892,8 @@ export default function DetailPage() {
       // activity. Persist the tombstone in the canonical workspace pipeline doc.
       if (!isWorkspacePipeline) {
         await setDoc(
-          doc(
-            getPipelineWorkspaceRef(workspaceContext),
+          getPipelineWorkspaceChildDocRef(
+            workspaceContext,
             "pipelines",
             selectedOutreachListId,
           ),
@@ -7518,7 +7980,6 @@ export default function DetailPage() {
       !name ||
       !ownerUidForReads ||
       !workspaceContext ||
-      !selectedOutreachListId ||
       creatingStage
     ) {
       return;
@@ -7527,41 +7988,67 @@ export default function DetailPage() {
     setCreatingStage(true);
 
     try {
-      const currentStages = normalizeStageDocs(outreachList);
-      const nextStage = {
-        id: slugifyStage(name),
-        name,
-        label: name,
-        dot: STAGE_DOT_COLORS[currentStages.length % STAGE_DOT_COLORS.length],
-        order: currentStages.length,
-      };
+      const currentStages =
+        workspacePipelineStages.length > 0
+          ? workspacePipelineStages
+          : DEFAULT_WORKSPACE_STAGES;
+      const baseId = slugifyStage(name);
+      let nextId = baseId;
+      let duplicateIndex = 2;
+      const usedIds = new Set(currentStages.map((stage) => stage.id));
 
-      const listRef = getOutreachListDocRef(
-        workspaceContext,
-        selectedOutreachListId,
-      );
+      while (usedIds.has(nextId)) {
+        nextId = `${baseId}_${duplicateIndex}`;
+        duplicateIndex += 1;
+      }
+
+      const nextStage: WorkspacePipelineStageDoc = {
+        id: nextId,
+        name,
+        description: "",
+        color:
+          STAGE_DOT_COLORS[currentStages.length % STAGE_DOT_COLORS.length],
+        icon: "circle",
+        group: "progress",
+        locked: false,
+      };
+      const nextStages = [...currentStages, nextStage];
 
       await setDoc(
-        listRef,
+        getPipelineStagesSettingsRef(workspaceContext),
         {
-          name: outreachListTitle,
-          emoji: outreachListEmoji,
-          type: "pipeline",
-          active: true,
-          archived: false,
-          deleted: false,
-          defaultView: "pipeline",
-          stages: [...currentStages, nextStage],
+          type: "pipeline_stages",
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          stages: serializeWorkspacePipelineStages(nextStages),
+          stageCount: nextStages.length,
           updatedAt: serverTimestamp(),
-          createdAt: serverTimestamp(),
+          updatedByUid: ownerUidForReads,
         },
         { merge: true },
       );
+
+      identifyMixpanelUser(ownerUidForReads);
+      trackMixpanel("Pipeline Stage Created", {
+        userId: ownerUidForReads,
+        source: "pipeline",
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        pipelineId: selectedOutreachListId,
+        stageId: nextStage.id,
+        stageName: nextStage.name,
+      });
 
       setNewStageName("");
       setStageComposerOpen(false);
     } catch (error) {
       console.error("Failed to create pipeline stage:", error);
+      trackPipelineClientError(error, "pipeline_stage_create_failed", {
+        userId: ownerUidForReads,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        pipelineId: selectedOutreachListId,
+      });
     } finally {
       setCreatingStage(false);
     }
@@ -7570,7 +8057,7 @@ export default function DetailPage() {
   return (
     <div
       className={[
-        "bantico-campaigns-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F0F0F0] bg-[#FAFAFA] text-[var(--fg-3)] antialiased shadow-none",
+        "bantico-campaigns-shell relative h-full min-h-0 min-w-0 w-full max-w-full overflow-hidden rounded-[18px] border border-[#F0F0F0] bg-[#FAFAFA] text-[var(--fg-3)] antialiased shadow-none",
         "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       ].join(" ")}
       style={
@@ -8127,7 +8614,12 @@ export default function DetailPage() {
           </div>
         </div>
 
-        <div className="hide-scrollbar relative min-h-0 flex-1 overflow-auto bg-[#FAFAFA]">
+        <div
+          key={pipelineBoardKey}
+          ref={pipelineBoardScrollRef}
+          data-pipeline-board-scroll="true"
+          className="hide-scrollbar relative min-h-0 min-w-0 w-full max-w-full flex-1 overflow-auto overscroll-x-contain bg-[#FAFAFA]"
+        >
           <div
             className="inline-flex h-full min-h-full space-x-0 px-[4px] pb-0 pt-[6px] align-top md:pl-[24px] md:pr-[8px]"
             style={{ minWidth: `${Math.max(1, pipelineColumns.length) * 246 + 32}px` }}

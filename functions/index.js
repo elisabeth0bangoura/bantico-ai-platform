@@ -185,7 +185,20 @@ const {
   refreshRelationshipWatchlistUser,
 } = require("./Reddit/watchlists/watchListMonitor");
 
+
+const {
+  TaskAutoSettings,
+  runTaskAutoSettings,
+} = require("./Settings/TaskAutoSettings");
+
+
+
+
+
 module.exports = {
+    TaskAutoSettings,
+  runTaskAutoSettings,
+  
   // Reddit Watchlists
   monitorRelationshipWatchlistsHourly,
   refreshRelationshipWatchlistUser,

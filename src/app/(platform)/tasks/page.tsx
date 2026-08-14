@@ -43,9 +43,11 @@ import {
   serverTimestamp,
   updateDoc,
   where,
+  writeBatch,
 } from "firebase/firestore";
 import { onAuthStateChanged, getAuth, type User } from "firebase/auth";
-import { usePathname, useSearchParams } from "next/navigation";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { useSearchParams } from "next/navigation";
 import { db } from "@/lib/firebaseClient";
 
 type RecordItem = {
@@ -104,9 +106,190 @@ type TasksSortBy = "dueDate" | "title" | "record" | "assignee" | "creationDate";
 type TaskFilter = "open" | "all" | "completed";
 type ViewSettingsPanel = "main" | "group";
 
+
+type TasksPageSyncRedditResponse = {
+  success?: boolean;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  messagesSynced?: number;
+};
+
+type TasksPageRunTaskAutoSettingsResponse = {
+  success?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  chatId?: string;
+  taskCreationMode?: "Suggested" | "Auto";
+  creationResult?: {
+    created?: boolean;
+    taskId?: string;
+    suggestionId?: string;
+    reason?: string;
+  };
+};
+
+async function syncRedditChatsForTaskAutomation(
+  context: BanticoWorkspaceContext,
+) {
+  const auth = getAuth();
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) return null;
+
+  const functions = getFunctions(auth.app, "europe-west1");
+
+  const syncRedditChatsFromZernio = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+    },
+    TasksPageSyncRedditResponse
+  >(
+    functions,
+    "syncRedditChatsFromZernio",
+    { timeout: 900_000 },
+  );
+
+  // Step 1: pull the newest Reddit/Zernio chats into this workspace.
+  const syncResult = await syncRedditChatsFromZernio({
+    organisationId: context.organisationId,
+    workspaceId: context.workspaceId,
+  });
+
+  const chatsRef = collection(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    "redditChats",
+  );
+
+  let recentChatDocs;
+
+  try {
+    const snapshot = await getDocs(
+      query(
+        chatsRef,
+        orderBy("lastMessageAt", "desc"),
+        limit(6),
+      ),
+    );
+    recentChatDocs = snapshot.docs;
+  } catch {
+    // Compatibility fallback for older chat documents.
+    const snapshot = await getDocs(
+      query(chatsRef, limit(20)),
+    );
+
+    recentChatDocs = [...snapshot.docs]
+      .sort((first, second) => {
+        const firstData = first.data() as Record<string, unknown>;
+        const secondData = second.data() as Record<string, unknown>;
+
+        const firstTime =
+          toTimestampMillis(firstData.lastMessageAt) ||
+          toTimestampMillis(firstData.updatedAt) ||
+          toTimestampMillis(firstData.syncedAt);
+
+        const secondTime =
+          toTimestampMillis(secondData.lastMessageAt) ||
+          toTimestampMillis(secondData.updatedAt) ||
+          toTimestampMillis(secondData.syncedAt);
+
+        return secondTime - firstTime;
+      })
+      .slice(0, 6);
+  }
+
+  if (recentChatDocs.length === 0) {
+    return {
+      sync: syncResult.data,
+      analyzedChats: 0,
+    };
+  }
+
+  const runTaskAutoSettings = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      chatId: string;
+      force: boolean;
+    },
+    TasksPageRunTaskAutoSettingsResponse
+  >(
+    functions,
+    "runTaskAutoSettings",
+    { timeout: 180_000 },
+  );
+
+  // Step 2: explicitly analyze the newest chats.
+  //
+  // This is intentionally force:true because an older Reddit conversation may
+  // already have been synced before TaskAutoSettings was deployed. In that
+  // situation the Firestore document.written trigger has nothing new to react
+  // to even though the conversation contains a valid follow-up task.
+  let analyzedChats = 0;
+
+  for (const chatDocument of recentChatDocs) {
+    try {
+      await runTaskAutoSettings({
+        organisationId: context.organisationId,
+        workspaceId: context.workspaceId,
+        chatId: chatDocument.id,
+        force: true,
+      });
+
+      analyzedChats += 1;
+    } catch (error) {
+      // One malformed/old chat must not stop the remaining conversations.
+      console.error(
+        `TaskAutoSettings failed for Reddit chat ${chatDocument.id}:`,
+        error,
+      );
+    }
+  }
+
+  return {
+    sync: syncResult.data,
+    analyzedChats,
+  };
+}
+
+type TaskCreationMode = "Suggested" | "Auto";
+
+type TaskAutomationSettings = {
+  taskCreationMode: TaskCreationMode;
+  autoUpdateTasks: boolean;
+  prompt: string;
+};
+
+type TaskSuggestion = {
+  id: string;
+  title: string;
+  dueDate: string;
+  reason: string;
+  confidence: number;
+  redditUsername: string;
+  relationshipId: string;
+  recordName: string;
+  recordDomain: string;
+  recordId: string;
+  recordSource: "relationship" | "workspace";
+  firestorePath: string;
+  createdAt: unknown;
+};
+
+const DEFAULT_TASK_AUTOMATION_SETTINGS: TaskAutomationSettings = {
+  taskCreationMode: "Suggested",
+  autoUpdateTasks: false,
+  prompt:
+    "Suggest useful follow-up tasks based on conversations, relationship context, and recent activity.",
+};
+
 const MENU_EASE = [0.22, 1, 0.36, 1] as const;
 
-const CURRENT_USER_NAME = "Elisabeth";
+const CURRENT_USER_NAME = "Elisabeth Bangoura";
 const CURRENT_USER_SEED = "elisabeth97bangoura@gmail.com";
 
 const AVATAR_VARIANTS = [
@@ -443,6 +626,39 @@ function getWorkspaceRef(context: BanticoWorkspaceContext) {
   );
 }
 
+
+function getTaskAutomationSettingsRef(
+  context: BanticoWorkspaceContext,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    "settings",
+    "tasks",
+  );
+}
+
+function normalizeTaskAutomationSettings(
+  value: unknown,
+): TaskAutomationSettings {
+  const data =
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : {};
+
+  return {
+    taskCreationMode:
+      data.taskCreationMode === "Auto" ? "Auto" : "Suggested",
+    autoUpdateTasks: data.autoUpdateTasks === true,
+    prompt:
+      cleanText(data.prompt) ||
+      DEFAULT_TASK_AUTOMATION_SETTINGS.prompt,
+  };
+}
+
 function toTimestampMillis(value: unknown) {
   if (!value) return 0;
 
@@ -468,6 +684,130 @@ function toTimestampMillis(value: unknown) {
   }
 
   return 0;
+}
+
+
+function normalizeTaskSuggestionDoc(
+  id: string,
+  data: Record<string, unknown>,
+  firestorePath: string,
+): TaskSuggestion {
+  const relationshipId = cleanText(data.relationshipId);
+  const rawRecordSource = cleanText(data.recordSource).toLowerCase();
+
+  return {
+    id,
+    title: cleanText(data.title) || "Untitled suggested task",
+    dueDate: cleanText(data.dueDate),
+    reason: cleanText(data.reason),
+    confidence: Math.max(0, Math.min(100, Number(data.confidence) || 0)),
+    redditUsername: cleanText(data.redditUsername).replace(/^u\//i, ""),
+    relationshipId,
+    recordName:
+      cleanText(data.recordName) ||
+      (cleanText(data.redditUsername)
+        ? `u/${cleanText(data.redditUsername).replace(/^u\//i, "")}`
+        : "Reddit conversation"),
+    recordDomain: cleanText(data.recordDomain),
+    recordId: cleanText(data.recordId) || relationshipId,
+    recordSource:
+      rawRecordSource === "relationship" || relationshipId
+        ? "relationship"
+        : "workspace",
+    firestorePath,
+    createdAt: data.createdAt,
+  };
+}
+
+function useTasksSidebarOverlap() {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [leftInset, setLeftInset] = useState(0);
+
+  useEffect(() => {
+    let resizeObserver: ResizeObserver | null = null;
+    let mutationObserver: MutationObserver | null = null;
+    let observedSidebar: HTMLElement | null = null;
+    let observedParent: HTMLElement | null = null;
+    let frame = 0;
+
+    const update = () => {
+      window.cancelAnimationFrame(frame);
+
+      frame = window.requestAnimationFrame(() => {
+        const shell = shellRef.current;
+        const parent = shell?.parentElement;
+
+        if (!shell || !parent || window.innerWidth < 768) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebar =
+          Array.from(document.querySelectorAll<HTMLElement>("aside"))
+            .map((element) => ({
+              element,
+              rect: element.getBoundingClientRect(),
+              style: window.getComputedStyle(element),
+            }))
+            .filter(
+              ({ rect, style }) =>
+                style.position === "fixed" &&
+                rect.left <= 1 &&
+                rect.width >= 40 &&
+                rect.width <= 360 &&
+                rect.height >= window.innerHeight * 0.45,
+            )
+            .sort((a, b) => b.rect.width - a.rect.width)[0]?.element || null;
+
+        if (!sidebar) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebarRect = sidebar.getBoundingClientRect();
+        const parentRect = parent.getBoundingClientRect();
+
+        const overlap =
+          parentRect.left >= sidebarRect.right - 1
+            ? 0
+            : Math.max(
+                0,
+                Math.min(sidebarRect.right, parentRect.right) - parentRect.left,
+              );
+
+        const nextInset = Math.round(overlap);
+        setLeftInset((current) => (current === nextInset ? current : nextInset));
+
+        if (sidebar !== observedSidebar || parent !== observedParent) {
+          resizeObserver?.disconnect();
+          resizeObserver = new ResizeObserver(update);
+          resizeObserver.observe(sidebar);
+          resizeObserver.observe(parent);
+          observedSidebar = sidebar;
+          observedParent = parent;
+        }
+      });
+    };
+
+    update();
+
+    mutationObserver = new MutationObserver(update);
+    mutationObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+
+    window.addEventListener("resize", update, { passive: true });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  return { shellRef, leftInset };
 }
 
 const GROUP_ORDER: DueGroup[] = [
@@ -2309,7 +2649,7 @@ function TaskRow({
   return (
     <div
       className={[
-        "group relative grid h-[58px] w-full grid-cols-[minmax(360px,1.35fr)_210px_230px_210px_42px] items-center border-b border-black/[0.045] px-4 text-left transition hover:bg-black/[0.018]",
+        "group relative grid h-[58px] w-full grid-cols-[minmax(240px,1fr)_minmax(120px,160px)_minmax(140px,190px)_minmax(160px,200px)_42px] items-center border-b border-black/[0.045] px-4 text-left transition hover:bg-black/[0.018]",
         task.done ? "opacity-55" : "",
       ].join(" ")}
     >
@@ -2445,8 +2785,8 @@ function TaskTable({
   const groups = buildTaskGroups(tasks, groupBy);
 
   return (
-    <section className="pb-10">
-      <div className="grid h-9 grid-cols-[minmax(360px,1.35fr)_210px_230px_210px_42px] items-center border-b border-black/[0.06] px-4 text-[12px] font-medium tracking-[-0.01em] text-black/50">
+    <section className="w-full min-w-0 max-w-full overflow-hidden pb-10">
+      <div className="grid h-9 grid-cols-[minmax(240px,1fr)_minmax(120px,160px)_minmax(140px,190px)_minmax(160px,200px)_42px] items-center border-b border-black/[0.06] px-4 text-[12px] font-medium tracking-[-0.01em] text-black/50">
         <div>Task</div>
         <div className="flex items-center gap-1.5">
           <Calendar size={13} />
@@ -2465,7 +2805,7 @@ function TaskTable({
 
       {groups.map((group) => (
         <div key={group.key}>
-          <div className="grid h-8 grid-cols-[minmax(360px,1.35fr)_210px_230px_210px_42px] items-center border-b border-black/[0.045] bg-[#F7F7F7] px-4">
+          <div className="grid h-8 grid-cols-[minmax(240px,1fr)_minmax(120px,160px)_minmax(140px,190px)_minmax(160px,200px)_42px] items-center border-b border-black/[0.045] bg-[#F7F7F7] px-4">
             <GroupLabel
               label={group.label}
               count={group.tasks.length}
@@ -2587,10 +2927,10 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
 
   const rawName = String(
     data.fullName ||
-      data.name ||
-      data.displayName ||
-      data.memberName ||
       [data.firstName, data.lastName].filter(Boolean).join(" ") ||
+      data.displayName ||
+      data.name ||
+      data.memberName ||
       email ||
       "Team member",
   ).trim();
@@ -2618,12 +2958,15 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
 
 function TasksPageContent() {
   const searchParams = useSearchParams();
-  const pathname = usePathname();
 
   const [authenticatedUid, setAuthenticatedUid] = useState("");
   const [workspaceContext, setWorkspaceContext] =
     useState<BanticoWorkspaceContext | null>(null);
   const [workspaceError, setWorkspaceError] = useState("");
+  const [taskAutomationSettings, setTaskAutomationSettings] =
+    useState<TaskAutomationSettings>(
+      DEFAULT_TASK_AUTOMATION_SETTINGS,
+    );
 
   const [currentUserProfile, setCurrentUserProfile] =
     useState<AssigneeItem>({
@@ -2635,6 +2978,10 @@ function TasksPageContent() {
     });
 
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [taskSuggestions, setTaskSuggestions] = useState<TaskSuggestion[]>([]);
+  const [suggestionActionId, setSuggestionActionId] = useState("");
+  const { shellRef: tasksShellRef, leftInset: tasksSidebarInset } =
+    useTasksSidebarOverlap();
   const [teamMembers, setTeamMembers] = useState<AssigneeItem[]>([]);
   const [relationshipRecords, setRelationshipRecords] =
     useState<RecordItem[]>([]);
@@ -2654,6 +3001,7 @@ function TasksPageContent() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
+  const taskBackendSyncKeyRef = useRef("");
   const sortRef = useRef<HTMLDivElement | null>(null);
   const filterRef = useRef<HTMLDivElement | null>(null);
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
@@ -2667,6 +3015,8 @@ function TasksPageContent() {
         setWorkspaceContext(null);
         setWorkspaceError("");
         setTasks([]);
+        setTaskSuggestions([]);
+        setSuggestionActionId("");
         setTeamMembers([]);
         setRelationshipRecords([]);
         setWatchlistRecords([]);
@@ -2729,6 +3079,63 @@ function TasksPageContent() {
 
     return () => window.cancelAnimationFrame(frame);
   }, [searchOpen]);
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setTaskAutomationSettings(
+        DEFAULT_TASK_AUTOMATION_SETTINGS,
+      );
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      getTaskAutomationSettingsRef(workspaceContext),
+      (snapshot) => {
+        setTaskAutomationSettings(
+          snapshot.exists()
+            ? normalizeTaskAutomationSettings(snapshot.data())
+            : DEFAULT_TASK_AUTOMATION_SETTINGS,
+        );
+      },
+      (error) => {
+        console.error(
+          "Task automation settings could not be loaded:",
+          error,
+        );
+        setTaskAutomationSettings(
+          DEFAULT_TASK_AUTOMATION_SETTINGS,
+        );
+      },
+    );
+
+    return unsubscribe;
+  }, [workspaceContext]);
+
+  useEffect(() => {
+    if (!workspaceContext || !authenticatedUid) return;
+
+    const syncKey =
+      `${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
+
+    if (taskBackendSyncKeyRef.current === syncKey) return;
+    taskBackendSyncKeyRef.current = syncKey;
+
+    // Opening Tasks should always pull the newest Zernio conversations once.
+    // Changed redditChats documents automatically fire TaskAutoSettings.
+    void syncRedditChatsForTaskAutomation(workspaceContext).catch((error) => {
+      console.error(
+        "Could not refresh Reddit chats for task automation:",
+        error,
+      );
+
+      // Allow a retry if this page stays mounted and workspace state changes.
+      taskBackendSyncKeyRef.current = "";
+    });
+  }, [
+    authenticatedUid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext) {
@@ -2997,6 +3404,34 @@ function TasksPageContent() {
       },
     );
 
+    const unsubscribeTaskSuggestions = onSnapshot(
+      query(
+        collection(workspaceRef, "taskSuggestions"),
+        where("status", "==", "pending"),
+      ),
+      (snapshot) => {
+        setTaskSuggestions(
+          snapshot.docs
+            .map((suggestionDocument) =>
+              normalizeTaskSuggestionDoc(
+                suggestionDocument.id,
+                suggestionDocument.data() as Record<string, unknown>,
+                suggestionDocument.ref.path,
+              ),
+            )
+            .sort(
+              (first, second) =>
+                toTimestampMillis(second.createdAt) -
+                toTimestampMillis(first.createdAt),
+            ),
+        );
+      },
+      (error) => {
+        console.error("Task AI suggestions could not be loaded:", error);
+        setTaskSuggestions([]);
+      },
+    );
+
     const unsubscribePeople = onSnapshot(
       collection(workspaceRef, "People"),
       (snapshot) => {
@@ -3040,6 +3475,7 @@ function TasksPageContent() {
       unsubscribeRelationships();
       unsubscribeWatchlists();
       unsubscribePeople();
+      unsubscribeTaskSuggestions();
 
       relationshipTaskListeners.forEach(
         (unsubscribe) => unsubscribe(),
@@ -3265,6 +3701,13 @@ function TasksPageContent() {
         completed: false,
         status: "open",
         kind: "task",
+        creationSource: "manual",
+        taskCreationModeAtCreation:
+          taskAutomationSettings.taskCreationMode,
+        autoUpdateTasksAtCreation:
+          taskAutomationSettings.autoUpdateTasks,
+        taskAutomationPromptAtCreation:
+          taskAutomationSettings.prompt,
         organisationId: workspaceContext.organisationId,
         workspaceId: workspaceContext.workspaceId,
         createdByUid: authenticatedUid || null,
@@ -3309,6 +3752,7 @@ function TasksPageContent() {
     [
       authenticatedUid,
       currentUserProfile,
+      taskAutomationSettings,
       workspaceContext,
     ],
   );
@@ -3349,17 +3793,123 @@ function TasksPageContent() {
     [],
   );
 
+  const handleDismissTaskSuggestion = useCallback(
+    async (suggestion: TaskSuggestion) => {
+      if (!workspaceContext || !suggestion.firestorePath) return;
+
+      setSuggestionActionId(suggestion.id);
+
+      try {
+        await updateDoc(doc(db, suggestion.firestorePath), {
+          status: "dismissed",
+          dismissedAt: serverTimestamp(),
+          dismissedByUid: authenticatedUid || null,
+          updatedAt: serverTimestamp(),
+        });
+      } finally {
+        setSuggestionActionId("");
+      }
+    },
+    [authenticatedUid, workspaceContext],
+  );
+
+  const handleAcceptTaskSuggestion = useCallback(
+    async (suggestion: TaskSuggestion) => {
+      if (!workspaceContext || !suggestion.firestorePath) return;
+
+      setSuggestionActionId(suggestion.id);
+
+      try {
+        const workspaceRef = getWorkspaceRef(workspaceContext);
+        const targetCollection = suggestion.relationshipId
+          ? collection(
+              workspaceRef,
+              "relationships",
+              suggestion.relationshipId,
+              "tasks",
+            )
+          : collection(workspaceRef, "tasks");
+
+        const taskRef = doc(targetCollection);
+        const suggestionRef = doc(db, suggestion.firestorePath);
+        const batch = writeBatch(db);
+
+        batch.set(taskRef, {
+          title: suggestion.title,
+          dueDate: suggestion.dueDate || "",
+          recordName: suggestion.recordName || "",
+          recordDomain: suggestion.recordDomain || "",
+          recordId: suggestion.relationshipId || suggestion.recordId || "",
+          recordSource: suggestion.relationshipId ? "relationship" : "workspace",
+          assignedTo: currentUserProfile.name,
+          assignedToId: currentUserProfile.id,
+          assignedToEmail: currentUserProfile.email || "",
+          done: false,
+          completed: false,
+          status: "open",
+          kind: "task",
+          source: "reddit-chat-ai",
+          creationSource: "task-suggestion-accepted",
+          aiGenerated: true,
+          aiSuggestionId: suggestion.id,
+          aiReason: suggestion.reason || "",
+          aiConfidence: suggestion.confidence || 0,
+          redditUsername: suggestion.redditUsername || null,
+          taskCreationModeAtCreation: "Suggested",
+          autoUpdateTasksAtCreation: taskAutomationSettings.autoUpdateTasks,
+          taskAutomationPromptAtCreation: taskAutomationSettings.prompt,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          createdByUid: authenticatedUid || null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        batch.update(suggestionRef, {
+          status: "accepted",
+          acceptedTaskPath: taskRef.path,
+          acceptedAt: serverTimestamp(),
+          acceptedByUid: authenticatedUid || null,
+          updatedAt: serverTimestamp(),
+        });
+
+        await batch.commit();
+      } finally {
+        setSuggestionActionId("");
+      }
+    },
+    [
+      authenticatedUid,
+      currentUserProfile,
+      taskAutomationSettings,
+      workspaceContext,
+    ],
+  );
+
 
   return (
     <div
+      ref={tasksShellRef}
+      data-task-sidebar-inset={tasksSidebarInset}
+      data-task-creation-mode={taskAutomationSettings.taskCreationMode}
+      data-auto-update-tasks={
+        taskAutomationSettings.autoUpdateTasks ? "true" : "false"
+      }
       className={[
-        "bantico-tasks-shell relative h-full min-h-0 w-full overflow-hidden rounded-[18px] border border-[#F7F7F7] bg-white text-[var(--fg-3)] antialiased shadow-[0px_1px_4px_0px_rgba(20,20,20,0.15)]",
+        "bantico-tasks-shell relative h-full min-h-0 min-w-0 max-w-full overflow-hidden rounded-[18px] border border-[#F7F7F7] bg-white text-[var(--fg-3)] antialiased shadow-[0px_1px_4px_0px_rgba(20,20,20,0.15)]",
         "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       ].join(" ")}
       style={
         {
           fontFamily: '"OpenRunde","Inter",ui-sans-serif,system-ui,sans-serif',
           letterSpacing: "-0.02em",
+          marginLeft: tasksSidebarInset ? `${tasksSidebarInset}px` : undefined,
+          width: tasksSidebarInset
+            ? `calc(100% - ${tasksSidebarInset}px)`
+            : "100%",
+          maxWidth: tasksSidebarInset
+            ? `calc(100% - ${tasksSidebarInset}px)`
+            : "100%",
           "--background": "#ffffff",
           "--background-subtle": "#fafafa",
           "--bg-1": "#ffffff",
@@ -3531,10 +4081,85 @@ function TasksPageContent() {
           <div />
         </div>
 
-        <main className="min-h-0 flex-1 overflow-auto">
+        <main className="min-h-0 min-w-0 max-w-full flex-1 overflow-x-hidden overflow-y-auto">
           {workspaceError ? (
             <div className="mx-4 mt-4 rounded-[8px] border border-[#f0d6d2] bg-[#fff8f7] px-3 py-2 text-[12px] font-medium text-[#9a4f46]">
               {workspaceError}
+            </div>
+          ) : null}
+
+          {taskAutomationSettings.taskCreationMode === "Suggested" &&
+          taskSuggestions.length > 0 ? (
+            <div className="border-b border-black/[0.06] bg-[#FBFBFF] px-4 py-3">
+              <div className="mb-2 flex items-center gap-2">
+                <ListTodo size={14} strokeWidth={1.9} className="text-[#7666F0]" />
+                <span className="text-[12px] font-semibold text-[#303030]">
+                  Suggested tasks
+                </span>
+                <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-white px-1.5 text-[10px] font-semibold text-black/40 ring-1 ring-black/[0.06]">
+                  {taskSuggestions.length}
+                </span>
+                <span className="text-[11px] font-medium text-black/35">
+                  from Reddit conversations
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {taskSuggestions.map((suggestion) => {
+                  const busy = suggestionActionId === suggestion.id;
+
+                  return (
+                    <div
+                      key={suggestion.id}
+                      className="flex min-w-0 items-center gap-3 rounded-[8px] border border-black/[0.06] bg-white px-3 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-[13px] font-medium text-[#202020]">
+                            {suggestion.title}
+                          </span>
+                          {suggestion.dueDate ? (
+                            <span className="shrink-0 text-[11px] font-medium text-[#7666F0]">
+                              {getDueInfo(suggestion.dueDate, false).label}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[11px] font-medium text-black/38">
+                          {suggestion.redditUsername ? (
+                            <span className="shrink-0">
+                              u/{suggestion.redditUsername}
+                            </span>
+                          ) : null}
+                          {suggestion.reason ? (
+                            <span className="truncate">
+                              {suggestion.reason}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleDismissTaskSuggestion(suggestion)}
+                        className="inline-flex h-7 shrink-0 items-center rounded-[6px] border border-black/[0.08] bg-white px-2.5 text-[11px] font-medium text-black/55 hover:bg-[#F7F7F7] disabled:opacity-45"
+                      >
+                        Dismiss
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleAcceptTaskSuggestion(suggestion)}
+                        className="inline-flex h-7 shrink-0 items-center rounded-[6px] bg-[#252525] px-2.5 text-[11px] font-medium text-white hover:bg-[#333333] disabled:opacity-45"
+                      >
+                        {busy ? "Saving..." : "Accept"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
 

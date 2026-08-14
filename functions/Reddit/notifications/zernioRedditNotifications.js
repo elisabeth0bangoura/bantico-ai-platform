@@ -95,6 +95,11 @@ const MAX_MANUAL_TRACKED_COMMENT_POLLS_PER_ACCOUNT = 3;
 // without every Bantico user hammering the 60 req/min Zernio quota at once.
 const BACKGROUND_FULL_FALLBACK_BUCKET_COUNT = 10;
 
+// Keep a small overlap between DM polling checkpoints. Notifications are
+// de-duplicated by Reddit/Zernio message id, so re-checking the boundary is
+// safe and prevents clock skew / delayed API visibility from dropping a DM.
+const NOTIFICATION_CHECKPOINT_OVERLAP_MS = 60_000;
+
 function sleep(milliseconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, milliseconds);
@@ -2778,6 +2783,51 @@ function getPostActivityAt(post) {
   ]);
 }
 
+function getConversationActivityAt(conversation) {
+  return readPath(conversation, [
+    ["updatedTime"],
+    ["lastMessageAt"],
+    ["lastMessageTimestamp"],
+    ["updatedAt"],
+    ["createdTime"],
+    ["createdAt"],
+  ]);
+}
+
+function getMessageActivityAt(message) {
+  return readPath(message, [
+    ["createdAt"],
+    ["sentAt"],
+    ["createdTime"],
+    ["timestamp"],
+    ["date"],
+  ]);
+}
+
+function isIncomingRedditMessage(message) {
+  const direction = readString(message?.direction).toLowerCase();
+
+  if (direction) {
+    return ["incoming", "inbound", "received"].includes(direction);
+  }
+
+  if (message?.isIncoming === true || message?.incoming === true) {
+    return true;
+  }
+
+  if (
+    message?.isMine === true ||
+    message?.fromMe === true ||
+    message?.outgoing === true
+  ) {
+    return false;
+  }
+
+  // Zernio inbox message objects are expected to carry direction. If a legacy
+  // message omitted it, do not invent an incoming notification.
+  return false;
+}
+
 async function pollAccountConversations({ uid, accountId, apiKey }) {
   const { personRef } =
     await requireWorkspaceContextForUid(uid, accountId);
@@ -2798,19 +2848,30 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
     const conversationId = readString(conversation.id);
     if (!conversationId) continue;
 
-    const updatedAtMs = parseDateMilliseconds(conversation.updatedTime);
-    const unreadCount = readNumber(conversation.unreadCount, 0);
-    const initialUnreadConversation =
+    const updatedAtMs = parseDateMilliseconds(
+      getConversationActivityAt(conversation),
+    );
+
+    /*
+     * On the first fallback run, inspect recent conversations regardless of
+     * Reddit's unread state. A user may have opened the DM on Reddit before
+     * Bantico's first poll; that should not make the notification disappear.
+     */
+    const initialRecentConversation =
       !previousCheckedAtMs &&
-      unreadCount > 0 &&
-      (!updatedAtMs || updatedAtMs >= checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS);
+      (!updatedAtMs ||
+        updatedAtMs >= checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS);
+
     const changedSinceLastCheck =
       previousCheckedAtMs > 0 &&
-      (!updatedAtMs || updatedAtMs > previousCheckedAtMs);
+      (!updatedAtMs ||
+        updatedAtMs >
+          previousCheckedAtMs - NOTIFICATION_CHECKPOINT_OVERLAP_MS);
 
-    if (!initialUnreadConversation && !changedSinceLastCheck) continue;
+    if (!initialRecentConversation && !changedSinceLastCheck) continue;
 
     conversationsChecked += 1;
+
     const messages = await fetchLatestRedditConversationMessages({
       apiKey,
       accountId,
@@ -2819,21 +2880,29 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
 
     const chronologicalMessages = [...messages].sort(
       (first, second) =>
-        parseDateMilliseconds(first.createdAt) -
-        parseDateMilliseconds(second.createdAt),
+        parseDateMilliseconds(getMessageActivityAt(first)) -
+        parseDateMilliseconds(getMessageActivityAt(second)),
     );
 
     for (const message of chronologicalMessages) {
-      if (readString(message.direction).toLowerCase() !== "incoming") continue;
+      if (!isIncomingRedditMessage(message)) continue;
 
-      const messageId = readString(message.id);
-      const createdAtMs = parseDateMilliseconds(message.createdAt);
+      const messageId = readString(
+        message.id ||
+          message.messageId ||
+          message.platformMessageId,
+      );
+      const createdAtMs = parseDateMilliseconds(
+        getMessageActivityAt(message),
+      );
+
       if (!messageId || !createdAtMs) continue;
 
       const shouldCreate = previousCheckedAtMs
-        ? createdAtMs > previousCheckedAtMs
-        : initialUnreadConversation &&
-          createdAtMs >= checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS;
+        ? createdAtMs >
+          previousCheckedAtMs - NOTIFICATION_CHECKPOINT_OVERLAP_MS
+        : createdAtMs >=
+          checkedAtMs - INITIAL_UNREAD_LOOKBACK_MS;
 
       if (!shouldCreate) continue;
 
@@ -2863,6 +2932,7 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
         }),
         eventId,
       });
+
       notificationsCreated += 1;
     }
   }
@@ -2880,6 +2950,16 @@ async function pollAccountConversations({ uid, accountId, apiKey }) {
     },
     { merge: true },
   );
+
+  logger.info("Reddit DM notification polling completed", {
+    uid,
+    accountId,
+    conversationsReturned: conversations.length,
+    conversationsChecked,
+    notificationsCreated,
+    previousCheckedAtMs,
+    checkedAtMs,
+  });
 
   return {
     conversationsChecked,
@@ -3215,15 +3295,53 @@ function flattenComments(comments) {
 }
 
 async function findScheduledNotificationUsers() {
-  const snapshot = await db
-    .collectionGroup("Integrations")
-    .where("platform", "==", "reddit")
-    .limit(500)
-    .get();
+  /*
+   * Do not rely on only `platform == "reddit"`.
+   *
+   * Older Reddit integration documents can still be valid because
+   * getWorkspaceContextFromIntegrationDocument() accepts document.id ===
+   * "reddit", even when the platform field was not written yet.
+   *
+   * Merge:
+   *   1. explicit Reddit platform docs
+   *   2. explicit Zernio provider docs
+   *   3. a bounded compatibility scan so legacy /reddit docs are not omitted
+   */
+  const results = await Promise.allSettled([
+    db
+      .collectionGroup("Integrations")
+      .where("platform", "==", "reddit")
+      .limit(500)
+      .get(),
+    db
+      .collectionGroup("Integrations")
+      .where("provider", "==", "zernio")
+      .limit(500)
+      .get(),
+    db
+      .collectionGroup("Integrations")
+      .limit(500)
+      .get(),
+  ]);
+
+  const documents = new Map();
+
+  for (const result of results) {
+    if (result.status !== "fulfilled") {
+      logger.warn("Could not query scheduled Reddit notification integrations", {
+        error: getErrorMessage(result.reason),
+      });
+      continue;
+    }
+
+    for (const document of result.value.docs) {
+      documents.set(document.ref.path, document);
+    }
+  }
 
   const grouped = new Map();
 
-  for (const document of snapshot.docs) {
+  for (const document of documents.values()) {
     const context = getWorkspaceContextFromIntegrationDocument(document);
     if (!context || !context.accountId) continue;
 
@@ -3560,7 +3678,11 @@ function shouldRunBackgroundFullFallback(uid, accountId, now = Date.now()) {
   return stableBackgroundFallbackBucket(uid, accountId) === minuteBucket;
 }
 
-async function pollAccountBaseFallback({ uid, accountId, apiKey }) {
+async function pollAccountPostAndCommentFallback({
+  uid,
+  accountId,
+  apiKey,
+}) {
   const context = await requireWorkspaceContextForUid(uid, accountId);
   const integrationData = context.integrationData || {};
   const accountUsername =
@@ -3568,14 +3690,8 @@ async function pollAccountBaseFallback({ uid, accountId, apiKey }) {
     normalizeRedditUsername(integrationData.username) ||
     normalizeRedditUsername(integrationData.displayName);
 
-  const conversationSummary = await pollAccountConversations({
-    uid,
-    accountId,
-    apiKey,
-  });
-
   const posts = await fetchCommentedRedditPosts(apiKey, accountId);
-  let notificationsCreated = conversationSummary.notificationsCreated;
+  let notificationsCreated = 0;
   let commentNotificationsCreated = 0;
   let commentThreadsFetched = 0;
   let commentsChecked = 0;
@@ -3603,7 +3719,6 @@ async function pollAccountBaseFallback({ uid, accountId, apiKey }) {
   }
 
   return {
-    conversationsChecked: conversationSummary.conversationsChecked,
     postsChecked: posts.length,
     commentThreadsFetched,
     commentsChecked,
@@ -3955,9 +4070,20 @@ async function pollAccountEngagement({
   trackedCommentLimit = MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
   includeBaseFallback = false,
 }) {
-  // Exact targeted reply polling for comments posted through Bantico. This is
-  // the piece that catches "someone replied to my comment on another user's
-  // Reddit post" without scanning unrelated threads.
+  /*
+   * DMs are cheap and important: poll them on EVERY scheduled run.
+   *
+   * Webhooks are still the realtime path, but a missed webhook must not leave
+   * Bantico without a notification until an unrelated 10-minute bucket runs.
+   * The heavier post/comment scan remains bucketed below.
+   */
+  const conversationSummary = await pollAccountConversations({
+    uid,
+    accountId,
+    apiKey,
+  });
+
+  // Exact targeted reply polling for comments posted through Bantico.
   const trackedReplySummary = await pollTrackedOutboundCommentReplies({
     uid,
     accountId,
@@ -3966,7 +4092,6 @@ async function pollAccountEngagement({
   });
 
   let baseSummary = {
-    conversationsChecked: 0,
     postsChecked: 0,
     commentThreadsFetched: 0,
     commentsChecked: 0,
@@ -3974,11 +4099,9 @@ async function pollAccountEngagement({
     notificationsCreated: 0,
   };
 
-  // DMs/comments delivered by Zernio webhooks remain realtime. The expensive
-  // API fallback is distributed over time so multiple users do not all consume
-  // the Zernio request quota in the same minute.
+  // Keep the expensive post metrics + broad comment-thread fallback bucketed.
   if (includeBaseFallback) {
-    baseSummary = await pollAccountBaseFallback({
+    baseSummary = await pollAccountPostAndCommentFallback({
       uid,
       accountId,
       apiKey,
@@ -3986,7 +4109,7 @@ async function pollAccountEngagement({
   }
 
   return {
-    conversationsChecked: baseSummary.conversationsChecked,
+    conversationsChecked: conversationSummary.conversationsChecked,
     postsChecked: baseSummary.postsChecked,
     trackedCommentsChecked: trackedReplySummary.trackedCommentsChecked,
     repliesChecked: trackedReplySummary.repliesChecked,
@@ -3999,9 +4122,12 @@ async function pollAccountEngagement({
     commentNotificationsCreated:
       readNumber(baseSummary.commentNotificationsCreated, 0) +
       trackedReplySummary.notificationsCreated,
-    commentPollingMode: "webhook_plus_bounded_thread_fallback",
+    commentPollingMode:
+      "webhook_plus_minute_dm_poll_plus_bounded_thread_fallback",
+    dmFallbackRan: true,
     baseFallbackRan: includeBaseFallback,
     notificationsCreated:
+      conversationSummary.notificationsCreated +
       baseSummary.notificationsCreated +
       trackedReplySummary.notificationsCreated,
   };
@@ -4154,6 +4280,8 @@ const refreshZernioRedditNotificationFallback = onSchedule(
             apiKey,
             trackedCommentLimit:
               MAX_SCHEDULED_TRACKED_COMMENT_POLLS_PER_ACCOUNT,
+            // DMs are polled every minute inside pollAccountEngagement.
+            // Only the heavier post/comment fallback stays distributed.
             includeBaseFallback:
               shouldRunBackgroundFullFallback(user.uid, accountId),
           });

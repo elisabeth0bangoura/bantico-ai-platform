@@ -3647,7 +3647,7 @@ export default function PersonDetailPage() {
             "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
         }}
       >
-        <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA]">
+        <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA] lg:pl-[220px]">
           <header className="flex h-[44px] shrink-0 items-center justify-between px-[14px]">
             <div className="flex items-center gap-2">
               <div className="h-4 w-4 animate-pulse rounded-[5px] bg-[#e9e9e9]" />
@@ -4352,7 +4352,7 @@ export default function PersonDetailPage() {
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       }}
     >
-      <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA]">
+      <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA] lg:pl-[220px]">
         <header className="flex h-[44px] shrink-0 items-center justify-between bg-[#FAFAFA] px-[10px] xl:px-[14px]">
           <div className="flex min-w-0 flex-1 items-center gap-[6px]">
             <button

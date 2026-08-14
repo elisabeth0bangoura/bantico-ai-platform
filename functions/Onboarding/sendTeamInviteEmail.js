@@ -1,34 +1,32 @@
 const { onRequest } = require("firebase-functions/v2/https");
-const { getAuth } = require("firebase-admin/auth");
+const { defineSecret } = require("firebase-functions/params");
 const { Resend } = require("resend");
-const { db, RESEND_API_KEY, ts, escapeHtml } = require("./shared");
 
-const EMAIL_TYPE = "team_invite";
-const LOG_PREFIX = "[sendTeamInviteEmail]";
+const {
+  getApps,
+  initializeApp,
+} = require("firebase-admin/app");
 
-function setCors(req, res) {
-  const origin = req.headers.origin || "";
+const {
+  getAuth,
+} = require("firebase-admin/auth");
 
-  const allowedOrigins = new Set([
-    "http://localhost:3000",
-    "http://localhost:3001",
-    "https://app.bantico.com",
-    "https://bantico.com",
-  ]);
+const {
+  getFirestore,
+  FieldValue,
+} = require("firebase-admin/firestore");
 
-  if (allowedOrigins.has(origin)) {
-    res.set("Access-Control-Allow-Origin", origin);
-  }
-
-  res.set("Vary", "Origin");
-  res.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+if (!getApps().length) {
+  initializeApp();
 }
 
-function getBearerToken(req) {
-  const header = req.headers.authorization || "";
-  return header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
-}
+const db = getFirestore();
+const auth = getAuth();
+
+const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
+
+const APP_URL = "https://app.bantico.com";
+const INVITE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -39,44 +37,31 @@ function normalizeEmail(value) {
 }
 
 function isValidEmail(value) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean(value));
-}
-
-function createInviteToken() {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) {
-    return crypto.randomUUID();
-  }
-
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 14)}`;
-}
-
-function getAppOrigin(req) {
-  const origin = req.headers.origin || "";
-
-  if (
-    origin === "http://localhost:3000" ||
-    origin === "http://localhost:3001" ||
-    origin === "https://app.bantico.com" ||
-    origin === "https://bantico.com"
-  ) {
-    return origin;
-  }
-
-  return "https://app.bantico.com";
-}
-
-function roleLabel(role) {
-  if (role === "admin") return "Admin";
-  if (role === "client") return "Client / Read-only";
-  return "Member";
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+    normalizeEmail(value),
+  );
 }
 
 function normalizeRole(value) {
   const role = clean(value).toLowerCase();
 
   if (role === "admin") return "admin";
-  if (role === "client" || role === "read_only") return "client";
+
+  if (
+    role === "client" ||
+    role === "viewer" ||
+    role === "read_only"
+  ) {
+    return "client";
+  }
+
   return "member";
+}
+
+function roleLabel(role) {
+  if (role === "admin") return "Admin";
+  if (role === "client") return "Viewer";
+  return "Member";
 }
 
 function normalizeAccessScope(value) {
@@ -85,284 +70,543 @@ function normalizeAccessScope(value) {
     : "all_projects";
 }
 
-function getProjectName(data, fallbackId) {
-  return (
-    clean(data?.name) ||
-    clean(data?.projectName) ||
-    clean(data?.title) ||
-    clean(data?.domain) ||
-    clean(data?.domainHost) ||
-    clean(data?.websiteUrl) ||
-    clean(data?.business_domain_link) ||
-    fallbackId
-  );
-}
+function getProjectIds(value) {
+  if (!Array.isArray(value)) return [];
 
-async function getProjectNames({ businessId, projectIds }) {
-  if (!Array.isArray(projectIds) || projectIds.length === 0) {
-    return [];
-  }
-
-  const cleanProjectIds = projectIds.map(String).map(clean).filter(Boolean);
-
-  if (cleanProjectIds.length === 0) return [];
-
-  const refs = cleanProjectIds.map((projectId) =>
-    db.collection("businesses").doc(businessId).collection("Projects").doc(projectId)
-  );
-
-  const snaps = await db.getAll(...refs);
-
-  return snaps
-    .map((snap, index) => {
-      const fallbackId = cleanProjectIds[index];
-
-      if (!snap.exists) return fallbackId;
-
-      return getProjectName(snap.data() || {}, fallbackId);
-    })
+  return value
+    .map(String)
+    .map(clean)
     .filter(Boolean);
 }
 
-function inviteTargetLabel({ accessScope, projectNames, workspaceName }) {
-  if (accessScope === "specific_projects") {
-    if (projectNames.length === 1) return projectNames[0];
-    if (projectNames.length > 1) return `${projectNames.length} projects`;
-  }
+function getBearerToken(req) {
+  const authorization = clean(
+    req.headers.authorization,
+  );
 
-  return workspaceName || "Bantico workspace";
+  return authorization.startsWith("Bearer ")
+    ? authorization.slice("Bearer ".length)
+    : "";
 }
 
-function accessLabel({ accessScope, projectNames }) {
-  if (accessScope === "specific_projects") {
-    if (projectNames.length === 1) return projectNames[0];
-    if (projectNames.length > 1) return projectNames.join(", ");
-    return "Selected project";
-  }
-
-  return "All projects";
+function escapeHtml(value) {
+  return clean(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
 }
 
-function buildInviteEmailHtml({
-  fullName,
-  inviteTarget,
-  inviteUrl,
-  role,
-  accessText,
+function makeInviteId(email) {
+  return Buffer.from(
+    normalizeEmail(email),
+  )
+    .toString("base64url")
+    .slice(0, 120);
+}
+
+function makeInviteToken() {
+  return `${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 14)}`;
+}
+
+function buildInviteUrl({
+  organisationId,
+  workspaceId,
+  inviteId,
+  inviteToken,
+  inviteeEmail,
 }) {
-  const logoUrl = "https://app.bantico.com/Bantico_Logo.png?v=20260503";
-  const greeting = fullName ? `Hi ${escapeHtml(fullName)},` : "Hi,";
+  const inviteParams =
+    new URLSearchParams({
+      organisationId,
+      token: inviteToken,
+      login_hint: inviteeEmail,
+    });
+
+  const next =
+    `/team/invite/${encodeURIComponent(
+      workspaceId,
+    )}/${encodeURIComponent(
+      inviteId,
+    )}?${inviteParams.toString()}`;
+
+  const loginParams =
+    new URLSearchParams({
+      next,
+      login_hint: inviteeEmail,
+    });
+
+  return `${APP_URL}/login?${loginParams.toString()}`;
+}
+
+function inviteEmailHtml({
+  inviterName,
+  workspaceName,
+  invitedEmail,
+  role,
+  inviteUrl,
+}) {
+  const safeInviter =
+    escapeHtml(inviterName);
+
+  const safeWorkspace =
+    escapeHtml(workspaceName);
+
+  const safeEmail =
+    escapeHtml(invitedEmail);
+
+  const safeRole =
+    escapeHtml(roleLabel(role));
+
+  const safeUrl =
+    escapeHtml(inviteUrl);
 
   return `
-    <div style="margin:0;padding:0;background:#ffffff;color:#111111;font-family:Arial,sans-serif;">
-      <div style="max-width:560px;margin:0 auto;padding:36px 24px;">
-        <div style="margin-bottom:32px;">
-          <img
-            src="${logoUrl}"
-            width="44"
-            height="44"
-            alt="Bantico"
-            style="display:block;border:0;outline:none;text-decoration:none;width:44px;height:44px;"
-          />
-        </div>
+<!doctype html>
+<html>
+  <body style="margin:0;padding:0;background:#fff;color:#202020;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+      <tr>
+        <td align="center" style="padding:72px 20px 48px;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:560px;">
+            <tr>
+              <td style="padding-bottom:34px;">
+                <img
+                  src="https://app.bantico.com/Bantico_Logo.png?v=20260503"
+                  width="40"
+                  height="40"
+                  alt="Bantico"
+                  style="display:block;border:0;width:40px;height:40px;"
+                />
+              </td>
+            </tr>
 
-        <div style="font-size:26px;font-weight:700;line-height:1.25;margin-bottom:18px;color:#111111;">
-          You have been invited to ${escapeHtml(inviteTarget)}
-        </div>
+            <tr>
+              <td style="padding-bottom:12px;font-size:22px;font-weight:500;line-height:1.4;letter-spacing:-0.02em;">
+                ${safeInviter} invited you to join the ${safeWorkspace} workspace in Bantico.
+              </td>
+            </tr>
 
-        <div style="font-size:15px;line-height:1.7;color:#444444;">
-          <p style="margin:0 0 16px;">${greeting}</p>
+            <tr>
+              <td style="padding-bottom:26px;color:#555;font-size:14px;line-height:1.65;">
+                You’ve been invited as
+                <strong style="font-weight:500;color:#303030;">${safeRole}</strong>.
+                This invitation was sent to
+                <strong style="font-weight:500;color:#303030;">${safeEmail}</strong>.
+                To accept your invitation, click the button below.
+                This invitation expires in 7 days.
+              </td>
+            </tr>
 
-          <p style="margin:0 0 16px;">
-            You have been invited to join <strong>${escapeHtml(inviteTarget)}</strong> on Bantico.
-          </p>
+            <tr>
+              <td style="padding-bottom:38px;">
+                <a
+                  href="${safeUrl}"
+                  style="display:inline-block;min-width:142px;padding:10px 18px;border-radius:5px;background:#111;color:#fff;font-size:14px;font-weight:500;text-align:center;text-decoration:none;"
+                >
+                  Join Workspace
+                </a>
+              </td>
+            </tr>
 
-          <p style="margin:0 0 16px;">
-            Role: <strong>${escapeHtml(roleLabel(role))}</strong><br />
-            Access: <strong>${escapeHtml(accessText)}</strong>
-          </p>
-
-          <div style="margin:28px 0;">
-            <a
-              href="${escapeHtml(inviteUrl)}"
-              style="display:inline-block;background:#f000c8;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;padding:13px 18px;border-radius:14px;"
-            >
-              Accept invite
-            </a>
-          </div>
-
-          <p style="margin:0 0 12px;font-size:12px;color:#999999;line-height:1.6;">
-            If the button does not work, copy this link:<br />
-            <a href="${escapeHtml(inviteUrl)}" style="color:#f000c8;text-decoration:none;">
-              ${escapeHtml(inviteUrl)}
-            </a>
-          </p>
-
-          <p style="margin:24px 0 0;">
-            Elisabeth<br />
-            Bantico
-          </p>
-        </div>
-      </div>
-    </div>
-  `;
+            <tr>
+              <td style="padding-top:22px;border-top:1px solid #e9e9e9;color:#999;font-size:12px;line-height:1.6;">
+                You received this email because ${safeInviter} invited you to a workspace on Bantico.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
 }
 
-function buildInviteEmailText({
-  fullName,
-  inviteTarget,
-  inviteUrl,
-  role,
-  accessText,
-}) {
-  const greeting = fullName ? `Hi ${fullName},` : "Hi,";
+function sendError(
+  res,
+  status,
+  stage,
+  error,
+) {
+  const message =
+    error instanceof Error
+      ? error.message
+      : clean(error) ||
+        "Unknown error.";
 
-  return `${greeting}
+  console.error(
+    `[sendTeamInviteEmail] ${stage}`,
+    error,
+  );
 
-You have been invited to join ${inviteTarget} on Bantico.
-
-Role: ${roleLabel(role)}
-Access: ${accessText}
-
-Accept invite:
-${inviteUrl}
-
-Elisabeth
-Bantico`;
+  return res.status(status).json({
+    ok: false,
+    stage,
+    error: message,
+  });
 }
 
-const sendTeamInviteEmail = onRequest(
-  {
-    region: "europe-west3",
-    secrets: [RESEND_API_KEY],
-    maxInstances: 10,
-    timeoutSeconds: 60,
-    invoker: "public",
-  },
-  async (req, res) => {
-    setCors(req, res);
-
-    if (req.method === "OPTIONS") {
-      res.status(204).send("");
-      return;
-    }
-
-    if (req.method !== "POST") {
-      res.status(405).json({ error: "Method not allowed." });
-      return;
-    }
-
-    try {
-      const token = getBearerToken(req);
-
-      if (!token) {
-        res.status(401).json({ error: "Missing auth token." });
-        return;
+const sendTeamInviteEmail =
+  onRequest(
+    {
+      region: "europe-west3",
+      secrets: [RESEND_API_KEY],
+      maxInstances: 10,
+      timeoutSeconds: 60,
+      invoker: "public",
+      cors: true,
+    },
+    async (req, res) => {
+      if (req.method === "OPTIONS") {
+        return res
+          .status(204)
+          .send("");
       }
 
-      const decoded = await getAuth().verifyIdToken(token);
-      const body = req.body || {};
-
-      const businessId = clean(body.businessId || body.ownerUid);
-      const requestedInviteId = clean(body.inviteId || body.id);
-
-      const email = normalizeEmail(body.email || body.invitedEmail);
-      const fullName = clean(body.fullName || body.name);
-      const role = normalizeRole(body.role || "member");
-      const accessScope = normalizeAccessScope(body.accessScope || "all_projects");
-      const inviteToken = clean(body.inviteToken) || createInviteToken();
-
-      const projectIds =
-        accessScope === "specific_projects" && Array.isArray(body.projectIds)
-          ? body.projectIds.map(String).map(clean).filter(Boolean)
-          : [];
-
-      if (!businessId) {
-        res.status(400).json({ error: "Missing businessId." });
-        return;
+      if (req.method !== "POST") {
+        return res
+          .status(405)
+          .json({
+            ok: false,
+            stage: "method",
+            error:
+              "Method not allowed.",
+          });
       }
 
-      if (!email || !isValidEmail(email)) {
-        res.status(400).json({ error: "Missing or invalid invited email." });
-        return;
-      }
+      const body =
+        req.body &&
+        typeof req.body === "object"
+          ? req.body
+          : {};
 
-      if (accessScope === "specific_projects" && projectIds.length === 0) {
-        res.status(400).json({ error: "Select at least one project." });
-        return;
-      }
+      const organisationId =
+        clean(
+          body.organisationId ||
+            body.organizationId,
+        );
 
-      const businessRef = db.collection("businesses").doc(businessId);
-      const businessSnap = await businessRef.get();
+      const workspaceId =
+        clean(
+          body.workspaceId ||
+            body.workSpaceId,
+        );
 
-      if (!businessSnap.exists) {
-        res.status(404).json({ error: "Workspace not found." });
-        return;
-      }
-
-      const business = businessSnap.data() || {};
-      const isOwner = decoded.uid === businessId;
-
-      let isAdminMember = false;
-
-      if (!isOwner) {
-        const memberSnap = await businessRef
-          .collection("TeamMembers")
-          .doc(decoded.uid)
-          .get();
-
-        const member = memberSnap.data() || {};
-
-        isAdminMember =
-          memberSnap.exists &&
-          member.status === "active" &&
-          member.role === "admin";
-      }
-
-      if (!isOwner && !isAdminMember) {
-        res.status(403).json({ error: "Not allowed to send team invites." });
-        return;
-      }
-
-      const inviteRef = requestedInviteId
-        ? businessRef.collection("TeamInvites").doc(requestedInviteId)
-        : businessRef.collection("TeamInvites").doc();
-
-      const inviteId = inviteRef.id;
-
-      const appOrigin = getAppOrigin(req);
-      const inviteUrl =
-        clean(body.inviteUrl) ||
-        `${appOrigin}/team/invite/${businessId}/${inviteId}?token=${encodeURIComponent(
-          inviteToken
-        )}`;
-
-      const existingInviteSnap = await inviteRef.get();
-      const existingInvite = existingInviteSnap.exists
-        ? existingInviteSnap.data() || {}
-        : {};
+      const email =
+        normalizeEmail(
+          body.email ||
+            body.invitedEmail,
+        );
 
       if (
-        existingInviteSnap.exists &&
-        existingInvite.status &&
-        existingInvite.status !== "pending"
+        !organisationId ||
+        !workspaceId
       ) {
-        res.status(400).json({ error: "Invite is not pending." });
-        return;
+        return res
+          .status(400)
+          .json({
+            ok: false,
+            stage:
+              "validate_workspace",
+            error:
+              "organisationId and workspaceId are required.",
+          });
       }
 
-      await inviteRef.set(
-        {
-          id: inviteId,
+      if (!isValidEmail(email)) {
+        return res
+          .status(400)
+          .json({
+            ok: false,
+            stage:
+              "validate_email",
+            error:
+              "Please enter a valid email address.",
+          });
+      }
+
+      let decoded;
+
+      try {
+        const token =
+          getBearerToken(req);
+
+        if (!token) {
+          return res
+            .status(401)
+            .json({
+              ok: false,
+              stage: "auth",
+              error:
+                "Missing auth token.",
+            });
+        }
+
+        decoded =
+          await auth.verifyIdToken(
+            token,
+          );
+      } catch (error) {
+        return sendError(
+          res,
+          401,
+          "verify_auth_token",
+          error,
+        );
+      }
+
+      const workspaceRef =
+        db
+          .collection(
+            "Organisation",
+          )
+          .doc(organisationId)
+          .collection(
+            "WorkSpace",
+          )
+          .doc(workspaceId);
+
+      let workspaceSnapshot;
+      let senderSnapshot;
+
+      try {
+        [
+          workspaceSnapshot,
+          senderSnapshot,
+        ] = await Promise.all([
+          workspaceRef.get(),
+          workspaceRef
+            .collection("People")
+            .doc(decoded.uid)
+            .get(),
+        ]);
+      } catch (error) {
+        return sendError(
+          res,
+          500,
+          "read_workspace",
+          error,
+        );
+      }
+
+      if (
+        !workspaceSnapshot.exists
+      ) {
+        return res
+          .status(404)
+          .json({
+            ok: false,
+            stage:
+              "workspace_not_found",
+            error:
+              "Workspace not found.",
+          });
+      }
+
+      if (!senderSnapshot.exists) {
+        return res
+          .status(403)
+          .json({
+            ok: false,
+            stage:
+              "sender_not_in_people",
+            error:
+              "Your account is not a member of this workspace.",
+          });
+      }
+
+      const workspace =
+        workspaceSnapshot.data() ||
+        {};
+
+      const sender =
+        senderSnapshot.data() ||
+        {};
+
+      const senderRole =
+        clean(
+          sender.role,
+        ).toLowerCase();
+
+      const canInvite =
+        sender.isOwner === true ||
+        senderRole === "owner" ||
+        senderRole === "admin";
+
+      if (!canInvite) {
+        return res
+          .status(403)
+          .json({
+            ok: false,
+            stage:
+              "invite_permission",
+            error:
+              "You do not have permission to invite workspace members.",
+          });
+      }
+
+      try {
+        const existingMember =
+          await workspaceRef
+            .collection("People")
+            .where(
+              "email",
+              "==",
+              email,
+            )
+            .limit(1)
+            .get();
+
+        if (
+          !existingMember.empty
+        ) {
+          const member =
+            existingMember
+              .docs[0]
+              .data() || {};
+
+          const status =
+            clean(
+              member.status ||
+                "active",
+            ).toLowerCase();
+
+          if (
+            ![
+              "inactive",
+              "removed",
+              "deleted",
+              "disabled",
+            ].includes(status)
+          ) {
+            return res
+              .status(409)
+              .json({
+                ok: false,
+                stage:
+                  "already_member",
+                error:
+                  "This person is already a member of the workspace.",
+              });
+          }
+        }
+      } catch (error) {
+        return sendError(
+          res,
+          500,
+          "check_existing_member",
+          error,
+        );
+      }
+
+      const role =
+        normalizeRole(
+          body.role,
+        );
+
+      const accessScope =
+        normalizeAccessScope(
+          body.accessScope,
+        );
+
+      const projectIds =
+        accessScope ===
+        "specific_projects"
+          ? getProjectIds(
+              body.projectIds,
+            )
+          : [];
+
+      if (
+        accessScope ===
+          "specific_projects" &&
+        projectIds.length === 0
+      ) {
+        return res
+          .status(400)
+          .json({
+            ok: false,
+            stage:
+              "project_access",
+            error:
+              "Select at least one project.",
+          });
+      }
+
+      const inviteId =
+        clean(body.inviteId) ||
+        makeInviteId(email);
+
+      const inviteToken =
+        clean(
+          body.inviteToken ||
+            body.token,
+        ) ||
+        makeInviteToken();
+
+      const inviterName =
+        clean(sender.fullName) ||
+        clean(sender.name) ||
+        clean(decoded.name) ||
+        normalizeEmail(
+          decoded.email,
+        ) ||
+        "A Bantico teammate";
+
+      const workspaceName =
+        clean(
+          workspace.workspaceName,
+        ) ||
+        clean(
+          workspace.name,
+        ) ||
+        clean(
+          sender.workspaceName,
+        ) ||
+        "Bantico";
+
+      const inviteUrl =
+        buildInviteUrl({
+          organisationId,
+          workspaceId,
           inviteId,
           inviteToken,
-          inviteUrl,
+          inviteeEmail: email,
+        });
 
-          fullName,
-          name: fullName,
+      const inviteRef =
+        workspaceRef
+          .collection(
+            "TeamInvites",
+          )
+          .doc(inviteId);
+
+      try {
+        const previous =
+          await inviteRef.get();
+
+        const payload = {
+          id: inviteId,
+          organisationId,
+          workspaceId,
 
           email,
           invitedEmail: email,
+
+          fullName:
+            clean(
+              body.fullName ||
+                body.name,
+            ) || email,
+
+          name:
+            clean(
+              body.fullName ||
+                body.name,
+            ) || email,
 
           role,
           status: "pending",
@@ -370,253 +614,193 @@ const sendTeamInviteEmail = onRequest(
           accessScope,
           projectIds,
 
-          invitedBy: decoded.uid,
-          ownerUid: businessId,
-          businessId,
-
-          acceptedBy: existingInvite.acceptedBy || null,
-          acceptedAt: existingInvite.acceptedAt || null,
-
-          createdAt: existingInvite.createdAt || ts(),
-          updatedAt: ts(),
-        },
-        { merge: true }
-      );
-
-      const projectNames = await getProjectNames({
-        businessId,
-        projectIds,
-      });
-
-      const workspaceName =
-        clean(business.name) ||
-        clean(business.businessName) ||
-        clean(business.companyName) ||
-        "Bantico workspace";
-
-      const inviteTarget = inviteTargetLabel({
-        accessScope,
-        projectNames,
-        workspaceName,
-      });
-
-      const accessText = accessLabel({
-        accessScope,
-        projectNames,
-      });
-
-      const lockRef = inviteRef.collection("_emailLocks").doc(EMAIL_TYPE);
-
-      const lockCreated = await db.runTransaction(async (tx) => {
-        const latestInviteSnap = await tx.get(inviteRef);
-        const lockSnap = await tx.get(lockRef);
-
-        if (!latestInviteSnap.exists) return false;
-
-        const latestInvite = latestInviteSnap.data() || {};
-
-        if (latestInvite.emailSentAt || latestInvite.inviteEmailSentAt) {
-          return false;
-        }
-
-        if (latestInvite.inviteEmailStatus === "sent") {
-          return false;
-        }
-
-        if (lockSnap.exists) {
-          const lock = lockSnap.data() || {};
-
-          if (lock.status === "sending" || lock.status === "sent") {
-            return false;
-          }
-        }
-
-        tx.set(
-          lockRef,
-          {
-            type: EMAIL_TYPE,
-            status: "sending",
-            email,
-            triggeredBy: decoded.uid,
-            createdAt: ts(),
-            updatedAt: ts(),
-          },
-          { merge: true }
-        );
-
-        tx.set(
-          inviteRef,
-          {
-            inviteEmailStatus: "sending",
-            inviteEmailQueuedAt: ts(),
-            inviteEmailError: null,
-            inviteEmailProjectNames: projectNames,
-            inviteEmailTarget: inviteTarget,
-            updatedAt: ts(),
-          },
-          { merge: true }
-        );
-
-        return true;
-      });
-
-      if (!lockCreated) {
-        console.log(`${LOG_PREFIX} skipped duplicate`, {
-          businessId,
-          inviteId,
-        });
-
-        res.status(200).json({
-          ok: true,
-          skipped: true,
-          reason: "already_sending_or_sent",
-          inviteId,
+          inviteToken,
           inviteUrl,
-          inviteTarget,
-          projectNames,
-        });
-        return;
+
+          invitedBy:
+            decoded.uid,
+          invitedByName:
+            inviterName,
+
+          expiresAtMs:
+            Date.now() +
+            INVITE_EXPIRY_MS,
+
+          updatedAt:
+            FieldValue
+              .serverTimestamp(),
+        };
+
+        if (!previous.exists) {
+          payload.createdAt =
+            FieldValue
+              .serverTimestamp();
+        }
+
+        await inviteRef.set(
+          payload,
+          {
+            merge: true,
+          },
+        );
+      } catch (error) {
+        return sendError(
+          res,
+          500,
+          "save_invite",
+          error,
+        );
       }
 
-      const resendApiKey = RESEND_API_KEY.value();
+      let resendApiKey;
+
+      try {
+        resendApiKey =
+          RESEND_API_KEY.value();
+      } catch (error) {
+        return sendError(
+          res,
+          500,
+          "read_resend_secret",
+          error,
+        );
+      }
 
       if (!resendApiKey) {
-        const errorMessage = "RESEND_API_KEY is missing.";
-
-        await Promise.all([
-          lockRef.set(
-            {
-              status: "failed",
-              error: errorMessage,
-              failedAt: ts(),
-              updatedAt: ts(),
-            },
-            { merge: true }
-          ),
-          inviteRef.set(
-            {
-              inviteEmailStatus: "failed",
-              inviteEmailError: errorMessage,
-              inviteEmailFailedAt: ts(),
-              inviteEmailQueuedAt: null,
-              updatedAt: ts(),
-            },
-            { merge: true }
-          ),
-        ]);
-
-        res.status(500).json({ error: errorMessage });
-        return;
+        return res
+          .status(500)
+          .json({
+            ok: false,
+            stage:
+              "resend_secret_missing",
+            error:
+              "RESEND_API_KEY is missing.",
+          });
       }
 
-      const resend = new Resend(resendApiKey);
+      let resendResult;
 
-      const result = await resend.emails.send({
-        from: "Bantico <hello@bantico.com>",
-        to: [email],
-        subject: `You have been invited to ${inviteTarget}`,
-        html: buildInviteEmailHtml({
-          fullName,
-          inviteTarget,
-          inviteUrl,
-          role,
-          accessText,
-        }),
-        text: buildInviteEmailText({
-          fullName,
-          inviteTarget,
-          inviteUrl,
-          role,
-          accessText,
-        }),
-        reply_to: "hello@bantico.com",
-      });
+      try {
+        const resend =
+          new Resend(
+            resendApiKey,
+          );
 
-      if (result?.error) {
-        console.error(`${LOG_PREFIX} Resend error`, result.error);
+        resendResult =
+          await resend.emails.send({
+            from:
+              "Bantico <hello@bantico.com>",
 
-        const errorMessage = String(result.error.message || result.error);
+            to: [email],
 
-        await Promise.all([
-          lockRef.set(
-            {
-              status: "failed",
-              error: errorMessage,
-              failedAt: ts(),
-              updatedAt: ts(),
-            },
-            { merge: true }
-          ),
-          inviteRef.set(
-            {
-              inviteEmailStatus: "failed",
-              inviteEmailError: errorMessage,
-              inviteEmailFailedAt: ts(),
-              inviteEmailQueuedAt: null,
-              updatedAt: ts(),
-            },
-            { merge: true }
-          ),
-        ]);
+            subject:
+              `You've been invited to join the ${workspaceName} workspace on Bantico`,
 
-        res.status(500).json({ error: errorMessage });
-        return;
+            html:
+              inviteEmailHtml({
+                inviterName,
+                workspaceName,
+                invitedEmail:
+                  email,
+                role,
+                inviteUrl,
+              }),
+
+            text:
+`${inviterName} invited you to join the ${workspaceName} workspace in Bantico.
+
+You have been invited as ${roleLabel(role)}.
+
+Join Workspace:
+${inviteUrl}
+
+This invitation expires in 7 days.`,
+          });
+      } catch (error) {
+        return sendError(
+          res,
+          500,
+          "resend_request",
+          error,
+        );
       }
 
-      const resendId = result?.data?.id || null;
+      if (resendResult?.error) {
+        return res
+          .status(500)
+          .json({
+            ok: false,
+            stage:
+              "resend_response",
+            error:
+              resendResult.error
+                .message ||
+              JSON.stringify(
+                resendResult.error,
+              ),
+          });
+      }
 
-      await Promise.all([
-        lockRef.set(
+      try {
+        await inviteRef.set(
           {
-            status: "sent",
-            resendId,
-            sentAt: ts(),
-            updatedAt: ts(),
+            resendId:
+              resendResult?.data
+                ?.id ||
+              null,
+
+            emailedAt:
+              FieldValue
+                .serverTimestamp(),
+
+            updatedAt:
+              FieldValue
+                .serverTimestamp(),
           },
-          { merge: true }
-        ),
-        inviteRef.set(
           {
-            inviteEmailStatus: "sent",
-            inviteEmailSentAt: ts(),
-            inviteEmailQueuedAt: null,
-            inviteEmailError: null,
-            inviteEmailResendId: resendId,
-            inviteEmailProjectNames: projectNames,
-            inviteEmailTarget: inviteTarget,
-            updatedAt: ts(),
+            merge: true,
           },
-          { merge: true }
-        ),
-      ]);
+        );
+      } catch (error) {
+        // Email was sent. Do not turn success into failure
+        // only because metadata persistence failed.
+        console.error(
+          "[sendTeamInviteEmail] save_email_metadata",
+          error,
+        );
+      }
 
-      console.log(`${LOG_PREFIX} sent`, {
-        businessId,
-        inviteId,
-        email,
-        resendId,
-        inviteTarget,
-        projectIds,
-        projectNames,
-      });
+      console.log(
+        "[sendTeamInviteEmail] success",
+        {
+          organisationId,
+          workspaceId,
+          inviteId,
+          email,
+          role,
+          invitedBy:
+            decoded.uid,
+        },
+      );
 
-      res.status(200).json({
-        ok: true,
-        inviteId,
-        inviteUrl,
-        resendId,
-        inviteTarget,
-        projectNames,
-      });
-    } catch (error) {
-      console.error(`${LOG_PREFIX} failed`, error);
+      return res
+        .status(200)
+        .json({
+          ok: true,
 
-      res.status(500).json({
-        error: "Could not send team invite email.",
-        details: error?.message || String(error),
-      });
-    }
-  }
-);
+          organisationId,
+          workspaceId,
 
-module.exports = { sendTeamInviteEmail };
+          inviteId,
+          inviteToken,
+          inviteUrl,
+
+          email,
+          role,
+        });
+    },
+  );
+
+module.exports = {
+  sendTeamInviteEmail,
+};

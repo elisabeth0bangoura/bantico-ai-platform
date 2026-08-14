@@ -38,9 +38,10 @@ function normalizeEmail(value) {
 
 function normalizeRole(value) {
   const role = clean(value).toLowerCase();
-
   if (role === "admin") return "admin";
-  if (role === "client" || role === "read_only") return "client";
+  if (role === "client" || role === "read_only" || role === "viewer") {
+    return "client";
+  }
   return "member";
 }
 
@@ -52,7 +53,6 @@ function normalizeAccessScope(value) {
 
 function getProjectIds(value) {
   if (!Array.isArray(value)) return [];
-
   return value.map(String).map(clean).filter(Boolean);
 }
 
@@ -85,13 +85,18 @@ const acceptTeamInvite = onRequest(
       }
 
       const decoded = await getAuth().verifyIdToken(authToken);
-
       const body = req.body || {};
-      const businessId = clean(body.businessId || body.ownerUid);
+
+      const organisationId = clean(
+        body.organisationId || body.organizationId,
+      );
+      const workspaceId = clean(
+        body.workspaceId || body.businessId,
+      );
       const inviteId = clean(body.inviteId || body.id);
       const inviteToken = clean(body.token || body.inviteToken);
 
-      if (!businessId || !inviteId || !inviteToken) {
+      if (!organisationId || !workspaceId || !inviteId || !inviteToken) {
         res.status(400).json({ error: "Missing invite details." });
         return;
       }
@@ -99,31 +104,29 @@ const acceptTeamInvite = onRequest(
       const acceptedUid = decoded.uid;
       const acceptedEmail = normalizeEmail(decoded.email);
 
-      if (!acceptedUid) {
-        res.status(401).json({ error: "Invalid auth user." });
-        return;
-      }
+      const workspaceRef = db
+        .collection("Organisation")
+        .doc(organisationId)
+        .collection("WorkSpace")
+        .doc(workspaceId);
 
-      const businessRef = db.collection("businesses").doc(businessId);
-      const inviteRef = businessRef.collection("TeamInvites").doc(inviteId);
-      const memberRef = businessRef.collection("TeamMembers").doc(acceptedUid);
+      const inviteRef = workspaceRef
+        .collection("TeamInvites")
+        .doc(inviteId);
 
-      const membershipRef = db
-        .collection("users")
-        .doc(acceptedUid)
-        .collection("WorkspaceMemberships")
-        .doc(businessId);
-
-      const userRef = db.collection("users").doc(acceptedUid);
+      const personRef = workspaceRef
+        .collection("People")
+        .doc(acceptedUid);
 
       const result = await db.runTransaction(async (tx) => {
-        const [businessSnap, inviteSnap, existingMemberSnap] = await Promise.all([
-          tx.get(businessRef),
-          tx.get(inviteRef),
-          tx.get(memberRef),
-        ]);
+        const [workspaceSnap, inviteSnap, existingPersonSnap] =
+          await Promise.all([
+            tx.get(workspaceRef),
+            tx.get(inviteRef),
+            tx.get(personRef),
+          ]);
 
-        if (!businessSnap.exists) {
+        if (!workspaceSnap.exists) {
           throw new Error("Workspace not found.");
         }
 
@@ -131,18 +134,25 @@ const acceptTeamInvite = onRequest(
           throw new Error("Invite not found.");
         }
 
-        const business = businessSnap.data() || {};
+        const workspace = workspaceSnap.data() || {};
         const invite = inviteSnap.data() || {};
 
         if (clean(invite.inviteToken) !== inviteToken) {
           throw new Error("Invalid invite link.");
         }
 
-        const invitedEmail = normalizeEmail(invite.email || invite.invitedEmail);
+        const expiresAtMs = Number(invite.expiresAtMs || 0);
+        if (expiresAtMs && Date.now() > expiresAtMs) {
+          throw new Error("This invitation has expired.");
+        }
+
+        const invitedEmail = normalizeEmail(
+          invite.email || invite.invitedEmail,
+        );
 
         if (invitedEmail && acceptedEmail && invitedEmail !== acceptedEmail) {
           throw new Error(
-            `This invite was sent to ${invitedEmail}. Please sign in with that email.`
+            `This invite was sent to ${invitedEmail}. Please sign in with that email.`,
           );
         }
 
@@ -150,9 +160,10 @@ const acceptTeamInvite = onRequest(
 
         if (currentStatus === "active") {
           const acceptedBy = clean(invite.acceptedBy);
-
           if (acceptedBy && acceptedBy !== acceptedUid) {
-            throw new Error("This invite has already been accepted by another user.");
+            throw new Error(
+              "This invite has already been accepted by another user.",
+            );
           }
         }
 
@@ -165,105 +176,75 @@ const acceptTeamInvite = onRequest(
         }
 
         const role = normalizeRole(invite.role || "member");
-        const accessScope = normalizeAccessScope(invite.accessScope || "all_projects");
+        const accessScope = normalizeAccessScope(
+          invite.accessScope || "all_projects",
+        );
         const projectIds =
           accessScope === "specific_projects"
             ? getProjectIds(invite.projectIds)
             : [];
 
-        if (accessScope === "specific_projects" && projectIds.length === 0) {
-          throw new Error("This invite has no project access assigned.");
-        }
-
         const defaultProjectId =
           clean(invite.defaultProjectId) ||
           clean(invite.currentProjectId) ||
           projectIds[0] ||
-          clean(business.currentProjectId) ||
+          clean(workspace.currentProjectId) ||
           "";
 
         const fullName =
+          clean(decoded.name) ||
           clean(invite.fullName) ||
           clean(invite.name) ||
-          clean(decoded.name) ||
           acceptedEmail ||
           invitedEmail ||
           "Team member";
 
         const email = acceptedEmail || invitedEmail;
-
+        const nameParts = fullName.split(/\s+/).filter(Boolean);
+        const firstName = clean(nameParts[0]);
+        const lastName = clean(nameParts.slice(1).join(" "));
         const now = ts();
 
-        const memberPayload = {
-          uid: acceptedUid,
-          memberUid: acceptedUid,
-
-          fullName,
-          name: fullName,
-          email,
-
-          role,
-          status: "active",
-
-          accessScope,
-          projectIds,
-          defaultProjectId,
-
-          ownerUid: businessId,
-          businessId,
-          workspaceId: businessId,
-
-          invitedBy: clean(invite.invitedBy),
-          inviteId,
-
-          joinedAt: existingMemberSnap.exists
-            ? existingMemberSnap.data()?.joinedAt || now
-            : now,
-          createdAt: existingMemberSnap.exists
-            ? existingMemberSnap.data()?.createdAt || now
-            : now,
-          updatedAt: now,
-        };
-
-        const membershipPayload = {
-          uid: acceptedUid,
-          memberUid: acceptedUid,
-
-          ownerUid: businessId,
-          businessId,
-          workspaceId: businessId,
-
-          role,
-          status: "active",
-
-          accessScope,
-          projectIds,
-          defaultProjectId,
-
-          inviteId,
-          joinedAt: now,
-          updatedAt: now,
-        };
-
-        tx.set(memberRef, memberPayload, { merge: true });
-
-        tx.set(membershipRef, membershipPayload, { merge: true });
-
         tx.set(
-          userRef,
+          personRef,
           {
+            id: acceptedUid,
+            personId: acceptedUid,
             uid: acceptedUid,
-            email,
+
+            organisationId,
+            workspaceId,
+            workspaceName:
+              clean(workspace.name || workspace.workspaceName) || "",
+
             fullName,
+            firstName,
+            lastName,
             name: fullName,
-            lastWorkspaceId: businessId,
-            activeWorkspaceId: businessId,
-            currentWorkspaceId: businessId,
-            lastProjectId: defaultProjectId || null,
-            activeProjectId: defaultProjectId || null,
+            email,
+
+            role,
+            isOwner: false,
+            status: "active",
+
+            accessScope,
+            projectIds,
+            defaultProjectId,
+
+            invitedBy: clean(invite.invitedBy),
+            inviteId,
+
+            joinedAt:
+              existingPersonSnap.exists
+                ? existingPersonSnap.data()?.joinedAt || now
+                : now,
+            createdAt:
+              existingPersonSnap.exists
+                ? existingPersonSnap.data()?.createdAt || now
+                : now,
             updatedAt: now,
           },
-          { merge: true }
+          { merge: true },
         );
 
         tx.set(
@@ -275,7 +256,7 @@ const acceptTeamInvite = onRequest(
             acceptedAt: now,
             updatedAt: now,
           },
-          { merge: true }
+          { merge: true },
         );
 
         return {
@@ -287,48 +268,28 @@ const acceptTeamInvite = onRequest(
         };
       });
 
-      console.log(`${LOG_PREFIX} accepted`, {
-        businessId,
-        inviteId,
-        acceptedUid,
-        acceptedEmail,
-        role: result.role,
-        accessScope: result.accessScope,
-        projectIds: result.projectIds,
-      });
-
-      const redirectUrl = result.defaultProjectId
-        ? `/dashboard?workspaceId=${encodeURIComponent(
-            businessId
-          )}&projectId=${encodeURIComponent(result.defaultProjectId)}`
-        : `/dashboard?workspaceId=${encodeURIComponent(businessId)}`;
+      const redirectUrl = "/";
 
       res.status(200).json({
         ok: true,
-
-        businessId,
-        workspaceId: businessId,
-        ownerUid: businessId,
-
-        activeWorkspaceId: businessId,
-        currentWorkspaceId: businessId,
-
-        projectId: result.defaultProjectId,
-        activeProjectId: result.defaultProjectId,
-        currentProjectId: result.defaultProjectId,
-
+        organisationId,
+        workspaceId,
+        activeWorkspaceId: workspaceId,
+        currentWorkspaceId: workspaceId,
         redirectUrl,
-
         ...result,
       });
     } catch (error) {
       console.error(`${LOG_PREFIX} failed`, error);
 
       res.status(400).json({
-        error: error instanceof Error ? error.message : "Could not accept invite.",
+        error:
+          error instanceof Error
+            ? error.message
+            : "Could not accept invite.",
       });
     }
-  }
+  },
 );
 
 module.exports = { acceptTeamInvite };

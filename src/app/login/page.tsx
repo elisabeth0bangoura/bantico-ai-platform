@@ -309,7 +309,7 @@ function LoginPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const [step, setStep] = useState<"email" | "verify">("email");
+  const [step, setStep] = useState<"email" | "verify" | "check_inbox">("email");
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -339,6 +339,25 @@ function LoginPageContent() {
     [nextPath],
   );
   const isTeamInviteLogin = inviteContext.isTeamInvite;
+
+  const loginHint = useMemo(
+    () =>
+      safeString(
+        searchParams.get("login_hint") ||
+          searchParams.get("email"),
+      ).toLowerCase(),
+    [searchParams],
+  );
+
+  useEffect(() => {
+    if (
+      isTeamInviteLogin &&
+      loginHint &&
+      isValidEmail(loginHint)
+    ) {
+      setEmail((current) => current || loginHint);
+    }
+  }, [isTeamInviteLogin, loginHint]);
 
   const signupHref = nextPath
     ? `/signup?next=${encodeURIComponent(nextPath)}`
@@ -424,6 +443,7 @@ function LoginPageContent() {
           ownerUid: inviteContext.businessId || undefined,
           inviteId: inviteContext.inviteId || undefined,
           token: inviteContext.token || undefined,
+          next: isTeamInviteLogin ? inviteContext.nextUrl : undefined,
         },
         {
           headers: {
@@ -433,10 +453,14 @@ function LoginPageContent() {
       );
 
       setEmail(cleanEmail);
-      setStep("verify");
       setDigits(["", "", "", "", "", ""]);
 
-      window.setTimeout(() => inputRefs.current[0]?.focus(), 50);
+      if (isTeamInviteLogin) {
+        setStep("check_inbox");
+      } else {
+        setStep("verify");
+        window.setTimeout(() => inputRefs.current[0]?.focus(), 50);
+      }
     } catch (error: unknown) {
       setErr(getAxiosError(error));
     } finally {
@@ -445,13 +469,18 @@ function LoginPageContent() {
   }
 
   async function continueWithGoogle() {
-    if (busy || isTeamInviteLogin) return;
+    if (busy) return;
 
     setBusy(true);
     setErr(null);
 
     try {
-      googleProvider.setCustomParameters({ prompt: "select_account" });
+      googleProvider.setCustomParameters({
+        prompt: "select_account",
+        ...(isTeamInviteLogin && (loginHint || email.trim())
+          ? { login_hint: loginHint || email.trim().toLowerCase() }
+          : {}),
+      });
       const credential = await signInWithPopup(auth, googleProvider);
       await routeAfterLogin(credential.user.uid);
     } catch (error: unknown) {
@@ -612,6 +641,130 @@ function LoginPageContent() {
     }
   }
 
+  if (isTeamInviteLogin && step === "check_inbox") {
+    const invitedEmail = email.trim().toLowerCase();
+
+    return (
+      <main
+        className="relative min-h-screen bg-[#fbfbfb] text-[#252525]"
+        style={{
+          fontFamily:
+            '"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+        }}
+      >
+        <header className="flex h-[56px] items-center justify-between px-4">
+          <button
+            type="button"
+            onClick={() => router.push("/")}
+            className="flex h-7 w-7 items-center justify-center rounded-md outline-none"
+            aria-label="Bantico"
+          >
+            <img
+              src="/Bantico_logo.svg"
+              alt=""
+              className="h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </button>
+
+          <div className="flex items-center gap-3 text-[12px] text-black/50">
+            <span>{invitedEmail}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setStep("email");
+                setErr(null);
+              }}
+              className="font-medium text-black/65 transition hover:text-black"
+            >
+              Log out
+            </button>
+          </div>
+        </header>
+
+        <div className="flex min-h-[calc(100vh-112px)] items-center justify-center px-5 pb-24">
+          <div className="w-full max-w-[428px]">
+            <h1 className="text-[21px] font-[500] tracking-[-0.025em] text-[#262626]">
+              Check your inbox
+            </h1>
+
+            <p className="mt-1 max-w-[390px] text-[14px] leading-[1.4] text-black/48">
+              To continue, head over to your inbox and click on the verification
+              link we just sent you.
+            </p>
+
+            {err ? (
+              <p
+                aria-live="polite"
+                className="mt-4 rounded-md bg-red-50 px-3 py-2 text-[12px] leading-5 text-red-600"
+              >
+                {err}
+              </p>
+            ) : null}
+
+            <div className="mt-6 flex flex-col gap-2.5">
+              <a
+                href="https://mail.google.com/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
+              >
+                Open Gmail
+              </a>
+
+              <a
+                href="https://outlook.live.com/mail/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
+              >
+                Open Outlook
+              </a>
+            </div>
+
+            <div className="mt-5 text-center">
+              <button
+                type="button"
+                onClick={() => void resendCode()}
+                disabled={busy}
+                className="text-[14px] font-[450] text-black/45 transition hover:text-black/70 disabled:cursor-default disabled:opacity-40"
+              >
+                {busy ? "Sending…" : "Resend email"}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <footer className="absolute inset-x-0 bottom-5 flex items-center justify-center gap-8 text-[11px] text-black/40">
+          <a
+            href="https://bantico.com/terms"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-black/60"
+          >
+            Terms
+          </a>
+          <a
+            href="https://bantico.com/privacy"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-black/60"
+          >
+            Privacy
+          </a>
+          <a
+            href="https://bantico.com"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-black/60"
+          >
+            Support
+          </a>
+        </footer>
+      </main>
+    );
+  }
+
   return (
     <main className="flex min-h-screen bg-white text-[#34343A]">
       <section className="flex min-h-screen min-w-0 flex-1 flex-col px-6 py-6 sm:px-8 sm:py-8">
@@ -683,7 +836,7 @@ function LoginPageContent() {
 
                   <p className="mt-3 text-[12px] leading-5 text-[#7A7A81]">
                     {isTeamInviteLogin
-                      ? "Use the email address that received the invitation."
+                      ? "Use the email address that received the invitation. We’ll send you a secure login link."
                       : "We will send you a secure 6-digit login code."}
                   </p>
 
@@ -714,30 +867,32 @@ function LoginPageContent() {
                       event.currentTarget.style.backgroundColor = BRAND_COLOR;
                     }}
                   >
-                    {busy ? "Sending code..." : "Log In"}
+                    {busy
+                      ? isTeamInviteLogin
+                        ? "Sending email..."
+                        : "Sending code..."
+                      : "Log In"}
                   </button>
 
-                  {!isTeamInviteLogin ? (
-                    <>
-                      <div className="relative my-6 h-px w-full">
-                        <div className="absolute inset-0 flex items-center">
-                          <div className="w-full border-t border-[#E7E7EA]" />
-                        </div>
+                  <>
+                    <div className="relative my-6 h-px w-full">
+                      <div className="absolute inset-0 flex items-center">
+                        <div className="w-full border-t border-[#E7E7EA]" />
                       </div>
+                    </div>
 
-                      <button
-                        type="button"
-                        onClick={() => void continueWithGoogle()}
-                        disabled={busy}
-                        className="flex h-[42px] w-full items-center justify-center rounded-[7px] border border-[#E2E2E7] bg-white px-3 text-[13px] font-medium text-[#44444B] outline-none transition hover:bg-[#FAFAFB] focus-visible:border-[#7A74FF]/60 focus-visible:ring-2 focus-visible:ring-[#7A74FF]/10 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <span className="mr-2">
-                          <GoogleIcon />
-                        </span>
-                        Continue with Google
-                      </button>
-                    </>
-                  ) : null}
+                    <button
+                      type="button"
+                      onClick={() => void continueWithGoogle()}
+                      disabled={busy}
+                      className="flex h-[42px] w-full items-center justify-center rounded-[7px] border border-[#E2E2E7] bg-white px-3 text-[13px] font-medium text-[#44444B] outline-none transition hover:bg-[#FAFAFB] focus-visible:border-[#7A74FF]/60 focus-visible:ring-2 focus-visible:ring-[#7A74FF]/10 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="mr-2">
+                        <GoogleIcon />
+                      </span>
+                      Continue with Google
+                    </button>
+                  </>
                 </div>
               ) : (
                 <div className="w-full">

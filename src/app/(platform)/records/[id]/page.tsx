@@ -4405,16 +4405,21 @@ function openPersonDetails(
     .trim()
     .toLowerCase();
 
-  if (!redditUsername) {
+  // A custom relationship-list row must open the actual saved relationship
+  // record. The old route used reddit:<username> under All Relationships, which
+  // can resolve back to the list page instead of the relationship detail page.
+  const relationshipId = (
+    person.relationshipDocumentId || person.id || ""
+  ).trim();
+
+  if (!relationshipId) {
+    setWorkspaceLoadError(
+      "This relationship could not be opened because its relationship record is missing.",
+    );
     return;
   }
 
-  const relationshipIdentity = `reddit:${redditUsername}`;
-  const detailPath =
-    `/records/All-Relationships/${encodeURIComponent(
-      relationshipIdentity,
-    )}`;
-
+  const detailPath = `/records/people/${encodeURIComponent(relationshipId)}`;
   const detailParams = new URLSearchParams();
 
   if (workspaceContext) {
@@ -4428,72 +4433,27 @@ function openPersonDetails(
     );
   }
 
-  /*
-   * Carry the EXACT Firestore source that produced this visible row.
-   *
-   * This is the All Relationships equivalent of Opportunity Feed carrying a
-   * trackedSearchId. The detail page can now open the exact Organisation ->
-   * WorkSpace document first instead of guessing from a Reddit username.
-   *
-   * IMPORTANT: never manufacture a relationship id from person.id. For a
-   * chat-only row, person.id is the redditChats document id.
-   */
-  const relationshipId =
-    person.relationshipDocumentId || "";
+  // Preserve exact source hints for the detail page.
+  detailParams.set("sourceCollection", "relationships");
+  detailParams.set("sourceId", relationshipId);
+  detailParams.set("relationshipId", relationshipId);
 
-  const redditChatId =
-    person.redditChatId || "";
-
-  const sourceCollection = relationshipId
-    ? "relationships"
-    : redditChatId
-      ? "redditChats"
-      : "";
-
-  const sourceId =
-    relationshipId || redditChatId;
-
-  if (sourceCollection && sourceId) {
-    detailParams.set(
-      "sourceCollection",
-      sourceCollection,
-    );
-    detailParams.set(
-      "sourceId",
-      sourceId,
-    );
+  if (person.redditChatId) {
+    detailParams.set("redditChatId", person.redditChatId);
   }
 
-  // Keep the older explicit hints too so old/bookmarked detail logic remains
-  // compatible. These are real Firestore IDs only.
-  if (relationshipId) {
-    detailParams.set(
-      "relationshipId",
-      relationshipId,
-    );
-  }
-
-  if (redditChatId) {
-    detailParams.set(
-      "redditChatId",
-      redditChatId,
-    );
+  if (redditUsername) {
+    detailParams.set("redditUsername", redditUsername);
   }
 
   if (focus) {
-    detailParams.set(
-      "focus",
-      focus,
-    );
+    detailParams.set("focus", focus);
   }
 
-  /*
-   * Keep a short-lived copy of the exact visible row. Firestore remains the
-   * source of truth. Do not add or manufacture source IDs in this cache.
-   */
   if (
     typeof window !== "undefined" &&
-    workspaceContext
+    workspaceContext &&
+    redditUsername
   ) {
     try {
       window.sessionStorage.setItem(
@@ -4505,6 +4465,8 @@ function openPersonDetails(
     }
   }
 
+  setWorkspaceLoadError("");
+
   const queryString = detailParams.toString();
 
   router.push(
@@ -4513,7 +4475,6 @@ function openPersonDetails(
       : detailPath,
   );
 }
-
 
 
   async function analyzeAllProfiles(forceRefresh = false) {

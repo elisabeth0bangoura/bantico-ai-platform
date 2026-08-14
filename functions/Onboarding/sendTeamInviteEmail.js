@@ -26,6 +26,8 @@ const auth = getAuth();
 const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
 
 const APP_URL = "https://app.bantico.com";
+const LOGO_URL = `${APP_URL}/Bantico_Logo.png`;
+const LOGO_CONTENT_ID = "bantico-logo";
 const INVITE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 function clean(value) {
@@ -98,6 +100,88 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
+
+async function getInlineLogoAttachment() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 5000);
+
+  try {
+    const response = await fetch(LOGO_URL, {
+      method: "GET",
+      signal: controller.signal,
+      redirect: "follow",
+    });
+
+    if (!response.ok) {
+      console.warn(
+        "[sendTeamInviteEmail] logo_fetch_non_200",
+        {
+          url: LOGO_URL,
+          status: response.status,
+          statusText: response.statusText,
+        },
+      );
+
+      return null;
+    }
+
+    const contentType =
+      clean(response.headers.get("content-type"));
+
+    if (
+      contentType &&
+      !contentType.toLowerCase().startsWith("image/")
+    ) {
+      console.warn(
+        "[sendTeamInviteEmail] logo_invalid_content_type",
+        {
+          url: LOGO_URL,
+          contentType,
+        },
+      );
+
+      return null;
+    }
+
+    const arrayBuffer =
+      await response.arrayBuffer();
+
+    if (!arrayBuffer.byteLength) {
+      console.warn(
+        "[sendTeamInviteEmail] logo_empty",
+        {
+          url: LOGO_URL,
+        },
+      );
+
+      return null;
+    }
+
+    return {
+      filename: "Bantico_Logo.png",
+      content: Buffer.from(arrayBuffer),
+      contentId: LOGO_CONTENT_ID,
+    };
+  } catch (error) {
+    console.warn(
+      "[sendTeamInviteEmail] logo_fetch_failed",
+      {
+        url: LOGO_URL,
+        error:
+          error instanceof Error
+            ? error.message
+            : String(error),
+      },
+    );
+
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function makeInviteId(email) {
   return Buffer.from(
     normalizeEmail(email),
@@ -148,6 +232,7 @@ function inviteEmailHtml({
   invitedEmail,
   role,
   inviteUrl,
+  hasInlineLogo = false,
 }) {
   const safeInviter =
     escapeHtml(inviterName);
@@ -172,17 +257,25 @@ function inviteEmailHtml({
       <tr>
         <td align="center" style="padding:72px 20px 48px;">
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:560px;">
-            <tr>
+            ${
+              hasInlineLogo
+                ? `<tr>
               <td style="padding-bottom:34px;">
                 <img
-                  src="https://app.bantico.com/Bantico_Logo.png?v=20260503"
+                  src="cid:${LOGO_CONTENT_ID}"
                   width="40"
                   height="40"
                   alt="Bantico"
-                  style="display:block;border:0;width:40px;height:40px;"
+                  style="display:block;border:0;outline:none;text-decoration:none;width:40px;height:40px;"
                 />
               </td>
-            </tr>
+            </tr>`
+                : `<tr>
+              <td style="padding-bottom:34px;font-size:20px;font-weight:600;letter-spacing:-0.02em;color:#181925;">
+                Bantico
+              </td>
+            </tr>`
+            }
 
             <tr>
               <td style="padding-bottom:12px;font-size:22px;font-weight:500;line-height:1.4;letter-spacing:-0.02em;">
@@ -686,27 +779,44 @@ const sendTeamInviteEmail =
             resendApiKey,
           );
 
-        resendResult =
-          await resend.emails.send({
-            from:
-              "Bantico <hello@bantico.com>",
+        /*
+         * The Next.js public folder is NOT bundled into Firebase Functions.
+         *
+         * So we fetch the deployed public image ourselves:
+         *   public/Bantico_Logo.png
+         *   -> https://app.bantico.com/Bantico_Logo.png
+         *
+         * If that fetch succeeds, the PNG is embedded into the email with CID.
+         * If it fails for any reason, the email still sends with a text Bantico
+         * header. A logo problem must never block a team invitation.
+         */
+        const logoAttachment =
+          await getInlineLogoAttachment();
 
-            to: [email],
+        const emailPayload = {
+          from:
+            "Bantico <hello@bantico.com>",
 
-            subject:
-              `You've been invited to join the ${workspaceName} workspace on Bantico`,
+          to: [email],
 
-            html:
-              inviteEmailHtml({
-                inviterName,
-                workspaceName,
-                invitedEmail:
-                  email,
-                role,
-                inviteUrl,
-              }),
+          subject:
+            `You've been invited to join the ${workspaceName} workspace on Bantico`,
 
-            text:
+          html:
+            inviteEmailHtml({
+              inviterName,
+              workspaceName,
+              invitedEmail:
+                email,
+              role,
+              inviteUrl,
+              hasInlineLogo:
+                Boolean(
+                  logoAttachment,
+                ),
+            }),
+
+          text:
 `${inviterName} invited you to join the ${workspaceName} workspace in Bantico.
 
 You have been invited as ${roleLabel(role)}.
@@ -715,7 +825,18 @@ Join Workspace:
 ${inviteUrl}
 
 This invitation expires in 7 days.`,
-          });
+        };
+
+        if (logoAttachment) {
+          emailPayload.attachments = [
+            logoAttachment,
+          ];
+        }
+
+        resendResult =
+          await resend.emails.send(
+            emailPayload,
+          );
       } catch (error) {
         return sendError(
           res,

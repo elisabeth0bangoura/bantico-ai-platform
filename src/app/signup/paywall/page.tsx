@@ -20,6 +20,8 @@ import {
   where,
 } from "firebase/firestore";
 
+import { signOut } from "firebase/auth";
+
 import {
   auth,
   db,
@@ -480,88 +482,67 @@ function PageShell({
 }) {
   const router = useRouter();
 
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  const currentEmail =
+    auth.currentUser?.email || "";
+
   return (
-    <div className="relative min-h-screen bg-white text-[#414141]">
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#303136]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
       {step !== null ? (
-        <div className="sticky inset-x-0 top-0 z-50">
+        <div className="fixed inset-x-0 top-0 z-50">
           <ProgressLine step={step} />
         </div>
       ) : null}
 
-      <div className="flex min-h-screen bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
-
-          <div className="flex-1 px-8">
-            <div className="mx-auto flex w-full max-w-[760px] flex-col py-12">
-              {children}
-            </div>
-          </div>
-
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-              <button
-                type="button"
-                onClick={() =>
-                  router.push("/login")
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
-
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
+      <div className="fixed inset-x-0 top-[3px] z-40 flex h-[40px] items-center justify-between px-[14px] text-[#9A9BA0]">
+        <div className="flex flex-1 items-center justify-start">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={18}
+              height={18}
+              className="block h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </span>
         </div>
 
+        <div className="flex flex-1 items-center justify-center" />
+
+        <div className="flex flex-1 items-center justify-end gap-3 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {currentEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
+        </div>
       </div>
 
-      <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-
-        .signup-scroll-area {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
-        }
-
-        .signup-scroll-area::-webkit-scrollbar {
-          display: none !important;
-          width: 0 !important;
-          height: 0 !important;
-        }
-      `}</style>
+      <div className="mx-auto min-h-screen w-full max-w-[980px] px-5 pb-12 pt-[92px] sm:px-8">
+        {children}
+      </div>
     </div>
   );
 }
@@ -571,8 +552,8 @@ type PaywallPlan = {
   id: PlanId;
   name: string;
   description: string;
-  foundingMonthlyUsd: number | null;
-  regularMonthlyUsd: number | null;
+  monthlyUsd: number;
+  bestFor: string;
   features: string[];
 };
 
@@ -581,34 +562,46 @@ const YEARLY_DISCOUNT_PCT = 20;
 const PLANS: PaywallPlan[] = [
   {
     id: "individual",
-    name: "Individual",
+    name: "Founding Plan",
     description:
-      "For founders, freelancers, consultants, and solo operators.",
-    foundingMonthlyUsd: 39,
-    regularMonthlyUsd: 89,
+      "For founders, marketers, consultants, recruiters, and solo operators building relationships through social conversations.",
+    monthlyUsd: 39,
+    bestFor: "Solo operators",
     features: [
-      "Reddit and email conversations",
+      "Reddit conversations, posts, and replies in one workspace",
+      "Find relevant Reddit conversations",
       "Opportunity discovery and tracking",
+      "AI opportunity relevance analysis",
+      "Tracked searches for new opportunities",
+      "Save people as relationships",
       "Relationship history and context",
+      "AI conversation summaries",
+      "Useful details captured automatically",
+      "Watchlists for people you care about",
+      "Custom relationship lists",
       "Tasks, notes, and follow-ups",
-      "Watchlists and saved searches",
-      "AI summaries and useful context",
+      "Opportunity feed",
+      "Email support",
     ],
   },
   {
     id: "team",
     name: "Team",
     description:
-      "For teams sharing opportunities, relationships, and follow-ups.",
-    foundingMonthlyUsd: 69,
-    regularMonthlyUsd: null,
+      "For teams that want one shared workspace for social relationships, opportunities, context, and follow-ups.",
+    monthlyUsd: 69,
+    bestFor: "Teams",
     features: [
-      "Everything in Individual",
+      "Everything in Founding Plan",
       "Multiple team members",
-      "Shared relationships and context",
-      "Shared tasks and follow-ups",
+      "Shared relationship workspace",
+      "Shared opportunity feed and tracked searches",
+      "Shared watchlists and relationship lists",
+      "Shared tasks, notes, and follow-ups",
       "Team workspace access",
-      "Centralized social relationship history",
+      "Workspace roles and permissions",
+      "Centralized relationship context for the team",
+      "Email support",
     ],
   },
 ];
@@ -624,7 +617,9 @@ function getYearlyPricing(monthlyUsd: number) {
   const yearlyTotal = Math.round(
     fullYear * (1 - YEARLY_DISCOUNT_PCT / 100),
   );
-  const monthlyEquivalent = Math.round(yearlyTotal / 12);
+  const monthlyEquivalent = Math.round(
+    yearlyTotal / 12,
+  );
 
   return {
     fullYear,
@@ -637,16 +632,15 @@ function CheckIcon() {
   return (
     <svg
       aria-hidden="true"
-      width="15"
-      height="15"
-      viewBox="0 0 15 15"
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
       fill="none"
-      className="mt-[1px] shrink-0 text-[#353535]"
+      className="h-4 w-4 shrink-0 text-black/75"
     >
       <path
-        d="M3 7.8 6 10.5 12 4.5"
+        d="M13.3337 3.8335L6.00033 11.1668L2.66699 7.8335"
         stroke="currentColor"
-        strokeWidth="1.35"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -654,37 +648,50 @@ function CheckIcon() {
   );
 }
 
-function SmallToggle({
-  checked,
+function BillingCycleControl({
+  value,
   onChange,
-  disabled = false,
 }: {
-  checked: boolean;
-  onChange: () => void;
-  disabled?: boolean;
+  value: BillingCycle;
+  onChange: (
+    cycle: BillingCycle,
+  ) => void;
 }) {
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onChange}
-      aria-pressed={checked}
-      className={[
-        "relative h-[22px] w-[38px] rounded-full transition",
-        disabled
-          ? "cursor-not-allowed bg-[#EEF0F2] opacity-55"
-          : checked
-            ? "bg-[#7A74FF]"
-            : "bg-[#E5E7EB]",
-      ].join(" ")}
-    >
-      <span
+    <div className="inline-flex rounded-[6px] border border-black/[0.08] bg-black/[0.02] p-[2px]">
+      <button
+        type="button"
+        onClick={() =>
+          onChange("monthly")
+        }
         className={[
-          "absolute left-[2px] top-[2px] h-[18px] w-[18px] rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.16)] transition-transform",
-          checked ? "translate-x-[16px]" : "translate-x-0",
+          "h-[30px] rounded-[4px] px-3 text-[12px] font-[450] transition",
+          value === "monthly"
+            ? "bg-white text-black/85 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+            : "text-black/50 hover:text-black/75",
         ].join(" ")}
-      />
-    </button>
+      >
+        Monthly
+      </button>
+
+      <button
+        type="button"
+        onClick={() =>
+          onChange("yearly")
+        }
+        className={[
+          "flex h-[30px] items-center gap-1.5 rounded-[4px] px-3 text-[12px] font-[450] transition",
+          value === "yearly"
+            ? "bg-white text-black/85 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+            : "text-black/50 hover:text-black/75",
+        ].join(" ")}
+      >
+        Yearly
+        <span className="rounded-[4px] bg-[#D9FCE4] px-1.5 py-[2px] text-[10px] font-[500] leading-none text-[#35784C]">
+          20% off
+        </span>
+      </button>
+    </div>
   );
 }
 
@@ -695,7 +702,6 @@ function PlanCard({
   checkoutLoading,
   onSelect,
   onCheckout,
-  onBillingCycleChange,
 }: {
   plan: PaywallPlan;
   selected: boolean;
@@ -703,154 +709,225 @@ function PlanCard({
   checkoutLoading: boolean;
   onSelect: () => void;
   onCheckout: () => void;
-  onBillingCycleChange: (cycle: BillingCycle) => void;
 }) {
-  const yearly =
-    plan.foundingMonthlyUsd !== null
-      ? getYearlyPricing(plan.foundingMonthlyUsd)
-      : null;
+  const [
+    showAllFeatures,
+    setShowAllFeatures,
+  ] = useState(false);
 
-  const isAnnual = billingCycle === "yearly";
-  const isPricedPlan = plan.foundingMonthlyUsd !== null;
+  const yearly =
+    getYearlyPricing(
+      plan.monthlyUsd,
+    );
+
+  const isAnnual =
+    billingCycle === "yearly";
+
+  const pricePrimary =
+    isAnnual
+      ? money(
+          yearly.yearlyTotal,
+        )
+      : money(
+          plan.monthlyUsd,
+        );
+
+  const priceSuffix =
+    isAnnual
+      ? "/yr"
+      : "/mo";
+
+  const visibleFeatures =
+    showAllFeatures
+      ? plan.features
+      : plan.features.slice(0, 5);
+
+  const hiddenFeatureCount =
+    Math.max(
+      0,
+      plan.features.length -
+        visibleFeatures.length,
+    );
 
   return (
     <article
       className={[
-        "flex min-h-[560px] flex-col overflow-hidden rounded-[14px] border",
+        "flex min-h-full flex-col rounded-[10px] border-[0.5px] p-4 pt-3 transition",
         selected
-          ? "border-[#7A74FF] bg-white"
-          : "border-[#E8E6E1] bg-white",
+          ? "border-black/[0.16] bg-white"
+          : "border-black/[0.08] bg-black/[0.01]",
       ].join(" ")}
     >
-      <div className="px-5 pb-5 pt-5">
+      <div>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-[20px] font-semibold tracking-[-0.025em] text-[#202020]">
+            <h2 className="text-[19px] font-[400] leading-[1.3] tracking-[-0.01em] text-black/[0.85]">
               {plan.name}
             </h2>
 
-            <p className="mt-2 max-w-[280px] text-[13px] leading-[1.5] text-[#555550]">
-              {plan.description}
+            <p className="text-[19px] font-[400] leading-[1.3] tracking-[-0.01em] text-black/50">
+              {pricePrimary}
+              <span className="ml-1 text-[13px] text-black/45">
+                {priceSuffix}
+              </span>
             </p>
           </div>
 
-          {selected ? (
-            <span className="rounded-full border border-[#DDD7CC] bg-white/80 px-2 py-1 text-[10px] font-medium text-[#5E5A52]">
-              Selected
+          {plan.id ===
+          "individual" ? (
+            <span className="mt-1 rounded-[5px] bg-[#D9FCE4] px-2 py-[3px] text-[10px] font-[500] leading-none text-[#35784C]">
+              Founding price
             </span>
           ) : null}
         </div>
 
-        <div className="mt-11">
-          {isPricedPlan && plan.foundingMonthlyUsd !== null ? (
-            isAnnual && yearly ? (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="text-[32px] font-semibold tracking-[-0.04em] text-[#202020]">
-                    {money(yearly.yearlyTotal)}
-                  </span>
-                  <span className="text-[14px] text-[#61615D]">per year</span>
-                </div>
+        {isAnnual ? (
+          <p className="mt-2 text-[11px] leading-[1.45] text-black/40">
+            {money(
+              yearly.monthlyEquivalent,
+            )}
+            /mo equivalent
+          </p>
+        ) : (
+          <p className="mt-2 text-[11px] leading-[1.45] text-black/40">
+            Billed monthly
+          </p>
+        )}
+      </div>
 
-                <p className="mt-2 text-[12px] text-[#6D6C67]">
-                  {money(yearly.monthlyEquivalent)}/mo equivalent ·{" "}
-                  <span className="line-through">{money(yearly.fullYear)}</span>
-                </p>
-              </>
-            ) : (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="text-[32px] font-semibold tracking-[-0.04em] text-[#202020]">
-                    {money(plan.foundingMonthlyUsd)}
-                  </span>
-                  <span className="text-[14px] text-[#61615D]">per month</span>
-                </div>
+      <p className="mt-8 min-h-[40px] text-[13px] leading-[1.5] text-black/60">
+        {plan.description}
+      </p>
 
-                <p className="mt-2 text-[12px] text-[#6D6C67]">
-                  {plan.id === "individual" ? (
-                    <>
-                      founding price for the first 50 customers · then{" "}
-                      <span className="line-through">
-                        {plan.regularMonthlyUsd !== null
-                          ? money(plan.regularMonthlyUsd)
-                          : ""}
-                      </span>
-                      /mo
-                    </>
-                  ) : (
-                    <>introductory team price</>
-                  )}
-                </p>
-              </>
-            )
-          ) : (
-            <>
-              <div className="text-[32px] font-semibold tracking-[-0.04em] text-[#202020]">
-                Custom
-              </div>
+      <div className="mt-3 border-y-[0.5px] border-black/[0.12] text-[12px]">
+        <div className="flex min-h-8 items-center justify-between gap-3 border-b-[0.5px] border-black/[0.12]">
+          <span className="text-black/50">
+            Best for
+          </span>
 
-              <p className="mt-2 text-[12px] text-[#6D6C67]">
-                based on workspace size and number of seats
-              </p>
-            </>
+          <span className="text-right text-black/65">
+            {plan.bestFor}
+          </span>
+        </div>
+
+        <div className="flex min-h-8 items-center justify-between gap-3">
+          <span className="text-black/50">
+            Billing
+          </span>
+
+          <span className="text-right text-black/65">
+            {isAnnual
+              ? "Yearly · 20% off"
+              : "Monthly"}
+          </span>
+        </div>
+      </div>
+
+      <div className="mt-7 flex-1">
+        <ul className="flex flex-col gap-3">
+          {visibleFeatures.map(
+            (feature) => (
+              <li
+                key={feature}
+                className="flex min-w-0 items-start gap-2 text-[13px] leading-[1.5] text-black/[0.78]"
+              >
+                <CheckIcon />
+
+                <span className="min-w-0">
+                  {feature}
+                </span>
+              </li>
+            ),
           )}
-        </div>
-      </div>
+        </ul>
 
-      <div className="border-y border-[#E8E6E1] px-5 py-4">
-        <div className="flex items-center gap-3">
-          <SmallToggle
-            checked={isAnnual}
-            disabled={!isPricedPlan}
-            onChange={() =>
-              onBillingCycleChange(isAnnual ? "monthly" : "yearly")
+        {plan.features.length > 5 ? (
+          <button
+            type="button"
+            onClick={() =>
+              setShowAllFeatures(
+                (current) =>
+                  !current,
+              )
             }
-          />
-
-          <span className="text-[13px] text-[#5E5D58]">Annual</span>
-
-          {isPricedPlan ? (
-            <span className="ml-auto rounded-full bg-[#EBF7EC] px-2 py-0.5 text-[10px] font-semibold text-[#397443]">
-              20% off
+            aria-expanded={
+              showAllFeatures
+            }
+            className="mt-4 inline-flex items-center gap-1.5 text-[12px] font-[450] text-black/50 transition hover:text-black/75"
+          >
+            <span>
+              {showAllFeatures
+                ? "Show less"
+                : `More features (+${hiddenFeatureCount})`}
             </span>
-          ) : null}
-        </div>
+
+            <svg
+              aria-hidden="true"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              className={[
+                "h-[14px] w-[14px] transition-transform duration-200",
+                showAllFeatures
+                  ? "rotate-180"
+                  : "",
+              ].join(" ")}
+            >
+              <path
+                d="M4.5 6.25 8 9.75l3.5-3.5"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        ) : null}
       </div>
 
-      <div className="px-5 pb-5 pt-4">
-        <button
-          type="button"
-          onClick={selected ? onCheckout : onSelect}
-          disabled={selected && checkoutLoading}
-          className="flex h-10 w-full items-center justify-center rounded-[6px] bg-[#918DEF] text-[13px] font-semibold text-white transition hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:opacity-60"
-        >
+      <button
+        type="button"
+        onClick={
+          selected
+            ? onCheckout
+            : onSelect
+        }
+        disabled={
+          selected &&
+          checkoutLoading
+        }
+        className={[
+          "group mt-8 flex h-9 w-full items-center justify-between rounded-[6px] px-3 text-[13px] font-[450] transition-colors disabled:cursor-not-allowed disabled:opacity-55",
+          selected
+            ? "bg-black text-white hover:bg-black/85"
+            : "bg-black/[0.04] text-black/[0.78] hover:bg-black/[0.07]",
+        ].join(" ")}
+      >
+        <span>
           {selected
             ? checkoutLoading
               ? "Opening secure checkout..."
               : "Continue"
             : "Select"}
-        </button>
-      </div>
+        </span>
 
-      <div className="border-t border-[#E8E6E1] px-5 pb-6 pt-5">
-        <p className="text-[13px] font-medium text-[#30302D]">
-          {plan.id === "team"
-            ? "Everything in Individual, plus:"
-            : "Included:"}
-        </p>
-
-        <ul className="mt-4 flex flex-col gap-3.5">
-          {plan.features.map((feature) => (
-            <li
-              key={feature}
-              className="flex items-start gap-2.5 text-[13px] leading-[1.4] text-[#3F3F3B]"
-            >
-              <CheckIcon />
-              <span>{feature}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
+        <svg
+          aria-hidden="true"
+          width="16"
+          height="16"
+          viewBox="0 0 16 16"
+          fill="none"
+          className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:translate-x-0.5"
+        >
+          <path
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M9.60682 12.1144C9.513 12.2083 9.38571 12.2611 9.25296 12.2611C9.12021 12.2612 8.99286 12.2086 8.89894 12.1147C8.80502 12.0209 8.75222 11.8936 8.75215 11.7609C8.75208 11.6281 8.80475 11.5008 8.89857 11.4069L11.8038 8.50536H3.00232C2.86971 8.50536 2.74253 8.45268 2.64877 8.35891C2.555 8.26514 2.50232 8.13796 2.50232 8.00536C2.50232 7.87275 2.555 7.74557 2.64877 7.6518C2.74253 7.55803 2.86971 7.50536 3.00232 7.50536H11.7953L8.89857 4.61211C8.80475 4.51819 8.75208 4.39084 8.75215 4.25809C8.75222 4.12534 8.80502 3.99805 8.89894 3.90423C8.99286 3.81041 9.12021 3.75774 9.25296 3.75781C9.38571 3.75788 9.513 3.81069 9.60682 3.90461L13.3623 7.65611C13.4088 7.70254 13.4457 7.75769 13.4708 7.81839C13.496 7.87908 13.509 7.94415 13.509 8.00986C13.509 8.07556 13.496 8.14063 13.4708 8.20133C13.4457 8.26203 13.4088 8.31717 13.3623 8.36361L9.60682 12.1144Z"
+            fill="currentColor"
+          />
+        </svg>
+      </button>
     </article>
   );
 }
@@ -1362,37 +1439,94 @@ if (!paywallViewedRef.current) {
     }
   }
 
+  function handleBillingCycleChange(
+    cycle: BillingCycle,
+  ) {
+    if (
+      cycle ===
+      signup.billingCycle
+    ) {
+      return;
+    }
+
+    setCheckoutError(null);
+
+    const organisationId =
+      window.sessionStorage.getItem(
+        ORGANISATION_ID_KEY,
+      ) ||
+      signup.organisationId ||
+      "";
+
+    const workspaceId =
+      window.sessionStorage.getItem(
+        WORKSPACE_ID_KEY,
+      ) ||
+      signup.workspaceId ||
+      "";
+
+    trackMixpanel(
+      "Paywall Billing Cycle Changed",
+      {
+        organisationId,
+        workspaceId,
+        plan:
+          signup.selectedPlan,
+        previousBillingCycle:
+          signup.billingCycle,
+        billingCycle:
+          cycle,
+      },
+    );
+
+    writeUpdate({
+      billingCycle: cycle,
+    });
+  }
+
   return (
     <PageShell step={9}>
       <div className="w-full">
-        <div className="mb-8 flex items-start justify-between gap-6">
+        <div className="mb-7 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
           <div>
-            <BackButton
-              onClick={() =>
-                router.push("/signup/create-workspace")
-              }
-            />
-
-            <h1 className="text-[30px] font-semibold leading-[1.08] tracking-[-0.04em] text-[#202020]">
-              Select a Plan
+            <h1 className="text-[28px] font-[400] leading-[1.2] tracking-[-0.03em] text-black/[0.85]">
+              Choose your plan
             </h1>
 
-            <p className="mt-3 text-[14px] text-[#4E4D49]">
-              Select a plan for your Bantico workspace.
+            <p className="mt-2 max-w-[520px] text-[13px] leading-[1.5] text-black/55">
+              Start with the Founding Plan for $39/month, or choose Team for a shared workspace.
             </p>
           </div>
+
+          <BillingCycleControl
+            value={
+              signup.billingCycle
+            }
+            onChange={
+              handleBillingCycleChange
+            }
+          />
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {PLANS.map((plan) => (
             <PlanCard
               key={plan.id}
               plan={plan}
-              selected={signup.selectedPlan === plan.id}
-              billingCycle={signup.billingCycle}
-              checkoutLoading={checkoutLoading}
+              selected={
+                signup.selectedPlan ===
+                plan.id
+              }
+              billingCycle={
+                signup.billingCycle
+              }
+              checkoutLoading={
+                checkoutLoading
+              }
               onSelect={() => {
-                setCheckoutError(null);
+                setCheckoutError(
+                  null,
+                );
 
                 const organisationId =
                   window.sessionStorage.getItem(
@@ -1423,45 +1557,13 @@ if (!paywallViewedRef.current) {
                 );
 
                 writeUpdate({
-                  selectedPlan: plan.id,
+                  selectedPlan:
+                    plan.id,
                 });
               }}
-              onCheckout={handleContinue}
-              onBillingCycleChange={(cycle) => {
-                setCheckoutError(null);
-
-                const organisationId =
-                  window.sessionStorage.getItem(
-                    ORGANISATION_ID_KEY,
-                  ) ||
-                  signup.organisationId ||
-                  "";
-
-                const workspaceId =
-                  window.sessionStorage.getItem(
-                    WORKSPACE_ID_KEY,
-                  ) ||
-                  signup.workspaceId ||
-                  "";
-
-                trackMixpanel(
-                  "Paywall Billing Cycle Changed",
-                  {
-                    organisationId,
-                    workspaceId,
-                    plan:
-                      signup.selectedPlan,
-                    previousBillingCycle:
-                      signup.billingCycle,
-                    billingCycle:
-                      cycle,
-                  },
-                );
-
-                writeUpdate({
-                  billingCycle: cycle,
-                });
-              }}
+              onCheckout={
+                handleContinue
+              }
             />
           ))}
         </div>

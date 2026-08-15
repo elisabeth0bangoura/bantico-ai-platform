@@ -27,7 +27,6 @@ const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
 
 const APP_URL = "https://app.bantico.com";
 const LOGO_URL = `${APP_URL}/Bantico_Logo.png`;
-const LOGO_CONTENT_ID = "bantico-logo";
 const INVITE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 function clean(value) {
@@ -101,87 +100,6 @@ function escapeHtml(value) {
 }
 
 
-async function getInlineLogoAttachment() {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, 5000);
-
-  try {
-    const response = await fetch(LOGO_URL, {
-      method: "GET",
-      signal: controller.signal,
-      redirect: "follow",
-    });
-
-    if (!response.ok) {
-      console.warn(
-        "[sendTeamInviteEmail] logo_fetch_non_200",
-        {
-          url: LOGO_URL,
-          status: response.status,
-          statusText: response.statusText,
-        },
-      );
-
-      return null;
-    }
-
-    const contentType =
-      clean(response.headers.get("content-type"));
-
-    if (
-      contentType &&
-      !contentType.toLowerCase().startsWith("image/")
-    ) {
-      console.warn(
-        "[sendTeamInviteEmail] logo_invalid_content_type",
-        {
-          url: LOGO_URL,
-          contentType,
-        },
-      );
-
-      return null;
-    }
-
-    const arrayBuffer =
-      await response.arrayBuffer();
-
-    if (!arrayBuffer.byteLength) {
-      console.warn(
-        "[sendTeamInviteEmail] logo_empty",
-        {
-          url: LOGO_URL,
-        },
-      );
-
-      return null;
-    }
-
-    return {
-      filename: "Bantico_Logo.png",
-      content: Buffer.from(arrayBuffer),
-      contentId: LOGO_CONTENT_ID,
-    };
-  } catch (error) {
-    console.warn(
-      "[sendTeamInviteEmail] logo_fetch_failed",
-      {
-        url: LOGO_URL,
-        error:
-          error instanceof Error
-            ? error.message
-            : String(error),
-      },
-    );
-
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 function makeInviteId(email) {
   return Buffer.from(
     normalizeEmail(email),
@@ -232,7 +150,6 @@ function inviteEmailHtml({
   invitedEmail,
   role,
   inviteUrl,
-  hasInlineLogo = false,
 }) {
   const safeInviter =
     escapeHtml(inviterName);
@@ -257,25 +174,17 @@ function inviteEmailHtml({
       <tr>
         <td align="center" style="padding:72px 20px 48px;">
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:560px;">
-            ${
-              hasInlineLogo
-                ? `<tr>
+            <tr>
               <td style="padding-bottom:34px;">
                 <img
-                  src="cid:${LOGO_CONTENT_ID}"
-                  width="40"
-                  height="40"
+                  src="${LOGO_URL}"
+                  width="32"
+                  height="32"
                   alt="Bantico"
-                  style="display:block;border:0;outline:none;text-decoration:none;width:40px;height:40px;"
+                  style="display:block;border:0;outline:none;text-decoration:none;width:32px!important;height:32px!important;min-width:32px!important;min-height:32px!important;max-width:32px!important;max-height:32px!important;"
                 />
               </td>
-            </tr>`
-                : `<tr>
-              <td style="padding-bottom:34px;font-size:20px;font-weight:600;letter-spacing:-0.02em;color:#181925;">
-                Bantico
-              </td>
-            </tr>`
-            }
+            </tr>
 
             <tr>
               <td style="padding-bottom:12px;font-size:22px;font-weight:500;line-height:1.4;letter-spacing:-0.02em;">
@@ -790,9 +699,6 @@ const sendTeamInviteEmail =
          * If it fails for any reason, the email still sends with a text Bantico
          * header. A logo problem must never block a team invitation.
          */
-        const logoAttachment =
-          await getInlineLogoAttachment();
-
         const emailPayload = {
           from:
             "Bantico <hello@bantico.com>",
@@ -810,10 +716,6 @@ const sendTeamInviteEmail =
                 email,
               role,
               inviteUrl,
-              hasInlineLogo:
-                Boolean(
-                  logoAttachment,
-                ),
             }),
 
           text:
@@ -826,12 +728,6 @@ ${inviteUrl}
 
 This invitation expires in 7 days.`,
         };
-
-        if (logoAttachment) {
-          emailPayload.attachments = [
-            logoAttachment,
-          ];
-        }
 
         resendResult =
           await resend.emails.send(

@@ -8,6 +8,9 @@ import React, {
   type PointerEvent,
 } from "react";
 import { useRouter } from "next/navigation";
+import { signOut } from "firebase/auth";
+import { ChevronDown } from "lucide-react";
+import { CircleFlag } from "react-circle-flags";
 import {
   doc,
   serverTimestamp,
@@ -52,6 +55,12 @@ type SignupState = {
   email: string;
   authMethod: "email" | "google" | "";
   businessName: string;
+  companyWebsite: string;
+  country: string;
+  employeeCount: string;
+  heardAbout: string;
+  currentCrm: string;
+  otherGtmTools: string;
   team: string;
   teamSize: string;
   offering: OfferingState;
@@ -70,6 +79,39 @@ const ORGANISATION_ID_KEY =
 
 const WORKSPACE_ID_KEY =
   "bantico.signup.workspaceId";
+
+type CountryOption = {
+  name: string;
+  code: string;
+};
+
+const COUNTRIES_API_URL =
+  "https://countriesnow.space/api/v0.1/countries/iso";
+
+const EMPLOYEE_COUNT_OPTIONS = [
+  "1",
+  "2-3",
+  "4-10",
+  "11-25",
+  "26-50",
+  "51-100",
+  "101-250",
+  "251-500",
+  "501-1000",
+  "1000+",
+] as const;
+
+const HEARD_ABOUT_OPTIONS = [
+  "X (Twitter)",
+  "LinkedIn",
+  "Reddit",
+  "Google",
+  "YouTube",
+  "Friend or colleague",
+  "Podcast",
+  "Newsletter",
+  "Other",
+] as const;
 
 function createEmptyOffering(): OfferingState {
   return {
@@ -92,6 +134,12 @@ function createEmptySignupState(): SignupState {
     email: "",
     authMethod: "",
     businessName: "",
+    companyWebsite: "",
+    country: "United States",
+    employeeCount: "4-10",
+    heardAbout: "X (Twitter)",
+    currentCrm: "",
+    otherGtmTools: "",
     team: "",
     teamSize: "1",
     offering: createEmptyOffering(),
@@ -151,6 +199,33 @@ function readSignupDraft(): SignupState {
     };
   } catch {
     return fallback;
+  }
+}
+
+function businessNameFromWebsite(
+  value: string,
+) {
+  try {
+    const normalized =
+      /^https?:\/\//i.test(value)
+        ? value
+        : `https://${value}`;
+
+    const hostname =
+      new URL(normalized).hostname
+        .replace(/^www\./i, "");
+
+    const firstPart =
+      hostname.split(".")[0] || "";
+
+    return firstPart
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (letter) =>
+        letter.toUpperCase(),
+      )
+      .trim();
+  } catch {
+    return "";
   }
 }
 
@@ -451,102 +526,433 @@ function ProgressLine({
 }
 
 function PageShell({
-  step,
   children,
 }: {
-  step: number | null;
   children: React.ReactNode;
 }) {
   const router = useRouter();
 
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  const currentEmail =
+    auth.currentUser?.email || "";
+
   return (
-    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
-      {step !== null ? (
-        <div className="absolute inset-x-0 top-0 z-50">
-          <ProgressLine step={step} />
-        </div>
-      ) : null}
-
-     
-      <div className="flex min-h-screen bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
-
-
-          <div className="signup-scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
-            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col items-center justify-center py-8">
-              {children}
-            </div>
-          </div>
-
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-              <button
-                type="button"
-                onClick={() =>
-                  router.push("/login")
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
-
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
-        </div>
-
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#303136]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
+      <div className="absolute inset-x-0 top-0 z-50">
+        <ProgressLine step={2} />
       </div>
 
-      <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#9A9BA0]">
+        <div className="flex flex-1 items-center justify-start">
+          <span className="flex h-5 w-5 items-center justify-center">
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={18}
+              height={18}
+              className="block h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </span>
+        </div>
 
-        .signup-scroll-area {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
-        }
+        <div className="flex flex-1 items-center justify-center" />
 
-        .signup-scroll-area::-webkit-scrollbar {
-          display: none !important;
-          width: 0 !important;
-          height: 0 !important;
-        }
-      `}</style>
+        <div className="flex flex-1 items-center justify-end gap-3 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {currentEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
+        </div>
+      </div>
+
+      <div className="flex min-h-screen items-center justify-center overflow-auto px-6 py-20">
+        {children}
+      </div>
     </div>
   );
 }
 
+
+
+function CountryDropdown({
+  value,
+  options,
+  loading,
+  onChange,
+}: {
+  value: string;
+  options: CountryOption[];
+  loading: boolean;
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] =
+    useState(false);
+
+  const [
+    searchQuery,
+    setSearchQuery,
+  ] = useState("");
+
+  const rootRef =
+    useRef<HTMLDivElement | null>(
+      null,
+    );
+
+  const searchInputRef =
+    useRef<HTMLInputElement | null>(
+      null,
+    );
+
+  const selectedCountry =
+    options.find(
+      (country) =>
+        country.name === value,
+    ) || null;
+
+  const filteredCountries =
+    options.filter(
+      (country) =>
+        country.name
+          .toLowerCase()
+          .includes(
+            searchQuery
+              .trim()
+              .toLowerCase(),
+          ),
+    );
+
+  useEffect(() => {
+    if (!open) {
+      setSearchQuery("");
+      return;
+    }
+
+    const frame =
+      window.requestAnimationFrame(
+        () => {
+          searchInputRef.current?.focus();
+        },
+      );
+
+    return () =>
+      window.cancelAnimationFrame(
+        frame,
+      );
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    function handlePointerDown(
+      event: MouseEvent,
+    ) {
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(
+          event.target as Node,
+        )
+      ) {
+        setOpen(false);
+      }
+    }
+
+    function handleKeyDown(
+      event: KeyboardEvent,
+    ) {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    }
+
+    document.addEventListener(
+      "mousedown",
+      handlePointerDown,
+    );
+    document.addEventListener(
+      "keydown",
+      handleKeyDown,
+    );
+
+    return () => {
+      document.removeEventListener(
+        "mousedown",
+        handlePointerDown,
+      );
+      document.removeEventListener(
+        "keydown",
+        handleKeyDown,
+      );
+    };
+  }, [open]);
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative"
+    >
+      <button
+        type="button"
+        role="combobox"
+        aria-label="Country"
+        aria-expanded={open}
+        disabled={loading}
+        onClick={() =>
+          setOpen(
+            (current) => !current,
+          )
+        }
+        className="flex h-[40px] w-full items-center justify-between rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-left text-[14px] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5] disabled:cursor-wait disabled:opacity-60"
+      >
+        <span className="flex min-w-0 items-center gap-2.5">
+          {selectedCountry?.code ? (
+            <CircleFlag
+              countryCode={
+                selectedCountry.code.toLowerCase()
+              }
+              height={18}
+              width={18}
+              className="h-[18px] w-[18px] shrink-0"
+            />
+          ) : null}
+
+          <span className="min-w-0 truncate">
+            {loading
+              ? "Loading countries..."
+              : value}
+          </span>
+        </span>
+
+        <ChevronDown
+          className={`h-[16px] w-[16px] shrink-0 text-[#A7A8AD] transition-transform ${
+            open
+              ? "rotate-180"
+              : ""
+          }`}
+        />
+      </button>
+
+      {open ? (
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-md border border-black/[0.08] bg-white shadow-[0_12px_32px_rgba(0,0,0,0.12)]">
+          <div className="border-b border-black/[0.06] p-2">
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(event) =>
+                setSearchQuery(
+                  event.target.value,
+                )
+              }
+              onKeyDown={(event) => {
+                if (
+                  event.key ===
+                  "Escape"
+                ) {
+                  setOpen(false);
+                }
+              }}
+              placeholder="Search country..."
+              aria-label="Search country"
+              className="h-[36px] w-full rounded-md border border-[#D8D9DC] bg-transparent px-3 text-[13px] text-[#2E2F33] outline-none transition placeholder:text-[#A7A8AD] hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
+            />
+          </div>
+
+          <div className="max-h-[240px] overflow-y-auto py-1">
+            {filteredCountries.length ? (
+              filteredCountries.map(
+                (country) => (
+                  <button
+                    key={
+                      `${country.code}-${country.name}`
+                    }
+                    type="button"
+                    onClick={() => {
+                      onChange(
+                        country.name,
+                      );
+                      setSearchQuery(
+                        "",
+                      );
+                      setOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2.5 px-[14px] py-[9px] text-left text-[14px] transition hover:bg-[#F5F5F5] ${
+                      value ===
+                      country.name
+                        ? "bg-[#F5F5F5] font-[500] text-[#292A2F]"
+                        : "text-[#4F5056]"
+                    }`}
+                  >
+                    <CircleFlag
+                      countryCode={
+                        country.code.toLowerCase()
+                      }
+                      height={18}
+                      width={18}
+                      className="h-[18px] w-[18px] shrink-0"
+                    />
+
+                    <span className="min-w-0 truncate">
+                      {country.name}
+                    </span>
+                  </button>
+                ),
+              )
+            ) : (
+              <div className="px-[14px] py-3 text-[13px] text-[#8B8D92]">
+                No country found
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+
+function CardDropdown({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+}: {
+  value: string;
+  options: readonly string[];
+  onChange: (value: string) => void;
+  ariaLabel: string;
+}) {
+  const [open, setOpen] =
+    useState(false);
+
+  const rootRef =
+    useRef<HTMLDivElement | null>(
+      null,
+    );
+
+  useEffect(() => {
+    if (!open) return;
+
+    function handlePointerDown(
+      event: MouseEvent,
+    ) {
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(
+          event.target as Node,
+        )
+      ) {
+        setOpen(false);
+      }
+    }
+
+    function handleKeyDown(
+      event: KeyboardEvent,
+    ) {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    }
+
+    document.addEventListener(
+      "mousedown",
+      handlePointerDown,
+    );
+    document.addEventListener(
+      "keydown",
+      handleKeyDown,
+    );
+
+    return () => {
+      document.removeEventListener(
+        "mousedown",
+        handlePointerDown,
+      );
+      document.removeEventListener(
+        "keydown",
+        handleKeyDown,
+      );
+    };
+  }, [open]);
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative"
+    >
+      <button
+        type="button"
+        role="combobox"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        onClick={() =>
+          setOpen(
+            (current) => !current,
+          )
+        }
+        className="flex h-[40px] w-full items-center justify-between rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-left text-[14px] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
+      >
+        <span className="min-w-0 truncate">
+          {value}
+        </span>
+
+        <ChevronDown
+          className={`h-[16px] w-[16px] shrink-0 text-[#A7A8AD] transition-transform ${
+            open
+              ? "rotate-180"
+              : ""
+          }`}
+        />
+      </button>
+
+      {open ? (
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 max-h-[260px] overflow-y-auto rounded-md border border-black/[0.08] bg-white py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)]">
+          {options.map(
+            (option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => {
+                  onChange(option);
+                  setOpen(false);
+                }}
+                className={`flex w-full items-center px-[14px] py-[9px] text-left text-[14px] transition hover:bg-[#F5F5F5] ${
+                  value === option
+                    ? "bg-[#F5F5F5] font-[500] text-[#292A2F]"
+                    : "text-[#4F5056]"
+                }`}
+              >
+                {option}
+              </button>
+            ),
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export default function BusinessPage() {
   const router = useRouter();
@@ -554,6 +960,16 @@ export default function BusinessPage() {
     useState<SignupState>(
       createEmptySignupState,
     );
+
+  const [
+    countries,
+    setCountries,
+  ] = useState<CountryOption[]>([]);
+
+  const [
+    countriesLoading,
+    setCountriesLoading,
+  ] = useState(true);
 
   const businessStepViewedRef =
     useRef(false);
@@ -582,6 +998,126 @@ export default function BusinessPage() {
     }
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      setCountriesLoading(true);
+
+      try {
+        const response =
+          await fetch(
+            COUNTRIES_API_URL,
+            {
+              method: "GET",
+              headers: {
+                Accept:
+                  "application/json",
+              },
+            },
+          );
+
+        if (!response.ok) {
+          throw new Error(
+            `Countries API returned ${response.status}`,
+          );
+        }
+
+        const result =
+          await response.json();
+
+        const rawCountries =
+          Array.isArray(
+            result?.data,
+          )
+            ? result.data
+            : [];
+
+        const nextCountries =
+          rawCountries
+            .map(
+              (
+                item: {
+                  name?: unknown;
+                  Iso2?: unknown;
+                  iso2?: unknown;
+                },
+              ) => ({
+                name:
+                  String(
+                    item?.name || "",
+                  ).trim(),
+                code:
+                  String(
+                    item?.Iso2 ||
+                      item?.iso2 ||
+                      "",
+                  )
+                    .trim()
+                    .toUpperCase(),
+              }),
+            )
+            .filter(
+              (
+                country: CountryOption,
+              ) =>
+                country.name &&
+                /^[A-Z]{2}$/.test(
+                  country.code,
+                ),
+            )
+            .sort(
+              (
+                a: CountryOption,
+                b: CountryOption,
+              ) =>
+                a.name.localeCompare(
+                  b.name,
+                ),
+            );
+
+        if (
+          !cancelled &&
+          nextCountries.length
+        ) {
+          setCountries(
+            nextCountries,
+          );
+        }
+      } catch (error) {
+        console.error(
+          "Failed to load countries:",
+          error,
+        );
+
+        if (!cancelled) {
+          setCountries([
+            {
+              name:
+                signup.country ||
+                "United States",
+              code:
+                signup.country ===
+                "Germany"
+                  ? "DE"
+                  : "US",
+            },
+          ]);
+        }
+      } finally {
+        if (!cancelled) {
+          setCountriesLoading(
+            false,
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   function updateSignup(
     patch: Partial<SignupState>,
   ) {
@@ -596,10 +1132,17 @@ export default function BusinessPage() {
   }
 
   async function saveBusinessAndContinue() {
+    const companyWebsite =
+      signup.companyWebsite.trim();
+
     const businessName =
-      signup.businessName.trim();
+      signup.businessName.trim() ||
+      businessNameFromWebsite(
+        companyWebsite,
+      );
 
     if (
+      companyWebsite.length < 3 ||
       businessName.length < 2 ||
       savingRef.current
     ) {
@@ -663,6 +1206,17 @@ export default function BusinessPage() {
           name:
             businessName,
           businessName,
+          companyWebsite,
+          country:
+            signup.country,
+          employeeCount:
+            signup.employeeCount,
+          heardAbout:
+            signup.heardAbout,
+          currentCrm:
+            signup.currentCrm.trim(),
+          otherGtmTools:
+            signup.otherGtmTools.trim(),
           ownerUid:
             currentUser.uid,
           organisationId,
@@ -682,6 +1236,17 @@ export default function BusinessPage() {
           name:
             businessName,
           businessName,
+          companyWebsite,
+          country:
+            signup.country,
+          employeeCount:
+            signup.employeeCount,
+          heardAbout:
+            signup.heardAbout,
+          currentCrm:
+            signup.currentCrm.trim(),
+          otherGtmTools:
+            signup.otherGtmTools.trim(),
           ownerUid:
             currentUser.uid,
           organisationId,
@@ -701,6 +1266,7 @@ export default function BusinessPage() {
       const nextSignup = {
         ...signup,
         businessName,
+        companyWebsite,
       };
 
       setSignup(
@@ -717,6 +1283,17 @@ export default function BusinessPage() {
 
       setMixpanelPeople({
         businessName,
+        companyWebsite,
+        country:
+          signup.country,
+        employeeCount:
+          signup.employeeCount,
+        heardAbout:
+          signup.heardAbout,
+        currentCrm:
+          signup.currentCrm.trim(),
+        otherGtmTools:
+          signup.otherGtmTools.trim(),
         organisationId,
         workspaceId,
         onboardingStep:
@@ -733,13 +1310,24 @@ export default function BusinessPage() {
           stepNumber: 2,
           totalSteps: 10,
           businessName,
+          companyWebsite,
+          country:
+            signup.country,
+          employeeCount:
+            signup.employeeCount,
+          heardAbout:
+            signup.heardAbout,
+          currentCrm:
+            signup.currentCrm.trim(),
+          otherGtmTools:
+            signup.otherGtmTools.trim(),
           organisationId,
           workspaceId,
         },
       );
 
       router.push(
-        "/signup/role",
+        "/signup/offering",
       );
     } catch (error) {
       console.error(
@@ -758,60 +1346,92 @@ export default function BusinessPage() {
     }
   }
 
-  return (
-    <PageShell step={2}>
-      <div className="w-full">
-        <BackButton
-          onClick={() =>
-            router.push(
-              "/signup",
-            )
-          }
-        />
+  const canContinue =
+    signup.companyWebsite
+      .trim()
+      .length >= 3 &&
+    !savingRef.current;
 
-        <div className="mb-9">
-          <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
-            What is your business called?
-          </h1>
-          <p className="mt-4 text-sm text-[#69707d]">
-            This will be the name of your Bantico workspace.
-          </p>
-        </div>
+
+  return (
+    <PageShell>
+      <div className="w-full max-w-[440px]">
+        <h1 className="mb-6 text-[21px] font-[500] leading-[1.25] tracking-[-0.025em] text-[#242529]">
+          Tell us about your company
+        </h1>
 
         <form
-          className="flex flex-col gap-8"
+          className="flex flex-col gap-[14px]"
           onSubmit={(event) => {
             event.preventDefault();
             void saveBusinessAndContinue();
           }}
         >
-          <div>
-            <label
-              htmlFor="business-name"
-              className="mb-2 block text-[13px] text-[#666a68]"
-            >
-              Business name
-            </label>
-            <input
-              id="business-name"
-              autoFocus
-              value={
-                signup.businessName
+        
+          <label className="block">
+            <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
+              Country
+            </span>
+
+            <CountryDropdown
+              value={signup.country}
+              options={countries}
+              loading={
+                countriesLoading
               }
-              placeholder="Pied Piper"
-              onChange={(event) =>
+              onChange={(value) =>
                 updateSignup({
-                  businessName:
-                    event.target.value,
+                  country: value,
                 })
               }
-              className="h-[38px] w-full rounded-md border border-[#d9dddb] bg-white px-3 text-[13px] outline-none"
             />
-          </div>
+          </label>
+
+          <label className="block">
+            <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
+              Employee count
+            </span>
+
+            <CardDropdown
+              value={signup.employeeCount}
+              options={EMPLOYEE_COUNT_OPTIONS}
+              ariaLabel="Employee count"
+              onChange={(value) =>
+                updateSignup({
+                  employeeCount: value,
+                })
+              }
+            />
+          </label>
+
+          <label className="block">
+            <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
+              How did you hear about us?
+            </span>
+
+            <CardDropdown
+              value={signup.heardAbout}
+              options={HEARD_ABOUT_OPTIONS}
+              ariaLabel="How did you hear about us?"
+              onChange={(value) =>
+                updateSignup({
+                  heardAbout: value,
+                })
+              }
+            />
+          </label>
+
+       
+       
+
+       
 
           <button
             type="submit"
-            className="inline-flex h-9 w-fit items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white"
+            disabled={
+              !canContinue
+            }
+            className="mt-[6px] flex h-[40px] w-full items-center justify-center rounded-[7px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] disabled:cursor-not-allowed disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:shadow-none"
           >
             Continue
           </button>

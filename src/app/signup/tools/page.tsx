@@ -8,6 +8,7 @@ import React, {
   type PointerEvent,
 } from "react";
 import { useRouter } from "next/navigation";
+import { signOut } from "firebase/auth";
 import {
   doc,
   serverTimestamp,
@@ -459,89 +460,67 @@ function PageShell({
 }) {
   const router = useRouter();
 
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  const currentEmail =
+    auth.currentUser?.email || "";
+
   return (
-    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#303136]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
       {step !== null ? (
         <div className="absolute inset-x-0 top-0 z-50">
           <ProgressLine step={step} />
         </div>
       ) : null}
 
-   
-      <div className="flex min-h-screen bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
-
-          <div className="signup-scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
-            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col items-center justify-center py-8">
-              {children}
-            </div>
-          </div>
-
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-              <button
-                type="button"
-                onClick={() =>
-                  router.push("/login")
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
-
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#9A9BA0]">
+        <div className="flex flex-1 items-center justify-start">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={18}
+              height={18}
+              className="block h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </span>
         </div>
 
+        <div className="flex flex-1 items-center justify-center" />
+
+        <div className="flex flex-1 items-center justify-end gap-3 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {currentEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
+        </div>
       </div>
 
-      <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-
-        .signup-scroll-area {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
-        }
-
-        .signup-scroll-area::-webkit-scrollbar {
-          display: none !important;
-          width: 0 !important;
-          height: 0 !important;
-        }
-      `}</style>
+      <div className="flex min-h-screen items-center justify-center overflow-auto px-6 py-20">
+        {children}
+      </div>
     </div>
   );
 }
@@ -857,25 +836,18 @@ export default function ToolsPage() {
 
   return (
     <PageShell step={6}>
-      <div className="w-full">
-        <BackButton
-          onClick={() =>
-            router.push(
-              "/signup/offering",
-            )
-          }
-        />
-
-        <div className="mb-10">
-          <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
+      <div className="w-full max-w-[440px]">
+        <div className="mb-7">
+          <h1 className="text-[21px] font-[500] leading-[1.25] tracking-[-0.025em] text-[#242529]">
             What tools are you already using?
           </h1>
-          <p className="mt-4 text-sm text-[#69707d]">
-            Select all that apply. We'll show you how Bantico fits into your stack.
+
+          <p className="mt-2 text-[14px] leading-5 text-[#777980]">
+            Select all that apply. We&apos;ll show you how Bantico fits into your stack.
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-x-2 gap-y-3">
+        <div className="flex flex-wrap gap-2">
           {TOOL_OPTIONS.map(
             (tool) => {
               const selected =
@@ -890,21 +862,23 @@ export default function ToolsPage() {
                   onClick={() =>
                     toggle(tool.label)
                   }
-                  className={`flex h-9 items-center gap-2 rounded-md border px-3 text-sm font-medium ${
+                  className={`flex h-[40px] items-center gap-2 rounded-[7px] border px-[12px] text-[14px] font-[450] outline-none transition ${
                     selected
-                      ? "border-[#7A74FF] bg-white"
-                      : "border-[#DFE3EA] bg-white"
+                      ? "border-[#AEB0B5] bg-white text-[#242529] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                      : "border-[#D8D9DC] bg-transparent text-[#55565C] hover:border-[#BFC0C5] hover:bg-black/[0.015]"
                   }`}
                 >
                   {tool.icon ? (
                     <img
                       src={tool.icon}
                       alt=""
-                      className="h-4 w-4 shrink-0 rounded-sm object-contain"
+                      className="h-[17px] w-[17px] shrink-0 rounded-[3px] object-contain"
                     />
                   ) : null}
 
-                  {tool.label}
+                  <span>
+                    {tool.label}
+                  </span>
                 </button>
               );
             },
@@ -920,7 +894,7 @@ export default function ToolsPage() {
           onClick={() =>
             void saveToolsAndContinue()
           }
-          className="mt-12 inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white disabled:bg-[#C2C0F9]"
+          className="mt-7 flex h-[40px] w-full items-center justify-center rounded-[7px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] disabled:cursor-not-allowed disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:shadow-none"
         >
           Continue
         </button>

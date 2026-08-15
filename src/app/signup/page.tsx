@@ -31,155 +31,6 @@ const GET_AUTH_TOKEN_URL =
   process.env.NEXT_PUBLIC_GET_AUTH_TOKEN_URL ||
   "https://getauthtoken-d75swaux4a-ey.a.run.app";
 
-const SHOWCASES = [
-  {
-    title:
-      "Find businesses that need your services",
-    description:
-      "Search by location and industry. Bantico finds companies with outdated websites, poor SEO, and clear opportunities to improve.",
-  },
-  {
-    title:
-      "See exactly why they are a good prospect",
-    description:
-      "Each opportunity includes website and SEO evidence you can use to explain the problem and show how your service can help.",
-  },
-  {
-    title:
-      "Turn opportunities into new clients",
-    description:
-      "Bantico personalizes and sends the outreach for you, then notifies you when a business wants to learn more.",
-  },
-];
-
-function BanticoWordmark() {
-  return (
-    <button
-      type="button"
-      aria-label="Bantico home"
-      className="inline-flex items-center gap-2.5"
-    >
-      <img
-        src="/Bantico_logo.svg"
-        alt=""
-        className="h-7 w-7 object-contain"
-        draggable={false}
-      />
-
-    </button>
-  );
-}
-
-function ShowcasePanel() {
-  const [active, setActive] =
-    useState(0);
-
-  const [paused, setPaused] =
-    useState(false);
-
-  useEffect(() => {
-    window.sessionStorage.removeItem("bantico_signup_progress");
-    if (paused) return;
-
-    const interval =
-      window.setInterval(() => {
-        setActive(
-          (current) =>
-            (current + 1) %
-            SHOWCASES.length,
-        );
-      }, 7000);
-
-    return () =>
-      window.clearInterval(
-        interval,
-      );
-  }, [paused]);
-
-  return (
-    <aside className="hidden h-screen shrink-0 items-center justify-end p-8 lg:flex">
-      <div
-        className="relative h-full w-[450px] overflow-hidden rounded-xl bg-black"
-        onMouseEnter={() =>
-          setPaused(true)
-        }
-        onMouseLeave={() =>
-          setPaused(false)
-        }
-      >
-        <video
-          className="absolute inset-0 h-full w-full object-cover"
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="auto"
-          aria-hidden="true"
-        >
-          <source
-            src="/vecteezy_abstract-ethereal-liquid-fluid-gradient-soft-waves_80847932 (1).mp4"
-            type="video/mp4"
-          />
-        </video>
-
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/15 to-transparent" />
-
-        <div className="absolute inset-x-0 top-8 z-10 flex justify-center">
-          <span className="text-[7px] font-semibold tracking-[0.42em] text-white/85">
-            CLIENT ACQUISITION
-          </span>
-        </div>
-
-        <div className="absolute bottom-12 left-8 right-8 z-10 text-white">
-          <div
-            key={
-              SHOWCASES[active]
-                .title
-            }
-            className="animate-[signupSlideText_500ms_ease-out]"
-          >
-            <h2 className="text-[18px] font-semibold leading-6 tracking-[-0.015em]">
-              {
-                SHOWCASES[active]
-                  .title
-              }
-            </h2>
-
-            <p className="mt-2 max-w-[350px] text-[13px] leading-[1.45] text-white/80">
-              {
-                SHOWCASES[active]
-                  .description
-              }
-            </p>
-          </div>
-        </div>
-
-        <div className="absolute bottom-4 left-0 right-0 z-10 flex justify-center gap-2">
-          {SHOWCASES.map(
-            (item, index) => (
-              <button
-                key={item.title}
-                type="button"
-                aria-label={`Show slide ${
-                  index + 1
-                }`}
-                onClick={() =>
-                  setActive(index)
-                }
-                className={`h-2 rounded-full transition-all duration-300 ${
-                  index === active
-                    ? "w-9 bg-white"
-                    : "w-3 bg-neutral-400 hover:bg-neutral-300"
-                }`}
-              />
-            ),
-          )}
-        </div>
-      </div>
-    </aside>
-  );
-}
-
 function GoogleIcon() {
   return (
     <svg
@@ -982,320 +833,272 @@ export default function SignUpPage() {
   }
 
   return (
-    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
-      <div className="flex h-screen overflow-hidden bg-white">
-        <div className="flex min-w-0 flex-grow flex-col overflow-hidden">
-          <div className="shrink-0 bg-white px-8 pt-8">
-            <BanticoWordmark />
+    <main
+      className="relative min-h-screen bg-[#F5F5F5] text-[#34343A]"
+      style={{
+        fontFamily:
+          '"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+      }}
+    >
+      <div className="flex min-h-screen w-full items-center justify-center px-6 py-16">
+        <div className="flex w-full max-w-[480px] flex-col items-center justify-center">
+          <button
+            type="button"
+            onClick={() => router.push("/")}
+            className="flex h-[44px] w-[44px] items-center justify-start self-start rounded-[6px] outline-none transition hover:bg-black/[0.06] focus-visible:ring-2 focus-visible:ring-[#7A74FF]/25"
+            aria-label="Go to Bantico home"
+          >
+            <img
+              src="/Bantico_logo.svg"
+              alt=""
+              width={24}
+              height={24}
+              className="h-6 w-6 object-contain"
+              draggable={false}
+            />
+          </button>
+
+          <div className="flex w-full flex-col gap-[6px] py-6">
+            <div className="text-[28px] font-[500] leading-[1.28] tracking-[-0.015em] text-[#2B2C31]">
+              Bantico
+            </div>
+
+            <div className="text-[15px] font-[425] leading-6 text-black/50">
+              {step === "email"
+                ? "Sign up to continue"
+                : "Enter the code we sent to your email"}
+            </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-hidden px-8">
-            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col items-center justify-center py-8">
-              <div className="w-full">
-                <h1 className="mb-8 text-left text-2xl font-semibold tracking-[-0.025em] text-[#414141]">
-                  {step ===
-                  "email"
-                    ? "Sign Up"
-                    : "Check your email"}
-                </h1>
-
-                {step ===
-                "email" ? (
-                  <>
-                    <form
-                      className="w-full space-y-6"
-                      onSubmit={(
-                        event,
-                      ) => {
-                        event.preventDefault();
-
-                        void requestVerificationCode();
-                      }}
-                    >
-                      <div className="w-full">
-                        <label
-                          htmlFor="email"
-                          className="mb-2 block text-left text-[13px] font-normal text-[#666a68]"
-                        >
-                          Your work email
-                        </label>
-
-                        <input
-                          id="email"
-                          type="email"
-                          required
-                          autoComplete="email"
-                          placeholder="user@company.com"
-                          value={
-                            email
-                          }
-                          disabled={
-                            busy ||
-                            googleBusy
-                          }
-                          onChange={(
-                            event,
-                          ) => {
-                            setEmail(
-                              event
-                                .target
-                                .value,
-                            );
-
-                            setError(
-                              null,
-                            );
-                          }}
-                          className="h-[38px] w-full rounded-md border border-[#d9dddb] bg-white px-3 text-[13px] text-[#414141] outline-none transition duration-200 placeholder:text-[#adb1af] hover:border-[#c2c0f9] focus:border-[#c2c0f9] focus:ring-1 focus:ring-[#7A74FF]/15 disabled:cursor-not-allowed disabled:bg-[#fafafa]"
-                        />
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={
-                          !canContinue
-                        }
-                        className="flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#6B64F5] focus:outline-none disabled:cursor-not-allowed disabled:bg-[#c2c0f9]"
-                      >
-                        {busy
-                          ? "Sending..."
-                          : "Continue"}
-                      </button>
-                    </form>
-
-                    <div className="relative my-6 h-px w-full">
-                      <div className="absolute inset-0 flex items-center">
-                        <div className="w-full border-t border-[#e4e6e5]" />
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void continueWithGoogle()
-                      }
-                      disabled={
-                        busy ||
-                        googleBusy
-                      }
-                      className="flex h-[36px] w-full items-center justify-center rounded-md border border-[#e2e4e3] bg-white px-3 text-[12px] font-medium text-[#414141] transition duration-200 hover:bg-[#fafafa] disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <span className="mr-2">
-                        <GoogleIcon />
-                      </span>
-
-                      {googleBusy
-                        ? "Connecting..."
-                        : "Continue with Google"}
-                    </button>
-                  </>
-                ) : (
-                  <div className="w-full">
-                    <p className="text-[13px] leading-5 text-[#666a68]">
-                      Enter the
-                      6-digit
-                      verification
-                      code sent to{" "}
-                      <span className="font-medium text-[#414141]">
-                        {
-                          cleanEmail
-                        }
-                      </span>
-                      .
-                    </p>
-
-                    <div className="mt-6 grid grid-cols-6 gap-2">
-                      {digits.map(
-                        (
-                          digit,
-                          index,
-                        ) => (
-                          <input
-                            key={
-                              index
-                            }
-                            ref={(
-                              element,
-                            ) => {
-                              inputRefs.current[
-                                index
-                              ] =
-                                element;
-                            }}
-                            value={
-                              digit
-                            }
-                            onChange={(
-                              event,
-                            ) =>
-                              handleDigitChange(
-                                index,
-                                event
-                                  .target
-                                  .value,
-                              )
-                            }
-                            onKeyDown={(
-                              event,
-                            ) =>
-                              handleKeyDown(
-                                index,
-                                event,
-                              )
-                            }
-                            onPaste={
-                              handlePaste
-                            }
-                            inputMode="numeric"
-                            autoComplete={
-                              index ===
-                              0
-                                ? "one-time-code"
-                                : "off"
-                            }
-                            maxLength={
-                              1
-                            }
-                            disabled={
-                              busy
-                            }
-                            aria-label={`Verification digit ${
-                              index +
-                              1
-                            }`}
-                            className="h-[44px] min-w-0 rounded-md border border-[#d9dddb] bg-white text-center text-[18px] font-semibold text-[#414141] outline-none transition hover:border-[#c2c0f9] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/15 disabled:opacity-50"
-                          />
-                        ),
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void verifyCodeAndContinue()
-                      }
-                      disabled={
-                        busy ||
-                        enteredCode
-                          .length !==
-                          6
-                      }
-                      className="mt-6 flex h-[36px] w-full items-center justify-center rounded-md bg-[#7A74FF] text-[12px] font-semibold text-white transition duration-200 hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:bg-[#c2c0f9]"
-                    >
-                      {busy
-                        ? "Verifying..."
-                        : "Continue"}
-                    </button>
-
-                    <div className="mt-5 flex items-center justify-between text-[12px]">
-                      <button
-                        type="button"
-                        onClick={
-                          changeEmail
-                        }
-                        disabled={
-                          busy
-                        }
-                        className="text-[#666a68] transition hover:text-[#414141] disabled:opacity-50"
-                      >
-                        Change email
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void resendCode()
-                        }
-                        disabled={
-                          busy
-                        }
-                        className="font-medium text-[#7A74FF] transition hover:text-[#6B64F5] disabled:opacity-50"
-                      >
-                        Resend code
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div
-                  className={`grid transition-all duration-300 ease-out ${
-                    error
-                      ? "mt-4 grid-rows-[1fr]"
-                      : "grid-rows-[0fr]"
-                  }`}
+          {step === "email" ? (
+            <>
+              <div className="flex w-full flex-col items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void continueWithGoogle()}
+                  disabled={busy || googleBusy}
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-md border-[0.5px] border-black bg-black px-[14px] text-[15px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] focus-visible:border-[#7A74FF]/50 disabled:cursor-default disabled:opacity-40"
                 >
-                  <div className="overflow-hidden">
-                    <p className="text-center text-[12px] leading-5 text-red-500">
-                      {error}
-                    </p>
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center">
+                    <GoogleIcon />
+                  </span>
+
+                  <span className="leading-6">
+                    {googleBusy
+                      ? "Connecting…"
+                      : "Continue with Google"}
+                  </span>
+                </button>
+              </div>
+
+              <div className="relative flex w-full items-center gap-[6px]">
+                <div className="grow border-t border-black/[0.12]" />
+
+                <span className="py-6 text-[13px] font-[425] text-black/35">
+                  or
+                </span>
+
+                <div className="grow border-t border-black/[0.12]" />
+              </div>
+
+              <form
+                className="grid w-full items-center justify-items-center"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void requestVerificationCode();
+                }}
+              >
+                <div className="relative h-[44px] w-full">
+                  <input
+                    id="email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    placeholder="Enter your work email…"
+                    value={email}
+                    disabled={busy || googleBusy}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      setError(null);
+                    }}
+                    aria-invalid={Boolean(error)}
+                    className="flex min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-black/[0.16] bg-transparent py-2 pr-10 pl-3 text-[15px] text-[#2D2E33] outline-none transition placeholder:text-black/35 hover:border-black/30 focus:border-[#7A74FF]/60 focus:ring-1 focus:ring-[#7A74FF]/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  />
+
+                  <button
+                    type="submit"
+                    aria-label="Continue with email"
+                    disabled={!canContinue}
+                    className="absolute right-2 top-1/2 flex h-6 min-w-6 -translate-y-1/2 items-center justify-center rounded-md border border-transparent bg-transparent px-[7px] text-[#2D2E33] outline-none transition hover:opacity-60 disabled:cursor-default disabled:opacity-30"
+                  >
+                    <svg
+                      aria-hidden="true"
+                      width="18"
+                      height="18"
+                      viewBox="0 0 64 64"
+                      className="h-[18px] w-[18px] fill-current"
+                    >
+                      <path d="M38.4276 48.4568C37.6464 49.239 36.3791 49.2398 35.5969 48.4585C34.8148 47.6773 34.814 46.41 35.5952 45.6278L47.2162 34.0209H12.01C10.9054 34.0209 10.01 33.1255 10.01 32.0209C10.01 30.9164 10.9054 30.0209 12.01 30.0209H47.1823L35.5952 18.4478C34.814 17.6657 34.8148 16.3984 35.5969 15.6171C36.3791 14.8359 37.6464 14.8367 38.4276 15.6188L53.45 30.6233C54.2312 31.403 54.2326 32.6683 53.4529 33.4495C53.452 33.4505 53.451 33.4515 53.45 33.4524L38.4276 48.4568Z" />
+                    </svg>
+                  </button>
+
+                  <div
+                    aria-live="polite"
+                    className="mt-1 min-h-4 text-left text-[12px] text-rose-600"
+                  >
+                    {error || ""}
                   </div>
                 </div>
+              </form>
+
+              <p className="mt-6 mb-0 w-full text-[13px] leading-5 text-black/45">
+                By continuing, you acknowledge that you understand and agree to
+                the{" "}
+                <a
+                  className="font-[500] text-black/60 hover:text-black"
+                  href="https://bantico.com/terms"
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  Terms &amp; Conditions
+                </a>{" "}
+                and{" "}
+                <a
+                  className="font-[500] text-black/60 hover:text-black"
+                  href="https://bantico.com/privacy"
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  Privacy Policy
+                </a>
+                .
+              </p>
+
+              <p className="mt-5 w-full text-[13px] text-black/45">
+                Already have an account?{" "}
+                <button
+                  type="button"
+                  onClick={() => router.push("/login")}
+                  className="font-[500] text-black/65 transition hover:text-black"
+                >
+                  Log in
+                </button>
+              </p>
+            </>
+          ) : (
+            <div className="w-full">
+              <p className="text-[13px] leading-5 text-black/50">
+                Enter the 6-digit code sent to{" "}
+                <span className="font-[500] text-[#2D2E33]">
+                  {cleanEmail}
+                </span>
+                .
+              </p>
+
+              <div className="mt-6 grid grid-cols-6 gap-2">
+                {digits.map((digit, index) => (
+                  <input
+                    key={index}
+                    ref={(element) => {
+                      inputRefs.current[index] = element;
+                    }}
+                    value={digit}
+                    onChange={(event) =>
+                      handleDigitChange(index, event.target.value)
+                    }
+                    onKeyDown={(event) =>
+                      handleKeyDown(index, event)
+                    }
+                    onPaste={handlePaste}
+                    inputMode="numeric"
+                    autoComplete={
+                      index === 0
+                        ? "one-time-code"
+                        : "off"
+                    }
+                    maxLength={1}
+                    disabled={busy}
+                    aria-label={`Verification digit ${index + 1}`}
+                    className="h-11 min-w-0 rounded-md border-[0.5px] border-black/[0.16] bg-transparent text-center text-[17px] font-[500] text-[#2D2E33] outline-none transition hover:border-black/30 focus:border-[#7A74FF]/60 focus:ring-1 focus:ring-[#7A74FF]/20 disabled:opacity-50"
+                  />
+                ))}
+              </div>
+
+              <div
+                aria-live="polite"
+                className="mt-2 min-h-4 text-[12px] text-rose-600"
+              >
+                {error || ""}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void verifyCodeAndContinue()}
+                disabled={
+                  busy ||
+                  enteredCode.length !== 6
+                }
+                className="mt-4 flex h-11 w-full items-center justify-center rounded-md bg-[#2D2E33] px-[14px] text-[15px] font-[500] text-white outline-none transition hover:bg-black disabled:cursor-default disabled:opacity-35"
+              >
+                {busy
+                  ? "Verifying…"
+                  : "Continue"}
+              </button>
+
+              <div className="mt-5 flex items-center justify-between text-[12px]">
+                <button
+                  type="button"
+                  onClick={changeEmail}
+                  disabled={busy}
+                  className="font-[500] text-black/45 transition hover:text-black/70 disabled:opacity-40"
+                >
+                  Change email
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void resendCode()
+                  }
+                  disabled={busy}
+                  className="font-[500] text-black/55 transition hover:text-black disabled:opacity-40"
+                >
+                  Resend code
+                </button>
               </div>
             </div>
-          </div>
-
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-
-              <button
-                type="button"
-                onClick={() =>
-                  router.push(
-                    "/login",
-                  )
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
-
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
+          )}
         </div>
-
-        <ShowcasePanel />
       </div>
 
-      <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(
-              8px
-            );
-          }
+      <footer className="fixed inset-x-0 bottom-0 flex w-full justify-center gap-8 px-0 py-5 text-[12px]">
+        <a
+          className="text-black/45 transition hover:text-black/65"
+          href="https://bantico.com/terms"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          Terms
+        </a>
 
-          to {
-            opacity: 1;
-            transform: translateY(
-              0
-            );
-          }
-        }
-      `}</style>
-    </div>
+        <a
+          className="text-black/45 transition hover:text-black/65"
+          href="https://bantico.com/privacy"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          Privacy
+        </a>
+
+        <a
+          className="text-black/45 transition hover:text-black/65"
+          href="https://bantico.com"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          Support
+        </a>
+      </footer>
+    </main>
   );
 }

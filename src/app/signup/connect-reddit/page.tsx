@@ -10,6 +10,7 @@ import React, {
 import { useRouter } from "next/navigation";
 import {
   onAuthStateChanged,
+  signOut,
 } from "firebase/auth";
 import {
   httpsCallable,
@@ -477,90 +478,67 @@ function PageShell({
 }) {
   const router = useRouter();
 
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  const currentEmail =
+    auth.currentUser?.email || "";
+
   return (
-    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#303136]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
       {step !== null ? (
         <div className="absolute inset-x-0 top-0 z-50">
           <ProgressLine step={step} />
         </div>
       ) : null}
 
-    
-      <div className="flex min-h-screen bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
-
-          
-          <div className="signup-scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
-            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col items-center justify-center py-8">
-              {children}
-            </div>
-          </div>
-
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-              <button
-                type="button"
-                onClick={() =>
-                  router.push("/login")
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
-
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#9A9BA0]">
+        <div className="flex flex-1 items-center justify-start">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={18}
+              height={18}
+              className="block h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </span>
         </div>
 
+        <div className="flex flex-1 items-center justify-center" />
+
+        <div className="flex flex-1 items-center justify-end gap-3 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {currentEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
+        </div>
       </div>
 
-      <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-
-        .signup-scroll-area {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
-        }
-
-        .signup-scroll-area::-webkit-scrollbar {
-          display: none !important;
-          width: 0 !important;
-          height: 0 !important;
-        }
-      `}</style>
+      <div className="flex min-h-screen items-center justify-center overflow-auto px-6 py-20">
+        {children}
+      </div>
     </div>
   );
 }
@@ -573,6 +551,22 @@ function RedditIcon() {
     </div>
   );
 }
+
+function DemoWorkspaceIcon() {
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-[10px] border border-black/[0.08] bg-white">
+      <img
+        src="/Bantico_logo.svg"
+        alt=""
+        width={22}
+        height={22}
+        className="h-[22px] w-[22px] object-contain"
+        draggable={false}
+      />
+    </div>
+  );
+}
+
 
 function CheckIcon() {
   return (
@@ -1031,7 +1025,7 @@ export default function ConnectRedditPage() {
 
       if (!authUrl) {
         throw new Error(
-          "Zernio did not return a Reddit authorization URL.",
+          "Reddit did not return an authorization URL. Please try again.",
         );
       }
 
@@ -1151,6 +1145,123 @@ export default function ConnectRedditPage() {
     }
   }
 
+  function handleChooseReddit() {
+    const {
+      organisationId,
+      workspaceId,
+    } =
+      getWorkspaceIds();
+
+    try {
+      window.sessionStorage.setItem(
+        "bantico.onboarding.startPath",
+        "reddit",
+      );
+      window.sessionStorage.removeItem(
+        "bantico.demoMode",
+      );
+    } catch {
+      // Storage is convenience only.
+    }
+
+    trackMixpanel(
+      "Onboarding Path Selected",
+      {
+        path:
+          "connect_reddit",
+        step:
+          "connect_reddit",
+        stepNumber:
+          7,
+        organisationId,
+        workspaceId,
+        redditAlreadyConnected:
+          verifiedRedditConnected,
+      },
+    );
+
+    router.push(
+      "/signup/paywall",
+    );
+  }
+
+  function handleChooseDemoWorkspace() {
+    const {
+      organisationId,
+      workspaceId,
+    } =
+      getWorkspaceIds();
+
+    /*
+     * Demo mode never marks Reddit as connected and never calls
+     * the paid Reddit connection provider. The workspace itself
+     * can use hardcoded demo data when ?demo=1 / demoMode is set.
+     */
+    setVerifiedRedditConnected(
+      false,
+    );
+
+    writeVerifiedConnectionToDraft(
+      false,
+    );
+
+    try {
+      window.sessionStorage.setItem(
+        "bantico.onboarding.startPath",
+        "demo",
+      );
+      window.sessionStorage.setItem(
+        "bantico.demoMode",
+        "true",
+      );
+    } catch {
+      // Storage is convenience only.
+    }
+
+    setMixpanelPeople({
+      redditConnected:
+        false,
+    });
+
+    trackMixpanel(
+      "Onboarding Path Selected",
+      {
+        path:
+          "demo_workspace",
+        step:
+          "connect_reddit",
+        stepNumber:
+          7,
+        organisationId,
+        workspaceId,
+      },
+    );
+
+    trackMixpanel(
+      "Onboarding Step Completed",
+      {
+        step:
+          "connect_reddit",
+        stepNumber:
+          7,
+        totalSteps:
+          10,
+        connected:
+          false,
+        skipped:
+          true,
+        demoWorkspace:
+          true,
+        organisationId,
+        workspaceId,
+      },
+    );
+
+    router.push(
+      "/demo-workspace/discover",
+    );
+  }
+
   function handleContinue() {
     if (
       !verifiedRedditConnected
@@ -1238,127 +1349,99 @@ export default function ConnectRedditPage() {
 
   return (
     <PageShell step={7}>
-      <div className="w-full">
-        <BackButton
-          onClick={() =>
-            router.push(
-              "/signup/tools",
-            )
-          }
-        />
-
-        <div className="mb-10">
-          <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
-            Connect Reddit
+      <div className="w-full max-w-[520px]">
+        <div className="mb-7">
+          <h1 className="text-[21px] font-[500] leading-[1.25] tracking-[-0.025em] text-[#242529]">
+            How do you want to start?
           </h1>
-          <p className="mt-4 text-sm text-[#69707d]">
-            Connect your Reddit account so Bantico can bring your conversations, replies, and opportunities into one place.
+
+          <p className="mt-2 max-w-[470px] text-[14px] leading-5 text-[#777980]">
+            Connect Reddit to use Bantico with your own conversations, or explore a demo workspace first to see how everything works.
           </p>
         </div>
 
-        <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
-          <div className="flex items-start gap-3">
-            <RedditIcon />
-            <div>
-              <div className="flex items-center gap-2">
-                <p className="text-sm font-medium text-[#181925]">
-                  Reddit
+        <div className="flex flex-col gap-3">
+          <div className="rounded-[10px] border border-[#D8D9DC] bg-transparent p-4">
+            <div className="flex items-start gap-3">
+              <RedditIcon />
+
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[15px] font-[500] text-[#292A2F]">
+                    Connect your Reddit account
+                  </h2>
+
+                  {verifiedRedditConnected ? (
+                    <span className="inline-flex items-center gap-1 rounded-[5px] bg-[#D9FCE4] px-2 py-[3px] text-[10px] font-[500] leading-none text-[#35784C]">
+                      <CheckIcon />
+                      Connected
+                    </span>
+                  ) : null}
+                </div>
+
+                <p className="mt-1 text-[13px] leading-5 text-[#777980]">
+                  Use Bantico with your real Reddit conversations, replies, relationships, and opportunities. Connecting your account requires an active plan.
                 </p>
 
-                {verifiedRedditConnected ? (
-                  <span className="inline-flex items-center gap-0.5 rounded-[3px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
-                    <CheckIcon />
-                    Connected
-                  </span>
+                {verifiedRedditConnected &&
+                redditUsername ? (
+                  <p className="mt-1.5 text-[12px] text-[#8A8B90]">
+                    Connected as u/{redditUsername}
+                  </p>
+                ) : null}
+
+                {connectionError ? (
+                  <p className="mt-2 text-[12px] text-red-600">
+                    {connectionError}
+                  </p>
                 ) : null}
               </div>
-
-              <p className="mt-1 text-sm text-[#69707d]">
-                {checking
-                  ? "Checking your Reddit connection..."
-                  : verifiedRedditConnected
-                    ? redditUsername
-                      ? `Connected as u/${redditUsername}. Reddit is ready for Bantico.`
-                      : "Connected. Reddit is ready for Bantico."
-                    : "Connect Reddit to bring your conversations, replies, and opportunities into Bantico."}
-              </p>
-
-              {connectionError ? (
-                <p className="mt-2 text-[12px] text-red-600">
-                  {connectionError}
-                </p>
-              ) : null}
             </div>
+
+            <button
+              type="button"
+              disabled={checking}
+              onClick={
+                handleChooseReddit
+              }
+              className="mt-4 flex h-[40px] w-full items-center justify-center rounded-[7px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] disabled:cursor-wait disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:shadow-none"
+            >
+              {checking
+                ? "Checking Reddit..."
+                : "Connect Reddit"}
+            </button>
+          </div>
+
+          <div className="rounded-[10px] border border-[#D8D9DC] bg-transparent p-4">
+            <div className="flex items-start gap-3">
+              <DemoWorkspaceIcon />
+
+              <div className="min-w-0 flex-1">
+                <h2 className="text-[15px] font-[500] text-[#292A2F]">
+                  Explore a demo workspace
+                </h2>
+
+                <p className="mt-1 text-[13px] leading-5 text-[#777980]">
+                  See example opportunities, relationships, conversations, and follow-ups with ready-made demo data. No Reddit connection or payment is needed to explore.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={
+                handleChooseDemoWorkspace
+              }
+              className="mt-4 flex h-[40px] w-full items-center justify-center rounded-[7px] border border-[#D8D9DC] bg-transparent px-[14px] text-[14px] font-[500] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] hover:bg-black/[0.015]"
+            >
+              Go to demo workspace
+            </button>
           </div>
         </div>
 
-        <div className="mt-6 flex items-center gap-2">
-          {verifiedRedditConnected ? (
-            <>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={() =>
-                  void handleDisconnect()
-                }
-                className="inline-flex h-9 items-center rounded-md border border-[#DFE3EA] bg-white px-3.5 text-sm font-medium"
-              >
-                {busy
-                  ? "Disconnecting..."
-                  : "Disconnect"}
-              </button>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={
-                  handleContinue
-                }
-                className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white"
-              >
-                Continue
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={() =>
-                  void handleConnect()
-                }
-                className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white"
-              >
-                {busy
-                  ? "Connecting..."
-                  : checking
-                    ? "Checking..."
-                    : "Connect Reddit"}
-              </button>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={
-                  handleSkip
-                }
-                className="inline-flex h-9 items-center rounded-md border border-[#DFE3EA] bg-white px-3.5 text-sm font-medium"
-              >
-                Skip for now
-              </button>
-            </>
-          )}
-        </div>
+        <p className="mt-4 text-[12px] leading-5 text-[#9A9BA0]">
+          You can connect your Reddit account later from the demo workspace.
+        </p>
       </div>
     </PageShell>
   );

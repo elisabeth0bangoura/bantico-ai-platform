@@ -7,13 +7,13 @@ import React, {
 } from "react";
 import { useRouter } from "next/navigation";
 import {
-  ArrowLeft,
+  ChevronDown,
   Image as ImageIcon,
   Upload,
   X,
 } from "lucide-react";
 import Avatar from "boring-avatars";
-import { getAuth } from "firebase/auth";
+import { getAuth, signOut } from "firebase/auth";
 import {
   collection,
   doc,
@@ -120,6 +120,44 @@ const AVATAR_OPTIONS = [
   },
 ] as const;
 
+const PROFESSIONAL_ROLE_OPTIONS = [
+  {
+    value: "FOUNDER_STARTUP_LEADER",
+    label: "Founder",
+  },
+  {
+    value: "SALES_ONLY",
+    label: "Sales & Growth",
+  },
+  {
+    value: "MARKETING_BRAND",
+    label: "Marketing & Brand",
+  },
+  {
+    value: "PARTNERSHIPS_BIZDEV",
+    label: "Partnerships & BizDev",
+  },
+  {
+    value: "PRODUCT_ENGINEERING",
+    label: "Product & Engineering",
+  },
+  {
+    value: "CUSTOMER_SUCCESS",
+    label: "Customer Success",
+  },
+  {
+    value: "OPERATIONS",
+    label: "Operations",
+  },
+  {
+    value: "OTHER",
+    label: "Other",
+  },
+] as const;
+
+type ProfessionalRole =
+  (typeof PROFESSIONAL_ROLE_OPTIONS)[number]["value"];
+
 type AvatarOptionId =
   (typeof AVATAR_OPTIONS)[number]["id"];
 
@@ -130,27 +168,12 @@ type OwnerDraft = {
   fullName?: string;
   email?: string;
   role?: "owner";
+  professionalRole?: ProfessionalRole;
+  professionalRoleLabel?: string;
   profileImageDataUrl?: string;
   avatarId?: AvatarOptionId;
   avatarSeed?: string;
 };
-
-function BanticoWordmark() {
-  return (
-    <button
-      type="button"
-      aria-label="Bantico home"
-      className="inline-flex items-center gap-2.5"
-    >
-      <img
-        src="/Bantico_logo.svg"
-        alt=""
-        className="h-7 w-7 object-contain"
-        draggable={false}
-      />
-    </button>
-  );
-}
 
 function ProgressLine({
   step,
@@ -309,6 +332,24 @@ export default function OwnerProfilePage() {
   const [lastName, setLastName] =
     useState("");
 
+  const [
+    displayEmail,
+    setDisplayEmail,
+  ] = useState("");
+
+  const [
+    professionalRole,
+    setProfessionalRole,
+  ] =
+    useState<ProfessionalRole | null>(
+      null,
+    );
+
+  const [
+    roleDropdownOpen,
+    setRoleDropdownOpen,
+  ] = useState(false);
+
   const [profileImage, setProfileImage] =
     useState("");
 
@@ -360,6 +401,22 @@ export default function OwnerProfilePage() {
         {}
       ) as OwnerDraft;
 
+    setDisplayEmail(
+      getAuth(app).currentUser?.email
+        ?.trim()
+        .toLowerCase() ||
+        (
+          typeof owner.email ===
+          "string"
+            ? owner.email
+            : ""
+        ) ||
+        window.sessionStorage.getItem(
+          "bantico.signup.email",
+        ) ||
+        "",
+    );
+
     if (
       typeof owner.firstName ===
       "string"
@@ -375,6 +432,20 @@ export default function OwnerProfilePage() {
     ) {
       setLastName(
         owner.lastName,
+      );
+    }
+
+    if (
+      typeof owner.professionalRole ===
+        "string" &&
+      PROFESSIONAL_ROLE_OPTIONS.some(
+        (option) =>
+          option.value ===
+          owner.professionalRole,
+      )
+    ) {
+      setProfessionalRole(
+        owner.professionalRole as ProfessionalRole,
       );
     }
 
@@ -435,11 +506,19 @@ export default function OwnerProfilePage() {
         selectedAvatarId,
     ) || null;
 
+  const selectedProfessionalRole =
+    PROFESSIONAL_ROLE_OPTIONS.find(
+      (option) =>
+        option.value ===
+        professionalRole,
+    ) || null;
+
   const canContinue =
     firstName.trim().length >
       0 &&
     lastName.trim().length >
-      0;
+      0 &&
+    Boolean(professionalRole);
 
   async function saveOwnerAndContinue() {
     if (
@@ -593,6 +672,12 @@ export default function OwnerProfilePage() {
         email:
           verifiedEmail,
         role: "owner",
+        professionalRole:
+          professionalRole ||
+          undefined,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          undefined,
         avatarId:
           selectedAvatar?.id ||
           undefined,
@@ -667,6 +752,12 @@ export default function OwnerProfilePage() {
         isOwner: true,
         status: "active",
 
+        professionalRole:
+          professionalRole,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          "",
+
         profileType:
           profileImageUrl
             ? "uploaded_image"
@@ -724,6 +815,11 @@ export default function OwnerProfilePage() {
           `${cleanFirstName} ${cleanLastName}`,
         role:
           "owner",
+        professionalRole:
+          professionalRole,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          "",
         organisationId,
         workspaceId,
         onboardingStep:
@@ -743,6 +839,11 @@ export default function OwnerProfilePage() {
           workspaceId,
           role:
             "owner",
+          professionalRole:
+            professionalRole,
+          professionalRoleLabel:
+            selectedProfessionalRole?.label ||
+            "",
           profileType:
             profileImageUrl
               ? "uploaded_image"
@@ -920,213 +1021,271 @@ export default function OwnerProfilePage() {
     );
   }
 
+  async function handleLogout() {
+    try {
+      await signOut(
+        getAuth(app),
+      );
+    } finally {
+      router.replace(
+        "/login",
+      );
+    }
+  }
+
   return (
-    <div className="relative min-h-screen bg-white text-[#414141]">
-      <div className="sticky inset-x-0 top-0 z-50">
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#6D6F76]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
+      <div className="absolute inset-x-0 top-0 z-50">
         <ProgressLine step={1} />
       </div>
 
-      <div className="flex min-h-screen bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#A1A2A8]">
+        <div className="flex flex-1 items-center justify-start">
+          <span
+            className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden"
+            style={{
+              width: 20,
+              height: 20,
+              minWidth: 20,
+              minHeight: 20,
+              maxWidth: 20,
+              maxHeight: 20,
+            }}
+          >
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={20}
+              height={20}
+              className="block h-5 w-5 object-contain"
+              style={{
+                width: 20,
+                height: 20,
+                minWidth: 20,
+                minHeight: 20,
+                maxWidth: 20,
+                maxHeight: 20,
+              }}
+              draggable={false}
+            />
+          </span>
+        </div>
 
-          <div className="flex-1 px-8">
-            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col justify-center py-12">
+        <div className="flex flex-1 items-center justify-center" />
+
+        <div className="flex flex-1 items-center justify-end gap-2 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {displayEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
+        </div>
+      </div>
+
+      <div className="flex min-h-screen items-center justify-center overflow-auto bg-[#F5F5F5] py-8">
+        <form
+          className="flex w-full flex-col gap-4 px-9 sm:w-[480px] sm:px-0"
+          onSubmit={(
+            event,
+          ) => {
+            event.preventDefault();
+
+            void saveOwnerAndContinue();
+          }}
+        >
+          <h1 className="mb-2 text-[24px] font-[500] leading-[1.25] tracking-[-0.03em] text-[#27282D]">
+            Create your profile
+          </h1>
+
+          <div className="flex items-center gap-3 py-1">
+            <button
+              type="button"
+              onClick={() =>
+                setImageModalOpen(
+                  true,
+                )
+              }
+              className="grid h-[54px] w-[54px] shrink-0 place-items-center overflow-hidden rounded-full border border-[#D9DADD] bg-[#FAFAFA] transition hover:border-[#BEB9FF]"
+              aria-label="Choose profile image"
+            >
+              {profileImage ? (
+                <img
+                  src={
+                    profileImage
+                  }
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              ) : selectedAvatar ? (
+                <Avatar
+                  size={54}
+                  name={
+                    selectedAvatar.seed
+                  }
+                  colors={
+                    BORING_AVATAR_COLORS
+                  }
+                  variant="sunset"
+                />
+              ) : (
+                <ImageIcon className="h-[17px] w-[17px] text-[#999BA1]" />
+              )}
+            </button>
+
+            <div>
+              <div className="text-[13px] font-[500] text-[#34353A]">
+                Profile image
+              </div>
+
               <button
                 type="button"
                 onClick={() =>
-                  router.push(
-                    "/signup",
+                  setImageModalOpen(
+                    true,
                   )
                 }
-                className="mb-8 inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-[#69707D] transition hover:text-[#414141]"
+                className="mt-0.5 text-[12px] font-[500] text-[#7A74FF] transition hover:text-[#665FF0]"
               >
-                <ArrowLeft className="h-4 w-4" />
-                Back
-              </button>
-
-              <h1 className="text-[26px] font-semibold tracking-[-0.03em] text-[#414141]">
-                Tell us about you
-              </h1>
-
-              <p className="mt-2 text-[13px] leading-5 text-[#777B79]">
-                This profile will represent you as the owner of your Organisation and Workspace.
-              </p>
-
-              <div className="mt-8 flex items-center gap-4">
-                <div className="relative h-[72px] w-[72px] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setImageModalOpen(
-                        true,
-                      )
-                    }
-                    className="grid h-[72px] w-[72px] place-items-center overflow-hidden rounded-full border border-[#D9DDDB] bg-[#F7F7F8] transition hover:border-[#C4C1FF]"
-                    aria-label="Choose profile image"
-                  >
-                    {profileImage ? (
-                      <img
-                        src={
-                          profileImage
-                        }
-                        alt=""
-                        className="h-full w-full object-cover"
-                      />
-                    ) : selectedAvatar ? (
-                      <Avatar
-                        size={72}
-                        name={selectedAvatar.seed}
-                        colors={BORING_AVATAR_COLORS}
-                        variant="sunset"
-                      />
-                    ) : (
-                      <span className="grid h-full w-full place-items-center bg-white text-[#9A9E9C]">
-                        <ImageIcon className="h-5 w-5" />
-                      </span>
-                    )}
-                  </button>
-
-                </div>
-
-                <div>
-                  <div className="text-[13px] font-medium text-[#414141]">
-                    Profile image
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setImageModalOpen(
-                        true,
-                      )
-                    }
-                    className="mt-1 text-[12px] font-medium text-[#7A74FF] transition hover:text-[#6B64F5]"
-                  >
-                    Upload or choose avatar
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-8 space-y-5">
-                <div>
-                  <label
-                    htmlFor="firstName"
-                    className="mb-2 block text-[13px] font-normal text-[#666A68]"
-                  >
-                    First name
-                  </label>
-
-                  <input
-                    id="firstName"
-                    type="text"
-                    autoComplete="given-name"
-                    value={
-                      firstName
-                    }
-                    onChange={(
-                      event,
-                    ) =>
-                      setFirstName(
-                        event.target
-                          .value,
-                      )
-                    }
-                    placeholder="Alex"
-                    className="h-[38px] w-full rounded-md border border-[#D9DDDB] bg-white px-3 text-[13px] text-[#414141] outline-none transition placeholder:text-[#ADB1AF] hover:border-[#C2C0F9] focus:border-[#C2C0F9] focus:ring-1 focus:ring-[#7A74FF]/15"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="lastName"
-                    className="mb-2 block text-[13px] font-normal text-[#666A68]"
-                  >
-                    Last name
-                  </label>
-
-                  <input
-                    id="lastName"
-                    type="text"
-                    autoComplete="family-name"
-                    value={
-                      lastName
-                    }
-                    onChange={(
-                      event,
-                    ) =>
-                      setLastName(
-                        event.target
-                          .value,
-                      )
-                    }
-                    placeholder="Morgan"
-                    className="h-[38px] w-full rounded-md border border-[#D9DDDB] bg-white px-3 text-[13px] text-[#414141] outline-none transition placeholder:text-[#ADB1AF] hover:border-[#C2C0F9] focus:border-[#C2C0F9] focus:ring-1 focus:ring-[#7A74FF]/15"
-                  />
-                </div>
-
-                <div>
-                  <div className="mb-2 text-[13px] font-normal text-[#666A68]">
-                    Role
-                  </div>
-
-                  <div className="flex h-[38px] w-full items-center justify-between rounded-md  bg-[#fafafa] px-3">
-                    <span className="text-[13px] text-[#414141]">
-                      Owner
-                    </span>
-
-                    <span className="rounded-[5px] border-1 border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium text-[#2E5626]">
-                      Organisation owner
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={
-                  saveOwnerAndContinue
-                }
-                disabled={
-                  !canContinue ||
-                  isSaving
-                }
-                className="mt-8 flex h-[36px] w-full items-center justify-center rounded-md bg-[#918DEF] text-[12px] font-semibold text-white transition hover:bg-[#7A74FF] disabled:cursor-not-allowed disabled:bg-[#C9C7DA]"
-              >
-                Continue
+                Upload or choose avatar
               </button>
             </div>
           </div>
 
-          <footer className="flex w-full flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777B79] lg:flex-row">
-            <div />
+          <label className="text-[15px] font-[450] text-[#606168]">
+            Name
 
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
+            <div className="mt-2 flex flex-col gap-[10px] sm:flex-row">
+              <input
+                autoComplete="given-name"
+                name="firstName"
+                placeholder="First"
+                type="text"
+                value={
+                  firstName
+                }
+                onChange={(
+                  event,
+                ) =>
+                  setFirstName(
+                    event.target.value,
+                  )
+                }
+                className="min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] pr-2.5 text-[15px] text-[#292A2F] outline-none transition placeholder:text-[#A2A4AA] hover:border-[#AEB0B5] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              />
 
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
+              <input
+                autoComplete="family-name"
+                name="lastName"
+                placeholder="Last"
+                type="text"
+                value={
+                  lastName
+                }
+                onChange={(
+                  event,
+                ) =>
+                  setLastName(
+                    event.target.value,
+                  )
+                }
+                className="min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] pr-2.5 text-[15px] text-[#292A2F] outline-none transition placeholder:text-[#A2A4AA] hover:border-[#AEB0B5] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              />
             </div>
-          </footer>
-        </div>
+          </label>
+
+          <label className="text-[15px] font-[450] text-[#606168]">
+            What&apos;s your role?
+
+            <div className="relative mt-2">
+              <button
+                type="button"
+                role="combobox"
+                aria-expanded={roleDropdownOpen}
+                onClick={() =>
+                  setRoleDropdownOpen(
+                    (open) => !open,
+                  )
+                }
+                className="flex min-h-11 w-full items-center justify-between rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] text-left text-[15px] text-[#292A2F] outline-none transition hover:border-[#AEB0B5] hover:bg-black/[0.01] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              >
+                <span
+                  className={
+                    selectedProfessionalRole
+                      ? "text-[#292A2F]"
+                      : "text-[#A2A4AA]"
+                  }
+                >
+                  {selectedProfessionalRole?.label ||
+                    "Select your role"}
+                </span>
+
+                <ChevronDown
+                  className={`h-[18px] w-[18px] shrink-0 text-[#777980] transition-transform ${
+                    roleDropdownOpen
+                      ? "rotate-180"
+                      : ""
+                  }`}
+                />
+              </button>
+
+              {roleDropdownOpen ? (
+                <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-md border border-black/[0.08] bg-white py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)]">
+                  {PROFESSIONAL_ROLE_OPTIONS.map(
+                    (option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => {
+                          setProfessionalRole(
+                            option.value,
+                          );
+                          setRoleDropdownOpen(
+                            false,
+                          );
+                        }}
+                        className={`flex w-full items-center px-[14px] py-[9px] text-left text-[14px] transition hover:bg-[#F5F5F5] ${
+                          professionalRole ===
+                          option.value
+                            ? "bg-[#F5F5F5] font-[500] text-[#292A2F]"
+                            : "text-[#4F5056]"
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ),
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </label>
+
+          <button
+            className="mt-2 inline-flex h-11 w-full items-center justify-center rounded-md border-[0.5px] border-[#1F2024] bg-[#1F2024] px-[14px] text-[15px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-black disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:cursor-not-allowed disabled:shadow-none"
+            disabled={
+              !canContinue ||
+              isSaving
+            }
+            type="submit"
+          >
+            {isSaving
+              ? "Saving…"
+              : "Continue"}
+          </button>
+        </form>
       </div>
 
       {imageModalOpen ? (
@@ -1179,6 +1338,7 @@ export default function OwnerProfilePage() {
                   event,
                 ) => {
                   event.preventDefault();
+
                   setDragging(
                     true,
                   );
@@ -1286,6 +1446,10 @@ export default function OwnerProfilePage() {
 
                         setSelectedProfileFile(
                           null,
+                        );
+
+                        window.sessionStorage.removeItem(
+                          OWNER_IMAGE_KEY,
                         );
                       }}
                       className={`grid aspect-square place-items-center overflow-hidden rounded-lg border bg-white transition ${

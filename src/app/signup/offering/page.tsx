@@ -8,6 +8,7 @@ import React, {
   type PointerEvent,
 } from "react";
 import { useRouter } from "next/navigation";
+import { signOut } from "firebase/auth";
 import {
   doc,
   serverTimestamp,
@@ -481,87 +482,69 @@ function PageShell({
 }) {
   const router = useRouter();
 
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  const currentEmail =
+    auth.currentUser?.email || "";
+
   return (
-    <div className="relative min-h-screen bg-white text-[#414141]">
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#303136]"
+      style={{
+        fontFamily:
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      }}
+    >
       {step !== null ? (
-        <div className="sticky inset-x-0 top-0 z-50">
+        <div className="absolute inset-x-0 top-0 z-50">
           <ProgressLine step={step} />
         </div>
       ) : null}
 
-      <div className="flex min-h-[calc(100vh-3px)] bg-white">
-        <div className="flex min-w-0 flex-grow flex-col">
-          <div className="sticky top-[3px] z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
-            <BanticoWordmark />
-          </div>
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#9A9BA0]">
+        <div className="flex flex-1 items-center justify-start">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
+            <img
+              src="/Bantico_logo.svg"
+              alt="Bantico"
+              width={18}
+              height={18}
+              className="block h-[18px] w-[18px] object-contain"
+              draggable={false}
+            />
+          </span>
+        </div>
 
-          <main className="flex flex-1 px-8">
-            <div className="mx-auto flex w-full max-w-sm flex-col justify-center py-12">
-              {children}
-            </div>
-          </main>
+        <div className="flex flex-1 items-center justify-center" />
 
-          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
-            <div>
-              Already have an account?{" "}
-              <button
-                type="button"
-                onClick={() =>
-                  router.push("/login")
-                }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
-              >
-                Log In
-              </button>
-            </div>
+        <div className="flex flex-1 items-center justify-end gap-3 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {currentEmail}
+          </span>
 
-            <div className="flex items-center gap-5">
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Privacy
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Terms
-              </button>
-              <button
-                type="button"
-                className="transition hover:text-[#414141]"
-              >
-                Learn
-              </button>
-            </div>
-          </footer>
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
+          </button>
         </div>
       </div>
 
+      <div className="flex min-h-screen items-center justify-center overflow-auto px-6 py-20">
+        {children}
+      </div>
+
       <style jsx global>{`
-        @keyframes signupSlideText {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-
-        .signup-scroll-area {
-          scrollbar-width: none !important;
-          -ms-overflow-style: none !important;
-        }
-
-        .signup-scroll-area::-webkit-scrollbar {
-          display: none !important;
-          width: 0 !important;
-          height: 0 !important;
-        }
-
         .hide-textarea-scrollbar {
           scrollbar-width: none;
           -ms-overflow-style: none;
@@ -576,7 +559,6 @@ function PageShell({
     </div>
   );
 }
-
 
 
 function normalizeOfferingUrl(
@@ -1298,30 +1280,28 @@ export default function OfferingPage() {
 
   return (
     <PageShell step={5}>
-      <div className="w-full">
-        <BackButton
-          onClick={() =>
-            router.push(
-              "/signup/team-size",
-            )
-          }
-        />
-
-        <div className="mb-8">
-          <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
+      <div className="w-full max-w-[440px]">
+        <div className="mb-7">
+          <h1 className="text-[21px] font-[500] leading-[1.25] tracking-[-0.025em] text-[#242529]">
             What are you offering?
           </h1>
-          <p className="mt-4 text-sm text-[#69707d]">
+
+          <p className="mt-2 text-[14px] leading-5 text-[#777980]">
             Add your website and Bantico will analyze what you sell, who it is for, and which problems you solve.
           </p>
         </div>
 
         {!hasAnalysisResults ? (
-          <>
-            <label className="mb-2 block text-[13px] text-[#666A68]">
+          <div>
+            <label
+              htmlFor="offering-website"
+              className="mb-[7px] block text-[14px] font-[450] text-[#66676C]"
+            >
               Website
             </label>
+
             <input
+              id="offering-website"
               value={
                 o.websiteUrl
               }
@@ -1342,8 +1322,9 @@ export default function OfferingPage() {
                 })
               }
               placeholder="https://yourcompany.com"
-              className="h-[38px] w-full rounded-md border border-[#D9DDDB] bg-white px-3 text-[13px] outline-none"
+              className="h-[40px] w-full rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-[14px] text-[#2E2F33] outline-none transition placeholder:text-[#AAAAB0] hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
             />
+
             <button
               type="button"
               onClick={() =>
@@ -1352,53 +1333,54 @@ export default function OfferingPage() {
               disabled={
                 analyzing
               }
-              className="mt-5 flex h-9 w-full items-center justify-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white disabled:bg-[#C2C0F9]"
+              className="mt-5 flex h-[40px] w-full items-center justify-center rounded-[7px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] disabled:cursor-not-allowed disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:shadow-none"
             >
               {analyzing
                 ? "Analyzing website..."
                 : "Analyze website"}
             </button>
-          </>
+          </div>
         ) : (
-          <div className="flex flex-col gap-6">
-            <div>
-              <label className="mb-2 block text-[13px] text-[#666A68]">
+          <div className="flex flex-col gap-[14px]">
+            <label className="block">
+              <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
                 Offering
-              </label>
+              </span>
+
               <input
                 value={o.name}
                 onChange={(event) =>
                   setOffering({
                     name:
-                      event.target
-                        .value,
+                      event.target.value,
                   })
                 }
-                className="h-[38px] w-full rounded-md border border-[#D9DDDB] bg-white px-3 text-[13px]"
+                className="h-[40px] w-full rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-[14px] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
               />
-            </div>
+            </label>
 
-            <div>
-              <label className="mb-2 block text-[13px] text-[#666A68]">
+            <label className="block">
+              <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
                 Type
-              </label>
+              </span>
+
               <input
                 value={o.type}
                 onChange={(event) =>
                   setOffering({
                     type:
-                      event.target
-                        .value,
+                      event.target.value,
                   })
                 }
-                className="h-[38px] w-full rounded-md border border-[#D9DDDB] bg-white px-3 text-[13px]"
+                className="h-[40px] w-full rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-[14px] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
               />
-            </div>
+            </label>
 
-            <div>
-              <label className="mb-2 block text-[13px] text-[#666A68]">
+            <label className="block">
+              <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
                 What you sell
-              </label>
+              </span>
+
               <textarea
                 rows={4}
                 value={
@@ -1407,28 +1389,26 @@ export default function OfferingPage() {
                 onChange={(event) =>
                   setOffering({
                     description:
-                      event.target
-                        .value,
+                      event.target.value,
                   })
                 }
-                className="hide-textarea-scrollbar w-full resize-none overflow-y-auto rounded-md border border-[#D9DDDB] bg-white px-3 py-2.5 text-[13px] outline-none focus:border-[#D9DDDB] focus:outline-none focus:ring-0"
+                className="hide-textarea-scrollbar w-full resize-none overflow-y-auto rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 py-2.5 text-[14px] leading-5 text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5] focus:outline-none focus:ring-0"
               />
-            </div>
+            </label>
 
-            {o.targetCustomers
-              .length > 0 ? (
+            {o.targetCustomers.length >
+            0 ? (
               <div>
-                <p className="mb-2 text-[13px] text-[#666A68]">
+                <p className="mb-[7px] text-[14px] font-[450] text-[#66676C]">
                   Best for
                 </p>
+
                 <div className="flex flex-wrap gap-2">
                   {o.targetCustomers.map(
                     (item) => (
                       <span
-                        key={
-                          item
-                        }
-                        className="rounded-md border border-[#DFE3EA] bg-white px-2.5 py-1.5 text-[12px]"
+                        key={item}
+                        className="rounded-[7px] border border-[#D8D9DC] bg-transparent px-2.5 py-1.5 text-[12px] text-[#55565C]"
                       >
                         {item}
                       </span>
@@ -1438,22 +1418,21 @@ export default function OfferingPage() {
               </div>
             ) : null}
 
-            {o.problemsSolved
-              .length > 0 ? (
+            {o.problemsSolved.length >
+            0 ? (
               <div>
-                <p className="mb-2 text-[13px] text-[#666A68]">
+                <p className="mb-[7px] text-[14px] font-[450] text-[#66676C]">
                   Problems you solve
                 </p>
-                <div className="flex flex-col gap-1.5">
+
+                <div className="flex flex-col gap-2">
                   {o.problemsSolved.map(
                     (item) => (
                       <div
-                        key={
-                          item
-                        }
-                        className="flex gap-2 text-[12px] text-[#4E545F]"
+                        key={item}
+                        className="flex gap-2.5 text-[13px] leading-5 text-[#55565C]"
                       >
-                        <span className="mt-[7px] h-1 w-1 rounded-full bg-[#7A74FF]" />
+                        <span className="mt-[8px] h-1 w-1 shrink-0 rounded-full bg-[#929398]" />
                         <span>
                           {item}
                         </span>
@@ -1469,7 +1448,7 @@ export default function OfferingPage() {
               onClick={() =>
                 void saveOfferingAndContinue()
               }
-              className="inline-flex h-9 w-fit items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white"
+              className="mt-1 flex h-[40px] w-full items-center justify-center rounded-[7px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F]"
             >
               Continue
             </button>
@@ -1477,7 +1456,7 @@ export default function OfferingPage() {
         )}
 
         {err ? (
-          <p className="mt-4 text-sm text-rose-600">
+          <p className="mt-4 text-[13px] leading-5 text-rose-600">
             {err}
           </p>
         ) : null}

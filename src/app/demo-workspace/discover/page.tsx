@@ -1,7 +1,7 @@
 "use client";
 
 import type { ComponentType, FormEvent } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowRight,
@@ -1376,7 +1376,7 @@ function AttentionMiniCard({
   );
 }
 
-export default function DemoDiscoverPage() {
+function DemoDiscoverPageContent() {
   const searchParams = useSearchParams();
   const demoSearchKey = searchParams.get("demoSearch")?.trim() || "";
 
@@ -1712,5 +1712,17 @@ export default function DemoDiscoverPage() {
         )}
       </div>
     </div>
+  );
+}
+
+export default function DemoDiscoverPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-full w-full bg-[#FAFAFA]" />
+      }
+    >
+      <DemoDiscoverPageContent />
+    </Suspense>
   );
 }

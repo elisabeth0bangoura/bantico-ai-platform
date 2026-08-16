@@ -210,6 +210,98 @@ function parseInviteNext(
   }
 }
 
+
+async function acceptTeamInviteForUser(
+  user: User,
+  invite: InviteData,
+) {
+  const idToken =
+    await user.getIdToken(true);
+
+  const response =
+    await fetch(
+      ACCEPT_TEAM_INVITE_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type":
+            "application/json",
+          Authorization:
+            `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          organisationId:
+            invite.organisationId,
+          workspaceId:
+            invite.workspaceId,
+          businessId:
+            invite.workspaceId,
+          inviteId:
+            invite.inviteId,
+          token:
+            invite.token,
+          inviteToken:
+            invite.token,
+        }),
+      },
+    );
+
+  const result =
+    await response
+      .json()
+      .catch(
+        () => null,
+      );
+
+  if (!response.ok) {
+    throw new Error(
+      result?.error ||
+        result?.message ||
+        "Could not accept this workspace invitation.",
+    );
+  }
+
+  return result;
+}
+
+function persistInviteWorkspaceContext(
+  invite: InviteData,
+) {
+  try {
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      invite.organisationId,
+    );
+
+    window.localStorage.setItem(
+      "organisationId",
+      invite.organisationId,
+    );
+
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      invite.workspaceId,
+    );
+
+    window.localStorage.setItem(
+      "workspaceId",
+      invite.workspaceId,
+    );
+
+    window.sessionStorage.setItem(
+      "bantico.signup.organisationId",
+      invite.organisationId,
+    );
+
+    window.sessionStorage.setItem(
+      "bantico.signup.workspaceId",
+      invite.workspaceId,
+    );
+  } catch {
+    // Storage is convenience only.
+  }
+}
+
 function OnboardingDots() {
   const labels = [
     "Create Profile",
@@ -581,6 +673,26 @@ function TeamProfilePageContent() {
           email,
         };
 
+        /*
+         * Accept the workspace invitation immediately after the invited
+         * user has been authenticated successfully.
+         *
+         * This creates:
+         * Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{uid}
+         *
+         * and changes the TeamInvites document from "pending" to "active".
+         *
+         * The profile form below only enriches that People document.
+         */
+        await acceptTeamInviteForUser(
+          user,
+          loadedInvite,
+        );
+
+        persistInviteWorkspaceContext(
+          loadedInvite,
+        );
+
         setInvite(loadedInvite);
 
         identifyMixpanelUser(
@@ -842,59 +954,14 @@ function TeamProfilePageContent() {
       const fullName =
         `${cleanFirstName} ${cleanLastName}`;
 
-      const idToken =
-        await activeUser.getIdToken(
-          true,
-        );
-
-      const acceptResponse =
-        await fetch(
-          ACCEPT_TEAM_INVITE_URL,
-          {
-            method:
-              "POST",
-            headers: {
-              "Content-Type":
-                "application/json",
-              Authorization:
-                `Bearer ${idToken}`,
-            },
-            body:
-              JSON.stringify(
-                {
-                  organisationId:
-                    activeInvite.organisationId,
-                  workspaceId:
-                    activeInvite.workspaceId,
-                  businessId:
-                    activeInvite.workspaceId,
-                  inviteId:
-                    activeInvite.inviteId,
-                  token:
-                    activeInvite.token,
-                  inviteToken:
-                    activeInvite.token,
-                },
-              ),
-          },
-        );
-
-      const acceptResult =
-        await acceptResponse
-          .json()
-          .catch(
-            () => null,
-          );
-
-      if (
-        !acceptResponse.ok
-      ) {
-        throw new Error(
-          acceptResult?.error ||
-            acceptResult?.message ||
-            "Could not accept this workspace invitation.",
-        );
-      }
+      /*
+       * Revalidate idempotently before saving profile details.
+       * The backend accepts an already-active invite again for the same uid.
+       */
+      await acceptTeamInviteForUser(
+        activeUser,
+        activeInvite,
+      );
 
       let profileImageUrl =
         "";
@@ -1002,37 +1069,11 @@ function TeamProfilePageContent() {
         },
       );
 
+      persistInviteWorkspaceContext(
+        activeInvite,
+      );
+
       try {
-        window.localStorage.setItem(
-          "banticoOrganisationId",
-          activeInvite.organisationId,
-        );
-
-        window.localStorage.setItem(
-          "organisationId",
-          activeInvite.organisationId,
-        );
-
-        window.localStorage.setItem(
-          "bantico:selectedWorkspaceId",
-          activeInvite.workspaceId,
-        );
-
-        window.localStorage.setItem(
-          "workspaceId",
-          activeInvite.workspaceId,
-        );
-
-        window.sessionStorage.setItem(
-          "bantico.signup.organisationId",
-          activeInvite.organisationId,
-        );
-
-        window.sessionStorage.setItem(
-          "bantico.signup.workspaceId",
-          activeInvite.workspaceId,
-        );
-
         window.sessionStorage.removeItem(
           TEAM_IMAGE_KEY,
         );

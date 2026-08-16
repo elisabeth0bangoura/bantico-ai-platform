@@ -542,12 +542,22 @@ const sendTeamInviteEmail =
         clean(body.inviteId) ||
         makeInviteId(email);
 
-      const inviteToken =
+      /*
+       * Requested token is used for a brand-new invite. If this email already
+       * has a pending invite document, we preserve its existing token below so
+       * previously delivered invite/login links do not suddenly become stale.
+       */
+      const requestedInviteToken =
         clean(
           body.inviteToken ||
             body.token,
         ) ||
         makeInviteToken();
+
+      let inviteToken =
+        requestedInviteToken;
+
+      let inviteUrl = "";
 
       const inviterName =
         clean(sender.fullName) ||
@@ -570,15 +580,6 @@ const sendTeamInviteEmail =
         ) ||
         "Bantico";
 
-      const inviteUrl =
-        buildInviteUrl({
-          organisationId,
-          workspaceId,
-          inviteId,
-          inviteToken,
-          inviteeEmail: email,
-        });
-
       const inviteRef =
         workspaceRef
           .collection(
@@ -589,6 +590,52 @@ const sendTeamInviteEmail =
       try {
         const previous =
           await inviteRef.get();
+
+        if (previous.exists) {
+          const previousData =
+            previous.data() || {};
+
+          const previousStatus =
+            clean(
+              previousData.status ||
+                "pending",
+            ).toLowerCase();
+
+          const previousToken =
+            clean(
+              previousData.inviteToken ||
+                previousData.token,
+            );
+
+          /*
+           * Resending/recreating the same still-pending invitation should NOT
+           * rotate the token. Otherwise an invite email can become invalid
+           * while the invitee is already completing the login flow.
+           */
+          if (
+            previousToken &&
+            [
+              "pending",
+              "active",
+              "accepted",
+            ].includes(
+              previousStatus,
+            )
+          ) {
+            inviteToken =
+              previousToken;
+          }
+        }
+
+        inviteUrl =
+          buildInviteUrl({
+            organisationId,
+            workspaceId,
+            inviteId,
+            inviteToken,
+            inviteeEmail:
+              email,
+          });
 
         const payload = {
           id: inviteId,

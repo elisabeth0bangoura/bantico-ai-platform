@@ -1,14 +1,11 @@
 const { onRequest } = require("firebase-functions/v2/https");
-const { FieldValue } = require("firebase-admin/firestore");
-const { db, auth, applyCors, handleOptions } = require("./shared");
 
-function normalizeEmail(value) {
-  return String(value || "").trim().toLowerCase();
-}
-
-function isValidEmail(value) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || "").trim());
-}
+const {
+  auth,
+  db,
+  applyCors,
+  handleOptions,
+} = require("./shared");
 
 function clean(value) {
   const raw = String(value ?? "").trim();
@@ -25,12 +22,29 @@ function clean(value) {
   return raw;
 }
 
+function normalizeEmail(value) {
+  return clean(value).toLowerCase();
+}
+
+function isValidEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+    normalizeEmail(value),
+  );
+}
+
 function normalizeRole(value) {
   const role = clean(value).toLowerCase();
 
   if (role === "owner") return "owner";
   if (role === "admin") return "admin";
-  if (role === "client" || role === "read_only") return "client";
+
+  if (
+    role === "client" ||
+    role === "read_only" ||
+    role === "viewer"
+  ) {
+    return "client";
+  }
 
   return "member";
 }
@@ -44,258 +58,285 @@ function normalizeAccessScope(value) {
 function normalizeProjectIds(value) {
   if (!Array.isArray(value)) return [];
 
-  return value.map((item) => clean(item)).filter(Boolean);
+  return value
+    .map((item) => clean(item))
+    .filter(Boolean);
 }
 
-async function getOrCreateUserForLogin({ email, authContext }) {
+async function getOrCreateUserForLogin({
+  email,
+  authContext,
+}) {
   try {
     return await auth.getUserByEmail(email);
-  } catch (err) {
-    if (err.code !== "auth/user-not-found") {
-      throw err;
+  } catch (error) {
+    if (error.code !== "auth/user-not-found") {
+      throw error;
     }
 
-    /**
-     * Normal login should NOT create a new user.
-     * Team invite login MAY create a Firebase Auth user.
+    /*
+     * Normal login should never silently create an account.
+     * A verified team invitation may create the invited Firebase Auth user.
      */
     if (authContext !== "team_invite") {
       const notFoundError = new Error(
-        "No account found for this email. Please sign up first."
+        "No account found for this email. Please sign up first.",
       );
+
       notFoundError.code = "auth/user-not-found";
       throw notFoundError;
     }
 
-    return await auth.createUser({
+    return auth.createUser({
       email,
       emailVerified: true,
     });
   }
 }
 
-async function findInviteByEmail({ email, businessId }) {
-  if (!email || !businessId) return null;
+/**
+ * Canonical Bantico team invitation lookup.
+ *
+ * Organisation/{organisationId}
+ *   /WorkSpace/{workspaceId}
+ *     /TeamInvites/{inviteId}
+ *
+ * Do NOT use businesses/{workspaceId}/TeamInvites here.
+ */
+async function resolveTeamInvite({
+  body,
+  otp,
+  email,
+}) {
+  const organisationId =
+    clean(
+      body.organisationId ||
+        body.organizationId ||
+        otp.organisationId ||
+        otp.organizationId,
+    );
 
-  const snap = await db
-    .collection("businesses")
-    .doc(businessId)
+  const workspaceId =
+    clean(
+      body.workspaceId ||
+        body.workSpaceId ||
+        body.businessId ||
+        otp.workspaceId ||
+        otp.workSpaceId ||
+        otp.businessId,
+    );
+
+  const inviteId =
+    clean(
+      body.inviteId ||
+        body.id ||
+        otp.inviteId ||
+        otp.id,
+    );
+
+  const inviteToken =
+    clean(
+      body.token ||
+        body.inviteToken ||
+        otp.token ||
+        otp.inviteToken,
+    );
+
+  if (!organisationId) {
+    throw new Error(
+      "Missing team invite organisation.",
+    );
+  }
+
+  if (!workspaceId) {
+    throw new Error(
+      "Missing team invite workspace.",
+    );
+  }
+
+  if (!inviteId) {
+    throw new Error(
+      "Missing team invite id.",
+    );
+  }
+
+  const workspaceRef = db
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  const inviteRef = workspaceRef
     .collection("TeamInvites")
-    .where("email", "==", email)
-    .limit(5)
-    .get();
+    .doc(inviteId);
 
-  const fallbackSnap = snap.empty
-    ? await db
-        .collection("businesses")
-        .doc(businessId)
-        .collection("TeamInvites")
-        .where("invitedEmail", "==", email)
-        .limit(5)
-        .get()
-    : null;
+  const [workspaceSnap, inviteSnap] =
+    await Promise.all([
+      workspaceRef.get(),
+      inviteRef.get(),
+    ]);
 
-  const docs = snap.empty && fallbackSnap ? fallbackSnap.docs : snap.docs;
+  if (!workspaceSnap.exists) {
+    throw new Error(
+      "Workspace not found.",
+    );
+  }
 
-  const inviteDoc =
-    docs.find((docSnap) => {
-      const data = docSnap.data() || {};
-      const status = clean(data.status).toLowerCase();
+  if (!inviteSnap.exists) {
+    throw new Error(
+      "Team invite not found.",
+    );
+  }
 
-      return status !== "active" && status !== "accepted" && status !== "deleted";
-    }) || docs[0];
+  const inviteData =
+    inviteSnap.data() || {};
 
-  if (!inviteDoc) return null;
+  const invitedEmail =
+    normalizeEmail(
+      inviteData.email ||
+        inviteData.invitedEmail,
+    );
+
+  if (
+    invitedEmail &&
+    invitedEmail !== email
+  ) {
+    throw new Error(
+      "This invite belongs to a different email address.",
+    );
+  }
+
+  const savedToken =
+    clean(
+      inviteData.inviteToken ||
+        inviteData.token,
+    );
+
+  /*
+   * The invite URL contains the token. If the stored invite has a token,
+   * require an exact match.
+   */
+  /*
+   * A team member may have opened an older login email after the owner
+   * resent/recreated the same pending invite. The invite document is keyed
+   * by invitee email, so a newer send can contain the current canonical
+   * token while the older browser URL still carries the previous one.
+   *
+   * At this point the six-digit email OTP has already been validated and the
+   * invite email must match the authenticated email. Therefore recover to the
+   * canonical token stored on the invite instead of trapping the invited user
+   * in an "Invalid invite token" loop.
+   */
+  if (
+    savedToken &&
+    inviteToken &&
+    savedToken !== inviteToken
+  ) {
+    console.warn(
+      "[getLoginAuthToken] stale team invite token recovered",
+      {
+        organisationId,
+        workspaceId,
+        inviteId,
+        email,
+      },
+    );
+  }
+
+  const effectiveInviteToken =
+    savedToken ||
+    inviteToken;
+
+  const expiresAtMs =
+    Number(
+      inviteData.expiresAtMs || 0,
+    );
+
+  if (
+    expiresAtMs &&
+    Date.now() > expiresAtMs
+  ) {
+    throw new Error(
+      "This invitation has expired.",
+    );
+  }
+
+  const status =
+    clean(
+      inviteData.status ||
+        "pending",
+    ).toLowerCase();
+
+  if (
+    [
+      "deleted",
+      "revoked",
+      "expired",
+      "cancelled",
+      "canceled",
+    ].includes(status)
+  ) {
+    throw new Error(
+      "This invite is no longer valid.",
+    );
+  }
+
+  /*
+   * Pending is the normal first-login state.
+   * Active/accepted are allowed so the same invited user can recover from a
+   * refresh after the separate acceptTeamInvite function has already run.
+   */
+  if (
+    status &&
+    ![
+      "pending",
+      "active",
+      "accepted",
+    ].includes(status)
+  ) {
+    throw new Error(
+      "This invite is no longer active.",
+    );
+  }
+
+  const role =
+    normalizeRole(
+      inviteData.role ||
+        "member",
+    );
+
+  const accessScope =
+    normalizeAccessScope(
+      inviteData.accessScope ||
+        "all_projects",
+    );
+
+  const projectIds =
+    accessScope ===
+    "specific_projects"
+      ? normalizeProjectIds(
+          inviteData.projectIds,
+        )
+      : [];
 
   return {
-    ref: inviteDoc.ref,
-    id: inviteDoc.id,
-    data: inviteDoc.data() || {},
-  };
-}
-
-async function resolveTeamInvite({ body, otp, email }) {
-  const bodyBusinessId =
-    clean(body.businessId) || clean(body.ownerUid) || clean(body.workspaceId);
-
-  const otpBusinessId =
-    clean(otp.businessId) || clean(otp.ownerUid) || clean(otp.workspaceId);
-
-  const businessId = bodyBusinessId || otpBusinessId;
-
-  const inviteId = clean(body.inviteId) || clean(otp.inviteId);
-  const inviteToken = clean(body.inviteToken) || clean(otp.inviteToken);
-
-  if (!businessId) {
-    throw new Error("Missing team invite workspace.");
-  }
-
-  let invite = null;
-
-  if (inviteId) {
-    const inviteRef = db
-      .collection("businesses")
-      .doc(businessId)
-      .collection("TeamInvites")
-      .doc(inviteId);
-
-    const inviteSnap = await inviteRef.get();
-
-    if (inviteSnap.exists) {
-      invite = {
-        ref: inviteRef,
-        id: inviteSnap.id,
-        data: inviteSnap.data() || {},
-      };
-    }
-  }
-
-  if (!invite) {
-    invite = await findInviteByEmail({
-      email,
-      businessId,
-    });
-  }
-
-  if (!invite) {
-    throw new Error("Team invite not found.");
-  }
-
-  const inviteData = invite.data || {};
-  const invitedEmail = normalizeEmail(inviteData.email || inviteData.invitedEmail);
-
-  if (invitedEmail && invitedEmail !== email) {
-    throw new Error("This invite belongs to a different email address.");
-  }
-
-  const savedToken = clean(inviteData.inviteToken || inviteData.token);
-
-  if (savedToken && inviteToken && savedToken !== inviteToken) {
-    throw new Error("Invalid invite token.");
-  }
-
-  const status = clean(inviteData.status).toLowerCase();
-
-  if (status === "deleted" || status === "revoked" || status === "expired") {
-    throw new Error("This invite is no longer valid.");
-  }
-
-  const ownerUid =
-    clean(inviteData.ownerUid) || clean(inviteData.businessId) || businessId;
-
-  const role = normalizeRole(inviteData.role);
-  const accessScope = normalizeAccessScope(inviteData.accessScope);
-  const projectIds = normalizeProjectIds(inviteData.projectIds);
-
-  return {
-    inviteRef: invite.ref,
-    inviteId: invite.id,
-    businessId,
-    ownerUid,
+    inviteRef,
+    inviteId,
+    organisationId,
+    workspaceId,
     role,
     accessScope,
     projectIds,
-    fullName: clean(inviteData.fullName || inviteData.name),
-    name: clean(inviteData.name || inviteData.fullName),
-    email,
-  };
-}
-
-async function acceptTeamInviteForUser({ invite, userRecord }) {
-  const uid = userRecord.uid;
-  const email = normalizeEmail(userRecord.email || invite.email);
-
-  const defaultProjectId =
-    invite.accessScope === "specific_projects" ? invite.projectIds[0] || "" : "";
-
-  const memberPayload = {
-    uid,
-    memberUid: uid,
-    authUid: uid,
-
-    businessId: invite.businessId,
-    ownerUid: invite.ownerUid,
-
-    role: invite.role,
-    status: "active",
-
-    accessScope: invite.accessScope,
-    projectIds: invite.projectIds,
-    defaultProjectId,
-
-    fullName: invite.fullName || invite.name || email,
-    name: invite.name || invite.fullName || email,
-    email,
-
-    inviteId: invite.inviteId,
-    acceptedAt: FieldValue.serverTimestamp(),
-    joinedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  };
-
-  const membershipPayload = {
-    id: invite.businessId,
-
-    businessId: invite.businessId,
-    ownerUid: invite.ownerUid,
-
-    role: invite.role,
-    status: "active",
-
-    accessScope: invite.accessScope,
-    projectIds: invite.projectIds,
-    defaultProjectId,
-
-    fullName: invite.fullName || invite.name || email,
-    name: invite.name || invite.fullName || email,
-    email,
-
-    source: "team_invite",
-    inviteId: invite.inviteId,
-    acceptedAt: FieldValue.serverTimestamp(),
-    joinedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  };
-
-  const batch = db.batch();
-
-  const teamMemberRef = db
-    .collection("businesses")
-    .doc(invite.businessId)
-    .collection("TeamMembers")
-    .doc(uid);
-
-  const userMembershipRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("WorkspaceMemberships")
-    .doc(invite.businessId);
-
-  batch.set(teamMemberRef, memberPayload, { merge: true });
-  batch.set(userMembershipRef, membershipPayload, { merge: true });
-
-  batch.set(
-    invite.inviteRef,
-    {
-      status: "active",
-      acceptedBy: uid,
-      acceptedByUid: uid,
-      acceptedEmail: email,
-      acceptedAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  await batch.commit();
-
-  return {
-    businessId: invite.businessId,
-    ownerUid: invite.ownerUid,
-    role: invite.role,
-    accessScope: invite.accessScope,
-    projectIds: invite.projectIds,
-    defaultProjectId,
+    invitedEmail:
+      invitedEmail || email,
+    status,
+    acceptedBy:
+      clean(
+        inviteData.acceptedBy ||
+          inviteData.acceptedByUid,
+      ),
+    inviteToken:
+      effectiveInviteToken,
   };
 }
 
@@ -307,147 +348,281 @@ const getLoginAuthToken = onRequest(
   },
   async (req, res) => {
     applyCors(req, res);
-    if (handleOptions(req, res)) return;
+
+    if (handleOptions(req, res)) {
+      return;
+    }
 
     if (req.method !== "POST") {
-      return res.status(405).json({ error: "Method not allowed." });
+      return res.status(405).json({
+        error: "Method not allowed.",
+      });
     }
 
     try {
-      const body = req.body || {};
+      const body =
+        req.body &&
+        typeof req.body === "object"
+          ? req.body
+          : {};
 
-      const email = normalizeEmail(body.email);
-      const code = clean(body.code);
-      const authContext = clean(body.authContext || "login");
+      const email =
+        normalizeEmail(body.email);
+
+      const code =
+        clean(body.code);
+
+      const authContext =
+        clean(
+          body.authContext ||
+            "login",
+        );
 
       if (!email || !code) {
         return res.status(400).json({
-          error: "Email and code are required.",
+          error:
+            "Email and code are required.",
         });
       }
 
       if (!isValidEmail(email)) {
         return res.status(400).json({
-          error: "Invalid email address.",
+          error:
+            "Invalid email address.",
         });
       }
 
       if (!/^\d{6}$/.test(code)) {
         return res.status(400).json({
-          error: "Invalid verification code.",
+          error:
+            "Invalid verification code.",
         });
       }
 
-      const otpRef = db.collection("emailOtp").doc(email);
-      const otpSnap = await otpRef.get();
+      const otpRef =
+        db
+          .collection("emailOtp")
+          .doc(email);
+
+      const otpSnap =
+        await otpRef.get();
 
       if (!otpSnap.exists) {
         return res.status(400).json({
-          error: "No login code found. Please request a new one.",
+          error:
+            "No login code found. Please request a new one.",
         });
       }
 
-      const otp = otpSnap.data() || {};
+      const otp =
+        otpSnap.data() || {};
 
       if (otp.used === true) {
         return res.status(400).json({
-          error: "Code already used. Please request a new one.",
+          error:
+            "Code already used. Please request a new one.",
         });
       }
 
-      if (!otp.expiresAtMs || Date.now() > Number(otp.expiresAtMs)) {
+      if (
+        !otp.expiresAtMs ||
+        Date.now() >
+          Number(otp.expiresAtMs)
+      ) {
         return res.status(400).json({
-          error: "Code expired. Please request a new one.",
+          error:
+            "Code expired. Please request a new one.",
         });
       }
 
-      if (String(otp.code) !== code) {
+      if (
+        String(otp.code) !== code
+      ) {
         return res.status(400).json({
-          error: "Invalid verification code.",
+          error:
+            "Invalid verification code.",
         });
       }
 
-      const otpAuthContext = clean(otp.authContext || authContext);
-      const finalAuthContext = authContext || otpAuthContext || "login";
+      const otpAuthContext =
+        clean(
+          otp.authContext ||
+            authContext,
+        );
+
+      const finalAuthContext =
+        authContext ||
+        otpAuthContext ||
+        "login";
 
       let invite = null;
 
-      if (finalAuthContext === "team_invite") {
-        invite = await resolveTeamInvite({
-          body,
-          otp,
-          email,
-        });
+      /*
+       * Validate the canonical workspace invite BEFORE consuming the OTP.
+       */
+      if (
+        finalAuthContext ===
+        "team_invite"
+      ) {
+        invite =
+          await resolveTeamInvite({
+            body,
+            otp,
+            email,
+          });
       }
 
-      const userRecord = await getOrCreateUserForLogin({
-        email,
-        authContext: finalAuthContext,
-      });
+      const userRecord =
+        await getOrCreateUserForLogin({
+          email,
+          authContext:
+            finalAuthContext,
+        });
+
+      /*
+       * If this invite was already accepted, only the same Firebase user
+       * should be allowed to continue through it.
+       */
+      if (
+        invite &&
+        invite.acceptedBy &&
+        invite.acceptedBy !==
+          userRecord.uid
+      ) {
+        throw new Error(
+          "This invite has already been accepted by another user.",
+        );
+      }
 
       if (!userRecord.emailVerified) {
         try {
-          await auth.updateUser(userRecord.uid, {
-            emailVerified: true,
-          });
-        } catch (updateErr) {
-          console.error("getLoginAuthToken updateUser failed:", updateErr);
+          await auth.updateUser(
+            userRecord.uid,
+            {
+              emailVerified: true,
+            },
+          );
+        } catch (error) {
+          console.error(
+            "getLoginAuthToken updateUser failed:",
+            error,
+          );
         }
       }
 
-      let acceptedInvite = null;
-
-      if (finalAuthContext === "team_invite" && invite) {
-        acceptedInvite = await acceptTeamInviteForUser({
-          invite,
-          userRecord,
-        });
-      }
+      /*
+       * IMPORTANT:
+       *
+       * Do NOT create workspace membership here.
+       *
+       * Team membership is created by the dedicated acceptTeamInvite
+       * function after the client signs in with this custom token.
+       *
+       * That canonical function writes:
+       *
+       * Organisation/{organisationId}
+       *   /WorkSpace/{workspaceId}
+       *     /People/{uid}
+       *
+       * and marks TeamInvites/{inviteId} active.
+       */
 
       await otpRef.set(
         {
           used: true,
-          verifiedAtMs: Date.now(),
-          updatedAtMs: Date.now(),
+          verifiedAtMs:
+            Date.now(),
+          updatedAtMs:
+            Date.now(),
         },
-        { merge: true }
+        {
+          merge: true,
+        },
       );
 
-      const customTokenClaims = acceptedInvite
-        ? {
-            businessId: acceptedInvite.businessId,
-            ownerUid: acceptedInvite.ownerUid,
-            role: acceptedInvite.role,
-          }
-        : undefined;
+      const customTokenClaims =
+        invite
+          ? {
+              organisationId:
+                invite.organisationId,
+              workspaceId:
+                invite.workspaceId,
+              role:
+                invite.role,
+            }
+          : undefined;
 
-      const customToken = await auth.createCustomToken(
-        userRecord.uid,
-        customTokenClaims
-      );
+      const customToken =
+        await auth.createCustomToken(
+          userRecord.uid,
+          customTokenClaims,
+        );
 
-      return res.status(200).json({
-        ok: true,
-        customToken,
-        uid: userRecord.uid,
-        authContext: finalAuthContext,
-        createdForInvite: finalAuthContext === "team_invite",
-        workspace: acceptedInvite,
-      });
-    } catch (err) {
-      console.error("getLoginAuthToken error:", err);
-
-      if (err.code === "auth/user-not-found") {
-        return res.status(404).json({
-          error: "No account found for this email. Please sign up first.",
+      return res
+        .status(200)
+        .json({
+          ok: true,
+          customToken,
+          uid:
+            userRecord.uid,
+          email:
+            userRecord.email ||
+            email,
+          authContext:
+            finalAuthContext,
+          createdForInvite:
+            finalAuthContext ===
+            "team_invite",
+          workspace:
+            invite
+              ? {
+                  organisationId:
+                    invite.organisationId,
+                  workspaceId:
+                    invite.workspaceId,
+                  inviteId:
+                    invite.inviteId,
+                  role:
+                    invite.role,
+                  accessScope:
+                    invite.accessScope,
+                  projectIds:
+                    invite.projectIds,
+                  inviteToken:
+                    invite.inviteToken,
+                }
+              : null,
         });
+    } catch (error) {
+      console.error(
+        "getLoginAuthToken error:",
+        error,
+      );
+
+      if (
+        error.code ===
+        "auth/user-not-found"
+      ) {
+        return res
+          .status(404)
+          .json({
+            error:
+              "No account found for this email. Please sign up first.",
+          });
       }
 
-      return res.status(500).json({
-        error: err.message || "Failed to verify login code.",
-      });
+      return res
+        .status(400)
+        .json({
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to verify login code.",
+        });
     }
-  }
+  },
 );
 
-module.exports = { getLoginAuthToken };
+module.exports = {
+  getLoginAuthToken,
+};

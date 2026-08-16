@@ -573,6 +573,19 @@ function TeamProfilePageContent() {
         let user =
           currentUser;
 
+        /*
+         * Keep the login response outside the authentication branch because
+         * we use the canonical invite token from that response afterwards.
+         */
+        let loginResult: {
+          customToken?: string;
+          error?: string;
+          message?: string;
+          workspace?: {
+            inviteToken?: string;
+          } | null;
+        } | null = null;
+
         const signedInEmail =
           normalizeEmail(
             user?.email,
@@ -629,7 +642,7 @@ function TeamProfilePageContent() {
               },
             );
 
-          const result =
+          loginResult =
             await response
               .json()
               .catch(
@@ -638,11 +651,11 @@ function TeamProfilePageContent() {
 
           if (
             !response.ok ||
-            !result?.customToken
+            !loginResult?.customToken
           ) {
             throw new Error(
-              result?.error ||
-                result?.message ||
+              loginResult?.error ||
+                loginResult?.message ||
                 "Could not verify this team invitation.",
             );
           }
@@ -650,7 +663,7 @@ function TeamProfilePageContent() {
           const credential =
             await signInWithCustomToken(
               auth,
-              result.customToken,
+              loginResult.customToken,
             );
 
           user =
@@ -667,8 +680,22 @@ function TeamProfilePageContent() {
          *
          * Nothing is hardcoded.
          */
+        /*
+         * getLoginAuthToken returns the canonical token currently stored on
+         * TeamInvites after the email OTP has been verified. Prefer it over
+         * the token embedded in the browser URL so an older/resend link cannot
+         * trap the user in an invalid-token loop.
+         */
+        const canonicalInviteToken =
+          clean(
+            loginResult?.workspace?.inviteToken,
+          ) ||
+          inviteContext.token;
+
         const loadedInvite: InviteData = {
           ...inviteContext,
+          token:
+            canonicalInviteToken,
           email,
         };
 

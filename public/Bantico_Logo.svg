@@ -1,13 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2182.061" height="2730.502" viewBox="0 0 2182.061 2730.502">
-  <g id="Bantico_Logo" transform="translate(3594.335 7084.903)">
-    <g id="Bantico_Logo-2" data-name="Bantico_Logo">
-      <path id="Bantico_Logo-3" data-name="Bantico_Logo" d="M446.185,749.649H319.275C144.049,749.649,2,583.4,2,378.324S144.049,7,319.275,7h722.471" transform="translate(-1610.275 -4547.4) rotate(180)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="400"/>
-      <path id="Bantico_Logo-4" data-name="Bantico_Logo" d="M489.125,749.649H349.946C157.781,749.649,2,583.4,2,378.324S157.781,7,349.946,7H489.125" transform="matrix(1, 0.017, -0.017, 1, -2890.943, -6055.12)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="400"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="4782.327" height="4774.291" viewBox="0 0 4782.327 4774.291">
+  <g id="Bantico_Logo" transform="translate(20755.528 1153.815) rotate(-31)">
+    <g id="OutSales_Logo_Nobackground" transform="translate(-6523 -1979)">
+      <g id="Logo" transform="translate(2165.887 -1250.43)">
+        <path id="unlink-2_1_" data-name="unlink-2 (1)" d="M1323.452,2613.229H945.323C423.235,2613.229,0,2028.238,0,1306.614S423.235,0,945.323,0h378.129" transform="translate(-10778.128 -6532.067) rotate(90)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+        <path id="unlink-2_1_2" data-name="unlink-2 (1)" d="M1314.59,2601.9l-378.158,1.63C414.305,2605.781-6.944,2023.892-4.454,1303.845S423.32-1.741,945.446-3.992L1323.6-5.622" transform="translate(-13362.635 -3805.636) rotate(-91)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+      </g>
     </g>
-    <g id="Bantico_Logo-5" data-name="Bantico_Logo">
-      <path id="Bantico_Logo-6" data-name="Bantico_Logo" d="M814.076,749.649h-494.8C144.049,749.649,2,583.4,2,378.324S144.049,7,319.275,7H1784.061" transform="translate(-1610.275 -4547.4) rotate(180)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="400"/>
-      <path id="Bantico_Logo-7" data-name="Bantico_Logo" d="M489.125,749.649H349.946C157.781,749.649,2,583.4,2,378.324S157.781,7,349.946,7H489.125" transform="matrix(1, 0.017, -0.017, 1, -2890.943, -6055.12)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="400"/>
-      <path id="Bantico_Logo-8" data-name="Bantico_Logo" d="M1378.151,843.816H319.275C144.049,843.816,2,656.489,2,425.408S144.049,7,319.275,7H698.11" transform="translate(-1763.72 -6041.086) rotate(180)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="400"/>
+    <g id="OutSales_Logo_Nobackground-2" data-name="OutSales_Logo_Nobackground" transform="translate(-6392.471 -1979)">
+      <g id="Logo-2" data-name="Logo" transform="translate(2165.887 -1250.43)">
+        <path id="unlink-2_1_3" data-name="unlink-2 (1)" d="M1323.452,2613.229H945.323C423.235,2613.229,0,2028.238,0,1306.614S423.235,0,945.323,0h378.129" transform="translate(-10778.128 -6532.067) rotate(90)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+        <path id="unlink-2_1_4" data-name="unlink-2 (1)" d="M1314.59,2601.9l-378.158,1.63C414.305,2605.781-6.944,2023.892-4.454,1303.845S423.32-1.741,945.446-3.992L1323.6-5.622" transform="translate(-13362.635 -3805.636) rotate(-91)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+      </g>
+    </g>
+    <g id="OutSales_Logo_Nobackground-3" data-name="OutSales_Logo_Nobackground" transform="translate(-6392.47 -1979)">
+      <g id="Logo-3" data-name="Logo" transform="translate(2165.887 -1250.43)">
+        <path id="unlink-2_1_5" data-name="unlink-2 (1)" d="M1323.452,2613.229H945.323C423.235,2613.229,0,2028.238,0,1306.614S423.235,0,945.323,0h378.129" transform="translate(-10778.128 -6532.067) rotate(90)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+        <path id="unlink-2_1_6" data-name="unlink-2 (1)" d="M1314.59,2601.9l-378.158,1.63C414.305,2605.781-6.944,2023.892-4.454,1303.845S423.32-1.741,945.446-3.992L1323.6-5.622" transform="translate(-13362.635 -3805.636) rotate(-91)" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" stroke-width="750"/>
+      </g>
     </g>
   </g>
 </svg>

@@ -821,12 +821,8 @@ function TeamProfilePageContent() {
         : null);
 
     if (!activeInvite) {
-      router.replace(
-        `/login?next=${encodeURIComponent(
-          next,
-        )}&login_hint=${encodeURIComponent(
-          email,
-        )}`,
+      setPageError(
+        "Could not find the accepted workspace invitation. Please reopen the original invite link.",
       );
       return;
     }
@@ -836,24 +832,16 @@ function TeamProfilePageContent() {
       auth.currentUser;
 
     /*
-     * The invite-link page has already authenticated the invited user in the
-     * initial effect. Continue must never restart the email/code flow.
+     * The invited user has already authenticated and the invite has already
+     * been accepted before this form is shown. Do not compare Firebase's
+     * user.email here: custom-token sessions may not expose an email on the
+     * client user object even though the invite was successfully verified.
      *
-     * If auth was somehow lost, return to login while preserving the invite
-     * destination instead of requesting another verification token here.
+     * Most importantly, Continue must never restart email verification.
      */
-    if (
-      !activeUser ||
-      normalizeEmail(
-        activeUser.email,
-      ) !== email
-    ) {
-      router.replace(
-        `/login?next=${encodeURIComponent(
-          next,
-        )}&login_hint=${encodeURIComponent(
-          email,
-        )}`,
+    if (!activeUser) {
+      setPageError(
+        "Your signed-in session is no longer available. Please reopen the original invite link.",
       );
       return;
     }
@@ -1047,18 +1035,10 @@ function TeamProfilePageContent() {
 
       /*
        * Team invite onboarding is complete after the profile is saved.
-       * Do not send the user through another access/email-verification flow.
+       * Go directly to the finished state. No login or verification step.
        */
-      const allSetParams =
-        new URLSearchParams({
-          organisationId:
-            activeInvite.organisationId,
-          workspaceId:
-            activeInvite.workspaceId,
-        });
-
       router.replace(
-        `/team-signup/all-set?${allSetParams.toString()}`,
+        "/team-signup/all-set",
       );
       return;
     } catch (error) {

@@ -17,7 +17,6 @@ import {
 } from "firebase/auth";
 import {
   doc,
-  getDoc,
   serverTimestamp,
   setDoc,
 } from "firebase/firestore";
@@ -832,104 +831,31 @@ function TeamProfilePageContent() {
       return;
     }
 
-    let activeUser =
+    const activeUser =
       currentUser ||
       auth.currentUser;
 
+    /*
+     * The invite-link page has already authenticated the invited user in the
+     * initial effect. Continue must never restart the email/code flow.
+     *
+     * If auth was somehow lost, return to login while preserving the invite
+     * destination instead of requesting another verification token here.
+     */
     if (
       !activeUser ||
       normalizeEmail(
         activeUser.email,
       ) !== email
     ) {
-      if (
-        !/^[0-9]{6}$/.test(code)
-      ) {
-        router.replace(
-          `/login?next=${encodeURIComponent(
-            next,
-          )}&login_hint=${encodeURIComponent(
-            email,
-          )}`,
-        );
-        return;
-      }
-
-      try {
-        const response =
-          await fetch(
-            GET_LOGIN_AUTH_TOKEN_URL,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type":
-                  "application/json",
-              },
-              body:
-                JSON.stringify({
-                  email,
-                  code,
-                  authContext:
-                    "team_invite",
-                  organisationId:
-                    activeInvite.organisationId,
-                  workspaceId:
-                    activeInvite.workspaceId,
-                  businessId:
-                    activeInvite.workspaceId,
-                  ownerUid:
-                    activeInvite.workspaceId,
-                  inviteId:
-                    activeInvite.inviteId,
-                  token:
-                    activeInvite.token,
-                }),
-            },
-          );
-
-        const result =
-          await response
-            .json()
-            .catch(
-              () => null,
-            );
-
-        if (
-          !response.ok ||
-          !result?.customToken
-        ) {
-          router.replace(
-            `/login?next=${encodeURIComponent(
-              next,
-            )}&login_hint=${encodeURIComponent(
-              email,
-            )}`,
-          );
-          return;
-        }
-
-        const credential =
-          await signInWithCustomToken(
-            auth,
-            result.customToken,
-          );
-
-        activeUser =
-          credential.user;
-
-        setCurrentUser(
-          activeUser,
-        );
-      } catch {
-        router.replace(
-          `/login?next=${encodeURIComponent(
-            next,
-          )}&login_hint=${encodeURIComponent(
-            email,
-          )}`,
-        );
-        return;
-      }
+      router.replace(
+        `/login?next=${encodeURIComponent(
+          next,
+        )}&login_hint=${encodeURIComponent(
+          email,
+        )}`,
+      );
+      return;
     }
 
     setInvite(
@@ -953,15 +879,6 @@ function TeamProfilePageContent() {
 
       const fullName =
         `${cleanFirstName} ${cleanLastName}`;
-
-      /*
-       * Revalidate idempotently before saving profile details.
-       * The backend accepts an already-active invite again for the same uid.
-       */
-      await acceptTeamInviteForUser(
-        activeUser,
-        activeInvite,
-      );
 
       let profileImageUrl =
         "";
@@ -1128,58 +1045,11 @@ function TeamProfilePageContent() {
         },
       );
 
-      const workspaceRef =
-        doc(
-          db,
-          "Organisation",
-          activeInvite.organisationId,
-          "WorkSpace",
-          activeInvite.workspaceId,
-        );
-
-      const workspaceSnapshot =
-        await getDoc(
-          workspaceRef,
-        );
-
-      const workspaceData =
-        workspaceSnapshot.exists()
-          ? workspaceSnapshot.data()
-          : null;
-
-      const billing =
-        workspaceData?.billing as
-          | {
-              accessAllowed?: boolean;
-              status?: string;
-            }
-          | undefined;
-
-      const hasPaidAccess =
-        billing?.accessAllowed === true;
-
-      trackMixpanel(
-        "Team Workspace Access Checked",
-        {
-          organisationId:
-            activeInvite.organisationId,
-          workspaceId:
-            activeInvite.workspaceId,
-          accessAllowed:
-            hasPaidAccess,
-          billingStatus:
-            billing?.status || "missing",
-        },
-      );
-
-      if (hasPaidAccess) {
-        router.replace(
-          "/discover",
-        );
-        return;
-      }
-
-      const accessParams =
+      /*
+       * Team invite onboarding is complete after the profile is saved.
+       * Do not send the user through another access/email-verification flow.
+       */
+      const allSetParams =
         new URLSearchParams({
           organisationId:
             activeInvite.organisationId,
@@ -1188,8 +1058,9 @@ function TeamProfilePageContent() {
         });
 
       router.replace(
-        `/team-signup/access?${accessParams.toString()}`,
+        `/team-signup/all-set?${allSetParams.toString()}`,
       );
+      return;
     } catch (error) {
       setPageError(
         error instanceof Error

@@ -273,6 +273,35 @@ function GoogleIcon() {
   );
 }
 
+
+function MailIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      className="h-[17px] w-[17px] shrink-0"
+      fill="none"
+    >
+      <rect
+        x="3"
+        y="5.5"
+        width="18"
+        height="13"
+        rx="2"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path
+        d="m4.4 7 7.6 5.7L19.6 7"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function LoginFallback() {
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-white text-sm text-zinc-500">
@@ -667,29 +696,50 @@ function LoginPageContent() {
                 href="https://mail.google.com/"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
+                className="relative flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white px-4 text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
               >
-                Open Gmail
+                <span className="absolute left-4 flex h-[20px] w-[20px] items-center justify-center overflow-hidden rounded-[3px]">
+                  <img
+                    src="/Gmail.png"
+                    alt=""
+                    width={20}
+                    height={20}
+                    className="h-[20px] w-[20px] object-contain"
+                    draggable={false}
+                  />
+                </span>
+                <span>Open Gmail</span>
               </a>
 
               <a
                 href="https://outlook.live.com/mail/"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
+                className="relative flex h-[40px] items-center justify-center rounded-[6px] border border-black/[0.09] bg-white px-4 text-[14px] font-[500] text-[#252525] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.015]"
               >
-                Open Outlook
+                <span className="absolute left-4 flex h-[20px] w-[20px] items-center justify-center">
+                  <img
+                    src="/outlook.png"
+                    alt=""
+                    width={20}
+                    height={20}
+                    className="h-[20px] w-[20px] object-contain"
+                    draggable={false}
+                  />
+                </span>
+                <span>Open Outlook</span>
               </a>
-            </div>
 
-            <div className="mt-5 text-center">
               <button
                 type="button"
                 onClick={() => void resendCode()}
                 disabled={busy}
-                className="text-[14px] font-[450] text-black/45 transition hover:text-black/70 disabled:cursor-default disabled:opacity-40"
+                className="relative flex h-[40px] w-full items-center justify-center rounded-[6px] border-[0.5px] border-black bg-black px-4 text-[14px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#171717] disabled:cursor-default disabled:opacity-40"
               >
-                {busy ? "Sending…" : "Resend email"}
+                <span className="absolute left-4 flex items-center justify-center text-white">
+                  <MailIcon />
+                </span>
+                <span>{busy ? "Sending…" : "Resend email"}</span>
               </button>
             </div>
           </div>

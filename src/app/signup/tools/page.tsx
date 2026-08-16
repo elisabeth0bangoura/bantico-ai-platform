@@ -815,7 +815,7 @@ export default function ToolsPage() {
       );
 
       router.push(
-        "/signup/connect-reddit",
+        "/signup/choose-start",
       );
     } catch (error) {
       console.error(

@@ -40,6 +40,29 @@ function cleanString(value) {
     : "";
 }
 
+function getWorkspaceScopeKey(
+  organisationId,
+  workspaceId,
+) {
+  return `${organisationId}:${workspaceId}`;
+}
+
+function getStableProfileName(
+  workspace,
+  workspaceId,
+) {
+  const workspaceName =
+    cleanString(
+      workspace?.name ||
+      workspace?.businessName,
+    );
+
+  return workspaceName
+    ? `Bantico — ${workspaceName} — ${workspaceId.slice(0, 8)}`
+    : `Bantico ${workspaceId.slice(0, 8)}`;
+}
+
+
 function getErrorMessage(error) {
   return error instanceof Error
     ? error.message
@@ -641,6 +664,8 @@ async function findExistingZernioProfile({
 
 async function saveProfileReady({
   integrationRef,
+  organisationId,
+  workspaceId,
   profileId,
   profileName,
   reused,
@@ -651,6 +676,15 @@ async function saveProfileReady({
         "zernio",
       platform:
         "reddit",
+
+      organisationId,
+      workspaceId,
+      workspaceScopeKey:
+        getWorkspaceScopeKey(
+          organisationId,
+          workspaceId,
+        ),
+
       zernioProfileId:
         profileId,
       profileId,
@@ -676,11 +710,24 @@ async function saveProfileReady({
 async function getOrCreateZernioProfile({
   apiKey,
   integrationRef,
+  organisationId,
   workspace,
   workspaceId,
 }) {
   const snapshot =
     await integrationRef.get();
+
+  const stableProfileName =
+    getStableProfileName(
+      workspace,
+      workspaceId,
+    );
+
+  const workspaceScopeKey =
+    getWorkspaceScopeKey(
+      organisationId,
+      workspaceId,
+    );
 
   if (snapshot.exists) {
     const existing =
@@ -692,53 +739,83 @@ async function getOrCreateZernioProfile({
         existing.profileId,
       );
 
-    if (existingProfileId) {
+    const storedScopeKey =
+      cleanString(
+        existing.workspaceScopeKey,
+      );
+
+    const storedOrganisationId =
+      cleanString(
+        existing.organisationId,
+      );
+
+    const storedWorkspaceId =
+      cleanString(
+        existing.workspaceId,
+      );
+
+    const storedProfileName =
+      cleanString(
+        existing.zernioProfileName,
+      );
+
+    const scopeMatches =
+      storedScopeKey ===
+        workspaceScopeKey &&
+      storedOrganisationId ===
+        organisationId &&
+      storedWorkspaceId ===
+        workspaceId;
+
+    const profileNameMatches =
+      storedProfileName ===
+        stableProfileName;
+
+    /*
+     * Never trust a profile id left by an older/buggy integration
+     * document unless both the workspace scope AND canonical profile
+     * name prove it belongs to this exact workspace.
+     */
+    if (
+      existingProfileId &&
+      scopeMatches &&
+      profileNameMatches
+    ) {
       return existingProfileId;
     }
   }
 
-  const workspaceName =
-    cleanString(
-      workspace.name ||
-      workspace.businessName,
-    );
-
   /*
-   * OLD versions used only the workspace name, for example:
-   *   Bantico — Acme
+   * IMPORTANT:
+   * A Zernio profile belongs to exactly one Bantico workspace.
    *
-   * That can collide when onboarding is restarted or a new workspace
-   * has the same name. Keep the legacy name so we can recover an
-   * already-created Zernio profile, but use a stable workspace-id suffix
-   * for all new profiles.
+   * Older code also searched a legacy name that contained only the
+   * workspace name (for example "Bantico — Acme"). Two different
+   * workspaces can have the same name, so that could reuse another
+   * workspace's Zernio profile and make its Reddit account appear
+   * connected for a brand-new workspace.
+   *
+   * The workspace id is therefore part of the canonical profile name,
+   * and ONLY that canonical name may be reused.
    */
-  const legacyProfileName =
-    workspaceName
-      ? `Bantico — ${workspaceName}`
-      : `Bantico ${workspaceId.slice(0, 8)}`;
-
-  const stableProfileName =
-    workspaceName
-      ? `Bantico — ${workspaceName} — ${workspaceId.slice(0, 8)}`
-      : `Bantico ${workspaceId.slice(0, 8)}`;
-
   /*
-   * Firestore may have lost/not yet stored the Zernio profile id while
-   * Zernio already has the profile. Reuse it instead of blindly POSTing
-   * /profiles and getting "A profile with this name already exists".
+   * A retry can happen after Zernio created the canonical profile but
+   * before Firestore stored its id. Reuse only the profile whose name
+   * includes this workspace id.
    */
   const existingProfile =
     await findExistingZernioProfile({
       apiKey,
       profileNames: [
         stableProfileName,
-        legacyProfileName,
       ],
     });
 
   if (existingProfile) {
     await saveProfileReady({
       integrationRef,
+      organisationId,
+      workspaceId,
       profileId:
         existingProfile.profileId,
       profileName:
@@ -784,13 +861,14 @@ async function getOrCreateZernioProfile({
           apiKey,
           profileNames: [
             stableProfileName,
-            legacyProfileName,
           ],
         });
 
       if (racedProfile) {
         await saveProfileReady({
           integrationRef,
+          organisationId,
+          workspaceId,
           profileId:
             racedProfile.profileId,
           profileName:
@@ -819,6 +897,8 @@ async function getOrCreateZernioProfile({
 
   await saveProfileReady({
     integrationRef,
+    organisationId,
+    workspaceId,
     profileId,
     profileName:
       stableProfileName,
@@ -872,8 +952,11 @@ async function saveConnectedState({
   workspaceRef,
   personRef,
   integrationRef,
+  organisationId,
+  workspaceId,
   uid,
   profileId,
+  profileName,
   account,
 }) {
   const batch =
@@ -887,9 +970,19 @@ async function saveConnectedState({
       platform:
         "reddit",
 
+      organisationId,
+      workspaceId,
+      workspaceScopeKey:
+        getWorkspaceScopeKey(
+          organisationId,
+          workspaceId,
+        ),
+
       zernioProfileId:
         profileId,
       profileId,
+      zernioProfileName:
+        profileName,
 
       zernioAccountId:
         account.accountId,
@@ -1041,6 +1134,7 @@ const startZernioRedditConnect =
         await getOrCreateZernioProfile({
           apiKey,
           integrationRef,
+          organisationId,
           workspace,
           workspaceId,
         });
@@ -1080,15 +1174,32 @@ const startZernioRedditConnect =
         );
       }
 
+      const stableProfileName =
+        getStableProfileName(
+          workspace,
+          workspaceId,
+        );
+
       await integrationRef.set(
         {
           provider:
             "zernio",
           platform:
             "reddit",
+
+          organisationId,
+          workspaceId,
+          workspaceScopeKey:
+            getWorkspaceScopeKey(
+              organisationId,
+              workspaceId,
+            ),
+
           zernioProfileId:
             profileId,
           profileId,
+          zernioProfileName:
+            stableProfileName,
           connected:
             false,
           connectionStatus:
@@ -1160,6 +1271,7 @@ const getMyZernioRedditConnection =
         workspaceRef,
         personRef,
         integrationRef,
+        workspace,
       } =
         await requireWorkspaceAccess({
           organisationId,
@@ -1189,6 +1301,140 @@ const getMyZernioRedditConnection =
         integrationSnapshot.data() ||
         {};
 
+      const expectedScopeKey =
+        getWorkspaceScopeKey(
+          organisationId,
+          workspaceId,
+        );
+
+      const expectedProfileName =
+        getStableProfileName(
+          workspace,
+          workspaceId,
+        );
+
+      const scopeMatches =
+        cleanString(
+          integration.workspaceScopeKey,
+        ) === expectedScopeKey &&
+        cleanString(
+          integration.organisationId,
+        ) === organisationId &&
+        cleanString(
+          integration.workspaceId,
+        ) === workspaceId;
+
+      const profileNameMatches =
+        cleanString(
+          integration.zernioProfileName,
+        ) === expectedProfileName;
+
+      /*
+       * This is the migration/safety guard for already-polluted data.
+       * Older builds could copy another workspace's Zernio profile/account
+       * into this integration document. If the exact workspace markers
+       * and canonical profile name are missing/mismatched, treat it as
+       * NOT CONNECTED. Do not touch/delete the external Zernio account.
+       */
+      if (
+        !scopeMatches ||
+        !profileNameMatches
+      ) {
+        const batch =
+          db.batch();
+
+        batch.set(
+          integrationRef,
+          {
+            connected:
+              false,
+            connectionStatus:
+              "not_connected",
+
+            zernioProfileId:
+              FieldValue.delete(),
+            profileId:
+              FieldValue.delete(),
+            zernioProfileName:
+              FieldValue.delete(),
+
+            zernioAccountId:
+              FieldValue.delete(),
+            accountId:
+              FieldValue.delete(),
+
+            redditUsername:
+              FieldValue.delete(),
+            username:
+              FieldValue.delete(),
+            displayName:
+              FieldValue.delete(),
+            profileUrl:
+              FieldValue.delete(),
+
+            organisationId,
+            workspaceId,
+            workspaceScopeKey:
+              expectedScopeKey,
+
+            staleIntegrationClearedAt:
+              FieldValue.serverTimestamp(),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        batch.set(
+          workspaceRef,
+          {
+            redditConnected:
+              false,
+            redditAccountId:
+              FieldValue.delete(),
+            redditUsername:
+              FieldValue.delete(),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        batch.set(
+          personRef,
+          {
+            redditConnected:
+              false,
+            redditAccountId:
+              FieldValue.delete(),
+            redditUsername:
+              FieldValue.delete(),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        await batch.commit();
+
+        return {
+          connected:
+            false,
+          accountId:
+            null,
+          username:
+            null,
+          profileId:
+            null,
+        };
+      }
+
       const profileId =
         cleanString(
           integration
@@ -1210,12 +1456,6 @@ const getMyZernioRedditConnection =
         };
       }
 
-      const accounts =
-        await listConnectedRedditAccounts({
-          apiKey,
-          profileId,
-        });
-
       const storedAccountId =
         cleanString(
           integration
@@ -1224,13 +1464,78 @@ const getMyZernioRedditConnection =
             .accountId,
         );
 
-      const account =
-        accounts.find(
-          (item) =>
-            item.accountId ===
-            storedAccountId,
-        ) ||
-        accounts[0];
+      const connectionStatus =
+        cleanString(
+          integration.connectionStatus,
+        ).toLowerCase();
+
+      const wasConnected =
+        integration.connected === true;
+
+      const oauthWasStartedHere =
+        connectionStatus ===
+          "oauth_started";
+
+      /*
+       * Do not ask Zernio for an arbitrary account just because a
+       * profile exists. A profile can exist before Reddit OAuth starts.
+       *
+       * We only resolve an account when this workspace either:
+       *  - already has a stored account id,
+       *  - is already marked connected, or
+       *  - explicitly started Reddit OAuth.
+       */
+      if (
+        !storedAccountId &&
+        !wasConnected &&
+        !oauthWasStartedHere
+      ) {
+        return {
+          connected:
+            false,
+          accountId:
+            null,
+          username:
+            null,
+          profileId,
+        };
+      }
+
+      const accounts =
+        await listConnectedRedditAccounts({
+          apiKey,
+          profileId,
+        });
+
+      let account = null;
+
+      if (storedAccountId) {
+        account =
+          accounts.find(
+            (item) =>
+              item.accountId ===
+              storedAccountId,
+          ) || null;
+      } else if (
+        oauthWasStartedHere
+      ) {
+        /*
+         * This is the one safe moment to adopt the newly connected
+         * account: the current workspace just initiated OAuth.
+         */
+        account =
+          accounts[0] || null;
+      } else if (
+        wasConnected &&
+        accounts.length === 1
+      ) {
+        /*
+         * Backward-compatible recovery for a workspace that is already
+         * marked connected but lost its stored account id.
+         */
+        account =
+          accounts[0];
+      }
 
       if (!account) {
         const batch =
@@ -1295,8 +1600,12 @@ const getMyZernioRedditConnection =
         workspaceRef,
         personRef,
         integrationRef,
+        organisationId,
+        workspaceId,
         uid,
         profileId,
+        profileName:
+          expectedProfileName,
         account,
       });
 
@@ -1393,24 +1702,13 @@ const disconnectMyZernioReddit =
             .accountId,
         );
 
-      let accountId =
+      /*
+       * Never disconnect an arbitrary accounts[0].
+       * Only delete the Reddit account that this workspace explicitly
+       * stored as its own connected account.
+       */
+      const accountId =
         storedAccountId;
-
-      if (
-        !accountId &&
-        profileId
-      ) {
-        const accounts =
-          await listConnectedRedditAccounts({
-            apiKey,
-            profileId,
-          });
-
-        accountId =
-          accounts[0]
-            ?.accountId ||
-          "";
-      }
 
       if (accountId) {
         await zernioRequest({

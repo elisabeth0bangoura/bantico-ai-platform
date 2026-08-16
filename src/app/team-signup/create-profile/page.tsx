@@ -986,62 +986,79 @@ function TeamProfilePageContent() {
         // Storage is convenience only.
       }
 
-      identifyMixpanelUser(
-        activeUser.uid,
-      );
+      /*
+       * Analytics must NEVER block onboarding navigation.
+       * If Mixpanel fails, the profile is still saved and the user continues.
+       */
+      try {
+        identifyMixpanelUser(
+          activeUser.uid,
+        );
 
-      setMixpanelPeople({
-        $email:
-          activeInvite.email,
-        $first_name:
-          cleanFirstName,
-        $last_name:
-          cleanLastName,
-        $name:
-          fullName,
-        professionalRole:
-          professionalRole,
-        professionalRoleLabel:
-          selectedProfessionalRole?.label ||
-          "",
-        organisationId:
-          activeInvite.organisationId,
-        workspaceId:
-          activeInvite.workspaceId,
-        onboardingStep:
-          "team_create_profile",
-      });
-
-      trackMixpanel(
-        "Team Onboarding Step Completed",
-        {
-          step:
-            "create_profile",
-          stepNumber: 1,
+        setMixpanelPeople({
+          $email:
+            activeInvite.email,
+          $first_name:
+            cleanFirstName,
+          $last_name:
+            cleanLastName,
+          $name:
+            fullName,
+          professionalRole:
+            professionalRole,
+          professionalRoleLabel:
+            selectedProfessionalRole?.label ||
+            "",
           organisationId:
             activeInvite.organisationId,
           workspaceId:
             activeInvite.workspaceId,
-          inviteId:
-            activeInvite.inviteId,
-          profileType:
-            profileImageUrl
-              ? "uploaded_image"
-              : selectedAvatar
-                ? "boring_avatar"
-                : "none",
-        },
-      );
+          onboardingStep:
+            "team_create_profile",
+        });
+
+        trackMixpanel(
+          "Team Onboarding Step Completed",
+          {
+            step:
+              "create_profile",
+            stepNumber: 1,
+            organisationId:
+              activeInvite.organisationId,
+            workspaceId:
+              activeInvite.workspaceId,
+            inviteId:
+              activeInvite.inviteId,
+            profileType:
+              profileImageUrl
+                ? "uploaded_image"
+                : selectedAvatar
+                  ? "boring_avatar"
+                  : "none",
+          },
+        );
+      } catch (analyticsError) {
+        console.warn(
+          "Team onboarding analytics failed:",
+          analyticsError,
+        );
+      }
 
       /*
-       * Team invite onboarding is complete after the profile is saved.
-       * Go directly to the finished state. No login or verification step.
+       * The critical profile write succeeded.
+       * Use a hard navigation here so no stale route/auth state can trap
+       * the invited user on this page.
        */
-      router.replace(
+      window.location.assign(
         "/team-signup/all-set",
       );
       return;
     } catch (error) {
+      console.error(
+        "Could not save team profile:",
+        error,
+      );
+
       setPageError(
         error instanceof Error
           ? error.message
@@ -1142,6 +1159,15 @@ function TeamProfilePageContent() {
           <h1 className="mb-2 text-[24px] font-[500] leading-[1.25] tracking-[-0.03em] text-[#27282D]">
             Create your profile
           </h1>
+
+          {pageError ? (
+            <div
+              role="alert"
+              className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[13px] leading-[1.45] text-red-700"
+            >
+              {pageError}
+            </div>
+          ) : null}
 
           <div className="flex items-center gap-3 py-1">
             <button

@@ -1167,9 +1167,43 @@ function HeaderButton({
   );
 }
 
+const PASTEL_PILL = {
+  purple: "bg-[#F0E7FF] text-[#7142B7]",
+  pink: "bg-[#F8E4F1] text-[#A12D71]",
+  cherry: "bg-[#F9E4EA] text-[#A12A56]",
+  red: "bg-[#F9E8E4] text-[#A33B2E]",
+  vermilion: "bg-[#FAE9DF] text-[#A74519]",
+  orange: "bg-[#F9EAD9] text-[#A25B08]",
+  amber: "bg-[#F9EED7] text-[#956A05]",
+  yellow: "bg-[#F8F1C7] text-[#7E7200]",
+  lime: "bg-[#EAF5D5] text-[#5D7D08]",
+  shamrock: "bg-[#DDF5D9] text-[#258438]",
+  green: "bg-[#DDF7E7] text-[#18783A]",
+  teal: "bg-[#D7F5EC] text-[#187B69]",
+  mint: "bg-[#D9F7EC] text-[#1A8369]",
+  turquoise: "bg-[#D8F7F5] text-[#137D82]",
+  sky: "bg-[#DFF4FA] text-[#176C8A]",
+  blue: "bg-[#E2F2FB] text-[#1768AE]",
+  indigo: "bg-[#E5F0FB] text-[#2F65AE]",
+  sapphire: "bg-[#E6EEF9] text-[#355EAD]",
+  violet: "bg-[#ECE9FC] text-[#6650B8]",
+  grape: "bg-[#EFEBFA] text-[#674BB0]",
+  neutral: "bg-[#F1F1F3] text-[#66686C]",
+} as const;
+
+const PASTEL_PILL_BASE =
+  "inline-flex h-[20px] shrink-0 items-center justify-center gap-1 rounded-[5px] px-[7px] text-[11px] font-[500] leading-none";
+
+function getStagePillClass(stage: LeadDetails["stage"]) {
+  if (stage === "Qualified") return PASTEL_PILL.green;
+  if (stage === "Meeting") return PASTEL_PILL.amber;
+  if (stage === "Replied") return PASTEL_PILL.sky;
+  return PASTEL_PILL.purple;
+}
+
 function CountBadge({ count }: { count: number }) {
   return (
-    <span className="ml-[2px] inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#f0f1f2] px-[4px] text-[10px] font-[500] text-[#7a7d82]">
+    <span className={`${PASTEL_PILL_BASE} min-w-[20px] ${PASTEL_PILL.neutral}`}>
       {count}
     </span>
   );
@@ -1259,7 +1293,7 @@ function ConversationRow({
 
         {conversation.messageCount > 0 ? (
           <div className="mt-[7px]">
-            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#FAFAFA] px-[7px] text-[11px] font-[500] text-[#4f5257] ring-1 ring-inset ring-black/[0.06]">
+            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
               <MessageSquare className="h-[12px] w-[12px]" />
               {conversation.messageCount} messages
             </span>
@@ -1934,18 +1968,18 @@ function ChatMessagesView({
                   </span>
                 </button>
 
-                <span className="inline-flex h-[20px] shrink-0 items-center rounded-[6px] bg-[#eee7ff] px-[7px] text-[10.5px] font-[500] text-[#6046a5]">
+                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
                   {leadDetails.stage}
                 </span>
 
                 {relationshipSaved ? (
-                  <span className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[6px] bg-[#f0eeff] px-[7px] text-[10.5px] font-[500] text-[#6046a5]">
+                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.violet}`}>
                     <Check className="h-[10px] w-[10px]" /> Saved
                   </span>
                 ) : null}
 
                 {relationshipResolved ? (
-                  <span className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[6px] bg-[#edf4b2] px-[7px] text-[10.5px] font-[500] text-[#5f691d]">
+                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.green}`}>
                     <Check className="h-[10px] w-[10px]" /> Resolved
                   </span>
                 ) : null}
@@ -2060,7 +2094,7 @@ function ChatMessagesView({
             className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-[#fff] px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
           >
             <div className="mb-1 flex items-center justify-between gap-3">
-              <span className="inline-flex max-w-[280px] items-center gap-1 rounded-[5px] bg-black/[0.035] px-[6px] py-[2px] text-[11px] font-[425] text-black/50">
+              <span className={`${PASTEL_PILL_BASE} max-w-[280px] ${PASTEL_PILL.indigo}`}>
                 <MessageSquare className="h-[11px] w-[11px]" />
                 <span className="truncate">
                   Replying to u/{conversation.username}
@@ -2365,8 +2399,7 @@ function RelationshipView({
                 icon={<Rows3 className="h-[13px] w-[13px]" />}
                 label="Stage"
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#eadb31]" />
+                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
                   {leadDetails.stage}
                 </span>
               </DetailRow>
@@ -2386,10 +2419,10 @@ function RelationshipView({
                 label="Need reply"
               >
                 <span
-                  className={`inline-flex rounded-[5px] px-[6px] py-[2px] text-[11px] font-[500] ${
+                  className={`${PASTEL_PILL_BASE} ${
                     needsReply
-                      ? "bg-[#fff4e5] text-[#8a6124]"
-                      : "bg-[#edf4b2] text-[#5f691d]"
+                      ? PASTEL_PILL.orange
+                      : PASTEL_PILL.green
                   }`}
                 >
                   {needsReply ? "Yes" : "No"}
@@ -3213,12 +3246,12 @@ export default function ChatsRecordPage() {
               <Sparkles className="h-[12px] w-[12px]" strokeWidth={2} />
               {capturedValues} captured {capturedValues === 1 ? "value" : "values"}
             </span>
-            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f6f7f7] px-[7px] text-[11px] font-[500] text-[#686b70]">
+            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
               <MessageSquare className="h-[12px] w-[12px]" strokeWidth={1.7} />
               {selectedMessages.length} messages
             </span>
             {needsReply ? (
-              <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#fff4e5] px-[7px] text-[11px] font-[500] text-[#8a6124]">
+              <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.orange}`}>
                 1 needs reply
               </span>
             ) : null}

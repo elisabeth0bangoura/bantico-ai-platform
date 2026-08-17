@@ -527,54 +527,54 @@ type OutreachTemplate = {
 
 const LIGHTFIELD_COLORS = {
   purple: {
-    backgroundColor: "#F0EAF8",
-    borderColor: "#D8D0E5",
-    color: "#4B3476",
+    backgroundColor: "#F1E6FF",
+    borderColor: "transparent",
+    color: "#7B3FC3",
   },
   indigo: {
-    backgroundColor: "#ECEEF8",
-    borderColor: "#D0D2E1",
-    color: "#2E3B7A",
+    backgroundColor: "#F1E6FF",
+    borderColor: "transparent",
+    color: "#7B3FC3",
   },
   blue: {
-    backgroundColor: "#E9F1F9",
-    borderColor: "#CEDBE8",
-    color: "#28547A",
+    backgroundColor: "#E2F2FB",
+    borderColor: "transparent",
+    color: "#1768AE",
   },
   salmon: {
-    backgroundColor: "#F8EAE6",
-    borderColor: "#E6CEC7",
-    color: "#7B2F21",
+    backgroundColor: "#FCEBDD",
+    borderColor: "transparent",
+    color: "#A45A08",
   },
   green: {
-    backgroundColor: "#EAF3E8",
-    borderColor: "#CEDFCB",
-    color: "#2E642F",
+    backgroundColor: "#DDF7E7",
+    borderColor: "transparent",
+    color: "#18783A",
   },
   orange: {
-    backgroundColor: "#F8F1E5",
-    borderColor: "#E3D7C5",
-    color: "#80531E",
+    backgroundColor: "#FCEBDD",
+    borderColor: "transparent",
+    color: "#A45A08",
   },
   olive: {
-    backgroundColor: "#F6F2E8",
-    borderColor: "#E2DBCB",
-    color: "#6B5C2A",
+    backgroundColor: "#FCEBDD",
+    borderColor: "transparent",
+    color: "#A45A08",
   },
   teal: {
-    backgroundColor: "#E8F3F2",
-    borderColor: "#CDE0DE",
-    color: "#2D6662",
+    backgroundColor: "#E2F2FB",
+    borderColor: "transparent",
+    color: "#1768AE",
   },
   pink: {
-    backgroundColor: "#F8EAF0",
-    borderColor: "#E7D0DB",
-    color: "#7A3655",
+    backgroundColor: "#F1E6FF",
+    borderColor: "transparent",
+    color: "#7B3FC3",
   },
   neutral: {
-    backgroundColor: "#FAFAFA",
-    borderColor: "#DCDCDC",
-    color: "#2F2F2F",
+    backgroundColor: "#F1F1F3",
+    borderColor: "transparent",
+    color: "#66686C",
   },
 } as const;
 
@@ -964,7 +964,7 @@ function StageCountBadge({ count }: { count: number }) {
   return (
     <span
       title={`${count} pipeline ${count === 1 ? "stage" : "stages"}`}
-      className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]"
+      className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-[#F1F1F3] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#66686C]"
     >
       +{count}
     </span>
@@ -1148,14 +1148,14 @@ function PreviewLeadCard({ lead }: { lead: PreviewLead }) {
         <div className="flex items-center justify-between gap-2 pt-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span
-              className="inline-flex h-[22px] items-center rounded-[6px] border px-2 text-[11px] font-medium"
+              className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent px-[8px] py-[2px] text-[12px] font-[500] leading-5"
               style={SOURCE_TAG_STYLES[lead.source] || SOURCE_TAG_STYLES.Other}
             >
               {lead.source}
             </span>
 
             <span
-              className="inline-flex h-[22px] items-center rounded-[6px] border px-2 text-[11px] font-medium"
+              className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent px-[8px] py-[2px] text-[12px] font-[500] leading-5"
               style={lead.priorityStyle}
             >
               {lead.priority}
@@ -1251,12 +1251,12 @@ function FullPipelinePreview({
           <span className="truncate text-[14px] font-semibold text-[#181925]">
             {template.name}
           </span>
-          <span className="rounded-[7px] bg-[#F3F4F6] px-2 py-0.5 text-[11px] font-medium text-[#777]">
+          <span className="inline-flex h-[24px] items-center justify-center rounded-[6px] bg-[#F1F1F3] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#66686C]">
             Companies
           </span>
         </div>
 
-        <span className="rounded-[7px] border border-[#D8D0E5] bg-[#F0EAF8] px-2 py-1 text-[12px] font-medium text-[#4B3476]">
+        <span className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-[#F1E6FF] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#7B3FC3]">
           Preview
         </span>
       </div>
@@ -2039,7 +2039,7 @@ export default function CreateOutreachListPage({
                             {template.tags.map((tag, tagIndex) => (
                               <span
                                 key={tag}
-                                className="inline-flex h-[24px] items-center rounded-[7px] border px-2.5 text-[12px] font-medium"
+                                className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent px-[8px] py-[2px] text-[12px] font-[500] leading-5"
                                 style={getTagPillStyle(tag, tagIndex)}
                               >
                                 {tag}
@@ -2050,10 +2050,10 @@ export default function CreateOutreachListPage({
 
                         <div className="hidden items-center gap-1 text-[#999] lg:flex">
                           <StageCountBadge count={template.stages.length} />
-                          <span className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]">
+                          <span className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-[#F1F1F3] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#66686C]">
                             ▦
                           </span>
-                          <span className="rounded-[7px] border border-[#DCDCDC] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#666]">
+                          <span className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-[#F1F1F3] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#66686C]">
                             ▣
                           </span>
                         </div>

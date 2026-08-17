@@ -4713,7 +4713,7 @@ export default function PersonDetailPage() {
   ) {
     return (
       <main
-        className="flex h-full min-h-[680px] w-full min-w-0 overflow-hidden bg-[#FAFAFA] text-[#303030] md:ml-[248px] md:w-[calc(100%_-_248px)]"
+        className="flex h-full min-h-[680px] w-full min-w-0 overflow-hidden bg-[#FAFAFA] text-[#303030]"
         style={{
           fontFamily:
             "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
@@ -4816,7 +4816,7 @@ export default function PersonDetailPage() {
 
   if (loadError) {
     return (
-      <div className="flex h-full min-h-[620px] w-full items-center justify-center bg-[#FAFAFA] p-6 md:ml-[248px] md:w-[calc(100%_-_248px)]">
+      <div className="flex h-full min-h-[620px] w-full items-center justify-center bg-[#FAFAFA] p-6">
         <div className="max-w-[420px] text-center">
           <CircleUserRound className="mx-auto h-7 w-7 text-[#a0a0a0]" />
           <h1 className="mt-3 text-[16px] font-medium text-[#303030]">
@@ -5413,7 +5413,7 @@ export default function PersonDetailPage() {
 
   return (
     <main
-      className="flex h-full min-h-[680px] w-full min-w-0 overflow-hidden bg-[#FAFAFA] text-[#303030] md:ml-[248px] md:w-[calc(100%_-_248px)]"
+      className="flex h-full min-h-[680px] w-full min-w-0 overflow-hidden bg-[#FAFAFA] text-[#303030]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",

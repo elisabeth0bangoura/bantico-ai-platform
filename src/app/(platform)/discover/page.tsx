@@ -768,6 +768,7 @@ type AttentionCardItem = {
   subtitle: string;
   badge?: string;
   badgeTone?: "purple" | "blue" | "green" | "orange" | "neutral";
+  relevanceReason?: string;
   kind: "conversation" | "person" | "followup";
   avatarUrl?: string | null;
   fallbackAvatarUrl: string;
@@ -3316,6 +3317,20 @@ function AttentionAvatar({
   );
 }
 
+function getAttentionMatchScore(label?: string) {
+  if (!label) return null;
+
+  const match = label.trim().match(/^(\d{1,3})%$/);
+
+  if (!match) return null;
+
+  const score = Number(match[1]);
+
+  if (!Number.isFinite(score)) return null;
+
+  return Math.max(0, Math.min(100, score));
+}
+
 function AttentionBadge({
   label,
   tone = "neutral",
@@ -3325,14 +3340,14 @@ function AttentionBadge({
 }) {
   const toneClass =
     tone === "purple"
-      ? "border-[#ded7f5] bg-[#f5f1ff] text-[#62478f]"
+      ? "border-transparent bg-[#F1E6FF] text-[#7B3FC3]"
       : tone === "blue"
-        ? "border-[#d5e3f1] bg-[#f1f7fd] text-[#3e6590]"
+        ? "border-transparent bg-[#E2F2FB] text-[#1768AE]"
         : tone === "green"
-          ? "border-[#cfe6d2] bg-[#eef8ef] text-[#2f6f3a]"
+          ? "border-transparent bg-[#DDF7E7] text-[#18783A]"
           : tone === "orange"
-            ? "border-[#f1dfc7] bg-[#fff8ef] text-[#925b22]"
-            : "border-[#e4e4e5] bg-[#f7f7f8] text-[#6b6d71]";
+            ? "border-transparent bg-[#FCEBDD] text-[#A45A08]"
+            : "border-transparent bg-[#F1F1F3] text-[#66686C]";
 
   return (
     <span
@@ -3410,7 +3425,15 @@ function AttentionMiniCard({
                 </span>
               </span>
 
-              {item.badge ? (
+              {getAttentionMatchScore(item.badge) !== null ? (
+                <RelevanceScoreLines
+                  score={getAttentionMatchScore(item.badge)}
+                  reason={
+                    item.relevanceReason ||
+                    "This conversation closely matches the buying intent in your tracked search."
+                  }
+                />
+              ) : item.badge ? (
                 <AttentionBadge label={item.badge} tone={item.badgeTone} />
               ) : (
                 <span className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full bg-[#f4f4f4] text-[#a0a0a0] transition-colors group-hover:text-[#555555]">
@@ -4170,6 +4193,7 @@ export default function DiscoverPage() {
       subtitle: `u/${conversation.username.replace(/^u\//i, "")} · r/${conversation.subreddit} · ${formatAttentionRelativeTime(conversation.createdAtMs)}`,
       badge: conversation.score ? `${conversation.score}%` : "New",
       badgeTone: conversation.score >= 90 ? "purple" : "blue",
+      relevanceReason: conversation.reason,
       kind: "conversation",
       avatarUrl: conversation.subredditAvatarUrl,
       fallbackAvatarUrl: REDDIT_BRAND_AVATAR_URL,

@@ -4551,7 +4551,7 @@ export default function PersonDetailPage() {
                 {relationship.activeSubreddits.map((subreddit) => (
                   <span
                     key={subreddit}
-                    className="inline-flex h-6 items-center rounded-[6px] border-[0.5px] border-[#cbdce8] bg-[#eef5fa] px-[7px] py-[2px] text-[12px] font-[500] leading-5 text-[#224a73]"
+                    className="inline-flex h-[20px] items-center rounded-[5px] bg-[#E2F2FB] px-[7px] text-[11px] font-[500] leading-none text-[#1768AE]"
                   >
                     r/{subreddit.replace(/^r\//i, "")}
                   </span>
@@ -4911,7 +4911,7 @@ export default function PersonDetailPage() {
                 </div>
 
                 {replyPosted ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#edf8ef] px-2 py-0.5 text-[10px] font-medium text-[#3f7d4c]">
+                  <span className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[5px] bg-[#DDF7E7] px-[7px] text-[11px] font-[500] leading-none text-[#18783A]">
                     <Check className="h-3 w-3" />
                     Posted
                   </span>
@@ -5268,7 +5268,7 @@ export default function PersonDetailPage() {
                   {relationship.activeSubreddits.map((subreddit) => (
                     <span
                       key={subreddit}
-                      className="inline-flex h-6 items-center rounded-[6px] border-[0.5px] border-[#cbdce8] bg-[#eef5fa] px-[7px] py-[2px] text-[12px] font-[500] leading-5 text-[#224a73]"
+                      className="inline-flex h-[20px] items-center rounded-[5px] bg-[#E2F2FB] px-[7px] text-[11px] font-[500] leading-none text-[#1768AE]"
                     >
                       r/{subreddit.replace(/^r\//i, "")}
                     </span>

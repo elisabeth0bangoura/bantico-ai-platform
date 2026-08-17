@@ -1864,36 +1864,36 @@ const SORT_MODES: SortMode[] = [
 ];
 
 const TAG_COLORS = [
-  "#F8EFE3", // warm sand
-  "#EDF3F8", // dusty blue
-  "#EDF6EC", // muted sage
-  "#EAF5F4", // pale teal
-  "#FBEDE9", // soft peach
-  "#F1EFFB", // pale lavender
-  "#F7F2E5", // light ochre
-  "#F4F4F5", // neutral gray
+  "#FCEBDD", // orange
+  "#E2F2FB", // blue
+  "#DDF7E7", // green
+  "#E2F2FB", // blue
+  "#FCEBDD", // orange
+  "#F1E6FF", // purple
+  "#FCEBDD", // orange
+  "#F1F1F3", // neutral
 ] as const;
 
 const TAG_TEXT_COLORS = [
-  "#875C2C",
-  "#315B7D",
-  "#3E6B3A",
-  "#356B68",
-  "#8A493D",
-  "#5E4E9D",
-  "#735F2E",
-  "#4A4A4F",
+  "#A45A08",
+  "#1768AE",
+  "#18783A",
+  "#1768AE",
+  "#A45A08",
+  "#7B3FC3",
+  "#A45A08",
+  "#66686C",
 ] as const;
 
 const TAG_BORDER_COLORS = [
-  "#EADBC6",
-  "#D7E3EC",
-  "#D8E8D5",
-  "#D1E6E4",
-  "#F0D6CF",
-  "#DDD8F2",
-  "#E9DEC1",
-  "#E2E2E4",
+  "transparent",
+  "transparent",
+  "transparent",
+  "transparent",
+  "transparent",
+  "transparent",
+  "transparent",
+  "transparent",
 ] as const;
 
 function getTagPaletteStyle(colorIndex: number): React.CSSProperties {
@@ -2426,16 +2426,56 @@ function matchesRelativeDateFilter(
 function getPriorityStyle(lead: OutreachLead): React.CSSProperties {
   const priority = cleanText(lead.priority).toLowerCase();
 
-  if (priority === "high") {
-    return getTagPaletteStyle(4);
+  if (
+    priority === "high intent" ||
+    priority === "high" ||
+    priority === "strong buying intent"
+  ) {
+    return {
+      backgroundColor: "#DDF7E7",
+      color: "#18783A",
+      border: "1px solid transparent",
+    };
+  }
+
+  if (priority === "problem aware") {
+    return {
+      backgroundColor: "#F1E6FF",
+      color: "#7B3FC3",
+      border: "1px solid transparent",
+    };
+  }
+
+  if (priority === "relevant") {
+    return {
+      backgroundColor: "#E2F2FB",
+      color: "#1768AE",
+      border: "1px solid transparent",
+    };
+  }
+
+  if (priority === "unscored") {
+    return {
+      backgroundColor: "#F1F1F3",
+      color: "#66686C",
+      border: "1px solid transparent",
+    };
   }
 
   if (priority === "medium") {
-    return getTagPaletteStyle(6);
+    return {
+      backgroundColor: "#FCEBDD",
+      color: "#A45A08",
+      border: "1px solid transparent",
+    };
   }
 
   if (priority === "low") {
-    return getTagPaletteStyle(2);
+    return {
+      backgroundColor: "#F1F1F3",
+      color: "#66686C",
+      border: "1px solid transparent",
+    };
   }
 
   return getTagStyle(cleanText(lead.priority) || "Priority", 0);
@@ -2746,7 +2786,7 @@ function TemplatesModal({
                       {t.description}
                     </p>
                     <span
-                      className="mt-2 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      className="mt-2 inline-flex h-[24px] items-center justify-center rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5"
                       style={getTagStyle(t.tag)}
                     >
                       {t.tag}
@@ -2954,7 +2994,7 @@ function LeadCardPreview({ lead }: { lead: OutreachLead }) {
         <div className="flex items-center justify-between gap-2 pt-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span
-              className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold"
+              className="inline-flex h-[24px] items-center justify-center rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5"
               style={SOURCE_TAG_STYLES[lead.source]}
             >
               {lead.source}
@@ -2962,7 +3002,7 @@ function LeadCardPreview({ lead }: { lead: OutreachLead }) {
 
             {lead.priority ? (
               <span
-                className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold"
+                className="inline-flex h-[24px] items-center justify-center rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5"
                 style={getPriorityStyle(lead)}
               >
                 {lead.priority}
@@ -3286,7 +3326,7 @@ function LeadCard({
         <div className="flex items-center justify-between gap-2 pt-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span
-              className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold"
+              className="inline-flex h-[24px] items-center justify-center rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5"
               style={SOURCE_TAG_STYLES[lead.source]}
             >
               {lead.source}
@@ -3294,7 +3334,7 @@ function LeadCard({
 
             {lead.priority ? (
               <span
-                className="inline-flex h-[20px] items-center rounded-[5px] px-2 text-[10.5px] font-semibold"
+                className="inline-flex h-[24px] items-center justify-center rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5"
                 style={getPriorityStyle(lead)}
               >
                 {lead.priority}
@@ -3639,7 +3679,7 @@ function ListActionModal({
                         {cleanText(integration.channel) || cleanText(integration.provider) || "Active"}
                       </span>
                     </span>
-                    <span className="rounded-[6px] bg-[#F3F3F3] px-2 py-1 text-[11px] font-semibold text-[#777]">
+                    <span className="inline-flex h-[24px] items-center justify-center rounded-[6px] bg-[#DDF7E7] px-[8px] py-[2px] text-[12px] font-[500] leading-5 text-[#18783A]">
                       Active
                     </span>
                   </div>
@@ -7597,11 +7637,28 @@ export default function DetailPage() {
       if (!leadDocumentId) return;
 
       const params = new URLSearchParams();
+
+      /*
+       * `/pipeline/[id]` is the PERSON DETAIL PAGE.
+       *
+       * Keep the exact Firestore pipeline-person document id in the route and
+       * query string so the detail page opens the person that was actually
+       * clicked instead of trying to reconstruct the record from a username.
+       */
       params.set("pipelineId", selectedOutreachListId);
       params.set(
         "pipelineCollection",
         getPipelineCollectionName(selectedOutreachListId),
       );
+      params.set("pipelinePersonId", leadDocumentId);
+
+      if (organisationId) {
+        params.set("organisationId", organisationId);
+      }
+
+      if (workspaceId) {
+        params.set("workspaceId", workspaceId);
+      }
 
       if (lead.personKey) {
         params.set("personKey", lead.personKey);
@@ -7613,6 +7670,10 @@ export default function DetailPage() {
 
       if (lead.conversationId) {
         params.set("conversationId", lead.conversationId);
+      }
+
+      if (lead.trackedSearchId) {
+        params.set("trackedSearchId", lead.trackedSearchId);
       }
 
       let routeDocumentId = leadDocumentId;
@@ -7627,7 +7688,12 @@ export default function DetailPage() {
         `/pipeline/${encodeURIComponent(routeDocumentId)}?${params.toString()}`,
       );
     },
-    [router, selectedOutreachListId],
+    [
+      organisationId,
+      router,
+      selectedOutreachListId,
+      workspaceId,
+    ],
   );
 
   function buildCurrentOutreachHref(nextPipelineId?: string | null) {

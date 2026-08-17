@@ -531,33 +531,48 @@ const STAGE_RANK: Record<Stage, number> = {
 };
 
 const STAGE_PILL_STYLES: Record<Stage, string> = {
-  New: "border-[#d8d3ff] bg-[#f5f3ff] text-[#5d4db3]",
-  Contacted: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
-  Replied: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  Interested: "border-[#ead8c6] bg-[#fbf4ec] text-[#80511c]",
-  Qualified: "border-[#e7ddba] bg-[#fbf8eb] text-[#806b30]",
-  "Call booked": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  Customer: "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
-  Unqualified: "border-[#e7cbc7] bg-[#fbf1ef] text-[#702617]",
+  New: "bg-[#F1F1F3] text-[#66686C]",
+  Contacted: "bg-[#DFF4FA] text-[#176C8A]",
+  Replied: "bg-[#E2F2FB] text-[#1768AE]",
+  Interested: "bg-[#F9EED7] text-[#956A05]",
+  Qualified: "bg-[#DDF7E7] text-[#18783A]",
+  "Call booked": "bg-[#D8F7F5] text-[#137D82]",
+  Customer: "bg-[#D9F7EC] text-[#1A8369]",
+  Unqualified: "bg-[#F9E4EA] text-[#A12A56]",
 };
 
 const INTENT_PILL_STYLES: Record<OpportunityIntent, string> = {
-  "High intent": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  "Problem aware": "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
-  Relevant: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  Unscored: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+  "High intent": "bg-[#DDF7E7] text-[#18783A]",
+  "Problem aware": "bg-[#F0E7FF] text-[#7142B7]",
+  Relevant: "bg-[#E2F2FB] text-[#1768AE]",
+  Unscored: "bg-[#F1F1F3] text-[#66686C]",
 };
 
 const TAG_PILL_STYLES = [
-  "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
-  "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
-  "border-[#ddd8bd] bg-[#f7f5ec] text-[#61592e]",
+  "bg-[#F0E7FF] text-[#7142B7]", // Purple
+  "bg-[#F8E4F1] text-[#A12D71]", // Pink
+  "bg-[#F9E4EA] text-[#A12A56]", // Cherry
+  "bg-[#F9E8E4] text-[#A33B2E]", // Red
+  "bg-[#FAE9DF] text-[#A74519]", // Vermilion
+  "bg-[#F9EAD9] text-[#A25B08]", // Orange
+  "bg-[#F9EED7] text-[#956A05]", // Amber
+  "bg-[#F8F1C7] text-[#7E7200]", // Yellow
+  "bg-[#EAF5D5] text-[#5D7D08]", // Lime
+  "bg-[#DDF5D9] text-[#258438]", // Shamrock
+  "bg-[#DDF7E7] text-[#18783A]", // Green
+  "bg-[#D7F5EC] text-[#187B69]", // Teal
+  "bg-[#D9F7EC] text-[#1A8369]", // Mint
+  "bg-[#D8F7F5] text-[#137D82]", // Turquoise
+  "bg-[#DFF4FA] text-[#176C8A]", // Sky
+  "bg-[#E2F2FB] text-[#1768AE]", // Blue
+  "bg-[#E5F0FB] text-[#2F65AE]", // Indigo
+  "bg-[#E6EEF9] text-[#355EAD]", // Sapphire
+  "bg-[#ECE9FC] text-[#6650B8]", // Violet
+  "bg-[#EFEBFA] text-[#674BB0]", // Grape
 ] as const;
 
 const NEUTRAL_TAG_PILL_STYLE =
-  "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]";
+  "bg-[#F1F1F3] text-[#66686C]";
 
 const INITIAL_PEOPLE: Person[] = [];
 const PEOPLE_SESSION_CACHE_PREFIX = "bantico:people-table:v4:";
@@ -2360,13 +2375,13 @@ function StagePill({ stage }: { stage: Stage }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-full min-w-0 items-center justify-center gap-[4px] truncate px-[7px] text-[11px] font-[500] leading-none outline-none",
         STAGE_PILL_STYLES[stage],
       ].join(" ")}
-      style={{ borderRadius: 6 }}
+      style={{ borderRadius: 5 }}
       title={stage}
     >
-      <span className="min-w-0 truncate leading-5">{stage}</span>
+      <span className="min-w-0 truncate">{stage}</span>
     </span>
   );
 }
@@ -2381,13 +2396,13 @@ function TagPill({
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap px-[7px] text-[11px] font-[500] leading-none outline-none",
         neutral ? NEUTRAL_TAG_PILL_STYLE : getTagPillStyle(tag),
       ].join(" ")}
-      style={{ borderRadius: 6 }}
+      style={{ borderRadius: 5 }}
       title={tag}
     >
-      <span className="whitespace-nowrap leading-5">{tag}</span>
+      <span className="whitespace-nowrap">{tag}</span>
     </span>
   );
 }
@@ -2424,12 +2439,12 @@ function IntentPill({ intent }: { intent: OpportunityIntent }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-md border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-[5px] px-[7px] text-[11px] font-[500] leading-none outline-none",
         INTENT_PILL_STYLES[intent],
       ].join(" ")}
       title={intent}
     >
-      <span className="min-w-0 truncate leading-5">{intent}</span>
+      <span className="min-w-0 truncate">{intent}</span>
     </span>
   );
 }
@@ -6082,7 +6097,7 @@ function openPersonDetails(
 
   return (
     <main
-      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112] md:ml-[250px] md:w-[calc(100%-250px)]"
+      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
@@ -6541,7 +6556,7 @@ function openPersonDetails(
             style={{ borderRadius: 7 }}
           >
             <span
-              className="bg-[#8677ff] px-[5px] py-[1px] text-[12px] font-[600] text-white"
+              className="inline-flex h-[20px] min-w-[20px] items-center justify-center bg-[#F0E7FF] px-[6px] text-[11px] font-[500] leading-none text-[#7142B7]"
               style={{ borderRadius: 5 }}
             >
               {selectedIds.size}
@@ -6923,7 +6938,14 @@ function openPersonDetails(
                             <span className="truncate text-[13px] font-[550] text-[#303236]">
                               u/{candidate.redditUsername}
                             </span>
-                            <span className="shrink-0 rounded-[5px] border border-[#dfe0e3] bg-[#f7f7f7] px-[5px] py-[1px] text-[10px] font-[500] text-[#77797d]">
+                            <span
+                              className={[
+                                "inline-flex h-[20px] shrink-0 items-center justify-center rounded-[5px] px-[7px] text-[11px] font-[500] leading-none",
+                                candidate.origin === "conversation"
+                                  ? "bg-[#DFF4FA] text-[#176C8A]"
+                                  : "bg-[#F0E7FF] text-[#7142B7]",
+                              ].join(" ")}
+                            >
                               {sourceLabel}
                             </span>
                           </span>

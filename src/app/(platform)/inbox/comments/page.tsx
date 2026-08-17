@@ -1612,13 +1612,40 @@ function HeaderButton({
   );
 }
 
+const PASTEL_PILL = {
+  purple: "bg-[#F0E7FF] text-[#7142B7]",
+  pink: "bg-[#F8E4F1] text-[#A12D71]",
+  cherry: "bg-[#F9E4EA] text-[#A12A56]",
+  red: "bg-[#F9E8E4] text-[#A33B2E]",
+  vermilion: "bg-[#FAE9DF] text-[#A74519]",
+  orange: "bg-[#F9EAD9] text-[#A25B08]",
+  amber: "bg-[#F9EED7] text-[#956A05]",
+  yellow: "bg-[#F8F1C7] text-[#7E7200]",
+  lime: "bg-[#EAF5D5] text-[#5D7D08]",
+  shamrock: "bg-[#DDF5D9] text-[#258438]",
+  green: "bg-[#DDF7E7] text-[#18783A]",
+  teal: "bg-[#D7F5EC] text-[#187B69]",
+  mint: "bg-[#D9F7EC] text-[#1A8369]",
+  turquoise: "bg-[#D8F7F5] text-[#137D82]",
+  sky: "bg-[#DFF4FA] text-[#176C8A]",
+  blue: "bg-[#E2F2FB] text-[#1768AE]",
+  indigo: "bg-[#E5F0FB] text-[#2F65AE]",
+  sapphire: "bg-[#E6EEF9] text-[#355EAD]",
+  violet: "bg-[#ECE9FC] text-[#6650B8]",
+  grape: "bg-[#EFEBFA] text-[#674BB0]",
+  neutral: "bg-[#F1F1F3] text-[#66686C]",
+} as const;
+
+const PASTEL_PILL_BASE =
+  "inline-flex h-[20px] shrink-0 items-center justify-center gap-1 rounded-[5px] px-[7px] text-[11px] font-[500] leading-none";
+
 function CountBadge({
   count,
 }: {
   count: number;
 }) {
   return (
-    <span className="ml-[2px] inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#f0f1f2] px-[4px] text-[10px] font-[500] text-[#7a7d82]">
+    <span className={`${PASTEL_PILL_BASE} min-w-[20px] ${PASTEL_PILL.neutral}`}>
       {count}
     </span>
   );
@@ -1717,7 +1744,7 @@ function PostRow({
         </p>
 
         <div className="mt-[7px] flex flex-wrap items-center gap-[5px]">
-          <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#FAFAFA] px-[7px] text-[11px] font-[500] text-[#4f5257] ring-1 ring-inset ring-black/[0.06]">
+          <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
             <MessageCircle className="h-[12px] w-[12px]" />
             {post.commentCount}
             {" comments"}
@@ -1725,7 +1752,7 @@ function PostRow({
 
           {post.potentialRelationships >
           0 ? (
-            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f0eeff] px-[7px] text-[11px] font-[500] text-[#6046a5]">
+            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.purple}`}>
               <Sparkles className="h-[11px] w-[11px]" />
               {
                 post.potentialRelationships
@@ -1829,24 +1856,24 @@ function intentTone(
   intent?: RedditCommentItem["intent"],
 ) {
   if (intent === "Interested") {
-    return "bg-[#edf4b2] text-[#5f691d]";
+    return PASTEL_PILL.green;
   }
 
   if (intent === "Beta tester") {
-    return "bg-[#eee7ff] text-[#6046a5]";
+    return PASTEL_PILL.purple;
   }
 
   if (
     intent === "Research feedback"
   ) {
-    return "bg-[#e8f0ff] text-[#47618d]";
+    return PASTEL_PILL.blue;
   }
 
   if (intent === "Question") {
-    return "bg-[#fff0b9] text-[#755d16]";
+    return PASTEL_PILL.amber;
   }
 
-  return "bg-black/[0.04] text-black/55";
+  return PASTEL_PILL.neutral;
 }
 
 function activityVerb(
@@ -2266,7 +2293,7 @@ function ActivityItem({
           comment.intent !==
             "Low intent" ? (
             <span
-              className={`inline-flex h-[20px] items-center gap-1 rounded-[6px] px-[7px] text-[10.5px] font-[500] ${intentTone(
+              className={`${PASTEL_PILL_BASE} ${intentTone(
                 comment.intent,
               )}`}
             >
@@ -2276,7 +2303,7 @@ function ActivityItem({
           ) : null}
 
           {comment.needsReply ? (
-            <span className="inline-flex h-[20px] items-center rounded-[6px] bg-[#fff4e5] px-[7px] text-[10.5px] font-[500] text-[#8a6124]">
+            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.orange}`}>
               Needs reply
             </span>
           ) : null}
@@ -3089,7 +3116,7 @@ function EmbeddedCommentsPanel({
                           </span>
 
                           <span
-                            className={`inline-flex h-[20px] items-center rounded-[6px] px-[7px] text-[10.5px] font-[500] ${intentTone(
+                            className={`${PASTEL_PILL_BASE} ${intentTone(
                               comment.intent,
                             )}`}
                           >
@@ -3241,7 +3268,7 @@ function EmbeddedCommentsPanel({
             className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-[#fff] px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
           >
             <div className="mb-1 flex items-center justify-between gap-3">
-              <span className="inline-flex max-w-[260px] items-center gap-1 rounded-[5px] bg-black/[0.035] px-[6px] py-[2px] text-[11px] font-[425] text-black/50">
+              <span className={`${PASTEL_PILL_BASE} max-w-[260px] ${PASTEL_PILL.indigo}`}>
                 <MessageCircle className="h-[11px] w-[11px]" />
 
                 <span className="truncate">
@@ -4325,7 +4352,7 @@ export default function CommentsRecordPage() {
               }
             </span>
 
-            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#FAFAFA] px-[7px] ring-1 ring-inset ring-black/[0.055] text-[11px] font-[500] text-[#686b70]">
+            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
               <MessageCircle
                 className="h-[12px] w-[12px]"
                 strokeWidth={1.7}
@@ -4338,7 +4365,7 @@ export default function CommentsRecordPage() {
 
             {selectedPost.needsReplyCount >
             0 ? (
-              <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#fff4e5] px-[7px] text-[11px] font-[500] text-[#8a6124]">
+              <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.orange}`}>
                 {
                   selectedPost.needsReplyCount
                 }

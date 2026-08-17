@@ -633,22 +633,22 @@ const INTENT_RANK: Record<OpportunityIntent, number> = {
 };
 
 const RELATIONSHIP_PILL_COLORS = {
-  purple: "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  indigo: "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
-  blue: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  green: "border-[#c9dfcb] bg-[#eff7f0] text-[#1d571e]",
-  yellow: "border-[#ddd8bd] bg-[#f7f5ec] text-[#61592e]",
-  orange: "border-[#ead8c6] bg-[#fbf4ec] text-[#80511c]",
-  red: "border-[#e7cbc7] bg-[#fbf1ef] text-[#702617]",
-  neutral: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+  purple: "bg-[#F0E7FF] text-[#7142B7]",
+  indigo: "bg-[#E5F0FB] text-[#2F65AE]",
+  blue: "bg-[#E2F2FB] text-[#1768AE]",
+  green: "bg-[#DDF7E7] text-[#18783A]",
+  yellow: "bg-[#F8F1C7] text-[#7E7200]",
+  orange: "bg-[#F9EAD9] text-[#A25B08]",
+  red: "bg-[#F9E4EA] text-[#A12A56]",
+  neutral: "bg-[#F1F1F3] text-[#66686C]",
 } as const;
 
 const RELATIONSHIP_PILL_BASE_CLASS =
-  "inline-flex h-6 max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none";
+  "inline-flex h-[20px] max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap px-[7px] text-[11px] font-[500] leading-none outline-none";
 
 const INTENT_PILL_STYLES: Record<OpportunityIntent, string> = {
   "High intent": RELATIONSHIP_PILL_COLORS.green,
-  "Problem aware": RELATIONSHIP_PILL_COLORS.red,
+  "Problem aware": RELATIONSHIP_PILL_COLORS.purple,
   Relevant: RELATIONSHIP_PILL_COLORS.blue,
   Unscored: RELATIONSHIP_PILL_COLORS.neutral,
 };
@@ -2050,10 +2050,10 @@ function IntentPill({ intent }: { intent: OpportunityIntent }) {
         RELATIONSHIP_PILL_BASE_CLASS,
         INTENT_PILL_STYLES[intent],
       ].join(" ")}
-      style={{ borderRadius: 6 }}
+      style={{ borderRadius: 5 }}
       title={intent}
     >
-      <span className="whitespace-nowrap leading-5">{intent}</span>
+      <span className="whitespace-nowrap">{intent}</span>
     </span>
   );
 }
@@ -4277,7 +4277,7 @@ export default function WatchlistsPage() {
                       ? "text-[#4f8a5e]"
                       : "text-[#9da0a5] hover:bg-black/[0.04]",
                   ].join(" ")}
-                  style={{ borderRadius: 6 }}
+                  style={{ borderRadius: 5 }}
                 >
                   {savingRelationship ? (
                     <LoaderCircle
@@ -4309,9 +4309,9 @@ export default function WatchlistsPage() {
                 RELATIONSHIP_PILL_BASE_CLASS,
                 RELATIONSHIP_PILL_COLORS.purple,
               ].join(" ")}
-              style={{ borderRadius: 6 }}
+              style={{ borderRadius: 5 }}
             >
-              <span className="whitespace-nowrap leading-5">
+              <span className="whitespace-nowrap">
                 {opportunity.newActivityCount} new
               </span>
             </span>
@@ -4412,9 +4412,9 @@ export default function WatchlistsPage() {
                 ? RELATIONSHIP_PILL_COLORS.green
                 : RELATIONSHIP_PILL_COLORS.neutral,
             ].join(" ")}
-            style={{ borderRadius: 6 }}
+            style={{ borderRadius: 5 }}
           >
-            <span className="whitespace-nowrap leading-5">
+            <span className="whitespace-nowrap">
               {opportunity.isRelationship
                 ? opportunity.relationshipStage || "Relationship"
                 : "Not added"}

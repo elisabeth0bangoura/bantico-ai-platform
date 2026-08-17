@@ -1748,6 +1748,22 @@ export default function PersonDetailPage() {
       : "pipelines";
   const isPersonalDm =
     selectedPipelineCollection === "Pipelines";
+
+  /*
+   * The Pipeline board passes the exact canonical workspace and person
+   * document that produced the clicked card.
+   */
+  const selectedOrganisationId =
+    searchParams.get("organisationId")?.trim() ||
+    searchParams.get("organizationId")?.trim() ||
+    "";
+  const selectedWorkspaceId =
+    searchParams.get("workspaceId")?.trim() ||
+    searchParams.get("workSpaceId")?.trim() ||
+    "";
+  const selectedPipelinePersonId = decodeRouteValue(
+    searchParams.get("pipelinePersonId")?.trim() || "",
+  );
   const selectedPipelinePersonKey = decodeRouteValue(
     searchParams.get("personKey")?.trim() || "",
   );
@@ -1874,6 +1890,10 @@ export default function PersonDetailPage() {
         const pipelinePersonIdCandidates = Array.from(
           new Set(
             [
+              selectedPipelinePersonId,
+              selectedPipelinePersonId
+                ? encodeURIComponent(selectedPipelinePersonId)
+                : "",
               canonicalRelationshipId,
               activePersonId,
               encodeURIComponent(activePersonId),
@@ -1894,24 +1914,62 @@ export default function PersonDetailPage() {
         let pipelinePersonData: DocumentData | null = null;
 
         if (selectedPipelineId) {
-          for (const candidateId of pipelinePersonIdCandidates) {
-            const candidateSnapshot = await getDoc(
-              doc(
-                db,
-                "users",
-                activeUserId,
-                selectedPipelineCollection,
-                selectedPipelineId,
-                "people",
-                candidateId,
-              ),
-            );
+          /*
+           * CURRENT CANONICAL PIPELINE STORAGE
+           *
+           * Organisation/{organisationId}/WorkSpace/{workspaceId}/
+           * pipelines/{pipelineId}/people/{pipelinePersonId}
+           *
+           * This is the same source used by the Pipeline board.
+           */
+          if (selectedOrganisationId && selectedWorkspaceId) {
+            for (const candidateId of pipelinePersonIdCandidates) {
+              const candidateSnapshot = await getDoc(
+                doc(
+                  db,
+                  "Organisation",
+                  selectedOrganisationId,
+                  "WorkSpace",
+                  selectedWorkspaceId,
+                  "pipelines",
+                  selectedPipelineId,
+                  "people",
+                  candidateId,
+                ),
+              );
 
-            if (!candidateSnapshot.exists()) continue;
+              if (!candidateSnapshot.exists()) continue;
 
-            pipelinePersonDocumentId = candidateSnapshot.id;
-            pipelinePersonData = candidateSnapshot.data();
-            break;
+              pipelinePersonDocumentId = candidateSnapshot.id;
+              pipelinePersonData = candidateSnapshot.data();
+              break;
+            }
+          }
+
+          /*
+           * Legacy fallback for older/bookmarked pipeline links.
+           * Do not use this when the canonical workspace document was found.
+           */
+          if (!pipelinePersonData) {
+            for (const candidateId of pipelinePersonIdCandidates) {
+              const candidateSnapshot = await getDoc(
+                doc(
+                  db,
+                  "users",
+                  activeUserId,
+                  selectedPipelineCollection,
+                  selectedPipelineId,
+                  "people",
+                  candidateId,
+                ),
+              );
+
+              if (!candidateSnapshot.exists()) continue;
+
+              pipelinePersonDocumentId = candidateSnapshot.id;
+              pipelinePersonData = candidateSnapshot.data();
+              break;
+            }
           }
         }
 
@@ -1924,6 +1982,83 @@ export default function PersonDetailPage() {
         const pipelinePersonKey =
           readString(pipelinePersonData?.personKey) ||
           selectedPipelinePersonKey;
+
+        /*
+         * IMPORTANT:
+         * If the clicked Pipeline card resolved from the canonical workspace
+         * path, render it immediately. Do NOT keep the whole detail page behind
+         * legacy relationship/chat enrichment reads.
+         */
+        if (
+          pipelinePersonData &&
+          pipelinePersonDocumentId &&
+          !cancelled
+        ) {
+          const immediatePipelineRecord =
+            mapRelationshipDocument({
+              id: pipelinePersonDocumentId,
+              data: () => pipelinePersonData as DocumentData,
+            });
+
+          const immediateRelationshipDocumentId =
+            pipelineRelationshipId ||
+            getCanonicalRelationshipDocumentId(
+              pipelinePersonKey ||
+                immediatePipelineRecord.redditUsername ||
+                activePersonId,
+            );
+
+          setRelationshipDocumentId(
+            immediateRelationshipDocumentId,
+          );
+          setOpportunityResultId(
+            readString(
+              pipelinePersonData.opportunityResultId,
+            ),
+          );
+          setResolvedTrackedSearchId(
+            readString(
+              pipelinePersonData.trackedSearchDocumentId,
+            ) ||
+              readString(
+                pipelinePersonData.trackedSearchId,
+              ) ||
+              selectedTrackedSearchId,
+          );
+          setRelationship({
+            ...immediatePipelineRecord,
+            id: immediateRelationshipDocumentId,
+          });
+          setTimeline([
+            {
+              id: `pipeline-${pipelinePersonDocumentId}`,
+              kind: "system",
+              actor: "Bantico",
+              action: "added this person to the pipeline",
+              body:
+                readString(
+                  pipelinePersonData.opportunityName,
+                ) ||
+                readString(
+                  pipelinePersonData.latestEvidenceTitle,
+                ) ||
+                readString(
+                  pipelinePersonData.nextStep,
+                ),
+              timestampMs:
+                toMillis(
+                  pipelinePersonData.createdAt,
+                ) ||
+                immediatePipelineRecord.createdAtMs ||
+                immediatePipelineRecord.updatedAtMs,
+            },
+          ]);
+          setSelectedListIds(
+            immediatePipelineRecord.listIds,
+          );
+          setLoading(false);
+          coreLoaded = true;
+        }
 
         const relationshipIdCandidates = Array.from(
           new Set(
@@ -2325,8 +2460,9 @@ export default function PersonDetailPage() {
               : "This opportunity could not be loaded.",
           );
         } else if (!cancelled) {
-          showAnalysisNotice(
-            "Some additional details could not be loaded. The opportunity itself is still available.",
+          console.warn(
+            "Some optional person-detail enrichment could not be loaded:",
+            error,
           );
         }
       } finally {
@@ -2344,10 +2480,13 @@ export default function PersonDetailPage() {
     };
   }, [
     activePersonIdentity,
+    selectedOrganisationId,
     selectedPipelineCollection,
     selectedPipelineId,
+    selectedPipelinePersonId,
     selectedPipelinePersonKey,
     selectedTrackedSearchId,
+    selectedWorkspaceId,
     userId,
   ]);
 
@@ -2982,7 +3121,7 @@ export default function PersonDetailPage() {
             ? selectedPipelineCollection
             : undefined,
           pipelinePersonId: isPersonalDm
-            ? personId
+            ? selectedPipelinePersonId || personId
             : undefined,
           personKey: isPersonalDm
             ? selectedPipelinePersonKey || activePersonIdentity
@@ -3094,7 +3233,8 @@ export default function PersonDetailPage() {
             pipelineId: selectedPipelineId,
             pipelineCollection:
               selectedPipelineCollection,
-            pipelinePersonId: personId,
+            pipelinePersonId:
+              selectedPipelinePersonId || personId,
             personKey:
               selectedPipelinePersonKey ||
               activePersonIdentity,

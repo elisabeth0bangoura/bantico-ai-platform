@@ -22,6 +22,10 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
+import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -55,6 +59,7 @@ type OpportunityIntent =
   | "Unscored";
 
 type OpportunityStatus = "New" | "Reviewing" | "Saved" | "Dismissed";
+type OpportunityFeedbackDecision = "relevant" | "irrelevant";
 
 type TrackedSearch = {
   id: string;
@@ -452,10 +457,11 @@ const INTENT_RANK: Record<OpportunityIntent, number> = {
 };
 
 const INTENT_PILL_STYLES: Record<OpportunityIntent, string> = {
-  "High intent": "border-[#d9cdea] bg-[#f4effa] text-[#4a3076]",
-  "Problem aware": "border-[#ced4e9] bg-[#f0f2f9] text-[#2a3677]",
-  Relevant: "border-[#cbdce8] bg-[#eef5fa] text-[#224a73]",
-  Unscored: "border-[#d7d8dc] bg-[#f5f5f6] text-[#4f5155]",
+  // Status colors
+  "High intent": "bg-[#DDF6E8] text-[#187A45]",
+  "Problem aware": "bg-[#ECE8FA] text-[#5B46A8]",
+  Relevant: "bg-[#E1F1FB] text-[#2472A4]",
+  Unscored: "bg-[#F1F1F3] text-[#67696E]",
 };
 
 function readString(value: unknown) {
@@ -549,6 +555,19 @@ function getOpportunityRelationshipDocumentId(opportunity: Opportunity) {
 
   // Keep the same deterministic ID used by the relationship detail page.
   return encodeURIComponent(`reddit:${username}`);
+}
+
+function getOpportunityFeedbackDocumentId(
+  opportunity: Opportunity,
+  trackedSearch: TrackedSearch | null,
+) {
+  const trackedSearchId =
+    trackedSearch?.searchId ||
+    trackedSearch?.id ||
+    opportunity.searchIds[0] ||
+    "all";
+
+  return encodeURIComponent(`${trackedSearchId}::${opportunity.personKey}`);
 }
 
 function buildOpportunityRelationshipData(
@@ -1110,7 +1129,7 @@ function IntentPill({ intent }: { intent: OpportunityIntent }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-md border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[24px] max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-[6px] px-[8px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
         INTENT_PILL_STYLES[intent],
       ].join(" ")}
       title={intent}
@@ -1251,22 +1270,36 @@ function NeutralPersonAvatar({
 
 function OpportunityHoverCard({
   card,
+  relationshipAdded,
+  watchlistAdded,
+  qualityDecision,
   onMouseEnter,
   onMouseLeave,
   onOpenPerson,
   onOpenEvidence,
   onAddRelationship,
   onAddWatchlist,
+  onMarkRelevant,
+  onMarkIrrelevant,
 }: {
   card: NonNullable<OpportunityHoverCardState>;
+  relationshipAdded: boolean;
+  watchlistAdded: boolean;
+  qualityDecision: OpportunityFeedbackDecision | null;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onOpenPerson: (opportunity: Opportunity) => void;
   onOpenEvidence: (opportunity: Opportunity) => void;
-  onAddRelationship: (opportunity: Opportunity) => void;
-  onAddWatchlist: (opportunity: Opportunity) => void;
+  onAddRelationship: (opportunity: Opportunity) => Promise<boolean>;
+  onAddWatchlist: (opportunity: Opportunity) => Promise<boolean>;
+  onMarkRelevant: (opportunity: Opportunity) => Promise<boolean>;
+  onMarkIrrelevant: (opportunity: Opportunity) => Promise<boolean>;
 }) {
   const { opportunity } = card;
+  const [isAddingRelationship, setIsAddingRelationship] = useState(false);
+  const [isAddingWatchlist, setIsAddingWatchlist] = useState(false);
+  const [qualityPending, setQualityPending] =
+    useState<OpportunityFeedbackDecision | null>(null);
   const subredditLabel = opportunity.subreddit
     ? `r/${opportunity.subreddit.replace(/^r\//i, "")}`
     : "Reddit";
@@ -1279,7 +1312,7 @@ function OpportunityHoverCard({
     .filter(Boolean)
     .join(" · ");
   const interactionLabel =
-    opportunity.status === "Saved"
+    relationshipAdded || opportunity.status === "Saved"
       ? "Saved relationship"
       : opportunity.status === "Reviewing"
         ? "Reviewing this opportunity"
@@ -1393,25 +1426,133 @@ function OpportunityHoverCard({
           </div>
         </div>
 
-        <div className="flex h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
+        <div className="flex h-[44px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
           <button
             type="button"
-            onClick={() => void onAddRelationship(opportunity)}
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dfe0e3] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#44464a] hover:bg-[#f6f6f6]"
-            style={{ borderRadius: 8 }}
+            disabled={qualityPending !== null}
+            onClick={async (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+
+              if (qualityDecision === "relevant" || qualityPending) return;
+
+              setQualityPending("relevant");
+              try {
+                await onMarkRelevant(opportunity);
+              } finally {
+                setQualityPending(null);
+              }
+            }}
+            className={[
+              "inline-flex h-[28px] items-center gap-[6px] rounded-[7px] px-[8px] text-[12px] font-[500] transition-colors disabled:cursor-default",
+              qualityDecision === "relevant"
+                ? "bg-[#DDF6E8] text-[#187A45]"
+                : "border border-[#dfe0e3] bg-[#FAFAFA] text-[#55575b] hover:bg-[#f6f6f6]",
+            ].join(" ")}
           >
-            <UserRound className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Add relationship
+            <Check className="h-[13px] w-[13px]" strokeWidth={2} />
+            {qualityPending === "relevant" ? "Saving…" : "Relevant"}
           </button>
 
           <button
             type="button"
-            onClick={() => void onAddWatchlist(opportunity)}
-            className="inline-flex h-[30px] items-center gap-[6px] border border-[#dfe0e3] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#44464a] hover:bg-[#f6f6f6]"
+            disabled={qualityPending !== null}
+            onClick={async (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+
+              if (qualityDecision === "irrelevant" || qualityPending) return;
+
+              setQualityPending("irrelevant");
+              try {
+                await onMarkIrrelevant(opportunity);
+              } finally {
+                setQualityPending(null);
+              }
+            }}
+            className={[
+              "inline-flex h-[28px] items-center gap-[6px] rounded-[7px] px-[8px] text-[12px] font-[500] transition-colors disabled:cursor-default",
+              qualityDecision === "irrelevant"
+                ? "bg-[#FDECEC] text-[#A24B4B]"
+                : "border border-[#dfe0e3] bg-[#FAFAFA] text-[#55575b] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+          >
+            <EyeOff className="h-[13px] w-[13px]" strokeWidth={1.8} />
+            {qualityPending === "irrelevant" ? "Saving…" : "Not relevant"}
+          </button>
+        </div>
+
+        <div className="flex h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
+          <button
+            type="button"
+            disabled={relationshipAdded || isAddingRelationship}
+            onClick={async (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+
+              if (relationshipAdded || isAddingRelationship) return;
+
+              setIsAddingRelationship(true);
+              try {
+                await onAddRelationship(opportunity);
+              } finally {
+                setIsAddingRelationship(false);
+              }
+            }}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] transition-colors disabled:cursor-default",
+              relationshipAdded
+                ? "border-[#d8e7d8] bg-[#f4faf4] text-[#397239]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
             style={{ borderRadius: 8 }}
           >
-            <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
-            Add to watchlist
+            {relationshipAdded ? (
+              <Check className="h-[14px] w-[14px]" strokeWidth={2} />
+            ) : (
+              <UserRound className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {relationshipAdded
+              ? "Added"
+              : isAddingRelationship
+                ? "Adding…"
+                : "Add relationship"}
+          </button>
+
+          <button
+            type="button"
+            disabled={watchlistAdded || isAddingWatchlist}
+            onClick={async (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+
+              if (watchlistAdded || isAddingWatchlist) return;
+
+              setIsAddingWatchlist(true);
+              try {
+                await onAddWatchlist(opportunity);
+              } finally {
+                setIsAddingWatchlist(false);
+              }
+            }}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500] transition-colors disabled:cursor-default",
+              watchlistAdded
+                ? "border-[#d8e7d8] bg-[#f4faf4] text-[#397239]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{ borderRadius: 8 }}
+          >
+            {watchlistAdded ? (
+              <Check className="h-[14px] w-[14px]" strokeWidth={2} />
+            ) : (
+              <BookmarkPlus className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            )}
+            {watchlistAdded
+              ? "Watching"
+              : isAddingWatchlist
+                ? "Adding…"
+                : "Add to watchlist"}
           </button>
         </div>
       </div>
@@ -1449,6 +1590,15 @@ function OpportunityFeedPageContent() {
     useState<AddColumnMenuState>(null);
   const [hydrated, setHydrated] = useState(false);
   const [hoverCard, setHoverCard] = useState<OpportunityHoverCardState>(null);
+  const [addedRelationshipIds, setAddedRelationshipIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [addedWatchlistIds, setAddedWatchlistIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [opportunityFeedback, setOpportunityFeedback] = useState<
+    Record<string, OpportunityFeedbackDecision>
+  >({});
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const footerTrackRef = useRef<HTMLDivElement | null>(null);
@@ -1560,6 +1710,41 @@ function OpportunityFeedPageContent() {
         console.error("Tracked searches could not be loaded", error);
         setLoadError("Tracked searches could not be loaded from Firebase.");
         setIsLoading(false);
+      },
+    );
+  }, [workspaceContext]);
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setOpportunityFeedback({});
+      return;
+    }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+    const feedbackRef = collection(workspaceRef, "opportunityFeedback");
+
+    return onSnapshot(
+      feedbackRef,
+      (snapshot) => {
+        const nextFeedback: Record<string, OpportunityFeedbackDecision> = {};
+
+        snapshot.docs.forEach((feedbackDocument) => {
+          const decision = readString(
+            (feedbackDocument.data() as Record<string, unknown>).decision,
+          ).toLowerCase();
+
+          if (decision === "relevant" || decision === "irrelevant") {
+            nextFeedback[feedbackDocument.id] = decision;
+          }
+        });
+
+        setOpportunityFeedback(nextFeedback);
+      },
+      (error) => {
+        console.error("Opportunity feedback could not be loaded", error);
       },
     );
   }, [workspaceContext]);
@@ -2052,7 +2237,7 @@ function OpportunityFeedPageContent() {
 
     hoverOpenTimerRef.current = setTimeout(() => {
       const cardWidth = 340;
-      const estimatedCardHeight = 240;
+      const estimatedCardHeight = 330;
       const viewportPadding = 12;
       const gap = 4;
 
@@ -2131,10 +2316,127 @@ function OpportunityFeedPageContent() {
     };
   }
 
-  async function addRelationship(opportunity: Opportunity) {
+  async function markOpportunityQuality(
+    opportunity: Opportunity,
+    decision: OpportunityFeedbackDecision,
+  ): Promise<boolean> {
     if (!workspaceContext) {
       setLoadError("Your Bantico organisation/workspace is not loaded yet.");
-      return;
+      return false;
+    }
+
+    const currentUser = auth.currentUser;
+
+    if (!currentUser) {
+      setLoadError("You must be signed in to review an opportunity.");
+      return false;
+    }
+
+    const workspaceRef = getWorkspaceDocumentRef(
+      workspaceContext.organisationId,
+      workspaceContext.workspaceId,
+    );
+    const feedbackDocumentId = getOpportunityFeedbackDocumentId(
+      opportunity,
+      selectedTrackedSearch,
+    );
+    const feedbackRef = doc(
+      collection(workspaceRef, "opportunityFeedback"),
+      feedbackDocumentId,
+    );
+
+    try {
+      const existingFeedback = await getDoc(feedbackRef);
+      const previousDecision = existingFeedback.exists()
+        ? readString(
+            (existingFeedback.data() as Record<string, unknown>).decision,
+          ).toLowerCase()
+        : "";
+
+      if (previousDecision === decision) {
+        return true;
+      }
+
+      const trackedSearchId =
+        selectedTrackedSearch?.searchId ||
+        selectedTrackedSearch?.id ||
+        opportunity.searchIds[0] ||
+        "";
+      const trackedSearchName =
+        selectedTrackedSearch?.name ||
+        opportunity.searchNames[0] ||
+        "";
+
+      await setDoc(
+        feedbackRef,
+        {
+          opportunityId: opportunity.id,
+          personKey: opportunity.personKey,
+          platform: "reddit",
+          source: "opportunity_feed",
+          decision,
+          redditUsername: opportunity.redditUsername,
+          trackedSearchId,
+          trackedSearchName,
+          trackedSearchIds: opportunity.searchIds,
+          trackedSearchNames: opportunity.searchNames,
+          intent: opportunity.intent,
+          matchScore: opportunity.matchScore,
+          reason: opportunity.reason,
+          evidenceUrl: opportunity.latestEvidenceUrl,
+          previousDecision: previousDecision || null,
+          reviewedByUid: currentUser.uid,
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          updatedAt: serverTimestamp(),
+          ...(existingFeedback.exists()
+            ? {}
+            : { createdAt: serverTimestamp() }),
+        },
+        { merge: true },
+      );
+
+      identifyMixpanelUser(currentUser.uid);
+      trackMixpanel(
+        decision === "relevant"
+          ? "Opportunity Marked Relevant"
+          : "Opportunity Marked Irrelevant",
+        {
+          userId: currentUser.uid,
+          source: "opportunity_feed",
+          platform: "reddit",
+          opportunityId: opportunity.id,
+          personKey: opportunity.personKey,
+          redditUsername: opportunity.redditUsername,
+          trackedSearchId,
+          trackedSearchName,
+          intent: opportunity.intent,
+          matchScore: opportunity.matchScore,
+          previousDecision: previousDecision || "",
+        },
+      );
+
+      setOpportunityFeedback((current) => ({
+        ...current,
+        [feedbackDocumentId]: decision,
+      }));
+      setLoadError(null);
+      return true;
+    } catch (error) {
+      console.error("Opportunity feedback could not be saved", error);
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : "Could not save your opportunity feedback.",
+      );
+      return false;
+    }
+  }
+
+  async function addRelationship(opportunity: Opportunity): Promise<boolean> {
+    if (!workspaceContext) {
+      setLoadError("Your Bantico organisation/workspace is not loaded yet.");
+      return false;
     }
 
     const relationshipDocumentId =
@@ -2142,7 +2444,7 @@ function OpportunityFeedPageContent() {
 
     if (!relationshipDocumentId) {
       setLoadError("This Reddit profile cannot be saved as a relationship.");
-      return;
+      return false;
     }
 
     const workspaceRef = getWorkspaceDocumentRef(
@@ -2171,6 +2473,36 @@ function OpportunityFeedPageContent() {
         { merge: true },
       );
 
+      const currentUser = auth.currentUser;
+
+      if (!existingRelationship.exists() && currentUser) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Relationship Added", {
+          userId: currentUser.uid,
+          source: "opportunity_feed",
+          platform: "reddit",
+          relationshipId: relationshipDocumentId,
+          redditUsername: opportunity.redditUsername,
+          trackedSearchId:
+            selectedTrackedSearch?.searchId ||
+            selectedTrackedSearch?.id ||
+            opportunity.searchIds[0] ||
+            "",
+          trackedSearchName:
+            selectedTrackedSearch?.name ||
+            opportunity.searchNames[0] ||
+            "",
+          intent: opportunity.intent,
+          matchScore: opportunity.matchScore,
+        });
+      }
+
+      setAddedRelationshipIds((current) => {
+        const next = new Set(current);
+        next.add(opportunity.id);
+        return next;
+      });
+
       window.dispatchEvent(
         new CustomEvent("bantico:opportunity-add-relationship", {
           detail: getOpportunityActionDetail(opportunity),
@@ -2178,6 +2510,7 @@ function OpportunityFeedPageContent() {
       );
 
       setLoadError(null);
+      return true;
     } catch (error) {
       console.error("Relationship could not be saved", error);
       setLoadError(
@@ -2185,13 +2518,14 @@ function OpportunityFeedPageContent() {
           ? error.message
           : "Could not save this relationship.",
       );
+      return false;
     }
   }
 
-  async function addWatchlist(opportunity: Opportunity) {
+  async function addWatchlist(opportunity: Opportunity): Promise<boolean> {
     if (!workspaceContext) {
       setLoadError("Your Bantico organisation/workspace is not loaded yet.");
-      return;
+      return false;
     }
 
     const relationshipDocumentId =
@@ -2199,7 +2533,7 @@ function OpportunityFeedPageContent() {
 
     if (!relationshipDocumentId) {
       setLoadError("This Reddit profile cannot be added to the watchlist.");
-      return;
+      return false;
     }
 
     const workspaceRef = getWorkspaceDocumentRef(
@@ -2230,6 +2564,34 @@ function OpportunityFeedPageContent() {
         { merge: true },
       );
 
+      const currentUser = auth.currentUser;
+
+      if (!existingWatchlistEntry.exists() && currentUser) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Watchlist User Added", {
+          userId: currentUser.uid,
+          source: "opportunity_feed",
+          platform: "reddit",
+          redditUsername: opportunity.redditUsername,
+          relationshipId: relationshipDocumentId,
+          trackedSearchId: selectedTrackedSearch?.searchId ||
+            selectedTrackedSearch?.id ||
+            opportunity.searchIds[0] ||
+            "",
+          trackedSearchName: selectedTrackedSearch?.name ||
+            opportunity.searchNames[0] ||
+            "",
+          intent: opportunity.intent,
+          matchScore: opportunity.matchScore,
+        });
+      }
+
+      setAddedWatchlistIds((current) => {
+        const next = new Set(current);
+        next.add(opportunity.id);
+        return next;
+      });
+
       window.dispatchEvent(
         new CustomEvent("bantico:opportunity-add-watchlist", {
           detail: getOpportunityActionDetail(opportunity),
@@ -2237,6 +2599,7 @@ function OpportunityFeedPageContent() {
       );
 
       setLoadError(null);
+      return true;
     } catch (error) {
       console.error("Watchlist could not be saved", error);
       setLoadError(
@@ -2244,6 +2607,7 @@ function OpportunityFeedPageContent() {
           ? error.message
           : "Could not add this person to the watchlist.",
       );
+      return false;
     }
   }
 
@@ -2443,7 +2807,7 @@ function OpportunityFeedPageContent() {
 
   return (
     <main
-      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112] md:ml-[250px] md:w-[calc(100%-250px)]"
+      className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
@@ -3024,12 +3388,31 @@ function OpportunityFeedPageContent() {
         ? createPortal(
             <OpportunityHoverCard
               card={hoverCard}
+              relationshipAdded={
+                hoverCard.opportunity.status === "Saved" ||
+                addedRelationshipIds.has(hoverCard.opportunity.id)
+              }
+              watchlistAdded={addedWatchlistIds.has(hoverCard.opportunity.id)}
+              qualityDecision={
+                opportunityFeedback[
+                  getOpportunityFeedbackDocumentId(
+                    hoverCard.opportunity,
+                    selectedTrackedSearch,
+                  )
+                ] || null
+              }
               onMouseEnter={cancelHoverClose}
               onMouseLeave={scheduleHoverClose}
               onOpenPerson={openOpportunityPerson}
               onOpenEvidence={openEvidence}
               onAddRelationship={addRelationship}
               onAddWatchlist={addWatchlist}
+              onMarkRelevant={(opportunity) =>
+                markOpportunityQuality(opportunity, "relevant")
+              }
+              onMarkIrrelevant={(opportunity) =>
+                markOpportunityQuality(opportunity, "irrelevant")
+              }
             />,
             document.body,
           )

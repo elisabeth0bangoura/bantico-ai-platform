@@ -993,6 +993,8 @@ export default function BusinessPage() {
             "business",
           stepNumber: 2,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
         },
       );
     }
@@ -1142,8 +1144,9 @@ export default function BusinessPage() {
       );
 
     if (
-      companyWebsite.length < 3 ||
-      businessName.length < 2 ||
+      !signup.country.trim() ||
+      !signup.employeeCount.trim() ||
+      !signup.heardAbout.trim() ||
       savingRef.current
     ) {
       return;
@@ -1203,10 +1206,18 @@ export default function BusinessPage() {
       batch.set(
         organisationRef,
         {
-          name:
-            businessName,
-          businessName,
-          companyWebsite,
+          ...(businessName
+            ? {
+                name:
+                  businessName,
+                businessName,
+              }
+            : {}),
+          ...(companyWebsite
+            ? {
+                companyWebsite,
+              }
+            : {}),
           country:
             signup.country,
           employeeCount:
@@ -1233,10 +1244,18 @@ export default function BusinessPage() {
       batch.set(
         workspaceRef,
         {
-          name:
-            businessName,
-          businessName,
-          companyWebsite,
+          ...(businessName
+            ? {
+                name:
+                  businessName,
+                businessName,
+              }
+            : {}),
+          ...(companyWebsite
+            ? {
+                companyWebsite,
+              }
+            : {}),
           country:
             signup.country,
           employeeCount:
@@ -1309,6 +1328,8 @@ export default function BusinessPage() {
             "business",
           stepNumber: 2,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
           businessName,
           companyWebsite,
           country:
@@ -1347,9 +1368,9 @@ export default function BusinessPage() {
   }
 
   const canContinue =
-    signup.companyWebsite
-      .trim()
-      .length >= 3 &&
+    signup.country.trim().length > 0 &&
+    signup.employeeCount.trim().length > 0 &&
+    signup.heardAbout.trim().length > 0 &&
     !savingRef.current;
 
 

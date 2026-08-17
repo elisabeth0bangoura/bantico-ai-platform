@@ -364,7 +364,7 @@ function ProgressLine({
 }: {
   step: number;
 }) {
-  const total = 9;
+  const total = 10;
 
   const targetProgress =
     (step / total) * 100;
@@ -1184,17 +1184,31 @@ if (!paywallViewedRef.current) {
 
   trackMixpanel("Onboarding Step Viewed", {
     step: "paywall",
-    stepNumber: 10,
+    stepNumber: 9,
     totalSteps: 10,
     organisationId,
     workspaceId,
+    funnel: "signup_paid_activation",
   });
 
+  trackMixpanel("Pricing Viewed", {
+    page: "/signup/paywall",
+    step: "paywall",
+    stepNumber: 9,
+    organisationId,
+    workspaceId,
+    plan: nextSignup.selectedPlan,
+    billingCycle: nextSignup.billingCycle,
+    funnel: "signup_paid_activation",
+  });
+
+  // Keep the older diagnostic event too so existing Mixpanel reports do not break.
   trackMixpanel("Paywall Viewed", {
     organisationId,
     workspaceId,
     plan: nextSignup.selectedPlan,
     billingCycle: nextSignup.billingCycle,
+    funnel: "signup_paid_activation",
   });
 }
 
@@ -1256,6 +1270,8 @@ if (!paywallViewedRef.current) {
               nextSignup.billingCycle,
             source:
               "stripe_checkout",
+            funnel:
+              "signup_paid_activation",
             secondsInCheckout:
               typeof checkoutStarted
                 .startedAt ===
@@ -1285,6 +1301,8 @@ if (!paywallViewedRef.current) {
               nextSignup.billingCycle,
             source:
               "stripe_checkout",
+            funnel:
+              "signup_paid_activation",
           },
         );
       }
@@ -1344,13 +1362,6 @@ if (!paywallViewedRef.current) {
       const interval =
         signup.billingCycle === "yearly" ? "year" : "month";
 
-      trackMixpanel("Checkout Started", {
-        organisationId,
-        workspaceId,
-        plan: selectedPlan.id,
-        billingCycle: signup.billingCycle,
-      });
-
       const idToken = await currentUser.getIdToken();
       const response = await fetch(
         "/api/stripe/create-checkout-session",
@@ -1396,6 +1407,21 @@ if (!paywallViewedRef.current) {
         }),
       );
 
+      trackMixpanel("Checkout Started", {
+        userId: currentUser.uid,
+        source: "paywall",
+        platform: "stripe",
+        page: "/signup/paywall",
+        step: "paywall",
+        stepNumber: 9,
+        organisationId,
+        workspaceId,
+        plan: selectedPlan.id,
+        billingCycle: signup.billingCycle,
+        interval,
+        funnel: "signup_paid_activation",
+      });
+
       window.location.assign(data.url);
     } catch (error) {
       console.warn("Could not start Stripe Checkout:", error);
@@ -1423,6 +1449,8 @@ if (!paywallViewedRef.current) {
             selectedPlan.id,
           billingCycle:
             signup.billingCycle,
+          funnel:
+            "signup_paid_activation",
           error:
             error instanceof Error
               ? error.message
@@ -1476,6 +1504,8 @@ if (!paywallViewedRef.current) {
           signup.billingCycle,
         billingCycle:
           cycle,
+        funnel:
+          "signup_paid_activation",
       },
     );
 
@@ -1553,6 +1583,8 @@ if (!paywallViewedRef.current) {
                       signup.selectedPlan,
                     billingCycle:
                       signup.billingCycle,
+                    funnel:
+                      "signup_paid_activation",
                   },
                 );
 

@@ -590,6 +590,8 @@ export default function ToolsPage() {
             "tools",
           stepNumber: 6,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
         },
       );
     }
@@ -805,6 +807,8 @@ export default function ToolsPage() {
             "tools",
           stepNumber: 6,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
           tools,
           toolsCount:
             tools.length,

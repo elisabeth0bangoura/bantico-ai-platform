@@ -898,6 +898,8 @@ export default function OfferingPage() {
             "offering",
           stepNumber: 5,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
         },
       );
     }
@@ -966,6 +968,8 @@ export default function OfferingPage() {
           "offering",
         stepNumber: 5,
         websiteUrl,
+        funnel:
+          "signup_paid_activation",
       },
     );
 
@@ -1012,6 +1016,8 @@ export default function OfferingPage() {
           step:
             "offering",
           stepNumber: 5,
+          funnel:
+            "signup_paid_activation",
           websiteUrl:
             analysis.websiteUrl ||
             websiteUrl,
@@ -1057,6 +1063,8 @@ export default function OfferingPage() {
           step:
             "offering",
           stepNumber: 5,
+          funnel:
+            "signup_paid_activation",
           websiteUrl,
           error:
             message,
@@ -1226,6 +1234,8 @@ export default function OfferingPage() {
             "offering",
           stepNumber: 5,
           totalSteps: 10,
+          funnel:
+            "signup_paid_activation",
           organisationId,
           workspaceId,
           offeringWebsite:

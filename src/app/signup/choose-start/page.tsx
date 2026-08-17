@@ -596,6 +596,8 @@ export default function StartPage() {
             7,
           totalSteps:
             10,
+          funnel:
+            "signup_paid_activation",
         },
       );
     }
@@ -669,6 +671,28 @@ export default function StartPage() {
           7,
         organisationId,
         workspaceId,
+        funnel:
+          "signup_paid_activation",
+      },
+    );
+
+    trackMixpanel(
+      "Onboarding Step Completed",
+      {
+        step:
+          "choose_start",
+        stepNumber:
+          7,
+        totalSteps:
+          10,
+        startPath:
+          "paid_workspace",
+        demoWorkspace:
+          false,
+        organisationId,
+        workspaceId,
+        funnel:
+          "signup_paid_activation",
       },
     );
 
@@ -727,6 +751,8 @@ export default function StartPage() {
           7,
         organisationId,
         workspaceId,
+        funnel:
+          "signup_paid_activation",
       },
     );
 
@@ -739,10 +765,14 @@ export default function StartPage() {
           7,
         totalSteps:
           10,
+        startPath:
+          "demo_workspace",
         demoWorkspace:
           true,
         organisationId,
         workspaceId,
+        funnel:
+          "signup_paid_activation",
       },
     );
 

@@ -49,6 +49,10 @@ import { onAuthStateChanged, getAuth, type User } from "firebase/auth";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { useSearchParams } from "next/navigation";
 import { db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type RecordItem = {
   id: string;
@@ -3715,6 +3719,29 @@ function TasksPageContent() {
         updatedAt: serverTimestamp(),
       });
 
+      if (authenticatedUid) {
+        identifyMixpanelUser(authenticatedUid);
+        trackMixpanel("Task Created", {
+          userId: authenticatedUid,
+          source: "tasks",
+          taskId: taskRef.id,
+          title: data.title,
+          dueDate: data.dueDate || "",
+          recordId: data.recordId || "",
+          recordName: data.recordName || "",
+          recordSource: resolvedRecordSource,
+          assignedToId:
+            data.assignedToId || currentUserProfile.id || "",
+          creationSource: "manual",
+          taskCreationMode:
+            taskAutomationSettings.taskCreationMode,
+          hasDueDate: Boolean(data.dueDate),
+          hasRelatedRecord: Boolean(data.recordId),
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+        });
+      }
+
       // Realtime listeners above are the source of truth. Keep this fallback
       // only for a top-level workspace task if a snapshot is briefly delayed.
       if (resolvedRecordSource === "workspace") {
@@ -3774,8 +3801,29 @@ function TasksPageContent() {
           updatedAt: serverTimestamp(),
         },
       );
+
+      // Only track the open -> completed transition.
+      // Reopening a task must not create another "Task Completed" event.
+      if (completed && authenticatedUid) {
+        identifyMixpanelUser(authenticatedUid);
+        trackMixpanel("Task Completed", {
+          userId: authenticatedUid,
+          source: "tasks",
+          taskId: task.id,
+          title: task.title,
+          dueDate: task.dueDate || "",
+          recordId: task.recordId || "",
+          recordName: task.recordName || "",
+          recordSource: task.recordSource || "workspace",
+          assignedToId: task.assignedToId || "",
+          hasDueDate: Boolean(task.dueDate),
+          hasRelatedRecord: Boolean(task.recordId),
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+        });
+      }
     },
-    [workspaceContext],
+    [authenticatedUid, workspaceContext],
   );
 
   const handleDeleteTask = useCallback(

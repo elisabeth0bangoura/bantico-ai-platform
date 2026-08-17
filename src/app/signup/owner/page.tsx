@@ -49,6 +49,9 @@ const ORGANISATION_ID_KEY =
 const WORKSPACE_ID_KEY =
   "bantico.signup.workspaceId";
 
+const ONBOARDING_STARTED_ANALYTICS_KEY =
+  "bantico.analytics.onboardingStarted";
+
 const BORING_AVATAR_COLORS = [
 "#c4ddd6","#a970ff","#ecc9a7","#d8bee4","#ececdd"
 ];
@@ -572,6 +575,9 @@ export default function OwnerProfilePage() {
         ) ||
         "";
 
+      const organisationAlreadyExisted =
+        Boolean(organisationId);
+
       if (!organisationId) {
         organisationId =
           doc(
@@ -599,6 +605,9 @@ export default function OwnerProfilePage() {
             | undefined
         ) ||
         "";
+
+      const workspaceAlreadyExisted =
+        Boolean(workspaceId);
 
       if (!workspaceId) {
         workspaceId =
@@ -804,6 +813,50 @@ export default function OwnerProfilePage() {
         uid,
       );
 
+      if (!workspaceAlreadyExisted) {
+        trackMixpanel(
+          "Workspace Created",
+          {
+            userId: uid,
+            organisationId,
+            workspaceId,
+            source: "signup_owner",
+            funnel:
+              "signup_paid_activation",
+            organisationCreated:
+              !organisationAlreadyExisted,
+          },
+        );
+      }
+
+      const onboardingStartedTracked =
+        window.sessionStorage.getItem(
+          ONBOARDING_STARTED_ANALYTICS_KEY,
+        ) === "true";
+
+      if (!onboardingStartedTracked) {
+        trackMixpanel(
+          "Onboarding Started",
+          {
+            userId: uid,
+            organisationId,
+            workspaceId,
+            source: "signup_owner",
+            step:
+              "owner_profile",
+            stepNumber: 1,
+            totalSteps: 10,
+            funnel:
+              "signup_paid_activation",
+          },
+        );
+
+        window.sessionStorage.setItem(
+          ONBOARDING_STARTED_ANALYTICS_KEY,
+          "true",
+        );
+      }
+
       setMixpanelPeople({
         $email:
           verifiedEmail,
@@ -837,6 +890,8 @@ export default function OwnerProfilePage() {
           totalSteps: 10,
           organisationId,
           workspaceId,
+          funnel:
+            "signup_paid_activation",
           role:
             "owner",
           professionalRole:

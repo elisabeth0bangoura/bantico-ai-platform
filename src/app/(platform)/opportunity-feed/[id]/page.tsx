@@ -3386,6 +3386,12 @@ export default function PersonDetailPage() {
       relationshipDocumentId,
     );
 
+    // Only count a real first-time relationship creation in Mixpanel.
+    // When the relationship is already loaded as saved, avoid the extra Firestore read.
+    const relationshipAlreadyExists = relationshipSaved
+      ? true
+      : (await getDoc(relationshipRef)).exists();
+
     await setDoc(
       relationshipRef,
       {
@@ -3403,6 +3409,22 @@ export default function PersonDetailPage() {
       },
       { merge: true },
     );
+
+    if (!relationshipAlreadyExists) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Relationship Added", {
+        userId,
+        source: relationship.source.toLowerCase() || "relationship_detail",
+        platform: "reddit",
+        relationshipId: relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+        trackedSearchId:
+          resolvedTrackedSearchId || selectedTrackedSearchId || "",
+        opportunityId: opportunityResultId || "",
+        intent: relationship.intent,
+        matchScore: relationship.matchScore,
+      });
+    }
 
     setRelationshipSaved(true);
     return relationshipRef;
@@ -3469,6 +3491,9 @@ export default function PersonDetailPage() {
       ),
       relationshipDocumentId,
     );
+    const relationshipAlreadyExists = relationshipSaved
+      ? true
+      : (await getDoc(relationshipRef)).exists();
     const batch = writeBatch(db);
 
     batch.set(
@@ -3500,6 +3525,24 @@ export default function PersonDetailPage() {
     }
 
     await batch.commit();
+
+    if (!relationshipAlreadyExists) {
+      identifyMixpanelUser(userId);
+      trackMixpanel("Relationship Added", {
+        userId,
+        source: relationship.source.toLowerCase() || "relationship_detail",
+        platform: "reddit",
+        relationshipId: relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+        trackedSearchId:
+          resolvedTrackedSearchId || selectedTrackedSearchId || "",
+        opportunityId: opportunityResultId || "",
+        intent: relationship.intent,
+        matchScore: relationship.matchScore,
+        createdVia: "relationship_list",
+      });
+    }
+
     setRelationshipSaved(true);
     setSelectedListIds(nextListIds);
     setRelationship((current) => ({ ...current, listIds: nextListIds }));
@@ -3647,7 +3690,7 @@ export default function PersonDetailPage() {
             "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
         }}
       >
-        <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA] lg:pl-[220px]">
+        <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA]">
           <header className="flex h-[44px] shrink-0 items-center justify-between px-[14px]">
             <div className="flex items-center gap-2">
               <div className="h-4 w-4 animate-pulse rounded-[5px] bg-[#e9e9e9]" />
@@ -4352,7 +4395,7 @@ export default function PersonDetailPage() {
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       }}
     >
-      <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA] lg:pl-[220px]">
+      <section className="flex min-w-0 flex-1 flex-col border-r border-[#e8e8e8] bg-[#FAFAFA]">
         <header className="flex h-[44px] shrink-0 items-center justify-between bg-[#FAFAFA] px-[10px] xl:px-[14px]">
           <div className="flex min-w-0 flex-1 items-center gap-[6px]">
             <button
@@ -4697,10 +4740,12 @@ export default function PersonDetailPage() {
                   className={cn(
                     "inline-flex min-h-[22px] items-center rounded-[6px] px-[7px] text-[11px] font-medium",
                     effectiveIntent === "High intent"
-                      ? "border border-[#ded7f6] bg-[#f5f1ff] text-[#5f4c9f]"
+                      ? "bg-[#DDF6E8] text-[#187A45]"
                       : effectiveIntent === "Problem aware"
-                        ? "border border-[#e6dfc8] bg-[#fbf7ea] text-[#75652e]"
-                        : "border border-[#e4e4e4] bg-[#f7f7f7] text-[#666666]",
+                        ? "bg-[#ECE8FA] text-[#5B46A8]"
+                        : effectiveIntent === "Relevant"
+                          ? "bg-[#E1F1FB] text-[#2472A4]"
+                          : "bg-[#F1F1F3] text-[#67696E]",
                   )}
                 >
                   {effectiveIntent}

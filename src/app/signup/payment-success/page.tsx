@@ -399,13 +399,48 @@ function PaymentSuccessContent() {
                 billing.interval,
               subscriptionStatus:
                 billing.status,
+              funnel:
+                "signup_paid_activation",
             },
           );
 
           /*
-           * Paid conversion.
-           * This lets you count unique people/workspaces that actually
-           * completed Stripe Checkout successfully.
+           * Canonical paid-activation conversion.
+           * Fire only after the Stripe webhook has updated Firestore to a
+           * billing state that actually allows workspace access.
+           */
+          if (
+            billing.status === "active" ||
+            billing.status === "trialing"
+          ) {
+            trackMixpanel(
+              "Subscription Started",
+              {
+                organisationId,
+                workspaceId,
+                userId,
+                source:
+                  "stripe_checkout",
+                platform:
+                  "stripe",
+                checkoutSessionId:
+                  sessionId,
+                plan:
+                  billing.plan,
+                billingInterval:
+                  billing.interval,
+                subscriptionStatus:
+                  billing.status,
+                priceId:
+                  billing.priceId,
+                funnel:
+                  "signup_paid_activation",
+              },
+            );
+          }
+
+          /*
+           * Keep the existing paid conversion for historical Mixpanel reports.
            */
           if (
             billing.status ===
@@ -429,6 +464,8 @@ function PaymentSuccessContent() {
                   billing.status,
                 priceId:
                   billing.priceId,
+                funnel:
+                  "signup_paid_activation",
               },
             );
           }
@@ -440,7 +477,7 @@ function PaymentSuccessContent() {
         }
 
         setMessage(
-          "Subscription confirmed. Opening Bantico...",
+          "Subscription confirmed. Finishing your setup...",
         );
 
         /*
@@ -450,7 +487,7 @@ function PaymentSuccessContent() {
         window.setTimeout(
           () => {
             window.location.replace(
-              "/records/All-Relationships",
+              "/signup/connect-reddit",
             );
           },
           250,

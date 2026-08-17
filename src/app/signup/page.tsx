@@ -194,9 +194,10 @@ export default function SignUpPage() {
         true;
 
       trackMixpanel(
-        "Signup Viewed",
+        "Sign Up Page Viewed",
         {
           page: "/signup",
+          funnel: "signup_paid_activation",
         },
       );
     }
@@ -317,11 +318,12 @@ export default function SignUpPage() {
         true;
 
       trackMixpanel(
-        "Signup Started",
+        "Sign Up Started",
         {
           authMethod:
             "email",
           page: "/signup",
+          funnel: "signup_paid_activation",
         },
       );
     }
@@ -484,6 +486,17 @@ export default function SignUpPage() {
         signupStatus:
           "email_verified",
       });
+
+      trackMixpanel(
+        "Account Created",
+        {
+          authMethod:
+            "email",
+          userId: uid,
+          page: "/signup",
+          funnel: "signup_paid_activation",
+        },
+      );
 
       trackMixpanel(
         "Email Verified",
@@ -748,11 +761,12 @@ export default function SignUpPage() {
         true;
 
       trackMixpanel(
-        "Signup Started",
+        "Sign Up Started",
         {
           authMethod:
             "google",
           page: "/signup",
+          funnel: "signup_paid_activation",
         },
       );
     }
@@ -801,6 +815,18 @@ export default function SignUpPage() {
         signupStatus:
           "email_verified",
       });
+
+      trackMixpanel(
+        "Account Created",
+        {
+          authMethod:
+            "google",
+          userId:
+            credential.user.uid,
+          page: "/signup",
+          funnel: "signup_paid_activation",
+        },
+      );
 
       trackMixpanel(
         "Email Verified",

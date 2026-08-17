@@ -4069,7 +4069,7 @@ export default function PersonDetailPage() {
               <div className="px-[6px]">
                 <span
                   className={cn(
-                    "inline-flex min-h-[22px] items-center rounded-[6px] px-[7px] text-[11px] font-medium",
+                    "inline-flex h-[20px] items-center rounded-[5px] px-[6px] text-[11px] font-medium leading-[16px]",
                     getPastelPillStyle(effectiveIntent),
                   )}
                 >

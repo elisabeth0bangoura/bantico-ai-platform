@@ -1351,13 +1351,13 @@ function StagePill({ stage }: { stage: Stage }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-full min-w-0 items-center justify-center gap-[3px] truncate border-[0.5px] px-[6px] py-0 text-[11px] font-[500] leading-[16px] outline-none",
         STAGE_PILL_STYLES[stage],
       ].join(" ")}
-      style={{ borderRadius: 6 }}
+      style={{ borderRadius: 5 }}
       title={stage}
     >
-      <span className="min-w-0 truncate leading-5">{stage}</span>
+      <span className="min-w-0 truncate leading-[16px]">{stage}</span>
     </span>
   );
 }
@@ -1372,13 +1372,13 @@ function TagPill({
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-none min-w-max shrink-0 items-center justify-center gap-[4px] whitespace-nowrap px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-none min-w-max shrink-0 items-center justify-center gap-[3px] whitespace-nowrap px-[6px] py-0 text-[11px] font-[500] leading-[16px] outline-none",
         neutral ? NEUTRAL_TAG_PILL_STYLE : getTagPillStyle(tag),
       ].join(" ")}
-      style={{ borderRadius: 6 }}
+      style={{ borderRadius: 5 }}
       title={tag}
     >
-      <span className="whitespace-nowrap leading-5">{tag}</span>
+      <span className="whitespace-nowrap leading-[16px]">{tag}</span>
     </span>
   );
 }
@@ -1387,12 +1387,12 @@ function IntentPill({ intent }: { intent: OpportunityIntent }) {
   return (
     <span
       className={[
-        "inline-flex h-6 max-w-full min-w-0 items-center justify-center gap-[4px] truncate rounded-md border-[0.5px] px-[7px] py-[2px] text-[12px] font-[500] leading-5 outline-none",
+        "inline-flex h-[20px] max-w-full min-w-0 items-center justify-center gap-[3px] truncate rounded-[5px] border-[0.5px] px-[6px] py-0 text-[11px] font-[500] leading-[16px] outline-none",
         INTENT_PILL_STYLES[intent],
       ].join(" ")}
       title={intent}
     >
-      <span className="min-w-0 truncate leading-5">{intent}</span>
+      <span className="min-w-0 truncate leading-[16px]">{intent}</span>
     </span>
   );
 }
@@ -3812,7 +3812,7 @@ function openPersonDetails(
 
           <div className="flex items-center justify-between gap-2 pt-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="inline-flex h-[20px] items-center rounded-[5px] border border-[#F0D6CF] bg-[#FBEDE9] px-2 text-[10.5px] font-semibold text-[#8A493D]">
+              <span className="inline-flex h-[20px] items-center rounded-[5px] border-0 bg-[#FCE9DF] px-[6px] text-[11px] font-[500] leading-[16px] text-[#B2552A]">
                 {person.source || "Reddit"}
               </span>
             </div>

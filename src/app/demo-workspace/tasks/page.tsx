@@ -2349,7 +2349,8 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
   );
 }
 
-const DEMO_TASKS_STORAGE_KEY = "bantico:demo-tasks:mock-only:v4";
+const DEMO_TASKS_STORAGE_KEY = "bantico:demo-tasks:mock-only:v5";
+const DEMO_TASKS_DATE_ANCHOR_KEY = "bantico:demo-tasks:date-anchor:v1";
 
 function demoTaskDate(offsetDays: number) {
   const date = new Date();
@@ -2555,10 +2556,41 @@ function readDemoTasks(): TaskItem[] {
   if (typeof window === "undefined") return buildDemoTasks();
 
   try {
+    const today = todayISO();
+    const storedAnchor = window.sessionStorage.getItem(
+      DEMO_TASKS_DATE_ANCHOR_KEY,
+    );
+
+    // Keep the demo fresh whenever it is opened on a new day.
+    // This prevents old mock due dates from slowly turning every task overdue.
+    if (storedAnchor !== today) {
+      const freshTasks = buildDemoTasks();
+
+      window.sessionStorage.setItem(
+        DEMO_TASKS_STORAGE_KEY,
+        JSON.stringify(freshTasks),
+      );
+      window.sessionStorage.setItem(DEMO_TASKS_DATE_ANCHOR_KEY, today);
+
+      return freshTasks;
+    }
+
     const raw = window.sessionStorage.getItem(DEMO_TASKS_STORAGE_KEY);
-    if (!raw) return buildDemoTasks();
+
+    if (!raw) {
+      const freshTasks = buildDemoTasks();
+
+      window.sessionStorage.setItem(
+        DEMO_TASKS_STORAGE_KEY,
+        JSON.stringify(freshTasks),
+      );
+      window.sessionStorage.setItem(DEMO_TASKS_DATE_ANCHOR_KEY, today);
+
+      return freshTasks;
+    }
 
     const parsed = JSON.parse(raw);
+
     return Array.isArray(parsed) ? (parsed as TaskItem[]) : buildDemoTasks();
   } catch {
     return buildDemoTasks();
@@ -2572,6 +2604,10 @@ function writeDemoTasks(tasks: TaskItem[]) {
     window.sessionStorage.setItem(
       DEMO_TASKS_STORAGE_KEY,
       JSON.stringify(tasks),
+    );
+    window.sessionStorage.setItem(
+      DEMO_TASKS_DATE_ANCHOR_KEY,
+      todayISO(),
     );
   } catch {
     // Demo persistence is optional.

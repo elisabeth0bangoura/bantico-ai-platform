@@ -3142,7 +3142,25 @@ function DesktopSidebar() {
               isDemoWorkspace
                 ? () => {
                     setAccountMenuOpen(false);
-                    router.push("/signup/connect-reddit");
+
+                    try {
+                      // Exit demo mode before returning to the onboarding choice page.
+                      // Keep organisation/workspace IDs intact because choose-start
+                      // needs them if the user decides to activate Bantico.
+                      window.sessionStorage.removeItem("bantico.demoMode");
+                      window.sessionStorage.removeItem(
+                        "bantico.onboarding.startPath",
+                      );
+                      window.sessionStorage.removeItem(
+                        "bantico.onboarding.afterPayment",
+                      );
+                    } catch {
+                      // Storage cleanup must never block navigation.
+                    }
+
+                    // Use a full navigation so the demo workspace shell is fully
+                    // unmounted and the signup layout starts cleanly.
+                    window.location.assign("/signup/choose-start");
                   }
                 : handleLogout
             }

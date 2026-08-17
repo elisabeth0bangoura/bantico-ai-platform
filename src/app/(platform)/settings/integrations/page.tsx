@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { ArrowUpRight, LoaderCircle } from "lucide-react";
+import { ExternalLink, LoaderCircle } from "lucide-react";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
@@ -53,11 +53,6 @@ const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 const PENDING_CONNECT_KEY = "bantico:pending-integration-connect";
 const PENDING_CONNECT_TTL_MS = 30 * 60 * 1000;
 
-const BRANDFETCH_CLIENT_ID = "1idHhyM4UatCQKFblcg";
-
-function getBrandfetchLogo(domain: string) {
-  return `https://cdn.brandfetch.io/domain/${domain}/w/128/h/128/type/icon?c=${BRANDFETCH_CLIENT_ID}`;
-}
 
 function cleanStoredId(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -438,6 +433,35 @@ function buildIntegrationReturnUrl() {
   const url = new URL(window.location.href);
 
   return `${url.origin}${url.pathname}`;
+}
+
+
+function RedditIcon() {
+  return (
+    <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border-[0.5px] border-black/[0.10] bg-white">
+      <svg
+        viewBox="0 0 64 64"
+        aria-hidden="true"
+        className="h-[22px] w-[22px]"
+      >
+        <circle cx="32" cy="32" r="30" fill="#FF4500" />
+        <path
+          d="M46.4 29.4c-1.5 0-2.8.6-3.8 1.6-2.6-1.8-6.1-2.9-10-3.1l2.1-9.7 6.7 1.4a4.2 4.2 0 1 0 .6-2.8l-8.1-1.7a1.4 1.4 0 0 0-1.7 1.1l-2.5 11.6c-3.8.3-7.3 1.4-10 3.2a5.4 5.4 0 1 0-5.8 8.8c-.1.5-.2 1-.2 1.6 0 7.6 8.2 13.8 18.3 13.8s18.3-6.2 18.3-13.8c0-.5-.1-1.1-.2-1.6a5.4 5.4 0 0 0-3.7-10.4Z"
+          fill="white"
+        />
+        <circle cx="25.3" cy="40.3" r="2.8" fill="#FF4500" />
+        <circle cx="38.7" cy="40.3" r="2.8" fill="#FF4500" />
+        <path
+          d="M25.6 46.3c1.8 1.7 4 2.5 6.4 2.5s4.7-.8 6.4-2.5"
+          fill="none"
+          stroke="#FF4500"
+          strokeLinecap="round"
+          strokeWidth="2.2"
+        />
+        <circle cx="45.4" cy="17.8" r="2.1" fill="white" />
+      </svg>
+    </div>
+  );
 }
 
 export default function IntegrationsPage() {
@@ -849,97 +873,97 @@ export default function IntegrationsPage() {
     !currentUserId;
 
   return (
-    <main className="min-h-screen bg-[#FAFAFA]">
-      <div className="h-full overflow-y-auto">
+    <div className="relative min-h-screen w-full bg-[#f6f6f6]">
+      <div className="min-h-screen w-full overflow-y-auto bg-[#f6f6f6]">
         <div className="mx-auto flex w-full max-w-[850px] flex-col px-6 pb-[120px] pt-[72px]">
-          <div className="mx-auto flex w-full max-w-[800px] flex-col gap-6">
-            <header className="flex flex-col gap-1 px-1.5">
-              <h1 className="m-0 text-[22px] font-medium leading-[28px] tracking-[-0.02em] text-[#252525]">
+          <div className="flex h-full max-w-[800px] flex-col">
+            <header className="mb-6 flex flex-col gap-1 px-1.5">
+              <h2 className="m-0 text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/85">
                 Integrations
-              </h1>
+              </h2>
 
-              <p className="m-0 text-[13px] font-normal leading-5 text-[#8A8A8A]">
-                Connect external apps and services for your workspace.
+              <p className="m-0 text-[13px] font-[425] leading-[1.38] text-black/50">
+                Connect Reddit to bring conversations, opportunities, and
+                relationship context into Bantico.
               </p>
             </header>
 
             {integrationError ? (
-              <div className="rounded-[8px] border border-[#F0CECB] bg-[#FFF8F7] px-4 py-3 text-[12px] leading-5 text-[#9D3B33]">
+              <div className="mb-4 rounded-lg border-[0.5px] border-[#F0CECB] bg-[#FFF8F7] px-4 py-3 text-[12px] leading-5 text-[#9D3B33]">
                 {integrationError}
               </div>
             ) : null}
 
-            <div className="flex flex-col gap-3 rounded-[8px] border border-[#E3E3E3] bg-white px-4 py-3 text-left md:flex-row md:items-center md:justify-between md:gap-4">
-              <div className="flex min-w-0 flex-1 items-center gap-3">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-[#E3E3E3] bg-white">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={getBrandfetchLogo("reddit.com")}
-                    alt="Reddit logo"
-                    width={32}
-                    height={32}
-                    className="block h-8 w-8 object-contain"
-                  />
+            <div className="flex flex-col">
+              <div className="flex min-h-[58px] flex-col gap-3 rounded-lg border-[0.5px] border-black/[0.12] bg-white/[0.44] px-4 py-3 md:flex-row md:items-center md:justify-between md:gap-4">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <RedditIcon />
+
+                  <div className="flex min-w-0 flex-1 flex-col space-y-[2px]">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-[500] leading-[1.38] text-black/85">
+                        Reddit
+                      </span>
+
+                      {connected ? (
+                        <span className="rounded-full bg-[#918DEF]/10 px-2 py-[2px] text-[11px] font-[500] text-[#726DDE]">
+                          Connected
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="text-[12px] font-[425] leading-[1.4] text-black/50">
+                      {connected
+                        ? redditUsername
+                          ? `Connected as u/${redditUsername}. Your Reddit account is connected to this workspace.`
+                          : "Your Reddit account is connected to this workspace."
+                        : "Connect Reddit to discover conversations, track opportunities, and keep relationship context in sync."}
+                    </div>
+                  </div>
                 </div>
 
-                <div className="flex min-w-0 flex-1 flex-col space-y-[2px]">
-                  <div className="text-[13px] font-medium leading-5 text-[#252525]">
-                    Reddit
-                  </div>
-
-                  <div className="text-[12px] font-normal leading-[18px] text-[#858585]">
-                    {connected && redditUsername
-                      ? `Connected as u/${redditUsername}. Sync Reddit chats, posts, comments, profile context, and follow-ups into Bantico.`
-                      : "Sync Reddit chats, posts, comments, profile context, and follow-ups into Bantico."}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center justify-end">
-                {connected ? (
+                <div className="flex shrink-0 items-center justify-end">
                   <button
                     type="button"
+                    onClick={() =>
+                      void (connected
+                        ? handleDisconnect()
+                        : handleConnect())
+                    }
                     disabled={buttonDisabled}
-                    onClick={() => void handleDisconnect()}
-                    className="inline-flex h-6 min-w-0 items-center justify-center gap-1 rounded-[6px] border border-[#D9D9D9] bg-transparent px-[7px] py-[2px] text-[12px] font-medium leading-5 text-[#303030] transition-colors hover:bg-[#F5F5F5] disabled:pointer-events-none disabled:text-[#A4A4A4]"
-                  >
-                    {busy ? (
-                      <>
-                        <LoaderCircle className="h-[14px] w-[14px] animate-spin" />
-                        <span>Disconnecting…</span>
-                      </>
-                    ) : (
-                      <span>Disconnect</span>
-                    )}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={buttonDisabled}
-                    onClick={() => void handleConnect()}
-                    className="inline-flex h-6 min-w-0 items-center justify-center gap-1 rounded-[6px] border border-[#D9D9D9] bg-transparent px-[7px] py-[2px] text-[12px] font-medium leading-5 text-[#303030] transition-colors hover:bg-[#F5F5F5] disabled:pointer-events-none disabled:text-[#A4A4A4]"
+                    className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md border-[0.5px] border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/75 shadow-none outline-none transition hover:bg-[#fafafa] disabled:cursor-default disabled:opacity-50"
                   >
                     {busy || checkingConnection ? (
                       <>
-                        <LoaderCircle className="h-[14px] w-[14px] animate-spin" />
-                        <span>{checkingConnection ? "Checking…" : "Connecting…"}</span>
+                        <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
+                        <span>
+                          {checkingConnection
+                            ? "Checking…"
+                            : connected
+                              ? "Disconnecting…"
+                              : "Connecting…"}
+                        </span>
                       </>
                     ) : (
                       <>
-                        <span>Connect</span>
-                        <ArrowUpRight
-                          className="h-[14px] w-[14px]"
-                          strokeWidth={1.7}
-                        />
+                        <span>{connected ? "Disconnect" : "Connect"}</span>
+
+                        {!connected ? (
+                          <ExternalLink
+                            aria-hidden="true"
+                            className="h-[13px] w-[13px]"
+                            strokeWidth={1.8}
+                          />
+                        ) : null}
                       </>
                     )}
                   </button>
-                )}
+                </div>
               </div>
             </div>
           </div>
         </div>
       </div>
-    </main>
+    </div>
   );
 }

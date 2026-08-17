@@ -193,9 +193,16 @@ const {
 
 
 
+const {
+createStripePortalSession
+} = require("./Billing/createStripePortalSession");
+
+
 
 
 module.exports = {
+  createStripePortalSession,
+  
     TaskAutoSettings,
   runTaskAutoSettings,
   

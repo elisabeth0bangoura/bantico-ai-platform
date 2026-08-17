@@ -12,6 +12,7 @@ import { usePathname } from "next/navigation";
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import BanticoSidebarShell from "./BanticoSidebarShell";
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
+import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 250;
@@ -20,48 +21,88 @@ function findDesktopSidebar(): HTMLElement | null {
   if (typeof document === "undefined") return null;
 
   // Prefer the real Bantico desktop sidebar marker.
-  const markedSidebar = document.querySelector<HTMLElement>(
-    '[data-bantico-desktop-sidebar="true"]',
-  );
+  const markedSidebar =
+    document.querySelector<HTMLElement>(
+      '[data-bantico-desktop-sidebar="true"]',
+    );
 
   if (markedSidebar) return markedSidebar;
 
   // Fallback for older sidebar versions.
-  const sidebars = Array.from(document.querySelectorAll<HTMLElement>("aside"));
+  const sidebars = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      "aside",
+    ),
+  );
 
   return (
-    sidebars.find((element) => {
-      const styles = window.getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
+    sidebars.find(
+      (element) => {
+        const styles =
+          window.getComputedStyle(
+            element,
+          );
 
-      return (
-        styles.position === "fixed" &&
-        styles.display !== "none" &&
-        styles.visibility !== "hidden" &&
-        rect.left <= 1 &&
-        rect.width > 0
-      );
-    }) ?? null
+        const rect =
+          element.getBoundingClientRect();
+
+        return (
+          styles.position ===
+            "fixed" &&
+          styles.display !==
+            "none" &&
+          styles.visibility !==
+            "hidden" &&
+          rect.left <= 1 &&
+          rect.width > 0
+        );
+      },
+    ) ?? null
   );
 }
 
-function PlatformShell({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname();
-  const mainRef = useRef<HTMLElement | null>(null);
-  const previousPathnameRef = useRef<string | null>(null);
+function PlatformShell({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const pathname =
+    usePathname();
 
-  const [sidebarWidth, setSidebarWidth] = useState(
+  const mainRef =
+    useRef<HTMLElement | null>(
+      null,
+    );
+
+  const previousPathnameRef =
+    useRef<string | null>(
+      null,
+    );
+
+  const [
+    sidebarWidth,
+    setSidebarWidth,
+  ] = useState(
     DEFAULT_DESKTOP_SIDEBAR_WIDTH,
   );
 
   useEffect(() => {
-    const previousPathname = previousPathnameRef.current;
-    previousPathnameRef.current = pathname;
+    const previousPathname =
+      previousPathnameRef.current;
 
-    if (!pathname || previousPathname === pathname) return;
+    previousPathnameRef.current =
+      pathname;
+
+    if (
+      !pathname ||
+      previousPathname === pathname
+    ) {
+      return;
+    }
 
     const resetScroll = () => {
-      const main = mainRef.current;
+      const main =
+        mainRef.current;
 
       main?.scrollTo({
         top: 0,
@@ -78,121 +119,221 @@ function PlatformShell({ children }: { children: React.ReactNode }) {
             "[data-pipeline-board-scroll]",
           ].join(", "),
         )
-        .forEach((element) => {
-          element.scrollTop = 0;
-          element.scrollLeft = 0;
-        });
+        .forEach(
+          (element) => {
+            element.scrollTop =
+              0;
+
+            element.scrollLeft =
+              0;
+          },
+        );
     };
 
     resetScroll();
 
-    const frame = window.requestAnimationFrame(resetScroll);
-    const settleTimer = window.setTimeout(resetScroll, 240);
+    const frame =
+      window.requestAnimationFrame(
+        resetScroll,
+      );
+
+    const settleTimer =
+      window.setTimeout(
+        resetScroll,
+        240,
+      );
 
     return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(settleTimer);
+      window.cancelAnimationFrame(
+        frame,
+      );
+
+      window.clearTimeout(
+        settleTimer,
+      );
     };
   }, [pathname]);
 
   useLayoutEffect(() => {
-    let activeSidebar: HTMLElement | null = null;
-    let sidebarResizeObserver: ResizeObserver | null = null;
-    let bodyMutationObserver: MutationObserver | null = null;
+    let activeSidebar:
+      | HTMLElement
+      | null = null;
 
-    const setMeasuredWidth = (nextWidth: number) => {
+    let sidebarResizeObserver:
+      | ResizeObserver
+      | null = null;
+
+    let bodyMutationObserver:
+      | MutationObserver
+      | null = null;
+
+    const setMeasuredWidth = (
+      nextWidth: number,
+    ) => {
       const safeWidth =
-        window.innerWidth < DESKTOP_BREAKPOINT
+        window.innerWidth <
+        DESKTOP_BREAKPOINT
           ? 0
           : Math.max(
               0,
               Math.round(
-                nextWidth || DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+                nextWidth ||
+                  DEFAULT_DESKTOP_SIDEBAR_WIDTH,
               ),
             );
 
-      setSidebarWidth((currentWidth) =>
-        currentWidth === safeWidth ? currentWidth : safeWidth,
+      setSidebarWidth(
+        (currentWidth) =>
+          currentWidth ===
+          safeWidth
+            ? currentWidth
+            : safeWidth,
       );
     };
 
     const measure = () => {
-      if (window.innerWidth < DESKTOP_BREAKPOINT) {
+      if (
+        window.innerWidth <
+        DESKTOP_BREAKPOINT
+      ) {
         setMeasuredWidth(0);
         return;
       }
 
-      const sidebar = findDesktopSidebar();
+      const sidebar =
+        findDesktopSidebar();
 
       if (!sidebar) {
-        setMeasuredWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
+        setMeasuredWidth(
+          DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+        );
         return;
       }
 
-      const rect = sidebar.getBoundingClientRect();
-      setMeasuredWidth(rect.width);
+      const rect =
+        sidebar.getBoundingClientRect();
+
+      setMeasuredWidth(
+        rect.width,
+      );
     };
 
-    const attachToSidebar = () => {
-      const nextSidebar = findDesktopSidebar();
+    const attachToSidebar =
+      () => {
+        const nextSidebar =
+          findDesktopSidebar();
 
-      if (!nextSidebar) {
-        activeSidebar = null;
+        if (!nextSidebar) {
+          activeSidebar =
+            null;
+
+          sidebarResizeObserver?.disconnect();
+
+          sidebarResizeObserver =
+            null;
+
+          measure();
+
+          return false;
+        }
+
+        if (
+          activeSidebar ===
+            nextSidebar &&
+          sidebarResizeObserver
+        ) {
+          measure();
+          return true;
+        }
+
+        activeSidebar =
+          nextSidebar;
+
         sidebarResizeObserver?.disconnect();
-        sidebarResizeObserver = null;
-        measure();
-        return false;
-      }
 
-      if (activeSidebar === nextSidebar && sidebarResizeObserver) {
+        sidebarResizeObserver =
+          new ResizeObserver(
+            measure,
+          );
+
+        sidebarResizeObserver.observe(
+          nextSidebar,
+        );
+
         measure();
+
         return true;
-      }
-
-      activeSidebar = nextSidebar;
-
-      sidebarResizeObserver?.disconnect();
-      sidebarResizeObserver = new ResizeObserver(measure);
-      sidebarResizeObserver.observe(nextSidebar);
-
-      measure();
-      return true;
-    };
+      };
 
     attachToSidebar();
 
-    bodyMutationObserver = new MutationObserver(() => {
-      if (!activeSidebar || !activeSidebar.isConnected) {
-        attachToSidebar();
-        return;
-      }
+    bodyMutationObserver =
+      new MutationObserver(
+        () => {
+          if (
+            !activeSidebar ||
+            !activeSidebar.isConnected
+          ) {
+            attachToSidebar();
+            return;
+          }
 
-      measure();
-    });
+          measure();
+        },
+      );
 
-    bodyMutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "style"],
-    });
+    bodyMutationObserver.observe(
+      document.body,
+      {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          "class",
+          "style",
+        ],
+      },
+    );
 
-    const frame = window.requestAnimationFrame(() => {
-      attachToSidebar();
-      measure();
-    });
+    const frame =
+      window.requestAnimationFrame(
+        () => {
+          attachToSidebar();
+          measure();
+        },
+      );
 
-    const settleTimer = window.setTimeout(() => {
-      attachToSidebar();
-      measure();
-    }, 240);
+    const settleTimer =
+      window.setTimeout(
+        () => {
+          attachToSidebar();
+          measure();
+        },
+        240,
+      );
 
-    window.addEventListener("resize", measure, { passive: true });
+    window.addEventListener(
+      "resize",
+      measure,
+      {
+        passive: true,
+      },
+    );
 
     return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(settleTimer);
-      window.removeEventListener("resize", measure);
+      window.cancelAnimationFrame(
+        frame,
+      );
+
+      window.clearTimeout(
+        settleTimer,
+      );
+
+      window.removeEventListener(
+        "resize",
+        measure,
+      );
+
       sidebarResizeObserver?.disconnect();
       bodyMutationObserver?.disconnect();
     };
@@ -213,13 +354,22 @@ function PlatformShell({ children }: { children: React.ReactNode }) {
 
         @media (min-width: 768px) {
           .bantico-platform-main {
-            margin-left: var(--bantico-sidebar-width);
-            width: calc(100% - var(--bantico-sidebar-width));
+            margin-left: var(
+              --bantico-sidebar-width
+            );
+            width: calc(
+              100% -
+                var(
+                  --bantico-sidebar-width
+                )
+            );
           }
         }
       `}</style>
 
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={null}
+      >
         <BanticoSidebarShell />
       </Suspense>
 
@@ -233,9 +383,13 @@ function PlatformShell({ children }: { children: React.ReactNode }) {
         ].join(" ")}
         style={
           {
-            WebkitOverflowScrolling: "touch",
-            backgroundColor: "#ffffff",
-            ["--bantico-sidebar-width" as string]: `${sidebarWidth}px`,
+            WebkitOverflowScrolling:
+              "touch",
+            backgroundColor:
+              "#ffffff",
+            [
+              "--bantico-sidebar-width" as string
+            ]: `${sidebarWidth}px`,
           } as React.CSSProperties
         }
       >
@@ -254,7 +408,11 @@ export default function PlatformLayoutClient({
 }) {
   return (
     <PlatformChromeProvider>
-      <PlatformShell>{children}</PlatformShell>
+      <SubscriptionAccessGate>
+        <PlatformShell>
+          {children}
+        </PlatformShell>
+      </SubscriptionAccessGate>
     </PlatformChromeProvider>
   );
 }

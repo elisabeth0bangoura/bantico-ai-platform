@@ -1,37 +1,31 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ArrowLeft,
   Bell,
-  Bot,
-  Braces,
-  Calendar,
   CreditCard,
-  Database,
-  GitBranch,
-  KeyRound,
   ListFilter,
   ListTodo,
-  Lock,
-  Mail,
   Plug,
   Settings,
-  Upload,
   UserRound,
   Users,
-  Video,
-  Workflow,
   type LucideIcon,
 } from "lucide-react";
+import { onAuthStateChanged } from "firebase/auth";
+import { doc, getDoc } from "firebase/firestore";
+
+import { auth, db } from "@/lib/firebaseClient";
 
 type SettingsItem = {
   label: string;
   href: string;
   icon: LucideIcon;
   exact?: boolean;
+  adminOnly?: boolean;
 };
 
 type SettingsSection = {
@@ -45,39 +39,14 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
     items: [
       {
         label: "Settings",
-        href: "/settings",
+        href: "/settings/account",
         icon: UserRound,
         exact: true,
-      },
-      {
-        label: "Mail and Calendar",
-        href: "/settings/mail-and-calendar",
-        icon: Mail,
       },
       {
         label: "Notifications",
         href: "/settings/notifications",
         icon: Bell,
-      },
-      {
-        label: "Recording",
-        href: "/settings/recording",
-        icon: Video,
-      },
-      {
-        label: "Agent",
-        href: "/settings/agent",
-        icon: Bot,
-      },
-      {
-        label: "Connectors",
-        href: "/settings/connectors",
-        icon: GitBranch,
-      },
-      {
-        label: "Security",
-        href: "/settings/security",
-        icon: Lock,
       },
     ],
   },
@@ -94,12 +63,6 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         href: "/settings/team-members",
         icon: Users,
       },
-      /*{
-        label: "Meetings",
-        href: "/settings/meetings",
-        icon: Calendar,
-      },*/
-
       {
         label: "Pipeline Stages",
         href: "/settings/pipeline-stages",
@@ -110,39 +73,86 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         href: "/settings/tasks",
         icon: ListTodo,
       },
-     /* {
-        label: "Workflows",
-        href: "/settings/workflows",
-        icon: Workflow,
-      },*/
-      /*{
-        label: "Import history",
-        href: "/settings/import-history",
-        icon: Upload,
-      },*/
       {
         label: "Billing",
         href: "/settings/billing",
         icon: CreditCard,
+        adminOnly: true,
       },
       {
         label: "Integrations",
         href: "/settings/integrations",
         icon: Plug,
       },
-     /*{
-        label: "API keys",
-        href: "/settings/api-keys",
-        icon: KeyRound,
-      },*/
-     /* {
-        label: "Secrets",
-        href: "/settings/secrets",
-        icon: Braces,
-      },*/
     ],
   },
 ];
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+type WorkspaceIds = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+function cleanStoredId(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function readStoredWorkspaceIds(): WorkspaceIds {
+  if (typeof window === "undefined") {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() ||
+      window.localStorage.getItem("banticoOrganisationId")?.trim() ||
+      window.localStorage.getItem("organisationId")?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() ||
+      window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+      window.localStorage.getItem("workspaceId")?.trim() ||
+      "";
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft =
+        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          workspaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanStoredId(draft.organisationId);
+
+        workspaceId =
+          workspaceId ||
+          cleanStoredId(draft.workspaceId);
+      }
+    }
+  } catch {
+    // Storage should never break the settings sidebar.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
 
 function getShellTopPx() {
   if (typeof window === "undefined") return 0;
@@ -200,6 +210,96 @@ function useShellTopPx() {
   return topPx;
 }
 
+function useCanManageBilling() {
+  const [canManageBilling, setCanManageBilling] = useState(false);
+  const [roleReady, setRoleReady] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        if (!cancelled) {
+          setCanManageBilling(false);
+          setRoleReady(true);
+        }
+        return;
+      }
+
+      if (!cancelled) {
+        // Keep Billing hidden while we resolve the role.
+        setCanManageBilling(false);
+        setRoleReady(false);
+      }
+
+      try {
+        const { organisationId, workspaceId } =
+          readStoredWorkspaceIds();
+
+        if (!organisationId || !workspaceId) {
+          if (!cancelled) {
+            setCanManageBilling(false);
+            setRoleReady(true);
+          }
+          return;
+        }
+
+        const memberSnapshot = await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+            "People",
+            user.uid,
+          ),
+        );
+
+        if (!memberSnapshot.exists()) {
+          if (!cancelled) {
+            setCanManageBilling(false);
+            setRoleReady(true);
+          }
+          return;
+        }
+
+        const memberData =
+          memberSnapshot.data() as Record<string, unknown>;
+
+        const role =
+          typeof memberData.role === "string"
+            ? memberData.role.trim().toLowerCase()
+            : "";
+
+        // Owner should always retain billing access.
+        const allowed =
+          role === "admin" || role === "owner";
+
+        if (!cancelled) {
+          setCanManageBilling(allowed);
+          setRoleReady(true);
+        }
+      } catch {
+        if (!cancelled) {
+          setCanManageBilling(false);
+          setRoleReady(true);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  return {
+    canManageBilling,
+    roleReady,
+  };
+}
+
 function isItemActive(
   pathname: string,
   item: SettingsItem,
@@ -215,24 +315,26 @@ function isItemActive(
 function SettingsSidebarItem({
   item,
   active,
+  onBillingClick,
+  billingLoading,
 }: {
   item: SettingsItem;
   active: boolean;
+  onBillingClick?: () => void;
+  billingLoading?: boolean;
 }) {
   const Icon = item.icon;
 
-  return (
-    <Link
-      href={item.href}
-      aria-current={active ? "page" : undefined}
-      className={[
-        "group flex h-[32px] w-full min-w-0 items-center gap-[8px] rounded-[6px] px-[7px]",
-        "text-[13px] font-[450] transition-colors duration-100",
-        active
-          ? "bg-[#E7E7E5] text-[#272727]"
-          : "text-[#4D4D4D] hover:bg-black/[0.045] hover:text-[#272727]",
-      ].join(" ")}
-    >
+  const className = [
+    "group flex h-[32px] w-full min-w-0 items-center gap-[8px] rounded-[6px] px-[7px]",
+    "text-[13px] font-[450] transition-colors duration-100",
+    active
+      ? "bg-[#E7E7E5] text-[#272727]"
+      : "text-[#4D4D4D] hover:bg-black/[0.045] hover:text-[#272727]",
+  ].join(" ");
+
+  const content = (
+    <>
       <span className="flex h-[20px] w-[20px] shrink-0 items-center justify-center">
         <Icon
           className={[
@@ -243,9 +345,32 @@ function SettingsSidebarItem({
         />
       </span>
 
-      <span className="min-w-0 flex-1 truncate leading-[18px]">
+      <span className="min-w-0 flex-1 truncate text-left leading-[18px]">
         {item.label}
       </span>
+    </>
+  );
+
+  if (item.label === "Billing") {
+    return (
+      <button
+        type="button"
+        onClick={onBillingClick}
+        disabled={billingLoading}
+        className={`${className} disabled:cursor-wait disabled:opacity-65`}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <Link
+      href={item.href}
+      aria-current={active ? "page" : undefined}
+      className={className}
+    >
+      {content}
     </Link>
   );
 }
@@ -253,6 +378,134 @@ function SettingsSidebarItem({
 export default function SettingsSidebar() {
   const pathname = usePathname() || "/settings";
   const shellTopPx = useShellTopPx();
+  const { canManageBilling, roleReady } =
+    useCanManageBilling();
+  const [billingLoading, setBillingLoading] =
+    useState(false);
+
+  async function openStripeBillingPortal() {
+    if (billingLoading || !canManageBilling) {
+      return;
+    }
+
+    setBillingLoading(true);
+
+    try {
+      const user = auth.currentUser;
+
+      if (!user) {
+        throw new Error(
+          "You must be signed in to manage billing.",
+        );
+      }
+
+      const {
+        organisationId,
+        workspaceId,
+      } = readStoredWorkspaceIds();
+
+      if (!organisationId || !workspaceId) {
+        throw new Error(
+          "Bantico could not resolve your current workspace.",
+        );
+      }
+
+      const projectId =
+        typeof auth.app.options.projectId === "string"
+          ? auth.app.options.projectId.trim()
+          : "";
+
+      const explicitUrl =
+        process.env
+          .NEXT_PUBLIC_CREATE_STRIPE_PORTAL_SESSION_URL
+          ?.trim() || "";
+
+      const endpoint =
+        explicitUrl ||
+        (projectId
+          ? `https://europe-west3-${projectId}.cloudfunctions.net/createStripePortalSession`
+          : "");
+
+      if (!endpoint) {
+        throw new Error(
+          "Stripe billing function URL could not be resolved.",
+        );
+      }
+
+      const idToken =
+        await user.getIdToken(true);
+
+      const response =
+        await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type":
+              "application/json",
+            Authorization:
+              `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            organisationId,
+            workspaceId,
+            returnUrl:
+              `${window.location.origin}/discover`,
+          }),
+        });
+
+      const result =
+        await response
+          .json()
+          .catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(
+          result?.error ||
+            result?.message ||
+            "Could not open Stripe billing.",
+        );
+      }
+
+      const url =
+        typeof result?.url === "string"
+          ? result.url.trim()
+          : "";
+
+      if (!url) {
+        throw new Error(
+          "Stripe did not return a billing portal URL.",
+        );
+      }
+
+      window.location.assign(url);
+    } catch (error) {
+      console.error(
+        "Could not open Stripe billing portal:",
+        error,
+      );
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Could not open billing. Please try again.",
+      );
+
+      setBillingLoading(false);
+    }
+  }
+
+  const visibleSections = useMemo(
+    () =>
+      SETTINGS_SECTIONS.map((section) => ({
+        ...section,
+        items: section.items.filter((item) => {
+          if (!item.adminOnly) return true;
+
+          // No flash of Billing for non-admin users while role loads.
+          return roleReady && canManageBilling;
+        }),
+      })),
+    [canManageBilling, roleReady],
+  );
 
   return (
     <>
@@ -279,7 +532,7 @@ export default function SettingsSidebar() {
 
         <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-[8px] pb-[14px] pt-[5px]">
           <div className="flex flex-col gap-[18px]">
-            {SETTINGS_SECTIONS.map((section) => (
+            {visibleSections.map((section) => (
               <section key={section.label}>
                 <div className="flex h-[20px] items-center px-[10px]">
                   <span className="truncate text-[11px] font-medium text-[#777777]">
@@ -296,6 +549,18 @@ export default function SettingsSidebar() {
                       key={item.href}
                       item={item}
                       active={isItemActive(pathname, item)}
+                      onBillingClick={
+                        item.label === "Billing"
+                          ? () => {
+                              void openStripeBillingPortal();
+                            }
+                          : undefined
+                      }
+                      billingLoading={
+                        item.label === "Billing"
+                          ? billingLoading
+                          : false
+                      }
                     />
                   ))}
                 </nav>
@@ -310,7 +575,10 @@ export default function SettingsSidebar() {
           href="/discover"
           className="inline-flex h-[30px] items-center gap-2 rounded-[6px] px-2 text-[13px] font-medium text-[#404040] hover:bg-black/[0.045]"
         >
-          <ArrowLeft className="h-[16px] w-[16px]" strokeWidth={1.7} />
+          <ArrowLeft
+            className="h-[16px] w-[16px]"
+            strokeWidth={1.7}
+          />
           Settings
         </Link>
       </div>

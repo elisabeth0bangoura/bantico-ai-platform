@@ -3,6 +3,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import Avatar from "boring-avatars";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Building,
@@ -1192,6 +1193,8 @@ function DesktopSidebar() {
     }
   });
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [currentMemberProfile, setCurrentMemberProfile] =
+    useState<DocumentData | null>(null);
 
   // Records pages should never arrive with only the 48px collapsed rail.
   // This also fixes Fast Refresh preserving a previously-collapsed state.
@@ -1596,6 +1599,26 @@ function DesktopSidebar() {
   }, [currentUser?.uid]);
 
   useEffect(() => {
+    if (!workspaceRef || !currentUser?.uid) {
+      setCurrentMemberProfile(null);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      doc(workspaceRef, "People", currentUser.uid),
+      (snapshot) => {
+        setCurrentMemberProfile(snapshot.exists() ? snapshot.data() : null);
+      },
+      (error) => {
+        console.error("Failed to load sidebar member profile:", error);
+        setCurrentMemberProfile(null);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [workspaceRef, currentUser?.uid]);
+
+  useEffect(() => {
     if (!workspaceRef) {
       setWorkspacePipelines([]);
       return;
@@ -1988,12 +2011,45 @@ function DesktopSidebar() {
       : workspaceName;
 
   const profileName =
+    safeString(currentMemberProfile?.fullName) ||
+    [
+      safeString(currentMemberProfile?.firstName),
+      safeString(currentMemberProfile?.lastName),
+    ]
+      .filter(Boolean)
+      .join(" ") ||
+    safeString(currentMemberProfile?.name) ||
     currentUser?.displayName ||
     (currentUser?.email ? currentUser.email.split("@")[0] : "Profile");
 
-  const profileEmail = currentUser?.email || "Signed in";
+  const profileEmail =
+    safeString(currentMemberProfile?.email) ||
+    currentUser?.email ||
+    "Signed in";
 
-  const profileAvatar = currentUser?.photoURL || null;
+  const profileType = normalizeStatusKey(currentMemberProfile?.profileType);
+
+  const profileAvatar =
+    safeString(currentMemberProfile?.profileImageUrl) ||
+    (!currentMemberProfile ? currentUser?.photoURL || null : null);
+
+  const profileBoringAvatar =
+    currentMemberProfile?.boringAvatar &&
+    typeof currentMemberProfile.boringAvatar === "object" &&
+    !Array.isArray(currentMemberProfile.boringAvatar)
+      ? (currentMemberProfile.boringAvatar as Record<string, unknown>)
+      : null;
+
+  const profileBoringAvatarSeed =
+    safeString(profileBoringAvatar?.seed) ||
+    safeString(profileBoringAvatar?.name) ||
+    profileName;
+
+  const profileBoringAvatarColors = Array.isArray(profileBoringAvatar?.colors)
+    ? profileBoringAvatar.colors
+        .map((value) => safeString(value))
+        .filter(Boolean)
+    : [];
 
   const selectedProjectLogo =
     selectedProject?.logo?.url ||
@@ -2006,6 +2062,43 @@ function DesktopSidebar() {
 
   function renderAvatar(sizeClass = "h-[20px] w-[20px]") {
     const avatarSize = sizeClass.includes("30px") ? 30 : 20;
+
+    // The workspace People document is the source of truth.
+    // If the member chose a Bantico boring avatar during onboarding, render it
+    // before any Firebase Auth photoURL fallback.
+    if (
+      profileBoringAvatar &&
+      profileBoringAvatarSeed &&
+      (profileType === "boring_avatar" || !profileAvatar)
+    ) {
+      return (
+        <span
+          className={`${sizeClass} block shrink-0 overflow-hidden`}
+          style={{
+            width: `${avatarSize}px`,
+            height: `${avatarSize}px`,
+            minWidth: `${avatarSize}px`,
+            minHeight: `${avatarSize}px`,
+            maxWidth: `${avatarSize}px`,
+            maxHeight: `${avatarSize}px`,
+            flex: "0 0 auto",
+            borderRadius: "4px",
+            clipPath: "inset(0 round 4px)",
+          }}
+        >
+          <Avatar
+            size={avatarSize}
+            name={profileBoringAvatarSeed}
+            colors={
+              profileBoringAvatarColors.length
+                ? profileBoringAvatarColors
+                : ["#c4ddd6", "#a970ff", "#ecc9a7", "#d8bee4", "#ececdd"]
+            }
+            variant="sunset"
+          />
+        </span>
+      );
+    }
 
     if (profileAvatar) {
       return (
@@ -2026,12 +2119,13 @@ function DesktopSidebar() {
             maxHeight: `${avatarSize}px`,
             flex: "0 0 auto",
             objectFit: "cover",
-            borderRadius: "6px",
-            clipPath: "inset(0 round 6px)",
+            borderRadius: "4px",
+            clipPath: "inset(0 round 4px)",
           }}
         />
       );
     }
+
 
     return (
       <span
@@ -2045,8 +2139,8 @@ function DesktopSidebar() {
           maxWidth: `${avatarSize}px`,
           maxHeight: `${avatarSize}px`,
           flex: "0 0 auto",
-          borderRadius: "6px",
-          clipPath: "inset(0 round 6px)",
+          borderRadius: "4px",
+          clipPath: "inset(0 round 4px)",
         }}
       >
         {profileName.slice(0, 2)}
@@ -2439,12 +2533,12 @@ function DesktopSidebar() {
         >
           <span
             ref={(node) => {
-              node?.style.setProperty("border-radius", "6px", "important");
+              node?.style.setProperty("border-radius", "4px", "important");
               node?.style.setProperty("overflow", "hidden", "important");
             }}
             className="flex h-[20px] w-[20px] shrink-0 items-center justify-center overflow-hidden"
             style={{
-              borderRadius: "6px",
+              borderRadius: "4px",
             }}
           >
             {renderAvatar()}

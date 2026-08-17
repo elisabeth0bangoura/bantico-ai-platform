@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import BoringAvatarProfile from "boring-avatars";
 import {
   ArrowDownUp,
   ArrowUpRight,
@@ -63,12 +64,31 @@ type RecordItem = {
   recordId?: string;
 };
 
+type BoringAvatarVariant =
+  | "marble"
+  | "beam"
+  | "pixel"
+  | "sunset"
+  | "ring"
+  | "bauhaus";
+
+type BoringAvatarData = {
+  id?: string;
+  seed?: string;
+  name?: string;
+  variant?: BoringAvatarVariant;
+  colors?: string[];
+};
+
 type AssigneeItem = {
   id: string;
   name: string;
   seed?: string;
   email?: string;
   role?: string;
+  profileType?: string;
+  profileImageUrl?: string;
+  boringAvatar?: BoringAvatarData;
 };
 
 type CompanySuggestion = {
@@ -292,6 +312,14 @@ const DEFAULT_TASK_AUTOMATION_SETTINGS: TaskAutomationSettings = {
 };
 
 const MENU_EASE = [0.22, 1, 0.36, 1] as const;
+
+const DEFAULT_BORING_AVATAR_COLORS = [
+  "#c4ddd6",
+  "#a970ff",
+  "#ecc9a7",
+  "#d8bee4",
+  "#ececdd",
+];
 
 const CURRENT_USER_NAME = "Elisabeth Bangoura";
 const CURRENT_USER_SEED = "elisabeth97bangoura@gmail.com";
@@ -858,6 +886,25 @@ function brandfetchUrl(domain: string) {
 
 function cleanText(value: unknown) {
   return String(value ?? "").trim();
+}
+
+function normalizeBoringAvatarVariant(
+  value: unknown,
+): BoringAvatarVariant {
+  const variant = cleanText(value).toLowerCase();
+
+  if (
+    variant === "marble" ||
+    variant === "beam" ||
+    variant === "pixel" ||
+    variant === "sunset" ||
+    variant === "ring" ||
+    variant === "bauhaus"
+  ) {
+    return variant;
+  }
+
+  return "sunset";
 }
 
 function isLikelyDomain(value: string) {
@@ -2229,35 +2276,121 @@ function RecordPill({ record }: { record: RecordItem }) {
 
 function SidebarProfileAvatar({
   name,
+  assignee,
   size = 18,
 }: {
   name: string;
+  assignee?: AssigneeItem;
   size?: number;
 }) {
-  const cleanName = cleanText(name) || "User";
+  const cleanName = cleanText(name) || cleanText(assignee?.name) || "User";
   const initial = cleanName.slice(0, 1).toUpperCase();
+  const profileType = cleanText(assignee?.profileType).toLowerCase();
+  const profileImageUrl = cleanText(assignee?.profileImageUrl);
+  const boringAvatar = assignee?.boringAvatar;
+  const avatarSeed =
+    cleanText(boringAvatar?.seed) ||
+    cleanText(boringAvatar?.name) ||
+    cleanText(assignee?.seed) ||
+    cleanName;
+  const avatarColors =
+    boringAvatar?.colors
+      ?.map((color) => cleanText(color))
+      .filter(Boolean) || [];
+
+  if (profileType === "uploaded_image" && profileImageUrl) {
+    return (
+      <span
+        className="block shrink-0 overflow-hidden rounded-full bg-[#F1F1F1]"
+        style={{ width: size, height: size }}
+        title={cleanName}
+      >
+        <img
+          src={profileImageUrl}
+          alt=""
+          width={size}
+          height={size}
+          className="block h-full w-full object-cover"
+          loading="lazy"
+          decoding="async"
+        />
+      </span>
+    );
+  }
+
+  if (boringAvatar && avatarSeed) {
+    return (
+      <span
+        className="block shrink-0 overflow-hidden rounded-full bg-[#F1F1F1]"
+        style={{ width: size, height: size }}
+        title={cleanName}
+      >
+        <BoringAvatarProfile
+          size={size}
+          name={avatarSeed}
+          colors={
+            avatarColors.length > 0
+              ? avatarColors
+              : DEFAULT_BORING_AVATAR_COLORS
+          }
+          variant={normalizeBoringAvatarVariant(boringAvatar.variant)}
+        />
+      </span>
+    );
+  }
+
+  if (profileImageUrl) {
+    return (
+      <span
+        className="block shrink-0 overflow-hidden rounded-full bg-[#F1F1F1]"
+        style={{ width: size, height: size }}
+        title={cleanName}
+      >
+        <img
+          src={profileImageUrl}
+          alt=""
+          width={size}
+          height={size}
+          className="block h-full w-full object-cover"
+          loading="lazy"
+          decoding="async"
+        />
+      </span>
+    );
+  }
 
   return (
     <span
-      className="grid shrink-0 place-items-center rounded-[5px] bg-[#7A74FF] font-semibold text-white"
+      className="grid shrink-0 place-items-center rounded-full bg-[#7A74FF] font-semibold text-white"
       style={{
         width: size,
         height: size,
         fontSize: Math.max(9, Math.round(size * 0.5)),
       }}
       aria-hidden="true"
+      title={cleanName}
     >
       {initial}
     </span>
   );
 }
 
-function AssigneePill({ name = CURRENT_USER_NAME }: { name?: string }) {
+function AssigneePill({
+  name = CURRENT_USER_NAME,
+  assignee,
+}: {
+  name?: string;
+  assignee?: AssigneeItem;
+}) {
   const displayName = cleanText(name) || CURRENT_USER_NAME;
 
   return (
     <span className="inline-flex h-[24px] max-w-[180px] items-center gap-1.5 rounded-full bg-black/[0.025] px-1.5 pr-2.5 text-[13px] font-medium text-[#555555]">
-      <SidebarProfileAvatar name={displayName} size={18} />
+      <SidebarProfileAvatar
+        name={displayName}
+        assignee={assignee}
+        size={18}
+      />
       <span className="truncate">{displayName}</span>
     </span>
   );
@@ -2355,7 +2488,11 @@ function AssigneePicker({
               }}
               className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-2 text-left transition hover:bg-black/[0.035]"
             >
-              <SidebarProfileAvatar name={assignee.name} size={20} />
+              <SidebarProfileAvatar
+                name={assignee.name}
+                assignee={assignee}
+                size={20}
+              />
 
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[14px] font-medium tracking-[-0.01em] text-[#202020]">
@@ -2553,7 +2690,11 @@ function CreateTaskModal({
               className="inline-flex h-8 max-w-[190px] min-w-0 items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium text-black/55 transition hover:bg-black/[0.035] hover:text-[#181925]"
               title={`Assigned to ${selectedAssignee.name}${selectedAssignee.email ? ` (${selectedAssignee.email})` : ""}`}
             >
-              <span className="shrink-0 text-black/35">@</span>
+              <SidebarProfileAvatar
+                name={selectedAssignee.name}
+                assignee={selectedAssignee}
+                size={18}
+              />
               <span className="shrink-0">Assigned to</span>
               <span className="min-w-0 truncate text-[#181925]">
                 {selectedAssignee.name}
@@ -2637,18 +2778,42 @@ function CreateTaskModal({
   );
 }
 
+function findAssigneeForTask(
+  task: TaskItem,
+  assignees: AssigneeItem[],
+) {
+  const assignedToId = cleanText(task.assignedToId).toLowerCase();
+  const assignedToEmail = cleanText(task.assignedToEmail).toLowerCase();
+  const assignedToName = cleanText(task.assignedTo).toLowerCase();
+
+  return assignees.find((assignee) => {
+    const memberId = cleanText(assignee.id).toLowerCase();
+    const memberEmail = cleanText(assignee.email).toLowerCase();
+    const memberName = cleanText(assignee.name).toLowerCase();
+
+    return (
+      (assignedToId && memberId === assignedToId) ||
+      (assignedToEmail && memberEmail === assignedToEmail) ||
+      (assignedToName && memberName === assignedToName)
+    );
+  });
+}
+
 function TaskRow({
   task,
+  assignees,
   onToggle,
   onDelete,
 }: {
   task: TaskItem;
+  assignees: AssigneeItem[];
   onToggle: () => void;
   onDelete: () => void;
 }) {
   const dueInfo = getDueInfo(task.dueDate, task.done);
   const displayDueInfo = task.done ? getDueInfo(task.dueDate, false) : dueInfo;
   const record = getTaskRecord(task);
+  const assignedMember = findAssigneeForTask(task, assignees);
 
   return (
     <div
@@ -2705,7 +2870,10 @@ function TaskRow({
       </div>
 
       <div className="min-w-0 pr-3">
-        <AssigneePill name={task.assignedTo || CURRENT_USER_NAME} />
+        <AssigneePill
+          name={task.assignedTo || CURRENT_USER_NAME}
+          assignee={assignedMember}
+        />
       </div>
 
       <div className="flex justify-end">
@@ -2735,13 +2903,18 @@ function GroupLabel({
   count,
   groupBy,
   task,
+  assignees,
 }: {
   label: string;
   count: number;
   groupBy: TasksGroupBy;
   task?: TaskItem;
+  assignees: AssigneeItem[];
 }) {
   const record = task ? getTaskRecord(task) : null;
+  const assignedMember = task
+    ? findAssigneeForTask(task, assignees)
+    : undefined;
   const isOverdue = label === "Overdue";
   const isCompleted = label === "Completed";
 
@@ -2752,7 +2925,11 @@ function GroupLabel({
       ) : null}
 
       {groupBy === "assignee" ? (
-        <SidebarProfileAvatar name={label} size={16} />
+        <SidebarProfileAvatar
+          name={label}
+          assignee={assignedMember}
+          size={16}
+        />
       ) : null}
 
       <span
@@ -2777,11 +2954,13 @@ function GroupLabel({
 
 function TaskTable({
   tasks,
+  assignees,
   groupBy,
   onToggle,
   onDelete,
 }: {
   tasks: TaskItem[];
+  assignees: AssigneeItem[];
   groupBy: TasksGroupBy;
   onToggle: (task: TaskItem) => void;
   onDelete: (task: TaskItem) => void;
@@ -2815,6 +2994,7 @@ function TaskTable({
               count={group.tasks.length}
               groupBy={groupBy}
               task={group.tasks[0]}
+              assignees={assignees}
             />
             <div />
             <div />
@@ -2826,6 +3006,7 @@ function TaskTable({
             <TaskRow
               key={task.id}
               task={task}
+              assignees={assignees}
               onToggle={() => onToggle(task)}
               onDelete={() => onDelete(task)}
             />
@@ -2950,13 +3131,44 @@ function normalizeTeamMemberDoc(id: string, data: any): AssigneeItem {
   ).trim();
 
   const role = String(data.role || data.memberRole || "Team member").trim();
+  const profileType = cleanText(data.profileType).toLowerCase();
+  const profileImageUrl = cleanText(
+    data.profileImageUrl || data.avatarUrl || data.photoURL,
+  );
+  const rawBoringAvatar =
+    data.boringAvatar && typeof data.boringAvatar === "object"
+      ? data.boringAvatar
+      : null;
+
+  const boringAvatar: BoringAvatarData | undefined = rawBoringAvatar
+    ? {
+        id: cleanText(rawBoringAvatar.id) || undefined,
+        seed:
+          cleanText(rawBoringAvatar.seed) ||
+          cleanText(rawBoringAvatar.name) ||
+          undefined,
+        name:
+          cleanText(rawBoringAvatar.name) ||
+          cleanText(rawBoringAvatar.seed) ||
+          undefined,
+        variant: normalizeBoringAvatarVariant(rawBoringAvatar.variant),
+        colors: Array.isArray(rawBoringAvatar.colors)
+          ? rawBoringAvatar.colors
+              .map((color: unknown) => cleanText(color))
+              .filter(Boolean)
+          : undefined,
+      }
+    : undefined;
 
   return {
     id: uid || id,
     name,
     email,
     role,
-    seed: email || uid || name,
+    seed: boringAvatar?.seed || email || uid || name,
+    profileType,
+    profileImageUrl,
+    boringAvatar,
   };
 }
 
@@ -4220,6 +4432,7 @@ function TasksPageContent() {
           ) : (
             <TaskTable
               tasks={visibleTasks}
+              assignees={assigneesForPicker}
               groupBy={groupBy}
               onToggle={handleToggleTask}
               onDelete={handleDeleteTask}

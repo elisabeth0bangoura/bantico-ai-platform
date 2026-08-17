@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import Avatar from "boring-avatars";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
@@ -47,6 +48,22 @@ import { auth, db } from "@/lib/firebaseClient";
 
 import NoteTakeComponent from "./[notesDetailId]/page";
 
+type BoringAvatarProfile = {
+  id?: string;
+  name?: string;
+  seed: string;
+  variant?: "marble" | "beam" | "pixel" | "sunset" | "ring" | "bauhaus";
+  colors: string[];
+};
+
+type WorkspaceMemberProfile = {
+  id: string;
+  name: string;
+  email: string;
+  profileImageUrl: string;
+  boringAvatar?: BoringAvatarProfile;
+};
+
 type RecordType = "Company" | "Person";
 
 type RecordItem = {
@@ -63,6 +80,8 @@ type RecordItem = {
     | "relationshipWatchlist"
     | "redditChats"
     | "trackedSearches";
+  workspaceMemberUid?: string;
+  boringAvatar?: BoringAvatarProfile;
 };
 
 type NotePreviewTable = {
@@ -185,6 +204,294 @@ function resolveSignedInUserAvatar(data: DocumentData, user: User | null) {
   }
 
   return "";
+}
+
+function normalizeBoringAvatar(value: unknown): BoringAvatarProfile | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+  const data = value as Record<string, unknown>;
+  const seed = cleanProfileNamePart(data.seed || data.name);
+  const colors = Array.isArray(data.colors)
+    ? data.colors.map((color) => cleanProfileNamePart(color)).filter(Boolean)
+    : [];
+  const rawVariant = cleanProfileNamePart(data.variant).toLowerCase();
+  const allowedVariants = new Set([
+    "marble",
+    "beam",
+    "pixel",
+    "sunset",
+    "ring",
+    "bauhaus",
+  ]);
+
+  if (!seed || colors.length === 0) return undefined;
+
+  return {
+    id: cleanProfileNamePart(data.id) || undefined,
+    name: cleanProfileNamePart(data.name) || seed,
+    seed,
+    variant: allowedVariants.has(rawVariant)
+      ? (rawVariant as BoringAvatarProfile["variant"])
+      : "sunset",
+    colors,
+  };
+}
+
+function normalizeWorkspaceMemberProfile(
+  id: string,
+  data: DocumentData,
+): WorkspaceMemberProfile {
+  const email = cleanProfileNamePart(
+    data.email || data.userEmail || data.memberEmail || data.invitedEmail,
+  );
+
+  return {
+    id:
+      cleanProfileNamePart(
+        data.uid || data.userId || data.memberUid || data.memberId || id,
+      ) || id,
+    name: resolveSignedInUserName(data, null),
+    email,
+    profileImageUrl: resolveSignedInUserAvatar(data, null),
+    boringAvatar: normalizeBoringAvatar(data.boringAvatar),
+  };
+}
+
+function normalizeWorkspaceMemberLookupValue(value: unknown) {
+  return cleanProfileNamePart(value)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function workspaceMemberMatchesRecord(
+  member: WorkspaceMemberProfile,
+  record: RecordItem,
+) {
+  const recordName = normalizeWorkspaceMemberLookupValue(record.name);
+  if (!recordName || recordName === "you") return true;
+
+  const memberName = normalizeWorkspaceMemberLookupValue(member.name);
+  const memberEmail = normalizeWorkspaceMemberLookupValue(member.email);
+  const emailLocalPart = memberEmail.split("@")[0] || "";
+
+  return (
+    recordName === memberName ||
+    recordName === memberEmail ||
+    recordName === emailLocalPart
+  );
+}
+
+function enrichRecordWithWorkspaceMemberAvatar(
+  record: RecordItem,
+  currentUser: WorkspaceMemberProfile,
+  membersByUid: Record<string, WorkspaceMemberProfile>,
+): RecordItem {
+  if (record.type !== "Person") return record;
+
+  const members = Array.from(
+    new Map(
+      Object.values(membersByUid).map((candidate) => [candidate.id, candidate]),
+    ).values(),
+  );
+
+  let member: WorkspaceMemberProfile | undefined;
+
+  // People/{uid} is authoritative. Never require the display name to match
+  // when we already have a workspace member UID, because names can be stale.
+  const explicitMemberUid = cleanProfileNamePart(record.workspaceMemberUid);
+  if (explicitMemberUid) {
+    member = membersByUid[explicitMemberUid];
+  }
+
+  // Legacy self records are stored as self_{uid}. Resolve that UID directly.
+  if (!member) {
+    const recordId = cleanProfileNamePart(record.id);
+    const selfUid = recordId.startsWith("self_")
+      ? recordId.slice("self_".length)
+      : "";
+
+    if (selfUid) {
+      member = membersByUid[selfUid];
+    }
+  }
+
+  // Some older records stored the member UID directly as the record id.
+  if (!member) {
+    const recordId = cleanProfileNamePart(record.id);
+    if (recordId && membersByUid[recordId]) {
+      member = membersByUid[recordId];
+    }
+  }
+
+  // Fall back to exact name/email matching only when no UID is available.
+  if (!member) {
+    const recordName = normalizeWorkspaceMemberLookupValue(record.name);
+
+    if (recordName && recordName !== "you") {
+      member = members.find((candidate) => {
+        const memberName = normalizeWorkspaceMemberLookupValue(candidate.name);
+        const memberEmail = normalizeWorkspaceMemberLookupValue(candidate.email);
+        const emailLocalPart = memberEmail.split("@")[0] || "";
+
+        return (
+          recordName === memberName ||
+          recordName === memberEmail ||
+          recordName === emailLocalPart
+        );
+      });
+    }
+  }
+
+  // A real current-user record without a stored UID can still resolve to the
+  // signed-in People document. This is never used for unrelated people.
+  if (!member && record.source === "You") {
+    member = currentUser;
+  }
+
+  if (!member) return record;
+
+  return {
+    ...record,
+    workspaceMemberUid: member.id,
+    logoUrl: member.profileImageUrl || "",
+    boringAvatar: member.boringAvatar,
+  };
+}
+
+function WorkspaceProfileAvatar({
+  name,
+  profileImageUrl,
+  boringAvatar,
+  size = 18,
+  round = true,
+}: {
+  name: string;
+  profileImageUrl?: string;
+  boringAvatar?: BoringAvatarProfile;
+  size?: number;
+  round?: boolean;
+}) {
+  const normalizedAvatar = normalizeAvatarUrl(profileImageUrl || "");
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [normalizedAvatar]);
+
+  if (normalizedAvatar && !imageFailed) {
+    return (
+      <span
+        className="grid shrink-0 place-items-center overflow-hidden bg-[#F1F1F1] ring-1 ring-black/[0.08]"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: round ? 9999 : Math.max(5, Math.round(size * 0.28)),
+        }}
+        title={name}
+      >
+        <img
+          src={normalizedAvatar}
+          alt={name}
+          width={size}
+          height={size}
+          className="block h-full w-full object-cover"
+          loading="lazy"
+          decoding="async"
+          onError={() => setImageFailed(true)}
+        />
+      </span>
+    );
+  }
+
+  if (boringAvatar?.seed && boringAvatar.colors.length > 0) {
+    return (
+      <span
+        className="grid shrink-0 place-items-center overflow-hidden"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: round ? 9999 : Math.max(5, Math.round(size * 0.28)),
+        }}
+        title={name}
+        aria-label={name}
+      >
+        <Avatar
+          size={size}
+          name={boringAvatar.seed}
+          colors={boringAvatar.colors}
+          variant={boringAvatar.variant || "sunset"}
+        />
+      </span>
+    );
+  }
+
+  return <SidebarProfileAvatar name={name} size={size} round={round} />;
+}
+
+function resolveNoteAuthorProfile(
+  note: NoteItem,
+  currentUser: WorkspaceMemberProfile,
+  membersByUid: Record<string, WorkspaceMemberProfile>,
+): WorkspaceMemberProfile {
+  const createdByUid = cleanProfileNamePart(note.createdByUid);
+  const legacyMemberUid = createdByUid || cleanProfileNamePart(note.updatedByUid);
+
+  // Best case: every note stores the creator uid, which maps directly to
+  // Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{uid}.
+  if (legacyMemberUid && membersByUid[legacyMemberUid]) {
+    return membersByUid[legacyMemberUid];
+  }
+
+  const authorSeed = normalizeWorkspaceMemberLookupValue(note.authorSeed);
+  const authorName = normalizeWorkspaceMemberLookupValue(note.authorName);
+  const members = Array.from(
+    new Map(
+      Object.values(membersByUid).map((candidate) => [candidate.id, candidate]),
+    ).values(),
+  );
+
+  if (authorSeed || authorName) {
+    const matchedMember = members.find((member) => {
+      const memberEmail = normalizeWorkspaceMemberLookupValue(member.email);
+      const memberName = normalizeWorkspaceMemberLookupValue(member.name);
+      const memberAvatarSeed = normalizeWorkspaceMemberLookupValue(
+        member.boringAvatar?.seed,
+      );
+
+      return (
+        (authorSeed &&
+          (authorSeed === memberEmail ||
+            authorSeed === member.id.toLowerCase() ||
+            authorSeed === memberAvatarSeed)) ||
+        (authorName && authorName === memberName)
+      );
+    });
+
+    if (matchedMember) return matchedMember;
+  }
+
+  // Only fall back to the signed-in profile when the note actually belongs to
+  // that user. A named different author must never inherit the current avatar.
+  const currentUserName = normalizeWorkspaceMemberLookupValue(currentUser.name);
+  const noteNamesCurrentUser = Boolean(authorName && authorName === currentUserName);
+  const noteUidIsCurrentUser = Boolean(
+    createdByUid && createdByUid === currentUser.id,
+  );
+
+  if (noteUidIsCurrentUser || (!createdByUid && (!authorName || noteNamesCurrentUser))) {
+    return {
+      ...currentUser,
+      name: cleanProfileNamePart(note.authorName) || currentUser.name,
+    };
+  }
+
+  return {
+    id: createdByUid || "unknown-user",
+    name: cleanProfileNamePart(note.authorName) || "User",
+    email: "",
+    profileImageUrl: "",
+  };
 }
 
 function SidebarProfileAvatar({
@@ -995,6 +1302,15 @@ function normalizeRecordFromFirestore(data: DocumentData): RecordItem {
         cleanText(rawRecord?.firestoreRecordCollection) ||
         cleanText(data.firestoreRecordCollection)
       ) as RecordItem["firestoreRecordCollection"],
+    workspaceMemberUid:
+      cleanText(rawRecord?.workspaceMemberUid) ||
+      cleanText(rawRecord?.memberUid) ||
+      cleanText(rawRecord?.uid) ||
+      cleanText(rawRecord?.personId) ||
+      cleanText(data.workspaceMemberUid) ||
+      cleanText(data.memberUid) ||
+      cleanText(data.personUid) ||
+      "",
   };
 }
 
@@ -1178,6 +1494,7 @@ function cleanRecordForFirestore(record: RecordItem) {
     firestoreRecordId: cleanText(record.firestoreRecordId),
     firestoreRecordCollection:
       record.firestoreRecordCollection || "",
+    workspaceMemberUid: cleanText(record.workspaceMemberUid),
   };
 }
 
@@ -1386,6 +1703,7 @@ function buildNoteTakeItem(
     recordLogoUrl: record.logoUrl || "",
     recordSource: record.source || "",
     recordProfileUrl: record.profileUrl || "",
+    workspaceMemberUid: record.workspaceMemberUid || "",
     paymentStatus: "",
     serviceStatus: "",
     workStatus: "",
@@ -1528,7 +1846,15 @@ function PersonAvatar({
 
 function RecordAvatar({ record, size = 18 }: { record: RecordItem; size?: number }) {
   if (record.type === "Person" && record.source === "You") {
-    return <SidebarProfileAvatar name={record.name} size={size} round />;
+    return (
+      <WorkspaceProfileAvatar
+        name={record.name}
+        profileImageUrl={record.logoUrl}
+        boringAvatar={record.boringAvatar}
+        size={size}
+        round
+      />
+    );
   }
 
   if (record.type === "Person") {
@@ -1921,18 +2247,25 @@ function NoteCardTablePreview({ table }: { table: NotePreviewTable }) {
 function NoteCard({
   note,
   onOpen,
-  currentUserName,
+  currentUserProfile,
+  workspaceMembersByUid,
   compact = false,
   favoriteStyle = false,
 }: {
   note: NoteItem;
   onOpen: (note: NoteItem) => void;
-  currentUserName: string;
+  currentUserProfile: WorkspaceMemberProfile;
+  workspaceMembersByUid: Record<string, WorkspaceMemberProfile>;
   compact?: boolean;
   favoriteStyle?: boolean;
 }) {
   const preview = buildNotePreview(note);
-  const authorName = currentUserName || note.authorName || "User";
+  const authorProfile = resolveNoteAuthorProfile(
+    note,
+    currentUserProfile,
+    workspaceMembersByUid,
+  );
+  const authorName = authorProfile.name || note.authorName || "User";
 
   return (
     <button
@@ -1967,7 +2300,12 @@ function NoteCard({
           </span>
 
           {favoriteStyle ? (
-            <SidebarProfileAvatar name={authorName} size={18} />
+            <WorkspaceProfileAvatar
+              name={authorName}
+              profileImageUrl={authorProfile.profileImageUrl}
+              boringAvatar={authorProfile.boringAvatar}
+              size={18}
+            />
           ) : null}
         </div>
 
@@ -2023,7 +2361,12 @@ function NoteCard({
           favoriteStyle ? "h-[46px] px-[18px]" : "h-[42px] px-4",
         ].join(" ")}
       >
-        <SidebarProfileAvatar name={authorName} size={18} />
+        <WorkspaceProfileAvatar
+          name={authorName}
+          profileImageUrl={authorProfile.profileImageUrl}
+          boringAvatar={authorProfile.boringAvatar}
+          size={18}
+        />
 
         <span
           className={[
@@ -2160,12 +2503,14 @@ function GroupLabel({
   count,
   groupBy,
   record,
+  authorProfile,
   compact = false,
 }: {
   label: string;
   count: number;
   groupBy: NotesGroupBy;
   record?: RecordItem;
+  authorProfile?: WorkspaceMemberProfile;
   compact?: boolean;
 }) {
   return (
@@ -2175,7 +2520,12 @@ function GroupLabel({
       ) : null}
 
       {groupBy === "createdBy" ? (
-        <SidebarProfileAvatar name={label || "User"} size={16} />
+        <WorkspaceProfileAvatar
+          name={authorProfile?.name || label || "User"}
+          profileImageUrl={authorProfile?.profileImageUrl}
+          boringAvatar={authorProfile?.boringAvatar}
+          size={16}
+        />
       ) : null}
 
       <span
@@ -2549,13 +2899,15 @@ function NoteTable({
   notes,
   tab,
   groupBy,
-  currentUserName,
+  currentUserProfile,
+  workspaceMembersByUid,
   onOpenNote,
 }: {
   notes: NoteItem[];
   tab: NotesTab;
   groupBy: NotesGroupBy;
-  currentUserName: string;
+  currentUserProfile: WorkspaceMemberProfile;
+  workspaceMembersByUid: Record<string, WorkspaceMemberProfile>;
   onOpenNote: (note: NoteItem) => void;
 }) {
   const groups = buildNoteGroups(notes, groupBy);
@@ -2590,6 +2942,13 @@ function NoteTable({
 
       {groups.map((group) => {
         const firstNote = group.notes[0];
+        const firstAuthorProfile = firstNote
+          ? resolveNoteAuthorProfile(
+              firstNote,
+              currentUserProfile,
+              workspaceMembersByUid,
+            )
+          : undefined;
 
         return (
           <div key={group.key}>
@@ -2602,6 +2961,9 @@ function NoteTable({
                 count={group.notes.length}
                 groupBy={groupBy}
                 record={groupBy === "record" ? firstNote?.record : undefined}
+                authorProfile={
+                  groupBy === "createdBy" ? firstAuthorProfile : undefined
+                }
                 compact
               />
               <div />
@@ -2614,6 +2976,12 @@ function NoteTable({
             <div>
               {group.notes.map((note) => {
                 const preview = buildNotePreview(note);
+                const authorProfile = resolveNoteAuthorProfile(
+                  note,
+                  currentUserProfile,
+                  workspaceMembersByUid,
+                );
+                const authorName = authorProfile.name || note.authorName || "User";
 
                 return (
                   <button
@@ -2648,12 +3016,14 @@ function NoteTable({
                     </div>
 
                     <div className="flex min-w-0 items-center gap-2 pr-4">
-                      <SidebarProfileAvatar
-                        name={currentUserName || note.authorName || "User"}
+                      <WorkspaceProfileAvatar
+                        name={authorName}
+                        profileImageUrl={authorProfile.profileImageUrl}
+                        boringAvatar={authorProfile.boringAvatar}
                         size={18}
                       />
                       <span className="truncate text-[13px] font-medium text-[#343434]">
-                        {currentUserName || note.authorName || "User"}
+                        {authorName}
                       </span>
                     </div>
 
@@ -2688,7 +3058,8 @@ function NotesContent({
   tab,
   viewMode,
   groupBy,
-  currentUserName,
+  currentUserProfile,
+  workspaceMembersByUid,
   onCreateNote,
   onOpenNote,
 }: {
@@ -2696,7 +3067,8 @@ function NotesContent({
   tab: NotesTab;
   viewMode: NotesViewMode;
   groupBy: NotesGroupBy;
-  currentUserName: string;
+  currentUserProfile: WorkspaceMemberProfile;
+  workspaceMembersByUid: Record<string, WorkspaceMemberProfile>;
   onCreateNote: () => void;
   onOpenNote: (note: NoteItem) => void;
 }) {
@@ -2733,7 +3105,8 @@ function NotesContent({
         notes={notes}
         tab={tab}
         groupBy={groupBy}
-        currentUserName={currentUserName}
+        currentUserProfile={currentUserProfile}
+        workspaceMembersByUid={workspaceMembersByUid}
         onOpenNote={onOpenNote}
       />
     );
@@ -2744,6 +3117,13 @@ function NotesContent({
       <div className="space-y-5">
         {groups.map((group) => {
           const firstNote = group.notes[0];
+          const firstAuthorProfile = firstNote
+            ? resolveNoteAuthorProfile(
+                firstNote,
+                currentUserProfile,
+                workspaceMembersByUid,
+              )
+            : undefined;
 
           return (
             <div key={group.key}>
@@ -2753,6 +3133,9 @@ function NotesContent({
                   count={group.notes.length}
                   groupBy={groupBy}
                   record={groupBy === "record" ? firstNote?.record : undefined}
+                  authorProfile={
+                    groupBy === "createdBy" ? firstAuthorProfile : undefined
+                  }
                 />
               </div>
 
@@ -2762,7 +3145,8 @@ function NotesContent({
                     key={note.id}
                     note={note}
                     onOpen={onOpenNote}
-                    currentUserName={currentUserName}
+                    currentUserProfile={currentUserProfile}
+                    workspaceMembersByUid={workspaceMembersByUid}
                     compact
                   />
                 ))}
@@ -2805,6 +3189,11 @@ export default function NotesPage() {
   const [signedInUserAvatar, setSignedInUserAvatar] = useState(
     resolveSignedInUserAvatar({}, auth.currentUser),
   );
+  const [signedInUserBoringAvatar, setSignedInUserBoringAvatar] =
+    useState<BoringAvatarProfile | undefined>(undefined);
+  const [workspaceMembersByUid, setWorkspaceMembersByUid] = useState<
+    Record<string, WorkspaceMemberProfile>
+  >({});
   const [chatPeople, setChatPeople] = useState<RecordItem[]>([]);
   const [opportunityPeople, setOpportunityPeople] = useState<RecordItem[]>([]);
   const [relationshipPeople, setRelationshipPeople] =
@@ -2823,6 +3212,29 @@ export default function NotesPage() {
     signedInUserName || resolveSignedInUserName({}, authUser);
   const currentUserSeed =
     authUser?.email || authUser?.uid || currentUserName;
+  const currentUserProfile = useMemo<WorkspaceMemberProfile>(() => {
+    const uid = authUser?.uid || "current-user";
+    const workspaceMember = authUser?.uid
+      ? workspaceMembersByUid[authUser.uid]
+      : undefined;
+
+    if (workspaceMember) return workspaceMember;
+
+    return {
+      id: uid,
+      name: currentUserName || "User",
+      email: authUser?.email || "",
+      profileImageUrl: signedInUserAvatar,
+      boringAvatar: signedInUserBoringAvatar,
+    };
+  }, [
+    authUser?.email,
+    authUser?.uid,
+    currentUserName,
+    signedInUserAvatar,
+    signedInUserBoringAvatar,
+    workspaceMembersByUid,
+  ]);
 
   const selfRecord = useMemo<RecordItem | null>(() => {
     if (!authUser?.uid) return null;
@@ -2832,11 +3244,18 @@ export default function NotesPage() {
       name: currentUserName || "You",
       domain: "",
       type: "Person",
-      logoUrl: signedInUserAvatar,
+      logoUrl: currentUserProfile.profileImageUrl,
+      boringAvatar: currentUserProfile.boringAvatar,
+      workspaceMemberUid: authUser.uid,
       source: "You",
       profileUrl: "",
     };
-  }, [authUser?.uid, currentUserName, signedInUserAvatar]);
+  }, [
+    authUser?.uid,
+    currentUserName,
+    currentUserProfile.boringAvatar,
+    currentUserProfile.profileImageUrl,
+  ]);
   const baseAvailableRecords = useMemo(
     () =>
       mergeRecords([
@@ -2910,8 +3329,19 @@ export default function NotesPage() {
   const activeItems = activeTab === "templates" ? templates : notes;
 
   const sortedItems = useMemo(
-    () => sortNotes(activeItems, sortBy),
-    [activeItems, sortBy],
+    () =>
+      sortNotes(
+        activeItems.map((note) => ({
+          ...note,
+          record: enrichRecordWithWorkspaceMemberAvatar(
+            note.record,
+            currentUserProfile,
+            workspaceMembersByUid,
+          ),
+        })),
+        sortBy,
+      ),
+    [activeItems, currentUserProfile, sortBy, workspaceMembersByUid],
   );
 
   const favoriteItems = useMemo(
@@ -2938,6 +3368,8 @@ export default function NotesPage() {
         setOpportunityPeople([]);
         setRelationshipPeople([]);
         setWatchlistPeople([]);
+        setWorkspaceMembersByUid({});
+        setSignedInUserBoringAvatar(undefined);
         setChatPeopleLoading(false);
         setOpportunityPeopleLoading(false);
         return;
@@ -2977,6 +3409,7 @@ export default function NotesPage() {
     if (!uid || !workspaceContext) {
       setSignedInUserName(resolveSignedInUserName({}, authUser));
       setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
+      setSignedInUserBoringAvatar(undefined);
       return;
     }
 
@@ -2991,6 +3424,9 @@ export default function NotesPage() {
         setSignedInUserAvatar(
           resolveSignedInUserAvatar(profileData, authUser),
         );
+        setSignedInUserBoringAvatar(
+          normalizeBoringAvatar(profileData.boringAvatar),
+        );
       },
       (error) => {
         console.warn(
@@ -2999,6 +3435,7 @@ export default function NotesPage() {
         );
         setSignedInUserName(resolveSignedInUserName({}, authUser));
         setSignedInUserAvatar(resolveSignedInUserAvatar({}, authUser));
+        setSignedInUserBoringAvatar(undefined);
       },
     );
 
@@ -3008,6 +3445,48 @@ export default function NotesPage() {
     authUser?.email,
     authUser?.photoURL,
     authUser?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setWorkspaceMembersByUid({});
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      collection(getWorkspaceRef(workspaceContext), "People"),
+      (snapshot) => {
+        const nextMembers: Record<string, WorkspaceMemberProfile> = {};
+
+        snapshot.docs.forEach((memberDocument) => {
+          const member = normalizeWorkspaceMemberProfile(
+            memberDocument.id,
+            memberDocument.data(),
+          );
+
+          if (!member.id) return;
+
+          // Keep both keys. The document path is People/{uid}, while older
+          // documents may also carry uid/personId fields internally.
+          nextMembers[memberDocument.id] = member;
+          nextMembers[member.id] = member;
+        });
+
+        setWorkspaceMembersByUid(nextMembers);
+      },
+      (error) => {
+        console.warn(
+          "Organisation People could not be loaded for Notes avatars.",
+          error,
+        );
+        setWorkspaceMembersByUid({});
+      },
+    );
+
+    return () => unsubscribe();
+  }, [
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -3995,7 +4474,8 @@ export default function NotesPage() {
                         key={note.id}
                         note={note}
                         onOpen={openExistingNote}
-                        currentUserName={currentUserName}
+                        currentUserProfile={currentUserProfile}
+                        workspaceMembersByUid={workspaceMembersByUid}
                         compact
                         favoriteStyle
                       />
@@ -4012,7 +4492,8 @@ export default function NotesPage() {
               tab={activeTab}
               viewMode={viewMode}
               groupBy={groupBy}
-              currentUserName={currentUserName}
+              currentUserProfile={currentUserProfile}
+              workspaceMembersByUid={workspaceMembersByUid}
               onCreateNote={activeTab === "templates" ? createTemplate : createNote}
               onOpenNote={openExistingNote}
             />

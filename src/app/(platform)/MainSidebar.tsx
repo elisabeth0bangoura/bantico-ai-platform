@@ -2667,7 +2667,7 @@ function DesktopSidebar() {
 
           <ProjectDropdownRow
             label="Settings"
-            href="/settings"
+            href="/settings/account"
             onClick={() => setAccountMenuOpen(false)}
           />
 

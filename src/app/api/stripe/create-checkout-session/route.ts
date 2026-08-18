@@ -16,6 +16,9 @@ import { stripe } from "@/lib/stripeServer";
 
 export const runtime = "nodejs";
 
+const PRODUCTION_APP_URL =
+  "https://app.bantico.com";
+
 function getBearerToken(
   request: Request,
 ): string | null {
@@ -53,6 +56,55 @@ function isInterval(
     value === "month" ||
     value === "year"
   );
+}
+
+/*
+ * Resolve the Bantico app URL safely.
+ *
+ * Production always uses:
+ * https://app.bantico.com
+ *
+ * Localhost remains available for local testing.
+ */
+function getAppUrl(): string {
+  const configured =
+    String(
+      process.env
+        .NEXT_PUBLIC_APP_URL ??
+        "",
+    )
+      .trim()
+      .replace(
+        /\/$/,
+        "",
+      );
+
+  if (
+    configured ===
+      "http://localhost:3000" ||
+    configured ===
+      "http://localhost:3001"
+  ) {
+    return configured;
+  }
+
+  if (
+    configured ===
+      "https://app.bantico.com"
+  ) {
+    return configured;
+  }
+
+  /*
+   * Protect Stripe Checkout from accidentally
+   * receiving:
+   *
+   * https://bantico.com
+   * https://www.bantico.com
+   * https://www.app.bantico.com
+   * or another incorrect production hostname.
+   */
+  return PRODUCTION_APP_URL;
 }
 
 export async function POST(
@@ -139,14 +191,11 @@ export async function POST(
     }
 
     // ─────────────────────────────────────────
-    // 3. IMPORTANT:
-    //    Bantico does NOT use /workspaces/{id}
+    // 3. Resolve canonical Bantico workspace
     //
-    //    Canonical structure:
-    //
-    //    Organisation/{organisationId}
-    //      /WorkSpace/{workspaceId}
-    //        /People/{uid}
+    // Organisation/{organisationId}
+    //   /WorkSpace/{workspaceId}
+    //     /People/{uid}
     // ─────────────────────────────────────────
 
     const organisationRef =
@@ -195,7 +244,8 @@ export async function POST(
         {
           organisationId,
           workspaceId,
-          uid: decoded.uid,
+          uid:
+            decoded.uid,
           firebaseProject:
             process.env
               .FIREBASE_PROJECT_ID ??
@@ -287,7 +337,7 @@ export async function POST(
     }
 
     // ─────────────────────────────────────────
-    // 4. Resolve the correct Stripe Price ID
+    // 4. Resolve Stripe Price
     // ─────────────────────────────────────────
 
     const {
@@ -369,14 +419,7 @@ export async function POST(
     // ─────────────────────────────────────────
 
     const appUrl =
-      (
-        process.env
-          .NEXT_PUBLIC_APP_URL ??
-        "http://localhost:3001"
-      ).replace(
-        /\/$/,
-        "",
-      );
+      getAppUrl();
 
     const metadata = {
       organisationId,
@@ -386,6 +429,17 @@ export async function POST(
       plan,
       interval,
     };
+
+    console.log(
+      "[Stripe Checkout] Creating session",
+      {
+        organisationId,
+        workspaceId,
+        plan,
+        interval,
+        appUrl,
+      },
+    );
 
     const session =
       await stripe
@@ -430,9 +484,6 @@ export async function POST(
               true,
           },
 
-          // Required by Stripe when tax ID collection is enabled
-          // for an existing Customer. Also save the billing address
-          // entered in Checkout back to the Customer.
           customer_update: {
             name: "auto",
             address: "auto",

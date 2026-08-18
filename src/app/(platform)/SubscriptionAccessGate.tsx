@@ -604,4 +604,5 @@ export default function SubscriptionAccessGate({
   }
 
   return <>{children}</>;
+  
 }

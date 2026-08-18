@@ -7,7 +7,8 @@ const {
   db,
 } = require("../Onboarding/shared");
 
-const STRIPE_SECRET_KEY = defineSecret("STRIPE_SECRET_KEY");
+const STRIPE_SECRET_KEY =
+  defineSecret("STRIPE_SECRET_KEY");
 
 const APP_URL = "https://app.bantico.com";
 
@@ -49,10 +50,12 @@ function getSafeReturnUrl(value) {
   try {
     const url = new URL(raw);
 
+    /*
+     * Production portal sessions may only
+     * redirect back to the live Bantico app.
+     */
     const allowedOrigins = new Set([
       APP_URL,
-      "http://localhost:3000",
-      "http://localhost:3001",
     ]);
 
     if (!allowedOrigins.has(url.origin)) {
@@ -102,27 +105,41 @@ const createStripePortalSession = onRequest(
     timeoutSeconds: 60,
     invoker: "public",
     cors: true,
-    secrets: [STRIPE_SECRET_KEY],
+    secrets: [
+      STRIPE_SECRET_KEY,
+    ],
   },
+
   async (req, res) => {
     if (req.method === "OPTIONS") {
-      return res.status(204).send("");
+      return res
+        .status(204)
+        .send("");
     }
 
     if (req.method !== "POST") {
-      return res.status(405).json({
-        error: "Method not allowed.",
-      });
+      return res
+        .status(405)
+        .json({
+          error:
+            "Method not allowed.",
+        });
     }
 
     try {
+      /*
+       * Authenticate Bantico user.
+       */
       const authToken =
         getBearerToken(req);
 
       if (!authToken) {
-        return res.status(401).json({
-          error: "Missing auth token.",
-        });
+        return res
+          .status(401)
+          .json({
+            error:
+              "Missing auth token.",
+          });
       }
 
       const decoded =
@@ -153,17 +170,23 @@ const createStripePortalSession = onRequest(
         !organisationId ||
         !workspaceId
       ) {
-        return res.status(400).json({
-          error:
-            "organisationId and workspaceId are required.",
-        });
+        return res
+          .status(400)
+          .json({
+            error:
+              "organisationId and workspaceId are required.",
+          });
       }
 
-      const workspaceRef = db
-        .collection("Organisation")
-        .doc(organisationId)
-        .collection("WorkSpace")
-        .doc(workspaceId);
+      /*
+       * Load workspace and membership.
+       */
+      const workspaceRef =
+        db
+          .collection("Organisation")
+          .doc(organisationId)
+          .collection("WorkSpace")
+          .doc(workspaceId);
 
       const personRef =
         workspaceRef
@@ -173,22 +196,28 @@ const createStripePortalSession = onRequest(
       const [
         workspaceSnap,
         personSnap,
-      ] = await Promise.all([
-        workspaceRef.get(),
-        personRef.get(),
-      ]);
+      ] =
+        await Promise.all([
+          workspaceRef.get(),
+          personRef.get(),
+        ]);
 
       if (!workspaceSnap.exists) {
-        return res.status(404).json({
-          error: "Workspace not found.",
-        });
+        return res
+          .status(404)
+          .json({
+            error:
+              "Workspace not found.",
+          });
       }
 
       if (!personSnap.exists) {
-        return res.status(403).json({
-          error:
-            "Your account is not a member of this workspace.",
-        });
+        return res
+          .status(403)
+          .json({
+            error:
+              "Your account is not a member of this workspace.",
+          });
       }
 
       const workspace =
@@ -198,33 +227,50 @@ const createStripePortalSession = onRequest(
         personSnap.data() || {};
 
       const role =
-        clean(person.role).toLowerCase();
+        clean(
+          person.role,
+        ).toLowerCase();
 
+      /*
+       * Only owners/admins may manage billing.
+       */
       const canManageBilling =
         person.isOwner === true ||
         role === "owner" ||
         role === "admin";
 
       if (!canManageBilling) {
-        return res.status(403).json({
-          error:
-            "You do not have permission to manage billing for this workspace.",
-        });
+        return res
+          .status(403)
+          .json({
+            error:
+              "You do not have permission to manage billing for this workspace.",
+          });
       }
 
+      /*
+       * LIVE Stripe secret.
+       */
       const secretKey =
         STRIPE_SECRET_KEY.value();
 
       if (!secretKey) {
-        return res.status(500).json({
-          error:
-            "Stripe secret key is not configured.",
-        });
+        return res
+          .status(500)
+          .json({
+            error:
+              "Stripe secret key is not configured.",
+          });
       }
 
       const stripe =
-        new Stripe(secretKey);
+        new Stripe(
+          secretKey,
+        );
 
+      /*
+       * Resolve the LIVE Stripe Customer.
+       */
       let stripeCustomerId =
         getStripeCustomerId(
           workspace,
@@ -232,8 +278,9 @@ const createStripePortalSession = onRequest(
 
       /*
        * Fallback:
-       * If an older billing record only contains the Stripe subscription ID,
-       * retrieve the subscription and resolve its customer.
+       *
+       * Older billing records may only contain
+       * the Stripe subscription ID.
        */
       if (!stripeCustomerId) {
         const subscriptionId =
@@ -258,16 +305,16 @@ const createStripePortalSession = onRequest(
       }
 
       if (!stripeCustomerId) {
-        return res.status(400).json({
-          error:
-            "No Stripe customer is connected to this workspace yet.",
-        });
+        return res
+          .status(400)
+          .json({
+            error:
+              "No Stripe customer is connected to this workspace yet.",
+          });
       }
 
       /*
-       * Confirm that the customer still exists before creating the portal
-       * session. This gives Bantico a useful error instead of exposing a raw
-       * Stripe error to the client.
+       * Confirm the live Stripe customer exists.
        */
       const customer =
         await stripe.customers.retrieve(
@@ -278,30 +325,42 @@ const createStripePortalSession = onRequest(
         !customer ||
         customer.deleted === true
       ) {
-        return res.status(400).json({
-          error:
-            "The Stripe customer for this workspace no longer exists.",
-        });
+        return res
+          .status(400)
+          .json({
+            error:
+              "The Stripe customer for this workspace no longer exists.",
+          });
       }
 
+      /*
+       * Never allow production Stripe to redirect
+       * to localhost or an unknown domain.
+       */
       const returnUrl =
         getSafeReturnUrl(
           body.returnUrl,
         );
 
+      /*
+       * Create LIVE Stripe Customer Portal session.
+       */
       const session =
         await stripe.billingPortal.sessions.create({
           customer:
             stripeCustomerId,
+
           return_url:
             returnUrl,
         });
 
       if (!session.url) {
-        return res.status(500).json({
-          error:
-            "Stripe did not return a billing portal URL.",
-        });
+        return res
+          .status(500)
+          .json({
+            error:
+              "Stripe did not return a billing portal URL.",
+          });
       }
 
       console.log(
@@ -309,15 +368,19 @@ const createStripePortalSession = onRequest(
         {
           organisationId,
           workspaceId,
-          uid: decoded.uid,
+          uid:
+            decoded.uid,
           stripeCustomerId,
         },
       );
 
-      return res.status(200).json({
-        ok: true,
-        url: session.url,
-      });
+      return res
+        .status(200)
+        .json({
+          ok: true,
+          url:
+            session.url,
+        });
     } catch (error) {
       console.error(
         "[createStripePortalSession] failed",
@@ -329,9 +392,12 @@ const createStripePortalSession = onRequest(
           ? error.message
           : "Could not open the Stripe billing portal.";
 
-      return res.status(500).json({
-        error: message,
-      });
+      return res
+        .status(500)
+        .json({
+          error:
+            message,
+        });
     }
   },
 );

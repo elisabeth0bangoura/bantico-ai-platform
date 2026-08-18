@@ -151,11 +151,17 @@ function billingAllowsAccess(
     ).toLowerCase();
 
   /*
-   * accessAllowed is the canonical webhook-controlled value.
+   * internalAccess is reserved for Bantico-owned/internal workspaces
+   * that should have permanent access without a Stripe subscription.
+   *
+   * accessAllowed remains the canonical webhook-controlled value
+   * for normal paying customers.
+   *
    * The status fallback keeps existing paid workspaces working
    * if they were created before accessAllowed was introduced.
    */
   return (
+    billing.internalAccess === true ||
     billing.accessAllowed === true ||
     status === "active" ||
     status === "trialing"

@@ -20,6 +20,14 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
+/*
+ * This Mixpanel project is hosted in the EU.
+ * Keep billing analytics server-side so Stripe remains
+ * the source of truth for payment/subscription events.
+ */
+const MIXPANEL_API_HOST =
+  "https://api-eu.mixpanel.com";
+
 function clean(value) {
   return typeof value === "string"
     ? value.trim()
@@ -202,6 +210,447 @@ async function getCurrentSubscription(
   }
 }
 
+
+function hasOwn(
+  object,
+  key,
+) {
+  return Object.prototype.hasOwnProperty.call(
+    object,
+    key,
+  );
+}
+
+function isCancellationScheduled(
+  subscription,
+) {
+  return (
+    subscription?.cancel_at_period_end ===
+      true ||
+    (
+      typeof subscription?.cancel_at ===
+        "number" &&
+      subscription.cancel_at > 0
+    )
+  );
+}
+
+/*
+ * customer.subscription.updated can fire for many reasons.
+ * Only count "Cancellation Scheduled" when Stripe actually
+ * changed one of its cancellation scheduling fields and the
+ * subscription is now scheduled to end.
+ */
+function isNewCancellationSchedule(
+  event,
+  subscription,
+) {
+  if (
+    event?.type !==
+    "customer.subscription.updated"
+  ) {
+    return false;
+  }
+
+  if (!isCancellationScheduled(subscription)) {
+    return false;
+  }
+
+  const previous =
+    event?.data?.previous_attributes &&
+    typeof event.data.previous_attributes ===
+      "object"
+      ? event.data.previous_attributes
+      : {};
+
+  const cancelAtPeriodEndChanged =
+    hasOwn(
+      previous,
+      "cancel_at_period_end",
+    );
+
+  const cancelAtChanged =
+    hasOwn(
+      previous,
+      "cancel_at",
+    );
+
+  if (
+    !cancelAtPeriodEndChanged &&
+    !cancelAtChanged
+  ) {
+    return false;
+  }
+
+  const previousCancelAtPeriodEnd =
+    cancelAtPeriodEndChanged
+      ? previous.cancel_at_period_end ===
+        true
+      : subscription
+          ?.cancel_at_period_end ===
+        true;
+
+  const previousCancelAt =
+    cancelAtChanged
+      ? previous.cancel_at
+      : subscription?.cancel_at;
+
+  const wasPreviouslyScheduled =
+    previousCancelAtPeriodEnd ||
+    (
+      typeof previousCancelAt ===
+        "number" &&
+      previousCancelAt > 0
+    );
+
+  return !wasPreviouslyScheduled;
+}
+
+function getMixpanelBillingEventName({
+  event,
+  subscription,
+}) {
+  switch (event?.type) {
+    case "invoice.paid":
+      return "Subscription Payment Successful";
+
+    case "invoice.payment_failed":
+      return "Subscription Payment Failed";
+
+    case "customer.subscription.deleted":
+      return "Subscription Canceled";
+
+    case "customer.subscription.updated":
+      return isNewCancellationSchedule(
+        event,
+        subscription,
+      )
+        ? "Subscription Cancellation Scheduled"
+        : "";
+
+    default:
+      return "";
+  }
+}
+
+async function sendMixpanelEvent(
+  eventName,
+  properties,
+) {
+  const token =
+    clean(
+      process.env.MIXPANEL_TOKEN,
+    );
+
+  if (!token) {
+    logger.warn(
+      "Mixpanel billing event skipped: MIXPANEL_TOKEN is not configured",
+      {
+        eventName,
+      },
+    );
+
+    return false;
+  }
+
+  try {
+    const response =
+      await fetch(
+        `${MIXPANEL_API_HOST}/track?ip=0&verbose=1`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type":
+              "application/json",
+            Accept:
+              "application/json",
+          },
+          body: JSON.stringify([
+            {
+              event:
+                eventName,
+              properties: {
+                token,
+                ...properties,
+              },
+            },
+          ]),
+        },
+      );
+
+    const responseBody =
+      await response.text();
+
+    let accepted =
+      response.ok;
+
+    try {
+      const parsed =
+        JSON.parse(
+          responseBody,
+        );
+
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.status === 0
+      ) {
+        accepted = false;
+      }
+    } catch {
+      if (
+        responseBody.trim() === "0"
+      ) {
+        accepted = false;
+      }
+    }
+
+    if (!accepted) {
+      logger.error(
+        "Mixpanel billing event rejected",
+        {
+          eventName,
+          status:
+            response.status,
+          response:
+            responseBody.slice(
+              0,
+              500,
+            ),
+        },
+      );
+
+      return false;
+    }
+
+    logger.info(
+      "Mixpanel billing event tracked",
+      {
+        eventName,
+        distinctId:
+          properties.distinct_id,
+        stripeEventId:
+          properties.stripeEventId,
+      },
+    );
+
+    return true;
+  } catch (error) {
+    /*
+     * Analytics must NEVER break billing.
+     * Firestore remains the source of truth even
+     * if Mixpanel is temporarily unavailable.
+     */
+    logger.error(
+      "Mixpanel billing event failed",
+      {
+        eventName,
+        message:
+          error instanceof Error
+            ? error.message
+            : String(error),
+      },
+    );
+
+    return false;
+  }
+}
+
+async function trackBillingAnalytics({
+  event,
+  subscription,
+  workspace,
+  metadata,
+  ids,
+  customerId,
+  status,
+  accessAllowed,
+  interval,
+  priceId,
+  cancellationScheduled,
+}) {
+  const eventName =
+    getMixpanelBillingEventName({
+      event,
+      subscription,
+    });
+
+  if (!eventName) {
+    return false;
+  }
+
+  const workspaceBilling =
+    workspace?.billing &&
+    typeof workspace.billing === "object"
+      ? workspace.billing
+      : {};
+
+  /*
+   * Prefer the Firebase user ID saved into Stripe metadata.
+   * This keeps server-side billing events attached to the
+   * same Mixpanel user as client-side product events.
+   */
+  const distinctId =
+    metadata.userId ||
+    clean(
+      workspaceBilling.userId,
+    ) ||
+    clean(
+      workspace.ownerUid,
+    ) ||
+    ids.workspaceId;
+
+  const stripeObject =
+    event?.data?.object &&
+    typeof event.data.object === "object"
+      ? event.data.object
+      : {};
+
+  const amountPaid =
+    event?.type === "invoice.paid" &&
+    typeof stripeObject.amount_paid ===
+      "number"
+      ? stripeObject.amount_paid / 100
+      : undefined;
+
+  const amountDue =
+    (
+      event?.type === "invoice.paid" ||
+      event?.type ===
+        "invoice.payment_failed"
+    ) &&
+    typeof stripeObject.amount_due ===
+      "number"
+      ? stripeObject.amount_due / 100
+      : undefined;
+
+  const currency =
+    clean(
+      stripeObject.currency,
+    ).toUpperCase();
+
+  const cancellationDetails =
+    subscription?.cancellation_details &&
+    typeof subscription
+      .cancellation_details === "object"
+      ? subscription
+          .cancellation_details
+      : {};
+
+  return sendMixpanelEvent(
+    eventName,
+    {
+      distinct_id:
+        distinctId,
+
+      /*
+       * Stripe retries webhooks.
+       * Using the Stripe event ID as $insert_id lets
+       * Mixpanel deduplicate a retried delivery.
+       */
+      $insert_id:
+        event.id,
+
+      time:
+        typeof event.created ===
+          "number"
+          ? event.created
+          : Math.floor(
+              Date.now() /
+                1000,
+            ),
+
+      source:
+        "stripe",
+
+      environment:
+        "production",
+
+      organisationId:
+        ids.organisationId,
+
+      workspaceId:
+        ids.workspaceId,
+
+      userId:
+        metadata.userId ||
+        null,
+
+      plan:
+        metadata.plan ||
+        clean(
+          workspaceBilling.plan,
+        ) ||
+        null,
+
+      interval:
+        interval || null,
+
+      priceId:
+        priceId || null,
+
+      stripeCustomerId:
+        customerId || null,
+
+      stripeSubscriptionId:
+        subscription?.id ||
+        null,
+
+      stripeEventId:
+        event.id,
+
+      stripeEventType:
+        event.type,
+
+      subscriptionStatus:
+        status || null,
+
+      accessAllowed:
+        accessAllowed === true,
+
+      cancellationScheduled:
+        cancellationScheduled === true,
+
+      cancelAtPeriodEnd:
+        subscription
+          ?.cancel_at_period_end ===
+        true,
+
+      cancelAt:
+        typeof subscription?.cancel_at ===
+          "number"
+          ? subscription.cancel_at
+          : null,
+
+      cancellationReason:
+        clean(
+          cancellationDetails.reason,
+        ) || null,
+
+      cancellationFeedback:
+        clean(
+          cancellationDetails.feedback,
+        ) || null,
+
+      invoiceId:
+        event?.type.startsWith(
+          "invoice.",
+        )
+          ? clean(
+              stripeObject.id,
+            ) || null
+          : null,
+
+      amountPaid,
+
+      amountDue,
+
+      currency:
+        currency || null,
+    },
+  );
+}
+
 async function syncSubscriptionToWorkspace({
   subscription,
   event,
@@ -270,6 +719,9 @@ async function syncSubscriptionToWorkspace({
       `Workspace not found: Organisation/${ids.organisationId}/WorkSpace/${ids.workspaceId}`,
     );
   }
+
+  const workspace =
+    workspaceSnapshot.data() || {};
 
   const status =
     clean(
@@ -405,6 +857,24 @@ async function syncSubscriptionToWorkspace({
     billingUpdate,
   );
 
+  /*
+   * Firestore is updated first. Mixpanel is analytics only
+   * and can never prevent a billing state change.
+   */
+  await trackBillingAnalytics({
+    event,
+    subscription,
+    workspace,
+    metadata,
+    ids,
+    customerId,
+    status,
+    accessAllowed,
+    interval,
+    priceId,
+    cancellationScheduled,
+  });
+
   logger.info(
     "Bantico workspace billing updated",
     {
@@ -466,6 +936,7 @@ exports.stripeBillingWebhook =
       secrets: [
         "STRIPE_SECRET_KEY",
         "STRIPE_WEBHOOK_SECRET",
+        "MIXPANEL_TOKEN",
       ],
     },
 

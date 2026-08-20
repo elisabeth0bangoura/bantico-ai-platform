@@ -3,6 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   ArrowDown,
   ArrowLeft,
@@ -156,6 +158,19 @@ type RelationshipListOption = {
 const COLUMN_STORAGE_KEY = "relationships-column-widths:v4";
 const COLUMN_ORDER_STORAGE_KEY = "relationships-column-order:v2";
 const HIDDEN_COLUMNS_STORAGE_KEY = "relationships-hidden-columns:v1";
+
+function trackAppDemoRelationships(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "relationships",
+    ...properties,
+  });
+}
 
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   "person",
@@ -1939,6 +1954,13 @@ export default function PeoplePage() {
   const isAnalyzingProfilesRef = useRef(false);
 
   useEffect(() => {
+    trackAppDemoRelationships("Demo Relationship List Viewed", {
+      list_scope: "all_relationships",
+      row_count: INITIAL_PEOPLE.length,
+    });
+  }, []);
+
+  useEffect(() => {
     setColumnWidths(loadColumnWidths());
     setColumnOrder(loadColumnOrder());
     setHiddenColumns(loadHiddenColumns());
@@ -2305,6 +2327,13 @@ async function addPersonToList(person: Person, listId: string) {
   listMembershipsRef.current.set(redditUsername, nextMembership);
 
   setListPickerMembershipIds(new Set(nextMembership));
+
+  trackAppDemoRelationships("Demo Relationship List Updated", {
+    action: "added",
+    method: "existing_list",
+    source: "all_relationships",
+  });
+
   setListActionLoadingId(null);
 }
 
@@ -2332,6 +2361,13 @@ async function createListAndAddPerson() {
 
   setRelationshipLists((current) => [...current, nextList]);
   await addPersonToList(listPickerPerson, id);
+
+  trackAppDemoRelationships("Demo Relationship List Updated", {
+    action: "created_and_added",
+    method: "new_list",
+    source: "all_relationships",
+  });
+
   setNewRelationshipListName("");
   setCreatingRelationshipList(false);
 }
@@ -2341,6 +2377,12 @@ function openPersonEvidence(person: Person) {
     normalizeRedditUsername(person.redditUsername),
   )}`;
   const url = person.latestEvidenceUrl || profileUrl;
+
+  trackAppDemoRelationships("Demo Evidence Opened", {
+    source: "all_relationships",
+    intent: person.opportunityIntent || "Unscored",
+    has_specific_evidence: Boolean(person.latestEvidenceUrl),
+  });
 
   window.open(url, "_blank", "noopener,noreferrer");
 }
@@ -2358,6 +2400,12 @@ async function addPersonToWatchlist(person: Person) {
     const next = new Set(current);
     next.add(normalizedUsername);
     return next;
+  });
+
+  trackAppDemoRelationships("Demo Watchlist Updated", {
+    action: "added",
+    method: "relationship_action",
+    source: "all_relationships",
   });
 
   setPersonHoverCard(null);
@@ -2384,6 +2432,13 @@ function openPersonDetails(
     .toLowerCase();
 
   if (!redditUsername) return;
+
+  trackAppDemoRelationships("Demo Relationship Viewed", {
+    source: "all_relationships",
+    stage: person.stage,
+    focus: focus || "detail",
+    intent: person.opportunityIntent || "Unscored",
+  });
 
   const detailParams = new URLSearchParams();
 
@@ -2951,6 +3006,11 @@ function openPersonDetails(
   }
 
   function openRelationshipPicker() {
+    trackAppDemoRelationships("Demo Relationship Create Opened", {
+      source: "all_relationships",
+      location: "page_header",
+    });
+
     setSelectedRelationshipCandidate(null);
     setRelationshipCandidateQuery("");
     setRelationshipCandidateSource("all");
@@ -3009,6 +3069,15 @@ function openPersonDetails(
       return next;
     });
 
+    trackAppDemoRelationships("Demo Relationship Added", {
+      method: "picker",
+      source: candidate.origin,
+      intent:
+        candidate.origin === "opportunity"
+          ? "High intent"
+          : "Relevant",
+    });
+
     setShowNewPersonModal(false);
     setSelectedRelationshipCandidate(null);
     setRelationshipCandidateQuery("");
@@ -3045,6 +3114,14 @@ function openPersonDetails(
         visibleColumnOrder.map((column) => getExportValue(person, column)),
       ),
     ]);
+
+    trackAppDemoRelationships("Demo Relationship Exported", {
+      format: "csv",
+      scope: "current_view",
+      row_count: rows.length,
+      visible_column_count: visibleColumnOrder.length,
+    });
+
     setOpenMenu(null);
   }
 
@@ -3198,6 +3275,12 @@ function openPersonDetails(
       });
 
       await persistImportedPeople(importedPeople);
+
+      trackAppDemoRelationships("Demo Relationship Imported", {
+        format: "csv",
+        row_count: importedPeople.length,
+      });
+
       window.alert(
         `${importedPeople.length} relationship${importedPeople.length === 1 ? "" : "s"} imported successfully.`,
       );
@@ -3288,6 +3371,12 @@ function openPersonDetails(
               onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => {
                 event.stopPropagation();
+
+                trackAppDemoRelationships("Demo Relationship Create Opened", {
+                  source: "all_relationships",
+                  location: "person_column_header",
+                });
+
                 setShowNewPersonModal(true);
               }}
               className="flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[#a2a4a7] hover:bg-black/[0.04] hover:text-[#55575b]"
@@ -3428,9 +3517,21 @@ function openPersonDetails(
               autoFocus
               value={person.stage}
               onChange={(event) => {
+                const nextStage = event.target.value as Stage;
+
                 updatePerson(person.id, {
-                  stage: event.target.value as Stage,
+                  stage: nextStage,
                 });
+
+                if (nextStage !== person.stage) {
+                  trackAppDemoRelationships("Demo Relationship Stage Changed", {
+                    from_stage: person.stage,
+                    to_stage: nextStage,
+                    method: "inline_edit",
+                    source: "all_relationships",
+                  });
+                }
+
                 setEditingCell(null);
               }}
               onBlur={() => setEditingCell(null)}

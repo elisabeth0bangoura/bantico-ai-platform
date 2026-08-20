@@ -4,7 +4,9 @@ import React from "react";
 import { createPortal } from "react-dom";
 import { Loader2 } from "lucide-react";
 import { deleteDoc, doc } from "firebase/firestore";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 
 import { auth, db } from "@/lib/firebaseClient";
 
@@ -415,7 +417,9 @@ export default function DeleteTaskButton({
   onDeleted,
   onBeforeOpen,
 }: DeleteTaskButtonProps) {
+  const pathname = usePathname() || "";
   const searchParams = useSearchParams();
+  const isDemoWorkspace = pathname.startsWith("/demo-workspace");
 
   const [open, setOpen] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
@@ -462,6 +466,18 @@ export default function DeleteTaskButton({
         projectId: resolvedProjectId,
         taskId: resolvedTaskId,
       });
+
+      if (isDemoWorkspace) {
+        trackMixpanel("Demo Task Deleted", {
+          surface: "demo",
+          demo: true,
+          demo_location: "app",
+          demo_page: pathname.includes("/tasks")
+            ? "tasks"
+            : "relationship_detail",
+          location: "delete_task_button",
+        });
+      }
 
       setOpen(false);
 

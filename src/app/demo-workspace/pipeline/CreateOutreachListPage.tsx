@@ -36,6 +36,8 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
+
 
 type StageGroup = "progress" | "done";
 
@@ -575,6 +577,19 @@ function makeDemoId(value: string) {
 
 const DEMO_PIPELINES_STORAGE_KEY = "bantico:demo-pipelines";
 
+function trackAppDemoPipelineCreate(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "pipeline_create",
+    ...properties,
+  });
+}
+
 function readStoredDemoPipelines(): Array<Record<string, unknown>> {
   if (typeof window === "undefined") return [];
 
@@ -1086,7 +1101,8 @@ export default function CreateOutreachListPage({
   const router = useRouter();
 
   // Demo workspace: everything on this page is local mock state.
-  // No auth, Firestore, workspace resolution, analytics, or backend listeners.
+  // No auth, Firestore, workspace resolution, or backend listeners.
+  // Only non-sensitive demo analytics are emitted.
   const [screen, setScreen] = useState<"templates" | "preview" | "name">(
     "templates",
   );
@@ -1127,6 +1143,14 @@ export default function CreateOutreachListPage({
   }
 
   function startNaming(template: OutreachTemplate) {
+    trackAppDemoPipelineCreate("Demo Pipeline Template Chosen", {
+      template_id: template.id,
+      stage_count:
+        settingsStages.length > 0
+          ? settingsStages.length
+          : DEFAULT_SETTINGS_STAGES.length,
+    });
+
     setSelectedTemplate(template);
     setListName(template.name);
     setStages(
@@ -1230,6 +1254,12 @@ export default function CreateOutreachListPage({
       }
 
       await new Promise((resolve) => setTimeout(resolve, 250));
+
+      trackAppDemoPipelineCreate("Demo Pipeline Created", {
+        template_id: selectedTemplate.id,
+        stage_count: normalizedStages.length,
+        selected_category_count: selectedCategories.length,
+      });
 
       onClose?.();
 
@@ -1426,7 +1456,17 @@ export default function CreateOutreachListPage({
               <div className="flex h-[48px] items-center justify-end border-t border-[#EDEDED] bg-white px-4">
                 <button
                   type="button"
-                  onClick={() => setScreen("preview")}
+                  onClick={() => {
+                    trackAppDemoPipelineCreate("Demo Pipeline Template Previewed", {
+                      template_id: selectedTemplate.id,
+                      stage_count:
+                        settingsStages.length > 0
+                          ? settingsStages.length
+                          : DEFAULT_SETTINGS_STAGES.length,
+                    });
+
+                    setScreen("preview");
+                  }}
                   className="inline-flex h-9 items-center rounded-[10px] border border-[#E7E7EC] bg-white px-3.5 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all hover:border-[#D9D9E3] hover:bg-[#FCFCFD]"
                 >
                   Preview template

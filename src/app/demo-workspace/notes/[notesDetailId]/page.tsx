@@ -8,6 +8,7 @@ import React, {
   type ReactNode,
 } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   AlignCenter,
   AlignLeft,
@@ -1749,6 +1750,16 @@ const MOCK_NOTE_EDITOR_USER = "Nora Klein";
 const DEMO_NOTE_EDITOR_STORAGE_PREFIX =
   "bantico:demo-note-editor:mock-only:v1:";
 
+function trackAppDemoNoteEditor(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    demo_location: "app",
+    ...properties,
+  });
+}
+
 function getDemoNoteEditorStorageKey(noteId: string) {
   return `${DEMO_NOTE_EDITOR_STORAGE_PREFIX}${noteId || "untitled"}`;
 }
@@ -1962,6 +1973,7 @@ export default function NoteTakeComponent({
   const toolbarPointerDownRef = useRef(false);
   const selectionUpdateTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const editorViewedKeyRef = useRef<string | null>(null);
   const todoDateInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const [status, setStatus] = useState<NoteStatus>("active");
@@ -2090,11 +2102,26 @@ export default function NoteTakeComponent({
   }
 
   function saveRelationModal() {
-    setNoteRelation({
+    const nextRelation = {
       relatedTo: cleanRelationText(relationDraft.relatedTo, "Unassigned"),
       company: cleanRelationText(relationDraft.company, "No company"),
       companyDomain: normalizeCompanyDomain(relationDraft.companyDomain),
+    };
+
+    setNoteRelation(nextRelation);
+
+    trackAppDemoNoteEditor("Demo Note Relation Updated", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      action: "set",
+      has_person: nextRelation.relatedTo !== "Unassigned",
+      has_company:
+        nextRelation.company !== "No company" ||
+        Boolean(nextRelation.companyDomain),
     });
+
     setShowRelationModal(false);
   }
 
@@ -2107,11 +2134,36 @@ export default function NoteTakeComponent({
 
     setRelationDraft(cleared);
     setNoteRelation(cleared);
+
+    trackAppDemoNoteEditor("Demo Note Relation Updated", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      action: "cleared",
+      has_person: false,
+      has_company: false,
+    });
+
     setShowRelationModal(false);
   }
 
   function applyBanticoTemplate(templateId: BanticoTemplateId) {
     const nextBlocks = createBanticoTemplateBlocks(templateId, noteRelation);
+    const selectedTemplate = BANTICO_TEMPLATES.find(
+      (template) => template.id === templateId,
+    );
+
+    trackAppDemoNoteEditor("Demo Note Template Applied", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      template_id: templateId,
+      template_group: selectedTemplate?.group || undefined,
+      block_count: nextBlocks.length,
+      has_relation: relationHasCustomValue,
+    });
 
     setBlocks(nextBlocks);
     setStatus("active");
@@ -2141,6 +2193,15 @@ export default function NoteTakeComponent({
 
     setBlocks(nextBlocks);
     setStatus("draft");
+
+    trackAppDemoNoteEditor("Demo Note Template Started", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      method: "blank",
+      block_count: nextBlocks.length,
+    });
+
     hideTemplateStarterActions();
 
     window.setTimeout(() => {
@@ -2159,6 +2220,15 @@ export default function NoteTakeComponent({
 
     setBlocks(nextBlocks);
     setStatus("draft");
+
+    trackAppDemoNoteEditor("Demo Note Template Started", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      method: "from_note",
+      block_count: nextBlocks.length,
+    });
+
     hideTemplateStarterActions();
     setShowNoteMenu(false);
 
@@ -2177,6 +2247,14 @@ export default function NoteTakeComponent({
       deleted: true,
       kind: isTemplateMode ? "templates" : "notes",
       updatedAtMs: Date.now(),
+    });
+
+    trackAppDemoNoteEditor("Demo Note Deleted", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      entry_mode: item ? "modal" : "route",
     });
 
     goBackToNotes();
@@ -2242,6 +2320,34 @@ export default function NoteTakeComponent({
     item?.favorite,
     note,
     notesDetailId,
+  ]);
+
+  useEffect(() => {
+    if (!pageLoaded || !notesDetailId) return;
+    if (editorViewedKeyRef.current === notesDetailId) return;
+
+    editorViewedKeyRef.current = notesDetailId;
+
+    trackAppDemoNoteEditor("Demo Note Editor Viewed", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      entry_mode: item ? "modal" : "route",
+      record_type: item?.recordType || undefined,
+      record_source: item?.recordSource || undefined,
+      has_relation: relationHasCustomValue,
+      block_count: blocks.length,
+    });
+  }, [
+    blocks.length,
+    isTemplateMode,
+    item,
+    item?.recordSource,
+    item?.recordType,
+    notesDetailId,
+    pageLoaded,
+    relationHasCustomValue,
   ]);
 
   useEffect(() => {
@@ -2446,6 +2552,15 @@ export default function NoteTakeComponent({
 
     const nextBlock = createBlock(type);
 
+    trackAppDemoNoteEditor("Demo Note Block Added", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      block_type: type,
+      method: "block_menu",
+    });
+
     setBlocks((prev) => {
       if (!contextMenu.blockId) return [...prev, nextBlock];
 
@@ -2504,6 +2619,18 @@ export default function NoteTakeComponent({
     }
 
     insertBlockAfter(tableBlock, pendingTableInsertAfterId);
+
+    trackAppDemoNoteEditor("Demo Note Block Added", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      block_type: "table",
+      method: "paste_modal",
+      column_count: tableBlock.table?.headers.length || 0,
+      row_count: tableBlock.table?.rows.length || 0,
+    });
+
     closeTablePasteModal();
   }
 
@@ -2569,6 +2696,16 @@ export default function NoteTakeComponent({
           };
         }),
       );
+
+      trackAppDemoNoteEditor("Demo Note Block Added", {
+        surface: "demo",
+        demo: true,
+        demo_page: "note_editor",
+        kind: isTemplateMode ? "template" : "note",
+        block_type: "image",
+        method: action.mode,
+        image_count: uploadedBlocks.length,
+      });
 
       if (action.mode === "replace" && action.blockId) {
         const [firstImage, ...extraImages] = uploadedBlocks;
@@ -2909,11 +3046,22 @@ export default function NoteTakeComponent({
   function toggleTask(id: string) {
     hideTemplateStarterActions();
 
+    const taskBlock = blocks.find((block) => block.id === id);
+    const completed = !(taskBlock?.done === true);
+
     setBlocks((prev) =>
       prev.map((block) =>
         block.id === id ? { ...block, done: !block.done } : block,
       ),
     );
+
+    trackAppDemoNoteEditor("Demo Note Todo Updated", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      action: completed ? "completed" : "reopened",
+    });
   }
 
   function updateBlockColor(id: string, color: BlockColor) {
@@ -2928,7 +3076,18 @@ export default function NoteTakeComponent({
   function deleteBlock(id: string) {
     hideTemplateStarterActions();
 
+    const deletedBlock = blocks.find((block) => block.id === id);
+
     setBlocks((prev) => prev.filter((block) => block.id !== id));
+
+    trackAppDemoNoteEditor("Demo Note Block Deleted", {
+      surface: "demo",
+      demo: true,
+      demo_page: "note_editor",
+      kind: isTemplateMode ? "template" : "note",
+      block_type: deletedBlock?.type || "unknown",
+    });
+
     closeContextMenu();
   }
 
@@ -3214,6 +3373,18 @@ export default function NoteTakeComponent({
     if (tableBlock) {
       const currentBlockId = event.currentTarget.dataset.noteEditorId || null;
       insertBlockAfter(tableBlock, currentBlockId);
+
+      trackAppDemoNoteEditor("Demo Note Block Added", {
+        surface: "demo",
+        demo: true,
+        demo_page: "note_editor",
+        kind: isTemplateMode ? "template" : "note",
+        block_type: "table",
+        method: "clipboard",
+        column_count: tableBlock.table?.headers.length || 0,
+        row_count: tableBlock.table?.rows.length || 0,
+      });
+
       return;
     }
 
@@ -3922,7 +4093,21 @@ export default function NoteTakeComponent({
                       key={option.value}
                       type="button"
                       onClick={() => {
+                        const previousStatus = status;
+
                         setStatus(option.value);
+
+                        if (previousStatus !== option.value) {
+                          trackAppDemoNoteEditor("Demo Note Status Changed", {
+                            surface: "demo",
+                            demo: true,
+                            demo_page: "note_editor",
+                            kind: isTemplateMode ? "template" : "note",
+                            from_status: previousStatus,
+                            to_status: option.value,
+                          });
+                        }
+
                         setShowStatusMenu(false);
                       }}
                       className={[
@@ -3969,7 +4154,19 @@ export default function NoteTakeComponent({
                   <button
                     type="button"
                     onClick={() => {
-                      setIsFavorite((current) => !current);
+                      const nextFavorite = !isFavorite;
+
+                      setIsFavorite(nextFavorite);
+
+                      trackAppDemoNoteEditor("Demo Note Favorite Changed", {
+                        surface: "demo",
+                        demo: true,
+                        demo_page: "note_editor",
+                        kind: isTemplateMode ? "template" : "note",
+                        action: nextFavorite ? "favorited" : "unfavorited",
+                        entry_mode: item ? "modal" : "route",
+                      });
+
                       setShowNoteMenu(false);
                     }}
                     className="flex h-9 w-full items-center gap-2 px-3 text-left text-[14px] font-medium text-[#202020] transition hover:bg-black/[0.035]"

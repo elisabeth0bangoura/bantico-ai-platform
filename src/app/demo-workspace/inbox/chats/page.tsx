@@ -46,6 +46,8 @@ import {
 } from "lucide-react";
 import { Send12 } from "reicon-react";
 
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
+
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -93,6 +95,20 @@ type RightTab =
   | "notes"
   | "tasks"
   | "files";
+
+function trackAppDemoRedditChats(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "reddit_chats",
+    source: "reddit_chats",
+    ...properties,
+  });
+}
 
 type RightTabDefinition = {
   id: RightTab;
@@ -1210,6 +1226,13 @@ function ChatMessagesView({
   const copyMessage = async (message: RedditMessageItem) => {
     if (message.message) {
       await navigator.clipboard.writeText(message.message);
+
+      trackAppDemoRedditChats("Demo Reddit Message Copied", {
+        direction: isOutgoingMessage(message.direction)
+          ? "outgoing"
+          : "incoming",
+        location: "messages",
+      });
     }
   };
 
@@ -1495,6 +1518,13 @@ function ActivityView({
   const copyMessage = async (message: RedditMessageItem) => {
     if (message.message) {
       await navigator.clipboard.writeText(message.message);
+
+      trackAppDemoRedditChats("Demo Reddit Message Copied", {
+        direction: isOutgoingMessage(message.direction)
+          ? "outgoing"
+          : "incoming",
+        location: "activity",
+      });
     }
   };
 
@@ -2083,6 +2113,8 @@ function DemoSupplementalTab({
 
 export default function ChatsRecordPage() {
   const initialConversations = useMemo(() => buildDemoConversations(), []);
+  const chatsViewedRef = useRef(false);
+  const viewedConversationIdsRef = useRef<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<RightTab>("messages");
   const [currentUserId] = useState<string | null>("demo-user");
   const [workspaceContext] = useState<BanticoWorkspaceContext | null>({
@@ -2125,17 +2157,37 @@ export default function ChatsRecordPage() {
     await new Promise((resolve) => window.setTimeout(resolve, 320));
 
     const refreshed = buildDemoConversations();
+    const refreshedMessageCount = refreshed.reduce(
+      (total, conversation) => total + conversation.messageCount,
+      0,
+    );
+
     setConversations(refreshed);
     setSyncSummary(
-      `${refreshed.length} demo conversations and ${refreshed.reduce(
-        (total, conversation) => total + conversation.messageCount,
-        0,
-      )} messages refreshed`,
+      `${refreshed.length} demo conversations and ${refreshedMessageCount} messages refreshed`,
     );
+
+    trackAppDemoRedditChats("Demo Reddit Chats Synced", {
+      conversation_count: refreshed.length,
+      message_count: refreshedMessageCount,
+    });
+
     setSyncingChats(false);
   }, []);
 
   useEffect(() => {
+    if (!chatsViewedRef.current) {
+      chatsViewedRef.current = true;
+
+      trackAppDemoRedditChats("Demo Reddit Chats Viewed", {
+        conversation_count: conversations.length,
+        total_message_count: conversations.reduce(
+          (total, conversation) => total + conversation.messageCount,
+          0,
+        ),
+      });
+    }
+
     if (conversations.length === 0) {
       setSelectedConversationId("");
       setSelectedMessages([]);
@@ -2168,10 +2220,28 @@ export default function ChatsRecordPage() {
     }
 
     setLoadingMessages(true);
-    setSelectedMessages(buildDemoMessages(selectedConversation.id));
+
+    const nextMessages = buildDemoMessages(selectedConversation.id);
+
+    setSelectedMessages(nextMessages);
     setRelationshipSaved(savedRelationshipIds.has(selectedConversation.id));
     setRelationshipResolved(false);
     setLoadingMessages(false);
+
+    if (!viewedConversationIdsRef.current.has(selectedConversation.id)) {
+      viewedConversationIdsRef.current.add(selectedConversation.id);
+
+      trackAppDemoRedditChats("Demo Reddit Chat Viewed", {
+        message_count: nextMessages.length,
+        has_saved_relationship: savedRelationshipIds.has(
+          selectedConversation.id,
+        ),
+        needs_reply: Boolean(
+          nextMessages.at(-1) &&
+            !isOutgoingMessage(nextMessages.at(-1)?.direction),
+        ),
+      });
+    }
   }, [savedRelationshipIds, selectedConversation]);
 
   const filteredConversations = useMemo(() => {
@@ -2222,6 +2292,22 @@ export default function ChatsRecordPage() {
       return next;
     });
     setRelationshipSaved(true);
+
+    trackAppDemoRedditChats("Demo Relationship Added", {
+      method: "reddit_chat",
+      captured_value_count: [
+        leadDetails.fullName,
+        leadDetails.email,
+        leadDetails.company,
+        leadDetails.website,
+        leadDetails.role,
+        leadDetails.location,
+        leadDetails.need,
+        leadDetails.source,
+      ].filter(Boolean).length,
+      stage: leadDetails.stage,
+    });
+
     setSavingRelationship(false);
   }, [
     leadDetails,
@@ -2260,8 +2346,17 @@ export default function ChatsRecordPage() {
             : conversation,
         ),
       );
+
+      trackAppDemoRedditChats("Demo Reddit Message Sent", {
+        delivery_type: "dm",
+        previous_message_count: selectedMessages.length,
+        was_follow_up: Boolean(
+          selectedMessages.at(-1) &&
+            !isOutgoingMessage(selectedMessages.at(-1)?.direction),
+        ),
+      });
     },
-    [selectedConversation],
+    [selectedConversation, selectedMessages],
   );
 
   const latestMessage = selectedMessages.at(-1);
@@ -2298,8 +2393,28 @@ export default function ChatsRecordPage() {
 
     if (transcript) {
       await navigator.clipboard.writeText(transcript);
+
+      trackAppDemoRedditChats("Demo Reddit Chat Copied", {
+        message_count: selectedMessages.length,
+      });
     }
   };
+
+  const toggleSelectedRelationshipResolved = useCallback(() => {
+    const nextResolved = !relationshipResolved;
+
+    setRelationshipResolved(nextResolved);
+
+    trackAppDemoRedditChats("Demo Reddit Conversation Resolution Changed", {
+      action: nextResolved ? "resolved" : "reopened",
+      message_count: selectedMessages.length,
+      has_saved_relationship: relationshipSaved,
+    });
+  }, [
+    relationshipResolved,
+    relationshipSaved,
+    selectedMessages.length,
+  ]);
 
   const handleRightPanelResize = (
     event: React.PointerEvent<HTMLDivElement>,
@@ -2383,9 +2498,7 @@ export default function ChatsRecordPage() {
           relationshipSaved={relationshipSaved}
           relationshipResolved={relationshipResolved}
           onToggleSaved={() => void saveSelectedRelationship()}
-          onToggleResolved={() =>
-            setRelationshipResolved((current) => !current)
-          }
+          onToggleResolved={toggleSelectedRelationshipResolved}
           onSendReply={handleDemoReply}
         />
       );
@@ -2409,9 +2522,7 @@ export default function ChatsRecordPage() {
           relationshipSaved={relationshipSaved}
           relationshipResolved={relationshipResolved}
           onToggleSaved={() => void saveSelectedRelationship()}
-          onToggleResolved={() =>
-            setRelationshipResolved((current) => !current)
-          }
+          onToggleResolved={toggleSelectedRelationshipResolved}
         />
       );
     }
@@ -2525,7 +2636,15 @@ export default function ChatsRecordPage() {
               <button
                 type="button"
                 aria-label="Favorite chat"
-                onClick={() => setStarred((current) => !current)}
+                onClick={() => {
+                  const nextStarred = !starred;
+                  setStarred(nextStarred);
+
+                  trackAppDemoRedditChats("Demo Reddit Chat Favorite Changed", {
+                    action: nextStarred ? "favorited" : "unfavorited",
+                    message_count: selectedMessages.length,
+                  });
+                }}
                 className="ml-[1px] flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#8c8f94] hover:bg-black/[0.04]"
               >
                 <Star
@@ -2747,7 +2866,17 @@ export default function ChatsRecordPage() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => {
+                      if (activeTab !== tab.id) {
+                        trackAppDemoRedditChats("Demo Reddit Chats Tab Viewed", {
+                          tab: tab.id,
+                          message_count: selectedMessages.length,
+                          has_saved_relationship: relationshipSaved,
+                        });
+                      }
+
+                      setActiveTab(tab.id);
+                    }}
                     className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
                       active
                         ? "text-[#2f3135]"

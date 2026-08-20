@@ -38,6 +38,8 @@ import type {
   RedditPostItem,
 } from "./RedditCommentPanel";
 
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
+
 type PostStatus =
   | "Monitoring"
   | "Resolved"
@@ -66,6 +68,20 @@ type MainTab =
   | "tasks"
   | "files"
   | "comments";
+
+function trackAppDemoRedditComments(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "reddit_comments",
+    source: "reddit_comments",
+    ...properties,
+  });
+}
 
 type SyncResponse = {
   postsSynced: number;
@@ -1361,6 +1377,13 @@ function EmbeddedCommentsPanel({
     ]);
     setReplyText("");
     setReplyTarget(null);
+
+    trackAppDemoRedditComments("Demo Comment Sent", {
+      reply_type: targetAtSend ? "reply" : "top_level",
+      target_intent: targetAtSend?.intent || undefined,
+      target_needs_reply: targetAtSend?.needsReply === true,
+    });
+
     setReplyStatus("Demo reply added locally.");
     setIsSendingReply(false);
   };
@@ -1371,6 +1394,12 @@ function EmbeddedCommentsPanel({
     await navigator.clipboard.writeText(
       comment.body,
     );
+
+    trackAppDemoRedditComments("Demo Reddit Comment Copied", {
+      intent: comment.intent || undefined,
+      needs_reply: comment.needsReply === true,
+      is_reply: Boolean(comment.parentId),
+    });
 
     setActivityMenu(null);
   };
@@ -1422,6 +1451,10 @@ function EmbeddedCommentsPanel({
       setReplyTarget(null);
       setReplyText("");
     }
+
+    trackAppDemoRedditComments("Demo Reddit Comment Deleted", {
+      is_reply: Boolean(comment.parentId),
+    });
 
     setDeletingCommentId("");
   };
@@ -1880,9 +1913,15 @@ function EmbeddedCommentsPanel({
             href={post.permalink}
             target="_blank"
             rel="noreferrer"
-            onClick={() =>
-              setActivityMenu(null)
-            }
+            onClick={() => {
+              trackAppDemoRedditComments("Demo Evidence Opened", {
+                evidence_type: "reddit_post",
+                location: "comment_menu",
+                comment_intent: activeMenuComment.intent || undefined,
+              });
+
+              setActivityMenu(null);
+            }}
             className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
           >
             <ExternalLink className="h-[13px] w-[13px]" />
@@ -2236,6 +2275,8 @@ export default function CommentsRecordPage() {
     () => buildDemoCommentData(),
     [],
   );
+  const commentsViewedRef = useRef(false);
+  const viewedPostIdsRef = useRef<Set<string>>(new Set());
 
   const [
     activeTab,
@@ -2449,6 +2490,34 @@ export default function CommentsRecordPage() {
       ],
     );
 
+  useEffect(() => {
+    if (commentsViewedRef.current) return;
+    commentsViewedRef.current = true;
+
+    trackAppDemoRedditComments("Demo Reddit Comments Viewed", {
+      post_count: posts.length,
+      selected_comment_count: selectedComments.length,
+      has_selected_post: Boolean(selectedPost),
+    });
+  }, [
+    posts.length,
+    selectedComments.length,
+    selectedPost,
+  ]);
+
+  useEffect(() => {
+    if (!selectedPost || viewedPostIdsRef.current.has(selectedPost.id)) return;
+
+    viewedPostIdsRef.current.add(selectedPost.id);
+
+    trackAppDemoRedditComments("Demo Reddit Post Viewed", {
+      comment_count: selectedPost.commentCount,
+      potential_relationship_count: selectedPost.potentialRelationships,
+      needs_reply_count: selectedPost.needsReplyCount,
+      status: selectedPost.status,
+    });
+  }, [selectedPost]);
+
   const filteredPosts =
     useMemo(() => {
       const query =
@@ -2511,18 +2580,25 @@ export default function CommentsRecordPage() {
           );
         }
 
+        const postsSynced =
+          refreshed.posts.length;
+        const commentsSynced =
+          Object.values(
+            refreshed.commentsByPost,
+          ).reduce(
+            (total, comments) =>
+              total + comments.length,
+            0,
+          );
+
         setSyncResult({
-          postsSynced:
-            refreshed.posts.length,
-          commentsSynced:
-            Object.values(
-              refreshed.commentsByPost,
-            ).reduce(
-              (total, comments) =>
-                total +
-                comments.length,
-              0,
-            ),
+          postsSynced,
+          commentsSynced,
+        });
+
+        trackAppDemoRedditComments("Demo Reddit Comments Synced", {
+          posts_synced: postsSynced,
+          comments_synced: commentsSynced,
         });
 
         setSyncing(false);
@@ -2672,12 +2748,16 @@ export default function CommentsRecordPage() {
               <button
                 type="button"
                 aria-label="Favorite post"
-                onClick={() =>
-                  setStarred(
-                    (value) =>
-                      !value,
-                  )
-                }
+                onClick={() => {
+                  const nextStarred = !starred;
+                  setStarred(nextStarred);
+
+                  trackAppDemoRedditComments("Demo Reddit Post Favorite Changed", {
+                    action: nextStarred ? "favorited" : "unfavorited",
+                    status: selectedPost.status,
+                    comment_count: selectedPost.commentCount,
+                  });
+                }}
                 className="ml-[1px] flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#8c8f94] hover:bg-black/[0.04]"
               >
                 <Star
@@ -2751,6 +2831,13 @@ export default function CommentsRecordPage() {
                   }
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() => {
+                    trackAppDemoRedditComments("Demo Evidence Opened", {
+                      evidence_type: "reddit_post",
+                      location: "header",
+                      status: selectedPost.status,
+                    });
+                  }}
                   className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-[#FAFAFA] px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.025]"
                 >
                   <ExternalLink
@@ -3022,11 +3109,19 @@ export default function CommentsRecordPage() {
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        if (activeTab !== tab.id) {
+                          trackAppDemoRedditComments("Demo Reddit Comments Tab Viewed", {
+                            tab: tab.id,
+                            has_selected_post: Boolean(selectedPost),
+                            selected_comment_count: selectedComments.length,
+                          });
+                        }
+
                         setActiveTab(
                           tab.id,
-                        )
-                      }
+                        );
+                      }}
                       className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
                         active
                           ? "text-[#2f3135]"

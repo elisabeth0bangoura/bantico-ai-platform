@@ -3,6 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   Activity,
   AtSign,
@@ -152,6 +154,20 @@ const STAGES: Stage[] = [
   "Customer",
   "Unqualified",
 ];
+
+function trackAppDemoOpportunityDetail(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "opportunity_detail",
+    source: "opportunity_feed",
+    ...properties,
+  });
+}
 
 const EMPTY_RELATIONSHIP: RelationshipRecord = {
   id: "",
@@ -2020,6 +2036,7 @@ export default function PersonDetailPage() {
   const suggestedTaskRowRef = useRef<HTMLDivElement | null>(null);
   const taskExplanationCloseTimerRef = useRef<number | null>(null);
   const opportunityViewedKeysRef = useRef<Set<string>>(new Set());
+  const lastTrackedTabRef = useRef<MainTab>("overview");
 
   useEffect(() => {
     return () => {
@@ -2063,6 +2080,17 @@ export default function PersonDetailPage() {
     const mockRelationship = buildMockRelationship(mock);
     const mockAnalysis = buildMockAnalysis(mock);
     const relationshipId = getCanonicalRelationshipDocumentId(personId);
+    const detailViewKey = `${mock.searchId}:${relationshipId}`;
+
+    if (!opportunityViewedKeysRef.current.has(detailViewKey)) {
+      opportunityViewedKeysRef.current.add(detailViewKey);
+
+      trackAppDemoOpportunityDetail("Demo Opportunity Detail Viewed", {
+        search_id: mock.searchId,
+        intent: mockRelationship.intent,
+        match_score: mockRelationship.matchScore,
+      });
+    }
 
     setLoading(true);
     setLoadError(null);
@@ -2094,6 +2122,22 @@ export default function PersonDetailPage() {
     replyRequestKeyRef.current = "";
     setLoading(false);
   }, [personId, selectedTrackedSearchId]);
+
+  useEffect(() => {
+    if (loading || activeTab === lastTrackedTabRef.current) return;
+
+    lastTrackedTabRef.current = activeTab;
+
+    trackAppDemoOpportunityDetail("Demo Opportunity Tab Viewed", {
+      tab: activeTab,
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
+  }, [
+    activeTab,
+    loading,
+    resolvedTrackedSearchId,
+    selectedTrackedSearchId,
+  ]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2589,6 +2633,11 @@ export default function PersonDetailPage() {
       applyOpportunityAnalysis(current, nextAnalysis),
     );
     setAnalysisLoading(false);
+
+    trackAppDemoOpportunityDetail("Demo Analysis Refreshed", {
+      search_id: mock.searchId,
+    });
+
     showAnalysisNotice("Demo opportunity analysis refreshed.");
   }
 
@@ -2708,6 +2757,10 @@ export default function PersonDetailPage() {
       await navigator.clipboard.writeText(reply);
       setReplyCopied(true);
 
+      trackAppDemoOpportunityDetail("Demo Reply Copied", {
+        search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+      });
+
       if (replyCopiedTimerRef.current !== null) {
         window.clearTimeout(replyCopiedTimerRef.current);
       }
@@ -2765,6 +2818,13 @@ export default function PersonDetailPage() {
     ]);
 
     setReplyPosting(false);
+
+    trackAppDemoOpportunityDetail("Demo Comment Sent", {
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+      previous_stage: relationship.stage,
+      resulting_stage: "Contacted",
+    });
+
     showAnalysisNotice("Demo comment added locally. Nothing was posted to Reddit.");
   }
 
@@ -2774,6 +2834,11 @@ export default function PersonDetailPage() {
     );
 
     if (!redditUrl) return;
+
+    trackAppDemoOpportunityDetail("Demo Evidence Opened", {
+      evidence_type: "reddit_post",
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
 
     window.open(
       redditUrl,
@@ -2798,12 +2863,23 @@ export default function PersonDetailPage() {
   }
 
   async function saveStage(stage: Stage) {
+    const previousStage = relationship.stage;
+
     setRelationshipSaved(true);
     setRelationship((current) => ({
       ...current,
       stage,
       updatedAtMs: Date.now(),
     }));
+
+    if (previousStage !== stage) {
+      trackAppDemoOpportunityDetail("Demo Relationship Stage Changed", {
+        from_stage: previousStage,
+        to_stage: stage,
+        method: "opportunity_detail",
+        search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+      });
+    }
   }
 
   async function toggleList(list: RelationshipList) {
@@ -2819,6 +2895,11 @@ export default function PersonDetailPage() {
       listIds: nextListIds,
       updatedAtMs: Date.now(),
     }));
+
+    trackAppDemoOpportunityDetail("Demo Relationship List Updated", {
+      action: wasSelected ? "removed" : "added",
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
   }
 
   async function acceptSuggestedTask() {
@@ -2840,6 +2921,12 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoOpportunityDetail("Demo Task Created", {
+      method: "suggested",
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
+
     setShowTaskExplanation(false);
     setSuggestionDismissed(true);
   }
@@ -2858,6 +2945,12 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoOpportunityDetail("Demo Task Created", {
+      method: "manual",
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
+
     setTaskDraft("");
   }
 
@@ -2869,6 +2962,11 @@ export default function PersonDetailPage() {
         item.id === task.id ? { ...item, completed } : item,
       ),
     );
+
+    trackAppDemoOpportunityDetail("Demo Task Updated", {
+      action: completed ? "completed" : "reopened",
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
   }
 
   async function createNote() {
@@ -2884,11 +2982,20 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoOpportunityDetail("Demo Note Created", {
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
+
     setNoteDraft("");
   }
 
   async function deleteNote(noteId: string) {
     setNotes((current) => current.filter((note) => note.id !== noteId));
+
+    trackAppDemoOpportunityDetail("Demo Note Deleted", {
+      search_id: resolvedTrackedSearchId || selectedTrackedSearchId || undefined,
+    });
   }
 
   if (loading) {
@@ -3358,6 +3465,15 @@ export default function PersonDetailPage() {
                   }
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() => {
+                    trackAppDemoOpportunityDetail("Demo Evidence Opened", {
+                      evidence_type: "reddit_post",
+                      search_id:
+                        resolvedTrackedSearchId ||
+                        selectedTrackedSearchId ||
+                        undefined,
+                    });
+                  }}
                   className="mt-2 inline-flex items-center gap-1 text-[12px] text-[#4b70a5] hover:underline"
                 >
                   Open on Reddit
@@ -3845,7 +3961,16 @@ export default function PersonDetailPage() {
                   {replyError && !replyPosting && !replyPosted ? (
                     <button
                       type="button"
-                      onClick={() => void generateOpportunityReply(true)}
+                      onClick={() => {
+                        trackAppDemoOpportunityDetail("Demo Opportunity Reply Regenerated", {
+                          location: "retry",
+                          search_id:
+                            resolvedTrackedSearchId ||
+                            selectedTrackedSearchId ||
+                            undefined,
+                        });
+                        void generateOpportunityReply(true);
+                      }}
                       disabled={!replySourceTitle}
                       className="shrink-0 rounded-[6px] px-2 py-1 font-medium text-[#6f60df] hover:bg-[#f2f0ff] disabled:opacity-40"
                     >
@@ -3884,7 +4009,16 @@ export default function PersonDetailPage() {
 
                   <button
                     type="button"
-                    onClick={() => void generateOpportunityReply(true)}
+                    onClick={() => {
+                      trackAppDemoOpportunityDetail("Demo Opportunity Reply Regenerated", {
+                        location: "composer",
+                        search_id:
+                          resolvedTrackedSearchId ||
+                          selectedTrackedSearchId ||
+                          undefined,
+                      });
+                      void generateOpportunityReply(true);
+                    }}
                     disabled={
                       replyLoading ||
                       replyTyping ||

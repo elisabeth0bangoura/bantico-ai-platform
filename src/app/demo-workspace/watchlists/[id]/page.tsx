@@ -4,6 +4,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   Activity,
   AtSign,
@@ -153,6 +155,19 @@ const STAGES: Stage[] = [
   "Customer",
   "Unqualified",
 ];
+
+function trackAppDemoWatchlistDetail(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "relationship_detail",
+    ...properties,
+  });
+}
 
 const EMPTY_RELATIONSHIP: RelationshipRecord = {
   id: "",
@@ -2070,6 +2085,7 @@ export default function PersonDetailPage() {
   const suggestedTaskRowRef = useRef<HTMLDivElement | null>(null);
   const taskExplanationCloseTimerRef = useRef<number | null>(null);
   const opportunityViewedKeysRef = useRef<Set<string>>(new Set());
+  const lastTrackedTabRef = useRef<MainTab>("overview");
 
   useEffect(() => {
     return () => {
@@ -2113,6 +2129,18 @@ export default function PersonDetailPage() {
     const mockRelationship = buildMockRelationship(mock);
     const mockAnalysis = buildMockAnalysis(mock);
     const relationshipId = getCanonicalRelationshipDocumentId(personId);
+    const detailViewKey = relationshipId;
+
+    if (!opportunityViewedKeysRef.current.has(detailViewKey)) {
+      opportunityViewedKeysRef.current.add(detailViewKey);
+
+      trackAppDemoWatchlistDetail("Demo Relationship Detail Viewed", {
+        relationship_id: relationshipId,
+        source: "watchlists",
+        intent: mockRelationship.intent,
+        match_score: mockRelationship.matchScore,
+      });
+    }
 
     setLoading(true);
     setLoadError(null);
@@ -2173,6 +2201,27 @@ export default function PersonDetailPage() {
     replyRequestKeyRef.current = "";
     setLoading(false);
   }, [listId, personId, recordsRedditUsername, selectedTrackedSearchId]);
+
+  useEffect(() => {
+    if (loading || activeTab === lastTrackedTabRef.current) return;
+
+    lastTrackedTabRef.current = activeTab;
+
+    trackAppDemoWatchlistDetail("Demo Relationship Tab Viewed", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      tab: activeTab,
+      source: "watchlists",
+    });
+  }, [
+    activeTab,
+    loading,
+    personId,
+    relationship.id,
+    relationshipDocumentId,
+  ]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2668,6 +2717,16 @@ export default function PersonDetailPage() {
       applyOpportunityAnalysis(current, nextAnalysis),
     );
     setAnalysisLoading(false);
+
+    trackAppDemoWatchlistDetail("Demo Analysis Refreshed", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      search_id: resolvedTrackedSearchId || mock.searchId,
+      source: "watchlists",
+    });
+
     showAnalysisNotice("Demo opportunity analysis refreshed.");
   }
 
@@ -2787,6 +2846,14 @@ export default function PersonDetailPage() {
       await navigator.clipboard.writeText(reply);
       setReplyCopied(true);
 
+      trackAppDemoWatchlistDetail("Demo Reply Copied", {
+        relationship_id:
+          relationshipDocumentId ||
+          relationship.id ||
+          getCanonicalRelationshipDocumentId(personId),
+        source: "watchlists",
+      });
+
       if (replyCopiedTimerRef.current !== null) {
         window.clearTimeout(replyCopiedTimerRef.current);
       }
@@ -2844,6 +2911,16 @@ export default function PersonDetailPage() {
     ]);
 
     setReplyPosting(false);
+
+    trackAppDemoWatchlistDetail("Demo Comment Sent", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      opportunity_id: opportunityResultId || undefined,
+      source: "watchlists",
+    });
+
     showAnalysisNotice("Demo comment added locally. Nothing was posted to Reddit.");
   }
 
@@ -2853,6 +2930,15 @@ export default function PersonDetailPage() {
     );
 
     if (!redditUrl) return;
+
+    trackAppDemoWatchlistDetail("Demo Evidence Opened", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      evidence_type: "reddit_post",
+      source: "watchlists",
+    });
 
     window.open(
       redditUrl,
@@ -2877,12 +2963,27 @@ export default function PersonDetailPage() {
   }
 
   async function saveStage(stage: Stage) {
+    const previousStage = relationship.stage;
+
     setRelationshipSaved(true);
     setRelationship((current) => ({
       ...current,
       stage,
       updatedAtMs: Date.now(),
     }));
+
+    if (previousStage !== stage) {
+      trackAppDemoWatchlistDetail("Demo Relationship Stage Changed", {
+        relationship_id:
+          relationshipDocumentId ||
+          relationship.id ||
+          getCanonicalRelationshipDocumentId(personId),
+        from_stage: previousStage,
+        to_stage: stage,
+        method: "detail",
+        source: "watchlists",
+      });
+    }
   }
 
   async function toggleList(list: RelationshipList) {
@@ -2898,6 +2999,15 @@ export default function PersonDetailPage() {
       listIds: nextListIds,
       updatedAtMs: Date.now(),
     }));
+
+    trackAppDemoWatchlistDetail("Demo Relationship List Updated", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      action: wasSelected ? "removed" : "added",
+      source: "watchlists",
+    });
   }
 
   async function acceptSuggestedTask() {
@@ -2919,6 +3029,16 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoWatchlistDetail("Demo Task Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      method: "suggested",
+      source: "watchlists",
+    });
+
     setShowTaskExplanation(false);
     setSuggestionDismissed(true);
   }
@@ -2937,6 +3057,16 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoWatchlistDetail("Demo Task Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      method: "manual",
+      source: "watchlists",
+    });
+
     setTaskDraft("");
   }
 
@@ -2948,6 +3078,15 @@ export default function PersonDetailPage() {
         item.id === task.id ? { ...item, completed } : item,
       ),
     );
+
+    trackAppDemoWatchlistDetail("Demo Task Updated", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      action: completed ? "completed" : "reopened",
+      source: "watchlists",
+    });
   }
 
   async function createNote() {
@@ -2963,11 +3102,28 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoWatchlistDetail("Demo Note Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      source: "watchlists",
+    });
+
     setNoteDraft("");
   }
 
   async function deleteNote(noteId: string) {
     setNotes((current) => current.filter((note) => note.id !== noteId));
+
+    trackAppDemoWatchlistDetail("Demo Note Deleted", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      source: "watchlists",
+    });
   }
 
   if (loading) {
@@ -3431,6 +3587,16 @@ export default function PersonDetailPage() {
                   }
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() => {
+                    trackAppDemoWatchlistDetail("Demo Evidence Opened", {
+                      relationship_id:
+                        relationshipDocumentId ||
+                        relationship.id ||
+                        getCanonicalRelationshipDocumentId(personId),
+                      evidence_type: "reddit_post",
+                      source: "watchlists",
+                    });
+                  }}
                   className="mt-2 inline-flex items-center gap-1 text-[12px] text-[#4b70a5] hover:underline"
                 >
                   Open on Reddit

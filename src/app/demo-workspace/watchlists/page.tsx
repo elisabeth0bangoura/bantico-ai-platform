@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
+
 import {
   Activity,
   ArrowDown,
@@ -176,6 +178,19 @@ type WatchlistActivitySummary = {
 const COLUMN_STORAGE_KEY = "bantico:watchlists-column-widths:v1";
 const COLUMN_ORDER_STORAGE_KEY = "bantico:watchlists-column-order:v1";
 const HIDDEN_COLUMNS_STORAGE_KEY = "bantico:watchlists-hidden-columns:v2";
+
+function trackAppDemoWatchlist(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "watchlists",
+    ...properties,
+  });
+}
 
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   "person",
@@ -1311,6 +1326,13 @@ export default function WatchlistsPage() {
     () => readDemoWatchlistEntries(),
     [],
   );
+
+  useEffect(() => {
+    trackAppDemoWatchlist("Demo Watchlist Viewed", {
+      row_count: initialDemoEntries.length,
+    });
+  }, [initialDemoEntries]);
+
   const [savedRelationshipIds, setSavedRelationshipIds] = useState<Set<string>>(
     () => buildMockSavedRelationshipIds(initialDemoEntries),
   );
@@ -1990,6 +2012,12 @@ export default function WatchlistsPage() {
         );
       }
 
+      trackAppDemoWatchlist("Demo Watchlist Exported", {
+        format,
+        scope,
+        row_count: exportRows.length,
+      });
+
       setOpenMenu(null);
       setExportNotice({
         message: `${exportRows.length} ${
@@ -2407,6 +2435,11 @@ export default function WatchlistsPage() {
   function openOpportunityPerson(opportunity: Opportunity) {
     setHoverCard(null);
 
+    trackAppDemoWatchlist("Demo Watchlist Person Viewed", {
+      opportunity_id: opportunity.id,
+      intent: opportunity.intent,
+    });
+
     router.push(
       `/demo-workspace/watchlists/${encodeURIComponent(opportunity.id)}`,
       {
@@ -2416,6 +2449,11 @@ export default function WatchlistsPage() {
   }
 
   function openEvidence(opportunity: Opportunity) {
+    trackAppDemoWatchlist("Demo Evidence Opened", {
+      opportunity_id: opportunity.id,
+      evidence_type: opportunity.latestActivityType,
+    });
+
     window.open(opportunity.latestEvidenceUrl, "_blank", "noopener,noreferrer");
   }
 
@@ -2505,6 +2543,12 @@ export default function WatchlistsPage() {
     );
 
     if (showNotice) {
+      trackAppDemoWatchlist("Demo Relationship Added", {
+        opportunity_id: opportunity.id,
+        intent: opportunity.intent,
+        method: "single",
+      });
+
       setActionNotice({
         message: `u/${opportunity.redditUsername} added to relationships.`,
         tone: "success",
@@ -2562,6 +2606,12 @@ export default function WatchlistsPage() {
     }
 
     if (showNotice) {
+      trackAppDemoWatchlist("Demo Watchlist Updated", {
+        opportunity_id: opportunity.id,
+        action: shouldWatch ? "added" : "removed",
+        method: "single",
+      });
+
       setActionNotice({
         message: shouldWatch
           ? `u/${opportunity.redditUsername} added to the watchlist.`
@@ -2596,6 +2646,11 @@ export default function WatchlistsPage() {
       ),
     );
 
+    trackAppDemoWatchlist("Demo Relationship Added", {
+      count: selectedOpportunities.length,
+      method: "bulk",
+    });
+
     setSelectedIds(new Set());
     setActionNotice({
       message: `${selectedOpportunities.length} ${
@@ -2618,6 +2673,12 @@ export default function WatchlistsPage() {
       ),
     );
 
+    trackAppDemoWatchlist("Demo Watchlist Updated", {
+      action: "added",
+      count: selectedOpportunities.length,
+      method: "bulk",
+    });
+
     setSelectedIds(new Set());
     setActionNotice({
       message: `${selectedOpportunities.length} ${
@@ -2625,6 +2686,28 @@ export default function WatchlistsPage() {
       } added to the watchlist.`,
       tone: "success",
     });
+  }
+
+  async function removeSelectedFromWatchlist() {
+    const selectedOpportunities = rows.filter((opportunity) =>
+      selectedIds.has(opportunity.id),
+    );
+
+    if (!selectedOpportunities.length) return;
+
+    await Promise.all(
+      selectedOpportunities.map((opportunity) =>
+        saveWatchlistState(opportunity, false, false),
+      ),
+    );
+
+    trackAppDemoWatchlist("Demo Watchlist Updated", {
+      action: "removed",
+      count: selectedOpportunities.length,
+      method: "bulk",
+    });
+
+    setSelectedIds(new Set());
   }
 
 
@@ -2641,6 +2724,15 @@ export default function WatchlistsPage() {
     if (column === "subreddit") return <Hash className="h-[14px] w-[14px]" />;
     if (column === "reddit") return <MessageCircle className="h-[14px] w-[14px]" />;
     return <UserRound className="h-[14px] w-[14px]" />;
+  }
+
+  function goToDiscoverFromWatchlist(location: string) {
+    trackAppDemoWatchlist("Demo Navigation Clicked", {
+      destination: "discover",
+      location,
+    });
+
+    router.push("/demo-workspace/discover");
   }
 
   function renderHeader(column: ColumnKey, isFirst: boolean) {
@@ -2867,6 +2959,12 @@ export default function WatchlistsPage() {
                 href={opportunity.latestActivityUrl}
                 target="_blank"
                 rel="noreferrer"
+                onClick={() => {
+                  trackAppDemoWatchlist("Demo Evidence Opened", {
+                    opportunity_id: opportunity.id,
+                    evidence_type: opportunity.latestActivityType,
+                  });
+                }}
                 className="block min-w-0 truncate text-[13px] text-[#303236] hover:underline"
                 title={opportunity.latestActivity}
               >
@@ -3020,7 +3118,7 @@ export default function WatchlistsPage() {
           <button
             type="button"
             aria-label="Add people to watchlist"
-            onClick={() => router.push("/demo-workspace/discover")}
+            onClick={() => goToDiscoverFromWatchlist("watchlists_add_people_icon")}
             className="flex h-[28px] w-[28px] shrink-0 items-center justify-center text-[#77797d] hover:bg-black/[0.04]"
             style={{ borderRadius: 7 }}
           >
@@ -3065,6 +3163,12 @@ export default function WatchlistsPage() {
                   role="menuitem"
                   onClick={() => {
                     setOpenMenu(null);
+
+                    trackAppDemoWatchlist("Demo Navigation Clicked", {
+                      destination: "chats",
+                      location: "watchlists_import",
+                    });
+
                     router.push("/chats");
                   }}
                   className="flex h-[31px] w-full items-center rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#44464a] hover:bg-black/[0.04]"
@@ -3111,7 +3215,7 @@ export default function WatchlistsPage() {
 
           <button
             type="button"
-            onClick={() => router.push("/demo-workspace/discover")}
+            onClick={() => goToDiscoverFromWatchlist("watchlists_add_people_button")}
             className="inline-flex h-[32px] items-center gap-[6px] border border-[#DEDFE1] bg-white px-[11px] text-[13px] font-[500] text-[#252629] shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-[background-color,border-color,box-shadow] hover:border-[#D5D6D8] hover:bg-[#F8F8F8] hover:shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
             style={{ borderRadius: 8 }}
           >
@@ -4020,11 +4124,7 @@ export default function WatchlistsPage() {
           </button>
           <button
             type="button"
-            onClick={() => void Promise.all(
-              rows
-                .filter((person) => selectedIds.has(person.id))
-                .map((person) => saveWatchlistState(person, false, false)),
-            ).then(() => setSelectedIds(new Set()))}
+            onClick={() => void removeSelectedFromWatchlist()}
             className="h-[30px] px-[9px] text-[13px] font-[500] text-[#b42318] hover:bg-[#fff2f0]"
             style={{ borderRadius: 7 }}
           >

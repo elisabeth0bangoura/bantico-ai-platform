@@ -31,6 +31,8 @@ import {
 
 import NoteTakeComponent from "./[notesDetailId]/page";
 
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
+
 type RecordType = "Company" | "Person";
 
 type RecordItem = {
@@ -1800,6 +1802,19 @@ function NotesContent({
 const DEMO_NOTES_STORAGE_KEY = "bantico:demo-notes:mock-only:v1";
 const DEMO_TEMPLATES_STORAGE_KEY = "bantico:demo-note-templates:mock-only:v1";
 
+function trackAppDemoNotes(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "notes",
+    ...properties,
+  });
+}
+
 const MOCK_CURRENT_USER_NAME = "Nora Klein";
 const MOCK_CURRENT_USER_SEED = "nora.klein@demo.example";
 
@@ -2024,6 +2039,7 @@ export default function NotesPage() {
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
   const sortRef = useRef<HTMLDivElement | null>(null);
   const [showSortMenu, setShowSortMenu] = useState(false);
+  const notesViewTrackedRef = useRef(false);
 
   const currentUserName = MOCK_CURRENT_USER_NAME;
   const currentUserSeed = MOCK_CURRENT_USER_SEED;
@@ -2047,6 +2063,18 @@ export default function NotesPage() {
     const source = editorMode === "templates" ? templates : notes;
     return source.find((item) => item.id === activeNoteId) || null;
   }, [activeNoteId, editorMode, notes, templates]);
+
+  useEffect(() => {
+    if (notesViewTrackedRef.current) return;
+    notesViewTrackedRef.current = true;
+
+    trackAppDemoNotes("Demo Notes Viewed", {
+      note_count: notes.length,
+      template_count: templates.length,
+      favorite_count: notes.filter((note) => note.favorite).length,
+      initial_tab: "notes",
+    });
+  }, [notes, templates]);
 
   useEffect(() => {
     writeDemoNoteCollection(DEMO_NOTES_STORAGE_KEY, notes);
@@ -2083,6 +2111,11 @@ export default function NotesPage() {
   }, []);
 
   function createNote() {
+    trackAppDemoNotes("Demo Note Create Opened", {
+      kind: "note",
+      location: "notes_page",
+    });
+
     setEditorOpen(false);
     setEditorMode("notes");
     setSelectedRecord(null);
@@ -2118,6 +2151,11 @@ export default function NotesPage() {
     setActiveTab("templates");
     setEditorOpen(true);
     setTemplates((current) => [nextTemplate, ...current]);
+
+    trackAppDemoNotes("Demo Template Created", {
+      kind: "template",
+      method: "blank",
+    });
   }
 
   function selectRecord(record: RecordItem) {
@@ -2147,9 +2185,22 @@ export default function NotesPage() {
     setRecordPickerOpen(false);
     setEditorOpen(true);
     setNotes((current) => [nextNote, ...current]);
+
+    trackAppDemoNotes("Demo Note Created", {
+      kind: "note",
+      record_type: record.type.toLowerCase(),
+      record_source: record.source || "unknown",
+    });
   }
 
   function openExistingNote(note: NoteItem) {
+    trackAppDemoNotes("Demo Note Opened", {
+      kind: note.kind === "templates" ? "template" : "note",
+      record_type: note.record.type.toLowerCase(),
+      record_source: note.record.source || "unknown",
+      is_favorite: note.favorite === true,
+    });
+
     setSelectedRecord(note.record);
     setActiveNoteId(note.id);
     setEditorMode(activeTab);
@@ -2252,7 +2303,15 @@ export default function NotesPage() {
         <header className="flex h-[48px] shrink-0 items-center gap-2 border-b border-black/[0.06] px-4">
           <TopTab
             active={activeTab === "notes"}
-            onClick={() => setActiveTab("notes")}
+            onClick={() => {
+              if (activeTab !== "notes") {
+                trackAppDemoNotes("Demo Notes Tab Viewed", {
+                  tab: "notes",
+                });
+              }
+
+              setActiveTab("notes");
+            }}
             icon={<FileText size={15} strokeWidth={2} />}
             label="Notes"
             count={notes.length}
@@ -2260,7 +2319,15 @@ export default function NotesPage() {
 
           <TopTab
             active={activeTab === "templates"}
-            onClick={() => setActiveTab("templates")}
+            onClick={() => {
+              if (activeTab !== "templates") {
+                trackAppDemoNotes("Demo Notes Tab Viewed", {
+                  tab: "templates",
+                });
+              }
+
+              setActiveTab("templates");
+            }}
             icon={<FileText size={15} strokeWidth={2} />}
             label="Templates"
             count={templates.length}

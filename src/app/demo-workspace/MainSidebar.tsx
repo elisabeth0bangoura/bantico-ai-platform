@@ -52,6 +52,7 @@ import {
 
 
 import { auth, db } from "@/lib/firebaseClient";
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 
@@ -533,6 +534,50 @@ function safeString(value: unknown) {
 }
 
 const DEMO_WORKSPACE_PREFIX = "/demo-workspace";
+
+function getDemoPageName(pathname: string) {
+  const normalizedPath = pathname.startsWith(DEMO_WORKSPACE_PREFIX)
+    ? pathname.slice(DEMO_WORKSPACE_PREFIX.length) || "/"
+    : pathname;
+
+  if (normalizedPath === "/" || normalizedPath.startsWith("/discover")) {
+    return "discover";
+  }
+
+  if (normalizedPath.startsWith("/opportunity-feed")) {
+    return "opportunity_feed";
+  }
+
+  if (normalizedPath.startsWith("/pipeline")) {
+    return "pipeline";
+  }
+
+  if (normalizedPath.startsWith("/inbox/chats")) {
+    return "reddit_chats";
+  }
+
+  if (normalizedPath.startsWith("/inbox/comments")) {
+    return "reddit_comments";
+  }
+
+  if (normalizedPath.startsWith("/records")) {
+    return "relationships";
+  }
+
+  if (normalizedPath.startsWith("/watchlists")) {
+    return "watchlists";
+  }
+
+  if (normalizedPath.startsWith("/tasks")) {
+    return "tasks";
+  }
+
+  if (normalizedPath.startsWith("/notes")) {
+    return "notes";
+  }
+
+  return "other";
+}
 
 function demoWorkspaceHref(href: string) {
   const value = href.trim();
@@ -1442,6 +1487,8 @@ function DesktopSidebar() {
   const shellTopPx = useShellTopPx();
 
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const demoStartedRef = useRef(false);
+  const demoPageViewedKeyRef = useRef<string | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [pipelineCreateModalOpen, setPipelineCreateModalOpen] =
@@ -1471,6 +1518,56 @@ function DesktopSidebar() {
     }
   });
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+
+  const demoSearchParamsKey = searchParams.toString();
+
+  useEffect(() => {
+    if (!isDemoWorkspace || typeof window === "undefined") return;
+
+    if (!demoStartedRef.current) {
+      demoStartedRef.current = true;
+
+      const storageKey = "bantico:mixpanel-app-demo-started";
+      let alreadyStarted = false;
+
+      try {
+        alreadyStarted = window.sessionStorage.getItem(storageKey) === "1";
+
+        if (!alreadyStarted) {
+          window.sessionStorage.setItem(storageKey, "1");
+        }
+      } catch {
+        // Session-level dedupe is optional.
+      }
+
+      if (!alreadyStarted) {
+        trackMixpanel("Demo Started", {
+          surface: "demo",
+          demo: true,
+          demo_location: "app",
+          demo_page: getDemoPageName(pathname),
+          entry_path: pathname,
+        });
+      }
+    }
+
+    const pageViewKey = `${pathname}?${demoSearchParamsKey}`;
+
+    if (demoPageViewedKeyRef.current === pageViewKey) return;
+    demoPageViewedKeyRef.current = pageViewKey;
+
+    trackMixpanel("Demo Page Viewed", {
+      surface: "demo",
+      demo: true,
+      demo_location: "app",
+      demo_page: getDemoPageName(pathname),
+      path: pathname,
+    });
+  }, [
+    demoSearchParamsKey,
+    isDemoWorkspace,
+    pathname,
+  ]);
 
   // Records and custom Watchlist pages should never arrive with only
   // the 48px collapsed rail.
@@ -2497,15 +2594,37 @@ function DesktopSidebar() {
     const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
     const rawHref = anchor?.getAttribute("href")?.trim() || "";
 
-    if (
-      !rawHref ||
-      rawHref.startsWith(DEMO_WORKSPACE_PREFIX) ||
+    if (!rawHref) return;
+
+    const isExternalHref =
       rawHref.startsWith("http://") ||
       rawHref.startsWith("https://") ||
       rawHref.startsWith("mailto:") ||
       rawHref.startsWith("tel:") ||
-      rawHref.startsWith("#")
-    ) {
+      rawHref.startsWith("#");
+
+    if (isExternalHref) return;
+
+    const demoHref = rawHref.startsWith(DEMO_WORKSPACE_PREFIX)
+      ? rawHref
+      : rawHref.startsWith("/")
+        ? demoWorkspaceHref(rawHref)
+        : "";
+
+    if (isDemoWorkspace && demoHref) {
+      const destinationPath = demoHref.split("?")[0];
+
+      trackMixpanel("Demo Navigation Clicked", {
+        surface: "demo",
+        demo: true,
+        demo_location: "app",
+        demo_page: getDemoPageName(pathname),
+        destination: getDemoPageName(destinationPath),
+        location: "sidebar",
+      });
+    }
+
+    if (rawHref.startsWith(DEMO_WORKSPACE_PREFIX)) {
       return;
     }
 
@@ -2517,6 +2636,17 @@ function DesktopSidebar() {
   }
 
   function goToDiscover() {
+    if (isDemoWorkspace) {
+      trackMixpanel("Demo Navigation Clicked", {
+        surface: "demo",
+        demo: true,
+        demo_location: "app",
+        demo_page: getDemoPageName(pathname),
+        destination: "discover",
+        location: "sidebar_search",
+      });
+    }
+
     router.push(demoWorkspaceHref("/discover"));
   }
 
@@ -2530,6 +2660,17 @@ function DesktopSidebar() {
 
     // The Discover page already treats /discover without a searchId as the
     // new-search screen. Do not add an unsupported query parameter here.
+    if (isDemoWorkspace) {
+      trackMixpanel("Demo Navigation Clicked", {
+        surface: "demo",
+        demo: true,
+        demo_location: "app",
+        demo_page: getDemoPageName(pathname),
+        destination: "discover",
+        location: "sidebar_new_search",
+      });
+    }
+
     router.replace(href, { scroll: false });
   }
 
@@ -3142,6 +3283,15 @@ function DesktopSidebar() {
               isDemoWorkspace
                 ? () => {
                     setAccountMenuOpen(false);
+
+                    trackMixpanel("Demo Exit Clicked", {
+                      surface: "demo",
+                      demo: true,
+                      demo_location: "app",
+                      demo_page: getDemoPageName(pathname),
+                      destination: "signup_choose_start",
+                      location: "account_menu",
+                    });
 
                     try {
                       // Exit demo mode before returning to the onboarding choice page.
@@ -3767,6 +3917,9 @@ function DesktopSidebar() {
 }
 
 function MobileTopShell() {
+  const pathname = usePathname() || "/overflow";
+  const isDemoWorkspace = pathname.startsWith(DEMO_WORKSPACE_PREFIX);
+
   return (
     <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-[#F4F4F3] px-3 md:hidden">
       <div className="flex items-center gap-2">
@@ -3779,6 +3932,18 @@ function MobileTopShell() {
 
       <Link
         href={demoWorkspaceHref("/discover")}
+        onClick={() => {
+          if (!isDemoWorkspace) return;
+
+          trackMixpanel("Demo Navigation Clicked", {
+            surface: "demo",
+            demo: true,
+            demo_location: "app",
+            demo_page: getDemoPageName(pathname),
+            destination: "discover",
+            location: "mobile_header",
+          });
+        }}
         className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-[#F4F4F3] px-2.5 text-[12px] font-medium text-[#303030]"
       >
         <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />

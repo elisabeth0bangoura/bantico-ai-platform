@@ -11,6 +11,26 @@ const MIXPANEL_TOKEN =
 
 let mixpanelInitialized = false;
 
+function isBanticoDomain() {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return false;
+  }
+
+  const hostname =
+    window.location.hostname;
+
+  return (
+    hostname ===
+      "bantico.com" ||
+    hostname.endsWith(
+      ".bantico.com",
+    )
+  );
+}
+
 export function initMixpanel() {
   if (mixpanelInitialized) {
     return true;
@@ -36,16 +56,38 @@ export function initMixpanel() {
     return false;
   }
 
+  const banticoDomain =
+    isBanticoDomain();
+
   mixpanel.init(
     MIXPANEL_TOKEN,
     {
       autocapture: true,
+
       record_sessions_percent:
         100,
+
       api_host:
         "https://api-eu.mixpanel.com",
+
+      /*
+       * Use cookies instead of localStorage so the same
+       * anonymous Mixpanel identity can travel between:
+       *
+       * bantico.com
+       * app.bantico.com
+       *
+       * On localhost we intentionally omit cookie_domain.
+       */
       persistence:
-        "localStorage",
+        "cookie",
+
+      ...(banticoDomain
+        ? {
+            cookie_domain:
+              ".bantico.com",
+          }
+        : {}),
     },
   );
 
@@ -57,10 +99,10 @@ export function initMixpanel() {
 
 export function trackMixpanel(
   eventName: string,
-  properties?: Record<
+  properties: Record<
     string,
     unknown
-  >,
+  > = {},
 ) {
   if (
     !eventName ||
@@ -85,6 +127,11 @@ export function identifyMixpanelUser(
     return;
   }
 
+  /*
+   * After Firebase authentication, identify the real
+   * Bantico user. Mixpanel can then associate the
+   * anonymous pre-signup activity with this user.
+   */
   mixpanel.identify(
     userId,
   );
@@ -110,6 +157,10 @@ export function resetMixpanel() {
     return;
   }
 
+  /*
+   * Call on logout so the next person using the browser
+   * receives a fresh anonymous identity.
+   */
   mixpanel.reset();
 }
 

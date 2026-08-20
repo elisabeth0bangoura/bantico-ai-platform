@@ -5061,6 +5061,23 @@ const SETUP_KEY = "bantico:outreach:setup";
 
 const PIPELINE_DEMO_ONLY = true;
 
+function getDemoPipelineScope(pipelineId: string) {
+  return pipelineId === DEFAULT_PIPELINE_ID ? "default" : "custom";
+}
+
+function trackAppDemoPipeline(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "pipeline",
+    ...properties,
+  });
+}
+
 const DEMO_PIPELINES: OutreachListDoc[] = [
   {
     ...DEFAULT_OUTREACH_LIST,
@@ -5539,6 +5556,7 @@ export default function DetailPage() {
   const enrichedRelationshipAvatarsRef = useRef<Record<string, string>>({});
   const relationshipProfileRequestRef = useRef(0);
   const pipelineBoardScrollRef = useRef<HTMLDivElement>(null);
+  const viewedDemoPipelineKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (PIPELINE_DEMO_ONLY) return;
@@ -6889,7 +6907,11 @@ export default function DetailPage() {
   }
 
   const handleAddLead = useCallback(
-    async (_stage: Stage, data: Omit<OutreachLead, "id" | "createdAt">) => {
+    async (
+      _stage: Stage,
+      data: Omit<OutreachLead, "id" | "createdAt">,
+      analyticsMethod: "manual" | "import" = "manual",
+    ) => {
       if (PIPELINE_DEMO_ONLY) {
         const redditUsername = cleanText(data.redditUsername).replace(/^u\//i, "");
         if (!redditUsername) {
@@ -6938,6 +6960,17 @@ export default function DetailPage() {
             ],
           ),
         );
+
+        if (analyticsMethod === "manual") {
+          trackAppDemoPipeline("Demo Pipeline Lead Added", {
+            pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+            method: "manual",
+            has_relationship: Boolean(data.relationshipId),
+            has_conversation: Boolean(data.conversationId),
+            intent: cleanText(data.intent) || undefined,
+          });
+        }
+
         return;
       }
     },
@@ -6946,9 +6979,21 @@ export default function DetailPage() {
 
   const openAddLeadModal = useCallback(
     (stage?: Stage) => {
-      setAddLeadStage(stage || pipelineColumns[0]?.defaultStage || null);
+      const resolvedStage = stage || pipelineColumns[0]?.defaultStage || null;
+      const stageIndex = resolvedStage
+        ? pipelineColumns.findIndex((column) =>
+            column.stages.includes(resolvedStage),
+          )
+        : -1;
+
+      trackAppDemoPipeline("Demo Pipeline Add Lead Opened", {
+        pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+        stage_position: stageIndex >= 0 ? stageIndex + 1 : undefined,
+      });
+
+      setAddLeadStage(resolvedStage);
     },
-    [pipelineColumns],
+    [pipelineColumns, selectedOutreachListId],
   );
 
   const handleUpdateLead = useCallback(
@@ -6983,10 +7028,16 @@ export default function DetailPage() {
     async (id: string) => {
       if (PIPELINE_DEMO_ONLY) {
         setLeads((current) => current.filter((lead) => lead.id !== id));
+
+        trackAppDemoPipeline("Demo Pipeline Lead Deleted", {
+          pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+          method: "card",
+        });
+
         return;
       }
     },
-    [],
+    [selectedOutreachListId],
   );
 
 
@@ -7043,6 +7094,14 @@ export default function DetailPage() {
         columns.map((column) => getPipelineExportValue(lead, column)),
       ),
     ]);
+
+    trackAppDemoPipeline("Demo Pipeline Exported", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+      format: "csv",
+      scope: "current_view",
+      row_count: filteredContacts.length,
+    });
+
     setImportExportOpen(false);
   }
 
@@ -7213,7 +7272,11 @@ export default function DetailPage() {
         if (existingLead) {
           await handleUpdateLead(existingLead.id, importedLead);
         } else {
-          await handleAddLead(targetColumn.defaultStage, importedLead);
+          await handleAddLead(
+            targetColumn.defaultStage,
+            importedLead,
+            "import",
+          );
         }
 
         importedCount += 1;
@@ -7225,6 +7288,13 @@ export default function DetailPage() {
         );
         return;
       }
+
+      trackAppDemoPipeline("Demo Pipeline Imported", {
+        pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+        format: "csv",
+        imported_count: importedCount,
+        skipped_count: skippedCount,
+      });
 
       window.alert(
         `${importedCount} opportunit${importedCount === 1 ? "y" : "ies"} imported successfully${
@@ -7243,9 +7313,33 @@ export default function DetailPage() {
 
   const handleMoveLead = useCallback(
     async (id: string, stage: Stage) => {
+      const existingLead = leads.find((lead) => lead.id === id);
+      const previousStage = cleanText(existingLead?.stage);
+
       await handleUpdateLead(id, { stage });
+
+      if (previousStage && previousStage !== stage) {
+        const fromIndex = pipelineColumns.findIndex((column) =>
+          column.stages.includes(previousStage),
+        );
+        const toIndex = pipelineColumns.findIndex((column) =>
+          column.stages.includes(stage),
+        );
+
+        trackAppDemoPipeline("Demo Pipeline Lead Stage Changed", {
+          pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+          method: "menu",
+          from_stage_position: fromIndex >= 0 ? fromIndex + 1 : undefined,
+          to_stage_position: toIndex >= 0 ? toIndex + 1 : undefined,
+        });
+      }
     },
-    [handleUpdateLead],
+    [
+      handleUpdateLead,
+      leads,
+      pipelineColumns,
+      selectedOutreachListId,
+    ],
   );
 
   const boardIsLoading =
@@ -7256,6 +7350,26 @@ export default function DetailPage() {
 
   // Firebase is the only data source. An empty pipeline stays empty.
   const displayContacts = boardIsLoading ? [] : leads;
+
+  useEffect(() => {
+    if (!PIPELINE_DEMO_ONLY || boardIsLoading) return;
+
+    const viewKey = selectedOutreachListId || DEFAULT_PIPELINE_ID;
+    if (viewedDemoPipelineKeysRef.current.has(viewKey)) return;
+
+    viewedDemoPipelineKeysRef.current.add(viewKey);
+
+    trackAppDemoPipeline("Demo Pipeline Viewed", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+      lead_count: leads.length,
+      stage_count: pipelineColumns.length,
+    });
+  }, [
+    boardIsLoading,
+    leads.length,
+    pipelineColumns.length,
+    selectedOutreachListId,
+  ]);
 
   const accountOptions = useMemo<
     AccountFilterOption[]
@@ -7724,6 +7838,22 @@ export default function DetailPage() {
 
       setLeads((previous) => applyLocalUpdates(previous));
 
+      if (sourceColumn && sourceColumn.id !== targetColumn.id) {
+        const fromIndex = pipelineColumns.findIndex(
+          (column) => column.id === sourceColumn.id,
+        );
+        const toIndex = pipelineColumns.findIndex(
+          (column) => column.id === targetColumn.id,
+        );
+
+        trackAppDemoPipeline("Demo Pipeline Lead Stage Changed", {
+          pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+          method: "drag_drop",
+          from_stage_position: fromIndex >= 0 ? fromIndex + 1 : undefined,
+          to_stage_position: toIndex >= 0 ? toIndex + 1 : undefined,
+        });
+      }
+
       if (PIPELINE_DEMO_ONLY) return;
       if (!ownerUidForReads || !workspaceContext) return;
 
@@ -7889,12 +8019,30 @@ export default function DetailPage() {
         routeDocumentId = leadDocumentId;
       }
 
+      const stageIndex = pipelineColumns.findIndex((column) =>
+        column.stages.includes(lead.stage),
+      );
+
+      trackAppDemoPipeline("Demo Pipeline Lead Viewed", {
+        pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+        stage_position: stageIndex >= 0 ? stageIndex + 1 : undefined,
+        intent: cleanText(lead.intent) || undefined,
+        match_score:
+          typeof lead.matchScore === "number"
+            ? lead.matchScore
+            : typeof lead.fit === "number"
+              ? lead.fit
+              : undefined,
+        has_relationship: Boolean(lead.relationshipId),
+        has_conversation: Boolean(lead.conversationId),
+      });
+
       params.set("demoOpportunity", cleanText(lead.trackedSearchId));
       router.push(
         `/demo-workspace/pipeline/${encodeURIComponent(routeDocumentId)}?${params.toString()}`,
       );
     },
-    [router, selectedOutreachListId],
+    [pipelineColumns, router, selectedOutreachListId],
   );
 
   function buildCurrentOutreachHref(nextPipelineId?: string | null) {
@@ -7948,6 +8096,10 @@ export default function DetailPage() {
           : pipeline,
       ),
     );
+    trackAppDemoPipeline("Demo Pipeline Settings Updated", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+    });
+
     setListDialogMode(null);
     setSavingListSettings(false);
   }
@@ -7972,6 +8124,11 @@ export default function DetailPage() {
     };
 
     setAvailablePipelines((current) => [...current, duplicated]);
+
+    trackAppDemoPipeline("Demo Pipeline Duplicated", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+    });
+
     setDuplicatingList(false);
     router.push(buildCurrentOutreachHref(id));
   }
@@ -8008,6 +8165,11 @@ export default function DetailPage() {
         deleted: false,
       },
     ]);
+    trackAppDemoPipeline("Demo Pipeline Integration Saved", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+      provider: "slack",
+    });
+
     setListDialogMode("integrations");
     setSavingSlackIntegration(false);
   }
@@ -8026,6 +8188,11 @@ export default function DetailPage() {
       current.filter((pipeline) => pipeline.id !== selectedOutreachListId),
     );
     setLeads([]);
+
+    trackAppDemoPipeline("Demo Pipeline Deleted", {
+      pipeline_scope: "custom",
+    });
+
     setListDialogMode(null);
     setListSettingsOpen(false);
     setDeletingList(false);
@@ -8087,6 +8254,12 @@ export default function DetailPage() {
     };
 
     setWorkspacePipelineStages((current) => [...current, nextStage]);
+
+    trackAppDemoPipeline("Demo Pipeline Stage Created", {
+      pipeline_scope: getDemoPipelineScope(selectedOutreachListId),
+      stage_count: currentStages.length + 1,
+    });
+
     setNewStageName("");
     setStageComposerOpen(false);
     setCreatingStage(false);

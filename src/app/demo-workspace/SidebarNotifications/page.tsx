@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   Bell,
   ContactRound,
@@ -1120,6 +1122,9 @@ export default function SidebarNotifications({
   onTriggerClick,
 }: SidebarNotificationsProps) {
   const router = useRouter();
+  const pathname = usePathname() || "";
+  const isDemoWorkspace = pathname.startsWith("/demo-workspace");
+
   const notificationsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const notificationRefreshInFlightRef = useRef(false);
   const lastNotificationRefreshAtRef = useRef(0);
@@ -1613,6 +1618,18 @@ export default function SidebarNotifications({
     onTriggerClick?.();
 
     if (nextOpen) {
+      if (isDemoWorkspace) {
+        trackMixpanel("Demo Notifications Viewed", {
+          surface: "demo",
+          demo: true,
+          demo_location: "app",
+          demo_page: "notifications",
+          unread_count: unreadNotificationCount,
+          notification_count: notifications.length,
+          location: "sidebar",
+        });
+      }
+
       void refreshRedditNotifications(true);
     }
   }
@@ -1650,6 +1667,19 @@ export default function SidebarNotifications({
           console.error("Failed to mark notification as read:", error);
         }
       }
+    }
+
+    if (isDemoWorkspace) {
+      trackMixpanel("Demo Notification Viewed", {
+        surface: "demo",
+        demo: true,
+        demo_location: "app",
+        demo_page: "notifications",
+        notification_type: getNotificationKind(notification) || "unknown",
+        was_unread: wasUnread,
+        has_avatar: Boolean(avatarUrl),
+        location: "notifications_popover",
+      });
     }
 
     setNotificationsOpen(false);
@@ -1711,6 +1741,17 @@ export default function SidebarNotifications({
     const failedWrites = results.filter(
       (result) => result.status === "rejected",
     );
+
+    if (isDemoWorkspace && failedWrites.length < results.length) {
+      trackMixpanel("Demo Notifications Marked Read", {
+        surface: "demo",
+        demo: true,
+        demo_location: "app",
+        demo_page: "notifications",
+        count: unreadNotifications.length,
+        location: "notifications_popover",
+      });
+    }
 
     if (failedWrites.length > 0) {
       console.warn(

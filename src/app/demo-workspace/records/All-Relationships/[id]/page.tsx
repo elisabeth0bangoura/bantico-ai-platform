@@ -3,6 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   Activity,
   AtSign,
@@ -152,6 +154,19 @@ const STAGES: Stage[] = [
   "Customer",
   "Unqualified",
 ];
+
+function trackAppDemoRelationshipDetail(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "relationship_detail",
+    ...properties,
+  });
+}
 
 const EMPTY_RELATIONSHIP: RelationshipRecord = {
   id: "",
@@ -2105,6 +2120,7 @@ export default function PersonDetailPage() {
   const suggestedTaskRowRef = useRef<HTMLDivElement | null>(null);
   const taskExplanationCloseTimerRef = useRef<number | null>(null);
   const opportunityViewedKeysRef = useRef<Set<string>>(new Set());
+  const lastTrackedTabRef = useRef<MainTab>("overview");
 
   useEffect(() => {
     return () => {
@@ -2149,6 +2165,17 @@ export default function PersonDetailPage() {
     const mockAnalysis = buildMockAnalysis(mock);
     const relationshipId = getCanonicalRelationshipDocumentId(personId);
 
+    if (!opportunityViewedKeysRef.current.has(relationshipId)) {
+      opportunityViewedKeysRef.current.add(relationshipId);
+
+      trackAppDemoRelationshipDetail("Demo Relationship Detail Viewed", {
+        relationship_id: relationshipId,
+        source: "all_relationships",
+        intent: mockRelationship.intent,
+        match_score: mockRelationship.matchScore,
+      });
+    }
+
     setLoading(true);
     setLoadError(null);
     setRelationshipDocumentId(relationshipId);
@@ -2179,6 +2206,27 @@ export default function PersonDetailPage() {
     replyRequestKeyRef.current = "";
     setLoading(false);
   }, [personId, recordsRedditUsername, selectedTrackedSearchId]);
+
+  useEffect(() => {
+    if (loading || activeTab === lastTrackedTabRef.current) return;
+
+    lastTrackedTabRef.current = activeTab;
+
+    trackAppDemoRelationshipDetail("Demo Relationship Tab Viewed", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      tab: activeTab,
+      source: "all_relationships",
+    });
+  }, [
+    activeTab,
+    loading,
+    personId,
+    relationship.id,
+    relationshipDocumentId,
+  ]);
 
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
@@ -2674,6 +2722,16 @@ export default function PersonDetailPage() {
       applyOpportunityAnalysis(current, nextAnalysis),
     );
     setAnalysisLoading(false);
+
+    trackAppDemoRelationshipDetail("Demo Analysis Refreshed", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      search_id: resolvedTrackedSearchId || mock.searchId,
+      source: "all_relationships",
+    });
+
     showAnalysisNotice("Demo opportunity analysis refreshed.");
   }
 
@@ -2793,6 +2851,14 @@ export default function PersonDetailPage() {
       await navigator.clipboard.writeText(reply);
       setReplyCopied(true);
 
+      trackAppDemoRelationshipDetail("Demo Reply Copied", {
+        relationship_id:
+          relationshipDocumentId ||
+          relationship.id ||
+          getCanonicalRelationshipDocumentId(personId),
+        source: "all_relationships",
+      });
+
       if (replyCopiedTimerRef.current !== null) {
         window.clearTimeout(replyCopiedTimerRef.current);
       }
@@ -2850,6 +2916,16 @@ export default function PersonDetailPage() {
     ]);
 
     setReplyPosting(false);
+
+    trackAppDemoRelationshipDetail("Demo Comment Sent", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      opportunity_id: opportunityResultId || undefined,
+      source: "all_relationships",
+    });
+
     showAnalysisNotice("Demo comment added locally. Nothing was posted to Reddit.");
   }
 
@@ -2859,6 +2935,15 @@ export default function PersonDetailPage() {
     );
 
     if (!redditUrl) return;
+
+    trackAppDemoRelationshipDetail("Demo Evidence Opened", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      evidence_type: "reddit_post",
+      source: "all_relationships",
+    });
 
     window.open(
       redditUrl,
@@ -2883,12 +2968,27 @@ export default function PersonDetailPage() {
   }
 
   async function saveStage(stage: Stage) {
+    const previousStage = relationship.stage;
+
     setRelationshipSaved(true);
     setRelationship((current) => ({
       ...current,
       stage,
       updatedAtMs: Date.now(),
     }));
+
+    if (previousStage !== stage) {
+      trackAppDemoRelationshipDetail("Demo Relationship Stage Changed", {
+        relationship_id:
+          relationshipDocumentId ||
+          relationship.id ||
+          getCanonicalRelationshipDocumentId(personId),
+        from_stage: previousStage,
+        to_stage: stage,
+        method: "detail",
+        source: "all_relationships",
+      });
+    }
   }
 
   async function toggleList(list: RelationshipList) {
@@ -2904,6 +3004,15 @@ export default function PersonDetailPage() {
       listIds: nextListIds,
       updatedAtMs: Date.now(),
     }));
+
+    trackAppDemoRelationshipDetail("Demo Relationship List Updated", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      action: wasSelected ? "removed" : "added",
+      source: "all_relationships",
+    });
   }
 
   async function acceptSuggestedTask() {
@@ -2925,6 +3034,16 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoRelationshipDetail("Demo Task Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      method: "suggested",
+      source: "all_relationships",
+    });
+
     setShowTaskExplanation(false);
     setSuggestionDismissed(true);
   }
@@ -2943,6 +3062,16 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoRelationshipDetail("Demo Task Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      method: "manual",
+      source: "all_relationships",
+    });
+
     setTaskDraft("");
   }
 
@@ -2954,6 +3083,15 @@ export default function PersonDetailPage() {
         item.id === task.id ? { ...item, completed } : item,
       ),
     );
+
+    trackAppDemoRelationshipDetail("Demo Task Updated", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      action: completed ? "completed" : "reopened",
+      source: "all_relationships",
+    });
   }
 
   async function createNote() {
@@ -2969,11 +3107,28 @@ export default function PersonDetailPage() {
       },
       ...current,
     ]);
+
+    trackAppDemoRelationshipDetail("Demo Note Created", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      source: "all_relationships",
+    });
+
     setNoteDraft("");
   }
 
   async function deleteNote(noteId: string) {
     setNotes((current) => current.filter((note) => note.id !== noteId));
+
+    trackAppDemoRelationshipDetail("Demo Note Deleted", {
+      relationship_id:
+        relationshipDocumentId ||
+        relationship.id ||
+        getCanonicalRelationshipDocumentId(personId),
+      source: "all_relationships",
+    });
   }
 
   if (loading) {
@@ -3918,7 +4073,17 @@ export default function PersonDetailPage() {
                   {replyError && !replyPosting && !replyPosted ? (
                     <button
                       type="button"
-                      onClick={() => void generateOpportunityReply(true)}
+                      onClick={() => {
+                        trackAppDemoRelationshipDetail("Demo Relationship Reply Regenerated", {
+                          relationship_id:
+                            relationshipDocumentId ||
+                            relationship.id ||
+                            getCanonicalRelationshipDocumentId(personId),
+                          source: "all_relationships",
+                          location: "retry",
+                        });
+                        void generateOpportunityReply(true);
+                      }}
                       disabled={!replySourceTitle}
                       className="shrink-0 rounded-[6px] px-2 py-1 font-medium text-[#6f60df] hover:bg-[#f2f0ff] disabled:opacity-40"
                     >
@@ -3957,7 +4122,17 @@ export default function PersonDetailPage() {
 
                   <button
                     type="button"
-                    onClick={() => void generateOpportunityReply(true)}
+                    onClick={() => {
+                      trackAppDemoRelationshipDetail("Demo Relationship Reply Regenerated", {
+                        relationship_id:
+                          relationshipDocumentId ||
+                          relationship.id ||
+                          getCanonicalRelationshipDocumentId(personId),
+                        source: "all_relationships",
+                        location: "composer",
+                      });
+                      void generateOpportunityReply(true);
+                    }}
                     disabled={
                       replyLoading ||
                       replyTyping ||

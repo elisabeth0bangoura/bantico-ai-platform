@@ -3,6 +3,8 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
@@ -145,6 +147,20 @@ type OpportunityHoverCardState = {
 const COLUMN_STORAGE_KEY = "bantico:opportunity-feed-column-widths:v1";
 const COLUMN_ORDER_STORAGE_KEY = "bantico:opportunity-feed-column-order:v1";
 const HIDDEN_COLUMNS_STORAGE_KEY = "bantico:opportunity-feed-hidden-columns:v1";
+
+function trackAppDemoOpportunityFeed(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "opportunity_feed",
+    source: "opportunity_feed",
+    ...properties,
+  });
+}
 
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   "person",
@@ -2738,6 +2754,7 @@ function OpportunityFeedPageContent() {
   const footerTrackRef = useRef<HTMLDivElement | null>(null);
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewedFeedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
@@ -2990,6 +3007,27 @@ function OpportunityFeedPageContent() {
 
     return groupResultsByPerson(visibleResults);
   }, [storedResults, selectedSearchId]);
+
+  useEffect(() => {
+    if (isLoading) return;
+
+    const viewKey = selectedTrackedSearch?.searchId || "all";
+
+    if (viewedFeedKeysRef.current.has(viewKey)) return;
+    viewedFeedKeysRef.current.add(viewKey);
+
+    trackAppDemoOpportunityFeed("Demo Opportunity Feed Viewed", {
+      search_scope: selectedTrackedSearch ? "tracked_search" : "all",
+      search_id: selectedTrackedSearch?.searchId || undefined,
+      result_count: opportunities.length,
+      tracked_search_count: trackedSearches.length,
+    });
+  }, [
+    isLoading,
+    opportunities.length,
+    selectedTrackedSearch,
+    trackedSearches.length,
+  ]);
 
   const rows = useMemo(() => {
     const normalizedSearch = searchText.trim().toLowerCase();
@@ -3345,6 +3383,14 @@ function OpportunityFeedPageContent() {
   }
 
   function openOpportunityPerson(opportunity: Opportunity) {
+    trackAppDemoOpportunityFeed("Demo Opportunity Viewed", {
+      intent: opportunity.intent,
+      match_score: opportunity.matchScore ?? undefined,
+      evidence_count: opportunity.evidenceCount,
+      search_count: opportunity.searchIds.length,
+      selected_search_id: selectedTrackedSearch?.searchId || undefined,
+    });
+
     const params = new URLSearchParams();
 
     if (selectedSearchId) {
@@ -3368,7 +3414,18 @@ function OpportunityFeedPageContent() {
     );
   }
 
+  function trackEvidenceOpened(opportunity: Opportunity) {
+    trackAppDemoOpportunityFeed("Demo Evidence Opened", {
+      evidence_type: "reddit_post",
+      intent: opportunity.intent,
+      match_score: opportunity.matchScore ?? undefined,
+      evidence_count: opportunity.evidenceCount,
+      selected_search_id: selectedTrackedSearch?.searchId || undefined,
+    });
+  }
+
   function openEvidence(opportunity: Opportunity) {
+    trackEvidenceOpened(opportunity);
     window.open(opportunity.latestEvidenceUrl, "_blank", "noopener,noreferrer");
   }
 
@@ -3400,6 +3457,14 @@ function OpportunityFeedPageContent() {
       }),
     );
 
+    trackAppDemoOpportunityFeed("Demo Relationship Added", {
+      method: "opportunity_feed",
+      intent: opportunity.intent,
+      match_score: opportunity.matchScore ?? undefined,
+      search_count: opportunity.searchIds.length,
+      selected_search_id: selectedTrackedSearch?.searchId || undefined,
+    });
+
     setLoadError(null);
     setHoverCard(null);
   }
@@ -3412,8 +3477,27 @@ function OpportunityFeedPageContent() {
       }),
     );
 
+    trackAppDemoOpportunityFeed("Demo Watchlist Updated", {
+      action: "added",
+      method: "opportunity_feed",
+      intent: opportunity.intent,
+      match_score: opportunity.matchScore ?? undefined,
+      search_count: opportunity.searchIds.length,
+      selected_search_id: selectedTrackedSearch?.searchId || undefined,
+    });
+
     setLoadError(null);
     setHoverCard(null);
+  }
+
+  function goToDiscover(location: string) {
+    trackAppDemoOpportunityFeed("Demo Navigation Clicked", {
+      destination: "discover",
+      location,
+      selected_search_id: selectedTrackedSearch?.searchId || undefined,
+    });
+
+    router.push("/demo-workspace/discover");
   }
 
   function renderHeader(column: ColumnKey, isFirst: boolean) {
@@ -3563,6 +3647,7 @@ function OpportunityFeedPageContent() {
             href={opportunity.latestEvidenceUrl}
             target="_blank"
             rel="noreferrer"
+            onClick={() => trackEvidenceOpened(opportunity)}
             className="flex min-w-0 items-center gap-[7px] text-[13px] text-[#303236] hover:underline"
             title={opportunity.latestEvidence}
           >
@@ -3655,7 +3740,7 @@ function OpportunityFeedPageContent() {
           <button
             type="button"
             aria-label="Open Discover"
-            onClick={() => router.push("/demo-workspace/discover")}
+            onClick={() => goToDiscover("header_plus")}
             className="flex h-[28px] w-[28px] shrink-0 items-center justify-center text-[#77797d] hover:bg-black/[0.04]"
             style={{ borderRadius: 7 }}
           >
@@ -3704,7 +3789,7 @@ function OpportunityFeedPageContent() {
 
           <button
             type="button"
-            onClick={() => router.push("/demo-workspace/discover")}
+            onClick={() => goToDiscover("header_cta")}
             className="inline-flex h-[30px] items-center gap-[6px] border border-[#dedfe2] bg-[#FAFAFA] px-[10px] text-[13px] font-[500] text-[#26272a] shadow-[0_1px_2px_rgba(16,17,18,0.05)] hover:bg-[#f5f5f5]"
             style={{ borderRadius: 7 }}
           >

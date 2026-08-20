@@ -3,6 +3,8 @@
 import type { ComponentType, FormEvent } from "react";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   ArrowRight,
   BookmarkPlus,
@@ -23,6 +25,20 @@ import {
 } from "lucide-react";
 
 type DemoResultView = "people" | "posts";
+
+function trackAppDemoDiscover(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "discover",
+    source: "discover",
+    ...properties,
+  });
+}
 
 type DemoPost = {
   id: string;
@@ -1084,6 +1100,13 @@ function DemoPersonResultCard({ post }: { post: DemoPost }) {
             target="_blank"
             rel="noreferrer"
             aria-label={`Open ${username} on Reddit`}
+            onClick={() => {
+              trackAppDemoDiscover("Demo Search Result Opened", {
+                result_type: "person",
+                location: "profile",
+                match_score: post.relevanceScore,
+              });
+            }}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#303030]"
           >
             <ExternalLink className="h-[14px] w-[14px]" strokeWidth={1.7} />
@@ -1111,6 +1134,15 @@ function DemoPersonResultCard({ post }: { post: DemoPost }) {
           href={postUrl}
           target="_blank"
           rel="noreferrer"
+          onClick={() => {
+            trackAppDemoDiscover("Demo Evidence Opened", {
+              context: "search_result",
+              result_type: "person",
+              evidence_type: post.contentType || "post",
+              location: "person_card",
+              match_score: post.relevanceScore,
+            });
+          }}
           className="mt-[5px] block text-[13px] font-semibold leading-[18px] text-[#2c2d30] hover:underline"
         >
           {post.title}
@@ -1180,6 +1212,15 @@ function DemoTimelinePost({ post }: { post: DemoPost }) {
               href={postUrl}
               target="_blank"
               rel="noreferrer"
+              onClick={() => {
+                trackAppDemoDiscover("Demo Evidence Opened", {
+                  context: "search_result",
+                  result_type: "content",
+                  evidence_type: contentType,
+                  location: "timeline_title",
+                  match_score: post.relevanceScore,
+                });
+              }}
               className="font-medium text-[#282828] hover:text-[#111111] hover:underline"
             >
               {post.title}
@@ -1200,6 +1241,15 @@ function DemoTimelinePost({ post }: { post: DemoPost }) {
               target="_blank"
               rel="noreferrer"
               aria-label="Open Reddit post"
+              onClick={() => {
+                trackAppDemoDiscover("Demo Evidence Opened", {
+                  context: "search_result",
+                  result_type: "content",
+                  evidence_type: contentType,
+                  location: "timeline_icon",
+                  match_score: post.relevanceScore,
+                });
+              }}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[#8a8a8a] opacity-0 transition-opacity hover:bg-black/[0.045] hover:text-[#303030] group-hover:opacity-100"
             >
               <ExternalLink className="h-[14px] w-[14px]" strokeWidth={1.7} />
@@ -1387,6 +1437,7 @@ function DemoDiscoverPageContent() {
   const [isSearchTracked, setIsSearchTracked] = useState(false);
   const [currentSearchQuery, setCurrentSearchQuery] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const lastPresetViewedKeyRef = useRef<string | null>(null);
 
   const currentResultView = useMemo(
     () => inferResultView(currentSearchQuery || messages[messages.length - 1] || ""),
@@ -1407,6 +1458,7 @@ function DemoDiscoverPageContent() {
     // client component kept the previous results in React state until a full
     // browser refresh.
     if (!demoSearchKey) {
+      lastPresetViewedKeyRef.current = null;
       setQuery("");
       setMessages([]);
       setCurrentSearchQuery("");
@@ -1419,6 +1471,7 @@ function DemoDiscoverPageContent() {
     const preset = DEMO_SEARCH_PRESETS[demoSearchKey];
 
     if (!preset) {
+      lastPresetViewedKeyRef.current = null;
       setQuery("");
       setMessages([]);
       setCurrentSearchQuery("");
@@ -1434,6 +1487,17 @@ function DemoDiscoverPageContent() {
     setPosts(preset.results);
     setIsSearchTracked(false);
     setIsSearching(false);
+
+    if (lastPresetViewedKeyRef.current !== demoSearchKey) {
+      lastPresetViewedKeyRef.current = demoSearchKey;
+
+      trackAppDemoDiscover("Demo Search Viewed", {
+        search_source: "preset",
+        preset_id: demoSearchKey,
+        result_view: inferResultView(preset.query),
+        result_count: preset.results.length,
+      });
+    }
   }, [demoSearchKey]);
 
   function createNewSearch() {
@@ -1468,8 +1532,18 @@ function DemoDiscoverPageContent() {
     setIsSearching(true);
 
     window.setTimeout(() => {
-      setPosts(view === "people" ? DEMO_PEOPLE : DEMO_POSTS);
+      const nextResults = view === "people" ? DEMO_PEOPLE : DEMO_POSTS;
+
+      setPosts(nextResults);
       setIsSearching(false);
+
+      trackAppDemoDiscover("Demo Search Performed", {
+        result_view: view,
+        result_count: nextResults.length,
+        search_source: suggestedSearches.includes(cleanedQuery)
+          ? "suggested"
+          : "manual",
+      });
     }, 650);
   }
 
@@ -1562,7 +1636,18 @@ function DemoDiscoverPageContent() {
           {!isChatEmpty && currentSearchQuery ? (
             <button
               type="button"
-              onClick={() => setIsSearchTracked((value) => !value)}
+              onClick={() => {
+                const nextTracked = !isSearchTracked;
+
+                setIsSearchTracked(nextTracked);
+
+                trackAppDemoDiscover("Demo Search Tracking Changed", {
+                  action: nextTracked ? "tracked" : "untracked",
+                  result_view: currentResultView,
+                  result_count: posts.length,
+                  preset_id: demoSearchKey || undefined,
+                });
+              }}
               className={cn(
                 LIGHTFIELD_BUTTON_CLASS,
                 "shrink-0",

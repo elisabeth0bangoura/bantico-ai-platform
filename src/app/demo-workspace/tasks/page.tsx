@@ -12,6 +12,8 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   ArrowDownUp,
   ArrowUpRight,
@@ -115,6 +117,19 @@ const DEFAULT_TASK_AUTOMATION_SETTINGS: TaskAutomationSettings = {
   prompt:
     "Suggest useful follow-up tasks based on conversations, relationship context, and recent activity.",
 };
+
+function trackAppDemoTasks(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "tasks",
+    ...properties,
+  });
+}
 
 const MENU_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -2666,6 +2681,18 @@ function TasksPageContent() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    trackAppDemoTasks("Demo Tasks Viewed", {
+      task_count: tasks.length,
+      open_count: tasks.filter((task) => !task.done).length,
+      completed_count: tasks.filter((task) => task.done).length,
+    });
+
+    // We only want the initial feature view, not another event after every
+    // local demo task mutation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     writeDemoTasks(tasks);
   }, [tasks]);
 
@@ -2808,6 +2835,14 @@ function TasksPageContent() {
     [tasks],
   );
 
+  const openCreateTask = useCallback((location: string) => {
+    trackAppDemoTasks("Demo Task Create Opened", {
+      location,
+    });
+
+    setShowCreate(true);
+  }, []);
+
   const handleCreateTask = useCallback(
     async (
       data: Omit<TaskItem, "id" | "createdAt" | "updatedAt">,
@@ -2829,6 +2864,14 @@ function TasksPageContent() {
 
       setTasks((currentTasks) => [nextTask, ...currentTasks]);
 
+      trackAppDemoTasks("Demo Task Created", {
+        has_due_date: Boolean(nextTask.dueDate),
+        due_group: getDueInfo(nextTask.dueDate, false).group,
+        has_related_record: Boolean(nextTask.recordId || nextTask.recordName),
+        record_source: nextTask.recordSource || "workspace",
+        create_more: createMore,
+      });
+
       if (!createMore) {
         setShowCreate(false);
       }
@@ -2849,6 +2892,14 @@ function TasksPageContent() {
             : currentTask,
         ),
       );
+
+      trackAppDemoTasks("Demo Task Updated", {
+        action: task.done ? "reopened" : "completed",
+        has_due_date: Boolean(task.dueDate),
+        due_group: getDueInfo(task.dueDate, false).group,
+        has_related_record: Boolean(task.recordId || task.recordName),
+        record_source: task.recordSource || "workspace",
+      });
     },
     [],
   );
@@ -2860,6 +2911,13 @@ function TasksPageContent() {
           (currentTask) => currentTask.id !== task.id,
         ),
       );
+
+      trackAppDemoTasks("Demo Task Deleted", {
+        was_completed: task.done,
+        has_due_date: Boolean(task.dueDate),
+        has_related_record: Boolean(task.recordId || task.recordName),
+        record_source: task.recordSource || "workspace",
+      });
     },
     [],
   );
@@ -2875,6 +2933,12 @@ function TasksPageContent() {
             currentSuggestion.id !== suggestion.id,
         ),
       );
+
+      trackAppDemoTasks("Demo Task Suggestion Dismissed", {
+        has_due_date: Boolean(suggestion.dueDate),
+        record_source: suggestion.recordSource,
+      });
+
       setSuggestionActionId("");
     },
     [],
@@ -2883,6 +2947,12 @@ function TasksPageContent() {
   const handleAcceptTaskSuggestion = useCallback(
     async (suggestion: TaskSuggestion) => {
       setSuggestionActionId(suggestion.id);
+
+      trackAppDemoTasks("Demo Task Suggestion Accepted", {
+        has_due_date: Boolean(suggestion.dueDate),
+        record_source: suggestion.recordSource,
+      });
+
       setSuggestionActionId("");
     },
     [],
@@ -2979,7 +3049,7 @@ function TasksPageContent() {
 
             <button
               type="button"
-              onClick={() => setShowCreate(true)}
+              onClick={() => openCreateTask("header")}
               className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-white px-3 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA]"
             >
               <Plus size={14} strokeWidth={1.8} />
@@ -3169,7 +3239,7 @@ function TasksPageContent() {
               <div className="h-5 w-5 animate-spin rounded-full border-2 border-black/[0.08] border-t-[#8677FF]" />
             </div>
           ) : visibleTasks.length === 0 ? (
-            <EmptyState onCreate={() => setShowCreate(true)} />
+            <EmptyState onCreate={() => openCreateTask("empty_state")} />
           ) : (
             <TaskTable
               tasks={visibleTasks}

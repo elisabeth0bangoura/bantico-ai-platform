@@ -4,6 +4,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 import {
   ArrowDown,
   ArrowLeft,
@@ -200,6 +202,19 @@ function resolveDemoListView(
 const COLUMN_STORAGE_KEY = "relationships-column-widths:v4";
 const COLUMN_ORDER_STORAGE_KEY = "relationships-column-order:v2";
 const HIDDEN_COLUMNS_STORAGE_KEY = "relationships-hidden-columns:v1";
+
+function trackAppDemoRelationshipList(
+  eventName: string,
+  properties: Record<string, unknown> = {},
+) {
+  trackMixpanel(eventName, {
+    surface: "demo",
+    demo: true,
+    demo_location: "app",
+    demo_page: "watchlists",
+    ...properties,
+  });
+}
 
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   "person",
@@ -1967,6 +1982,13 @@ export default function PeoplePage() {
       type: nextView === "table" ? "relationships" : nextView,
       recordType: nextView === "table" ? "relationships" : nextView,
     });
+
+    trackAppDemoRelationshipList("Demo Watchlist Viewed", {
+      watchlist_scope: "custom",
+      list_view: nextView,
+      row_count: nextPeople.length,
+    });
+
     setPeople(nextPeople);
     visiblePeopleRef.current = nextPeople;
     setSavedRelationshipUsernames(
@@ -2340,6 +2362,12 @@ async function addPersonToList(person: Person, targetListId: string) {
   listMembershipsRef.current.set(redditUsername, nextMembership);
 
   setListMenuMembershipIds(new Set(nextMembership));
+
+  trackAppDemoRelationshipList("Demo Relationship List Updated", {
+    action: "added",
+    source: "custom_watchlist",
+  });
+
   setListActionLoadingId(null);
 }
 
@@ -2348,6 +2376,12 @@ function openPersonEvidence(person: Person) {
     normalizeRedditUsername(person.redditUsername),
   )}`;
   const url = person.latestEvidenceUrl || profileUrl;
+
+  trackAppDemoRelationshipList("Demo Evidence Opened", {
+    source: "custom_watchlist",
+    intent: person.opportunityIntent || "Unscored",
+    has_specific_evidence: Boolean(person.latestEvidenceUrl),
+  });
 
   window.open(url, "_blank", "noopener,noreferrer");
 }
@@ -2369,6 +2403,12 @@ async function addPersonToWatchlist(person: Person) {
     const next = new Set(current);
     next.add(normalizedUsername);
     return next;
+  });
+
+  trackAppDemoRelationshipList("Demo Watchlist Updated", {
+    action: "added",
+    method: "person_action",
+    source: "custom_watchlist",
   });
 
   setWorkspaceLoadError("");
@@ -2398,6 +2438,13 @@ function openPersonDetails(
     .toLowerCase();
 
   if (!redditUsername) return;
+
+  trackAppDemoRelationshipList("Demo Watchlist Person Viewed", {
+    source: "custom_watchlist",
+    stage: person.stage,
+    focus: focus || "detail",
+    intent: person.opportunityIntent || "Unscored",
+  });
 
   const detailParams = new URLSearchParams();
   detailParams.set("demo", "1");
@@ -2496,6 +2543,14 @@ function openPersonDetails(
     }
 
     updatePerson(person.id, { stage: nextStage });
+
+    trackAppDemoRelationshipList("Demo Relationship Stage Changed", {
+      from_stage: person.stage,
+      to_stage: nextStage,
+      method: "pipeline",
+      source: "custom_watchlist",
+    });
+
     setDraggingPipelinePersonId(null);
     setDragOverPipelineStage(null);
     setPipelineMoveError("");
@@ -2983,6 +3038,11 @@ function openPersonDetails(
   }
 
   function openRelationshipPicker() {
+    trackAppDemoRelationshipList("Demo Relationship Create Opened", {
+      source: "custom_watchlist",
+      list_view: listMeta?.view || "watchlist",
+    });
+
     setSelectedRelationshipCandidate(null);
     setRelationshipCandidateQuery("");
     setRelationshipCandidateSource("all");
@@ -3049,6 +3109,12 @@ function openPersonDetails(
     const membership = new Set<string>(listId ? [listId] : []);
     listMembershipsRef.current.set(redditUsername, membership);
 
+    trackAppDemoRelationshipList("Demo Relationship Added", {
+      method: "picker",
+      source: candidate.origin,
+      list_view: listMeta?.view || "watchlist",
+    });
+
     setShowNewPersonModal(false);
     setSelectedRelationshipCandidate(null);
     setRelationshipCandidateQuery("");
@@ -3085,6 +3151,14 @@ function openPersonDetails(
         visibleColumnOrder.map((column) => getExportValue(person, column)),
       ),
     ]);
+
+    trackAppDemoRelationshipList("Demo Watchlist Exported", {
+      format: "csv",
+      scope: "current_view",
+      row_count: rows.length,
+      list_view: listMeta?.view || "watchlist",
+    });
+
     setOpenMenu(null);
   }
 
@@ -3237,6 +3311,13 @@ function openPersonDetails(
       });
 
       await persistImportedPeople(importedPeople);
+
+      trackAppDemoRelationshipList("Demo Watchlist Imported", {
+        format: "csv",
+        row_count: importedPeople.length,
+        list_view: listMeta?.view || "watchlist",
+      });
+
       window.alert(
         `${importedPeople.length} relationship${importedPeople.length === 1 ? "" : "s"} imported successfully.`,
       );
@@ -3467,9 +3548,19 @@ function openPersonDetails(
               autoFocus
               value={person.stage}
               onChange={(event) => {
+                const nextStage = event.target.value as Stage;
+
                 updatePerson(person.id, {
-                  stage: event.target.value as Stage,
+                  stage: nextStage,
                 });
+
+                trackAppDemoRelationshipList("Demo Relationship Stage Changed", {
+                  from_stage: person.stage,
+                  to_stage: nextStage,
+                  method: "inline_edit",
+                  source: "custom_watchlist",
+                });
+
                 setEditingCell(null);
               }}
               onBlur={() => setEditingCell(null)}

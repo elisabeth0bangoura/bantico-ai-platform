@@ -20,6 +20,9 @@ import {
 } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebaseClient";
+import { usePathname } from "next/navigation";
+
+import { trackMixpanel } from "@/components/analytics/MixpanelAnalytics";
 
 type StageOption = {
   id: string;
@@ -214,6 +217,9 @@ export default function AddLeadModal({
   onClose,
   onSave,
 }: AddLeadModalProps) {
+  const pathname = usePathname() || "";
+  const isDemoWorkspace = pathname.startsWith("/demo-workspace");
+
   const [urlSearch, setUrlSearch] = useState("");
   const [authenticatedUserId, setAuthenticatedUserId] = useState(
     () => auth.currentUser?.uid || "",
@@ -703,6 +709,22 @@ export default function AddLeadModal({
                               key={relationship.id}
                               type="button"
                               onClick={() => {
+                                if (isDemoWorkspace) {
+                                  trackMixpanel("Demo Pipeline Relationship Selected", {
+                                    surface: "demo",
+                                    demo: true,
+                                    demo_location: "app",
+                                    demo_page: "pipeline",
+                                    has_relationship: Boolean(
+                                      relationship.relationshipId,
+                                    ),
+                                    has_conversation: Boolean(
+                                      relationship.conversationId,
+                                    ),
+                                    source: relationship.source || "Reddit",
+                                  });
+                                }
+
                                 setSelectedRelationshipId(relationship.id);
                                 setRelationshipMenuOpen(false);
                                 setRelationshipQuery("");

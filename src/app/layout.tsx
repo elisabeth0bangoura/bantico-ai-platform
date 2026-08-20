@@ -195,6 +195,10 @@ export default function RootLayout({
         <MixpanelAnalytics />
 
         {children}
+        <Script
+          src="https://app.enzuzo.com/scripts/cookiebar/cbab0172-9c76-11f1-b813-cfceab32f43d"
+          strategy="beforeInteractive"
+        />
       </body>
     </html>
   );

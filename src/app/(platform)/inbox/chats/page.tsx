@@ -1875,17 +1875,14 @@ function ChatMessagesView({
 
       identifyMixpanelUser(currentUser.uid);
       trackMixpanel("Reply Sent", {
-        userId: currentUser.uid,
         source: "reddit_chats",
         platform: "reddit",
-        conversationId:
-          sendResult.conversationId ||
-          conversation.zernioConversationId ||
-          conversation.id,
-        firestoreConversationId: conversation.firestoreId,
-        redditUsername: conversation.username,
-        messageId: sendResult.messageId || "",
         messageLength: cleanedReply.length,
+        previousMessageCount: messages.length,
+        wasFollowUp: Boolean(
+          messages.at(-1) &&
+            !isOutgoingMessage(messages.at(-1)?.direction),
+        ),
       });
 
       setReplyText("");
@@ -1907,6 +1904,19 @@ function ChatMessagesView({
   const copyMessage = async (message: RedditMessageItem) => {
     if (message.message) {
       await navigator.clipboard.writeText(message.message);
+
+      const currentUser = auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Reddit Message Copied", {
+          source: "reddit_chats",
+          platform: "reddit",
+          direction: isOutgoingMessage(message.direction)
+            ? "outgoing"
+            : "incoming",
+        });
+      }
     }
   };
 
@@ -2510,6 +2520,7 @@ export default function ChatsRecordPage() {
 
   const autoSyncedUidRef = useRef<string | null>(null);
   const persistedRelationshipEmailRef = useRef("");
+  const chatsViewedRef = useRef(false);
 
   const runChatSync = useCallback(async (force = false) => {
     const user = auth.currentUser;
@@ -2547,6 +2558,15 @@ export default function ChatsRecordPage() {
       setSyncSummary(
         `${syncedConversations} conversations and ${syncedMessages} messages synced`,
       );
+
+      identifyMixpanelUser(user.uid);
+      trackMixpanel("Reddit Chats Synced", {
+        source: "reddit_chats",
+        platform: "reddit",
+        syncMethod: force ? "manual" : "automatic",
+        conversationCount: syncedConversations,
+        messageCount: syncedMessages,
+      });
     } catch (error) {
       SYNCED_USERS_THIS_PAGE_LOAD.delete(syncKey);
       setLoadError(
@@ -2639,6 +2659,17 @@ export default function ChatsRecordPage() {
         setConversations(nextConversations);
         setLoadingChats(false);
         setLoadError("");
+
+        if (!chatsViewedRef.current) {
+          chatsViewedRef.current = true;
+
+          identifyMixpanelUser(currentUserId);
+          trackMixpanel("Reddit Chats Viewed", {
+            source: "reddit_chats",
+            platform: "reddit",
+            conversationCount: nextConversations.length,
+          });
+        }
       },
       (error) => {
         setLoadingChats(false);
@@ -2675,6 +2706,28 @@ export default function ChatsRecordPage() {
     [conversations, selectedConversationId],
   );
 
+  const openConversation = useCallback(
+    (conversation: ConversationItem) => {
+      if (conversation.id === selectedConversationId) {
+        return;
+      }
+
+      const currentUser = auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Conversation Opened", {
+          source: "reddit_chats",
+          platform: "reddit",
+          messageCount: conversation.messageCount,
+        });
+      }
+
+      setSelectedConversationId(conversation.id);
+    },
+    [selectedConversationId],
+  );
+
   useEffect(() => {
     if (
       !currentUserId ||
@@ -2694,8 +2747,6 @@ export default function ChatsRecordPage() {
       selectedConversation.firestoreId,
       "messages",
     );
-    let hasTrackedConversationOpen = false;
-
     return onSnapshot(
       messagesReference,
       (snapshot) => {
@@ -2703,22 +2754,6 @@ export default function ChatsRecordPage() {
           .map(mapMessageDocument)
           .filter((message) => message.message)
           .sort((first, second) => first.createdAt - second.createdAt);
-
-        if (!hasTrackedConversationOpen) {
-          hasTrackedConversationOpen = true;
-
-          identifyMixpanelUser(currentUserId);
-          trackMixpanel("Conversation Opened", {
-            userId: currentUserId,
-            source: "reddit_chats",
-            platform: "reddit",
-            conversationId: selectedConversation.firestoreId,
-            zernioConversationId:
-              selectedConversation.zernioConversationId || "",
-            redditUsername: selectedConversation.username,
-            messageCount: messages.length,
-          });
-        }
 
         setSelectedMessages(messages);
         setLoadingMessages(false);
@@ -2943,13 +2978,21 @@ export default function ChatsRecordPage() {
       if (result.created) {
         identifyMixpanelUser(currentUserId);
         trackMixpanel("Relationship Created", {
-          userId: currentUserId,
-          relationshipId: result.relationshipDocumentId,
-          redditUsername: selectedConversation.username,
           source: "reddit_chats",
           platform: "reddit",
-          conversationId: selectedConversation.firestoreId,
+          creationMethod: "reddit_chat",
           hasEmail: Boolean(leadDetails.email),
+          capturedValueCount: [
+            leadDetails.fullName,
+            leadDetails.email,
+            leadDetails.company,
+            leadDetails.website,
+            leadDetails.role,
+            leadDetails.location,
+            leadDetails.need,
+            leadDetails.source,
+          ].filter(Boolean).length,
+          stage: leadDetails.stage,
         });
       }
     } catch (error) {
@@ -3004,6 +3047,17 @@ export default function ChatsRecordPage() {
 
     if (transcript) {
       await navigator.clipboard.writeText(transcript);
+
+      const currentUser = auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(currentUser.uid);
+        trackMixpanel("Reddit Chat Copied", {
+          source: "reddit_chats",
+          platform: "reddit",
+          messageCount: selectedMessages.length,
+        });
+      }
     }
   };
 
@@ -3382,7 +3436,22 @@ export default function ChatsRecordPage() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => {
+                      if (activeTab !== tab.id) {
+                        const currentUser = auth.currentUser;
+
+                        if (currentUser) {
+                          identifyMixpanelUser(currentUser.uid);
+                          trackMixpanel("Reddit Chats Tab Viewed", {
+                            source: "reddit_chats",
+                            platform: "reddit",
+                            tab: tab.id,
+                          });
+                        }
+                      }
+
+                      setActiveTab(tab.id);
+                    }}
                     className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
                       active
                         ? "text-[#2f3135]"
@@ -3438,7 +3507,7 @@ export default function ChatsRecordPage() {
                       key={conversation.id}
                       conversation={conversation}
                       selected={selectedConversation?.id === conversation.id}
-                      onSelect={() => setSelectedConversationId(conversation.id)}
+                      onSelect={() => openConversation(conversation)}
                     />
                   ))
                 )}

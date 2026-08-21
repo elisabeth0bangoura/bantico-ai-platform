@@ -20,6 +20,10 @@ import {
 } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type StageOption = {
   id: string;
@@ -122,6 +126,29 @@ function normalizeStageId(value: unknown) {
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_+|_+$/g, "") || "new"
   );
+}
+
+function getMixpanelStageCategory(
+  value: unknown,
+) {
+  const normalized =
+    clean(value).toLowerCase();
+
+  if (
+    normalized === "new" ||
+    normalized === "contacted" ||
+    normalized === "replied" ||
+    normalized === "interested" ||
+    normalized === "qualified" ||
+    normalized === "customer" ||
+    normalized === "unqualified"
+  ) {
+    return normalized;
+  }
+
+  return normalized
+    ? "custom"
+    : "unknown";
 }
 
 function getInitials(value: string) {
@@ -243,6 +270,7 @@ export default function AddLeadModal({
   const opportunityInputRef = useRef<HTMLInputElement>(null);
   const relationshipMenuRef = useRef<HTMLDivElement>(null);
   const stageMenuRef = useRef<HTMLDivElement>(null);
+  const modalViewedRef = useRef(false);
 
   const selectedRelationship = useMemo(
     () =>
@@ -296,7 +324,51 @@ export default function AddLeadModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      modalViewedRef.current =
+        false;
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (
+      currentUser &&
+      !modalViewedRef.current
+    ) {
+      modalViewedRef.current =
+        true;
+
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Pipeline Add Lead Viewed",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            organisationId &&
+            workspaceId &&
+            pipelineId
+              ? "workspace"
+              : "standard",
+          relationshipCount:
+            relationships.length,
+          stageCount:
+            stages.length,
+          defaultStageCategory:
+            getMixpanelStageCategory(
+              clean(defaultStage) ||
+                stages[0]?.defaultStage ||
+                stages[0]?.label ||
+                "New",
+            ),
+        },
+      );
+    }
 
     setSelectedRelationshipId("");
     setOpportunityName("");
@@ -323,7 +395,15 @@ export default function AddLeadModal({
       window.clearTimeout(focusTimer);
       document.body.style.overflow = previousOverflow;
     };
-  }, [defaultStage, open, stages]);
+  }, [
+    defaultStage,
+    open,
+    organisationId,
+    pipelineId,
+    relationships.length,
+    stages,
+    workspaceId,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -552,12 +632,74 @@ export default function AddLeadModal({
             counterError,
           );
         }
+
+        identifyMixpanelUser(
+          resolvedUserId,
+        );
+
+        trackMixpanel(
+          "Pipeline Lead Added",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              "workspace",
+            leadSource:
+              "Reddit",
+            stageCategory:
+              getMixpanelStageCategory(
+                finalStage,
+              ),
+            hasRelationship:
+              Boolean(
+                clean(
+                  selectedRelationship.relationshipId,
+                ),
+              ),
+            hasConversation:
+              Boolean(
+                clean(
+                  selectedRelationship.conversationId,
+                ),
+              ),
+            method:
+              "manual",
+          },
+        );
       } else {
+        // The parent Pipeline page owns the canonical
+        // "Pipeline Lead Added" event after onSave succeeds.
         await onSave(finalStage, opportunityData);
       }
 
       onClose();
     } catch (saveError) {
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Pipeline Lead Creation Failed",
+          {
+            source:
+              "pipeline",
+            errorName:
+              saveError instanceof Error
+                ? saveError.name ||
+                  "Error"
+                : "Error",
+            stageCategory:
+              getMixpanelStageCategory(
+                finalStage,
+              ),
+          },
+        );
+      }
+
       setError(
         saveError instanceof Error
           ? saveError.message
@@ -686,6 +828,42 @@ export default function AddLeadModal({
                               key={relationship.id}
                               type="button"
                               onClick={() => {
+                                const currentUser =
+                                  auth.currentUser;
+
+                                if (
+                                  currentUser &&
+                                  relationship.id !==
+                                    selectedRelationshipId
+                                ) {
+                                  identifyMixpanelUser(
+                                    currentUser.uid,
+                                  );
+
+                                  trackMixpanel(
+                                    "Pipeline Relationship Selected",
+                                    {
+                                      source:
+                                        "pipeline",
+                                      relationshipSource:
+                                        relationship.source ||
+                                        "Reddit",
+                                      hasRelationship:
+                                        Boolean(
+                                          clean(
+                                            relationship.relationshipId,
+                                          ),
+                                        ),
+                                      hasConversation:
+                                        Boolean(
+                                          clean(
+                                            relationship.conversationId,
+                                          ),
+                                        ),
+                                    },
+                                  );
+                                }
+
                                 setSelectedRelationshipId(relationship.id);
                                 setRelationshipMenuOpen(false);
                                 setRelationshipQuery("");
@@ -775,7 +953,44 @@ export default function AddLeadModal({
                           key={option.id}
                           type="button"
                           onClick={() => {
-                            setStage(option.defaultStage || option.label);
+                            const nextStage =
+                              option.defaultStage ||
+                              option.label;
+
+                            if (
+                              nextStage !==
+                              stage
+                            ) {
+                              const currentUser =
+                                auth.currentUser;
+
+                              if (currentUser) {
+                                identifyMixpanelUser(
+                                  currentUser.uid,
+                                );
+
+                                trackMixpanel(
+                                  "Pipeline Lead Stage Selected",
+                                  {
+                                    source:
+                                      "pipeline",
+                                    fromStageCategory:
+                                      getMixpanelStageCategory(
+                                        stage,
+                                      ),
+                                    toStageCategory:
+                                      getMixpanelStageCategory(
+                                        nextStage,
+                                      ),
+                                  },
+                                );
+                              }
+
+                              setStage(
+                                nextStage,
+                              );
+                            }
+
                             setStageMenuOpen(false);
                           }}
                           className="flex h-9 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] text-[#303030] hover:bg-[#f5f5f5]"

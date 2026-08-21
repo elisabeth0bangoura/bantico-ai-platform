@@ -2641,6 +2641,8 @@ export default function PersonDetailPage() {
   const replyTypingRunRef = useRef(0);
   const suggestedTaskRowRef = useRef<HTMLDivElement | null>(null);
   const taskExplanationCloseTimerRef = useRef<number | null>(null);
+  const watchlistDetailViewedRef = useRef("");
+  const watchlistTabViewedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -3115,6 +3117,118 @@ export default function PersonDetailPage() {
     };
   }, [personId, userId, workspaceContext]);
 
+  useEffect(() => {
+    if (
+      loading ||
+      !userId ||
+      !relationshipDocumentId ||
+      !relationship.id ||
+      watchlistDetailViewedRef.current ===
+        relationshipDocumentId
+    ) {
+      return;
+    }
+
+    watchlistDetailViewedRef.current =
+      relationshipDocumentId;
+
+    identifyMixpanelUser(
+      userId,
+    );
+
+    trackMixpanel(
+      "Watchlist Detail Viewed",
+      {
+        source:
+          "watchlist_detail",
+        platform:
+          "reddit",
+        stage:
+          relationship.stage,
+        intent:
+          relationship.intent,
+        matchScore:
+          relationship.matchScore,
+        isRelationship,
+        newActivityCount:
+          relationship.newActivityCount,
+        postsSinceAdded:
+          relationship.postsSinceAdded,
+        commentsSinceAdded:
+          relationship.commentsSinceAdded,
+        relevantMatchCount:
+          relationship.relevantMatchCount,
+        taskCount:
+          tasks.length,
+        noteCount:
+          notes.length,
+      },
+    );
+  }, [
+    isRelationship,
+    loading,
+    notes.length,
+    relationship.commentsSinceAdded,
+    relationship.id,
+    relationship.intent,
+    relationship.matchScore,
+    relationship.newActivityCount,
+    relationship.postsSinceAdded,
+    relationship.relevantMatchCount,
+    relationship.stage,
+    relationshipDocumentId,
+    tasks.length,
+    userId,
+  ]);
+
+  useEffect(() => {
+    if (
+      loading ||
+      !userId ||
+      !relationshipDocumentId ||
+      !relationship.id
+    ) {
+      return;
+    }
+
+    const viewKey =
+      `${relationshipDocumentId}:${activeTab}`;
+
+    if (
+      watchlistTabViewedKeysRef.current.has(
+        viewKey,
+      )
+    ) {
+      return;
+    }
+
+    watchlistTabViewedKeysRef.current.add(
+      viewKey,
+    );
+
+    identifyMixpanelUser(
+      userId,
+    );
+
+    trackMixpanel(
+      "Watchlist Detail Tab Viewed",
+      {
+        source:
+          "watchlist_detail",
+        platform:
+          "reddit",
+        tab:
+          activeTab,
+      },
+    );
+  }, [
+    activeTab,
+    loading,
+    relationship.id,
+    relationshipDocumentId,
+    userId,
+  ]);
+
   const selectedLists = useMemo(
     () => allLists.filter((list) => selectedListIds.includes(list.id)),
     [allLists, selectedListIds],
@@ -3325,7 +3439,10 @@ export default function PersonDetailPage() {
     setReplyPosting(false);
     setReplyPostError(null);
     setPostedCommentId("");
-    void generateOpportunityReply(false);
+    void generateOpportunityReply(
+      false,
+      "automatic",
+    );
   }, [
     loading,
     opportunityResultId,
@@ -3491,6 +3608,31 @@ export default function PersonDetailPage() {
         ),
       );
       setAnalysisError(null);
+
+      if (userId) {
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Analysis Refreshed",
+          {
+            source:
+              "watchlist_detail",
+            platform:
+              "reddit",
+            cached:
+              response.cached,
+            intent:
+              normalizeOpportunityIntent(
+                response.analysis.intent,
+              ),
+            matchScore:
+              response.analysis.matchScore,
+          },
+        );
+      }
+
       showAnalysisNotice(
         "Opportunity analysis updated.",
       );
@@ -3522,6 +3664,35 @@ export default function PersonDetailPage() {
         relationshipDocumentId,
         workspaceContext,
       );
+
+      if (userId) {
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Watchlist Refreshed",
+          {
+            source:
+              "watchlist_detail",
+            platform:
+              "reddit",
+            fetchedPosts:
+              result.fetchedPosts,
+            newPosts:
+              result.newPosts,
+            postsSinceAdded:
+              result.postsSinceAdded,
+            commentsSinceAdded:
+              result.commentsSinceAdded,
+            relevantMatchCount:
+              result.relevantMatchCount,
+            unseenActivityCount:
+              result.unseenActivityCount,
+          },
+        );
+      }
+
       showAnalysisNotice(
         result.fetchedPosts > 0
           ? `Watchlist refreshed. Found ${result.fetchedPosts} Reddit ${result.fetchedPosts === 1 ? "post" : "posts"}.`
@@ -3628,7 +3799,14 @@ export default function PersonDetailPage() {
     setReplyError("Reply generation was cancelled.");
   }
 
-  async function generateOpportunityReply(forceRefresh: boolean) {
+  async function generateOpportunityReply(
+    forceRefresh: boolean,
+    trigger:
+      | "automatic"
+      | "retry"
+      | "composer" =
+      "composer",
+  ) {
     if (
       !resolvedTrackedSearchId ||
       !opportunityResultId ||
@@ -3697,6 +3875,35 @@ export default function PersonDetailPage() {
       if (abortController.signal.aborted) return;
 
       setReplyDraftId(response.draftId);
+
+      if (
+        trigger !==
+        "automatic" &&
+        userId
+      ) {
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Opportunity Reply Regenerated",
+          {
+            source:
+              "watchlist_detail",
+            platform:
+              "reddit",
+            regenerationLocation:
+              trigger,
+            cached:
+              response.cached,
+            intent:
+              relationship.intent,
+            matchScore:
+              relationship.matchScore,
+          },
+        );
+      }
+
       typeReplyIntoComposer(response.result.reply);
     } catch (error) {
       if (
@@ -3732,6 +3939,28 @@ export default function PersonDetailPage() {
     try {
       await navigator.clipboard.writeText(reply);
       setReplyCopied(true);
+
+      if (userId) {
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Reply Copied",
+          {
+            source:
+              "watchlist_detail",
+            platform:
+              "reddit",
+            messageLength:
+              reply.length,
+            generatedDraft:
+              Boolean(
+                replyDraftId,
+              ),
+          },
+        );
+      }
 
       if (replyCopiedTimerRef.current !== null) {
         window.clearTimeout(replyCopiedTimerRef.current);
@@ -3785,23 +4014,31 @@ export default function PersonDetailPage() {
       const postedAt = Date.now();
 
       if (userId) {
-        identifyMixpanelUser(userId);
-        trackMixpanel("Comment Sent", {
+        identifyMixpanelUser(
           userId,
-          source: "watchlist_detail",
-          platform: "reddit",
-          watchlistId: relationshipDocumentId,
-          relationshipId:
-            relationship.relationshipId || relationshipDocumentId,
-          redditUsername: relationship.redditUsername,
-          trackedSearchId: resolvedTrackedSearchId,
-          opportunityId: opportunityResultId,
-          postingId: response.postingId,
-          commentId:
-            response.commentId ||
-            response.response.commentId ||
-            "",
-        });
+        );
+
+        trackMixpanel(
+          "Comment Sent",
+          {
+            source:
+              "watchlist_detail",
+            platform:
+              "reddit",
+            messageLength:
+              message.length,
+            generatedDraft:
+              Boolean(
+                replyDraftId,
+              ),
+            cached:
+              response.cached,
+            previousStage:
+              relationship.stage,
+            resultingStage:
+              "Contacted",
+          },
+        );
       }
 
       setReplyPosted(true);
@@ -3866,6 +4103,31 @@ export default function PersonDetailPage() {
 
     if (!redditUrl) return;
 
+    if (userId) {
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Evidence Opened",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          evidenceType:
+            relationship.latestActivityType ||
+            "reddit_activity",
+          intent:
+            relationship.intent,
+          matchScore:
+            relationship.matchScore,
+          hasRelationship:
+            isRelationship,
+        },
+      );
+    }
+
     window.open(
       redditUrl,
       "_blank",
@@ -3913,6 +4175,10 @@ export default function PersonDetailPage() {
     >,
     value: string,
   ) {
+    const previousValue =
+      readString(
+        relationship[field],
+      );
     const relationshipRef = await ensureRelationshipDocument();
     if (!relationshipRef) return;
 
@@ -3927,6 +4193,30 @@ export default function PersonDetailPage() {
     );
 
     setRelationship((current) => ({ ...current, [field]: value }));
+
+    if (
+      userId &&
+      previousValue !== value
+    ) {
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Relationship Field Updated",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          field,
+          action:
+            value
+              ? "updated"
+              : "cleared",
+        },
+      );
+    }
   }
 
   async function saveStage(stage: Stage) {
@@ -3941,18 +4231,25 @@ export default function PersonDetailPage() {
     );
 
     if (userId && stage !== previousStage) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Relationship Stage Changed", {
+      identifyMixpanelUser(
         userId,
-        source: "watchlist_detail",
-        platform: "reddit",
-        watchlistId: relationshipDocumentId,
-        relationshipId:
-          relationship.relationshipId || relationshipDocumentId,
-        redditUsername: relationship.redditUsername,
-        previousStage,
-        stage,
-      });
+      );
+
+      trackMixpanel(
+        "Relationship Stage Changed",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          fromStage:
+            previousStage,
+          toStage:
+            stage,
+          method:
+            "watchlist_detail",
+        },
+      );
     }
 
     setRelationship((current) => ({ ...current, stage }));
@@ -4009,19 +4306,26 @@ export default function PersonDetailPage() {
 
     await batch.commit();
 
-    if (userId && !wasSelected) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Relationship Added To List", {
+    if (userId) {
+      identifyMixpanelUser(
         userId,
-        source: "watchlist_detail",
-        platform: "reddit",
-        watchlistId: relationshipDocumentId,
-        relationshipId:
-          relationship.relationshipId || relationshipDocumentId,
-        redditUsername: relationship.redditUsername,
-        listId: list.id,
-        listName: list.name,
-      });
+      );
+
+      trackMixpanel(
+        "Relationship List Updated",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          action:
+            wasSelected
+              ? "removed"
+              : "added",
+          listCount:
+            nextListIds.length,
+        },
+      );
     }
 
     setSelectedListIds(nextListIds);
@@ -4049,18 +4353,35 @@ export default function PersonDetailPage() {
     });
 
     if (userId) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Task Created", {
+      identifyMixpanelUser(
         userId,
-        source: "suggested_next_step",
-        platform: "reddit",
-        taskId: taskRef.id,
-        taskTitle: title,
-        watchlistId: relationshipDocumentId,
-        relationshipId:
-          relationship.relationshipId || relationshipDocumentId,
-        redditUsername: relationship.redditUsername,
-      });
+      );
+
+      trackMixpanel(
+        "Task Suggestion Accepted",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          hasRelatedRecord:
+            true,
+        },
+      );
+
+      trackMixpanel(
+        "Task Created",
+        {
+          source:
+            "watchlist_detail",
+          creationMethod:
+            "suggestion",
+          platform:
+            "reddit",
+          hasRelatedRecord:
+            true,
+        },
+      );
     }
 
     setTasks((current) => [
@@ -4091,18 +4412,23 @@ export default function PersonDetailPage() {
     });
 
     if (userId) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Task Created", {
+      identifyMixpanelUser(
         userId,
-        source: "manual",
-        platform: "reddit",
-        taskId: taskRef.id,
-        taskTitle: title,
-        watchlistId: relationshipDocumentId,
-        relationshipId:
-          relationship.relationshipId || relationshipDocumentId,
-        redditUsername: relationship.redditUsername,
-      });
+      );
+
+      trackMixpanel(
+        "Task Created",
+        {
+          source:
+            "watchlist_detail",
+          creationMethod:
+            "manual",
+          platform:
+            "reddit",
+          hasRelatedRecord:
+            true,
+        },
+      );
     }
 
     setTasks((current) => [
@@ -4136,19 +4462,24 @@ export default function PersonDetailPage() {
       updatedAt: serverTimestamp(),
     });
 
-    if (userId && completed) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Task Completed", {
+    if (userId) {
+      identifyMixpanelUser(
         userId,
-        source: "watchlist_detail",
-        platform: "reddit",
-        taskId: task.id,
-        taskTitle: task.title,
-        watchlistId: relationshipDocumentId,
-        relationshipId:
-          relationship.relationshipId || relationshipDocumentId,
-        redditUsername: relationship.redditUsername,
-      });
+      );
+
+      trackMixpanel(
+        "Task Updated",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+          action:
+            completed
+              ? "completed"
+              : "reopened",
+        },
+      );
     }
 
     setTasks((current) =>
@@ -4175,6 +4506,23 @@ export default function PersonDetailPage() {
       { id: noteRef.id, body, createdAtMs: Date.now() },
       ...current,
     ]);
+
+    if (userId) {
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Note Created",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+        },
+      );
+    }
+
     setNoteDraft("");
   }
 
@@ -4194,6 +4542,22 @@ export default function PersonDetailPage() {
     );
 
     setNotes((current) => current.filter((note) => note.id !== noteId));
+
+    if (userId) {
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Note Deleted",
+        {
+          source:
+            "watchlist_detail",
+          platform:
+            "reddit",
+        },
+      );
+    }
   }
 
   if (loading) {
@@ -4835,7 +5199,25 @@ export default function PersonDetailPage() {
             <button
               type="button"
               onClick={async () => {
-                await navigator.clipboard.writeText(window.location.href);
+                await navigator.clipboard.writeText(
+                  window.location.href,
+                );
+
+                if (userId) {
+                  identifyMixpanelUser(
+                    userId,
+                  );
+
+                  trackMixpanel(
+                    "Watchlist Link Copied",
+                    {
+                      source:
+                        "watchlist_detail",
+                      platform:
+                        "reddit",
+                    },
+                  );
+                }
               }}
               aria-label="Copy page link"
               className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.035]"
@@ -4979,7 +5361,12 @@ export default function PersonDetailPage() {
                   {replyError && !replyPosting && !replyPosted ? (
                     <button
                       type="button"
-                      onClick={() => void generateOpportunityReply(true)}
+                      onClick={() =>
+                        void generateOpportunityReply(
+                          true,
+                          "retry",
+                        )
+                      }
                       disabled={!replySourceTitle}
                       className="shrink-0 rounded-[6px] px-2 py-1 font-medium text-[#6f60df] hover:bg-[#f2f0ff] disabled:opacity-40"
                     >
@@ -5018,7 +5405,12 @@ export default function PersonDetailPage() {
 
                   <button
                     type="button"
-                    onClick={() => void generateOpportunityReply(true)}
+                    onClick={() =>
+                      void generateOpportunityReply(
+                        true,
+                        "composer",
+                      )
+                    }
                     disabled={
                       replyLoading ||
                       replyTyping ||

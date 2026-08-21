@@ -1604,6 +1604,7 @@ function OpportunityFeedPageContent() {
   const footerTrackRef = useRef<HTMLDivElement | null>(null);
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const opportunityFeedViewKeyRef = useRef("");
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
@@ -1922,6 +1923,66 @@ function OpportunityFeedPageContent() {
     () => groupResultsByPerson(storedResults),
     [storedResults],
   );
+
+  useEffect(() => {
+    if (
+      isLoading ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      return;
+    }
+
+    const viewKey =
+      selectedSearchId ||
+      "all";
+
+    if (
+      opportunityFeedViewKeyRef.current ===
+      viewKey
+    ) {
+      return;
+    }
+
+    opportunityFeedViewKeyRef.current =
+      viewKey;
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Opportunity Feed Viewed",
+      {
+        source:
+          "opportunity_feed",
+        platform:
+          "reddit",
+        scope:
+          selectedSearchId
+            ? "tracked_search"
+            : "all",
+        opportunityCount:
+          opportunities.length,
+        trackedSearchCount:
+          selectedSearchId
+            ? 1
+            : trackedSearches.length,
+      },
+    );
+  }, [
+    isLoading,
+    opportunities.length,
+    selectedSearchId,
+    trackedSearches.length,
+    workspaceContext,
+  ]);
 
   const rows = useMemo(() => {
     const normalizedSearch = searchText.trim().toLowerCase();
@@ -2277,6 +2338,35 @@ function OpportunityFeedPageContent() {
   }
 
   function openOpportunityPerson(opportunity: Opportunity) {
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Opportunity Viewed",
+        {
+          source:
+            "opportunity_feed",
+          platform:
+            "reddit",
+          intent:
+            opportunity.intent,
+          matchScore:
+            opportunity.matchScore,
+          evidenceCount:
+            opportunity.evidenceCount,
+          scope:
+            selectedSearchId
+              ? "tracked_search"
+              : "all",
+        },
+      );
+    }
+
     const params = new URLSearchParams();
 
     if (selectedSearchId) {
@@ -2301,7 +2391,36 @@ function OpportunityFeedPageContent() {
   }
 
   function openEvidence(opportunity: Opportunity) {
-    window.open(opportunity.latestEvidenceUrl, "_blank", "noopener,noreferrer");
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Evidence Opened",
+        {
+          source:
+            "opportunity_feed",
+          platform:
+            "reddit",
+          intent:
+            opportunity.intent,
+          matchScore:
+            opportunity.matchScore,
+          evidenceCount:
+            opportunity.evidenceCount,
+        },
+      );
+    }
+
+    window.open(
+      opportunity.latestEvidenceUrl,
+      "_blank",
+      "noopener,noreferrer",
+    );
   }
 
   function getOpportunityActionDetail(opportunity: Opportunity) {
@@ -2402,17 +2521,23 @@ function OpportunityFeedPageContent() {
           ? "Opportunity Marked Relevant"
           : "Opportunity Marked Irrelevant",
         {
-          userId: currentUser.uid,
-          source: "opportunity_feed",
-          platform: "reddit",
-          opportunityId: opportunity.id,
-          personKey: opportunity.personKey,
-          redditUsername: opportunity.redditUsername,
-          trackedSearchId,
-          trackedSearchName,
-          intent: opportunity.intent,
-          matchScore: opportunity.matchScore,
-          previousDecision: previousDecision || "",
+          source:
+            "opportunity_feed",
+          platform:
+            "reddit",
+          intent:
+            opportunity.intent,
+          matchScore:
+            opportunity.matchScore,
+          evidenceCount:
+            opportunity.evidenceCount,
+          previousDecision:
+            previousDecision ||
+            "none",
+          scope:
+            selectedSearchId
+              ? "tracked_search"
+              : "all",
         },
       );
 
@@ -2477,24 +2602,23 @@ function OpportunityFeedPageContent() {
 
       if (!existingRelationship.exists() && currentUser) {
         identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Relationship Added", {
-          userId: currentUser.uid,
-          source: "opportunity_feed",
-          platform: "reddit",
-          relationshipId: relationshipDocumentId,
-          redditUsername: opportunity.redditUsername,
-          trackedSearchId:
-            selectedTrackedSearch?.searchId ||
-            selectedTrackedSearch?.id ||
-            opportunity.searchIds[0] ||
-            "",
-          trackedSearchName:
-            selectedTrackedSearch?.name ||
-            opportunity.searchNames[0] ||
-            "",
-          intent: opportunity.intent,
-          matchScore: opportunity.matchScore,
-        });
+        trackMixpanel(
+          "Relationship Created",
+          {
+            source:
+              "opportunity_feed",
+            platform:
+              "reddit",
+            creationMethod:
+              "opportunity_feed",
+            intent:
+              opportunity.intent,
+            matchScore:
+              opportunity.matchScore,
+            evidenceCount:
+              opportunity.evidenceCount,
+          },
+        );
       }
 
       setAddedRelationshipIds((current) => {
@@ -2568,22 +2692,21 @@ function OpportunityFeedPageContent() {
 
       if (!existingWatchlistEntry.exists() && currentUser) {
         identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Watchlist User Added", {
-          userId: currentUser.uid,
-          source: "opportunity_feed",
-          platform: "reddit",
-          redditUsername: opportunity.redditUsername,
-          relationshipId: relationshipDocumentId,
-          trackedSearchId: selectedTrackedSearch?.searchId ||
-            selectedTrackedSearch?.id ||
-            opportunity.searchIds[0] ||
-            "",
-          trackedSearchName: selectedTrackedSearch?.name ||
-            opportunity.searchNames[0] ||
-            "",
-          intent: opportunity.intent,
-          matchScore: opportunity.matchScore,
-        });
+        trackMixpanel(
+          "Watchlist Added",
+          {
+            source:
+              "opportunity_feed",
+            platform:
+              "reddit",
+            intent:
+              opportunity.intent,
+            matchScore:
+              opportunity.matchScore,
+            evidenceCount:
+              opportunity.evidenceCount,
+          },
+        );
       }
 
       setAddedWatchlistIds((current) => {

@@ -1692,6 +1692,43 @@ function emitRedditProfileAction(
   );
 }
 
+function getMixpanelOpportunityProperties(post: RedditPost) {
+  const relevanceScore = Number(post.relevanceScore);
+
+  return {
+    source: "discover",
+    platform: "reddit",
+    evidenceType: post.contentType === "comment" ? "comment" : "post",
+    relevanceScore: Number.isFinite(relevanceScore)
+      ? relevanceScore
+      : undefined,
+  };
+}
+
+function trackRelationshipCreated(
+  currentUser: User,
+  post: RedditPost,
+  creationMethod: "all_relationships" | "existing_list" | "new_list",
+) {
+  identifyMixpanelUser(currentUser.uid);
+
+  trackMixpanel("Relationship Created", {
+    ...getMixpanelOpportunityProperties(post),
+    creationMethod,
+  });
+}
+
+function trackWatchlistAdded(
+  currentUser: User,
+  post: RedditPost,
+) {
+  identifyMixpanelUser(currentUser.uid);
+
+  trackMixpanel("Watchlist Added", {
+    ...getMixpanelOpportunityProperties(post),
+  });
+}
+
 function RedditProfileHoverCard({
   post,
   open,
@@ -1878,6 +1915,8 @@ function RedditProfileHoverCard({
       return;
     }
 
+    const isNewRelationship = !relationshipAdded;
+
     setIsSavingRelationship(true);
     setActionError(null);
 
@@ -1896,7 +1935,7 @@ function RedditProfileHoverCard({
         buildRelationshipProfileData(
           post,
           selectedListIds,
-          !relationshipAdded,
+          isNewRelationship,
         ),
         { merge: true },
       );
@@ -1905,6 +1944,15 @@ function RedditProfileHoverCard({
 
       setRelationshipAdded(true);
       setShowLists(false);
+
+      if (isNewRelationship) {
+        trackRelationshipCreated(
+          currentUser,
+          post,
+          "all_relationships",
+        );
+      }
+
       emitRedditProfileAction("add_relationship", post, "All relationships");
     } catch (error) {
       setActionError(
@@ -1945,6 +1993,7 @@ function RedditProfileHoverCard({
     const nextListIds = wasSelected
       ? selectedListIds.filter((listId) => listId !== list.id)
       : [...selectedListIds, list.id];
+    const isNewRelationship = !relationshipAdded;
 
     setSavingListId(list.id);
     setActionError(null);
@@ -1973,7 +2022,7 @@ function RedditProfileHoverCard({
         buildRelationshipProfileData(
           post,
           nextListIds,
-          !relationshipAdded,
+          isNewRelationship,
         ),
         { merge: true },
       );
@@ -2000,6 +2049,14 @@ function RedditProfileHoverCard({
 
       setSelectedListIds(nextListIds);
       setRelationshipAdded(true);
+
+      if (isNewRelationship) {
+        trackRelationshipCreated(
+          currentUser,
+          post,
+          "existing_list",
+        );
+      }
 
       emitRedditProfileAction(
         wasSelected ? "add_relationship" : "add_list",
@@ -2058,6 +2115,7 @@ function RedditProfileHoverCard({
       ),
     );
     const nextListIds = [...selectedListIds, newListRef.id];
+    const isNewRelationship = !relationshipAdded;
 
     setSavingListId(newListRef.id);
     setActionError(null);
@@ -2090,7 +2148,7 @@ function RedditProfileHoverCard({
         buildRelationshipProfileData(
           post,
           nextListIds,
-          !relationshipAdded,
+          isNewRelationship,
         ),
         { merge: true },
       );
@@ -2117,6 +2175,14 @@ function RedditProfileHoverCard({
       setRelationshipAdded(true);
       setNewListName("");
       setShowNewListInput(false);
+
+      if (isNewRelationship) {
+        trackRelationshipCreated(
+          currentUser,
+          post,
+          "new_list",
+        );
+      }
 
       emitRedditProfileAction("add_list", post, cleanedName);
     } catch (error) {
@@ -2191,6 +2257,7 @@ function RedditProfileHoverCard({
       setWatching(nextWatching);
 
       if (nextWatching) {
+        trackWatchlistAdded(currentUser, post);
         emitRedditProfileAction("add_watchlist", post);
       }
     } catch (error) {
@@ -3786,6 +3853,24 @@ export default function DiscoverPage() {
     });
   }
 
+  useEffect(() => {
+    function handleSidebarNewSearch() {
+      createNewSearch();
+    }
+
+    window.addEventListener(
+      "bantico:discover-new-search",
+      handleSidebarNewSearch,
+    );
+
+    return () => {
+      window.removeEventListener(
+        "bantico:discover-new-search",
+        handleSidebarNewSearch,
+      );
+    };
+  }, []);
+
   function selectSuggestedSearch(suggestion: string) {
     setQuery(suggestion);
 
@@ -3921,12 +4006,8 @@ export default function DiscoverPage() {
       if (nextTrackedState && !existingSnapshot.exists()) {
         identifyMixpanelUser(currentUser.uid);
         trackMixpanel("Tracked Search Created", {
-          userId: currentUser.uid,
           source: "discover",
           platform: "reddit",
-          trackedSearchId: currentSearchId,
-          query: currentSearchQuery,
-          name: savedName,
           resultCount: posts.length,
           peopleCount: people.length,
           resultView: currentResultView,
@@ -4069,15 +4150,12 @@ export default function DiscoverPage() {
 
       identifyMixpanelUser(currentUser.uid);
       trackMixpanel("Opportunity Search Performed", {
-        userId: currentUser.uid,
         source: "discover",
         platform: "reddit",
-        searchId: result.searchId,
-        query: result.query || cleanedQuery,
         resultCount: immediatePosts.length,
         resultView: inferDiscoverResultView(result.query || cleanedQuery),
         sort: result.sort || "new",
-        subreddit: result.subreddit || "",
+        hasSubredditFilter: Boolean(result.subreddit),
       });
 
       const trackedSearchRef = doc(

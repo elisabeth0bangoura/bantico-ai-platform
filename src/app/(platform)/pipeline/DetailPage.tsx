@@ -868,22 +868,57 @@ function trackPipelineClientError(
   const normalizedError = error instanceof Error ? error : null;
   const userId = cleanText(properties.userId);
 
-  if (userId) identifyMixpanelUser(userId);
+  if (userId) {
+    identifyMixpanelUser(userId);
+  }
 
   trackMixpanel("Client Error", {
     source: "pipeline",
     page: "pipeline_detail",
     context,
-    errorName: normalizedError?.name || "Error",
-    errorMessage: (
-      normalizedError?.message ||
-      (typeof error === "string" ? error : "Unknown client error")
-    ).slice(0, 1000),
-    errorStack: normalizedError?.stack?.slice(0, 4000),
-    pathname:
-      typeof window !== "undefined" ? window.location.pathname : undefined,
-    ...properties,
+    errorName:
+      normalizedError?.name ||
+      "Error",
   });
+}
+
+function getMixpanelPipelineType(
+  selectedPipelineId: string,
+  isWorkspacePipeline: boolean,
+) {
+  if (
+    selectedPipelineId ===
+    DEFAULT_PIPELINE_ID
+  ) {
+    return "default";
+  }
+
+  return isWorkspacePipeline
+    ? "workspace"
+    : "tracked_search";
+}
+
+function getMixpanelStageCategory(
+  value: unknown,
+) {
+  const normalized =
+    cleanText(value).toLowerCase();
+
+  if (
+    normalized === "new" ||
+    normalized === "contacted" ||
+    normalized === "replied" ||
+    normalized === "interested" ||
+    normalized === "qualified" ||
+    normalized === "customer" ||
+    normalized === "unqualified"
+  ) {
+    return normalized;
+  }
+
+  return normalized
+    ? "custom"
+    : "unknown";
 }
 
 function readNestedText(
@@ -5265,6 +5300,7 @@ export default function DetailPage() {
   const enrichedRelationshipAvatarsRef = useRef<Record<string, string>>({});
   const relationshipProfileRequestRef = useRef(0);
   const pipelineBoardScrollRef = useRef<HTMLDivElement>(null);
+  const lastTrackedPipelineViewRef = useRef("");
 
   useEffect(() => {
     if (!ownerUidForReads) return;
@@ -6093,21 +6129,6 @@ export default function DetailPage() {
         setWorkspacePipelineStages(nextStages);
         setWorkspacePipelineStagesLoaded(true);
 
-        identifyMixpanelUser(ownerUidForReads);
-        trackMixpanel("Pipeline Stages Loaded", {
-          userId: ownerUidForReads,
-          source: "pipeline",
-          organisationId: workspaceContext.organisationId,
-          workspaceId: workspaceContext.workspaceId,
-          pipelineId: selectedOutreachListId,
-          stageCount: nextStages.length,
-          stageNames: nextStages.map((stage) => stage.name),
-          stageIcons: nextStages.map((stage) => stage.icon),
-          firestorePath:
-            `Organisation/${workspaceContext.organisationId}` +
-            `/WorkSpace/${workspaceContext.workspaceId}` +
-            `/settings/pipelineStages`,
-        });
       },
       (error) => {
         console.error("Pipeline stages could not be loaded from Settings:", error);
@@ -6449,7 +6470,14 @@ export default function DetailPage() {
   }
 
   const handleAddLead = useCallback(
-    async (_stage: Stage, data: Omit<OutreachLead, "id" | "createdAt">) => {
+    async (
+      _stage: Stage,
+      data: Omit<OutreachLead, "id" | "createdAt">,
+      trackingMethod:
+        | "manual"
+        | "csv_import" =
+        "manual",
+    ) => {
       if (
         !ownerUidForReads ||
         !workspaceContext ||
@@ -6534,6 +6562,49 @@ export default function DetailPage() {
             updatedAt: serverTimestamp(),
           }),
         );
+
+        if (
+          trackingMethod ===
+          "manual"
+        ) {
+          identifyMixpanelUser(
+            ownerUidForReads,
+          );
+
+          trackMixpanel(
+            "Pipeline Lead Added",
+            {
+              source:
+                "pipeline",
+              pipelineType:
+                getMixpanelPipelineType(
+                  selectedOutreachListId,
+                  isWorkspacePipeline,
+                ),
+              leadSource:
+                "Reddit",
+              stageCategory:
+                getMixpanelStageCategory(
+                  selectedColumn.defaultStage,
+                ),
+              hasRelationship:
+                Boolean(
+                  cleanText(
+                    data.relationshipId,
+                  ),
+                ),
+              hasConversation:
+                Boolean(
+                  cleanText(
+                    data.conversationId,
+                  ),
+                ),
+              method:
+                "manual",
+            },
+          );
+        }
+
         return;
       }
 
@@ -6578,6 +6649,49 @@ export default function DetailPage() {
         }),
         { merge: true },
       );
+
+      if (
+        trackingMethod ===
+        "manual"
+      ) {
+        identifyMixpanelUser(
+          ownerUidForReads,
+        );
+
+        trackMixpanel(
+          "Pipeline Lead Added",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              getMixpanelPipelineType(
+                selectedOutreachListId,
+                isWorkspacePipeline,
+              ),
+            leadSource:
+              data.source ||
+              "Reddit",
+            stageCategory:
+              getMixpanelStageCategory(
+                data.stage,
+              ),
+            hasRelationship:
+              Boolean(
+                cleanText(
+                  data.relationshipId,
+                ),
+              ),
+            hasConversation:
+              Boolean(
+                cleanText(
+                  data.conversationId,
+                ),
+              ),
+            method:
+              "manual",
+          },
+        );
+      }
     },
     [
       isWorkspacePipeline,
@@ -6598,7 +6712,15 @@ export default function DetailPage() {
   );
 
   const handleUpdateLead = useCallback(
-    async (id: string, data: Partial<OutreachLead>) => {
+    async (
+      id: string,
+      data: Partial<OutreachLead>,
+      trackingMethod:
+        | "stage_menu"
+        | "csv_import"
+        | "update" =
+        "update",
+    ) => {
       if (
         !ownerUidForReads ||
         !workspaceContext ||
@@ -6609,11 +6731,14 @@ export default function DetailPage() {
 
       const workspaceRef =
         getPipelineWorkspaceRef(workspaceContext);
+      const currentLead =
+        leads.find(
+          (lead) =>
+            lead.id === id,
+        );
 
       if (isWorkspacePipeline) {
         if (!workspaceId) return;
-
-        const currentLead = leads.find((lead) => lead.id === id);
         if (!currentLead) return;
 
         const sourceColumn =
@@ -6684,6 +6809,44 @@ export default function DetailPage() {
             }),
           );
         }
+
+        if (
+          trackingMethod !==
+            "csv_import" &&
+          currentLead.stage !==
+            targetColumn.defaultStage
+        ) {
+          identifyMixpanelUser(
+            ownerUidForReads,
+          );
+
+          trackMixpanel(
+            "Pipeline Stage Changed",
+            {
+              source:
+                "pipeline",
+              pipelineType:
+                getMixpanelPipelineType(
+                  selectedOutreachListId,
+                  isWorkspacePipeline,
+                ),
+              fromStageCategory:
+                getMixpanelStageCategory(
+                  currentLead.stage,
+                ),
+              toStageCategory:
+                getMixpanelStageCategory(
+                  targetColumn.defaultStage,
+                ),
+              method:
+                trackingMethod ===
+                "stage_menu"
+                  ? "menu"
+                  : "update",
+            },
+          );
+        }
+
         return;
       }
 
@@ -6694,6 +6857,45 @@ export default function DetailPage() {
       );
 
       await updateDoc(leadDocRef, data);
+
+      if (
+        trackingMethod !==
+          "csv_import" &&
+        currentLead &&
+        data.stage &&
+        currentLead.stage !==
+          data.stage
+      ) {
+        identifyMixpanelUser(
+          ownerUidForReads,
+        );
+
+        trackMixpanel(
+          "Pipeline Stage Changed",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              getMixpanelPipelineType(
+                selectedOutreachListId,
+                isWorkspacePipeline,
+              ),
+            fromStageCategory:
+              getMixpanelStageCategory(
+                currentLead.stage,
+              ),
+            toStageCategory:
+              getMixpanelStageCategory(
+                data.stage,
+              ),
+            method:
+              trackingMethod ===
+              "stage_menu"
+                ? "menu"
+                : "update",
+          },
+        );
+      }
     },
     [
       isWorkspacePipeline,
@@ -6719,10 +6921,14 @@ export default function DetailPage() {
 
       const workspaceRef =
         getPipelineWorkspaceRef(workspaceContext);
+      const currentLead =
+        leads.find(
+          (lead) =>
+            lead.id === id,
+        );
 
       if (isWorkspacePipeline) {
         if (!workspaceId) return;
-        const currentLead = leads.find((lead) => lead.id === id);
         const sourceColumn =
           pipelineColumns.find(
             (column) =>
@@ -6742,6 +6948,31 @@ export default function DetailPage() {
             id,
           ),
         );
+
+        identifyMixpanelUser(
+          ownerUidForReads,
+        );
+
+        trackMixpanel(
+          "Pipeline Lead Deleted",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              getMixpanelPipelineType(
+                selectedOutreachListId,
+                isWorkspacePipeline,
+              ),
+            stageCategory:
+              getMixpanelStageCategory(
+                currentLead?.stage,
+              ),
+            leadSource:
+              currentLead?.source ||
+              "Reddit",
+          },
+        );
+
         return;
       }
 
@@ -6752,6 +6983,30 @@ export default function DetailPage() {
       );
 
       await deleteDoc(leadDocRef);
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Lead Deleted",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          stageCategory:
+            getMixpanelStageCategory(
+              currentLead?.stage,
+            ),
+          leadSource:
+            currentLead?.source ||
+            "Reddit",
+        },
+      );
     },
     [
       isWorkspacePipeline,
@@ -6818,6 +7073,31 @@ export default function DetailPage() {
         columns.map((column) => getPipelineExportValue(lead, column)),
       ),
     ]);
+
+    if (ownerUidForReads) {
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline CSV Exported",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          exportedCount:
+            filteredContacts.length,
+          filtered:
+            filteredContacts.length !==
+            displayContacts.length,
+        },
+      );
+    }
+
     setImportExportOpen(false);
   }
 
@@ -6848,6 +7128,26 @@ export default function DetailPage() {
         "Review opportunity",
       ],
     ]);
+
+    if (ownerUidForReads) {
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Import Template Downloaded",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+        },
+      );
+    }
+
     setImportExportOpen(false);
   }
 
@@ -6882,6 +7182,8 @@ export default function DetailPage() {
       const seenUsernames = new Set<string>();
       let importedCount = 0;
       let skippedCount = 0;
+      let createdCount = 0;
+      let updatedCount = 0;
 
       for (const row of csvRows.slice(1)) {
         const username = normalizeRelationshipUsername(
@@ -6986,9 +7288,19 @@ export default function DetailPage() {
         };
 
         if (existingLead) {
-          await handleUpdateLead(existingLead.id, importedLead);
+          await handleUpdateLead(
+            existingLead.id,
+            importedLead,
+            "csv_import",
+          );
+          updatedCount += 1;
         } else {
-          await handleAddLead(targetColumn.defaultStage, importedLead);
+          await handleAddLead(
+            targetColumn.defaultStage,
+            importedLead,
+            "csv_import",
+          );
+          createdCount += 1;
         }
 
         importedCount += 1;
@@ -7006,6 +7318,27 @@ export default function DetailPage() {
           skippedCount ? ` (${skippedCount} skipped)` : ""
         }.`,
       );
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline CSV Imported",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          importedCount,
+          createdCount,
+          updatedCount,
+          skippedCount,
+        },
+      );
     } catch (error) {
       console.error("Opportunities CSV could not be imported", error);
       window.alert("The CSV could not be imported. Check the file and try again.");
@@ -7018,7 +7351,11 @@ export default function DetailPage() {
 
   const handleMoveLead = useCallback(
     async (id: string, stage: Stage) => {
-      await handleUpdateLead(id, { stage });
+      await handleUpdateLead(
+        id,
+        { stage },
+        "stage_menu",
+      );
     },
     [handleUpdateLead],
   );
@@ -7031,6 +7368,55 @@ export default function DetailPage() {
 
   // Firebase is the only data source. An empty pipeline stays empty.
   const displayContacts = boardIsLoading ? [] : leads;
+
+  useEffect(() => {
+    if (
+      boardIsLoading ||
+      !ownerUidForReads ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    if (
+      lastTrackedPipelineViewRef.current ===
+      selectedOutreachListId
+    ) {
+      return;
+    }
+
+    lastTrackedPipelineViewRef.current =
+      selectedOutreachListId;
+
+    identifyMixpanelUser(
+      ownerUidForReads,
+    );
+
+    trackMixpanel(
+      "Pipeline Viewed",
+      {
+        source:
+          "pipeline",
+        pipelineType:
+          getMixpanelPipelineType(
+            selectedOutreachListId,
+            isWorkspacePipeline,
+          ),
+        leadCount:
+          leads.length,
+        stageCount:
+          pipelineColumns.length,
+      },
+    );
+  }, [
+    boardIsLoading,
+    isWorkspacePipeline,
+    leads.length,
+    ownerUidForReads,
+    pipelineColumns.length,
+    selectedOutreachListId,
+    workspaceContext,
+  ]);
 
   const accountOptions = useMemo<
     AccountFilterOption[]
@@ -7514,6 +7900,40 @@ export default function DetailPage() {
       });
 
       await batch.commit();
+
+      if (
+        sourceColumn &&
+        sourceColumn.id !==
+          targetColumn.id &&
+        ownerUidForReads
+      ) {
+        identifyMixpanelUser(
+          ownerUidForReads,
+        );
+
+        trackMixpanel(
+          "Pipeline Stage Changed",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              getMixpanelPipelineType(
+                selectedOutreachListId,
+                isWorkspacePipeline,
+              ),
+            fromStageCategory:
+              getMixpanelStageCategory(
+                draggedLead.stage,
+              ),
+            toStageCategory:
+              getMixpanelStageCategory(
+                targetColumn.defaultStage,
+              ),
+            method:
+              "drag",
+          },
+        );
+      }
     },
     [
       displayContacts,
@@ -7636,6 +8056,46 @@ export default function DetailPage() {
 
       if (!leadDocumentId) return;
 
+      if (ownerUidForReads) {
+        identifyMixpanelUser(
+          ownerUidForReads,
+        );
+
+        trackMixpanel(
+          "Pipeline Lead Viewed",
+          {
+            source:
+              "pipeline",
+            pipelineType:
+              getMixpanelPipelineType(
+                selectedOutreachListId,
+                isWorkspacePipeline,
+              ),
+            leadSource:
+              lead.source,
+            stageCategory:
+              getMixpanelStageCategory(
+                lead.stage,
+              ),
+            hasRelationship:
+              Boolean(
+                cleanText(
+                  lead.relationshipId,
+                ),
+              ),
+            hasConversation:
+              Boolean(
+                cleanText(
+                  lead.conversationId,
+                ),
+              ),
+            hasMatchScore:
+              typeof lead.matchScore ===
+              "number",
+          },
+        );
+      }
+
       const params = new URLSearchParams();
 
       /*
@@ -7689,7 +8149,9 @@ export default function DetailPage() {
       );
     },
     [
+      isWorkspacePipeline,
       organisationId,
+      ownerUidForReads,
       router,
       selectedOutreachListId,
       workspaceId,
@@ -7753,6 +8215,29 @@ export default function DetailPage() {
           updatedAt: serverTimestamp(),
         },
         { merge: true },
+      );
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Settings Updated",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          changedName:
+            name !==
+            outreachListTitle,
+          changedEmoji:
+            emoji !==
+            outreachListEmoji,
+        },
       );
 
       setListDialogMode(null);
@@ -7846,6 +8331,26 @@ export default function DetailPage() {
       });
 
       await batch.commit();
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Duplicated",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          stageCount:
+            currentStages.length,
+        },
+      );
+
       router.push(buildCurrentOutreachHref(newListRef.id));
     } catch (error) {
       console.error("Failed to duplicate list:", error);
@@ -7910,6 +8415,33 @@ export default function DetailPage() {
           updatedAt: serverTimestamp(),
         },
         { merge: true },
+      );
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Integration Connected",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          provider:
+            "slack",
+          hasChannel:
+            Boolean(
+              cleanChannel,
+            ),
+          hasWebhook:
+            Boolean(
+              cleanWebhookUrl,
+            ),
+        },
       );
 
       setListDialogMode("integrations");
@@ -7986,6 +8518,27 @@ export default function DetailPage() {
       }));
       setLeads([]);
 
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Deleted",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          leadCount:
+            leads.length,
+          stageCount:
+            pipelineColumns.length,
+        },
+      );
+
       setListDialogMode(null);
       setListSettingsOpen(false);
       router.replace(buildCurrentOutreachHref(null));
@@ -8033,6 +8586,26 @@ export default function DetailPage() {
           updatedAt: serverTimestamp(),
         },
         { merge: true },
+      );
+
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Calculation Changed",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          mode,
+          enabled:
+            mode !== "none",
+        },
       );
     } catch (error) {
       console.error("Failed to save column calculation:", error);
@@ -8094,16 +8667,24 @@ export default function DetailPage() {
         { merge: true },
       );
 
-      identifyMixpanelUser(ownerUidForReads);
-      trackMixpanel("Pipeline Stage Created", {
-        userId: ownerUidForReads,
-        source: "pipeline",
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        pipelineId: selectedOutreachListId,
-        stageId: nextStage.id,
-        stageName: nextStage.name,
-      });
+      identifyMixpanelUser(
+        ownerUidForReads,
+      );
+
+      trackMixpanel(
+        "Pipeline Stage Created",
+        {
+          source:
+            "pipeline",
+          pipelineType:
+            getMixpanelPipelineType(
+              selectedOutreachListId,
+              isWorkspacePipeline,
+            ),
+          stageCount:
+            nextStages.length,
+        },
+      );
 
       setNewStageName("");
       setStageComposerOpen(false);

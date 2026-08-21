@@ -30,6 +30,10 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 
 const NOTIFICATION_REFRESH_INTERVAL_MS = 60_000; // refresh every 1 minute
@@ -767,6 +771,90 @@ function getNotificationKind(notification: NotificationDoc) {
       notification.category ||
       notification.event,
   );
+}
+
+function getMixpanelNotificationCategory(
+  notification: NotificationDoc,
+) {
+  const kind =
+    getNotificationKind(
+      notification,
+    );
+
+  if (
+    kind ===
+      "reddit_dm_reply" ||
+    kind ===
+      "message_received" ||
+    kind.includes(
+      "dm",
+    )
+  ) {
+    return "dm_reply";
+  }
+
+  if (
+    kind ===
+      "reddit_comment_reply" ||
+    kind.includes(
+      "comment_reply",
+    ) ||
+    kind.includes(
+      "reply",
+    )
+  ) {
+    return "comment_reply";
+  }
+
+  if (
+    kind ===
+      "reddit_new_comment" ||
+    kind ===
+      "comment_received" ||
+    kind.includes(
+      "comment",
+    )
+  ) {
+    return "new_comment";
+  }
+
+  if (
+    kind.includes(
+      "upvote",
+    ) ||
+    kind.includes(
+      "reaction",
+    ) ||
+    kind.includes(
+      "like",
+    )
+  ) {
+    return "upvote";
+  }
+
+  if (
+    kind.includes(
+      "opportunity",
+    ) ||
+    kind.includes(
+      "lead",
+    )
+  ) {
+    return "opportunity";
+  }
+
+  if (
+    kind.includes(
+      "follow",
+    ) ||
+    kind.includes(
+      "task",
+    )
+  ) {
+    return "task";
+  }
+
+  return "other";
 }
 
 function getNotificationActor(notification: NotificationDoc) {
@@ -1613,6 +1701,27 @@ export default function SidebarNotifications({
     onTriggerClick?.();
 
     if (nextOpen) {
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Notifications Viewed",
+          {
+            source:
+              "sidebar_notifications",
+            notificationCount:
+              notifications.length,
+            unreadCount:
+              unreadNotificationCount,
+          },
+        );
+      }
+
       void refreshRedditNotifications(true);
     }
   }
@@ -1650,6 +1759,39 @@ export default function SidebarNotifications({
           console.error("Failed to mark notification as read:", error);
         }
       }
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Notification Opened",
+        {
+          source:
+            "sidebar_notifications",
+          category:
+            getMixpanelNotificationCategory(
+              notification,
+            ),
+          platform:
+            safeString(
+              notification.platform,
+            ).toLowerCase() ===
+            "reddit"
+              ? "reddit"
+              : "unknown",
+          wasUnread,
+          hasAvatar:
+            Boolean(
+              avatarUrl,
+            ),
+        },
+      );
     }
 
     setNotificationsOpen(false);
@@ -1725,6 +1867,32 @@ export default function SidebarNotifications({
       setNotificationsReadThroughAtMs(0);
       console.error(
         "Failed to persist Mark all as read. Check Firestore rules for the People document and notification documents.",
+      );
+
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Notifications Marked All Read",
+        {
+          source:
+            "sidebar_notifications",
+          notificationCount:
+            unreadNotifications.length,
+          failedWriteCount:
+            failedWrites.length,
+          fullyPersisted:
+            failedWrites.length ===
+            0,
+        },
       );
     }
   }

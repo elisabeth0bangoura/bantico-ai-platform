@@ -7,6 +7,10 @@ import { deleteDoc, doc } from "firebase/firestore";
 import { useSearchParams } from "next/navigation";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 const BRAND_RED = "#FF3B30";
 
@@ -412,6 +416,7 @@ export default function DeleteTaskButton({
   taskTitle,
   disabled = false,
   className,
+  variant = "menuItem",
   onDeleted,
   onBeforeOpen,
 }: DeleteTaskButtonProps) {
@@ -463,6 +468,26 @@ export default function DeleteTaskButton({
         taskId: resolvedTaskId,
       });
 
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Task Deleted",
+          {
+            source:
+              "tasks",
+            method:
+              "delete_button",
+            variant,
+          },
+        );
+      }
+
       setOpen(false);
 
       if (onDeleted) {
@@ -470,6 +495,32 @@ export default function DeleteTaskButton({
       }
     } catch (deleteError) {
       console.error("Failed to delete task:", deleteError);
+
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Task Delete Failed",
+          {
+            source:
+              "tasks",
+            method:
+              "delete_button",
+            variant,
+            errorName:
+              deleteError instanceof Error
+                ? deleteError.name ||
+                  "Error"
+                : "Error",
+          },
+        );
+      }
+
       setError("Could not delete this task. Please try again.");
     } finally {
       setLoading(false);
@@ -486,6 +537,27 @@ export default function DeleteTaskButton({
           event.stopPropagation();
 
           onBeforeOpen?.();
+
+          const currentUser =
+            auth.currentUser;
+
+          if (currentUser) {
+            identifyMixpanelUser(
+              currentUser.uid,
+            );
+
+            trackMixpanel(
+              "Task Delete Opened",
+              {
+                source:
+                  "tasks",
+                method:
+                  "delete_button",
+                variant,
+              },
+            );
+          }
+
           setError("");
           setOpen(true);
         }}

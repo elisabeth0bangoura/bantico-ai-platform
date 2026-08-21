@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
@@ -37,6 +37,10 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type MainTab =
   | "overview"
@@ -442,6 +446,98 @@ function decodeRouteValue(value: string) {
 
 function getNotificationKind(notification: NotificationRecord) {
   return normalizeStatusKey(notification.type);
+}
+
+function getMixpanelNotificationCategory(
+  notification: NotificationRecord,
+) {
+  const kind =
+    getNotificationKind(
+      notification,
+    );
+
+  if (
+    kind ===
+      "reddit_dm_reply" ||
+    kind ===
+      "message_received" ||
+    kind.includes(
+      "dm",
+    )
+  ) {
+    return "dm_reply";
+  }
+
+  if (
+    kind ===
+      "reddit_comment_reply" ||
+    kind.includes(
+      "comment_reply",
+    ) ||
+    kind.includes(
+      "reply",
+    )
+  ) {
+    return "comment_reply";
+  }
+
+  if (
+    kind ===
+      "reddit_new_comment" ||
+    kind ===
+      "comment_received" ||
+    kind.includes(
+      "comment",
+    )
+  ) {
+    return "new_comment";
+  }
+
+  if (
+    kind.includes(
+      "upvote",
+    ) ||
+    kind.includes(
+      "reaction",
+    ) ||
+    kind.includes(
+      "like",
+    )
+  ) {
+    return "upvote";
+  }
+
+  if (
+    kind.includes(
+      "opportunity",
+    ) ||
+    kind.includes(
+      "lead",
+    )
+  ) {
+    return "opportunity";
+  }
+
+  if (
+    kind.includes(
+      "follow",
+    ) ||
+    kind.includes(
+      "task",
+    )
+  ) {
+    return "task";
+  }
+
+  if (
+    kind.includes(
+      "post",
+    )
+  ) {
+    return "post";
+  }
+
+  return "other";
 }
 
 function getNotificationActor(notification: NotificationRecord) {
@@ -1125,6 +1221,10 @@ export default function NotificationDetailPage() {
   const [replyDraft, setReplyDraft] = useState("");
   const [replyCopied, setReplyCopied] = useState(false);
   const [openingSource, setOpeningSource] = useState(false);
+  const notificationDetailViewedRef = useRef("");
+  const notificationTabViewedKeysRef = useRef<Set<string>>(
+    new Set(),
+  );
 
   useEffect(() => {
     return onAuthStateChanged(auth, (user) => {
@@ -1402,6 +1502,117 @@ export default function NotificationDetailPage() {
     }
   }, [activeTab, tabs]);
 
+  useEffect(() => {
+    if (
+      loading ||
+      !userId ||
+      !notification.id ||
+      notificationDetailViewedRef.current ===
+        notification.id
+    ) {
+      return;
+    }
+
+    notificationDetailViewedRef.current =
+      notification.id;
+
+    identifyMixpanelUser(
+      userId,
+    );
+
+    trackMixpanel(
+      "Notification Detail Viewed",
+      {
+        source:
+          "notification_detail",
+        platform:
+          "reddit",
+        category:
+          getMixpanelNotificationCategory(
+            notification,
+          ),
+        wasUnread:
+          notification.unread,
+        hasPost:
+          Boolean(
+            relatedPost ||
+              notification.postId,
+          ),
+        hasComment:
+          Boolean(
+            relatedComment ||
+              notification.commentId,
+          ),
+        hasConversation:
+          isConversationNotification,
+        hasSourceLink:
+          Boolean(
+            relatedComment?.url ||
+              relatedPost?.url ||
+              notification.sourceUrl ||
+              notification.href,
+          ),
+      },
+    );
+  }, [
+    isConversationNotification,
+    loading,
+    notification,
+    relatedComment,
+    relatedPost,
+    userId,
+  ]);
+
+  useEffect(() => {
+    if (
+      loading ||
+      !userId ||
+      !notification.id
+    ) {
+      return;
+    }
+
+    const viewKey =
+      `${notification.id}:${activeTab}`;
+
+    if (
+      notificationTabViewedKeysRef.current.has(
+        viewKey,
+      )
+    ) {
+      return;
+    }
+
+    notificationTabViewedKeysRef.current.add(
+      viewKey,
+    );
+
+    identifyMixpanelUser(
+      userId,
+    );
+
+    trackMixpanel(
+      "Notification Detail Tab Viewed",
+      {
+        source:
+          "notification_detail",
+        platform:
+          "reddit",
+        category:
+          getMixpanelNotificationCategory(
+            notification,
+          ),
+        tab:
+          activeTab,
+      },
+    );
+  }, [
+    activeTab,
+    loading,
+    notification,
+    userId,
+  ]);
+
   const timeline = useMemo(() => {
     const items: TimelineItem[] = [];
 
@@ -1474,16 +1685,85 @@ export default function NotificationDetailPage() {
     notification.sourceUrl ||
     notification.href;
 
+  function trackNotificationSourceOpened(
+    openLocation: string,
+    hasReplyDraft = false,
+  ) {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      return;
+    }
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Notification Source Opened",
+      {
+        source:
+          "notification_detail",
+        platform:
+          "reddit",
+        category:
+          getMixpanelNotificationCategory(
+            notification,
+          ),
+        openLocation,
+        hasReplyDraft,
+      },
+    );
+  }
+
   async function copyAndOpenReply() {
     if (!primarySourceUrl) return;
 
     setOpeningSource(true);
 
     try {
-      if (replyDraft.trim()) {
-        await navigator.clipboard.writeText(replyDraft.trim());
+      const reply =
+        replyDraft.trim();
+
+      if (reply) {
+        await navigator.clipboard.writeText(reply);
         setReplyCopied(true);
+
+        const currentUser =
+          auth.currentUser;
+
+        if (currentUser) {
+          identifyMixpanelUser(
+            currentUser.uid,
+          );
+
+          trackMixpanel(
+            "Reply Copied",
+            {
+              source:
+                "notification_detail",
+              platform:
+                "reddit",
+              category:
+                getMixpanelNotificationCategory(
+                  notification,
+                ),
+              messageLength:
+                reply.length,
+              generatedDraft:
+                false,
+            },
+          );
+        }
       }
+
+      trackNotificationSourceOpened(
+        "reply_composer",
+        Boolean(
+          reply,
+        ),
+      );
 
       window.open(primarySourceUrl, "_blank", "noopener,noreferrer");
     } finally {
@@ -1729,6 +2009,11 @@ export default function NotificationDetailPage() {
                   href={relatedPost?.url || primarySourceUrl}
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() =>
+                    trackNotificationSourceOpened(
+                      "post_tab",
+                    )
+                  }
                   className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1 text-[12px] text-[#4b70a5] hover:bg-black/[0.03]"
                 >
                   Open Reddit
@@ -1782,6 +2067,11 @@ export default function NotificationDetailPage() {
                   href={relatedComment?.url || primarySourceUrl}
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() =>
+                    trackNotificationSourceOpened(
+                      "comment_tab",
+                    )
+                  }
                   className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1 text-[12px] text-[#4b70a5] hover:bg-black/[0.03]"
                 >
                   Open Reddit
@@ -1913,7 +2203,30 @@ export default function NotificationDetailPage() {
             <button
               type="button"
               onClick={async () => {
-                await navigator.clipboard.writeText(window.location.href);
+                await navigator.clipboard.writeText(
+                  window.location.href,
+                );
+
+                const currentUser =
+                  auth.currentUser;
+
+                if (currentUser) {
+                  identifyMixpanelUser(
+                    currentUser.uid,
+                  );
+
+                  trackMixpanel(
+                    "Notification Link Copied",
+                    {
+                      source:
+                        "notification_detail",
+                      category:
+                        getMixpanelNotificationCategory(
+                          notification,
+                        ),
+                    },
+                  );
+                }
               }}
               aria-label="Copy page link"
               className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.035]"
@@ -1938,8 +2251,17 @@ export default function NotificationDetailPage() {
                     disabled={!primarySourceUrl}
                     onClick={() => {
                       if (primarySourceUrl) {
-                        window.open(primarySourceUrl, "_blank", "noopener,noreferrer");
+                        trackNotificationSourceOpened(
+                          "header_menu",
+                        );
+
+                        window.open(
+                          primarySourceUrl,
+                          "_blank",
+                          "noopener,noreferrer",
+                        );
                       }
+
                       setShowCreateMenu(false);
                     }}
                     className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] text-[#404040] hover:bg-[#f5f5f5] disabled:opacity-45"
@@ -1950,7 +2272,41 @@ export default function NotificationDetailPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(notification.message || notification.title);
+                      const copiedValue =
+                        notification.message ||
+                        notification.title;
+
+                      await navigator.clipboard.writeText(
+                        copiedValue,
+                      );
+
+                      const currentUser =
+                        auth.currentUser;
+
+                      if (currentUser) {
+                        identifyMixpanelUser(
+                          currentUser.uid,
+                        );
+
+                        trackMixpanel(
+                          "Notification Copied",
+                          {
+                            source:
+                              "notification_detail",
+                            category:
+                              getMixpanelNotificationCategory(
+                                notification,
+                              ),
+                            contentType:
+                              notification.message
+                                ? "message"
+                                : "title",
+                            contentLength:
+                              copiedValue.length,
+                          },
+                        );
+                      }
+
                       setShowCreateMenu(false);
                     }}
                     className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] text-[#404040] hover:bg-[#f5f5f5]"
@@ -2097,6 +2453,11 @@ export default function NotificationDetailPage() {
                   href={primarySourceUrl}
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() =>
+                    trackNotificationSourceOpened(
+                      "details",
+                    )
+                  }
                   className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"
                 >
                   <span className="min-w-0 flex-1 truncate">Open source</span>

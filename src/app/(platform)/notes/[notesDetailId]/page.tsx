@@ -57,6 +57,10 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 type NoteSeedType =
   | "client_note"
@@ -2434,6 +2438,7 @@ export default function NoteTakeComponent({
   const selectionUpdateTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const todoDateInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const noteEditorViewedRef = useRef(false);
 
   const [status, setStatus] = useState<NoteStatus>("active");
   const [showStatusMenu, setShowStatusMenu] = useState(false);
@@ -2560,6 +2565,87 @@ export default function NoteTakeComponent({
 
   const currentUserName = sidebarUserName;
 
+  function trackNoteEditorEvent(
+    eventName: string,
+    properties: Record<string, unknown> = {},
+  ) {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      return;
+    }
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      eventName,
+      {
+        source:
+          "notes_editor",
+        kind:
+          isTemplateMode
+            ? "template"
+            : "note",
+        recordType:
+          noteRecord.type.toLowerCase(),
+        recordSource:
+          noteRecord.source ||
+          "unknown",
+        ...properties,
+      },
+    );
+  }
+
+  useEffect(() => {
+    if (
+      noteEditorViewedRef.current ||
+      !pageLoaded ||
+      !authUser?.uid ||
+      !workspaceContext ||
+      !notesDetailId ||
+      !note
+    ) {
+      return;
+    }
+
+    noteEditorViewedRef.current =
+      true;
+
+    identifyMixpanelUser(
+      authUser.uid,
+    );
+
+    trackMixpanel(
+      "Note Editor Viewed",
+      {
+        source:
+          "notes_editor",
+        kind:
+          isTemplateMode
+            ? "template"
+            : "note",
+        recordType:
+          noteRecord.type.toLowerCase(),
+        recordSource:
+          noteRecord.source ||
+          "unknown",
+      },
+    );
+  }, [
+    authUser?.uid,
+    isTemplateMode,
+    note,
+    noteRecord.source,
+    noteRecord.type,
+    notesDetailId,
+    pageLoaded,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
 
   const filteredTemplates = useMemo(() => {
     const q = templateSearchQuery.trim().toLowerCase();
@@ -2601,6 +2687,33 @@ export default function NoteTakeComponent({
       companyDomain: normalizeCompanyDomain(relationDraft.companyDomain),
     };
 
+    const relationChanged =
+      nextRelation.relatedTo !==
+        noteRelation.relatedTo ||
+      nextRelation.company !==
+        noteRelation.company ||
+      nextRelation.companyDomain !==
+        noteRelation.companyDomain;
+
+    if (relationChanged) {
+      trackNoteEditorEvent(
+        "Note Relation Updated",
+        {
+          action: "updated",
+          hasRelatedPerson:
+            nextRelation.relatedTo !==
+            "Unassigned",
+          hasCompany:
+            nextRelation.company !==
+            "No company",
+          hasCompanyDomain:
+            Boolean(
+              nextRelation.companyDomain,
+            ),
+        },
+      );
+    }
+
     setNoteRelation(nextRelation);
     setNoteRecord((current) => {
       if (current.type === "Person") {
@@ -2627,6 +2740,18 @@ export default function NoteTakeComponent({
       companyDomain: "",
     };
 
+    if (relationHasCustomValue) {
+      trackNoteEditorEvent(
+        "Note Relation Updated",
+        {
+          action: "cleared",
+          hasRelatedPerson: false,
+          hasCompany: false,
+          hasCompanyDomain: false,
+        },
+      );
+    }
+
     setRelationDraft(cleared);
     setNoteRelation(cleared);
     setShowRelationModal(false);
@@ -2634,6 +2759,20 @@ export default function NoteTakeComponent({
 
   function applyBanticoTemplate(templateId: BanticoTemplateId) {
     const nextBlocks = createBanticoTemplateBlocks(templateId, noteRelation);
+
+    trackNoteEditorEvent(
+      "Template Applied",
+      {
+        templateId,
+        templateGroup:
+          BANTICO_TEMPLATES.find(
+            (template) =>
+              template.id ===
+              templateId,
+          )?.group ||
+          "unknown",
+      },
+    );
 
     setBlocks(nextBlocks);
     setStatus("active");
@@ -2651,6 +2790,13 @@ export default function NoteTakeComponent({
   }
 
   function createBlankTemplate() {
+    trackNoteEditorEvent(
+      "Template Started",
+      {
+        method: "blank",
+      },
+    );
+
     const nextBlocks = [
       createBlock("title", "Untitled Bantico template"),
       createBlock(
@@ -2674,6 +2820,14 @@ export default function NoteTakeComponent({
 
 
   function createTemplateFromCurrentNote() {
+    trackNoteEditorEvent(
+      "Template Started",
+      {
+        method:
+          "current_note",
+      },
+    );
+
     const cleanTitle = pageTitle.trim() || "Untitled note";
     const nextBlocks = [
       createBlock("title", `${cleanTitle} Template`),
@@ -2704,11 +2858,17 @@ export default function NoteTakeComponent({
             notesDetailId,
           ),
         );
+
+        trackNoteEditorEvent(
+          "Note Deleted",
+        );
       } catch (error) {
         console.error(
           "Failed to delete Organisation note:",
           error,
         );
+
+        return;
       }
     }
 
@@ -3225,6 +3385,15 @@ export default function NoteTakeComponent({
   function addBlock(type: BlockType) {
     hideTemplateStarterActions();
 
+    trackNoteEditorEvent(
+      "Note Block Added",
+      {
+        blockType: type,
+        method:
+          "block_menu",
+      },
+    );
+
     const nextBlock = createBlock(type);
 
     setBlocks((prev) => {
@@ -3248,6 +3417,18 @@ export default function NoteTakeComponent({
 
   function insertBlockAfter(block: NoteBlock, afterBlockId: string | null) {
     hideTemplateStarterActions();
+
+    trackNoteEditorEvent(
+      "Note Block Added",
+      {
+        blockType:
+          block.type,
+        method:
+          block.type === "table"
+            ? "paste"
+            : "insert",
+      },
+    );
 
     setBlocks((prev) => {
       if (!afterBlockId) return [...prev, block];
@@ -3376,6 +3557,16 @@ export default function NoteTakeComponent({
         }),
       );
 
+      trackNoteEditorEvent(
+        "Note Image Uploaded",
+        {
+          mode:
+            action.mode,
+          imageCount:
+            uploadedBlocks.length,
+        },
+      );
+
       if (action.mode === "replace" && action.blockId) {
         const [firstImage, ...extraImages] = uploadedBlocks;
 
@@ -3444,6 +3635,14 @@ export default function NoteTakeComponent({
 
   function removeImageFromBlock(id: string) {
     hideTemplateStarterActions();
+
+    trackNoteEditorEvent(
+      "Note Block Deleted",
+      {
+        blockType:
+          "image",
+      },
+    );
 
     setBlocks((prev) => prev.filter((block) => block.id !== id));
   }
@@ -3684,6 +3883,29 @@ export default function NoteTakeComponent({
   function updateBlockDueDate(id: string, dueDate: string) {
     hideTemplateStarterActions();
 
+    const currentBlock =
+      blocks.find(
+        (block) =>
+          block.id === id,
+      );
+
+    if (
+      currentBlock?.type ===
+      "todo" &&
+      currentBlock.dueDate !==
+        dueDate
+    ) {
+      trackNoteEditorEvent(
+        "Note Todo Updated",
+        {
+          action:
+            dueDate
+              ? "due_date_set"
+              : "due_date_cleared",
+        },
+      );
+    }
+
     setBlocks((prev) =>
       prev.map((block) => (block.id === id ? { ...block, dueDate } : block)),
     );
@@ -3715,6 +3937,25 @@ export default function NoteTakeComponent({
   function toggleTask(id: string) {
     hideTemplateStarterActions();
 
+    const currentTask =
+      blocks.find(
+        (block) =>
+          block.id === id &&
+          block.type === "todo",
+      );
+
+    if (currentTask) {
+      trackNoteEditorEvent(
+        "Note Todo Updated",
+        {
+          action:
+            currentTask.done
+              ? "reopened"
+              : "completed",
+        },
+      );
+    }
+
     setBlocks((prev) =>
       prev.map((block) =>
         block.id === id ? { ...block, done: !block.done } : block,
@@ -3733,6 +3974,22 @@ export default function NoteTakeComponent({
 
   function deleteBlock(id: string) {
     hideTemplateStarterActions();
+
+    const deletedBlock =
+      blocks.find(
+        (block) =>
+          block.id === id,
+      );
+
+    if (deletedBlock) {
+      trackNoteEditorEvent(
+        "Note Block Deleted",
+        {
+          blockType:
+            deletedBlock.type,
+        },
+      );
+    }
 
     setBlocks((prev) => prev.filter((block) => block.id !== id));
     closeContextMenu();
@@ -4750,7 +5007,25 @@ export default function NoteTakeComponent({
                       key={option.value}
                       type="button"
                       onClick={() => {
-                        setStatus(option.value);
+                        if (
+                          option.value !==
+                          status
+                        ) {
+                          trackNoteEditorEvent(
+                            "Note Status Changed",
+                            {
+                              fromStatus:
+                                status,
+                              toStatus:
+                                option.value,
+                            },
+                          );
+
+                          setStatus(
+                            option.value,
+                          );
+                        }
+
                         setShowStatusMenu(false);
                       }}
                       className={[
@@ -4797,7 +5072,20 @@ export default function NoteTakeComponent({
                   <button
                     type="button"
                     onClick={() => {
-                      setIsFavorite((current) => !current);
+                      const nextFavorite =
+                        !isFavorite;
+
+                      trackNoteEditorEvent(
+                        "Note Favorite Changed",
+                        {
+                          favorite:
+                            nextFavorite,
+                        },
+                      );
+
+                      setIsFavorite(
+                        nextFavorite,
+                      );
                       setShowNoteMenu(false);
                     }}
                     className="flex h-9 w-full items-center gap-2 px-3 text-left text-[14px] font-medium text-[#202020] transition hover:bg-black/[0.035]"

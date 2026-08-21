@@ -2355,6 +2355,7 @@ export default function WatchlistsPage() {
   const backendRefreshInFlightIdsRef = useRef<Set<string>>(new Set());
   const activityUnsubscribersRef = useRef<Map<string, Unsubscribe>>(new Map());
   const activityWatchStartRef = useRef<Map<string, number>>(new Map());
+  const watchlistsViewedRef = useRef(false);
 
   useEffect(() => {
     setColumnWidths(loadColumnWidths());
@@ -2680,6 +2681,55 @@ export default function WatchlistsPage() {
       activityWatchStartRef.current.clear();
     };
   }, [currentUserId, workspaceContext]);
+
+  useEffect(() => {
+    if (
+      watchlistsViewedRef.current ||
+      isLoading ||
+      !currentUserId ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    watchlistsViewedRef.current = true;
+
+    identifyMixpanelUser(
+      currentUserId,
+    );
+
+    trackMixpanel(
+      "Watchlists Viewed",
+      {
+        source:
+          "watchlists",
+        platform:
+          "reddit",
+        watchedCount:
+          watchlistEntries.length,
+        withNewActivityCount:
+          watchlistEntries.filter(
+            (entry) =>
+              entry.newActivityCount >
+              0,
+          ).length,
+        relationshipCount:
+          watchlistEntries.filter(
+            (entry) =>
+              entry.isRelationship ||
+              savedRelationshipIds.has(
+                entry.relationshipId,
+              ),
+          ).length,
+      },
+    );
+  }, [
+    currentUserId,
+    isLoading,
+    savedRelationshipIds,
+    watchlistEntries,
+    workspaceContext,
+  ]);
 
   const watchlistRefreshKey = useMemo(
     () => watchlistEntries.map((entry) => entry.id).sort().join("|"),
@@ -3306,6 +3356,33 @@ export default function WatchlistsPage() {
         );
       }
 
+      const userId =
+        auth.currentUser?.uid ||
+        currentUserId;
+
+      if (userId) {
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Watchlist Exported",
+          {
+            source:
+              "watchlists",
+            format,
+            scope,
+            exportedCount:
+              exportRows.length,
+            columnCount:
+              visibleColumnOrder.length,
+            filtered:
+              rows.length !==
+              watchlistEntries.length,
+          },
+        );
+      }
+
       setOpenMenu(null);
       setExportNotice({
         message: `${exportRows.length} ${
@@ -3720,27 +3797,114 @@ export default function WatchlistsPage() {
     }, 150);
   }
 
+  function openWatchlistDiscover(
+    location:
+      | "header_icon"
+      | "header_button",
+  ) {
+    const userId =
+      auth.currentUser?.uid ||
+      currentUserId;
+
+    if (userId) {
+      identifyMixpanelUser(
+        userId,
+      );
+
+      trackMixpanel(
+        "Watchlist Add People Clicked",
+        {
+          source:
+            "watchlists",
+          platform:
+            "reddit",
+          location,
+        },
+      );
+    }
+
+    router.push(
+      "/discover",
+    );
+  }
+
+  function trackWatchlistEvidenceOpened(
+    opportunity: Opportunity,
+    location:
+      | "hover_card"
+      | "table",
+  ) {
+    const userId =
+      auth.currentUser?.uid ||
+      currentUserId;
+
+    if (!userId) {
+      return;
+    }
+
+    identifyMixpanelUser(
+      userId,
+    );
+
+    trackMixpanel(
+      "Evidence Opened",
+      {
+        source:
+          "watchlists",
+        platform:
+          "reddit",
+        location,
+        evidenceType:
+          opportunity.latestActivityType,
+        newActivityCount:
+          opportunity.newActivityCount,
+        evidenceCount:
+          opportunity.evidenceCount,
+        hasRelationship:
+          opportunity.isRelationship ||
+          savedRelationshipIds.has(
+            opportunity.relationshipId,
+          ),
+      },
+    );
+  }
+
   function openOpportunityPerson(opportunity: Opportunity) {
     setHoverCard(null);
 
     const userId = auth.currentUser?.uid || currentUserId;
 
     if (userId) {
-      identifyMixpanelUser(userId);
-      trackMixpanel("Watchlist Result Viewed", {
+      identifyMixpanelUser(
         userId,
-        watchlistId: opportunity.id,
-        relationshipId: opportunity.relationshipId,
-        redditUsername: opportunity.redditUsername,
-        source: "watchlists",
-        platform: "reddit",
-        newActivityCount: opportunity.newActivityCount,
-        postsSinceAdded: opportunity.postsSinceAdded,
-        commentsSinceAdded: opportunity.commentsSinceAdded,
-        latestActivityType: opportunity.latestActivityType,
-        trackedSearchIds: opportunity.searchIds,
-        trackedSearchNames: opportunity.searchNames,
-      });
+      );
+
+      trackMixpanel(
+        "Watchlist Person Viewed",
+        {
+          source:
+            "watchlists",
+          platform:
+            "reddit",
+          newActivityCount:
+            opportunity.newActivityCount,
+          postsSinceAdded:
+            opportunity.postsSinceAdded,
+          commentsSinceAdded:
+            opportunity.commentsSinceAdded,
+          latestActivityType:
+            opportunity.latestActivityType,
+          hasRelationship:
+            opportunity.isRelationship ||
+            savedRelationshipIds.has(
+              opportunity.relationshipId,
+            ),
+          hasEvidence:
+            Boolean(
+              opportunity.latestEvidenceUrl,
+            ),
+        },
+      );
     }
 
     // The route ID is the Firestore relationshipWatchlist document ID.
@@ -3752,7 +3916,16 @@ export default function WatchlistsPage() {
   }
 
   function openEvidence(opportunity: Opportunity) {
-    window.open(opportunity.latestEvidenceUrl, "_blank", "noopener,noreferrer");
+    trackWatchlistEvidenceOpened(
+      opportunity,
+      "hover_card",
+    );
+
+    window.open(
+      opportunity.latestEvidenceUrl,
+      "_blank",
+      "noopener,noreferrer",
+    );
   }
 
   function getOpportunityActionDetail(opportunity: Opportunity) {
@@ -3853,18 +4026,30 @@ export default function WatchlistsPage() {
       );
 
       if (isNewRelationship) {
-        identifyMixpanelUser(userId);
-        trackMixpanel("Relationship Created", {
+        identifyMixpanelUser(
           userId,
-          relationshipId: relationshipDocumentId,
-          redditUsername: opportunity.redditUsername,
-          personKey: opportunity.personKey,
-          source: "watchlists",
-          platform: "reddit",
-          trackedSearchIds: opportunity.searchIds,
-          trackedSearchNames: opportunity.searchNames,
-          subreddit: opportunity.subreddit || opportunity.activeSubreddits[0] || "",
-        });
+        );
+
+        trackMixpanel(
+          "Relationship Created",
+          {
+            source:
+              "watchlists",
+            platform:
+              "reddit",
+            creationMethod:
+              "watchlist",
+            intent:
+              opportunity.intent,
+            matchScore:
+              opportunity.matchScore,
+            evidenceCount:
+              opportunity.evidenceCount,
+            hadNewActivity:
+              opportunity.newActivityCount >
+              0,
+          },
+        );
       }
 
       setSavedRelationshipIds((current) => {
@@ -3989,23 +4174,79 @@ export default function WatchlistsPage() {
         );
 
         if (isNewWatchlistEntry) {
-          identifyMixpanelUser(userId);
-          trackMixpanel("Person Added To Watchlist", {
+          identifyMixpanelUser(
             userId,
-            watchlistId: relationshipDocumentId,
-            relationshipId: relationshipDocumentId,
-            redditUsername: opportunity.redditUsername,
-            personKey: opportunity.personKey,
-            source: "watchlists",
-            addedFrom: opportunity.addedFrom,
-            platform: "reddit",
-            trackedSearchIds: opportunity.searchIds,
-            trackedSearchNames: opportunity.searchNames,
-            subreddit: opportunity.subreddit || opportunity.activeSubreddits[0] || "",
-          });
+          );
+
+          trackMixpanel(
+            "Watchlist Added",
+            {
+              source:
+                "watchlists",
+              platform:
+                "reddit",
+              creationMethod:
+                "watchlist",
+              intent:
+                opportunity.intent,
+              matchScore:
+                opportunity.matchScore,
+              evidenceCount:
+                opportunity.evidenceCount,
+            },
+          );
+        } else if (
+          isRestartingWatch
+        ) {
+          identifyMixpanelUser(
+            userId,
+          );
+
+          trackMixpanel(
+            "Watchlist Restarted",
+            {
+              source:
+                "watchlists",
+              platform:
+                "reddit",
+              intent:
+                opportunity.intent,
+              hasRelationship:
+                opportunity.isRelationship ||
+                savedRelationshipIds.has(
+                  opportunity.relationshipId,
+                ),
+            },
+          );
         }
       } else {
-        await deleteDoc(watchlistRef);
+        await deleteDoc(
+          watchlistRef,
+        );
+
+        identifyMixpanelUser(
+          userId,
+        );
+
+        trackMixpanel(
+          "Watchlist Removed",
+          {
+            source:
+              "watchlists",
+            platform:
+              "reddit",
+            hadNewActivity:
+              opportunity.newActivityCount >
+              0,
+            evidenceCount:
+              opportunity.evidenceCount,
+            hasRelationship:
+              opportunity.isRelationship ||
+              savedRelationshipIds.has(
+                opportunity.relationshipId,
+              ),
+          },
+        );
       }
 
       setWatchedRelationshipIds((current) => {
@@ -4339,6 +4580,12 @@ export default function WatchlistsPage() {
                 href={opportunity.latestActivityUrl}
                 target="_blank"
                 rel="noreferrer"
+                onClick={() =>
+                  trackWatchlistEvidenceOpened(
+                    opportunity,
+                    "table",
+                  )
+                }
                 className="block min-w-0 truncate text-[13px] text-[#303236] hover:underline"
                 title={opportunity.latestActivity}
               >
@@ -4490,7 +4737,11 @@ export default function WatchlistsPage() {
           <button
             type="button"
             aria-label="Add people to watchlist"
-            onClick={() => router.push("/discover")}
+            onClick={() =>
+              openWatchlistDiscover(
+                "header_icon",
+              )
+            }
             className="flex h-[28px] w-[28px] shrink-0 items-center justify-center text-[#77797d] hover:bg-black/[0.04]"
             style={{ borderRadius: 7 }}
           >
@@ -4581,7 +4832,11 @@ export default function WatchlistsPage() {
 
           <button
             type="button"
-            onClick={() => router.push("/discover")}
+            onClick={() =>
+              openWatchlistDiscover(
+                "header_button",
+              )
+            }
             className="inline-flex h-[30px] items-center gap-[6px] border border-[#dedfe2] bg-[#FAFAFA] px-[10px] text-[13px] font-[500] text-[#26272a] shadow-[0_1px_2px_rgba(16,17,18,0.05)] hover:bg-[#f5f5f5]"
             style={{ borderRadius: 7 }}
           >

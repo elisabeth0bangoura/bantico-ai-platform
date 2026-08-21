@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   BadgeCheck,
@@ -471,45 +471,39 @@ function normalizeSettingsStages(value: unknown): PipelineStage[] {
   });
 }
 
-function getClientErrorDetails(error: unknown) {
-  if (error instanceof Error) {
-    return {
-      errorName: error.name || "Error",
-      errorMessage: error.message || "Unknown error",
-      errorStack: error.stack || "",
-    };
-  }
-
-  return {
-    errorName: "Error",
-    errorMessage:
-      typeof error === "string" ? error : "Unknown client error",
-    errorStack: "",
-  };
-}
-
 function trackCreatePipelineClientError(
   error: unknown,
   context: string,
   properties: Record<string, unknown> = {},
 ) {
-  const userId = cleanWorkspaceValue(properties.userId);
+  const userId =
+    cleanWorkspaceValue(
+      properties.userId,
+    );
+  const normalizedError =
+    error instanceof Error
+      ? error
+      : null;
 
   if (userId) {
-    identifyMixpanelUser(userId);
+    identifyMixpanelUser(
+      userId,
+    );
   }
 
-  trackMixpanel("Client Error", {
-    source: "create_pipeline",
-    page: "create_outreach_list",
-    context,
-    pathname:
-      typeof window !== "undefined"
-        ? window.location.pathname
-        : "",
-    ...getClientErrorDetails(error),
-    ...properties,
-  });
+  trackMixpanel(
+    "Client Error",
+    {
+      source:
+        "create_pipeline",
+      page:
+        "create_outreach_list",
+      context,
+      errorName:
+        normalizedError?.name ||
+        "Error",
+    },
+  );
 }
 
 type OutreachTemplate = {
@@ -1393,6 +1387,7 @@ export default function CreateOutreachListPage({
     useState<PipelineStage[]>(DEFAULT_SETTINGS_STAGES);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
+  const createPipelineViewedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -1475,26 +1470,6 @@ export default function CreateOutreachListPage({
                 );
               });
 
-              trackMixpanel("Create Pipeline Stages Loaded", {
-                userId: user.uid,
-                source: "create_pipeline",
-                organisationId: context.organisationId,
-                workspaceId: context.workspaceId,
-                stageCount: nextStages.length,
-                stageNames: nextStages.map((stage) => stage.name),
-                stageIcons: nextStages.map(
-                  (stage) => stage.icon || "circle",
-                ),
-                storageSource:
-                  savedStages.length > 0
-                    ? "firestore_settings"
-                    : "defaults",
-                firestorePath:
-                  `Organisation/${context.organisationId}` +
-                  `/WorkSpace/${context.workspaceId}` +
-                  `/settings/pipelineStages`,
-                categoriesSource: "pipeline_stages",
-              });
             },
             (settingsError) => {
               if (cancelled) return;
@@ -1571,6 +1546,41 @@ export default function CreateOutreachListPage({
   const businessId = workspaceReadId;
   const projectId = workspaceId;
 
+  useEffect(() => {
+    if (
+      createPipelineViewedRef.current ||
+      !currentUser?.uid ||
+      !workspaceContext ||
+      !settingsStagesLoaded
+    ) {
+      return;
+    }
+
+    createPipelineViewedRef.current =
+      true;
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Create Pipeline Viewed",
+      {
+        source:
+          "create_pipeline",
+        stageCount:
+          settingsStages.length,
+        templateCount:
+          TEMPLATES.length,
+      },
+    );
+  }, [
+    currentUser?.uid,
+    settingsStages.length,
+    settingsStagesLoaded,
+    workspaceContext,
+  ]);
+
   const filteredTemplates = useMemo(() => {
     const q = query.trim().toLowerCase();
 
@@ -1583,7 +1593,41 @@ export default function CreateOutreachListPage({
     );
   }, [query]);
 
+  function trackCreatePipelineEvent(
+    eventName: string,
+    properties: Record<
+      string,
+      unknown
+    > = {},
+  ) {
+    if (!currentUser?.uid) {
+      return;
+    }
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      eventName,
+      {
+        source:
+          "create_pipeline",
+        ...properties,
+      },
+    );
+  }
+
   function closeModal() {
+    trackCreatePipelineEvent(
+      "Pipeline Creation Exited",
+      {
+        screen,
+        templateId:
+          selectedTemplate.id,
+      },
+    );
+
     if (onClose) {
       onClose();
       return;
@@ -1597,7 +1641,52 @@ export default function CreateOutreachListPage({
     router.push("/pipeline");
   }
 
+  function selectTemplate(
+    template: OutreachTemplate,
+  ) {
+    if (
+      template.id !==
+      selectedTemplate.id
+    ) {
+      trackCreatePipelineEvent(
+        "Pipeline Template Selected",
+        {
+          templateId:
+            template.id,
+        },
+      );
+    }
+
+    setSelectedTemplate(
+      template,
+    );
+  }
+
+  function previewSelectedTemplate() {
+    trackCreatePipelineEvent(
+      "Pipeline Template Previewed",
+      {
+        templateId:
+          selectedTemplate.id,
+      },
+    );
+
+    setScreen(
+      "preview",
+    );
+  }
+
   function startNaming(template: OutreachTemplate) {
+    trackCreatePipelineEvent(
+      "Pipeline Naming Started",
+      {
+        templateId:
+          template.id,
+        fromScreen:
+          screen,
+      },
+    );
+
     setSelectedTemplate(template);
     setListName(template.name);
     setStages(
@@ -1844,19 +1933,26 @@ export default function CreateOutreachListPage({
 
       await batch.commit();
 
-      trackMixpanel("Pipeline Created", {
-        userId: workspaceReadId,
-        source: "create_pipeline",
-        organisationId,
-        workspaceId,
-        pipelineId: pipelineRef.id,
-        templateId: selectedTemplate.id,
-        stageCount: normalizedStages.length,
-        stagesSource: "workspace_settings",
-        categoryCount: settingsStages.length,
-        categoriesLoaded: settingsStagesLoaded,
-        categoriesSource: "pipeline_stages",
-      });
+      identifyMixpanelUser(
+        workspaceReadId,
+      );
+
+      trackMixpanel(
+        "Pipeline Created",
+        {
+          source:
+            "create_pipeline",
+          templateId:
+            selectedTemplate.id,
+          stageCount:
+            normalizedStages.length,
+          selectedCategoryCount:
+            selectedUseCases.size,
+          customizedName:
+            name !==
+            selectedTemplate.name,
+        },
+      );
 
       onClose?.();
 
@@ -2008,7 +2104,7 @@ export default function CreateOutreachListPage({
                         key={template.id}
                         type="button"
                         aria-selected={selected}
-                        onClick={() => setSelectedTemplate(template)}
+                        onClick={() => selectTemplate(template)}
                         onDoubleClick={() => startNaming(template)}
                         className={[
                           "flex w-full items-center gap-4 rounded-[14px] p-3 text-left transition-all ring-1",
@@ -2066,7 +2162,7 @@ export default function CreateOutreachListPage({
               <div className="flex h-[48px] items-center justify-end border-t border-[#EDEDED] bg-white px-4">
                 <button
                   type="button"
-                  onClick={() => setScreen("preview")}
+                  onClick={previewSelectedTemplate}
                   className="inline-flex h-9 items-center rounded-[10px] border border-[#E7E7EC] bg-white px-3.5 text-[13px] font-semibold text-[#27272A] shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all hover:border-[#D9D9E3] hover:bg-[#FCFCFD]"
                 >
                   Preview template

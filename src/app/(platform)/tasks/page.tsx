@@ -3218,6 +3218,7 @@ function TasksPageContent() {
   const [searchQuery, setSearchQuery] = useState("");
 
   const taskBackendSyncKeyRef = useRef("");
+  const tasksViewedRef = useRef(false);
   const sortRef = useRef<HTMLDivElement | null>(null);
   const filterRef = useRef<HTMLDivElement | null>(null);
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
@@ -3741,6 +3742,42 @@ function TasksPageContent() {
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      tasksViewedRef.current ||
+      loading ||
+      !authenticatedUid ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    tasksViewedRef.current =
+      true;
+
+    identifyMixpanelUser(
+      authenticatedUid,
+    );
+
+    trackMixpanel(
+      "Tasks Viewed",
+      {
+        source:
+          "tasks",
+        taskCreationMode:
+          taskAutomationSettings.taskCreationMode,
+        autoUpdateTasks:
+          taskAutomationSettings.autoUpdateTasks,
+      },
+    );
+  }, [
+    authenticatedUid,
+    loading,
+    taskAutomationSettings.autoUpdateTasks,
+    taskAutomationSettings.taskCreationMode,
+    workspaceContext,
+  ]);
+
   const recordsForPicker = useMemo(() => {
     const taskRecords = tasks
       .map(getTaskRecord)
@@ -3816,6 +3853,26 @@ function TasksPageContent() {
     tasks,
     teamMembers,
   ]);
+
+  function openTaskCreate() {
+    if (authenticatedUid) {
+      identifyMixpanelUser(
+        authenticatedUid,
+      );
+
+      trackMixpanel(
+        "Task Create Opened",
+        {
+          source:
+            "tasks",
+          taskCreationMode:
+            taskAutomationSettings.taskCreationMode,
+        },
+      );
+    }
+
+    setShowCreate(true);
+  }
 
   const visibleTasks = useMemo(() => {
     let output = [...tasks];
@@ -3932,26 +3989,33 @@ function TasksPageContent() {
       });
 
       if (authenticatedUid) {
-        identifyMixpanelUser(authenticatedUid);
-        trackMixpanel("Task Created", {
-          userId: authenticatedUid,
-          source: "tasks",
-          taskId: taskRef.id,
-          title: data.title,
-          dueDate: data.dueDate || "",
-          recordId: data.recordId || "",
-          recordName: data.recordName || "",
-          recordSource: resolvedRecordSource,
-          assignedToId:
-            data.assignedToId || currentUserProfile.id || "",
-          creationSource: "manual",
-          taskCreationMode:
-            taskAutomationSettings.taskCreationMode,
-          hasDueDate: Boolean(data.dueDate),
-          hasRelatedRecord: Boolean(data.recordId),
-          organisationId: workspaceContext.organisationId,
-          workspaceId: workspaceContext.workspaceId,
-        });
+        identifyMixpanelUser(
+          authenticatedUid,
+        );
+
+        trackMixpanel(
+          "Task Created",
+          {
+            source:
+              "tasks",
+            creationMethod:
+              "manual",
+            recordSource:
+              resolvedRecordSource,
+            taskCreationMode:
+              taskAutomationSettings.taskCreationMode,
+            hasDueDate:
+              Boolean(
+                data.dueDate,
+              ),
+            hasRelatedRecord:
+              Boolean(
+                data.recordId,
+              ),
+            createMore:
+              createMore,
+          },
+        );
       }
 
       // Realtime listeners above are the source of truth. Keep this fallback
@@ -4014,25 +4078,33 @@ function TasksPageContent() {
         },
       );
 
-      // Only track the open -> completed transition.
-      // Reopening a task must not create another "Task Completed" event.
-      if (completed && authenticatedUid) {
-        identifyMixpanelUser(authenticatedUid);
-        trackMixpanel("Task Completed", {
-          userId: authenticatedUid,
-          source: "tasks",
-          taskId: task.id,
-          title: task.title,
-          dueDate: task.dueDate || "",
-          recordId: task.recordId || "",
-          recordName: task.recordName || "",
-          recordSource: task.recordSource || "workspace",
-          assignedToId: task.assignedToId || "",
-          hasDueDate: Boolean(task.dueDate),
-          hasRelatedRecord: Boolean(task.recordId),
-          organisationId: workspaceContext.organisationId,
-          workspaceId: workspaceContext.workspaceId,
-        });
+      if (authenticatedUid) {
+        identifyMixpanelUser(
+          authenticatedUid,
+        );
+
+        trackMixpanel(
+          "Task Updated",
+          {
+            source:
+              "tasks",
+            action:
+              completed
+                ? "completed"
+                : "reopened",
+            recordSource:
+              task.recordSource ||
+              "workspace",
+            hasDueDate:
+              Boolean(
+                task.dueDate,
+              ),
+            hasRelatedRecord:
+              Boolean(
+                task.recordId,
+              ),
+          },
+        );
       }
     },
     [authenticatedUid, workspaceContext],
@@ -4042,7 +4114,41 @@ function TasksPageContent() {
     async (task: TaskItem) => {
       if (!task.firestorePath) return;
 
-      await deleteDoc(doc(db, task.firestorePath));
+      await deleteDoc(
+        doc(
+          db,
+          task.firestorePath,
+        ),
+      );
+
+      if (authenticatedUid) {
+        identifyMixpanelUser(
+          authenticatedUid,
+        );
+
+        trackMixpanel(
+          "Task Deleted",
+          {
+            source:
+              "tasks",
+            method:
+              "tasks_table",
+            recordSource:
+              task.recordSource ||
+              "workspace",
+            wasCompleted:
+              task.done,
+            hasDueDate:
+              Boolean(
+                task.dueDate,
+              ),
+            hasRelatedRecord:
+              Boolean(
+                task.recordId,
+              ),
+          },
+        );
+      }
 
       setTasks((currentTasks) =>
         currentTasks.filter(
@@ -4050,7 +4156,7 @@ function TasksPageContent() {
         ),
       );
     },
-    [],
+    [authenticatedUid],
   );
 
   const handleDismissTaskSuggestion = useCallback(
@@ -4066,6 +4172,31 @@ function TasksPageContent() {
           dismissedByUid: authenticatedUid || null,
           updatedAt: serverTimestamp(),
         });
+
+        if (authenticatedUid) {
+          identifyMixpanelUser(
+            authenticatedUid,
+          );
+
+          trackMixpanel(
+            "Task Suggestion Dismissed",
+            {
+              source:
+                "tasks",
+              hasDueDate:
+                Boolean(
+                  suggestion.dueDate,
+                ),
+              hasRelatedRecord:
+                Boolean(
+                  suggestion.relationshipId ||
+                    suggestion.recordId,
+                ),
+              recordSource:
+                suggestion.recordSource,
+            },
+          );
+        }
       } finally {
         setSuggestionActionId("");
       }
@@ -4134,6 +4265,56 @@ function TasksPageContent() {
         });
 
         await batch.commit();
+
+        if (authenticatedUid) {
+          identifyMixpanelUser(
+            authenticatedUid,
+          );
+
+          trackMixpanel(
+            "Task Suggestion Accepted",
+            {
+              source:
+                "tasks",
+              hasDueDate:
+                Boolean(
+                  suggestion.dueDate,
+                ),
+              hasRelatedRecord:
+                Boolean(
+                  suggestion.relationshipId ||
+                    suggestion.recordId,
+                ),
+              recordSource:
+                suggestion.recordSource,
+            },
+          );
+
+          trackMixpanel(
+            "Task Created",
+            {
+              source:
+                "tasks",
+              creationMethod:
+                "suggestion",
+              recordSource:
+                suggestion.recordSource,
+              taskCreationMode:
+                "Suggested",
+              hasDueDate:
+                Boolean(
+                  suggestion.dueDate,
+                ),
+              hasRelatedRecord:
+                Boolean(
+                  suggestion.relationshipId ||
+                    suggestion.recordId,
+                ),
+              createMore:
+                false,
+            },
+          );
+        }
       } finally {
         setSuggestionActionId("");
       }
@@ -4238,7 +4419,7 @@ function TasksPageContent() {
 
             <button
               type="button"
-              onClick={() => setShowCreate(true)}
+              onClick={openTaskCreate}
               className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-white px-3 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA]"
             >
               <Plus size={14} strokeWidth={1.8} />
@@ -4428,7 +4609,7 @@ function TasksPageContent() {
               <div className="h-5 w-5 animate-spin rounded-full border-2 border-black/[0.08] border-t-[#8677FF]" />
             </div>
           ) : visibleTasks.length === 0 ? (
-            <EmptyState onCreate={() => setShowCreate(true)} />
+            <EmptyState onCreate={openTaskCreate} />
           ) : (
             <TaskTable
               tasks={visibleTasks}

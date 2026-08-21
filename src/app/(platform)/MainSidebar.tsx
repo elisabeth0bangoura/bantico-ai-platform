@@ -53,6 +53,10 @@ import {
 
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
@@ -1272,6 +1276,28 @@ function DesktopSidebar() {
     );
   }, [organisationId, workspaceId]);
 
+  function trackSidebarEvent(
+    eventName: string,
+    properties: Record<string, unknown> = {},
+  ) {
+    if (!currentUser?.uid) {
+      return;
+    }
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      eventName,
+      {
+        source:
+          "sidebar",
+        ...properties,
+      },
+    );
+  }
+
   const sidebarSections = useMemo<SidebarSection[]>(() => {
     // Every sidebar destination is a normal object with a literal href.
     // Only user-created records use their Firestore document ID in the URL.
@@ -2165,6 +2191,19 @@ function DesktopSidebar() {
 
     if (!nextProjectId) return;
 
+    if (
+      nextProjectId !==
+      effectiveProjectId
+    ) {
+      trackSidebarEvent(
+        "Project Switched",
+        {
+          projectCount:
+            projects.length,
+        },
+      );
+    }
+
     setAccountMenuOpen(false);
     setSelectedProjectId(nextProjectId);
 
@@ -2185,21 +2224,42 @@ function DesktopSidebar() {
   }
 
   function createNewDiscover() {
-    const href = "/discover";
-
     setOpenDiscoverSearchMenuId(null);
     setEditingDiscoverSearchId(null);
     setRenameDiscoverValue("");
     setRenameDiscoverError(null);
 
-    // The Discover page already treats /discover without a searchId as the
-    // new-search screen. Do not add an unsupported query parameter here.
-    router.replace(href, { scroll: false });
+    // If Discover is already mounted, navigating to the same pathname can be
+    // a no-op and its client-side search state stays alive. Ask the mounted
+    // Discover page to reset itself explicitly instead.
+    if (pathname === "/discover") {
+      window.dispatchEvent(
+        new CustomEvent(
+          "bantico:discover-new-search",
+        ),
+      );
+      return;
+    }
+
+    // From every other page a normal navigation mounts Discover in its empty
+    // new-search state.
+    router.push(
+      "/discover",
+      { scroll: false },
+    );
   }
 
   function openRelationshipListCreator(
     initialRecordType: "relationships" | "pipeline" | "watchlist" = "relationships",
   ) {
+    trackSidebarEvent(
+      "Relationship List Create Opened",
+      {
+        recordType:
+          initialRecordType,
+      },
+    );
+
     setRelationshipListName("");
     setRelationshipListRecordType(initialRecordType);
     setRelationshipRecordTypeMenuOpen(false);
@@ -2260,6 +2320,16 @@ function DesktopSidebar() {
         },
       );
 
+      trackSidebarEvent(
+        "Relationship List Created",
+        {
+          recordType:
+            relationshipListRecordType,
+          membershipMode:
+            "manual",
+        },
+      );
+
       setRelationshipCreateModalOpen(false);
       setRelationshipListName("");
       setRelationshipListRecordType("relationships");
@@ -2278,6 +2348,30 @@ function DesktopSidebar() {
 
     if (!workspaceRef || !listId || deletingRelationshipListId) return;
 
+    const deletedList =
+      lists.find(
+        (list) =>
+          cleanId(list.id) ===
+          listId,
+      );
+    const deletedListKind =
+      normalizeStatusKey(
+        deletedList?.type ||
+        deletedList?.view,
+      );
+    const recordType =
+      deletedListKind.includes(
+        "watchlist",
+      )
+        ? "watchlist"
+        : deletedListKind.includes(
+              "pipeline",
+            ) ||
+            deletedListKind.includes(
+              "board",
+            )
+          ? "pipeline"
+          : "relationships";
     const previousLists = lists;
 
     setOpenRelationshipListMenuId(null);
@@ -2294,6 +2388,13 @@ function DesktopSidebar() {
         status: "deleted",
         updatedAt: serverTimestamp(),
       });
+
+      trackSidebarEvent(
+        "Relationship List Deleted",
+        {
+          recordType,
+        },
+      );
 
       const activeListPath = `/records/${encodeURIComponent(listId)}`;
 
@@ -2365,6 +2466,10 @@ function DesktopSidebar() {
         { name: cleanedName },
       );
 
+      trackSidebarEvent(
+        "Discover Search Renamed",
+      );
+
       setEditingDiscoverSearchId(null);
       setRenameDiscoverValue("");
       setOpenDiscoverSearchMenuId(null);
@@ -2405,6 +2510,10 @@ function DesktopSidebar() {
           showInSidebar: false,
           updatedAt: serverTimestamp(),
         },
+      );
+
+      trackSidebarEvent(
+        "Discover Search Deleted",
       );
 
       if (currentDiscoverSearchId === discoverSearchId) {
@@ -2449,6 +2558,10 @@ function DesktopSidebar() {
           archived: true,
           updatedAt: serverTimestamp(),
         },
+      );
+
+      trackSidebarEvent(
+        "Tracked Search Deleted",
       );
 
       const selectedTrackedSearchId =
@@ -2974,7 +3087,15 @@ function DesktopSidebar() {
       <div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[6px]">
         <button
           type="button"
-          onClick={() => setRoadmapOpen(true)}
+          onClick={() => {
+            if (!roadmapOpen) {
+              trackSidebarEvent(
+                "Roadmap Viewed",
+              );
+            }
+
+            setRoadmapOpen(true);
+          }}
           aria-label="Roadmap and ideas"
           title={collapsed ? "Roadmap & ideas" : undefined}
           className={[

@@ -2594,6 +2594,31 @@ function EmbeddedCommentsPanel({
     await navigator.clipboard.writeText(
       transcript,
     );
+
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Reddit Thread Copied",
+        {
+          source:
+            "reddit_comments",
+          platform:
+            "reddit",
+          commentCount:
+            displayComments.length,
+          potentialRelationshipCount:
+            potentialComments.length,
+          needsReplyCount:
+            needsReplyComments.length,
+        },
+      );
+    }
   };
 
   const submitReply = async (
@@ -2775,39 +2800,23 @@ function EmbeddedCommentsPanel({
         trackMixpanel(
           "Comment Sent",
           {
-            userId:
-              currentUser.uid,
             source:
               "reddit_comments",
             platform:
               "reddit",
-            organisationId:
-              workspaceContext
-                .organisationId,
-            workspaceId:
-              workspaceContext
-                .workspaceId,
-            postId:
-              post.zernioPostId,
-            firestorePostId:
-              post.firestoreId,
-            subreddit:
-              post.subreddit,
-            commentId:
-              result.data?.commentId ||
-              "",
-            parentCommentId:
-              targetAtSend?.id ||
-              "",
             replyType:
               targetAtSend
                 ? "reply"
                 : "top_level",
-            targetUsername:
-              targetAtSend?.username ||
-              "",
             messageLength:
               cleanedReply.length,
+            targetIntent:
+              targetAtSend?.intent ||
+              "none",
+            targetNeededReply:
+              Boolean(
+                targetAtSend?.needsReply,
+              ),
           },
         );
       }
@@ -2860,6 +2869,40 @@ function EmbeddedCommentsPanel({
     await navigator.clipboard.writeText(
       comment.body,
     );
+
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      const isOwnComment =
+        /^you$/i.test(
+          comment.username,
+        ) ||
+        comment.username.toLowerCase() ===
+          post.author.toLowerCase();
+
+      trackMixpanel(
+        "Reddit Comment Copied",
+        {
+          source:
+            "reddit_comments",
+          platform:
+            "reddit",
+          isOwnComment,
+          intent:
+            comment.intent ||
+            "none",
+          needsReply:
+            Boolean(
+              comment.needsReply,
+            ),
+        },
+      );
+    }
 
     setActivityMenu(null);
   };
@@ -2958,6 +3001,29 @@ function EmbeddedCommentsPanel({
       ) {
         throw new Error(
           "Reddit did not confirm the comment deletion.",
+        );
+      }
+
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Reddit Comment Deleted",
+          {
+            source:
+              "reddit_comments",
+            platform:
+              "reddit",
+            wasReply:
+              Boolean(
+                comment.parentId,
+              ),
+          },
         );
       }
 
@@ -3598,6 +3664,9 @@ export default function CommentsRecordPage() {
       null,
     );
 
+  const commentsViewedRef =
+    useRef(false);
+
   useEffect(() => {
     return auth.onAuthStateChanged(
       (user) => {
@@ -3697,6 +3766,29 @@ export default function CommentsRecordPage() {
         setBasePosts(
           nextPosts,
         );
+
+        if (
+          !commentsViewedRef.current
+        ) {
+          commentsViewedRef.current =
+            true;
+
+          identifyMixpanelUser(
+            currentUserId,
+          );
+
+          trackMixpanel(
+            "Reddit Comments Viewed",
+            {
+              source:
+                "reddit_comments",
+              platform:
+                "reddit",
+              postCount:
+                nextPosts.length,
+            },
+          );
+        }
       },
       (error) => {
         console.error(
@@ -3900,6 +3992,54 @@ export default function CommentsRecordPage() {
     selectedPostId,
   ]);
 
+  const openPost =
+    useCallback(
+      (
+        post: PostRecord,
+      ) => {
+        if (
+          post.id ===
+          selectedPostId
+        ) {
+          return;
+        }
+
+        const currentUser =
+          auth.currentUser;
+
+        if (currentUser) {
+          identifyMixpanelUser(
+            currentUser.uid,
+          );
+
+          trackMixpanel(
+            "Reddit Post Opened",
+            {
+              source:
+                "reddit_comments",
+              platform:
+                "reddit",
+              status:
+                post.status,
+              commentCount:
+                post.commentCount,
+              potentialRelationshipCount:
+                post.potentialRelationships,
+              needsReplyCount:
+                post.needsReplyCount,
+            },
+          );
+        }
+
+        setSelectedPostId(
+          post.id,
+        );
+      },
+      [
+        selectedPostId,
+      ],
+    );
+
   const selectedPost =
     posts.find(
       (post) =>
@@ -3953,7 +4093,12 @@ export default function CommentsRecordPage() {
 
   const synchronizeComments =
     useCallback(
-      async () => {
+      async (
+        syncMethod:
+          | "manual"
+          | "automatic" =
+          "manual",
+      ) => {
         const user =
           auth.currentUser;
 
@@ -4014,6 +4159,36 @@ export default function CommentsRecordPage() {
           setSyncResult(
             result.data,
           );
+
+          identifyMixpanelUser(
+            user.uid,
+          );
+
+          trackMixpanel(
+            "Reddit Comments Synced",
+            {
+              source:
+                "reddit_comments",
+              platform:
+                "reddit",
+              syncMethod,
+              postsFound:
+                result.data.postsFound ??
+                0,
+              postsSynced:
+                result.data.postsSynced ??
+                0,
+              commentsSynced:
+                result.data.commentsSynced ??
+                0,
+              accountsQueried:
+                result.data.accountsQueried ??
+                0,
+              accountsFailed:
+                result.data.accountsFailed ??
+                0,
+            },
+          );
         } catch (error) {
           console.error(
             "Reddit comments could not be synchronized",
@@ -4058,7 +4233,9 @@ export default function CommentsRecordPage() {
     autoSyncedUidRef.current =
       syncKey;
 
-    void synchronizeComments();
+    void synchronizeComments(
+      "automatic",
+    );
   }, [
     currentUserId,
     synchronizeComments,
@@ -4662,8 +4839,8 @@ export default function CommentsRecordPage() {
                               post.id
                             }
                             onSelect={() => {
-                              setSelectedPostId(
-                                post.id,
+                              openPost(
+                                post,
                               );
                             }}
                           />

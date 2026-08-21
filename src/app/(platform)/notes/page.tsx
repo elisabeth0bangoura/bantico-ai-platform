@@ -45,6 +45,10 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
+import {
+  identifyMixpanelUser,
+  trackMixpanel,
+} from "@/components/analytics/MixpanelAnalytics";
 
 import NoteTakeComponent from "./[notesDetailId]/page";
 
@@ -3177,6 +3181,7 @@ export default function NotesPage() {
     useState<ViewSettingsPanel>("main");
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
   const sortRef = useRef<HTMLDivElement | null>(null);
+  const notesViewedRef = useRef(false);
   const [showSortMenu, setShowSortMenu] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
   const [authReady, setAuthReady] = useState(false);
@@ -3207,6 +3212,33 @@ export default function NotesPage() {
   const [redditAvatarOverrides, setRedditAvatarOverrides] = useState<
     Record<string, string>
   >({});
+
+  useEffect(() => {
+    if (
+      notesViewedRef.current ||
+      !authUser?.uid ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    notesViewedRef.current = true;
+
+    identifyMixpanelUser(
+      authUser.uid,
+    );
+
+    trackMixpanel(
+      "Notes Viewed",
+      {
+        source: "notes",
+      },
+    );
+  }, [
+    authUser?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const currentUserName =
     signedInUserName || resolveSignedInUserName({}, authUser);
@@ -4043,7 +4075,9 @@ export default function NotesPage() {
     kind: NotesTab,
     options: { isNew?: boolean } = {},
   ) {
-    if (!workspaceContext || !note.id) return;
+    if (!workspaceContext || !note.id) {
+      return false;
+    }
 
     const isTemplate = kind === "templates";
     const activeUserUid = authUser?.uid || "";
@@ -4142,15 +4176,33 @@ export default function NotesPage() {
 
     try {
       await setDoc(noteRef, payload, { merge: true });
+      return true;
     } catch (error) {
       console.error(
         "Failed to save Organisation note to Firebase:",
         error,
       );
+      return false;
     }
   }
 
   function createNote() {
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Note Create Opened",
+        {
+          source: "notes",
+        },
+      );
+    }
+
     setEditorOpen(false);
     setEditorMode("notes");
     setSelectedRecord(null);
@@ -4198,7 +4250,33 @@ export default function NotesPage() {
     setEditorOpen(true);
 
     setTemplates((current) => [nextTemplate, ...current]);
-    void saveNoteToFirebase(nextTemplate, "templates", { isNew: true });
+
+    void saveNoteToFirebase(
+      nextTemplate,
+      "templates",
+      { isNew: true },
+    ).then((saved) => {
+      const currentUser =
+        auth.currentUser;
+
+      if (
+        !saved ||
+        !currentUser
+      ) {
+        return;
+      }
+
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Template Created",
+        {
+          source: "notes",
+        },
+      );
+    });
   }
 
   function selectRecord(record: RecordItem) {
@@ -4237,14 +4315,112 @@ export default function NotesPage() {
     setEditorOpen(true);
 
     setNotes((current) => [nextNote, ...current]);
-    void saveNoteToFirebase(nextNote, "notes", { isNew: true });
+
+    void saveNoteToFirebase(
+      nextNote,
+      "notes",
+      { isNew: true },
+    ).then((saved) => {
+      const currentUser =
+        auth.currentUser;
+
+      if (
+        !saved ||
+        !currentUser
+      ) {
+        return;
+      }
+
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Note Created",
+        {
+          source: "notes",
+          recordType:
+            record.type.toLowerCase(),
+          recordSource:
+            record.source ||
+            "unknown",
+        },
+      );
+    });
   }
 
   function openExistingNote(note: NoteItem) {
+    const currentUser =
+      auth.currentUser;
+    const kind =
+      note.kind === "templates"
+        ? "template"
+        : "note";
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Note Opened",
+        {
+          source: "notes",
+          kind,
+          recordType:
+            note.record.type.toLowerCase(),
+          recordSource:
+            note.record.source ||
+            "unknown",
+          favorite:
+            note.favorite === true,
+          hasContent:
+            Boolean(
+              buildNotePreview(note) !==
+                "No content yet",
+            ),
+        },
+      );
+    }
+
     setSelectedRecord(note.record);
     setActiveNoteId(note.id);
-    setEditorMode(activeTab);
+    setEditorMode(
+      note.kind === "templates"
+        ? "templates"
+        : "notes",
+    );
     setEditorOpen(true);
+  }
+
+  function changeNotesTab(
+    nextTab: NotesTab,
+  ) {
+    if (nextTab === activeTab) {
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (currentUser) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      trackMixpanel(
+        "Notes Tab Viewed",
+        {
+          source: "notes",
+          tab:
+            nextTab === "templates"
+              ? "templates"
+              : "notes",
+        },
+      );
+    }
+
+    setActiveTab(nextTab);
   }
 
   function updateOpenNotePreview(
@@ -4338,7 +4514,7 @@ export default function NotesPage() {
         <header className="flex h-[48px] shrink-0 items-center gap-2 border-b border-black/[0.06] px-4">
           <TopTab
             active={activeTab === "notes"}
-            onClick={() => setActiveTab("notes")}
+            onClick={() => changeNotesTab("notes")}
             icon={<FileText size={15} strokeWidth={2} />}
             label="Notes"
             count={notes.length}
@@ -4346,7 +4522,7 @@ export default function NotesPage() {
 
           <TopTab
             active={activeTab === "templates"}
-            onClick={() => setActiveTab("templates")}
+            onClick={() => changeNotesTab("templates")}
             icon={<FileText size={15} strokeWidth={2} />}
             label="Templates"
             count={templates.length}

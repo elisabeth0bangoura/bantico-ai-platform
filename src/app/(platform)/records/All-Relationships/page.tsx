@@ -2968,6 +2968,8 @@ export default function PeoplePage() {
   const visiblePeopleRef = useRef<Person[]>(people);
   const analyzedRolesRef = useRef<Map<string, string>>(new Map());
   const analyzedTagsRef = useRef<Map<string, string[]>>(new Map());
+  const relationshipsViewedRef = useRef(false);
+  const relationshipCreateViewedRef = useRef(false);
 
   // Read this user's data directly from the existing Firebase Auth session.
   const currentUserId = authenticatedUserId;
@@ -3070,6 +3072,81 @@ export default function PeoplePage() {
     if (!currentUserId || relationshipsLoading) return;
     saveCachedPeople(currentUserId, people);
   }, [currentUserId, people, relationshipsLoading]);
+
+  useEffect(() => {
+    if (
+      relationshipsViewedRef.current ||
+      relationshipsLoading ||
+      !currentUserId ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    relationshipsViewedRef.current = true;
+
+    identifyMixpanelUser(
+      currentUserId,
+    );
+
+    trackMixpanel(
+      "Relationships Viewed",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        relationshipCount:
+          people.length,
+      },
+    );
+  }, [
+    currentUserId,
+    people.length,
+    relationshipsLoading,
+    workspaceContext,
+  ]);
+
+  useEffect(() => {
+    if (!showNewPersonModal) {
+      relationshipCreateViewedRef.current =
+        false;
+      return;
+    }
+
+    if (
+      relationshipCreateViewedRef.current ||
+      !authenticatedUserId
+    ) {
+      return;
+    }
+
+    relationshipCreateViewedRef.current =
+      true;
+
+    identifyMixpanelUser(
+      authenticatedUserId,
+    );
+
+    trackMixpanel(
+      "Relationship Create Opened",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        conversationCandidateCount:
+          conversationCandidates.length,
+        opportunityCandidateCount:
+          opportunityCandidates.length,
+      },
+    );
+  }, [
+    authenticatedUserId,
+    conversationCandidates.length,
+    opportunityCandidates.length,
+    showNewPersonModal,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext) {
@@ -4006,16 +4083,26 @@ async function addPersonToList(person: Person, listId: string) {
 
     setWorkspaceLoadError("");
 
-    identifyMixpanelUser(authenticatedUserId);
-    trackMixpanel("Relationship Added To List", {
-      userId: authenticatedUserId,
-      organisationId: workspaceContext.organisationId,
-      workspaceId: workspaceContext.workspaceId,
-      relationshipId: relationshipDocumentId,
-      redditUsername,
-      listId,
-      source: "all_relationships_hover",
-    });
+    identifyMixpanelUser(
+      authenticatedUserId,
+    );
+
+    trackMixpanel(
+      "Relationship List Updated",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        action:
+          "added",
+        method:
+          "relationship_hover",
+        listCount:
+          listPickerMembershipIds.size +
+          1,
+      },
+    );
   } catch (error) {
     console.error("Relationship could not be added to list", error);
     setListPickerError(
@@ -4078,6 +4165,22 @@ async function createListAndAddPerson() {
       },
     );
 
+    identifyMixpanelUser(
+      authenticatedUserId,
+    );
+
+    trackMixpanel(
+      "Relationship List Created",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        method:
+          "relationship_hover",
+      },
+    );
+
     // Allow the add operation while the create flag is still active.
     setListActionLoadingId(null);
     await addPersonToList(listPickerPerson, listRef.id);
@@ -4099,6 +4202,33 @@ function openPersonEvidence(person: Person) {
     normalizeRedditUsername(person.redditUsername),
   )}`;
   const url = person.latestEvidenceUrl || profileUrl;
+  const currentUser =
+    auth.currentUser;
+
+  if (currentUser) {
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Evidence Opened",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        evidenceType:
+          person.latestEvidenceUrl
+            ? "opportunity_evidence"
+            : "reddit_profile",
+        hasOpportunity:
+          Boolean(
+            person.latestEvidenceUrl ||
+              person.opportunityReason,
+          ),
+      },
+    );
+  }
 
   window.open(url, "_blank", "noopener,noreferrer");
 }
@@ -4192,6 +4322,39 @@ async function addPersonToWatchlist(person: Person) {
     );
 
     await batch.commit();
+
+    if (
+      !existingWatchlistEntry.exists()
+    ) {
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Watchlist Added",
+          {
+            source:
+              "relationships",
+            platform:
+              "reddit",
+            stage:
+              person.stage,
+            hasEvidence:
+              Boolean(
+                person.latestEvidenceUrl,
+              ),
+            hasConversation:
+              Boolean(
+                person.redditChatId,
+              ),
+          },
+        );
+      }
+    }
 
     // Immediate UI response; the realtime Firestore listener remains the
     // authoritative source and will reconcile this set.
@@ -4343,6 +4506,43 @@ function openPersonDetails(
     } catch {
       // Ignore browser storage failures.
     }
+  }
+
+  const currentUser =
+    auth.currentUser;
+
+  if (currentUser) {
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Relationship Opened",
+      {
+        source:
+          "relationships",
+        platform:
+          "reddit",
+        stage:
+          person.stage,
+        focus:
+          focus ||
+          "overview",
+        hasConversation:
+          Boolean(
+            person.redditChatId,
+          ),
+        hasOpportunity:
+          Boolean(
+            person.latestEvidenceUrl ||
+              person.opportunityReason,
+          ),
+        hasEmail:
+          Boolean(
+            person.email,
+          ),
+      },
+    );
   }
 
   const queryString = detailParams.toString();
@@ -5397,23 +5597,21 @@ function openPersonDetails(
       if (isNewRelationship) {
         identifyMixpanelUser(authenticatedUserId);
 
-        trackMixpanel("Relationship Created", {
-          userId: authenticatedUserId,
-          relationshipId: relationshipDocumentId,
-          redditUsername: candidate.redditUsername,
-          source: "all_relationships",
-          relationshipOrigin: candidate.origin,
-          sourceDocumentId: candidate.sourceDocumentId,
-          trackedSearchId:
-            candidate.origin === "opportunity"
-              ? candidate.trackedSearchId || ""
-              : "",
-          opportunityResultId:
-            candidate.origin === "opportunity"
-              ? candidate.sourceDocumentId
-              : "",
-          stage: candidate.stage,
-        });
+        trackMixpanel(
+          "Relationship Created",
+          {
+            source:
+              "relationships",
+            platform:
+              "reddit",
+            creationMethod:
+              "relationship_picker",
+            relationshipOrigin:
+              candidate.origin,
+            stage:
+              candidate.stage,
+          },
+        );
       }
 
       setShowNewPersonModal(false);
@@ -5459,6 +5657,28 @@ function openPersonDetails(
         visibleColumnOrder.map((column) => getExportValue(person, column)),
       ),
     ]);
+
+    if (authenticatedUserId) {
+      identifyMixpanelUser(
+        authenticatedUserId,
+      );
+
+      trackMixpanel(
+        "Relationships CSV Exported",
+        {
+          source:
+            "relationships",
+          exportedCount:
+            rows.length,
+          columnCount:
+            visibleColumnOrder.length,
+          filtered:
+            rows.length !==
+            people.length,
+        },
+      );
+    }
+
     setOpenMenu(null);
   }
 
@@ -5479,6 +5699,23 @@ function openPersonDetails(
         "Reddit",
       ],
     ]);
+
+    if (authenticatedUserId) {
+      identifyMixpanelUser(
+        authenticatedUserId,
+      );
+
+      trackMixpanel(
+        "Relationships Import Template Downloaded",
+        {
+          source:
+            "relationships",
+          columnCount:
+            importTemplateColumns.length,
+        },
+      );
+    }
+
     setOpenMenu(null);
   }
 
@@ -5488,7 +5725,7 @@ function openPersonDetails(
       !workspaceContext ||
       importedPeople.length === 0
     ) {
-      return;
+      return null;
     }
 
     const workspaceRef = getWorkspaceDocumentRef(
@@ -5496,6 +5733,8 @@ function openPersonDetails(
       workspaceContext.workspaceId,
     );
     const trackedNewRelationshipIds = new Set<string>();
+    let createdCount = 0;
+    let updatedCount = 0;
 
     for (let startIndex = 0; startIndex < importedPeople.length; startIndex += 400) {
       const batch = writeBatch(db);
@@ -5549,28 +5788,29 @@ function openPersonDetails(
 
       await batch.commit();
 
-      identifyMixpanelUser(authenticatedUserId);
-
       for (const item of preparedChunk) {
         if (
-          !item.isNewRelationship ||
-          trackedNewRelationshipIds.has(item.relationshipDocumentId)
+          item.isNewRelationship &&
+          !trackedNewRelationshipIds.has(
+            item.relationshipDocumentId,
+          )
         ) {
-          continue;
+          trackedNewRelationshipIds.add(
+            item.relationshipDocumentId,
+          );
+          createdCount += 1;
+        } else {
+          updatedCount += 1;
         }
-
-        trackedNewRelationshipIds.add(item.relationshipDocumentId);
-
-        trackMixpanel("Relationship Created", {
-          userId: authenticatedUserId,
-          relationshipId: item.relationshipDocumentId,
-          redditUsername: item.person.redditUsername,
-          source: "csv_import",
-          relationshipOrigin: "csv_import",
-          stage: item.person.stage,
-        });
       }
     }
+
+    return {
+      importedCount:
+        importedPeople.length,
+      createdCount,
+      updatedCount,
+    };
   }
 
   async function importCsvFile(file: File) {
@@ -5695,7 +5935,34 @@ function openPersonDetails(
         return next;
       });
 
-      await persistImportedPeople(importedPeople);
+      const importResult =
+        await persistImportedPeople(
+          importedPeople,
+        );
+
+      if (
+        importResult &&
+        authenticatedUserId
+      ) {
+        identifyMixpanelUser(
+          authenticatedUserId,
+        );
+
+        trackMixpanel(
+          "Relationships CSV Imported",
+          {
+            source:
+              "relationships",
+            importedCount:
+              importResult.importedCount,
+            createdCount:
+              importResult.createdCount,
+            updatedCount:
+              importResult.updatedCount,
+          },
+        );
+      }
+
       window.alert(
         `${importedPeople.length} relationship${importedPeople.length === 1 ? "" : "s"} imported successfully.`,
       );
@@ -6916,7 +7183,39 @@ function openPersonDetails(
                       <button
                         key={candidate.id}
                         type="button"
-                        onClick={() => setSelectedRelationshipCandidate(candidate)}
+                        onClick={() => {
+                          if (
+                            selectedRelationshipCandidate?.id !==
+                            candidate.id
+                          ) {
+                            const currentUser =
+                              auth.currentUser;
+
+                            if (currentUser) {
+                              identifyMixpanelUser(
+                                currentUser.uid,
+                              );
+
+                              trackMixpanel(
+                                "Relationship Candidate Selected",
+                                {
+                                  source:
+                                    "relationships",
+                                  platform:
+                                    "reddit",
+                                  relationshipOrigin:
+                                    candidate.origin,
+                                  stage:
+                                    candidate.stage,
+                                },
+                              );
+                            }
+                          }
+
+                          setSelectedRelationshipCandidate(
+                            candidate,
+                          );
+                        }}
                         onDoubleClick={() => {
                           setSelectedRelationshipCandidate(candidate);
                         }}

@@ -49,6 +49,7 @@ type MainTab =
   | "comment"
   | "thread"
   | "conversation"
+  | "relationship"
   | "activity";
 
 type NotificationRecord = {
@@ -107,6 +108,26 @@ type TimelineItem = {
   action: string;
   body: string;
   timestampMs: number;
+};
+
+type RelationshipContext = {
+  exists: boolean;
+  displayName: string;
+  stage: string;
+  whoTheyAre: string;
+  company: string;
+  nextStep: string;
+  source: string;
+};
+
+const EMPTY_RELATIONSHIP_CONTEXT: RelationshipContext = {
+  exists: false,
+  displayName: "",
+  stage: "",
+  whoTheyAre: "",
+  company: "",
+  nextStep: "",
+  source: "",
 };
 
 const EMPTY_NOTIFICATION: NotificationRecord = {
@@ -1288,47 +1309,82 @@ function mapRelatedComment(
 }
 
 async function findDocumentByIdentifiers({
-  userId,
+  workspaceContext,
   collectionNames,
   directIds,
   fieldValues,
 }: {
-  userId: string;
+  workspaceContext: BanticoWorkspaceContext;
   collectionNames: string[];
   directIds: string[];
   fieldValues: Array<{ field: string; value: string }>;
 }) {
-  const cleanDirectIds = Array.from(new Set(directIds.map(readString).filter(Boolean)));
-  const cleanFieldValues = fieldValues.filter(
-    ({ field, value }) => readString(field) && readString(value),
+  const cleanDirectIds = Array.from(
+    new Set(
+      directIds
+        .map(readString)
+        .filter(Boolean),
+    ),
   );
+  const cleanFieldValues =
+    fieldValues.filter(
+      ({ field, value }) =>
+        readString(field) &&
+        readString(value),
+    );
+
+  const workspacePath = [
+    "Organisation",
+    workspaceContext.organisationId,
+    "WorkSpace",
+    workspaceContext.workspaceId,
+  ] as const;
 
   for (const collectionName of collectionNames) {
     for (const directId of cleanDirectIds) {
       try {
-        const directSnapshot = await getDoc(
-          doc(db, "users", userId, collectionName, directId),
-        );
+        const directSnapshot =
+          await getDoc(
+            doc(
+              db,
+              ...workspacePath,
+              collectionName,
+              directId,
+            ),
+          );
 
-        if (directSnapshot.exists()) return directSnapshot;
+        if (directSnapshot.exists()) {
+          return directSnapshot;
+        }
       } catch {
-        // Continue through the compatible notification collections.
+        // Keep trying the compatible workspace collections.
       }
     }
 
     for (const { field, value } of cleanFieldValues) {
       try {
-        const result = await getDocs(
-          query(
-            collection(db, "users", userId, collectionName),
-            where(field, "==", value),
-            limit(1),
-          ),
-        );
+        const result =
+          await getDocs(
+            query(
+              collection(
+                db,
+                ...workspacePath,
+                collectionName,
+              ),
+              where(
+                field,
+                "==",
+                value,
+              ),
+              limit(1),
+            ),
+          );
 
-        if (!result.empty) return result.docs[0];
+        if (!result.empty) {
+          return result.docs[0];
+        }
       } catch {
-        // Different installations may not expose every optional collection.
+        // Optional collections/fields may not exist for every workspace.
       }
     }
   }
@@ -1336,13 +1392,123 @@ async function findDocumentByIdentifiers({
   return null;
 }
 
+function mapConversationMessageDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+  notification: NotificationRecord,
+): TimelineItem | null {
+  const data = snapshot.data();
+  const body =
+    readString(data.message) ||
+    readString(data.text) ||
+    readString(data.body) ||
+    readString(data.content) ||
+    readNestedString(data, [
+      ["message", "text"],
+      ["message", "body"],
+    ]);
+
+  if (!body) {
+    return null;
+  }
+
+  const direction = normalizeStatusKey(
+    data.direction ||
+      data.messageDirection ||
+      data.type,
+  );
+  const outgoing =
+    /outgoing|outbound|sent|self/.test(
+      direction,
+    );
+  const senderName =
+    normalizeRedditUsername(
+      data.senderName ||
+        data.authorName ||
+        data.redditUsername ||
+        data.username ||
+        readNestedString(data, [
+          ["sender", "username"],
+          ["from", "username"],
+        ]),
+    );
+
+  return {
+    id: `conversation-${snapshot.id}`,
+    kind: "message",
+    direction:
+      outgoing
+        ? "outgoing"
+        : "incoming",
+    actor:
+      outgoing
+        ? "You"
+        : senderName
+          ? `u/${senderName}`
+          : getNotificationActor(
+              notification,
+            ),
+    action:
+      outgoing
+        ? "sent a Reddit DM"
+        : "replied in your Reddit conversation",
+    body,
+    timestampMs:
+      toMillis(data.createdAt) ||
+      toMillis(data.sentAt) ||
+      toMillis(data.timestamp) ||
+      toMillis(data.syncedAt),
+  };
+}
+
+function mapRelationshipContext(
+  snapshot:
+    | QueryDocumentSnapshot<DocumentData>
+    | {
+        id: string;
+        data: () => DocumentData;
+      }
+    | null,
+): RelationshipContext {
+  if (!snapshot) {
+    return EMPTY_RELATIONSHIP_CONTEXT;
+  }
+
+  const data = snapshot.data();
+
+  return {
+    exists: true,
+    displayName:
+      readString(data.displayName) ||
+      readString(data.fullName) ||
+      readString(data.personName),
+    stage:
+      readString(data.stage) ||
+      readString(data.status),
+    whoTheyAre:
+      readString(data.whoTheyAre) ||
+      readString(data.role) ||
+      readString(data.need),
+    company:
+      readString(data.company) ||
+      readString(data.organisation) ||
+      readString(data.organization),
+    nextStep:
+      readString(data.nextStep) ||
+      readString(data.nextAction),
+    source:
+      readString(data.source) ||
+      readString(data.relationshipOrigin) ||
+      "reddit",
+  };
+}
+
 async function resolveNotificationProfileAvatar({
-  userId,
+  workspaceContext,
   notification,
   commentData,
   parentCommentData,
 }: {
-  userId: string;
+  workspaceContext: BanticoWorkspaceContext;
   notification: NotificationRecord;
   commentData?: DocumentData | null;
   parentCommentData?: DocumentData | null;
@@ -1389,7 +1555,7 @@ async function resolveNotificationProfileAvatar({
 
   const profileSnapshot = username
     ? await findDocumentByIdentifiers({
-        userId,
+        workspaceContext,
         collectionNames: ["redditProfiles"],
         directIds,
         fieldValues: profileFieldValues,
@@ -1409,7 +1575,7 @@ async function resolveNotificationProfileAvatar({
 
   const chatSnapshot = username
     ? await findDocumentByIdentifiers({
-        userId,
+        workspaceContext,
         collectionNames: ["redditChats"],
         directIds,
         fieldValues: chatFieldValues,
@@ -1674,6 +1840,14 @@ export default function NotificationDetailPage() {
     useState<RelatedComment | null>(null);
   const [parentComment, setParentComment] =
     useState<RelatedComment | null>(null);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [conversationMessages, setConversationMessages] =
+    useState<TimelineItem[]>([]);
+  const [relationshipContext, setRelationshipContext] =
+    useState<RelationshipContext>(
+      EMPTY_RELATIONSHIP_CONTEXT,
+    );
   const [activeTab, setActiveTab] = useState<MainTab>("overview");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1702,18 +1876,24 @@ export default function NotificationDetailPage() {
       setLoadError(null);
 
       try {
-        const workspaceContext =
+        const resolvedWorkspaceContext =
           await resolveBanticoWorkspaceContext(
             userId as string,
           );
+
+        if (!cancelled) {
+          setWorkspaceContext(
+            resolvedWorkspaceContext,
+          );
+        }
 
         const notificationRef =
           doc(
             db,
             "Organisation",
-            workspaceContext.organisationId,
+            resolvedWorkspaceContext.organisationId,
             "WorkSpace",
-            workspaceContext.workspaceId,
+            resolvedWorkspaceContext.workspaceId,
             "People",
             userId as string,
             "notifications",
@@ -1766,7 +1946,8 @@ export default function NotificationDetailPage() {
 
         const commentSnapshot = mappedNotification.commentId
           ? await findDocumentByIdentifiers({
-              userId: userId as string,
+              workspaceContext:
+                resolvedWorkspaceContext,
               collectionNames: [
                 "redditInboxComments",
                 "redditComments",
@@ -1783,18 +1964,46 @@ export default function NotificationDetailPage() {
             })
           : null;
 
+        const mappedNotificationKind =
+          getNotificationKind(
+            mappedNotification,
+          );
+        const mappedIsConversation =
+          mappedNotificationKind.includes(
+            "dm",
+          ) ||
+          mappedNotificationKind.includes(
+            "message",
+          );
+
         const mappedComment = commentSnapshot
-          ? mapRelatedComment(commentSnapshot, currentUsernames)
-          : mappedNotification.commentId || mappedNotification.message
+          ? mapRelatedComment(
+              commentSnapshot,
+              currentUsernames,
+            )
+          : !mappedIsConversation &&
+              (
+                mappedNotification.commentId ||
+                mappedNotification.message
+              )
             ? {
-                id: mappedNotification.commentId || mappedNotification.id,
-                text: mappedNotification.message,
-                author: mappedNotification.redditUsername,
-                subreddit: mappedNotification.subreddit,
-                url: mappedNotification.sourceUrl,
-                postId: mappedNotification.postId,
-                parentCommentId: mappedNotification.parentCommentId,
-                createdAtMs: mappedNotification.createdAtMs,
+                id:
+                  mappedNotification.commentId ||
+                  mappedNotification.id,
+                text:
+                  mappedNotification.message,
+                author:
+                  mappedNotification.redditUsername,
+                subreddit:
+                  mappedNotification.subreddit,
+                url:
+                  mappedNotification.sourceUrl,
+                postId:
+                  mappedNotification.postId,
+                parentCommentId:
+                  mappedNotification.parentCommentId,
+                createdAtMs:
+                  mappedNotification.createdAtMs,
                 isOwn: false,
               }
             : null;
@@ -1806,7 +2015,8 @@ export default function NotificationDetailPage() {
 
         const parentSnapshot = resolvedParentCommentId
           ? await findDocumentByIdentifiers({
-              userId: userId as string,
+              workspaceContext:
+                resolvedWorkspaceContext,
               collectionNames: [
                 "redditInboxComments",
                 "redditComments",
@@ -1827,7 +2037,8 @@ export default function NotificationDetailPage() {
           mappedNotification.postId || mappedComment?.postId || "";
         const postSnapshot = resolvedPostId
           ? await findDocumentByIdentifiers({
-              userId: userId as string,
+              workspaceContext:
+                resolvedWorkspaceContext,
               collectionNames: [
                 "redditInboxPosts",
                 "redditPosts",
@@ -1861,8 +2072,185 @@ export default function NotificationDetailPage() {
               }
             : null;
 
+        let nextConversationMessages:
+          TimelineItem[] = [];
+        let nextRelationshipContext =
+          EMPTY_RELATIONSHIP_CONTEXT;
+
+        if (mappedIsConversation) {
+          const conversationSnapshot =
+            await findDocumentByIdentifiers({
+              workspaceContext:
+                resolvedWorkspaceContext,
+              collectionNames: [
+                "redditChats",
+              ],
+              directIds: [
+                mappedNotification.chatId,
+                mappedNotification.conversationId,
+              ],
+              fieldValues: [
+                {
+                  field:
+                    "zernioConversationId",
+                  value:
+                    mappedNotification.conversationId,
+                },
+                {
+                  field:
+                    "conversationId",
+                  value:
+                    mappedNotification.conversationId,
+                },
+                {
+                  field:
+                    "platformConversationId",
+                  value:
+                    mappedNotification.conversationId,
+                },
+                {
+                  field:
+                    "chatId",
+                  value:
+                    mappedNotification.chatId,
+                },
+              ],
+            });
+
+          if (conversationSnapshot) {
+            try {
+              const messagesSnapshot =
+                await getDocs(
+                  collection(
+                    db,
+                    "Organisation",
+                    resolvedWorkspaceContext.organisationId,
+                    "WorkSpace",
+                    resolvedWorkspaceContext.workspaceId,
+                    "redditChats",
+                    conversationSnapshot.id,
+                    "messages",
+                  ),
+                );
+
+              nextConversationMessages =
+                messagesSnapshot.docs
+                  .map((messageSnapshot) =>
+                    mapConversationMessageDocument(
+                      messageSnapshot,
+                      mappedNotification,
+                    ),
+                  )
+                  .filter(
+                    (
+                      item,
+                    ): item is TimelineItem =>
+                      Boolean(item),
+                  )
+                  .sort(
+                    (first, second) =>
+                      first.timestampMs -
+                      second.timestampMs,
+                  );
+            } catch (error) {
+              console.error(
+                "Could not load Reddit conversation messages for notification context:",
+                error,
+              );
+            }
+          }
+
+          const notificationMessage =
+            mappedNotification.message.trim();
+
+          if (
+            notificationMessage &&
+            !nextConversationMessages.some(
+              (item) =>
+                item.body.trim() ===
+                notificationMessage,
+            )
+          ) {
+            nextConversationMessages.push({
+              id:
+                `notification-message-${mappedNotification.id}`,
+              kind:
+                "message",
+              direction:
+                "incoming",
+              actor:
+                getNotificationActor(
+                  mappedNotification,
+                ),
+              action:
+                "replied in your Reddit conversation",
+              body:
+                mappedNotification.message,
+              timestampMs:
+                mappedNotification.createdAtMs,
+            });
+
+            nextConversationMessages.sort(
+              (first, second) =>
+                first.timestampMs -
+                second.timestampMs,
+            );
+          }
+
+          const username =
+            normalizeRedditUsername(
+              mappedNotification.redditUsername,
+            );
+          const relationshipPersonKey =
+            username
+              ? `reddit:${username.toLowerCase()}`
+              : "";
+          const relationshipSnapshot =
+            username
+              ? await findDocumentByIdentifiers({
+                  workspaceContext:
+                    resolvedWorkspaceContext,
+                  collectionNames: [
+                    "relationships",
+                  ],
+                  directIds: [
+                    relationshipPersonKey,
+                    encodeURIComponent(
+                      relationshipPersonKey,
+                    ),
+                  ],
+                  fieldValues: [
+                    {
+                      field:
+                        "personKey",
+                      value:
+                        relationshipPersonKey,
+                    },
+                    {
+                      field:
+                        "redditUsername",
+                      value:
+                        username,
+                    },
+                    {
+                      field:
+                        "username",
+                      value:
+                        username,
+                    },
+                  ],
+                })
+              : null;
+
+          nextRelationshipContext =
+            mapRelationshipContext(
+              relationshipSnapshot,
+            );
+        }
+
         const resolvedProfileAvatar = await resolveNotificationProfileAvatar({
-          userId: userId as string,
+          workspaceContext:
+            resolvedWorkspaceContext,
           notification: mappedNotification,
           commentData: commentSnapshot?.data() || null,
           parentCommentData: parentSnapshot?.data() || null,
@@ -1886,6 +2274,12 @@ export default function NotificationDetailPage() {
             : null,
         );
         setRelatedPost(mappedPost);
+        setConversationMessages(
+          nextConversationMessages,
+        );
+        setRelationshipContext(
+          nextRelationshipContext,
+        );
       } catch (error) {
         console.error("Notification details could not be loaded:", error);
         if (!cancelled) {
@@ -1925,38 +2319,44 @@ export default function NotificationDetailPage() {
       },
     ];
 
-    if (relatedPost || notification.postId || notification.sourceUrl) {
-      nextTabs.push({
-        id: "post",
-        label: "From post",
-        icon: <FileText className="h-[14px] w-[14px]" />,
-      });
-    }
-
-    if (relatedComment || notification.commentId) {
-      nextTabs.push({
-        id: "comment",
-        label: getNotificationKind(notification) === "reddit_comment_reply"
-          ? "Reply"
-          : "Comment",
-        icon: <MessageCircle className="h-[14px] w-[14px]" />,
-      });
-    }
-
-    if (parentComment || notification.parentCommentId) {
-      nextTabs.push({
-        id: "thread",
-        label: "Comment thread",
-        icon: <MessageCircle className="h-[14px] w-[14px]" />,
-      });
-    }
-
     if (isConversationNotification) {
       nextTabs.push({
         id: "conversation",
         label: "Conversation",
         icon: <MessageCircle className="h-[14px] w-[14px]" />,
       });
+
+      nextTabs.push({
+        id: "relationship",
+        label: "Relationship",
+        icon: <UserRound className="h-[14px] w-[14px]" />,
+      });
+    } else {
+      if (relatedPost || notification.postId || notification.sourceUrl) {
+        nextTabs.push({
+          id: "post",
+          label: "From post",
+          icon: <FileText className="h-[14px] w-[14px]" />,
+        });
+      }
+
+      if (relatedComment || notification.commentId) {
+        nextTabs.push({
+          id: "comment",
+          label: getNotificationKind(notification) === "reddit_comment_reply"
+            ? "Reply"
+            : "Comment",
+          icon: <MessageCircle className="h-[14px] w-[14px]" />,
+        });
+      }
+
+      if (parentComment || notification.parentCommentId) {
+        nextTabs.push({
+          id: "thread",
+          label: "Comment thread",
+          icon: <MessageCircle className="h-[14px] w-[14px]" />,
+        });
+      }
     }
 
     nextTabs.push({
@@ -1967,6 +2367,7 @@ export default function NotificationDetailPage() {
 
     return nextTabs;
   }, [
+    conversationMessages,
     isConversationNotification,
     notification,
     parentComment,
@@ -2017,6 +2418,7 @@ export default function NotificationDetailPage() {
               notification.postId,
           ),
         hasComment:
+          !isConversationNotification &&
           Boolean(
             relatedComment ||
               notification.commentId,
@@ -2092,6 +2494,13 @@ export default function NotificationDetailPage() {
   ]);
 
   const timeline = useMemo(() => {
+    if (
+      isConversationNotification &&
+      conversationMessages.length > 0
+    ) {
+      return conversationMessages;
+    }
+
     const items: TimelineItem[] = [];
 
     if (relatedPost) {
@@ -2378,6 +2787,135 @@ export default function NotificationDetailPage() {
 
   const renderMainContent = () => {
     if (activeTab === "overview") {
+      if (isConversationNotification) {
+        const recentMessages =
+          conversationMessages.slice(
+            -6,
+          );
+        const latestIncoming =
+          [...conversationMessages]
+            .reverse()
+            .find(
+              (item) =>
+                item.direction ===
+                "incoming",
+            );
+
+        return (
+          <div className="flex flex-col gap-[22px] px-[6px]">
+            <section>
+              <SectionHeader
+                title="Conversation context"
+                action={
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveTab(
+                        "conversation",
+                      )
+                    }
+                    className="h-6 rounded-[6px] px-1 text-[12px] text-[#777777] hover:bg-black/[0.03] hover:text-[#303030]"
+                  >
+                    Open conversation
+                  </button>
+                }
+              />
+
+              <div className="mt-1 rounded-[9px] border border-[#e6e6e6] bg-white px-4 pt-4">
+                <Timeline
+                  items={recentMessages}
+                  notification={
+                    notification
+                  }
+                />
+              </div>
+            </section>
+
+            {latestIncoming ? (
+              <section>
+                <SectionHeader title="Latest reply" />
+                <div className="rounded-[9px] border border-[#dedede] bg-[#f7f7f7] px-4 py-3">
+                  <div className="mb-1.5 text-[12px] font-medium text-[#606060]">
+                    {latestIncoming.actor}
+                  </div>
+                  <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
+                    {latestIncoming.body}
+                  </p>
+                </div>
+              </section>
+            ) : null}
+
+            <section>
+              <SectionHeader
+                title="Relationship context"
+                action={
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveTab(
+                        "relationship",
+                      )
+                    }
+                    className="h-6 rounded-[6px] px-1 text-[12px] text-[#777777] hover:bg-black/[0.03] hover:text-[#303030]"
+                  >
+                    See relationship
+                  </button>
+                }
+              />
+
+              {relationshipContext.exists ? (
+                <div className="grid gap-2 rounded-[9px] border border-[#e6e6e6] bg-white px-4 py-3 text-[13px]">
+                  {relationshipContext.stage ? (
+                    <div className="flex items-start justify-between gap-4">
+                      <span className="text-[#8a8a8a]">
+                        Stage
+                      </span>
+                      <span className="text-right font-medium text-[#303030]">
+                        {relationshipContext.stage}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {relationshipContext.whoTheyAre ? (
+                    <div className="flex items-start justify-between gap-4">
+                      <span className="text-[#8a8a8a]">
+                        Who they are
+                      </span>
+                      <span className="max-w-[70%] text-right text-[#404040]">
+                        {relationshipContext.whoTheyAre}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {relationshipContext.company ? (
+                    <div className="flex items-start justify-between gap-4">
+                      <span className="text-[#8a8a8a]">
+                        Company
+                      </span>
+                      <span className="max-w-[70%] text-right text-[#404040]">
+                        {relationshipContext.company}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <EmptyRow>
+                  This Reddit contact has not been saved as a relationship yet.
+                </EmptyRow>
+              )}
+            </section>
+
+            <section>
+              <SectionHeader title="Next step" />
+              <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
+                {relationshipContext.nextStep ||
+                  "Reply to the latest message and keep the conversation moving."}
+              </p>
+            </section>
+          </div>
+        );
+      }
+
       return (
         <div className="flex flex-col gap-[18px] px-[6px]">
           <section className="overflow-hidden rounded-[8px] border-[0.5px] border-[#dedede] bg-[#f7f7f7]">
@@ -2607,10 +3145,67 @@ export default function NotificationDetailPage() {
       return (
         <div className="px-[6px]">
           <SectionHeader title="Conversation" />
-          <Timeline
-            items={timeline.filter((item) => item.kind === "message")}
-            notification={notification}
-          />
+          <div className="mt-1 rounded-[9px] border border-[#e6e6e6] bg-white px-4 pt-4">
+            <Timeline
+              items={conversationMessages}
+              notification={notification}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    if (activeTab === "relationship") {
+      return (
+        <div className="px-[6px]">
+          <SectionHeader title="Relationship context" />
+
+          <div className="mt-1 overflow-hidden rounded-[9px] border border-[#e6e6e6] bg-white py-2">
+            <DetailRow
+              icon={<UserRound className="h-3.5 w-3.5" />}
+              label="Person"
+            >
+              <div className="px-[6px] text-[12px] font-medium text-[#303030]">
+                {relationshipContext.displayName ||
+                  getNotificationActor(notification)}
+              </div>
+            </DetailRow>
+
+            <DetailRow
+              icon={<Activity className="h-3.5 w-3.5" />}
+              label="Stage"
+            >
+              <div className="px-[6px] text-[12px] text-[#303030]">
+                {relationshipContext.stage || "Not set"}
+              </div>
+            </DetailRow>
+
+            <DetailRow
+              icon={<CircleUserRound className="h-3.5 w-3.5" />}
+              label="Who they are"
+            >
+              <div className="px-[6px] text-[12px] text-[#303030]">
+                {relationshipContext.whoTheyAre || "Not captured yet"}
+              </div>
+            </DetailRow>
+
+            <DetailRow
+              icon={<Globe2 className="h-3.5 w-3.5" />}
+              label="Company"
+            >
+              <div className="px-[6px] text-[12px] text-[#303030]">
+                {relationshipContext.company || "Not captured yet"}
+              </div>
+            </DetailRow>
+          </div>
+
+          <section className="mt-5">
+            <SectionHeader title="Next step" />
+            <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
+              {relationshipContext.nextStep ||
+                "Reply to the latest message and keep the conversation moving."}
+            </p>
+          </section>
         </div>
       );
     }
@@ -2872,7 +3467,9 @@ export default function NotificationDetailPage() {
       <aside className="flex w-[360px] shrink-0 flex-col bg-[#FAFAFA]">
         <div className="flex h-[44px] shrink-0 items-center justify-between px-[14px]">
           <span className="text-[13px] font-medium text-[#404040]">
-            Notification details
+            {isConversationNotification
+              ? "Relationship context"
+              : "Notification details"}
           </span>
           <button
             type="button"
@@ -2884,206 +3481,320 @@ export default function NotificationDetailPage() {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto pb-8">
-          <div className="py-[9px]">
-            <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Category">
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {getNotificationCategory(notification)}
-              </div>
-            </DetailRow>
-
-            <DetailRow icon={<Activity className="h-3.5 w-3.5" />} label="Type">
-              <div className="truncate px-[6px] text-[12px] text-[#303030]">
-                {getNotificationTypeLabel(notification)}
-              </div>
-            </DetailRow>
-
-            <DetailRow icon={<UserRound className="h-3.5 w-3.5" />} label="From">
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {getNotificationActor(notification)}
-              </div>
-            </DetailRow>
-
-            <DetailRow icon={<Globe2 className="h-3.5 w-3.5" />} label="Source">
-              <div className="px-[6px] text-[12px] text-[#303030]">Reddit</div>
-            </DetailRow>
-
-            <DetailRow icon={<CalendarDays className="h-3.5 w-3.5" />} label="Received">
-              <div className="px-[6px] text-[12px] text-[#505050]">
-                {formatRelativeTime(notification.createdAtMs)}
-              </div>
-            </DetailRow>
-
-            <DetailRow icon={<Check className="h-3.5 w-3.5" />} label="Status">
-              <div className="px-[6px] text-[12px] text-[#303030]">Read</div>
-            </DetailRow>
-
-            {notification.subreddit || relatedPost?.subreddit ? (
-              <DetailRow icon={<AtSign className="h-3.5 w-3.5" />} label="Subreddit">
-                <div className="px-[6px] text-[12px] text-[#303030]">
-                  r/{notification.subreddit || relatedPost?.subreddit}
-                </div>
-              </DetailRow>
-            ) : null}
-
-            <DetailRow icon={<ExternalLink className="h-3.5 w-3.5" />} label="Reddit">
-              {primarySourceUrl ? (
-                <a
-                  href={primarySourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={() =>
-                    trackNotificationSourceOpened(
-                      "details",
-                    )
-                  }
-                  className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"
+          {isConversationNotification ? (
+            <>
+              <div className="py-[9px]">
+                <DetailRow
+                  icon={<UserRound className="h-3.5 w-3.5" />}
+                  label="Person"
                 >
-                  <span className="min-w-0 flex-1 truncate">Open source</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              ) : (
-                <div className="px-[6px] text-[12px] text-[#aaaaaa]">No link</div>
-              )}
-            </DetailRow>
-          </div>
-
-          <section className="border-t border-[#eeeeee] py-[14px]">
-            <div className="mb-2 flex items-center justify-between px-[14px]">
-              <span className="text-[13px] font-medium text-[#404040]">
-                Related post
-              </span>
-              {relatedPost ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("post")}
-                  className="text-[11px] text-[#777777] hover:text-[#303030]"
-                >
-                  See post
-                </button>
-              ) : null}
-            </div>
-
-            <div className="px-[14px]">
-              {relatedPost ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("post")}
-                  className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
-                >
-                  <div className="line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
-                    {relatedPost.title}
+                  <div className="truncate px-[6px] text-[12px] font-medium text-[#303030]">
+                    {relationshipContext.displayName ||
+                      getNotificationActor(notification)}
                   </div>
-                  {relatedPost.subreddit ? (
-                    <div className="mt-1 text-[11px] text-[#999999]">
-                      r/{relatedPost.subreddit}
+                </DetailRow>
+
+                <DetailRow
+                  icon={<Activity className="h-3.5 w-3.5" />}
+                  label="Stage"
+                >
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    {relationshipContext.stage ||
+                      (relationshipContext.exists
+                        ? "Not set"
+                        : "Not saved")}
+                  </div>
+                </DetailRow>
+
+                <DetailRow
+                  icon={<CircleUserRound className="h-3.5 w-3.5" />}
+                  label="Who they are"
+                >
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    {relationshipContext.whoTheyAre || "Not captured yet"}
+                  </div>
+                </DetailRow>
+
+                {relationshipContext.company ? (
+                  <DetailRow
+                    icon={<Globe2 className="h-3.5 w-3.5" />}
+                    label="Company"
+                  >
+                    <div className="px-[6px] text-[12px] text-[#303030]">
+                      {relationshipContext.company}
+                    </div>
+                  </DetailRow>
+                ) : null}
+
+                <DetailRow
+                  icon={<MessageCircle className="h-3.5 w-3.5" />}
+                  label="Conversation"
+                >
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    {conversationMessages.length}{" "}
+                    {conversationMessages.length === 1
+                      ? "message"
+                      : "messages"}
+                  </div>
+                </DetailRow>
+
+                <DetailRow
+                  icon={<CalendarDays className="h-3.5 w-3.5" />}
+                  label="Last contact"
+                >
+                  <div className="px-[6px] text-[12px] text-[#505050]">
+                    {formatRelativeTime(
+                      conversationMessages.at(-1)?.timestampMs ||
+                        notification.createdAtMs,
+                    )}
+                  </div>
+                </DetailRow>
+
+                <DetailRow
+                  icon={<Globe2 className="h-3.5 w-3.5" />}
+                  label="Source"
+                >
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    Reddit DM
+                  </div>
+                </DetailRow>
+              </div>
+
+              <section className="border-t border-[#eeeeee] py-[14px]">
+                <div className="mb-2 flex items-center justify-between px-[14px]">
+                  <span className="text-[13px] font-medium text-[#404040]">
+                    Recent conversation
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("conversation")}
+                    className="text-[11px] text-[#777777] hover:text-[#303030]"
+                  >
+                    See all
+                  </button>
+                </div>
+
+                <div className="space-y-2 px-[14px]">
+                  {conversationMessages.slice(-3).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveTab("conversation")}
+                      className="block w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
+                    >
+                      <div className="text-[11px] font-medium text-[#777777]">
+                        {item.actor}
+                      </div>
+                      <div className="mt-0.5 line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
+                        {item.body}
+                      </div>
+                    </button>
+                  ))}
+
+                  {conversationMessages.length === 0 ? (
+                    <div className="text-[12px] text-[#aaaaaa]">
+                      Conversation history has not synced yet.
                     </div>
                   ) : null}
-                </button>
-              ) : (
-                <div className="text-[12px] text-[#aaaaaa]">
-                  Post details unavailable
                 </div>
-              )}
-            </div>
-          </section>
+              </section>
 
-          <section className="border-t border-[#eeeeee] py-[14px]">
-            <div className="mb-2 flex items-center justify-between px-[14px]">
-              <span className="text-[13px] font-medium text-[#404040]">
-                {getNotificationKind(notification) === "reddit_comment_reply"
-                  ? "Reply"
-                  : "Comment"}
-              </span>
-              {relatedComment ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("comment")}
-                  className="text-[11px] text-[#777777] hover:text-[#303030]"
-                >
-                  See all
-                </button>
+              <section className="border-t border-[#eeeeee] py-[14px]">
+                <div className="mb-2 px-[14px] text-[13px] font-medium text-[#404040]">
+                  Next step
+                </div>
+                <div className="px-[14px] text-[12px] leading-[18px] text-[#505050]">
+                  {relationshipContext.nextStep ||
+                    "Reply to the latest message and keep the conversation moving."}
+                </div>
+              </section>
+
+              {workspaceContext ? (
+                <section className="border-t border-[#eeeeee] px-[14px] py-[14px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      router.push(
+                        `/inbox/chats?organisationId=${encodeURIComponent(
+                          workspaceContext.organisationId,
+                        )}&workspaceId=${encodeURIComponent(
+                          workspaceContext.workspaceId,
+                        )}&userId=${encodeURIComponent(
+                          userId || "",
+                        )}`,
+                      )
+                    }
+                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[#dedede] bg-white px-2.5 text-[11px] font-medium text-[#404040] hover:bg-[#f5f5f5]"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    Open full conversation
+                  </button>
+                </section>
               ) : null}
-            </div>
-
-            <div className="px-[14px]">
-              {relatedComment ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("comment")}
-                  className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
-                >
-                  <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
-                    {relatedComment.text || notification.message}
+            </>
+          ) : (
+            <>
+              <div className="py-[9px]">
+                <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Category">
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    {getNotificationCategory(notification)}
                   </div>
-                </button>
-              ) : (
-                <div className="text-[12px] text-[#aaaaaa]">No comment</div>
-              )}
-            </div>
-          </section>
+                </DetailRow>
 
-          {parentComment ? (
-            <section className="border-t border-[#eeeeee] py-[14px]">
-              <div className="mb-2 flex items-center justify-between px-[14px]">
-                <span className="text-[13px] font-medium text-[#404040]">
-                  Your comment
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("thread")}
-                  className="text-[11px] text-[#777777] hover:text-[#303030]"
-                >
-                  See thread
-                </button>
+                <DetailRow icon={<Activity className="h-3.5 w-3.5" />} label="Type">
+                  <div className="truncate px-[6px] text-[12px] text-[#303030]">
+                    {getNotificationTypeLabel(notification)}
+                  </div>
+                </DetailRow>
+
+                <DetailRow icon={<UserRound className="h-3.5 w-3.5" />} label="From">
+                  <div className="px-[6px] text-[12px] text-[#303030]">
+                    {getNotificationActor(notification)}
+                  </div>
+                </DetailRow>
+
+                <DetailRow icon={<Globe2 className="h-3.5 w-3.5" />} label="Source">
+                  <div className="px-[6px] text-[12px] text-[#303030]">Reddit</div>
+                </DetailRow>
+
+                <DetailRow icon={<CalendarDays className="h-3.5 w-3.5" />} label="Received">
+                  <div className="px-[6px] text-[12px] text-[#505050]">
+                    {formatRelativeTime(notification.createdAtMs)}
+                  </div>
+                </DetailRow>
+
+                <DetailRow icon={<Check className="h-3.5 w-3.5" />} label="Status">
+                  <div className="px-[6px] text-[12px] text-[#303030]">Read</div>
+                </DetailRow>
+
+                {notification.subreddit || relatedPost?.subreddit ? (
+                  <DetailRow icon={<AtSign className="h-3.5 w-3.5" />} label="Subreddit">
+                    <div className="px-[6px] text-[12px] text-[#303030]">
+                      r/{notification.subreddit || relatedPost?.subreddit}
+                    </div>
+                  </DetailRow>
+                ) : null}
+
+                <DetailRow icon={<ExternalLink className="h-3.5 w-3.5" />} label="Reddit">
+                  {primarySourceUrl ? (
+                    <a
+                      href={primarySourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() =>
+                        trackNotificationSourceOpened(
+                          "details",
+                        )
+                      }
+                      className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"
+                    >
+                      <span className="min-w-0 flex-1 truncate">Open source</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ) : (
+                    <div className="px-[6px] text-[12px] text-[#aaaaaa]">No link</div>
+                  )}
+                </DetailRow>
               </div>
-              <div className="px-[14px]">
-                <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
-                  {parentComment.text}
+
+              <section className="border-t border-[#eeeeee] py-[14px]">
+                <div className="mb-2 flex items-center justify-between px-[14px]">
+                  <span className="text-[13px] font-medium text-[#404040]">
+                    Related post
+                  </span>
+                  {relatedPost ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("post")}
+                      className="text-[11px] text-[#777777] hover:text-[#303030]"
+                    >
+                      See post
+                    </button>
+                  ) : null}
                 </div>
-              </div>
-            </section>
-          ) : null}
 
-          <section className="border-t border-[#eeeeee] py-[14px]">
-            <div className="mb-2 flex items-center justify-between px-[14px]">
-              <span className="text-[13px] font-medium text-[#404040]">
-                Identifiers
-              </span>
-            </div>
-
-            {notification.postId ? (
-              <DetailRow icon={<FileText className="h-3.5 w-3.5" />} label="Post ID">
-                <div className="truncate px-[6px] text-[12px] text-[#505050]">
-                  {notification.postId}
+                <div className="px-[14px]">
+                  {relatedPost ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("post")}
+                      className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
+                    >
+                      <div className="line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
+                        {relatedPost.title}
+                      </div>
+                      {relatedPost.subreddit ? (
+                        <div className="mt-1 text-[11px] text-[#999999]">
+                          r/{relatedPost.subreddit}
+                        </div>
+                      ) : null}
+                    </button>
+                  ) : (
+                    <div className="text-[12px] text-[#aaaaaa]">
+                      Post details unavailable
+                    </div>
+                  )}
                 </div>
-              </DetailRow>
-            ) : null}
+              </section>
 
-            {notification.commentId ? (
-              <DetailRow icon={<MessageCircle className="h-3.5 w-3.5" />} label="Comment ID">
-                <div className="truncate px-[6px] text-[12px] text-[#505050]">
-                  {notification.commentId}
+              <section className="border-t border-[#eeeeee] py-[14px]">
+                <div className="mb-2 flex items-center justify-between px-[14px]">
+                  <span className="text-[13px] font-medium text-[#404040]">
+                    {getNotificationKind(notification) === "reddit_comment_reply"
+                      ? "Reply"
+                      : "Comment"}
+                  </span>
+                  {relatedComment ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("comment")}
+                      className="text-[11px] text-[#777777] hover:text-[#303030]"
+                    >
+                      See all
+                    </button>
+                  ) : null}
                 </div>
-              </DetailRow>
-            ) : null}
 
-            {notification.conversationId || notification.chatId ? (
-              <DetailRow icon={<MessageCircle className="h-3.5 w-3.5" />} label="Conversation">
-                <div className="truncate px-[6px] text-[12px] text-[#505050]">
-                  {notification.conversationId || notification.chatId}
+                <div className="px-[14px]">
+                  {relatedComment ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("comment")}
+                      className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
+                    >
+                      <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
+                        {relatedComment.text || notification.message}
+                      </div>
+                    </button>
+                  ) : (
+                    <div className="text-[12px] text-[#aaaaaa]">No comment</div>
+                  )}
                 </div>
-              </DetailRow>
-            ) : null}
+              </section>
 
-            {!notification.postId &&
-            !notification.commentId &&
-            !notification.conversationId &&
-            !notification.chatId ? (
-              <div className="px-[14px] text-[12px] text-[#aaaaaa]">
-                No identifiers available
-              </div>
-            ) : null}
-          </section>
+              {parentComment ? (
+                <section className="border-t border-[#eeeeee] py-[14px]">
+                  <div className="mb-2 flex items-center justify-between px-[14px]">
+                    <span className="text-[13px] font-medium text-[#404040]">
+                      Your comment
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("thread")}
+                      className="text-[11px] text-[#777777] hover:text-[#303030]"
+                    >
+                      See thread
+                    </button>
+                  </div>
+                  <div className="px-[14px]">
+                    <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
+                      {parentComment.text}
+                    </div>
+                  </div>
+                </section>
+              ) : null}
+            </>
+          )}
         </div>
       </aside>
     </main>

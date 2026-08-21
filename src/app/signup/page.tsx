@@ -12,6 +12,7 @@ import { useRouter } from "next/navigation";
 import {
   getAuth,
   GoogleAuthProvider,
+  onAuthStateChanged,
   signInWithCustomToken,
   signInWithPopup,
 } from "firebase/auth";
@@ -156,6 +157,9 @@ export default function SignUpPage() {
   const [googleBusy, setGoogleBusy] =
     useState(false);
 
+  const [authResolved, setAuthResolved] =
+    useState(false);
+
   const [error, setError] =
     useState<string | null>(
       null,
@@ -176,7 +180,46 @@ export default function SignUpPage() {
     useRef(false);
 
   useEffect(() => {
+    let settled = false;
+    let unsubscribe =
+      () => {};
+
+    unsubscribe =
+      onAuthStateChanged(
+        auth,
+        (user) => {
+          if (settled) {
+            return;
+          }
+
+          settled = true;
+          unsubscribe();
+
+          if (user) {
+            router.replace(
+              "/discover",
+            );
+            return;
+          }
+
+          setAuthResolved(
+            true,
+          );
+        },
+      );
+
+    return () => {
+      settled = true;
+      unsubscribe();
+    };
+  }, [
+    auth,
+    router,
+  ]);
+
+  useEffect(() => {
     if (
+      !authResolved ||
       typeof window ===
       "undefined"
     ) {
@@ -210,7 +253,7 @@ export default function SignUpPage() {
     if (storedEmail) {
       setEmail(storedEmail);
     }
-  }, []);
+  }, [authResolved]);
 
   const cleanEmail =
     email
@@ -856,6 +899,10 @@ export default function SignUpPage() {
     } finally {
       setGoogleBusy(false);
     }
+  }
+
+  if (!authResolved) {
+    return null;
   }
 
   return (

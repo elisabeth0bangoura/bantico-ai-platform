@@ -13,6 +13,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   GoogleAuthProvider,
   getAuth,
+  onAuthStateChanged,
   signInWithCustomToken,
   signInWithPopup,
 } from "firebase/auth";
@@ -317,6 +318,7 @@ function LoginPageContent() {
   const [step, setStep] = useState<"email" | "verify" | "check_inbox">("email");
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
+  const [authResolved, setAuthResolved] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [digits, setDigits] = useState<string[]>([
     "",
@@ -351,6 +353,67 @@ function LoginPageContent() {
       ).toLowerCase(),
     [searchParams],
   );
+
+  useEffect(() => {
+    let settled = false;
+    let unsubscribe =
+      () => {};
+
+    unsubscribe =
+      onAuthStateChanged(
+        auth,
+        (user) => {
+          if (settled) {
+            return;
+          }
+
+          settled = true;
+          unsubscribe();
+
+          if (user) {
+            if (
+              isTeamInviteLogin &&
+              inviteContext.nextUrl
+            ) {
+              router.replace(
+                inviteContext.nextUrl,
+              );
+              return;
+            }
+
+            if (
+              nextPath &&
+              !isTeamInviteLogin
+            ) {
+              router.replace(
+                nextPath,
+              );
+              return;
+            }
+
+            router.replace(
+              "/discover",
+            );
+            return;
+          }
+
+          setAuthResolved(
+            true,
+          );
+        },
+      );
+
+    return () => {
+      settled = true;
+      unsubscribe();
+    };
+  }, [
+    auth,
+    inviteContext.nextUrl,
+    isTeamInviteLogin,
+    nextPath,
+    router,
+  ]);
 
   useEffect(() => {
     if (
@@ -628,6 +691,10 @@ function LoginPageContent() {
     if (pasted.length === 6 && !busy) {
       void verifyCodeAndContinue(nextDigits.join(""));
     }
+  }
+
+  if (!authResolved) {
+    return <LoginFallback />;
   }
 
   if (isTeamInviteLogin && step === "check_inbox") {

@@ -17,7 +17,16 @@ import {
   signInWithCustomToken,
   signInWithPopup,
 } from "firebase/auth";
-import { collection, doc, getDoc, getDocs } from "firebase/firestore";
+import {
+  collection,
+  collectionGroup,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query as firestoreQuery,
+  where,
+} from "firebase/firestore";
 import axios from "axios";
 
 import { app, db } from "../../lib/firebaseClient";
@@ -26,6 +35,364 @@ const REQUEST_LOGIN_EMAIL_CODE_URL =
   process.env.NEXT_PUBLIC_REQUEST_LOGIN_EMAIL_CODE_URL;
 const GET_LOGIN_AUTH_TOKEN_URL =
   process.env.NEXT_PUBLIC_GET_LOGIN_AUTH_TOKEN_URL;
+
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY =
+  "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY =
+  "bantico.signup.workspaceId";
+
+function cleanWorkspaceId(
+  value: unknown,
+) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function persistWorkspaceIds(
+  ids: BanticoWorkspaceContext,
+) {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return;
+  }
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Storage must never block auth routing.
+  }
+}
+
+function readStoredWorkspaceIds():
+  BanticoWorkspaceContext {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  try {
+    return {
+      organisationId:
+        window.sessionStorage
+          .getItem(
+            ORGANISATION_ID_KEY,
+          )
+          ?.trim() ||
+        window.localStorage
+          .getItem(
+            "banticoOrganisationId",
+          )
+          ?.trim() ||
+        window.localStorage
+          .getItem(
+            "organisationId",
+          )
+          ?.trim() ||
+        "",
+      workspaceId:
+        window.sessionStorage
+          .getItem(
+            WORKSPACE_ID_KEY,
+          )
+          ?.trim() ||
+        window.localStorage
+          .getItem(
+            "bantico:selectedWorkspaceId",
+          )
+          ?.trim() ||
+        window.localStorage
+          .getItem(
+            "workspaceId",
+          )
+          ?.trim() ||
+        "",
+    };
+  } catch {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+}
+
+async function resolveBanticoWorkspaceContext(
+  uid: string,
+): Promise<BanticoWorkspaceContext> {
+  const stored =
+    readStoredWorkspaceIds();
+
+  if (
+    stored.organisationId &&
+    stored.workspaceId
+  ) {
+    const storedWorkspace =
+      await getDoc(
+        doc(
+          db,
+          "Organisation",
+          stored.organisationId,
+          "WorkSpace",
+          stored.workspaceId,
+        ),
+      );
+
+    if (
+      storedWorkspace.exists()
+    ) {
+      return stored;
+    }
+  }
+
+  const organisations =
+    await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+        ),
+        where(
+          "ownerUid",
+          "==",
+          uid,
+        ),
+        limit(5),
+      ),
+    );
+
+  const selectedWorkspaceHint =
+    typeof window !==
+    "undefined"
+      ? (
+          window.localStorage.getItem(
+            "bantico:selectedWorkspaceId",
+          ) ||
+          window.localStorage.getItem(
+            "workspaceId",
+          ) ||
+          ""
+        ).trim()
+      : "";
+
+  for (
+    const organisationDocument
+    of organisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as
+        Record<string, unknown>;
+    const currentWorkspaceId =
+      cleanWorkspaceId(
+        organisationData.currentWorkspaceId,
+      );
+
+    const workspaceCandidates =
+      Array.from(
+        new Set(
+          [
+            selectedWorkspaceHint,
+            currentWorkspaceId,
+          ].filter(Boolean),
+        ),
+      );
+
+    for (
+      const workspaceId
+      of workspaceCandidates
+    ) {
+      const workspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+          ),
+        );
+
+      if (
+        workspaceSnapshot.exists()
+      ) {
+        const result = {
+          organisationId,
+          workspaceId,
+        };
+
+        persistWorkspaceIds(
+          result,
+        );
+
+        return result;
+      }
+    }
+
+    const workspaces =
+      await getDocs(
+        firestoreQuery(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+          ),
+          where(
+            "ownerUid",
+            "==",
+            uid,
+          ),
+          limit(5),
+        ),
+      );
+
+    if (
+      !workspaces.empty
+    ) {
+      const result = {
+        organisationId,
+        workspaceId:
+          workspaces.docs[0].id,
+      };
+
+      persistWorkspaceIds(
+        result,
+      );
+
+      return result;
+    }
+  }
+
+  const people =
+    await getDocs(
+      firestoreQuery(
+        collectionGroup(
+          db,
+          "People",
+        ),
+        where(
+          "uid",
+          "==",
+          uid,
+        ),
+        limit(10),
+      ),
+    );
+
+  for (
+    const personDocument
+    of people.docs
+  ) {
+    const data =
+      personDocument.data() as
+        Record<string, unknown>;
+
+    const status =
+      cleanWorkspaceId(
+        data.status,
+      ).toLowerCase();
+
+    if (
+      status === "disabled" ||
+      status === "inactive"
+    ) {
+      continue;
+    }
+
+    const organisationId =
+      cleanWorkspaceId(
+        data.organisationId,
+      ) ||
+      cleanWorkspaceId(
+        data.organizationId,
+      );
+
+    const workspaceId =
+      cleanWorkspaceId(
+        data.workspaceId,
+      ) ||
+      cleanWorkspaceId(
+        data.workSpaceId,
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      continue;
+    }
+
+    const result = {
+      organisationId,
+      workspaceId,
+    };
+
+    persistWorkspaceIds(
+      result,
+    );
+
+    return result;
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+function buildDiscoverUrl(
+  uid: string,
+  workspace:
+    BanticoWorkspaceContext,
+) {
+  const params =
+    new URLSearchParams({
+      organisationId:
+        workspace.organisationId,
+      workspaceId:
+        workspace.workspaceId,
+      userId:
+        uid,
+    });
+
+  return `/discover?${params.toString()}`;
+}
 
 type WorkspaceMembership = {
   id: string;
@@ -391,9 +758,35 @@ function LoginPageContent() {
               return;
             }
 
-            router.replace(
-              "/discover",
-            );
+            void (
+              async () => {
+                try {
+                  const workspace =
+                    await resolveBanticoWorkspaceContext(
+                      user.uid,
+                    );
+
+                  router.replace(
+                    buildDiscoverUrl(
+                      user.uid,
+                      workspace,
+                    ),
+                  );
+                } catch (
+                  workspaceError
+                ) {
+                  console.error(
+                    "Failed to resolve workspace for authenticated login redirect:",
+                    workspaceError,
+                  );
+
+                  setAuthResolved(
+                    true,
+                  );
+                }
+              }
+            )();
+
             return;
           }
 
@@ -436,31 +829,17 @@ function LoginPageContent() {
       return;
     }
 
-    const ownerWorkspace = await getOwnerWorkspace(uid);
-
-    if (ownerWorkspace) {
-      router.replace(
-        buildUrl("/dashboard", {
-          workspaceId: ownerWorkspace.businessId,
-          projectId: ownerWorkspace.defaultProjectId,
-        }),
+    const workspace =
+      await resolveBanticoWorkspaceContext(
+        uid,
       );
-      return;
-    }
 
-    const membership = await getFirstWorkspaceMembership(uid);
-
-    if (membership) {
-      router.replace(
-        buildUrl("/dashboard", {
-          workspaceId: membership.businessId,
-          projectId: membership.defaultProjectId,
-        }),
-      );
-      return;
-    }
-
-    router.replace("/dashboard");
+    router.replace(
+      buildDiscoverUrl(
+        uid,
+        workspace,
+      ),
+    );
   }
 
   async function requestLoginCode() {

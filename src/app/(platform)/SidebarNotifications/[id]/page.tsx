@@ -4,16 +4,19 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
+  arrayUnion,
   collection,
   collectionGroup,
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   query,
   serverTimestamp,
   updateDoc,
   where,
+  writeBatch,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -21,8 +24,10 @@ import {
   Activity,
   AtSign,
   Bookmark,
+  BookmarkPlus,
   CalendarDays,
   Check,
+  ChevronDown,
   CircleUserRound,
   Copy,
   ExternalLink,
@@ -32,6 +37,8 @@ import {
   LoaderCircle,
   MessageCircle,
   MoreHorizontal,
+  Plus,
+  Rows3,
   Send,
   UserRound,
   Zap,
@@ -49,7 +56,6 @@ type MainTab =
   | "comment"
   | "thread"
   | "conversation"
-  | "relationship"
   | "activity";
 
 type NotificationRecord = {
@@ -110,25 +116,16 @@ type TimelineItem = {
   timestampMs: number;
 };
 
-type RelationshipContext = {
-  exists: boolean;
-  displayName: string;
-  stage: string;
-  whoTheyAre: string;
-  company: string;
-  nextStep: string;
-  source: string;
+type NotificationPersonHoverCardState = {
+  top: number;
+  left: number;
 };
 
-const EMPTY_RELATIONSHIP_CONTEXT: RelationshipContext = {
-  exists: false,
-  displayName: "",
-  stage: "",
-  whoTheyAre: "",
-  company: "",
-  nextStep: "",
-  source: "",
+type NotificationRelationshipList = {
+  id: string;
+  name: string;
 };
+
 
 const EMPTY_NOTIFICATION: NotificationRecord = {
   id: "",
@@ -1460,48 +1457,6 @@ function mapConversationMessageDocument(
   };
 }
 
-function mapRelationshipContext(
-  snapshot:
-    | QueryDocumentSnapshot<DocumentData>
-    | {
-        id: string;
-        data: () => DocumentData;
-      }
-    | null,
-): RelationshipContext {
-  if (!snapshot) {
-    return EMPTY_RELATIONSHIP_CONTEXT;
-  }
-
-  const data = snapshot.data();
-
-  return {
-    exists: true,
-    displayName:
-      readString(data.displayName) ||
-      readString(data.fullName) ||
-      readString(data.personName),
-    stage:
-      readString(data.stage) ||
-      readString(data.status),
-    whoTheyAre:
-      readString(data.whoTheyAre) ||
-      readString(data.role) ||
-      readString(data.need),
-    company:
-      readString(data.company) ||
-      readString(data.organisation) ||
-      readString(data.organization),
-    nextStep:
-      readString(data.nextStep) ||
-      readString(data.nextAction),
-    source:
-      readString(data.source) ||
-      readString(data.relationshipOrigin) ||
-      "reddit",
-  };
-}
-
 async function resolveNotificationProfileAvatar({
   workspaceContext,
   notification,
@@ -1596,6 +1551,964 @@ async function resolveNotificationProfileAvatar({
     extractRedditAvatarFromData(chatSnapshot?.data()) ||
     publicAvatar ||
     getRedditFallbackAvatar(username || "reddit")
+  );
+}
+
+function NotificationPersonHoverCard({
+  card,
+  notification,
+  isConversationNotification,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  card: NotificationPersonHoverCardState;
+  notification: NotificationRecord;
+  isConversationNotification: boolean;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+}) {
+  const username =
+    normalizeRedditUsername(
+      notification.redditUsername,
+    );
+  const normalizedUsername =
+    username.toLowerCase();
+  const relationshipDocumentId =
+    normalizedUsername
+      ? encodeURIComponent(
+          `reddit:${normalizedUsername}`,
+        )
+      : "";
+  const latestEvidence =
+    notification.message ||
+    notification.title ||
+    "Reddit activity";
+  const evidenceMeta = [
+    notification.subreddit
+      ? `r/${notification.subreddit}`
+      : "Reddit",
+    notification.createdAtMs
+      ? formatRelativeTime(
+          notification.createdAtMs,
+        )
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const [listMenuOpen, setListMenuOpen] =
+    useState(false);
+  const [relationshipLists, setRelationshipLists] =
+    useState<NotificationRelationshipList[]>([]);
+  const [listMembershipIds, setListMembershipIds] =
+    useState<Set<string>>(
+      new Set(),
+    );
+  const [listMenuLoading, setListMenuLoading] =
+    useState(false);
+  const [listActionLoadingId, setListActionLoadingId] =
+    useState<string | null>(
+      null,
+    );
+  const [watchlistAdded, setWatchlistAdded] =
+    useState(false);
+  const [watchlistLoading, setWatchlistLoading] =
+    useState(false);
+  const [actionError, setActionError] =
+    useState("");
+
+  async function getSaveContext() {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      throw new Error(
+        "You must be signed in to save this Reddit user.",
+      );
+    }
+
+    if (
+      !username ||
+      !relationshipDocumentId
+    ) {
+      throw new Error(
+        "This Reddit user cannot be saved.",
+      );
+    }
+
+    const workspaceContext =
+      await resolveBanticoWorkspaceContext(
+        currentUser.uid,
+      );
+
+    return {
+      currentUser,
+      workspaceContext,
+    };
+  }
+
+  async function prepareListMenu() {
+    if (
+      listMenuLoading ||
+      relationshipLists.length > 0
+    ) {
+      return;
+    }
+
+    setListMenuLoading(true);
+    setActionError("");
+
+    try {
+      const {
+        workspaceContext,
+      } = await getSaveContext();
+
+      const workspaceRef =
+        doc(
+          db,
+          "Organisation",
+          workspaceContext.organisationId,
+          "WorkSpace",
+          workspaceContext.workspaceId,
+        );
+
+      const listsSnapshot =
+        await getDocs(
+          query(
+            collection(
+              workspaceRef,
+              "Lists",
+            ),
+            limit(100),
+          ),
+        );
+
+      const nextLists =
+        listsSnapshot.docs
+          .map((listDocument) => {
+            const data =
+              listDocument.data();
+            const status =
+              readString(
+                data.status,
+              ).toLowerCase();
+            const type =
+              readString(
+                data.type,
+              ).toLowerCase();
+            const recordType =
+              readString(
+                data.recordType,
+              ).toLowerCase();
+            const view =
+              readString(
+                data.view,
+              ).toLowerCase();
+
+            const active =
+              data.active !== false &&
+              data.archived !== true &&
+              data.deleted !== true &&
+              status !== "inactive" &&
+              status !== "archived" &&
+              status !== "deleted" &&
+              type !== "watchlist" &&
+              recordType !== "watchlist" &&
+              view !== "watchlist";
+
+            return {
+              id:
+                listDocument.id,
+              name:
+                readString(
+                  data.name,
+                ) ||
+                readString(
+                  data.title,
+                ) ||
+                readString(
+                  data.listName,
+                ) ||
+                "Untitled list",
+              active,
+            };
+          })
+          .filter(
+            (list) =>
+              list.active,
+          )
+          .map(
+            ({
+              active: _active,
+              ...list
+            }) => list,
+          )
+          .sort((first, second) =>
+            first.name.localeCompare(
+              second.name,
+              undefined,
+              {
+                sensitivity:
+                  "base",
+              },
+            ),
+          );
+
+      const membershipChecks =
+        await Promise.all(
+          nextLists.map(
+            async (list) => {
+              const memberSnapshot =
+                await getDoc(
+                  doc(
+                    workspaceRef,
+                    "Lists",
+                    list.id,
+                    "members",
+                    relationshipDocumentId,
+                  ),
+                );
+
+              return memberSnapshot.exists()
+                ? list.id
+                : "";
+            },
+          ),
+        );
+
+      setRelationshipLists(
+        nextLists,
+      );
+      setListMembershipIds(
+        new Set(
+          membershipChecks.filter(
+            Boolean,
+          ),
+        ),
+      );
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not load relationship lists.",
+      );
+    } finally {
+      setListMenuLoading(false);
+    }
+  }
+
+  async function addToList(
+    list:
+      NotificationRelationshipList,
+  ) {
+    if (
+      listActionLoadingId ||
+      listMembershipIds.has(
+        list.id,
+      )
+    ) {
+      return;
+    }
+
+    setListActionLoadingId(
+      list.id,
+    );
+    setActionError("");
+
+    try {
+      const {
+        currentUser,
+        workspaceContext,
+      } = await getSaveContext();
+
+      const workspaceRef =
+        doc(
+          db,
+          "Organisation",
+          workspaceContext.organisationId,
+          "WorkSpace",
+          workspaceContext.workspaceId,
+        );
+      const relationshipRef =
+        doc(
+          collection(
+            workspaceRef,
+            "relationships",
+          ),
+          relationshipDocumentId,
+        );
+      const memberRef =
+        doc(
+          workspaceRef,
+          "Lists",
+          list.id,
+          "members",
+          relationshipDocumentId,
+        );
+      const listRef =
+        doc(
+          workspaceRef,
+          "Lists",
+          list.id,
+        );
+
+      const [
+        existingRelationship,
+        existingMember,
+      ] = await Promise.all([
+        getDoc(
+          relationshipRef,
+        ),
+        getDoc(
+          memberRef,
+        ),
+      ]);
+
+      if (
+        existingMember.exists()
+      ) {
+        setListMembershipIds(
+          (current) => {
+            const next =
+              new Set(
+                current,
+              );
+            next.add(
+              list.id,
+            );
+            return next;
+          },
+        );
+        return;
+      }
+
+      const batch =
+        writeBatch(
+          db,
+        );
+
+      batch.set(
+        relationshipRef,
+        {
+          personKey:
+            `reddit:${normalizedUsername}`,
+          platform:
+            "reddit",
+          source:
+            isConversationNotification
+              ? "reddit_dm"
+              : "reddit_notification",
+          relationshipOrigin:
+            isConversationNotification
+              ? "conversation"
+              : "notification",
+          redditUsername:
+            username,
+          username,
+          personName:
+            username,
+          displayName:
+            username,
+          profileUrl:
+            `https://www.reddit.com/user/${encodeURIComponent(
+              username,
+            )}`,
+          avatarUrl:
+            notification.avatarUrl ||
+            null,
+          stage:
+            readString(
+              existingRelationship.data()
+                ?.stage,
+            ) ||
+            "New",
+          lastMessage:
+            notification.message ||
+            "",
+          lastInteractionAtMs:
+            notification.createdAtMs ||
+            0,
+          listIds:
+            arrayUnion(
+              list.id,
+            ),
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          savedByUid:
+            currentUser.uid,
+          updatedAt:
+            serverTimestamp(),
+          ...(existingRelationship.exists()
+            ? {}
+            : {
+                status:
+                  "active",
+                createdAt:
+                  serverTimestamp(),
+                addedAt:
+                  serverTimestamp(),
+              }),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      batch.set(
+        memberRef,
+        {
+          relationshipId:
+            relationshipDocumentId,
+          relationshipDocumentId,
+          personKey:
+            `reddit:${normalizedUsername}`,
+          redditUsername:
+            username,
+          stage:
+            readString(
+              existingRelationship.data()
+                ?.stage,
+            ) ||
+            "New",
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          addedByUid:
+            currentUser.uid,
+          addedAt:
+            serverTimestamp(),
+          updatedAt:
+            serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      batch.set(
+        listRef,
+        {
+          memberCount:
+            increment(
+              1,
+            ),
+          updatedAt:
+            serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      await batch.commit();
+
+      setListMembershipIds(
+        (current) => {
+          const next =
+            new Set(
+              current,
+            );
+          next.add(
+            list.id,
+          );
+          return next;
+        },
+      );
+
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+      trackMixpanel(
+        "Relationship Added To List",
+        {
+          source:
+            "notification_detail_hover",
+          platform:
+            "reddit",
+        },
+      );
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not add this user to the list.",
+      );
+    } finally {
+      setListActionLoadingId(
+        null,
+      );
+    }
+  }
+
+  async function addToWatchlist() {
+    if (
+      watchlistAdded ||
+      watchlistLoading
+    ) {
+      return;
+    }
+
+    setWatchlistLoading(
+      true,
+    );
+    setActionError("");
+
+    try {
+      const {
+        currentUser,
+        workspaceContext,
+      } = await getSaveContext();
+
+      const workspaceRef =
+        doc(
+          db,
+          "Organisation",
+          workspaceContext.organisationId,
+          "WorkSpace",
+          workspaceContext.workspaceId,
+        );
+      const watchlistRef =
+        doc(
+          collection(
+            workspaceRef,
+            "relationshipWatchlist",
+          ),
+          relationshipDocumentId,
+        );
+
+      const existingWatchlistEntry =
+        await getDoc(
+          watchlistRef,
+        );
+
+      if (
+        existingWatchlistEntry.exists()
+      ) {
+        setWatchlistAdded(
+          true,
+        );
+        return;
+      }
+
+      const batch =
+        writeBatch(
+          db,
+        );
+
+      batch.set(
+        watchlistRef,
+        {
+          relationshipId:
+            relationshipDocumentId,
+          relationshipDocumentId,
+          redditUsername:
+            username,
+          username,
+          displayName:
+            username,
+          avatarUrl:
+            notification.avatarUrl ||
+            "",
+          profileUrl:
+            `https://www.reddit.com/user/${encodeURIComponent(
+              username,
+            )}`,
+          source:
+            isConversationNotification
+              ? "Reddit DM"
+              : "Reddit",
+          platform:
+            "reddit",
+          lastMessage:
+            notification.message ||
+            "",
+          lastInteractionAtMs:
+            notification.createdAtMs ||
+            0,
+          sourceSubreddit:
+            notification.subreddit ||
+            "",
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          savedByUid:
+            currentUser.uid,
+          status:
+            "active",
+          active:
+            true,
+          createdAt:
+            serverTimestamp(),
+          addedAt:
+            serverTimestamp(),
+          addedToWatchlistAt:
+            serverTimestamp(),
+          watchStartedAt:
+            serverTimestamp(),
+          watchingSince:
+            serverTimestamp(),
+          updatedAt:
+            serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      await batch.commit();
+
+      setWatchlistAdded(
+        true,
+      );
+
+      window.dispatchEvent(
+        new CustomEvent(
+          "bantico:relationship-add-watchlist",
+          {
+            detail: {
+              relationshipId:
+                relationshipDocumentId,
+              redditUsername:
+                username,
+            },
+          },
+        ),
+      );
+
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+      trackMixpanel(
+        "Watchlist Added",
+        {
+          source:
+            "notification_detail_hover",
+          platform:
+            "reddit",
+        },
+      );
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not add this user to the watchlist.",
+      );
+    } finally {
+      setWatchlistLoading(
+        false,
+      );
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-label={`${getNotificationActor(
+        notification,
+      )} preview`}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      className="fixed z-[220] w-[356px] bg-transparent text-[#303236]"
+      style={{
+        top: card.top,
+        left: card.left,
+        filter:
+          "drop-shadow(0 10px 26px rgba(28, 40, 64, 0.11)) drop-shadow(0 2px 5px rgba(28, 40, 64, 0.05))",
+      }}
+    >
+      <div
+        className="overflow-hidden border border-[#e1e2e5] bg-[#FAFAFA]"
+        style={{
+          borderRadius: 14,
+        }}
+      >
+        <div className="flex min-h-[62px] items-center gap-[10px] px-[12px] py-[10px]">
+          <NotificationAvatar
+            notification={notification}
+            size={32}
+          />
+
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[14px] font-[600] leading-[18px] text-[#242528]">
+              {getNotificationActor(
+                notification,
+              )}
+            </div>
+            <div className="mt-[2px] truncate text-[12px] leading-[16px] text-[#85878b]">
+              {isConversationNotification
+                ? "Reddit conversation"
+                : "Reddit activity"}
+            </div>
+          </div>
+        </div>
+
+        <div className="border-y border-[#ececef] bg-[#FAFAFA] px-[12px] py-[9px]">
+          <p className="line-clamp-3 text-[12px] leading-[18px] text-[#55575b]">
+            {notification.message ||
+              getNotificationExplanation(
+                notification,
+              )}
+          </p>
+        </div>
+
+        <div className="px-[12px] py-[10px]">
+          <div className="mb-[5px] text-[10.5px] font-[600] uppercase tracking-[0.035em] text-[#9a9ca0]">
+            Latest evidence
+          </div>
+
+          <div className="flex min-h-[30px] w-full items-center gap-[7px] text-left text-[13px] font-[500] text-[#303236]">
+            <MessageCircle
+              className="h-[13px] w-[13px] shrink-0 text-[#77797d]"
+              strokeWidth={1.8}
+            />
+            <span className="min-w-0 flex-1 truncate">
+              {latestEvidence}
+            </span>
+          </div>
+
+          <div className="mt-[2px] flex items-center gap-[5px] pl-[20px] text-[11px] leading-[16px] text-[#96989c]">
+            <span>
+              {evidenceMeta}
+            </span>
+          </div>
+        </div>
+
+        <div className="border-t border-[#ececef] bg-[#fcfcfc] px-[12px] py-[4px]">
+          <div className="grid min-h-[38px] grid-cols-[116px_minmax(0,1fr)] items-center gap-[10px]">
+            <div className="flex items-center gap-[7px] text-[11.5px] text-[#8a8c90]">
+              <CalendarDays
+                className="h-[13px] w-[13px] shrink-0"
+                strokeWidth={1.75}
+              />
+              <span>
+                Last interaction
+              </span>
+            </div>
+            <div className="truncate text-[12px] font-[500] text-[#4b4d51]">
+              {formatRelativeTime(
+                notification.createdAtMs,
+              )}
+            </div>
+          </div>
+
+          <div className="grid min-h-[38px] grid-cols-[116px_minmax(0,1fr)] items-center gap-[10px] border-t border-[#f0f0f1]">
+            <div className="flex items-center gap-[7px] text-[11.5px] text-[#8a8c90]">
+              <MessageCircle
+                className="h-[13px] w-[13px] shrink-0"
+                strokeWidth={1.75}
+              />
+              <span>
+                Next action
+              </span>
+            </div>
+            <div className="truncate text-[12px] font-[500] text-[#303236]">
+              {isConversationNotification
+                ? "Reply in conversation"
+                : "Review activity"}
+            </div>
+          </div>
+        </div>
+
+        {actionError ? (
+          <div className="border-t border-[#f0dddd] bg-[#fff8f7] px-[11px] py-[7px] text-[11px] leading-[16px] text-[#a04a3f]">
+            {actionError}
+          </div>
+        ) : null}
+
+        <div className="flex h-[48px] items-center gap-[7px] border-t border-[#ececef] px-[10px]">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={
+              listMenuOpen
+            }
+            onClick={() => {
+              const nextOpen =
+                !listMenuOpen;
+
+              setListMenuOpen(
+                nextOpen,
+              );
+
+              if (nextOpen) {
+                void prepareListMenu();
+              }
+            }}
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500]",
+              listMenuOpen
+                ? "border-[#cfd1d5] bg-[#f3f3f4] text-[#303236]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{
+              borderRadius: 8,
+            }}
+          >
+            <Plus
+              className="h-[14px] w-[14px]"
+              strokeWidth={1.8}
+            />
+            Add to list
+            <ChevronDown
+              className={[
+                "h-[12px] w-[12px] transition-transform",
+                listMenuOpen
+                  ? "rotate-180"
+                  : "",
+              ].join(" ")}
+              strokeWidth={1.8}
+            />
+          </button>
+
+          <button
+            type="button"
+            disabled={
+              watchlistAdded ||
+              watchlistLoading
+            }
+            onClick={() =>
+              void addToWatchlist()
+            }
+            className={[
+              "inline-flex h-[30px] items-center gap-[6px] border px-[9px] text-[12px] font-[500]",
+              watchlistAdded
+                ? "cursor-default border-[#dfe0e3] bg-[#f5f5f6] text-[#8a8c90]"
+                : "border-[#dfe0e3] bg-[#FAFAFA] text-[#44464a] hover:bg-[#f6f6f6]",
+            ].join(" ")}
+            style={{
+              borderRadius: 8,
+            }}
+          >
+            {watchlistAdded ? (
+              <Check
+                className="h-[14px] w-[14px]"
+                strokeWidth={1.9}
+              />
+            ) : (
+              <BookmarkPlus
+                className="h-[14px] w-[14px]"
+                strokeWidth={1.8}
+              />
+            )}
+            {watchlistLoading
+              ? "Adding…"
+              : watchlistAdded
+                ? "In watchlist"
+                : "Add to watchlist"}
+          </button>
+        </div>
+      </div>
+
+      {listMenuOpen ? (
+        <div
+          role="menu"
+          aria-label={`Add u/${username} to list`}
+          onMouseEnter={
+            onMouseEnter
+          }
+          onMouseLeave={
+            onMouseLeave
+          }
+          className="absolute left-[10px] top-[calc(100%+4px)] z-[240] w-[260px] overflow-hidden border border-[#dedfe2] bg-[#FAFAFA] shadow-[0_12px_34px_rgba(28,40,64,0.16)]"
+          style={{
+            borderRadius: 10,
+          }}
+        >
+          <div className="border-b border-[#ececef] px-[10px] py-[8px]">
+            <div className="text-[11px] font-[600] uppercase tracking-[0.035em] text-[#9a9ca0]">
+              Add to list
+            </div>
+          </div>
+
+          <div className="max-h-[220px] overflow-y-auto p-[5px]">
+            {listMenuLoading ? (
+              <div className="px-[9px] py-[12px] text-[12px] text-[#8a8c90]">
+                Checking lists…
+              </div>
+            ) : relationshipLists.length ===
+              0 ? (
+              <div className="px-[9px] py-[12px] text-[12px] text-[#8a8c90]">
+                No relationship lists yet.
+              </div>
+            ) : (
+              relationshipLists.map(
+                (list) => {
+                  const alreadyAdded =
+                    listMembershipIds.has(
+                      list.id,
+                    );
+                  const adding =
+                    listActionLoadingId ===
+                    list.id;
+
+                  return (
+                    <button
+                      key={
+                        list.id
+                      }
+                      type="button"
+                      role="menuitem"
+                      disabled={
+                        alreadyAdded ||
+                        adding
+                      }
+                      onClick={() => {
+                        if (
+                          !alreadyAdded &&
+                          !adding
+                        ) {
+                          void addToList(
+                            list,
+                          );
+                        }
+                      }}
+                      className={[
+                        "flex min-h-[36px] w-full items-center gap-[8px] px-[8px] text-left",
+                        alreadyAdded
+                          ? "cursor-default bg-[#f5f5f6]"
+                          : "hover:bg-black/[0.04]",
+                      ].join(" ")}
+                      style={{
+                        borderRadius: 7,
+                      }}
+                    >
+                      <Rows3
+                        className="h-[14px] w-[14px] shrink-0 text-[#77797d]"
+                        strokeWidth={1.8}
+                      />
+
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-[500] text-[#303236]">
+                        {list.name}
+                      </span>
+
+                      {alreadyAdded ? (
+                        <Check
+                          className="h-[13px] w-[13px] shrink-0 text-[#77797d]"
+                          strokeWidth={2}
+                        />
+                      ) : adding ? (
+                        <span className="shrink-0 text-[11px] text-[#8a8c90]">
+                          Adding…
+                        </span>
+                      ) : (
+                        <Plus
+                          className="h-[13px] w-[13px] shrink-0 text-[#8a8c90]"
+                          strokeWidth={1.9}
+                        />
+                      )}
+                    </button>
+                  );
+                },
+              )
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -1840,14 +2753,8 @@ export default function NotificationDetailPage() {
     useState<RelatedComment | null>(null);
   const [parentComment, setParentComment] =
     useState<RelatedComment | null>(null);
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
   const [conversationMessages, setConversationMessages] =
     useState<TimelineItem[]>([]);
-  const [relationshipContext, setRelationshipContext] =
-    useState<RelationshipContext>(
-      EMPTY_RELATIONSHIP_CONTEXT,
-    );
   const [activeTab, setActiveTab] = useState<MainTab>("overview");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1855,6 +2762,12 @@ export default function NotificationDetailPage() {
   const [replyDraft, setReplyDraft] = useState("");
   const [replyCopied, setReplyCopied] = useState(false);
   const [openingSource, setOpeningSource] = useState(false);
+  const [notificationPersonHoverCard, setNotificationPersonHoverCard] =
+    useState<NotificationPersonHoverCardState | null>(null);
+  const notificationHoverOpenTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
+  const notificationHoverCloseTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
   const notificationDetailViewedRef = useRef("");
   const notificationTabViewedKeysRef = useRef<Set<string>>(
     new Set(),
@@ -1865,6 +2778,133 @@ export default function NotificationDetailPage() {
       setUserId(user?.uid || null);
     });
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (
+        notificationHoverOpenTimerRef.current
+      ) {
+        clearTimeout(
+          notificationHoverOpenTimerRef.current,
+        );
+      }
+
+      if (
+        notificationHoverCloseTimerRef.current
+      ) {
+        clearTimeout(
+          notificationHoverCloseTimerRef.current,
+        );
+      }
+    };
+  }, []);
+
+  function cancelNotificationHoverClose() {
+    if (
+      notificationHoverCloseTimerRef.current
+    ) {
+      clearTimeout(
+        notificationHoverCloseTimerRef.current,
+      );
+      notificationHoverCloseTimerRef.current =
+        null;
+    }
+  }
+
+  function scheduleNotificationPersonHoverCard(
+    anchor: HTMLElement,
+  ) {
+    cancelNotificationHoverClose();
+
+    if (
+      notificationHoverOpenTimerRef.current
+    ) {
+      clearTimeout(
+        notificationHoverOpenTimerRef.current,
+      );
+    }
+
+    const rect =
+      anchor.getBoundingClientRect();
+
+    notificationHoverOpenTimerRef.current =
+      setTimeout(() => {
+        const cardWidth = 356;
+        const estimatedCardHeight = 310;
+        const viewportPadding = 12;
+        const gap = 4;
+
+        let left =
+          rect.left - 6;
+
+        left = Math.max(
+          viewportPadding,
+          Math.min(
+            left,
+            window.innerWidth -
+              cardWidth -
+              viewportPadding,
+          ),
+        );
+
+        let top =
+          rect.bottom + gap;
+
+        if (
+          top +
+            estimatedCardHeight >
+          window.innerHeight -
+            viewportPadding
+        ) {
+          top =
+            rect.top -
+            estimatedCardHeight -
+            gap;
+        }
+
+        top = Math.max(
+          viewportPadding,
+          Math.min(
+            top,
+            window.innerHeight -
+              estimatedCardHeight -
+              viewportPadding,
+          ),
+        );
+
+        setNotificationPersonHoverCard({
+          top,
+          left,
+        });
+      }, 230);
+  }
+
+  function scheduleNotificationHoverClose() {
+    if (
+      notificationHoverOpenTimerRef.current
+    ) {
+      clearTimeout(
+        notificationHoverOpenTimerRef.current,
+      );
+      notificationHoverOpenTimerRef.current =
+        null;
+    }
+
+    if (
+      notificationHoverCloseTimerRef.current
+    ) {
+      clearTimeout(
+        notificationHoverCloseTimerRef.current,
+      );
+    }
+
+    notificationHoverCloseTimerRef.current =
+      setTimeout(() => {
+        setNotificationPersonHoverCard(
+          null,
+        );
+      }, 150);
+  }
 
   useEffect(() => {
     if (!userId || !notificationId) return;
@@ -1880,12 +2920,6 @@ export default function NotificationDetailPage() {
           await resolveBanticoWorkspaceContext(
             userId as string,
           );
-
-        if (!cancelled) {
-          setWorkspaceContext(
-            resolvedWorkspaceContext,
-          );
-        }
 
         const notificationRef =
           doc(
@@ -2074,9 +3108,6 @@ export default function NotificationDetailPage() {
 
         let nextConversationMessages:
           TimelineItem[] = [];
-        let nextRelationshipContext =
-          EMPTY_RELATIONSHIP_CONTEXT;
-
         if (mappedIsConversation) {
           const conversationSnapshot =
             await findDocumentByIdentifiers({
@@ -2197,55 +3228,6 @@ export default function NotificationDetailPage() {
             );
           }
 
-          const username =
-            normalizeRedditUsername(
-              mappedNotification.redditUsername,
-            );
-          const relationshipPersonKey =
-            username
-              ? `reddit:${username.toLowerCase()}`
-              : "";
-          const relationshipSnapshot =
-            username
-              ? await findDocumentByIdentifiers({
-                  workspaceContext:
-                    resolvedWorkspaceContext,
-                  collectionNames: [
-                    "relationships",
-                  ],
-                  directIds: [
-                    relationshipPersonKey,
-                    encodeURIComponent(
-                      relationshipPersonKey,
-                    ),
-                  ],
-                  fieldValues: [
-                    {
-                      field:
-                        "personKey",
-                      value:
-                        relationshipPersonKey,
-                    },
-                    {
-                      field:
-                        "redditUsername",
-                      value:
-                        username,
-                    },
-                    {
-                      field:
-                        "username",
-                      value:
-                        username,
-                    },
-                  ],
-                })
-              : null;
-
-          nextRelationshipContext =
-            mapRelationshipContext(
-              relationshipSnapshot,
-            );
         }
 
         const resolvedProfileAvatar = await resolveNotificationProfileAvatar({
@@ -2276,9 +3258,6 @@ export default function NotificationDetailPage() {
         setRelatedPost(mappedPost);
         setConversationMessages(
           nextConversationMessages,
-        );
-        setRelationshipContext(
-          nextRelationshipContext,
         );
       } catch (error) {
         console.error("Notification details could not be loaded:", error);
@@ -2319,44 +3298,38 @@ export default function NotificationDetailPage() {
       },
     ];
 
+    if (relatedPost || notification.postId || notification.sourceUrl) {
+      nextTabs.push({
+        id: "post",
+        label: "From post",
+        icon: <FileText className="h-[14px] w-[14px]" />,
+      });
+    }
+
+    if (relatedComment || notification.commentId) {
+      nextTabs.push({
+        id: "comment",
+        label: getNotificationKind(notification) === "reddit_comment_reply"
+          ? "Reply"
+          : "Comment",
+        icon: <MessageCircle className="h-[14px] w-[14px]" />,
+      });
+    }
+
+    if (parentComment || notification.parentCommentId) {
+      nextTabs.push({
+        id: "thread",
+        label: "Comment thread",
+        icon: <MessageCircle className="h-[14px] w-[14px]" />,
+      });
+    }
+
     if (isConversationNotification) {
       nextTabs.push({
         id: "conversation",
         label: "Conversation",
         icon: <MessageCircle className="h-[14px] w-[14px]" />,
       });
-
-      nextTabs.push({
-        id: "relationship",
-        label: "Relationship",
-        icon: <UserRound className="h-[14px] w-[14px]" />,
-      });
-    } else {
-      if (relatedPost || notification.postId || notification.sourceUrl) {
-        nextTabs.push({
-          id: "post",
-          label: "From post",
-          icon: <FileText className="h-[14px] w-[14px]" />,
-        });
-      }
-
-      if (relatedComment || notification.commentId) {
-        nextTabs.push({
-          id: "comment",
-          label: getNotificationKind(notification) === "reddit_comment_reply"
-            ? "Reply"
-            : "Comment",
-          icon: <MessageCircle className="h-[14px] w-[14px]" />,
-        });
-      }
-
-      if (parentComment || notification.parentCommentId) {
-        nextTabs.push({
-          id: "thread",
-          label: "Comment thread",
-          icon: <MessageCircle className="h-[14px] w-[14px]" />,
-        });
-      }
     }
 
     nextTabs.push({
@@ -2367,7 +3340,6 @@ export default function NotificationDetailPage() {
 
     return nextTabs;
   }, [
-    conversationMessages,
     isConversationNotification,
     notification,
     parentComment,
@@ -2727,7 +3699,7 @@ export default function NotificationDetailPage() {
           </div>
         </section>
 
-        <aside className="flex w-[360px] shrink-0 flex-col bg-[#FAFAFA]">
+      <aside className="flex w-[360px] shrink-0 flex-col bg-[#FAFAFA]">
           <div className="flex h-[44px] items-center justify-between px-[14px]">
             <div className="h-3 w-[112px] animate-pulse rounded-full bg-[#e7e7e7]" />
             <div className="h-5 w-5 animate-pulse rounded-[6px] bg-[#ededed]" />
@@ -2787,135 +3759,6 @@ export default function NotificationDetailPage() {
 
   const renderMainContent = () => {
     if (activeTab === "overview") {
-      if (isConversationNotification) {
-        const recentMessages =
-          conversationMessages.slice(
-            -6,
-          );
-        const latestIncoming =
-          [...conversationMessages]
-            .reverse()
-            .find(
-              (item) =>
-                item.direction ===
-                "incoming",
-            );
-
-        return (
-          <div className="flex flex-col gap-[22px] px-[6px]">
-            <section>
-              <SectionHeader
-                title="Conversation context"
-                action={
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveTab(
-                        "conversation",
-                      )
-                    }
-                    className="h-6 rounded-[6px] px-1 text-[12px] text-[#777777] hover:bg-black/[0.03] hover:text-[#303030]"
-                  >
-                    Open conversation
-                  </button>
-                }
-              />
-
-              <div className="mt-1 rounded-[9px] border border-[#e6e6e6] bg-white px-4 pt-4">
-                <Timeline
-                  items={recentMessages}
-                  notification={
-                    notification
-                  }
-                />
-              </div>
-            </section>
-
-            {latestIncoming ? (
-              <section>
-                <SectionHeader title="Latest reply" />
-                <div className="rounded-[9px] border border-[#dedede] bg-[#f7f7f7] px-4 py-3">
-                  <div className="mb-1.5 text-[12px] font-medium text-[#606060]">
-                    {latestIncoming.actor}
-                  </div>
-                  <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
-                    {latestIncoming.body}
-                  </p>
-                </div>
-              </section>
-            ) : null}
-
-            <section>
-              <SectionHeader
-                title="Relationship context"
-                action={
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveTab(
-                        "relationship",
-                      )
-                    }
-                    className="h-6 rounded-[6px] px-1 text-[12px] text-[#777777] hover:bg-black/[0.03] hover:text-[#303030]"
-                  >
-                    See relationship
-                  </button>
-                }
-              />
-
-              {relationshipContext.exists ? (
-                <div className="grid gap-2 rounded-[9px] border border-[#e6e6e6] bg-white px-4 py-3 text-[13px]">
-                  {relationshipContext.stage ? (
-                    <div className="flex items-start justify-between gap-4">
-                      <span className="text-[#8a8a8a]">
-                        Stage
-                      </span>
-                      <span className="text-right font-medium text-[#303030]">
-                        {relationshipContext.stage}
-                      </span>
-                    </div>
-                  ) : null}
-
-                  {relationshipContext.whoTheyAre ? (
-                    <div className="flex items-start justify-between gap-4">
-                      <span className="text-[#8a8a8a]">
-                        Who they are
-                      </span>
-                      <span className="max-w-[70%] text-right text-[#404040]">
-                        {relationshipContext.whoTheyAre}
-                      </span>
-                    </div>
-                  ) : null}
-
-                  {relationshipContext.company ? (
-                    <div className="flex items-start justify-between gap-4">
-                      <span className="text-[#8a8a8a]">
-                        Company
-                      </span>
-                      <span className="max-w-[70%] text-right text-[#404040]">
-                        {relationshipContext.company}
-                      </span>
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <EmptyRow>
-                  This Reddit contact has not been saved as a relationship yet.
-                </EmptyRow>
-              )}
-            </section>
-
-            <section>
-              <SectionHeader title="Next step" />
-              <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
-                {relationshipContext.nextStep ||
-                  "Reply to the latest message and keep the conversation moving."}
-              </p>
-            </section>
-          </div>
-        );
-      }
-
       return (
         <div className="flex flex-col gap-[18px] px-[6px]">
           <section className="overflow-hidden rounded-[8px] border-[0.5px] border-[#dedede] bg-[#f7f7f7]">
@@ -2927,6 +3770,22 @@ export default function NotificationDetailPage() {
 
             <button
               type="button"
+              onMouseEnter={(event) =>
+                scheduleNotificationPersonHoverCard(
+                  event.currentTarget,
+                )
+              }
+              onMouseLeave={
+                scheduleNotificationHoverClose
+              }
+              onFocus={(event) =>
+                scheduleNotificationPersonHoverCard(
+                  event.currentTarget,
+                )
+              }
+              onBlur={
+                scheduleNotificationHoverClose
+              }
               onClick={() => {
                 if (relatedComment) setActiveTab("comment");
                 else if (relatedPost) setActiveTab("post");
@@ -3145,67 +4004,10 @@ export default function NotificationDetailPage() {
       return (
         <div className="px-[6px]">
           <SectionHeader title="Conversation" />
-          <div className="mt-1 rounded-[9px] border border-[#e6e6e6] bg-white px-4 pt-4">
-            <Timeline
-              items={conversationMessages}
-              notification={notification}
-            />
-          </div>
-        </div>
-      );
-    }
-
-    if (activeTab === "relationship") {
-      return (
-        <div className="px-[6px]">
-          <SectionHeader title="Relationship context" />
-
-          <div className="mt-1 overflow-hidden rounded-[9px] border border-[#e6e6e6] bg-white py-2">
-            <DetailRow
-              icon={<UserRound className="h-3.5 w-3.5" />}
-              label="Person"
-            >
-              <div className="px-[6px] text-[12px] font-medium text-[#303030]">
-                {relationshipContext.displayName ||
-                  getNotificationActor(notification)}
-              </div>
-            </DetailRow>
-
-            <DetailRow
-              icon={<Activity className="h-3.5 w-3.5" />}
-              label="Stage"
-            >
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {relationshipContext.stage || "Not set"}
-              </div>
-            </DetailRow>
-
-            <DetailRow
-              icon={<CircleUserRound className="h-3.5 w-3.5" />}
-              label="Who they are"
-            >
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {relationshipContext.whoTheyAre || "Not captured yet"}
-              </div>
-            </DetailRow>
-
-            <DetailRow
-              icon={<Globe2 className="h-3.5 w-3.5" />}
-              label="Company"
-            >
-              <div className="px-[6px] text-[12px] text-[#303030]">
-                {relationshipContext.company || "Not captured yet"}
-              </div>
-            </DetailRow>
-          </div>
-
-          <section className="mt-5">
-            <SectionHeader title="Next step" />
-            <p className="select-text whitespace-pre-wrap text-[15px] font-[425] leading-[24px] text-[#303030]">
-              {relationshipContext.nextStep ||
-                "Reply to the latest message and keep the conversation moving."}
-            </p>
-          </section>
+          <Timeline
+            items={timeline.filter((item) => item.kind === "message")}
+            notification={notification}
+          />
         </div>
       );
     }
@@ -3464,12 +4266,20 @@ export default function NotificationDetailPage() {
         </div>
       </section>
 
+      {notificationPersonHoverCard ? (
+        <NotificationPersonHoverCard
+          card={notificationPersonHoverCard}
+          notification={notification}
+          isConversationNotification={isConversationNotification}
+          onMouseEnter={cancelNotificationHoverClose}
+          onMouseLeave={scheduleNotificationHoverClose}
+        />
+      ) : null}
+
       <aside className="flex w-[360px] shrink-0 flex-col bg-[#FAFAFA]">
         <div className="flex h-[44px] shrink-0 items-center justify-between px-[14px]">
           <span className="text-[13px] font-medium text-[#404040]">
-            {isConversationNotification
-              ? "Relationship context"
-              : "Notification details"}
+            Notification details
           </span>
           <button
             type="button"
@@ -3481,320 +4291,206 @@ export default function NotificationDetailPage() {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto pb-8">
-          {isConversationNotification ? (
-            <>
-              <div className="py-[9px]">
-                <DetailRow
-                  icon={<UserRound className="h-3.5 w-3.5" />}
-                  label="Person"
-                >
-                  <div className="truncate px-[6px] text-[12px] font-medium text-[#303030]">
-                    {relationshipContext.displayName ||
-                      getNotificationActor(notification)}
-                  </div>
-                </DetailRow>
-
-                <DetailRow
-                  icon={<Activity className="h-3.5 w-3.5" />}
-                  label="Stage"
-                >
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    {relationshipContext.stage ||
-                      (relationshipContext.exists
-                        ? "Not set"
-                        : "Not saved")}
-                  </div>
-                </DetailRow>
-
-                <DetailRow
-                  icon={<CircleUserRound className="h-3.5 w-3.5" />}
-                  label="Who they are"
-                >
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    {relationshipContext.whoTheyAre || "Not captured yet"}
-                  </div>
-                </DetailRow>
-
-                {relationshipContext.company ? (
-                  <DetailRow
-                    icon={<Globe2 className="h-3.5 w-3.5" />}
-                    label="Company"
-                  >
-                    <div className="px-[6px] text-[12px] text-[#303030]">
-                      {relationshipContext.company}
-                    </div>
-                  </DetailRow>
-                ) : null}
-
-                <DetailRow
-                  icon={<MessageCircle className="h-3.5 w-3.5" />}
-                  label="Conversation"
-                >
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    {conversationMessages.length}{" "}
-                    {conversationMessages.length === 1
-                      ? "message"
-                      : "messages"}
-                  </div>
-                </DetailRow>
-
-                <DetailRow
-                  icon={<CalendarDays className="h-3.5 w-3.5" />}
-                  label="Last contact"
-                >
-                  <div className="px-[6px] text-[12px] text-[#505050]">
-                    {formatRelativeTime(
-                      conversationMessages.at(-1)?.timestampMs ||
-                        notification.createdAtMs,
-                    )}
-                  </div>
-                </DetailRow>
-
-                <DetailRow
-                  icon={<Globe2 className="h-3.5 w-3.5" />}
-                  label="Source"
-                >
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    Reddit DM
-                  </div>
-                </DetailRow>
+          <div className="py-[9px]">
+            <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Category">
+              <div className="px-[6px] text-[12px] text-[#303030]">
+                {getNotificationCategory(notification)}
               </div>
+            </DetailRow>
 
-              <section className="border-t border-[#eeeeee] py-[14px]">
-                <div className="mb-2 flex items-center justify-between px-[14px]">
-                  <span className="text-[13px] font-medium text-[#404040]">
-                    Recent conversation
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("conversation")}
-                    className="text-[11px] text-[#777777] hover:text-[#303030]"
-                  >
-                    See all
-                  </button>
-                </div>
-
-                <div className="space-y-2 px-[14px]">
-                  {conversationMessages.slice(-3).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setActiveTab("conversation")}
-                      className="block w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
-                    >
-                      <div className="text-[11px] font-medium text-[#777777]">
-                        {item.actor}
-                      </div>
-                      <div className="mt-0.5 line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
-                        {item.body}
-                      </div>
-                    </button>
-                  ))}
-
-                  {conversationMessages.length === 0 ? (
-                    <div className="text-[12px] text-[#aaaaaa]">
-                      Conversation history has not synced yet.
-                    </div>
-                  ) : null}
-                </div>
-              </section>
-
-              <section className="border-t border-[#eeeeee] py-[14px]">
-                <div className="mb-2 px-[14px] text-[13px] font-medium text-[#404040]">
-                  Next step
-                </div>
-                <div className="px-[14px] text-[12px] leading-[18px] text-[#505050]">
-                  {relationshipContext.nextStep ||
-                    "Reply to the latest message and keep the conversation moving."}
-                </div>
-              </section>
-
-              {workspaceContext ? (
-                <section className="border-t border-[#eeeeee] px-[14px] py-[14px]">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      router.push(
-                        `/inbox/chats?organisationId=${encodeURIComponent(
-                          workspaceContext.organisationId,
-                        )}&workspaceId=${encodeURIComponent(
-                          workspaceContext.workspaceId,
-                        )}&userId=${encodeURIComponent(
-                          userId || "",
-                        )}`,
-                      )
-                    }
-                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[#dedede] bg-white px-2.5 text-[11px] font-medium text-[#404040] hover:bg-[#f5f5f5]"
-                  >
-                    <MessageCircle className="h-3.5 w-3.5" />
-                    Open full conversation
-                  </button>
-                </section>
-              ) : null}
-            </>
-          ) : (
-            <>
-              <div className="py-[9px]">
-                <DetailRow icon={<Zap className="h-3.5 w-3.5" />} label="Category">
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    {getNotificationCategory(notification)}
-                  </div>
-                </DetailRow>
-
-                <DetailRow icon={<Activity className="h-3.5 w-3.5" />} label="Type">
-                  <div className="truncate px-[6px] text-[12px] text-[#303030]">
-                    {getNotificationTypeLabel(notification)}
-                  </div>
-                </DetailRow>
-
-                <DetailRow icon={<UserRound className="h-3.5 w-3.5" />} label="From">
-                  <div className="px-[6px] text-[12px] text-[#303030]">
-                    {getNotificationActor(notification)}
-                  </div>
-                </DetailRow>
-
-                <DetailRow icon={<Globe2 className="h-3.5 w-3.5" />} label="Source">
-                  <div className="px-[6px] text-[12px] text-[#303030]">Reddit</div>
-                </DetailRow>
-
-                <DetailRow icon={<CalendarDays className="h-3.5 w-3.5" />} label="Received">
-                  <div className="px-[6px] text-[12px] text-[#505050]">
-                    {formatRelativeTime(notification.createdAtMs)}
-                  </div>
-                </DetailRow>
-
-                <DetailRow icon={<Check className="h-3.5 w-3.5" />} label="Status">
-                  <div className="px-[6px] text-[12px] text-[#303030]">Read</div>
-                </DetailRow>
-
-                {notification.subreddit || relatedPost?.subreddit ? (
-                  <DetailRow icon={<AtSign className="h-3.5 w-3.5" />} label="Subreddit">
-                    <div className="px-[6px] text-[12px] text-[#303030]">
-                      r/{notification.subreddit || relatedPost?.subreddit}
-                    </div>
-                  </DetailRow>
-                ) : null}
-
-                <DetailRow icon={<ExternalLink className="h-3.5 w-3.5" />} label="Reddit">
-                  {primarySourceUrl ? (
-                    <a
-                      href={primarySourceUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={() =>
-                        trackNotificationSourceOpened(
-                          "details",
-                        )
-                      }
-                      className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"
-                    >
-                      <span className="min-w-0 flex-1 truncate">Open source</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  ) : (
-                    <div className="px-[6px] text-[12px] text-[#aaaaaa]">No link</div>
-                  )}
-                </DetailRow>
+            <DetailRow icon={<Activity className="h-3.5 w-3.5" />} label="Type">
+              <div className="truncate px-[6px] text-[12px] text-[#303030]">
+                {getNotificationTypeLabel(notification)}
               </div>
+            </DetailRow>
 
-              <section className="border-t border-[#eeeeee] py-[14px]">
-                <div className="mb-2 flex items-center justify-between px-[14px]">
-                  <span className="text-[13px] font-medium text-[#404040]">
-                    Related post
-                  </span>
-                  {relatedPost ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("post")}
-                      className="text-[11px] text-[#777777] hover:text-[#303030]"
-                    >
-                      See post
-                    </button>
-                  ) : null}
+            <DetailRow icon={<UserRound className="h-3.5 w-3.5" />} label="From">
+              <div className="px-[6px] text-[12px] text-[#303030]">
+                {getNotificationActor(notification)}
+              </div>
+            </DetailRow>
+
+            <DetailRow icon={<Globe2 className="h-3.5 w-3.5" />} label="Source">
+              <div className="px-[6px] text-[12px] text-[#303030]">Reddit</div>
+            </DetailRow>
+
+            <DetailRow icon={<CalendarDays className="h-3.5 w-3.5" />} label="Received">
+              <div className="px-[6px] text-[12px] text-[#505050]">
+                {formatRelativeTime(notification.createdAtMs)}
+              </div>
+            </DetailRow>
+
+            <DetailRow icon={<Check className="h-3.5 w-3.5" />} label="Status">
+              <div className="px-[6px] text-[12px] text-[#303030]">Read</div>
+            </DetailRow>
+
+            {notification.subreddit || relatedPost?.subreddit ? (
+              <DetailRow icon={<AtSign className="h-3.5 w-3.5" />} label="Subreddit">
+                <div className="px-[6px] text-[12px] text-[#303030]">
+                  r/{notification.subreddit || relatedPost?.subreddit}
                 </div>
+              </DetailRow>
+            ) : null}
 
-                <div className="px-[14px]">
-                  {relatedPost ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("post")}
-                      className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
-                    >
-                      <div className="line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
-                        {relatedPost.title}
-                      </div>
-                      {relatedPost.subreddit ? (
-                        <div className="mt-1 text-[11px] text-[#999999]">
-                          r/{relatedPost.subreddit}
-                        </div>
-                      ) : null}
-                    </button>
-                  ) : (
-                    <div className="text-[12px] text-[#aaaaaa]">
-                      Post details unavailable
-                    </div>
-                  )}
-                </div>
-              </section>
+            <DetailRow icon={<ExternalLink className="h-3.5 w-3.5" />} label="Reddit">
+              {primarySourceUrl ? (
+                <a
+                  href={primarySourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() =>
+                    trackNotificationSourceOpened(
+                      "details",
+                    )
+                  }
+                  className="flex min-h-[28px] items-center gap-1 rounded-[6px] px-[6px] text-[12px] text-[#4b70a5] hover:bg-black/[0.035]"
+                >
+                  <span className="min-w-0 flex-1 truncate">Open source</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              ) : (
+                <div className="px-[6px] text-[12px] text-[#aaaaaa]">No link</div>
+              )}
+            </DetailRow>
+          </div>
 
-              <section className="border-t border-[#eeeeee] py-[14px]">
-                <div className="mb-2 flex items-center justify-between px-[14px]">
-                  <span className="text-[13px] font-medium text-[#404040]">
-                    {getNotificationKind(notification) === "reddit_comment_reply"
-                      ? "Reply"
-                      : "Comment"}
-                  </span>
-                  {relatedComment ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("comment")}
-                      className="text-[11px] text-[#777777] hover:text-[#303030]"
-                    >
-                      See all
-                    </button>
-                  ) : null}
-                </div>
-
-                <div className="px-[14px]">
-                  {relatedComment ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("comment")}
-                      className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
-                    >
-                      <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
-                        {relatedComment.text || notification.message}
-                      </div>
-                    </button>
-                  ) : (
-                    <div className="text-[12px] text-[#aaaaaa]">No comment</div>
-                  )}
-                </div>
-              </section>
-
-              {parentComment ? (
-                <section className="border-t border-[#eeeeee] py-[14px]">
-                  <div className="mb-2 flex items-center justify-between px-[14px]">
-                    <span className="text-[13px] font-medium text-[#404040]">
-                      Your comment
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("thread")}
-                      className="text-[11px] text-[#777777] hover:text-[#303030]"
-                    >
-                      See thread
-                    </button>
-                  </div>
-                  <div className="px-[14px]">
-                    <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
-                      {parentComment.text}
-                    </div>
-                  </div>
-                </section>
+          <section className="border-t border-[#eeeeee] py-[14px]">
+            <div className="mb-2 flex items-center justify-between px-[14px]">
+              <span className="text-[13px] font-medium text-[#404040]">
+                Related post
+              </span>
+              {relatedPost ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("post")}
+                  className="text-[11px] text-[#777777] hover:text-[#303030]"
+                >
+                  See post
+                </button>
               ) : null}
-            </>
-          )}
+            </div>
+
+            <div className="px-[14px]">
+              {relatedPost ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("post")}
+                  className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
+                >
+                  <div className="line-clamp-2 text-[12px] leading-[18px] text-[#505050]">
+                    {relatedPost.title}
+                  </div>
+                  {relatedPost.subreddit ? (
+                    <div className="mt-1 text-[11px] text-[#999999]">
+                      r/{relatedPost.subreddit}
+                    </div>
+                  ) : null}
+                </button>
+              ) : (
+                <div className="text-[12px] text-[#aaaaaa]">
+                  Post details unavailable
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section className="border-t border-[#eeeeee] py-[14px]">
+            <div className="mb-2 flex items-center justify-between px-[14px]">
+              <span className="text-[13px] font-medium text-[#404040]">
+                {getNotificationKind(notification) === "reddit_comment_reply"
+                  ? "Reply"
+                  : "Comment"}
+              </span>
+              {relatedComment ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("comment")}
+                  className="text-[11px] text-[#777777] hover:text-[#303030]"
+                >
+                  See all
+                </button>
+              ) : null}
+            </div>
+
+            <div className="px-[14px]">
+              {relatedComment ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("comment")}
+                  className="w-full rounded-[6px] px-1 py-1 text-left hover:bg-black/[0.025]"
+                >
+                  <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
+                    {relatedComment.text || notification.message}
+                  </div>
+                </button>
+              ) : (
+                <div className="text-[12px] text-[#aaaaaa]">No comment</div>
+              )}
+            </div>
+          </section>
+
+          {parentComment ? (
+            <section className="border-t border-[#eeeeee] py-[14px]">
+              <div className="mb-2 flex items-center justify-between px-[14px]">
+                <span className="text-[13px] font-medium text-[#404040]">
+                  Your comment
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("thread")}
+                  className="text-[11px] text-[#777777] hover:text-[#303030]"
+                >
+                  See thread
+                </button>
+              </div>
+              <div className="px-[14px]">
+                <div className="line-clamp-3 text-[12px] leading-[18px] text-[#505050]">
+                  {parentComment.text}
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          <section className="border-t border-[#eeeeee] py-[14px]">
+            <div className="mb-2 flex items-center justify-between px-[14px]">
+              <span className="text-[13px] font-medium text-[#404040]">
+                Identifiers
+              </span>
+            </div>
+
+            {notification.postId ? (
+              <DetailRow icon={<FileText className="h-3.5 w-3.5" />} label="Post ID">
+                <div className="truncate px-[6px] text-[12px] text-[#505050]">
+                  {notification.postId}
+                </div>
+              </DetailRow>
+            ) : null}
+
+            {notification.commentId ? (
+              <DetailRow icon={<MessageCircle className="h-3.5 w-3.5" />} label="Comment ID">
+                <div className="truncate px-[6px] text-[12px] text-[#505050]">
+                  {notification.commentId}
+                </div>
+              </DetailRow>
+            ) : null}
+
+            {notification.conversationId || notification.chatId ? (
+              <DetailRow icon={<MessageCircle className="h-3.5 w-3.5" />} label="Conversation">
+                <div className="truncate px-[6px] text-[12px] text-[#505050]">
+                  {notification.conversationId || notification.chatId}
+                </div>
+              </DetailRow>
+            ) : null}
+
+            {!notification.postId &&
+            !notification.commentId &&
+            !notification.conversationId &&
+            !notification.chatId ? (
+              <div className="px-[14px] text-[12px] text-[#aaaaaa]">
+                No identifiers available
+              </div>
+            ) : null}
+          </section>
         </div>
       </aside>
     </main>

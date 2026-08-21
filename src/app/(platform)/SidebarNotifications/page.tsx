@@ -12,6 +12,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  arrayUnion,
   collection,
   collectionGroup,
   doc,
@@ -127,6 +128,109 @@ type BanticoWorkspaceContext = {
 const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
 const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
 const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+const NOTIFICATION_READ_IDS_STORAGE_PREFIX =
+  "bantico.notifications.readIds";
+
+function getNotificationReadIdsStorageKey(
+  userId: string,
+  workspaceContext: BanticoWorkspaceContext | null,
+) {
+  if (
+    !userId ||
+    !workspaceContext
+  ) {
+    return "";
+  }
+
+  return [
+    NOTIFICATION_READ_IDS_STORAGE_PREFIX,
+    workspaceContext.organisationId,
+    workspaceContext.workspaceId,
+    userId,
+  ].join(":");
+}
+
+function readLocalNotificationReadIds(
+  userId: string,
+  workspaceContext: BanticoWorkspaceContext | null,
+) {
+  if (
+    typeof window === "undefined"
+  ) {
+    return new Set<string>();
+  }
+
+  const storageKey =
+    getNotificationReadIdsStorageKey(
+      userId,
+      workspaceContext,
+    );
+
+  if (!storageKey) {
+    return new Set<string>();
+  }
+
+  try {
+    const raw =
+      window.localStorage.getItem(
+        storageKey,
+      );
+
+    if (!raw) {
+      return new Set<string>();
+    }
+
+    const parsed =
+      JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return new Set<string>();
+    }
+
+    return new Set<string>(
+      parsed
+        .map(cleanId)
+        .filter(Boolean),
+    );
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function persistLocalNotificationReadIds(
+  userId: string,
+  workspaceContext: BanticoWorkspaceContext | null,
+  readIds: ReadonlySet<string>,
+) {
+  if (
+    typeof window === "undefined"
+  ) {
+    return;
+  }
+
+  const storageKey =
+    getNotificationReadIdsStorageKey(
+      userId,
+      workspaceContext,
+    );
+
+  if (!storageKey) {
+    return;
+  }
+
+  try {
+    window.localStorage.setItem(
+      storageKey,
+      JSON.stringify(
+        Array.from(readIds).slice(
+          -500,
+        ),
+      ),
+    );
+  } catch {
+    // Local persistence must never block notification navigation.
+  }
+}
 
 function cleanStoredId(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -740,7 +844,26 @@ function getTimestampMilliseconds(value: unknown) {
 function isNotificationUnread(
   notification: NotificationDoc,
   notificationsReadThroughAtMs = 0,
+  notificationReadIds:
+    ReadonlySet<string> = new Set(),
 ) {
+  if (
+    notificationReadIds.has(
+      notification.id,
+    )
+  ) {
+    return false;
+  }
+
+  const notificationReadAtMs =
+    getTimestampMilliseconds(
+      notification.readAt,
+    );
+
+  if (notificationReadAtMs > 0) {
+    return false;
+  }
+
   const notificationCreatedAtMs =
     getTimestampMilliseconds(notification.createdAt) ||
     getTimestampMilliseconds(notification.updatedAt);
@@ -1037,6 +1160,7 @@ function NotificationsPopover({
   avatarLookup,
   loading,
   notificationsReadThroughAtMs,
+  notificationReadIds,
   onOpenNotification,
   onMarkAllAsRead,
 }: {
@@ -1047,6 +1171,8 @@ function NotificationsPopover({
   avatarLookup: RedditAvatarLookup;
   loading: boolean;
   notificationsReadThroughAtMs: number;
+  notificationReadIds:
+    ReadonlySet<string>;
   onOpenNotification: (
     notification: NotificationDoc,
     avatarUrl: string,
@@ -1059,6 +1185,7 @@ function NotificationsPopover({
     isNotificationUnread(
       notification,
       notificationsReadThroughAtMs,
+      notificationReadIds,
     ),
   ).length;
 
@@ -1127,6 +1254,7 @@ function NotificationsPopover({
               const unread = isNotificationUnread(
                 notification,
                 notificationsReadThroughAtMs,
+                notificationReadIds,
               );
               const title = getNotificationTitle(notification);
               const preview = getNotificationPreview(notification);
@@ -1262,6 +1390,12 @@ export default function SidebarNotifications({
     notificationsReadThroughAtMs,
     setNotificationsReadThroughAtMs,
   ] = useState(0);
+  const [
+    notificationReadIds,
+    setNotificationReadIds,
+  ] = useState<Set<string>>(
+    new Set(),
+  );
   const [redditAvatarLookup, setRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
@@ -1426,6 +1560,16 @@ export default function SidebarNotifications({
   useEffect(() => {
     setNotificationsReadThroughAtMs(0);
 
+    const localReadIds =
+      readLocalNotificationReadIds(
+        activeUserId,
+        workspaceContext,
+      );
+
+    setNotificationReadIds(
+      localReadIds,
+    );
+
     if (!personRef) return;
 
     const unsubscribe = onSnapshot(
@@ -1439,9 +1583,41 @@ export default function SidebarNotifications({
           getTimestampMilliseconds(data.notificationsReadAt) ||
           getTimestampMilliseconds(data.notificationsReadThroughAt) ||
           0;
+        const firestoreReadIds =
+          Array.isArray(
+            data.notificationReadIds,
+          )
+            ? data.notificationReadIds
+                .map(cleanId)
+                .filter(Boolean)
+            : [];
 
         setNotificationsReadThroughAtMs((current) =>
           Math.max(current, readThroughAtMs),
+        );
+
+        setNotificationReadIds(
+          (current: Set<string>) => {
+            const next =
+              new Set<string>(
+                current,
+              );
+
+            firestoreReadIds.forEach(
+              (notificationId) =>
+                next.add(
+                  notificationId,
+                ),
+            );
+
+            persistLocalNotificationReadIds(
+              activeUserId,
+              workspaceContext,
+              next,
+            );
+
+            return next;
+          },
         );
       },
       (error) => {
@@ -1453,7 +1629,11 @@ export default function SidebarNotifications({
     );
 
     return () => unsubscribe();
-  }, [personRef]);
+  }, [
+    personRef,
+    activeUserId,
+    workspaceContext,
+  ]);
 
   useEffect(() => {
     if (!personRef) {
@@ -1721,6 +1901,7 @@ export default function SidebarNotifications({
       isNotificationUnread(
         notification,
         notificationsReadThroughAtMs,
+        notificationReadIds,
       ),
   ).length;
 
@@ -1775,31 +1956,89 @@ export default function SidebarNotifications({
     const wasUnread = isNotificationUnread(
       notification,
       notificationsReadThroughAtMs,
+      notificationReadIds,
     );
 
-    if (wasUnread) {
-      setNotifications((current) =>
-        current.map((item) =>
-          item.id === notification.id
-            ? { ...item, unread: false, read: true }
-            : item,
-        ),
-      );
+    setNotificationReadIds(
+      (current: Set<string>) => {
+        const next =
+          new Set<string>(
+            current,
+          );
 
-      if (personRef) {
-        try {
-          await updateDoc(
-            doc(personRef, "notifications", notification.id),
+        next.add(
+          notification.id,
+        );
+
+        persistLocalNotificationReadIds(
+          activeUserId,
+          workspaceContext,
+          next,
+        );
+
+        return next;
+      },
+    );
+
+    setNotifications((current) =>
+      current.map((item) =>
+        item.id === notification.id
+          ? {
+              ...item,
+              unread: false,
+              read: true,
+              readAt:
+                new Date(),
+            }
+          : item,
+      ),
+    );
+
+    if (personRef) {
+      const results =
+        await Promise.allSettled([
+          updateDoc(
+            personRef,
+            {
+              notificationReadIds:
+                arrayUnion(
+                  notification.id,
+                ),
+              updatedAt:
+                serverTimestamp(),
+            },
+          ),
+          updateDoc(
+            doc(
+              personRef,
+              "notifications",
+              notification.id,
+            ),
             {
               unread: false,
               read: true,
-              readAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              readAt:
+                serverTimestamp(),
+              updatedAt:
+                serverTimestamp(),
             },
-          );
-        } catch (error) {
-          console.error("Failed to mark notification as read:", error);
-        }
+          ),
+        ]);
+
+      const failedWrites =
+        results.filter(
+          (result) =>
+            result.status ===
+            "rejected",
+        );
+
+      if (
+        failedWrites.length > 0
+      ) {
+        console.warn(
+          "Notification read state completed with failed Firestore write(s):",
+          failedWrites,
+        );
       }
     }
 
@@ -1856,6 +2095,7 @@ export default function SidebarNotifications({
         isNotificationUnread(
           notification,
           notificationsReadThroughAtMs,
+          notificationReadIds,
         ),
     );
 
@@ -1999,6 +2239,7 @@ export default function SidebarNotifications({
           workspaceLoading || notificationsLoading || redditAvatarsLoading
         }
         notificationsReadThroughAtMs={notificationsReadThroughAtMs}
+        notificationReadIds={notificationReadIds}
         onOpenNotification={(notification, avatarUrl) =>
           void openNotification(notification, avatarUrl)
         }

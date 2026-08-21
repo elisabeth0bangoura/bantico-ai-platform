@@ -5,6 +5,7 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   collection,
+  collectionGroup,
   doc,
   getDoc,
   getDocs,
@@ -138,6 +139,465 @@ function cn(...classes: Array<string | false | null | undefined>) {
 
 function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+const ORGANISATION_ID_KEY =
+  "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY =
+  "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY =
+  "bantico_signup_draft";
+
+function persistWorkspaceIds(
+  ids: BanticoWorkspaceContext,
+) {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return;
+  }
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      ids.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      ids.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      ids.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      ids.workspaceId,
+    );
+  } catch {
+    // Browser storage must never block notification loading.
+  }
+}
+
+function readStoredWorkspaceIds():
+  BanticoWorkspaceContext {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  let organisationId = "";
+  let workspaceId = "";
+
+  try {
+    organisationId =
+      window.sessionStorage
+        .getItem(
+          ORGANISATION_ID_KEY,
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "banticoOrganisationId",
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "organisationId",
+        )
+        ?.trim() ||
+      "";
+
+    workspaceId =
+      window.sessionStorage
+        .getItem(
+          WORKSPACE_ID_KEY,
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "bantico:selectedWorkspaceId",
+        )
+        ?.trim() ||
+      window.localStorage
+        .getItem(
+          "workspaceId",
+        )
+        ?.trim() ||
+      "";
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      const rawDraft =
+        window.sessionStorage.getItem(
+          SIGNUP_STORAGE_KEY,
+        );
+
+      if (rawDraft) {
+        const draft =
+          JSON.parse(
+            rawDraft,
+          ) as {
+            organisationId?: unknown;
+            workspaceId?: unknown;
+          };
+
+        organisationId =
+          organisationId ||
+          readString(
+            draft.organisationId,
+          );
+
+        workspaceId =
+          workspaceId ||
+          readString(
+            draft.workspaceId,
+          );
+      }
+    }
+  } catch {
+    // Ignore unavailable or malformed browser storage.
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+async function resolveBanticoWorkspaceContext(
+  uid: string,
+): Promise<BanticoWorkspaceContext> {
+  if (
+    typeof window !==
+    "undefined"
+  ) {
+    const routeParams =
+      new URLSearchParams(
+        window.location.search,
+      );
+
+    const organisationId =
+      routeParams
+        .get(
+          "organisationId",
+        )
+        ?.trim() ||
+      routeParams
+        .get(
+          "organizationId",
+        )
+        ?.trim() ||
+      "";
+
+    const workspaceId =
+      routeParams
+        .get(
+          "workspaceId",
+        )
+        ?.trim() ||
+      routeParams
+        .get(
+          "workSpaceId",
+        )
+        ?.trim() ||
+      "";
+
+    if (
+      organisationId &&
+      workspaceId
+    ) {
+      const workspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+          ),
+        );
+
+      if (
+        workspaceSnapshot.exists()
+      ) {
+        const ids = {
+          organisationId,
+          workspaceId,
+        };
+
+        persistWorkspaceIds(
+          ids,
+        );
+
+        return ids;
+      }
+    }
+  }
+
+  const stored =
+    readStoredWorkspaceIds();
+
+  if (
+    stored.organisationId &&
+    stored.workspaceId
+  ) {
+    const workspaceSnapshot =
+      await getDoc(
+        doc(
+          db,
+          "Organisation",
+          stored.organisationId,
+          "WorkSpace",
+          stored.workspaceId,
+        ),
+      );
+
+    if (
+      workspaceSnapshot.exists()
+    ) {
+      return stored;
+    }
+  }
+
+  const organisations =
+    await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+        ),
+        where(
+          "ownerUid",
+          "==",
+          uid,
+        ),
+        limit(5),
+      ),
+    );
+
+  const selectedWorkspaceHint =
+    typeof window !==
+    "undefined"
+      ? (
+          window.localStorage.getItem(
+            "bantico:selectedWorkspaceId",
+          ) ||
+          window.localStorage.getItem(
+            "workspaceId",
+          ) ||
+          ""
+        ).trim()
+      : "";
+
+  for (
+    const organisationDocument
+    of organisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+    const organisationData =
+      organisationDocument.data() as
+        Record<string, unknown>;
+
+    const currentWorkspaceId =
+      readString(
+        organisationData.currentWorkspaceId,
+      );
+
+    const workspaceCandidates =
+      Array.from(
+        new Set(
+          [
+            selectedWorkspaceHint,
+            currentWorkspaceId,
+          ].filter(Boolean),
+        ),
+      );
+
+    for (
+      const workspaceId
+      of workspaceCandidates
+    ) {
+      const workspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+          ),
+        );
+
+      if (
+        workspaceSnapshot.exists()
+      ) {
+        const ids = {
+          organisationId,
+          workspaceId,
+        };
+
+        persistWorkspaceIds(
+          ids,
+        );
+
+        return ids;
+      }
+    }
+
+    const workspaces =
+      await getDocs(
+        query(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+          ),
+          limit(10),
+        ),
+      );
+
+    if (
+      !workspaces.empty
+    ) {
+      const ids = {
+        organisationId,
+        workspaceId:
+          workspaces.docs[0].id,
+      };
+
+      persistWorkspaceIds(
+        ids,
+      );
+
+      return ids;
+    }
+  }
+
+  const people =
+    await getDocs(
+      query(
+        collectionGroup(
+          db,
+          "People",
+        ),
+        where(
+          "uid",
+          "==",
+          uid,
+        ),
+        limit(10),
+      ),
+    );
+
+  for (
+    const personDocument
+    of people.docs
+  ) {
+    const data =
+      personDocument.data() as
+        Record<string, unknown>;
+
+    const status =
+      readString(
+        data.status,
+      ).toLowerCase();
+
+    if (
+      status ===
+        "disabled" ||
+      status ===
+        "inactive"
+    ) {
+      continue;
+    }
+
+    const workspaceDocument =
+      personDocument.ref.parent.parent;
+    const organisationDocument =
+      workspaceDocument?.parent.parent;
+
+    if (
+      workspaceDocument &&
+      organisationDocument &&
+      workspaceDocument.parent.id ===
+        "WorkSpace" &&
+      organisationDocument.parent.id ===
+        "Organisation"
+    ) {
+      const ids = {
+        organisationId:
+          organisationDocument.id,
+        workspaceId:
+          workspaceDocument.id,
+      };
+
+      persistWorkspaceIds(
+        ids,
+      );
+
+      return ids;
+    }
+
+    const organisationId =
+      readString(
+        data.organisationId,
+      ) ||
+      readString(
+        data.organizationId,
+      );
+
+    const workspaceId =
+      readString(
+        data.workspaceId,
+      ) ||
+      readString(
+        data.workSpaceId,
+      );
+
+    if (
+      organisationId &&
+      workspaceId
+    ) {
+      const ids = {
+        organisationId,
+        workspaceId,
+      };
+
+      persistWorkspaceIds(
+        ids,
+      );
+
+      return ids;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
 }
 
 function readNumber(value: unknown) {
@@ -1242,17 +1702,35 @@ export default function NotificationDetailPage() {
       setLoadError(null);
 
       try {
-        const notificationRef = doc(
-          db,
-          "users",
-          userId as string,
-          "notifications",
-          notificationId,
-        );
-        const notificationSnapshot = await getDoc(notificationRef);
+        const workspaceContext =
+          await resolveBanticoWorkspaceContext(
+            userId as string,
+          );
 
-        if (!notificationSnapshot.exists()) {
-          throw new Error("This notification could not be found in Firebase.");
+        const notificationRef =
+          doc(
+            db,
+            "Organisation",
+            workspaceContext.organisationId,
+            "WorkSpace",
+            workspaceContext.workspaceId,
+            "People",
+            userId as string,
+            "notifications",
+            notificationId,
+          );
+
+        const notificationSnapshot =
+          await getDoc(
+            notificationRef,
+          );
+
+        if (
+          !notificationSnapshot.exists()
+        ) {
+          throw new Error(
+            "This notification could not be found in the current Bantico workspace.",
+          );
         }
 
         const mappedNotification = mapNotificationDocument(

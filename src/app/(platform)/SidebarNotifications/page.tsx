@@ -925,17 +925,59 @@ function getNotificationPreview(notification: NotificationDoc) {
 function getNotificationDetailHref(
   notification: NotificationDoc,
   avatarUrl = "",
+  workspaceContext:
+    BanticoWorkspaceContext | null = null,
+  userId = "",
 ) {
-  const pathname = `/SidebarNotifications/${encodeURIComponent(notification.id)}`;
-  const cleanAvatarUrl = avatarUrl.trim();
+  const pathname =
+    `/SidebarNotifications/${encodeURIComponent(
+      notification.id,
+    )}`;
+  const searchParams =
+    new URLSearchParams();
+  const cleanAvatarUrl =
+    avatarUrl.trim();
+  const cleanUserId =
+    userId.trim();
 
-  if (!cleanAvatarUrl) return pathname;
+  if (
+    workspaceContext?.organisationId
+  ) {
+    searchParams.set(
+      "organisationId",
+      workspaceContext.organisationId,
+    );
+  }
 
-  const searchParams = new URLSearchParams({
-    avatar: cleanAvatarUrl,
-  });
+  if (
+    workspaceContext?.workspaceId
+  ) {
+    searchParams.set(
+      "workspaceId",
+      workspaceContext.workspaceId,
+    );
+  }
 
-  return `${pathname}?${searchParams.toString()}`;
+  if (cleanUserId) {
+    searchParams.set(
+      "userId",
+      cleanUserId,
+    );
+  }
+
+  if (cleanAvatarUrl) {
+    searchParams.set(
+      "avatar",
+      cleanAvatarUrl,
+    );
+  }
+
+  const queryString =
+    searchParams.toString();
+
+  return queryString
+    ? `${pathname}?${queryString}`
+    : pathname;
 }
 
 function formatNotificationTime(notification: NotificationDoc) {
@@ -1795,7 +1837,14 @@ export default function SidebarNotifications({
     }
 
     setNotificationsOpen(false);
-    router.push(getNotificationDetailHref(notification, avatarUrl));
+    router.push(
+      getNotificationDetailHref(
+        notification,
+        avatarUrl,
+        workspaceContext,
+        activeUserId,
+      ),
+    );
   }
 
   async function markAllNotificationsAsRead() {

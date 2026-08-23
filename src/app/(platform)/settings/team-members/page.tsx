@@ -2780,7 +2780,7 @@ function TeamMembersPageContent() {
 
   return (
     <div
-      className="h-full min-h-0 w-full overflow-y-auto bg-[#fafafa] text-[#2a2a2a] antialiased"
+      className="h-full min-h-0 w-full overflow-y-auto bg-[#f6f6f6] text-[#2a2a2a] antialiased"
       style={{
         fontFamily:
           '"Inter","OpenRunde",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',

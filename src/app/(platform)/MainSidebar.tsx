@@ -3089,14 +3089,7 @@ function DesktopSidebar() {
           collapsed ? "justify-center px-0" : "justify-between px-[13px]",
         ].join(" ")}
       >
-        <button
-          type="button"
-          aria-label="Help"
-          title="Help"
-          className="flex h-[22px] w-[22px] items-center justify-center rounded-full border border-[#d5d5d5] bg-white text-[#555555] hover:bg-[#fafafa]"
-        >
-          <CircleHelp className="h-[13px] w-[13px]" strokeWidth={1.8} />
-        </button>
+    
 
         {!collapsed && selectedProjectLogo ? (
           <img

@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import {
   ArrowLeft,
   Bell,
+  Bot,
   CreditCard,
   ListFilter,
   ListTodo,
@@ -48,6 +49,14 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         href: "/settings/notifications",
         icon: Bell,
       },
+
+        {
+        label: "Credit Usage",
+        href: "/settings/credit-usage",
+        icon: Bot,
+      },
+
+      
     ],
   },
   {

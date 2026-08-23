@@ -11,6 +11,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import BoringAvatarProfile from "boring-avatars";
 import {
@@ -2600,9 +2601,13 @@ function CreateTaskModal({
     }
   }
 
-  return (
+  if (typeof document === "undefined") {
+    return null;
+  }
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-[90] flex items-start justify-center bg-transparent pt-[118px]"
+      className="fixed inset-0 z-[300] flex items-start justify-center bg-black/[0.03] pt-[118px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -2774,7 +2779,8 @@ function CreateTaskModal({
           </div>
         </div>
       </motion.div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -3855,7 +3861,18 @@ function TasksPageContent() {
   ]);
 
   function openTaskCreate() {
-    if (authenticatedUid) {
+    // Open the UI FIRST. Analytics must never be able to block task creation.
+    setShowCreate(true);
+
+    setShowSortMenu(false);
+    setShowFilterMenu(false);
+    setShowViewSettings(false);
+    setViewSettingsPanel("main");
+    setSearchOpen(false);
+
+    if (!authenticatedUid) return;
+
+    try {
       identifyMixpanelUser(
         authenticatedUid,
       );
@@ -3869,9 +3886,12 @@ function TasksPageContent() {
             taskAutomationSettings.taskCreationMode,
         },
       );
+    } catch (analyticsError) {
+      console.warn(
+        "Task Create Opened analytics failed:",
+        analyticsError,
+      );
     }
-
-    setShowCreate(true);
   }
 
   const visibleTasks = useMemo(() => {
@@ -4622,16 +4642,14 @@ function TasksPageContent() {
         </main>
       </div>
 
-      <AnimatePresence>
-        {showCreate ? (
-          <CreateTaskModal
-            records={recordsForPicker}
-            assignees={assigneesForPicker}
-            onSave={handleCreateTask}
-            onClose={() => setShowCreate(false)}
-          />
-        ) : null}
-      </AnimatePresence>
+      {showCreate ? (
+        <CreateTaskModal
+          records={recordsForPicker}
+          assignees={assigneesForPicker}
+          onSave={handleCreateTask}
+          onClose={() => setShowCreate(false)}
+        />
+      ) : null}
     </div>
   );
 }

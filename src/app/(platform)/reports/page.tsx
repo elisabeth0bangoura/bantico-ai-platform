@@ -11,6 +11,7 @@ import {
   Building2,
   ChevronDown,
   CircleUserRound,
+  Download,
   Handshake,
   HelpCircle,
   History,
@@ -472,6 +473,64 @@ function CompaniesByCountryReportCard({ title }: { title: string }) {
   );
 }
 
+function escapeCsvCell(value: unknown) {
+  const text =
+    value === null || value === undefined
+      ? ""
+      : String(value);
+
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+function downloadCsvFile(
+  fileName: string,
+  rows: unknown[][],
+) {
+  const csv = rows
+    .map((row) =>
+      row
+        .map((value) => escapeCsvCell(value))
+        .join(","),
+    )
+    .join("\r\n");
+
+  const blob = new Blob(
+    ["\uFEFF", csv],
+    {
+      type: "text/csv;charset=utf-8",
+    },
+  );
+
+  const objectUrl =
+    URL.createObjectURL(blob);
+
+  const anchor =
+    document.createElement("a");
+
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  anchor.style.display = "none";
+
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+
+  window.setTimeout(
+    () => URL.revokeObjectURL(objectUrl),
+    1000,
+  );
+}
+
+function toCsvFileName(value: string) {
+  const cleaned = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+  return cleaned || "report";
+}
+
 function cleanId(value: unknown): string {
   const raw = String(value ?? "").trim();
 
@@ -698,6 +757,58 @@ export default function ReportsPage() {
     );
   }
 
+  function exportActiveDashboard() {
+    if (!activeDashboard) return;
+
+    const fileBase = toCsvFileName(
+      dashboardTitle ||
+        activeDashboard.name ||
+        "report",
+    );
+
+    if (activeDashboard.reportLabel) {
+      downloadCsvFile(
+        `${fileBase}.csv`,
+        [
+          [
+            "Country",
+            "Count",
+          ],
+          ...COUNTRY_REPORT_DATA.map(
+            (item) => [
+              item.label,
+              item.value,
+            ],
+          ),
+        ],
+      );
+
+      return;
+    }
+
+    downloadCsvFile(
+      `${fileBase}.csv`,
+      [
+        [
+          "Dashboard",
+          "Description",
+          "Created",
+          "Report",
+        ],
+        [
+          dashboardTitle ||
+            activeDashboard.name,
+          dashboardDescription ||
+            activeDashboard.description ||
+            "",
+          activeDashboard.createdAt,
+          activeDashboard.reportLabel ||
+            "",
+        ],
+      ],
+    );
+  }
+
   if (activeDashboardId) {
     return (
       <main className="flex min-h-screen flex-col bg-white text-[#202124]">
@@ -761,6 +872,16 @@ export default function ReportsPage() {
             >
               <Share2 className="h-[13px] w-[13px]" strokeWidth={1.7} />
               Share
+            </button>
+
+            <button
+              type="button"
+              onClick={exportActiveDashboard}
+              className="inline-flex h-[28px] items-center gap-[6px] rounded-[7px] px-[8px] text-[12px] text-[#34363A] hover:bg-[#F5F6F6]"
+              title="Export current dashboard as CSV"
+            >
+              <Download className="h-[13px] w-[13px]" strokeWidth={1.7} />
+              Export
             </button>
 
             <span className="mx-[2px] h-[18px] w-px bg-[#DCDDDF]" />

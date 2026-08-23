@@ -25,6 +25,7 @@ import {
   Plus,
   Plug,
   Search,
+  Settings,
   SquarePen,
   Send,
   type LucideIcon,
@@ -855,21 +856,31 @@ function ProjectDropdownRow({
   href,
   active = false,
   onClick,
+  icon: Icon,
 }: {
   label: string;
   href?: string;
   active?: boolean;
   onClick?: () => void;
+  icon?: LucideIcon;
 }) {
   const className = [
-    "flex h-9 w-full items-center rounded-[8px] px-2.5 text-[14px] font-medium text-[#181925] transition-colors duration-150 hover:bg-[#F7F7F7]",
-    active ? "bg-[#F7F7F7]" : "",
+    "flex h-[34px] w-full items-center gap-[9px] rounded-[5px] px-[8px] text-[13px] font-[450] text-[#303236] transition-colors duration-100 hover:bg-black/[0.045]",
+    active ? "bg-black/[0.045]" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   const content = (
-    <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+    <>
+      {Icon ? (
+        <Icon
+          className="h-[15px] w-[15px] shrink-0 text-[#5f6165]"
+          strokeWidth={1.75}
+        />
+      ) : null}
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+    </>
   );
 
   if (href) {
@@ -2709,92 +2720,52 @@ function DesktopSidebar() {
         )}
 
         <div
-          ref={(node) => {
-            node?.style.setProperty("border-radius", "12px", "important");
-            node?.style.setProperty("overflow", "hidden", "important");
-          }}
           role="menu"
+          aria-label="Account menu"
           className={[
-            "absolute top-[38px] z-[100] w-[250px] overflow-hidden !rounded-[12px] border border-black/[0.07] bg-white p-1 shadow-[0_12px_34px_rgba(0,0,0,0.12),0_1px_3px_rgba(0,0,0,0.05)]",
+            "absolute top-[38px] z-[100] w-[220px] overflow-hidden rounded-[7px] border border-black/[0.10] bg-white p-[5px] shadow-[0_5px_18px_rgba(0,0,0,0.12),0_1px_2px_rgba(0,0,0,0.04)]",
             collapsed ? "left-[48px]" : "left-[7px]",
           ].join(" ")}
           style={{
-            borderRadius: "12px",
             opacity: accountMenuOpen ? 1 : 0,
             transform: accountMenuOpen
               ? "translateY(0px) scale(1)"
-              : "translateY(-7px) scale(0.985)",
+              : "translateY(-5px) scale(0.985)",
             transformOrigin: "top left",
             pointerEvents: accountMenuOpen ? "auto" : "none",
             transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
             willChange: "opacity, transform",
           }}
         >
-          <div className="flex items-center gap-2.5 px-2.5 py-2">
-            {renderAvatar("h-[30px] w-[30px]")}
-
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[13px] font-semibold text-[#252525]">
-                {profileName}
-              </div>
-
-              <div className="truncate text-[11px] text-[#8a8a8a]">
-                {profileEmail}
-              </div>
+          <div className="px-[8px] pb-[8px] pt-[7px]">
+            <div className="truncate text-[13px] font-[600] leading-[17px] text-[#2f3134]">
+              {profileName}
+            </div>
+            <div className="mt-[1px] truncate text-[11px] leading-[15px] text-[#8a8c90]">
+              {profileEmail}
             </div>
           </div>
 
-          <div className="h-px bg-black/[0.06]" />
-
-          <div className="px-2 pb-1 pt-2 text-[11px] font-medium text-[#898989]">
-            Projects
-          </div>
-
-          <div className="max-h-[200px] overflow-y-auto">
-            {projects.length > 0 ? (
-              projects.map((project) => (
-                <ProjectDropdownRow
-                  key={project.id}
-                  label={getProjectDisplayName(project)}
-                  active={isProjectSelected(project, effectiveProjectId)}
-                  onClick={() => handleSwitchProject(project)}
-                />
-              ))
-            ) : (
-              <ProjectDropdownRow
-                label={selectedProjectName}
-                active
-                href="/projects"
-                onClick={() => setAccountMenuOpen(false)}
-              />
-            )}
-          </div>
-
-          <div className="my-1 h-px bg-black/[0.06]" />
-
-          <ProjectDropdownRow
-            label="All projects"
-            href="/projects"
-            onClick={() => setAccountMenuOpen(false)}
-          />
+          <div className="my-[3px] h-px bg-black/[0.07]" />
 
           <ProjectDropdownRow
             label="Settings"
             href="/settings/account"
+            icon={Settings}
             onClick={() => setAccountMenuOpen(false)}
           />
 
           <button
             type="button"
+            role="menuitem"
             onClick={handleLogout}
-            className="flex h-9 w-full items-center justify-between rounded-[8px] px-2.5 text-[14px] font-medium text-[#181925] transition-colors hover:bg-[#f7f7f7]"
+            className="flex h-[34px] w-full items-center gap-[9px] rounded-[5px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.045]"
           >
-            <span>Log out</span>
-
             <LogOut
-              className="h-[16px] w-[16px] text-[#888888]"
-              strokeWidth={1.8}
+              className="h-[15px] w-[15px] shrink-0 text-[#5f6165]"
+              strokeWidth={1.75}
             />
+            <span className="min-w-0 flex-1">Log out</span>
           </button>
         </div>
       </div>

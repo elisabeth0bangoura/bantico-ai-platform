@@ -20,6 +20,9 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
+const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
+const AI_CREDIT_POLICY_VERSION = 1;
+
 /*
  * This Mixpanel project is hosted in the EU.
  * Keep billing analytics server-side so Stripe remains
@@ -145,6 +148,82 @@ function subscriptionAllowsAccess(
     clean(
       status,
     ).toLowerCase(),
+  );
+}
+
+
+/*
+ * Bantico $39 Individual monthly plan:
+ * 2,000 AI credits per successfully paid Stripe billing period.
+ *
+ * Other plan/interval combinations are intentionally left unchanged
+ * until their allowances are defined.
+ */
+function getAiCreditLimit(
+  plan,
+  interval,
+) {
+  const normalizedPlan =
+    clean(plan).toLowerCase();
+
+  const normalizedInterval =
+    clean(interval).toLowerCase();
+
+  if (
+    normalizedPlan === "individual" &&
+    normalizedInterval === "month"
+  ) {
+    return INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT;
+  }
+
+  return null;
+}
+
+function getSubscriptionCreditPeriod(
+  subscription,
+) {
+  const item =
+    subscription?.items?.data?.[0] || {};
+
+  const rawStart =
+    subscription?.current_period_start ??
+    item?.current_period_start;
+
+  const rawEnd =
+    subscription?.current_period_end ??
+    item?.current_period_end;
+
+  const start =
+    Number.isFinite(Number(rawStart)) &&
+    Number(rawStart) > 0
+      ? Number(rawStart)
+      : 0;
+
+  const end =
+    Number.isFinite(Number(rawEnd)) &&
+    Number(rawEnd) > 0
+      ? Number(rawEnd)
+      : 0;
+
+  return {
+    start,
+    end,
+    key:
+      start && end
+        ? `${clean(subscription?.id) || "subscription"}:${start}:${end}`
+        : "",
+  };
+}
+
+function eventCanResetAiCredits(
+  eventType,
+) {
+  return [
+    "checkout.session.completed",
+    "invoice.paid",
+    "invoice.payment_succeeded",
+  ].includes(
+    clean(eventType),
   );
 }
 
@@ -754,6 +833,36 @@ async function syncSubscriptionToWorkspace({
     metadata.interval ||
     priceInterval;
 
+
+  const workspaceBilling =
+    workspace.billing &&
+    typeof workspace.billing === "object"
+      ? workspace.billing
+      : {};
+
+  const effectivePlan =
+    metadata.plan ||
+    clean(
+      workspaceBilling.plan,
+    ).toLowerCase();
+
+  const effectiveInterval =
+    interval ||
+    clean(
+      workspaceBilling.interval,
+    ).toLowerCase();
+
+  const aiCreditLimit =
+    getAiCreditLimit(
+      effectivePlan,
+      effectiveInterval,
+    );
+
+  const aiCreditPeriod =
+    getSubscriptionCreditPeriod(
+      subscription,
+    );
+
   /**
    * Stripe can schedule cancellation using:
    *
@@ -853,6 +962,100 @@ async function syncSubscriptionToWorkspace({
     ] = priceId;
   }
 
+  /*
+   * Allocate/reset AI credits only for the Individual monthly plan.
+   *
+   * The period key prevents duplicate Stripe webhook deliveries from
+   * granting a second allowance for the same billing period.
+   *
+   * This webhook only allocates credits. AI endpoints still need to
+   * atomically consume/reserve credits before making a paid AI call.
+   */
+  if (aiCreditLimit !== null) {
+    billingUpdate[
+      "billing.aiCreditsLimit"
+    ] = aiCreditLimit;
+
+    billingUpdate[
+      "billing.aiCreditsPolicyVersion"
+    ] = AI_CREDIT_POLICY_VERSION;
+
+    if (aiCreditPeriod.start) {
+      billingUpdate[
+        "billing.aiCreditsPeriodStart"
+      ] = toFirestoreTimestamp(
+        aiCreditPeriod.start,
+      );
+    }
+
+    if (aiCreditPeriod.end) {
+      billingUpdate[
+        "billing.aiCreditsPeriodEnd"
+      ] = toFirestoreTimestamp(
+        aiCreditPeriod.end,
+      );
+    }
+
+    const previousPeriodKey =
+      clean(
+        workspaceBilling.aiCreditsPeriodKey,
+      );
+
+    const existingUsed =
+      Number(
+        workspaceBilling.aiCreditsUsed,
+      );
+
+    const hasExistingCounter =
+      Number.isFinite(existingUsed) &&
+      existingUsed >= 0;
+
+    const eligibleToInitialize =
+      status === "active" ||
+      status === "trialing";
+
+    const startsNewPaidPeriod =
+      eventCanResetAiCredits(
+        event.type,
+      ) &&
+      Boolean(
+        aiCreditPeriod.key,
+      ) &&
+      previousPeriodKey !==
+        aiCreditPeriod.key;
+
+    const shouldInitialize =
+      eligibleToInitialize &&
+      !hasExistingCounter;
+
+    if (
+      shouldInitialize ||
+      startsNewPaidPeriod
+    ) {
+      billingUpdate[
+        "billing.aiCreditsUsed"
+      ] = 0;
+
+      billingUpdate[
+        "billing.aiCreditsReserved"
+      ] = 0;
+
+      if (aiCreditPeriod.key) {
+        billingUpdate[
+          "billing.aiCreditsPeriodKey"
+        ] = aiCreditPeriod.key;
+      }
+
+      billingUpdate[
+        "billing.aiCreditsLastResetAt"
+      ] = FieldValue.serverTimestamp();
+
+      billingUpdate[
+        "billing.aiCreditsLastResetEventId"
+      ] = event.id;
+    }
+  }
+
   await workspaceRef.update(
     billingUpdate,
   );
@@ -905,6 +1108,12 @@ async function syncSubscriptionToWorkspace({
       interval,
 
       priceId,
+
+      aiCreditLimit,
+
+      aiCreditPeriodKey:
+        aiCreditPeriod.key ||
+        null,
 
       cancelAtPeriodEnd,
 

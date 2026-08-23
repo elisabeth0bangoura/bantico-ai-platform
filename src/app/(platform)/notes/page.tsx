@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type CSSProperties,
   type ReactNode,
 } from "react";
@@ -30,8 +31,10 @@ import {
   Check,
   Clock3,
   CornerDownLeft,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
   FileText,
   Grid2X2,
   List,
@@ -40,6 +43,7 @@ import {
   Shapes,
   Store,
   Table2,
+  Upload,
   UserRound,
   X,
 } from "lucide-react";
@@ -115,6 +119,29 @@ type NoteItem = {
   authorSeed?: string;
   firestorePath?: string;
 };
+
+type BanticoNotesExport = {
+  format: "bantico-notes";
+  version: 1;
+  exportedAt: string;
+  notes: Array<{
+    title: string;
+    titleHtml?: string;
+    body: string;
+    bodyHtml?: string;
+    htmlPreview?: string;
+    textPreview?: string;
+    favorite?: boolean;
+    record?: Partial<RecordItem>;
+  }>;
+};
+
+type NotesExportFormat =
+  | "json"
+  | "docx"
+  | "xlsx"
+  | "csv"
+  | "md";
 
 type NotesViewMode = "cards" | "table";
 type NotesTab = "notes" | "templates";
@@ -2180,9 +2207,18 @@ function NoteEditorModal({
     note?.firestorePath || "",
   );
 
+  const hasTable =
+    Boolean(
+      note?.previewTable?.headers?.length &&
+        note?.previewTable?.rows?.length,
+    );
+
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-start justify-center bg-black/[0.08] pt-[125px] backdrop-blur-[2px]"
+      className={[
+        "fixed inset-0 z-[90] flex items-start justify-center bg-black/[0.08] backdrop-blur-[2px]",
+        hasTable ? "pt-6" : "pt-[125px]",
+      ].join(" ")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -2190,7 +2226,12 @@ function NoteEditorModal({
       }}
     >
       <div
-        className="h-[660px] w-[920px] max-w-[calc(100vw-64px)] overflow-visible rounded-[12px] border border-black/[0.08] bg-white shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)]"
+        className={[
+          "overflow-visible rounded-[12px] border border-black/[0.08] bg-white shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)]",
+          hasTable
+            ? "h-[calc(100vh-48px)] w-[calc(100vw-48px)] max-w-none"
+            : "h-[660px] w-[920px] max-w-[calc(100vw-64px)]",
+        ].join(" ")}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <NoteTakeComponent
@@ -3181,8 +3222,15 @@ export default function NotesPage() {
     useState<ViewSettingsPanel>("main");
   const viewSettingsRef = useRef<HTMLDivElement | null>(null);
   const sortRef = useRef<HTMLDivElement | null>(null);
+  const importNotesInputRef = useRef<HTMLInputElement | null>(null);
+  const importInFlightRef = useRef(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const notesViewedRef = useRef(false);
   const [showSortMenu, setShowSortMenu] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const [importingNotes, setImportingNotes] = useState(false);
+  const [exportingFormat, setExportingFormat] =
+    useState<NotesExportFormat | null>(null);
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
   const [authReady, setAuthReady] = useState(false);
   const [workspaceContext, setWorkspaceContext] =
@@ -3884,7 +3932,13 @@ export default function NotesPage() {
             normalizeNoteFromFirestore(
               item.id,
               item.data(),
-              { firestorePath: item.ref.path },
+              {
+                firestorePath:
+                  item.ref.path,
+                fallbackRecord:
+                  selfRecord ||
+                  undefined,
+              },
             ),
           ),
         );
@@ -4039,6 +4093,7 @@ export default function NotesPage() {
     authReady,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
+    selfRecord,
   ]);
 
   useEffect(() => {
@@ -4047,10 +4102,12 @@ export default function NotesPage() {
 
       if (viewSettingsRef.current?.contains(target)) return;
       if (sortRef.current?.contains(target)) return;
+      if (exportMenuRef.current?.contains(target)) return;
 
       setShowViewSettings(false);
       setViewSettingsPanel("main");
       setShowSortMenu(false);
+      setShowExportMenu(false);
     }
 
     function closeFloatingMenusOnEscape(event: KeyboardEvent) {
@@ -4059,6 +4116,7 @@ export default function NotesPage() {
       setShowViewSettings(false);
       setViewSettingsPanel("main");
       setShowSortMenu(false);
+      setShowExportMenu(false);
     }
 
     document.addEventListener("mousedown", closeFloatingMenus);
@@ -4119,6 +4177,36 @@ export default function NotesPage() {
             note.body ||
             "",
         ),
+      ...(note.previewTable
+        ? {
+            blocks: [
+              {
+                type: "table",
+                table: {
+                  columns: Object.fromEntries(
+                    note.previewTable.headers.map((header, index) => [
+                      `c${index}`,
+                      header,
+                    ]),
+                  ),
+                  rows: Object.fromEntries(
+                    note.previewTable.rows.map((row, rowIndex) => [
+                      `r${rowIndex}`,
+                      {
+                        cells: Object.fromEntries(
+                          note.previewTable!.headers.map((_, columnIndex) => [
+                            `c${columnIndex}`,
+                            row[columnIndex] || "",
+                          ]),
+                        ),
+                      },
+                    ]),
+                  ),
+                },
+              },
+            ],
+          }
+        : {}),
       favorite: note.favorite === true,
       record: cleanRecord,
       recordId: cleanRecord.id,
@@ -4183,6 +4271,1608 @@ export default function NotesPage() {
         error,
       );
       return false;
+    }
+  }
+
+  function normalizeImportedRecord(value: unknown): RecordItem {
+    const data =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+
+    const importedName = cleanText(data.name);
+    const importedId = cleanText(data.id);
+    const normalizedImportedName = importedName.toLowerCase();
+
+    const hasRealImportedRecord =
+      Boolean(importedName) &&
+      ![
+        "no record",
+        "unassigned",
+        "none",
+      ].includes(normalizedImportedName);
+
+    // Imported files are personal notes by default.
+    // Only keep another relation when the imported data explicitly names one.
+    if (!hasRealImportedRecord) {
+      const currentAuthUser =
+        authUser || auth.currentUser;
+      const currentUid =
+        currentAuthUser?.uid || "";
+      const currentName =
+        currentUserName ||
+        currentAuthUser?.displayName ||
+        currentAuthUser?.email ||
+        "You";
+
+      return selfRecord
+        ? {
+            ...selfRecord,
+            name: currentName,
+            source: "You",
+          }
+        : {
+            id: currentUid
+              ? `self_${currentUid}`
+              : "self_current_user",
+            name: currentName,
+            domain: "",
+            type: "Person",
+            logoUrl:
+              currentUserProfile.profileImageUrl,
+            boringAvatar:
+              currentUserProfile.boringAvatar,
+            workspaceMemberUid:
+              currentUid,
+            source: "You",
+            profileUrl: "",
+          };
+    }
+
+    const type =
+      cleanText(data.type).toLowerCase() === "person"
+        ? "Person"
+        : "Company";
+
+    const name =
+      importedName ||
+      (type === "Person" ? "Imported person" : "No record");
+
+    const domain =
+      type === "Company"
+        ? normalizeDomain(cleanText(data.domain))
+        : "";
+
+    return {
+      id:
+        importedId ||
+        `imported_${safeNoteIdPart(domain || name)}`,
+      name:
+        type === "Person"
+          ? normalizeRedditUsername(name) || "Imported person"
+          : name,
+      domain,
+      type,
+      logoUrl: normalizeAvatarUrl(data.logoUrl),
+      source: "Imported",
+      profileUrl: cleanText(data.profileUrl),
+      // Imported notes live in the workspace-level notes collection.
+      // We intentionally do not reuse relationship/watchlist Firestore IDs
+      // from another workspace.
+      firestoreRecordId: "",
+      firestoreRecordCollection: undefined,
+      workspaceMemberUid: "",
+    };
+  }
+
+  function buildImportedNote(
+    value: unknown,
+    index: number,
+    fallbackTitle = "Imported note",
+  ): NoteItem | null {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return null;
+    }
+
+    const data = value as Record<string, unknown>;
+    const now = Date.now();
+    const noteId =
+      `note_import_${now}_${index}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+
+    const title =
+      cleanText(data.title) ||
+      fallbackTitle ||
+      "Imported note";
+
+    const body =
+      cleanText(data.body) ||
+      cleanText(data.textPreview) ||
+      "";
+
+    const bodyHtml =
+      cleanText(data.bodyHtml) ||
+      cleanText(data.htmlPreview) ||
+      "";
+
+    const record = normalizeImportedRecord(data.record);
+    const previewTable =
+      normalizePreviewTable(data.previewTable);
+
+    return {
+      id: noteId,
+      title,
+      titleHtml: cleanText(data.titleHtml),
+      body,
+      bodyHtml,
+      htmlPreview:
+        cleanText(data.htmlPreview) ||
+        bodyHtml,
+      textPreview:
+        cleanText(data.textPreview) ||
+        stripHtml(bodyHtml || body),
+      previewTable,
+      record,
+      createdLabel: "Just now",
+      favorite: data.favorite === true,
+      kind: "notes",
+      createdAtMs: now,
+      updatedAtMs: now,
+      authorName: currentUserName,
+      authorSeed: currentUserSeed,
+      firestorePath:
+        workspaceContext
+          ? getNoteFirestorePath(
+              workspaceContext,
+              record,
+              noteId,
+              "notes",
+            )
+          : "",
+    };
+  }
+
+  function downloadNotesFile(
+    blob: Blob,
+    filename: string,
+  ) {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+
+    window.setTimeout(
+      () => URL.revokeObjectURL(url),
+      0,
+    );
+  }
+
+  function notePlainText(note: NoteItem) {
+    return (
+      cleanText(note.textPreview) ||
+      stripHtml(
+        note.bodyHtml ||
+          note.htmlPreview ||
+          note.body ||
+          "",
+      ) ||
+      ""
+    );
+  }
+
+  function notesAsRows() {
+    return notes.map((note) => ({
+      Title:
+        note.title ||
+        "Untitled note",
+      Body: notePlainText(note),
+      "Body HTML":
+        note.bodyHtml ||
+        note.htmlPreview ||
+        "",
+      "Record Name":
+        note.record.name ||
+        "",
+      "Record Type":
+        note.record.type ||
+        "",
+      "Record Domain":
+        note.record.domain ||
+        "",
+      Favorite:
+        note.favorite === true
+          ? "Yes"
+          : "No",
+      "Created At":
+        note.createdAtMs
+          ? new Date(
+              note.createdAtMs,
+            ).toISOString()
+          : "",
+      "Updated At":
+        note.updatedAtMs
+          ? new Date(
+              note.updatedAtMs,
+            ).toISOString()
+          : "",
+    }));
+  }
+
+  function markNotesExported(
+    format: NotesExportFormat,
+  ) {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) return;
+
+    identifyMixpanelUser(
+      currentUser.uid,
+    );
+
+    trackMixpanel(
+      "Notes Exported",
+      {
+        source: "notes",
+        count: notes.length,
+        format,
+      },
+    );
+  }
+
+  async function exportNotes(
+    format: NotesExportFormat,
+  ) {
+    if (
+      !notes.length ||
+      exportingFormat
+    ) {
+      return;
+    }
+
+    setExportingFormat(format);
+    setShowExportMenu(false);
+
+    const date =
+      new Date()
+        .toISOString()
+        .slice(0, 10);
+
+    try {
+      if (format === "json") {
+        const payload: BanticoNotesExport = {
+          format: "bantico-notes",
+          version: 1,
+          exportedAt:
+            new Date().toISOString(),
+          notes: notes.map(
+            (note) => ({
+              title:
+                note.title ||
+                "Untitled note",
+              titleHtml:
+                note.titleHtml ||
+                "",
+              body:
+                note.body ||
+                "",
+              bodyHtml:
+                note.bodyHtml ||
+                "",
+              htmlPreview:
+                note.htmlPreview ||
+                "",
+              textPreview:
+                note.textPreview ||
+                buildNotePreview(
+                  note,
+                ),
+              favorite:
+                note.favorite ===
+                true,
+              record: {
+                id: note.record.id,
+                name: note.record.name,
+                domain: note.record.domain,
+                type: note.record.type,
+                logoUrl: note.record.logoUrl,
+                source: note.record.source,
+                profileUrl: note.record.profileUrl,
+                firestoreRecordId:
+                  note.record.firestoreRecordId,
+                firestoreRecordCollection:
+                  note.record.firestoreRecordCollection,
+                workspaceMemberUid:
+                  note.record.workspaceMemberUid,
+              },
+            }),
+          ),
+        };
+
+        downloadNotesFile(
+          new Blob(
+            [
+              JSON.stringify(
+                payload,
+                null,
+                2,
+              ),
+            ],
+            {
+              type:
+                "application/json;charset=utf-8",
+            },
+          ),
+          `bantico-notes-${date}.json`,
+        );
+
+        markNotesExported(
+          format,
+        );
+        return;
+      }
+
+      if (format === "md") {
+        const markdown =
+          notes
+            .map(
+              (
+                note,
+                index,
+              ) => {
+                const recordName =
+                  cleanText(
+                    note.record.name,
+                  );
+                const body =
+                  notePlainText(
+                    note,
+                  );
+
+                return [
+                  `# ${
+                    note.title ||
+                    `Note ${
+                      index + 1
+                    }`
+                  }`,
+                  recordName
+                    ? `Record: ${recordName}`
+                    : "",
+                  "",
+                  body,
+                ]
+                  .filter(
+                    (
+                      line,
+                      lineIndex,
+                    ) =>
+                      lineIndex > 1 ||
+                      Boolean(line),
+                  )
+                  .join("\n");
+              },
+            )
+            .join(
+              "\n\n---\n\n",
+            );
+
+        downloadNotesFile(
+          new Blob(
+            [markdown],
+            {
+              type:
+                "text/markdown;charset=utf-8",
+            },
+          ),
+          `bantico-notes-${date}.md`,
+        );
+
+        markNotesExported(
+          format,
+        );
+        return;
+      }
+
+      if (
+        format === "csv" ||
+        format === "xlsx"
+      ) {
+        const XLSX =
+          await import("xlsx");
+
+        const worksheet =
+          XLSX.utils.json_to_sheet(
+            notesAsRows(),
+          );
+
+        const workbook =
+          XLSX.utils.book_new();
+
+        XLSX.utils.book_append_sheet(
+          workbook,
+          worksheet,
+          "Notes",
+        );
+
+        if (format === "csv") {
+          const csv =
+            XLSX.utils.sheet_to_csv(
+              worksheet,
+            );
+
+          downloadNotesFile(
+            new Blob(
+              [csv],
+              {
+                type:
+                  "text/csv;charset=utf-8",
+              },
+            ),
+            `bantico-notes-${date}.csv`,
+          );
+        } else {
+          const workbookBytes =
+            XLSX.write(
+              workbook,
+              {
+                bookType: "xlsx",
+                type: "array",
+              },
+            );
+
+          downloadNotesFile(
+            new Blob(
+              [workbookBytes],
+              {
+                type:
+                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              },
+            ),
+            `bantico-notes-${date}.xlsx`,
+          );
+        }
+
+        markNotesExported(
+          format,
+        );
+        return;
+      }
+
+      if (format === "docx") {
+        const docx =
+          await import("docx");
+
+        const children: Array<
+          InstanceType<
+            typeof docx.Paragraph
+          >
+        > = [];
+
+        notes.forEach(
+          (
+            note,
+            noteIndex,
+          ) => {
+            children.push(
+              new docx.Paragraph({
+                text:
+                  note.title ||
+                  `Note ${
+                    noteIndex + 1
+                  }`,
+                heading:
+                  docx.HeadingLevel
+                    .HEADING_1,
+              }),
+            );
+
+            const recordName =
+              cleanText(
+                note.record.name,
+              );
+
+            if (recordName) {
+              children.push(
+                new docx.Paragraph({
+                  children: [
+                    new docx.TextRun({
+                      text:
+                        "Record: ",
+                      bold: true,
+                    }),
+                    new docx.TextRun(
+                      recordName,
+                    ),
+                  ],
+                }),
+              );
+            }
+
+            const body =
+              notePlainText(
+                note,
+              );
+
+            const paragraphs =
+              body
+                .split(
+                  /\n{2,}/,
+                )
+                .map(
+                  (
+                    paragraph,
+                  ) =>
+                    paragraph.trim(),
+                )
+                .filter(Boolean);
+
+            (
+              paragraphs.length
+                ? paragraphs
+                : [""]
+            ).forEach(
+              (
+                paragraph,
+              ) => {
+                children.push(
+                  new docx.Paragraph({
+                    text:
+                      paragraph,
+                  }),
+                );
+              },
+            );
+
+            if (
+              noteIndex <
+              notes.length - 1
+            ) {
+              children.push(
+                new docx.Paragraph({
+                  children: [
+                    new docx.TextRun(
+                      "",
+                    ),
+                  ],
+                  pageBreakBefore:
+                    true,
+                }),
+              );
+            }
+          },
+        );
+
+        const wordDocument =
+          new docx.Document({
+            sections: [
+              {
+                properties: {},
+                children,
+              },
+            ],
+          });
+
+        const blob =
+          await docx.Packer.toBlob(
+            wordDocument,
+          );
+
+        downloadNotesFile(
+          blob,
+          `bantico-notes-${date}.docx`,
+        );
+
+        markNotesExported(
+          format,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Could not export notes:",
+        error,
+      );
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Could not export notes.",
+      );
+    } finally {
+      setExportingFormat(
+        null,
+      );
+    }
+  }
+
+  function normalizeImportedRow(
+    value: unknown,
+  ) {
+    if (
+      !value ||
+      typeof value !==
+        "object" ||
+      Array.isArray(value)
+    ) {
+      return null;
+    }
+
+    const row =
+      value as Record<
+        string,
+        unknown
+      >;
+
+    const normalized =
+      new Map<
+        string,
+        unknown
+      >();
+
+    Object.entries(
+      row,
+    ).forEach(
+      ([key, cell]) => {
+        normalized.set(
+          key
+            .trim()
+            .toLowerCase()
+            .replace(
+              /[\s_-]+/g,
+              "",
+            ),
+          cell,
+        );
+      },
+    );
+
+    const readCell = (
+      keys: string[],
+    ) => {
+      for (
+        const key of keys
+      ) {
+        const cell =
+          normalized.get(
+            key.replace(
+              /[\s_-]+/g,
+              "",
+            ),
+          );
+
+        const clean =
+          cleanText(cell);
+
+        if (clean) {
+          return clean;
+        }
+      }
+
+      return "";
+    };
+
+    const title =
+      readCell([
+        "title",
+        "notetitle",
+        "name",
+        "subject",
+        "heading",
+      ]);
+
+    const body =
+      readCell([
+        "body",
+        "content",
+        "note",
+        "notes",
+        "text",
+        "description",
+        "message",
+      ]);
+
+    const bodyHtml =
+      readCell([
+        "bodyhtml",
+        "html",
+        "contenthtml",
+      ]);
+
+    const recordName =
+      readCell([
+        "recordname",
+        "record",
+        "person",
+        "company",
+        "contact",
+      ]);
+
+    const recordTypeRaw =
+      readCell([
+        "recordtype",
+        "type",
+      ])
+        .toLowerCase();
+
+    const recordType:
+      RecordType =
+      recordTypeRaw ===
+        "person"
+        ? "Person"
+        : "Company";
+
+    const recordDomain =
+      readCell([
+        "recorddomain",
+        "domain",
+        "website",
+      ]);
+
+    const favoriteRaw =
+      readCell([
+        "favorite",
+        "favourite",
+        "starred",
+      ])
+        .toLowerCase();
+
+    const fallbackBody =
+      Object.entries(
+        row,
+      )
+        .filter(
+          ([, cell]) =>
+            cleanText(cell),
+        )
+        .map(
+          ([key, cell]) =>
+            `${key}: ${cleanText(
+              cell,
+            )}`,
+        )
+        .join("\n");
+
+    return {
+      title:
+        title ||
+        "Imported note",
+      body:
+        body ||
+        stripHtml(
+          bodyHtml,
+        ) ||
+        fallbackBody,
+      bodyHtml,
+      textPreview:
+        body ||
+        stripHtml(
+          bodyHtml,
+        ) ||
+        fallbackBody,
+      favorite:
+        [
+          "yes",
+          "true",
+          "1",
+          "starred",
+        ].includes(
+          favoriteRaw,
+        ),
+      record: {
+        id:
+          `imported_${
+            safeNoteIdPart(
+              recordDomain ||
+                recordName ||
+                "notes",
+            )
+          }`,
+        name:
+          recordName ||
+          "No record",
+        type:
+          recordType,
+        domain:
+          recordType ===
+          "Company"
+            ? normalizeDomain(
+                recordDomain,
+              )
+            : "",
+        source:
+          "Imported",
+      },
+    };
+  }
+
+  function parseImportedSpreadsheetNumber(
+    value: string,
+  ) {
+    const raw =
+      cleanText(value);
+
+    if (!raw) return null;
+
+    const withoutCurrency =
+      raw
+        .replace(
+          /[$€£¥%]/g,
+          "",
+        )
+        .replace(/\s+/g, "");
+
+    let normalized =
+      withoutCurrency;
+
+    // 1,234.56 -> 1234.56
+    if (
+      /^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(
+        normalized,
+      )
+    ) {
+      normalized =
+        normalized.replace(
+          /,/g,
+          "",
+        );
+    }
+    // 1.234,56 -> 1234.56
+    else if (
+      /^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(
+        normalized,
+      )
+    ) {
+      normalized =
+        normalized
+          .replace(
+            /\./g,
+            "",
+          )
+          .replace(
+            ",",
+            ".",
+          );
+    }
+    // 1234,56 -> 1234.56
+    else if (
+      /^-?\d+,\d+$/.test(
+        normalized,
+      )
+    ) {
+      normalized =
+        normalized.replace(
+          ",",
+          ".",
+        );
+    }
+
+    if (
+      !/^-?\d+(\.\d+)?$/.test(
+        normalized,
+      )
+    ) {
+      return null;
+    }
+
+    const number =
+      Number(normalized);
+
+    return Number.isFinite(
+      number,
+    )
+      ? number
+      : null;
+  }
+
+  function formatImportedSpreadsheetCell(
+    value: string,
+    header: string,
+  ) {
+    const raw =
+      cleanText(value);
+
+    if (!raw) return "";
+
+    const number =
+      parseImportedSpreadsheetNumber(
+        raw,
+      );
+
+    if (number === null) {
+      return raw;
+    }
+
+    const headerText =
+      cleanText(header)
+        .toLowerCase();
+
+    const isPercent =
+      raw.includes("%") ||
+      headerText.includes("%") ||
+      headerText.includes(
+        "percent",
+      ) ||
+      headerText.includes(
+        "margin",
+      );
+
+    if (isPercent) {
+      const percentValue =
+        raw.includes("%")
+          ? number
+          : Math.abs(number) <= 1
+            ? number * 100
+            : number;
+
+      return new Intl.NumberFormat(
+        "en-US",
+        {
+          minimumFractionDigits:
+            Number.isInteger(
+              percentValue,
+            )
+              ? 0
+              : 2,
+          maximumFractionDigits:
+            2,
+        },
+      ).format(percentValue) + "%";
+    }
+
+    const currency =
+      header.includes("$") ||
+      /\busd\b/i.test(header)
+        ? "USD"
+        : header.includes("€") ||
+            /\beur\b/i.test(
+              header,
+            )
+          ? "EUR"
+          : header.includes("£") ||
+              /\bgbp\b/i.test(
+                header,
+              )
+            ? "GBP"
+            : null;
+
+    if (currency) {
+      return new Intl.NumberFormat(
+        "en-US",
+        {
+          style: "currency",
+          currency,
+          minimumFractionDigits:
+            0,
+          maximumFractionDigits:
+            2,
+        },
+      ).format(number);
+    }
+
+    return new Intl.NumberFormat(
+      "en-US",
+      {
+        minimumFractionDigits:
+          Number.isInteger(number)
+            ? 0
+            : 2,
+        maximumFractionDigits:
+          2,
+      },
+    ).format(number);
+  }
+
+  async function readSpreadsheetSheets(
+    file: File,
+  ) {
+    const XLSX =
+      await import("xlsx");
+
+    const workbook =
+      XLSX.read(
+        await file.arrayBuffer(),
+        {
+          type: "array",
+          cellDates: true,
+        },
+      );
+
+    const sheets: Array<{
+      sheetName: string;
+      headers: string[];
+      rows: string[][];
+    }> = [];
+
+    workbook.SheetNames.forEach(
+      (sheetName) => {
+        const worksheet =
+          workbook.Sheets[
+            sheetName
+          ];
+
+        if (!worksheet) return;
+
+        const matrix =
+          XLSX.utils.sheet_to_json<
+            unknown[]
+          >(
+            worksheet,
+            {
+              header: 1,
+              defval: "",
+              raw: false,
+            },
+          );
+
+        const nonEmptyRows =
+          matrix
+            .map((row) =>
+              Array.isArray(row)
+                ? row.map((cell) =>
+                    cleanText(cell),
+                  )
+                : [],
+            )
+            .filter((row) =>
+              row.some(Boolean),
+            );
+
+        if (!nonEmptyRows.length) {
+          return;
+        }
+
+        const width =
+          Math.max(
+            ...nonEmptyRows.map(
+              (row) =>
+                row.length,
+            ),
+          );
+
+        const firstRow =
+          nonEmptyRows[0] ||
+          [];
+
+        const headers =
+          Array.from(
+            {
+              length: width,
+            },
+            (_, index) => {
+              const value =
+                cleanText(
+                  firstRow[index],
+                );
+
+              return (
+                value ||
+                `Column ${index + 1}`
+              );
+            },
+          );
+
+        const dataRows =
+          nonEmptyRows
+            .slice(1)
+            .map((row) =>
+              headers.map(
+                (header, index) =>
+                  formatImportedSpreadsheetCell(
+                    cleanText(
+                      row[index],
+                    ),
+                    header,
+                  ),
+              ),
+            )
+            .filter((row) =>
+              row.some(Boolean),
+            );
+
+        sheets.push({
+          sheetName,
+          headers,
+          rows: dataRows,
+        });
+      },
+    );
+
+    return sheets;
+  }
+
+  function spreadsheetTableToText(
+    table: NotePreviewTable,
+  ) {
+    const escapeCell = (
+      value: string,
+    ) =>
+      value
+        .replace(/\r?\n/g, " ")
+        .trim();
+
+    const lines = [
+      table.headers
+        .map(escapeCell)
+        .join(" | "),
+      table.headers
+        .map(() => "---")
+        .join(" | "),
+      ...table.rows.map(
+        (row) =>
+          table.headers
+            .map(
+              (_, index) =>
+                escapeCell(
+                  row[index] ||
+                    "",
+                ),
+            )
+            .join(" | "),
+      ),
+    ];
+
+    return lines.join("\n");
+  }
+
+  async function readDocxNote(
+    file: File,
+  ) {
+    const mammoth =
+      await import("mammoth");
+
+    const arrayBuffer =
+      await file.arrayBuffer();
+
+    const [
+      htmlResult,
+      textResult,
+    ] =
+      await Promise.all([
+        mammoth.convertToHtml({
+          arrayBuffer,
+        }),
+        mammoth.extractRawText({
+          arrayBuffer,
+        }),
+      ]);
+
+    return {
+      title:
+        file.name.replace(
+          /\.docx$/i,
+          "",
+        ) ||
+        "Imported Word document",
+      body:
+        cleanText(
+          textResult.value,
+        ),
+      bodyHtml:
+        cleanText(
+          htmlResult.value,
+        ),
+      htmlPreview:
+        cleanText(
+          htmlResult.value,
+        ),
+      textPreview:
+        cleanText(
+          textResult.value,
+        ),
+      record: {
+        id:
+          "imported-docx",
+        name:
+          "No record",
+        type:
+          "Company",
+        source:
+          "Imported",
+      },
+    };
+  }
+
+  async function importNotesFromFiles(
+    event: ChangeEvent<HTMLInputElement>,
+  ) {
+    const files =
+      Array.from(
+        event.target.files ||
+          [],
+      );
+
+    event.target.value =
+      "";
+
+    if (
+      !files.length ||
+      !workspaceContext ||
+      importingNotes ||
+      importInFlightRef.current
+    ) {
+      return;
+    }
+
+    importInFlightRef.current =
+      true;
+
+    setImportingNotes(
+      true,
+    );
+
+    try {
+      const imported:
+        NoteItem[] = [];
+
+      for (
+        const file of files
+      ) {
+        const lowerName =
+          file.name.toLowerCase();
+
+        if (
+          lowerName.endsWith(
+            ".json",
+          )
+        ) {
+          const parsed =
+            JSON.parse(
+              await file.text(),
+            ) as unknown;
+
+          const rawNotes =
+            Array.isArray(
+              parsed,
+            )
+              ? parsed
+              : parsed &&
+                  typeof parsed ===
+                    "object" &&
+                  Array.isArray(
+                    (
+                      parsed as {
+                        notes?: unknown;
+                      }
+                    ).notes,
+                  )
+                ? (
+                    parsed as {
+                      notes:
+                        unknown[];
+                    }
+                  ).notes
+                : [];
+
+          if (
+            !rawNotes.length
+          ) {
+            throw new Error(
+              `${file.name} does not contain any notes.`,
+            );
+          }
+
+          rawNotes.forEach(
+            (
+              rawNote,
+              index,
+            ) => {
+              const note =
+                buildImportedNote(
+                  rawNote,
+                  imported.length +
+                    index,
+                );
+
+              if (note) {
+                imported.push(
+                  note,
+                );
+              }
+            },
+          );
+
+          continue;
+        }
+
+        if (
+          lowerName.endsWith(
+            ".docx",
+          )
+        ) {
+          const rawNote =
+            await readDocxNote(
+              file,
+            );
+
+          const note =
+            buildImportedNote(
+              rawNote,
+              imported.length,
+              rawNote.title,
+            );
+
+          if (note) {
+            imported.push(
+              note,
+            );
+          }
+
+          continue;
+        }
+
+        if (
+          lowerName.endsWith(
+            ".csv",
+          ) ||
+          lowerName.endsWith(
+            ".xlsx",
+          ) ||
+          lowerName.endsWith(
+            ".xls",
+          ) ||
+          lowerName.endsWith(
+            ".ods",
+          )
+        ) {
+          const sheets =
+            await readSpreadsheetSheets(
+              file,
+            );
+
+          if (
+            !sheets.length
+          ) {
+            throw new Error(
+              `${file.name} does not contain any spreadsheet data.`,
+            );
+          }
+
+          const baseTitle =
+            file.name.replace(
+              /\.(csv|xlsx|xls|ods)$/i,
+              "",
+            ) ||
+            "Imported spreadsheet";
+
+          sheets.forEach(
+            (
+              sheet,
+              sheetIndex,
+            ) => {
+              const previewTable: NotePreviewTable = {
+                headers:
+                  sheet.headers,
+                rows:
+                  sheet.rows,
+              };
+
+              const title =
+                sheets.length > 1
+                  ? `${baseTitle} — ${sheet.sheetName}`
+                  : baseTitle;
+
+              const note =
+                buildImportedNote(
+                  {
+                    title,
+                    body:
+                      spreadsheetTableToText(
+                        previewTable,
+                      ),
+                    textPreview:
+                      spreadsheetTableToText(
+                        previewTable,
+                      ),
+                    previewTable,
+                    record: {
+                      id:
+                        "imported-spreadsheet",
+                      name:
+                        "No record",
+                      type:
+                        "Company",
+                      source:
+                        "Imported",
+                    },
+                  },
+                  imported.length +
+                    sheetIndex,
+                  title,
+                );
+
+              if (note) {
+                imported.push(
+                  note,
+                );
+              }
+            },
+          );
+
+          continue;
+        }
+
+        if (
+          lowerName.endsWith(
+            ".md",
+          ) ||
+          lowerName.endsWith(
+            ".markdown",
+          ) ||
+          lowerName.endsWith(
+            ".txt",
+          )
+        ) {
+          const content =
+            await file.text();
+
+          const title =
+            file.name.replace(
+              /\.(md|markdown|txt)$/i,
+              "",
+            ) ||
+            "Imported note";
+
+          const note =
+            buildImportedNote(
+              {
+                title,
+                body: content,
+                textPreview:
+                  content,
+                record: {
+                  id:
+                    "imported-notes",
+                  name:
+                    "No record",
+                  type:
+                    "Company",
+                  source:
+                    "Imported",
+                },
+              },
+              imported.length,
+              title,
+            );
+
+          if (note) {
+            imported.push(
+              note,
+            );
+          }
+
+          continue;
+        }
+
+        if (
+          lowerName.endsWith(
+            ".doc",
+          )
+        ) {
+          throw new Error(
+            `${file.name} is an old .doc Word file. Save it as .docx first, then import it.`,
+          );
+        }
+
+        throw new Error(
+          `Unsupported file type: ${file.name}`,
+        );
+      }
+
+      if (
+        !imported.length
+      ) {
+        throw new Error(
+          "No notes could be imported.",
+        );
+      }
+
+      const savedNotes:
+        NoteItem[] = [];
+
+      for (
+        const note of imported
+      ) {
+        const saved =
+          await saveNoteToFirebase(
+            note,
+            "notes",
+            {
+              isNew: true,
+            },
+          );
+
+        if (saved) {
+          savedNotes.push(
+            note,
+          );
+        }
+      }
+
+      if (
+        !savedNotes.length
+      ) {
+        throw new Error(
+          "The notes were read, but none could be saved.",
+        );
+      }
+
+      setNotes(
+        (current) => {
+          const existingIds =
+            new Set(
+              current.map(
+                (item) =>
+                  item.id,
+              ),
+            );
+
+          return [
+            ...savedNotes.filter(
+              (item) =>
+                !existingIds.has(
+                  item.id,
+                ),
+            ),
+            ...current,
+          ];
+        },
+      );
+
+      setActiveTab(
+        "notes",
+      );
+
+      const currentUser =
+        auth.currentUser;
+
+      if (currentUser) {
+        identifyMixpanelUser(
+          currentUser.uid,
+        );
+
+        trackMixpanel(
+          "Notes Imported",
+          {
+            source: "notes",
+            count:
+              savedNotes.length,
+            fileCount:
+              files.length,
+          },
+        );
+      }
+
+      if (
+        savedNotes.length !==
+        imported.length
+      ) {
+        window.alert(
+          `Imported ${savedNotes.length} of ${imported.length} notes. Some notes could not be saved.`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Could not import notes:",
+        error,
+      );
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Could not import notes.",
+      );
+    } finally {
+      importInFlightRef.current =
+        false;
+
+      setImportingNotes(
+        false,
+      );
     }
   }
 
@@ -4584,6 +6274,110 @@ export default function NotesPage() {
                 onShowFavoritesSectionChange={setShowFavoritesSection}
               />
             </div>
+
+            {activeTab === "notes" ? (
+              <>
+                <input
+                  ref={importNotesInputRef}
+                  type="file"
+                  accept=".json,.md,.markdown,.txt,.csv,.xlsx,.xls,.ods,.docx,application/json,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/vnd.oasis.opendocument.spreadsheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  multiple
+                  className="hidden"
+                  onChange={(event) =>
+                    void importNotesFromFiles(event)
+                  }
+                />
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    importNotesInputRef.current?.click()
+                  }
+                  disabled={importingNotes || !workspaceContext}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-[#fff] px-2.5 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-45"
+                  title="Import Word, Excel, CSV, JSON, Markdown, or text notes"
+                >
+                  <Upload size={14} />
+                  {importingNotes ? "Importing..." : "Import"}
+                </button>
+
+                <div
+                  ref={exportMenuRef}
+                  className="relative"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu((current) => !current);
+                      setShowViewSettings(false);
+                      setViewSettingsPanel("main");
+                      setShowSortMenu(false);
+                    }}
+                    disabled={!notes.length || exportingFormat !== null}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-black/[0.09] bg-[#fff] px-2.5 text-[12px] font-medium tracking-[-0.005em] text-[#202020] shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition hover:border-black/[0.13] hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-45"
+                    title="Export all notes"
+                  >
+                    <Download size={14} />
+                    {exportingFormat ? "Exporting..." : "Export"}
+                    <ChevronDown size={13} />
+                  </button>
+
+                  <AnimatePresence>
+                    {showExportMenu ? (
+                      <motion.div
+                        key="notes-export-menu"
+                        role="menu"
+                        initial={{
+                          opacity: 0,
+                          y: -5,
+                          scale: 0.97,
+                          filter: "blur(3px)",
+                        }}
+                        animate={{
+                          opacity: 1,
+                          y: 0,
+                          scale: 1,
+                          filter: "blur(0px)",
+                        }}
+                        exit={{
+                          opacity: 0,
+                          y: -4,
+                          scale: 0.98,
+                          filter: "blur(2px)",
+                        }}
+                        transition={{
+                          duration: 0.18,
+                          ease: MENU_EASE,
+                        }}
+                        className="absolute right-0 top-[calc(100%+7px)] z-[100] w-[190px] overflow-hidden rounded-lg border border-[#f0f0f0] bg-white p-1 shadow-[0px_1px_2px_rgba(0,0,0,0.04),0px_10px_30px_rgba(0,0,0,0.08)]"
+                      >
+                        {[
+                          ["docx", "Word (.docx)"],
+                          ["xlsx", "Excel (.xlsx)"],
+                          ["csv", "CSV (.csv)"],
+                          ["json", "Bantico backup (.json)"],
+                          ["md", "Markdown (.md)"],
+                        ].map(([format, label]) => (
+                          <button
+                            key={format}
+                            type="button"
+                            role="menuitem"
+                            onClick={() =>
+                              void exportNotes(
+                                format as NotesExportFormat,
+                              )
+                            }
+                            className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[12px] font-medium text-black/65 transition hover:bg-[#F5F5F5] hover:text-[#202020]"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </motion.div>
+                    ) : null}
+                  </AnimatePresence>
+                </div>
+              </>
+            ) : null}
 
             <button
               type="button"

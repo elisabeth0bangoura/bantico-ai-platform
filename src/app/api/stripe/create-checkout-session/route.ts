@@ -16,49 +16,27 @@ import { stripe } from "@/lib/stripeServer";
 
 export const runtime = "nodejs";
 
-const PRODUCTION_APP_URL =
-  "https://app.bantico.com";
+const PRODUCTION_APP_URL = "https://app.bantico.com";
 
-function getBearerToken(
-  request: Request,
-): string | null {
-  const authorization =
-    request.headers.get(
-      "authorization",
-    );
+function getBearerToken(request: Request): string | null {
+  const authorization = request.headers.get("authorization");
 
-  if (
-    !authorization?.startsWith(
-      "Bearer ",
-    )
-  ) {
+  if (!authorization?.startsWith("Bearer ")) {
     return null;
   }
 
-  return authorization
-    .slice("Bearer ".length)
-    .trim();
+  return authorization.slice("Bearer ".length).trim();
 }
 
-function isPlan(
-  value: unknown,
-): value is BanticoPlan {
-  return (
-    value === "individual" ||
-    value === "team"
-  );
+function isPlan(value: unknown): value is BanticoPlan {
+  return value === "individual" || value === "team";
 }
 
-function isInterval(
-  value: unknown,
-): value is BanticoInterval {
-  return (
-    value === "month" ||
-    value === "year"
-  );
+function isInterval(value: unknown): value is BanticoInterval {
+  return value === "month" || value === "year";
 }
 
-/*
+/**
  * Resolve the Bantico app URL safely.
  *
  * Production always uses:
@@ -67,62 +45,47 @@ function isInterval(
  * Localhost remains available for local testing.
  */
 function getAppUrl(): string {
-  const configured =
-    String(
-      process.env
-        .NEXT_PUBLIC_APP_URL ??
-        "",
-    )
-      .trim()
-      .replace(
-        /\/$/,
-        "",
-      );
+  const configured = String(
+    process.env.NEXT_PUBLIC_APP_URL ?? "",
+  )
+    .trim()
+    .replace(/\/$/, "");
 
   if (
-    configured ===
-      "http://localhost:3000" ||
-    configured ===
-      "http://localhost:3001"
+    configured === "http://localhost:3000" ||
+    configured === "http://localhost:3001"
   ) {
     return configured;
   }
 
-  if (
-    configured ===
-      "https://app.bantico.com"
-  ) {
+  if (configured === PRODUCTION_APP_URL) {
     return configured;
   }
 
-  /*
-   * Protect Stripe Checkout from accidentally
-   * receiving:
+  /**
+   * Protect Stripe Checkout from accidentally receiving:
    *
    * https://bantico.com
    * https://www.bantico.com
    * https://www.app.bantico.com
+   *
    * or another incorrect production hostname.
    */
   return PRODUCTION_APP_URL;
 }
 
-export async function POST(
-  request: Request,
-) {
+export async function POST(request: Request) {
   try {
     // ─────────────────────────────────────────
     // 1. Verify the signed-in Firebase user
     // ─────────────────────────────────────────
 
-    const token =
-      getBearerToken(request);
+    const token = getBearerToken(request);
 
     if (!token) {
       return NextResponse.json(
         {
-          error:
-            "Unauthorized",
+          error: "Unauthorized",
         },
         {
           status: 401,
@@ -130,44 +93,34 @@ export async function POST(
       );
     }
 
-    const decoded =
-      await adminAuth.verifyIdToken(
-        token,
-      );
+    const decoded = await adminAuth.verifyIdToken(token);
 
     // ─────────────────────────────────────────
     // 2. Read checkout selection
     // ─────────────────────────────────────────
 
-    const body =
-      await request.json();
+    const body = (await request.json()) as {
+      organisationId?: unknown;
+      workspaceId?: unknown;
+      plan?: unknown;
+      interval?: unknown;
+    };
 
-    const organisationId =
-      String(
-        body.organisationId ??
-          "",
-      ).trim();
+    const organisationId = String(
+      body.organisationId ?? "",
+    ).trim();
 
-    const workspaceId =
-      String(
-        body.workspaceId ??
-          "",
-      ).trim();
+    const workspaceId = String(
+      body.workspaceId ?? "",
+    ).trim();
 
-    const plan =
-      body.plan;
+    const plan = body.plan;
+    const interval = body.interval;
 
-    const interval =
-      body.interval;
-
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
+    if (!organisationId || !workspaceId) {
       return NextResponse.json(
         {
-          error:
-            "Organisation or workspace ID is missing.",
+          error: "Organisation or workspace ID is missing.",
         },
         {
           status: 400,
@@ -175,14 +128,10 @@ export async function POST(
       );
     }
 
-    if (
-      !isPlan(plan) ||
-      !isInterval(interval)
-    ) {
+    if (!isPlan(plan) || !isInterval(interval)) {
       return NextResponse.json(
         {
-          error:
-            "Invalid Bantico plan or billing interval.",
+          error: "Invalid Bantico plan or billing interval.",
         },
         {
           status: 400,
@@ -198,68 +147,45 @@ export async function POST(
     //     /People/{uid}
     // ─────────────────────────────────────────
 
-    const organisationRef =
-      adminDb
-        .collection(
-          "Organisation",
-        )
-        .doc(
-          organisationId,
-        );
+    const organisationRef = adminDb
+      .collection("Organisation")
+      .doc(organisationId);
 
-    const workspaceRef =
-      organisationRef
-        .collection(
-          "WorkSpace",
-        )
-        .doc(
-          workspaceId,
-        );
+    const workspaceRef = organisationRef
+      .collection("WorkSpace")
+      .doc(workspaceId);
 
-    const personRef =
-      workspaceRef
-        .collection(
-          "People",
-        )
-        .doc(
-          decoded.uid,
-        );
+    const personRef = workspaceRef
+      .collection("People")
+      .doc(decoded.uid);
 
     const [
       organisationSnapshot,
       workspaceSnapshot,
       personSnapshot,
-    ] =
-      await Promise.all([
-        organisationRef.get(),
-        workspaceRef.get(),
-        personRef.get(),
-      ]);
+    ] = await Promise.all([
+      organisationRef.get(),
+      workspaceRef.get(),
+      personRef.get(),
+    ]);
 
-    if (
-      !organisationSnapshot.exists
-    ) {
+    if (!organisationSnapshot.exists) {
       console.error(
         "[Stripe Checkout] Organisation not found",
         {
           organisationId,
           workspaceId,
-          uid:
-            decoded.uid,
+          uid: decoded.uid,
           firebaseProject:
-            process.env
-              .FIREBASE_PROJECT_ID ??
-            process.env
-              .FIREBASE_ADMIN_PROJECT_ID ??
-            process.env
-              .NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+            process.env.FIREBASE_PROJECT_ID ??
+            process.env.FIREBASE_ADMIN_PROJECT_ID ??
+            process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
         },
       );
 
       return NextResponse.json(
         {
-          error:
-            "Organisation not found",
+          error: "Organisation not found",
         },
         {
           status: 404,
@@ -267,30 +193,22 @@ export async function POST(
       );
     }
 
-    if (
-      !workspaceSnapshot.exists
-    ) {
+    if (!workspaceSnapshot.exists) {
       console.error(
         "[Stripe Checkout] Canonical WorkSpace not found",
         {
-          path:
-            `Organisation/${organisationId}/WorkSpace/${workspaceId}`,
-          uid:
-            decoded.uid,
+          path: `Organisation/${organisationId}/WorkSpace/${workspaceId}`,
+          uid: decoded.uid,
           firebaseProject:
-            process.env
-              .FIREBASE_PROJECT_ID ??
-            process.env
-              .FIREBASE_ADMIN_PROJECT_ID ??
-            process.env
-              .NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+            process.env.FIREBASE_PROJECT_ID ??
+            process.env.FIREBASE_ADMIN_PROJECT_ID ??
+            process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
         },
       );
 
       return NextResponse.json(
         {
-          error:
-            "Bantico WorkSpace not found",
+          error: "Bantico WorkSpace not found",
         },
         {
           status: 404,
@@ -299,36 +217,28 @@ export async function POST(
     }
 
     const organisationData =
-      organisationSnapshot.data() ??
-      {};
+      organisationSnapshot.data() ?? {};
 
     const workspaceData =
-      workspaceSnapshot.data() ??
-      {};
+      workspaceSnapshot.data() ?? {};
 
     const personData =
-      personSnapshot.data() ??
-      {};
+      personSnapshot.data() ?? {};
 
     const isOwner =
-      organisationData.ownerUid ===
-        decoded.uid ||
-      workspaceData.ownerUid ===
-        decoded.uid;
+      organisationData.ownerUid === decoded.uid ||
+      workspaceData.ownerUid === decoded.uid;
 
     const isActivePerson =
       personSnapshot.exists &&
-      personData.status !==
-        "inactive";
+      personData.status !== "inactive" &&
+      personData.status !== "disabled" &&
+      personData.status !== "removed";
 
-    if (
-      !isOwner &&
-      !isActivePerson
-    ) {
+    if (!isOwner && !isActivePerson) {
       return NextResponse.json(
         {
-          error:
-            "You do not have access to this Bantico workspace.",
+          error: "You do not have access to this Bantico workspace.",
         },
         {
           status: 403,
@@ -340,13 +250,10 @@ export async function POST(
     // 4. Resolve Stripe Price
     // ─────────────────────────────────────────
 
-    const {
-      priceId,
-    } =
-      getPriceConfig(
-        plan,
-        interval,
-      );
+    const { priceId } = getPriceConfig(
+      plan,
+      interval,
+    );
 
     // ─────────────────────────────────────────
     // 5. Reuse/create Stripe customer
@@ -354,58 +261,39 @@ export async function POST(
 
     const currentBilling =
       workspaceData.billing &&
-      typeof workspaceData.billing ===
-        "object"
-        ? workspaceData.billing
+      typeof workspaceData.billing === "object"
+        ? (workspaceData.billing as Record<string, unknown>)
         : {};
 
     let stripeCustomerId =
-      typeof currentBilling
-        .stripeCustomerId ===
-        "string"
-        ? currentBilling
-            .stripeCustomerId
+      typeof currentBilling.stripeCustomerId === "string"
+        ? currentBilling.stripeCustomerId
         : undefined;
 
-    if (
-      !stripeCustomerId
-    ) {
-      const customer =
-        await stripe.customers.create(
-          {
-            email:
-              decoded.email ??
-              undefined,
+    if (!stripeCustomerId) {
+      const customer = await stripe.customers.create({
+        email: decoded.email ?? undefined,
+        name:
+          workspaceData.workspaceName ??
+          workspaceData.name ??
+          decoded.name ??
+          undefined,
+        metadata: {
+          organisationId,
+          workspaceId,
+          userId: decoded.uid,
+        },
+      });
 
-            name:
-              workspaceData
-                .workspaceName ??
-              workspaceData.name ??
-              decoded.name ??
-              undefined,
-
-            metadata: {
-              organisationId,
-              workspaceId,
-              userId:
-                decoded.uid,
-            },
-          },
-        );
-
-      stripeCustomerId =
-        customer.id;
+      stripeCustomerId = customer.id;
 
       await workspaceRef.set(
         {
           billing: {
             ...currentBilling,
             stripeCustomerId,
-            userId:
-              decoded.uid,
-            updatedAt:
-              FieldValue
-                .serverTimestamp(),
+            userId: decoded.uid,
+            updatedAt: FieldValue.serverTimestamp(),
           },
         },
         {
@@ -416,16 +304,19 @@ export async function POST(
 
     // ─────────────────────────────────────────
     // 6. Create Stripe Checkout
+    //
+    // IMPORTANT:
+    // This route does NOT grant AI credits.
+    // The Stripe webhook grants/resets the 2,000 credits
+    // only after Stripe confirms the subscription/payment.
     // ─────────────────────────────────────────
 
-    const appUrl =
-      getAppUrl();
+    const appUrl = getAppUrl();
 
     const metadata = {
       organisationId,
       workspaceId,
-      userId:
-        decoded.uid,
+      userId: decoded.uid,
       plan,
       interval,
     };
@@ -442,70 +333,45 @@ export async function POST(
     );
 
     const session =
-      await stripe
-        .checkout
-        .sessions
-        .create({
-          mode:
-            "subscription",
-
-          customer:
-            stripeCustomerId,
-
-          line_items: [
-            {
-              price:
-                priceId,
-              quantity:
-                1,
-            },
-          ],
-
-          success_url:
-            `${appUrl}/signup/payment-success?session_id={CHECKOUT_SESSION_ID}`,
-
-          cancel_url:
-            `${appUrl}/signup/paywall`,
-
-          client_reference_id:
-            workspaceId,
-
+      await stripe.checkout.sessions.create({
+        mode: "subscription",
+        customer: stripeCustomerId,
+        line_items: [
+          {
+            price: priceId,
+            quantity: 1,
+          },
+        ],
+        success_url:
+          `${appUrl}/signup/payment-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url:
+          `${appUrl}/signup/paywall`,
+        client_reference_id: workspaceId,
+        metadata,
+        subscription_data: {
           metadata,
+        },
+        billing_address_collection: "required",
+        tax_id_collection: {
+          enabled: true,
+        },
+        customer_update: {
+          name: "auto",
+          address: "auto",
+        },
+      });
 
-          subscription_data: {
-            metadata,
-          },
-
-          billing_address_collection:
-            "required",
-
-          tax_id_collection: {
-            enabled:
-              true,
-          },
-
-          customer_update: {
-            name: "auto",
-            address: "auto",
-          },
-        });
-
-    if (
-      !session.url
-    ) {
+    if (!session.url) {
       throw new Error(
         "Stripe Checkout did not return a URL.",
       );
     }
 
-    return NextResponse.json(
-      {
-        url:
-          session.url,
-        organisationId,
-        workspaceId,
-      },
-    );
+    return NextResponse.json({
+      url: session.url,
+      organisationId,
+      workspaceId,
+    });
   } catch (error) {
     console.error(
       "[Stripe Checkout]",

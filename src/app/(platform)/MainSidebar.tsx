@@ -3158,7 +3158,7 @@ function DesktopSidebar() {
 
       {relationshipCreateModalOpen ? (
         <div
-          className="fixed inset-0 z-[150] flex items-center justify-center bg-black/[0.16] px-4"
+          className="fixed inset-0 z-[150] flex items-center justify-center bg-white/18 backdrop-blur-[3px]  px-4"
           role="presentation"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
@@ -3170,7 +3170,7 @@ function DesktopSidebar() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="create-relationship-list-title"
-            className="grid w-full max-w-[540px] -translate-y-[1px] rounded-[10px] border border-black/[0.06] bg-white shadow-[0_24px_70px_rgba(22,28,45,0.20),0_2px_8px_rgba(22,28,45,0.08)]"
+            className="grid w-full max-w-[540px] -translate-y-[1px] rounded-[10px] border border-black/[0.06] bg-white shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)]"
             onMouseDown={(event) => event.stopPropagation()}
           >
             <div className="flex items-center gap-1 p-3">

@@ -7,6 +7,9 @@ import { stripe } from "@/lib/stripeServer";
 
 export const runtime = "nodejs";
 
+const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
+const AI_CREDIT_POLICY_VERSION = 1;
+
 type BillingMetadata = {
   organisationId: string;
   workspaceId: string;
@@ -59,6 +62,150 @@ function readMetadata(
 
 function accessForSubscriptionStatus(status: string): boolean {
   return status === "active" || status === "trialing";
+}
+
+
+function getAiCreditLimit(
+  plan: string,
+  interval: string,
+): number | null {
+  if (
+    clean(plan).toLowerCase() === "individual" &&
+    clean(interval).toLowerCase() === "month"
+  ) {
+    return INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT;
+  }
+
+  return null;
+}
+
+function getSubscriptionCreditPeriod(
+  subscription: Stripe.Subscription,
+) {
+  const source = subscription as Stripe.Subscription & {
+    current_period_start?: number;
+    current_period_end?: number;
+    items?: {
+      data?: Array<{
+        current_period_start?: number;
+        current_period_end?: number;
+        price?: {
+          id?: string;
+          recurring?: {
+            interval?: string;
+          } | null;
+        };
+      }>;
+    };
+  };
+
+  const item = source.items?.data?.[0];
+
+  const rawStart =
+    source.current_period_start ??
+    item?.current_period_start;
+
+  const rawEnd =
+    source.current_period_end ??
+    item?.current_period_end;
+
+  const start =
+    Number.isFinite(Number(rawStart)) && Number(rawStart) > 0
+      ? Number(rawStart)
+      : 0;
+
+  const end =
+    Number.isFinite(Number(rawEnd)) && Number(rawEnd) > 0
+      ? Number(rawEnd)
+      : 0;
+
+  return {
+    start,
+    end,
+    key:
+      start && end
+        ? `${subscription.id}:${start}:${end}`
+        : "",
+  };
+}
+
+function toCreditTimestamp(value: number) {
+  return value > 0
+    ? new Date(value * 1000)
+    : null;
+}
+
+function eventCanResetAiCredits(eventType: string): boolean {
+  return (
+    eventType === "checkout.session.completed" ||
+    eventType === "invoice.paid" ||
+    eventType === "invoice.payment_succeeded"
+  );
+}
+
+function buildAiCreditPatch({
+  currentBilling,
+  subscription,
+  plan,
+  interval,
+  eventType,
+}: {
+  currentBilling: Record<string, unknown>;
+  subscription: Stripe.Subscription;
+  plan: string;
+  interval: string;
+  eventType: string;
+}): Record<string, unknown> {
+  const limit = getAiCreditLimit(plan, interval);
+
+  if (limit === null) {
+    return {};
+  }
+
+  const period = getSubscriptionCreditPeriod(subscription);
+  const previousPeriodKey = clean(currentBilling.aiCreditsPeriodKey);
+
+  const existingUsed = Number(currentBilling.aiCreditsUsed);
+  const hasExistingCounter =
+    Number.isFinite(existingUsed) && existingUsed >= 0;
+
+  const eligibleToInitialize =
+    subscription.status === "active" ||
+    subscription.status === "trialing";
+
+  const startsNewPaidPeriod =
+    eventCanResetAiCredits(eventType) &&
+    Boolean(period.key) &&
+    previousPeriodKey !== period.key;
+
+  const shouldInitialize =
+    eligibleToInitialize && !hasExistingCounter;
+
+  const patch: Record<string, unknown> = {
+    aiCreditsLimit: limit,
+    aiCreditsPolicyVersion: AI_CREDIT_POLICY_VERSION,
+  };
+
+  if (period.start) {
+    patch.aiCreditsPeriodStart = toCreditTimestamp(period.start);
+  }
+
+  if (period.end) {
+    patch.aiCreditsPeriodEnd = toCreditTimestamp(period.end);
+  }
+
+  if (shouldInitialize || startsNewPaidPeriod) {
+    patch.aiCreditsUsed = 0;
+    patch.aiCreditsReserved = 0;
+
+    if (period.key) {
+      patch.aiCreditsPeriodKey = period.key;
+    }
+
+    patch.aiCreditsLastResetAt = FieldValue.serverTimestamp();
+  }
+
+  return patch;
 }
 
 function buildBillingPatch(values: {
@@ -208,6 +355,22 @@ async function saveCheckoutCompleted(
     sourceEvent: eventType,
   });
 
+  const checkoutCreditLimit = getAiCreditLimit(
+    metadata.plan,
+    metadata.interval,
+  );
+
+  if (paymentConfirmed && checkoutCreditLimit !== null) {
+    billing.aiCreditsLimit = checkoutCreditLimit;
+    billing.aiCreditsPolicyVersion = AI_CREDIT_POLICY_VERSION;
+    billing.aiCreditsUsed = 0;
+    billing.aiCreditsReserved = 0;
+    billing.aiCreditsPeriodKey =
+      `checkout:${subscriptionId || session.id}`;
+    billing.aiCreditsLastResetAt =
+      FieldValue.serverTimestamp();
+  }
+
   await workspaceRef.set(
     {
       billing,
@@ -240,29 +403,53 @@ async function saveCheckoutCompleted(
         subscription.metadata,
       );
 
+      const currentWorkspaceSnapshot = await workspaceRef.get();
+      const currentWorkspace = currentWorkspaceSnapshot.data() || {};
+      const currentBilling =
+        currentWorkspace.billing &&
+        typeof currentWorkspace.billing === "object"
+          ? (currentWorkspace.billing as Record<string, unknown>)
+          : {};
+
+      const effectivePlan =
+        subscriptionMetadata.plan || metadata.plan;
+      const effectiveInterval =
+        subscriptionMetadata.interval || metadata.interval;
+
+      const billingPatch = buildBillingPatch({
+        status: subscription.status,
+        accessAllowed: accessForSubscriptionStatus(
+          subscription.status,
+        ),
+        stripeCustomerId:
+          getId(subscription.customer) || customerId,
+        stripeSubscriptionId: subscription.id,
+        stripeCheckoutSessionId: session.id,
+        userId:
+          subscriptionMetadata.userId || metadata.userId,
+        plan: effectivePlan,
+        interval: effectiveInterval,
+        priceId:
+          sub.items?.data?.[0]?.price?.id || "",
+        cancelAtPeriodEnd:
+          subscription.cancel_at_period_end === true,
+        sourceEvent: eventType,
+      });
+
+      Object.assign(
+        billingPatch,
+        buildAiCreditPatch({
+          currentBilling,
+          subscription,
+          plan: effectivePlan,
+          interval: effectiveInterval,
+          eventType,
+        }),
+      );
+
       await workspaceRef.set(
         {
-          billing: buildBillingPatch({
-            status: subscription.status,
-            accessAllowed: accessForSubscriptionStatus(
-              subscription.status,
-            ),
-            stripeCustomerId:
-              getId(subscription.customer) || customerId,
-            stripeSubscriptionId: subscription.id,
-            stripeCheckoutSessionId: session.id,
-            userId:
-              subscriptionMetadata.userId || metadata.userId,
-            plan:
-              subscriptionMetadata.plan || metadata.plan,
-            interval:
-              subscriptionMetadata.interval || metadata.interval,
-            priceId:
-              sub.items?.data?.[0]?.price?.id || "",
-            cancelAtPeriodEnd:
-              subscription.cancel_at_period_end === true,
-            sourceEvent: eventType,
-          }),
+          billing: billingPatch,
         },
         {
           merge: true,
@@ -305,24 +492,45 @@ async function saveSubscription(
     };
   };
 
+  const workspaceSnapshot = await workspaceRef.get();
+  const workspace = workspaceSnapshot.data() || {};
+  const currentBilling =
+    workspace.billing &&
+    typeof workspace.billing === "object"
+      ? (workspace.billing as Record<string, unknown>)
+      : {};
+
+  const billingPatch = buildBillingPatch({
+    status: subscription.status,
+    accessAllowed: accessForSubscriptionStatus(
+      subscription.status,
+    ),
+    stripeCustomerId: customerId,
+    stripeSubscriptionId: subscription.id,
+    userId: metadata.userId,
+    plan: metadata.plan,
+    interval: metadata.interval,
+    priceId:
+      sub.items?.data?.[0]?.price?.id || "",
+    cancelAtPeriodEnd:
+      subscription.cancel_at_period_end === true,
+    sourceEvent: eventType,
+  });
+
+  Object.assign(
+    billingPatch,
+    buildAiCreditPatch({
+      currentBilling,
+      subscription,
+      plan: metadata.plan,
+      interval: metadata.interval,
+      eventType,
+    }),
+  );
+
   await workspaceRef.set(
     {
-      billing: buildBillingPatch({
-        status: subscription.status,
-        accessAllowed: accessForSubscriptionStatus(
-          subscription.status,
-        ),
-        stripeCustomerId: customerId,
-        stripeSubscriptionId: subscription.id,
-        userId: metadata.userId,
-        plan: metadata.plan,
-        interval: metadata.interval,
-        priceId:
-          sub.items?.data?.[0]?.price?.id || "",
-        cancelAtPeriodEnd:
-          subscription.cancel_at_period_end === true,
-        sourceEvent: eventType,
-      }),
+      billing: billingPatch,
     },
     {
       merge: true,
@@ -382,21 +590,44 @@ async function saveInvoice(
     );
   }
 
-  await workspaceRef.set(
-    {
-      billing: buildBillingPatch({
-        status: paid ? "active" : subscription.status,
-        accessAllowed:
-          paid
-            ? true
-            : accessForSubscriptionStatus(subscription.status),
-        stripeCustomerId: customerId,
-        stripeSubscriptionId: subscriptionId,
-        userId: metadata.userId,
+  const workspaceSnapshot = await workspaceRef.get();
+  const workspace = workspaceSnapshot.data() || {};
+  const currentBilling =
+    workspace.billing &&
+    typeof workspace.billing === "object"
+      ? (workspace.billing as Record<string, unknown>)
+      : {};
+
+  const billingPatch = buildBillingPatch({
+    status: paid ? "active" : subscription.status,
+    accessAllowed:
+      paid
+        ? true
+        : accessForSubscriptionStatus(subscription.status),
+    stripeCustomerId: customerId,
+    stripeSubscriptionId: subscriptionId,
+    userId: metadata.userId,
+    plan: metadata.plan,
+    interval: metadata.interval,
+    sourceEvent: eventType,
+  });
+
+  if (paid) {
+    Object.assign(
+      billingPatch,
+      buildAiCreditPatch({
+        currentBilling,
+        subscription,
         plan: metadata.plan,
         interval: metadata.interval,
-        sourceEvent: eventType,
+        eventType,
       }),
+    );
+  }
+
+  await workspaceRef.set(
+    {
+      billing: billingPatch,
     },
     {
       merge: true,

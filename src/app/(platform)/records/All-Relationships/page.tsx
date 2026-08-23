@@ -815,6 +815,7 @@ function isPlaceholderWhoTheyAre(value: unknown) {
     normalized.startsWith("reddit user ") ||
     normalized === "not identified yet" ||
     normalized === "profile not analyzed yet" ||
+    normalized === "not enriched" ||
     normalized === "analyzing profile..." ||
     normalized === "analyzing profile…" ||
     normalized === "no public role found"
@@ -858,8 +859,11 @@ function resolveWhoTheyAreDisplay(value: unknown, _loading = false) {
     return "Profile unavailable";
   }
 
-  if (normalized === "analysis unavailable") {
-    return "Analysis unavailable";
+  if (
+    normalized === "analysis unavailable" ||
+    normalized === "not enriched"
+  ) {
+    return "Not enriched";
   }
 
   return toShortRoleLabel(value);
@@ -2861,6 +2865,10 @@ export default function PeoplePage() {
   const [relationshipsLoading, setRelationshipsLoading] = useState(true);
   const [bulkProfileAnalysisRunning, setBulkProfileAnalysisRunning] =
     useState(false);
+  const [profileAnalysisRunningUsernames, setProfileAnalysisRunningUsernames] =
+    useState<Set<string>>(new Set());
+  const [profileAnalysisFailedUsernames, setProfileAnalysisFailedUsernames] =
+    useState<Set<string>>(new Set());
   const [hydrated, setHydrated] = useState(false);
   const [relativeTimeNow, setRelativeTimeNow] = useState(() => Date.now());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -2960,7 +2968,6 @@ export default function PeoplePage() {
   const profileRenderingLockedRef = useRef(false);
 
   const pendingProfileUsernamesRef = useRef<Set<string>>(new Set());
-  const autoAnalysisUserRef = useRef<string | null>(null);
   const cachedPeopleUserRef = useRef<string | null>(
     auth.currentUser?.uid ?? null,
   );
@@ -3467,17 +3474,10 @@ export default function PeoplePage() {
 
         setSavedRelationshipUsernames(nextSavedUsernames);
 
-        // The first Firestore snapshot is the existing relationship list and
-        // must never trigger a bulk re-analysis. Only usernames that appear in
-        // a later snapshot are newly added relationships.
-        if (previousSavedRelationshipUsernames !== null) {
-          for (const username of nextSavedUsernames) {
-            if (!previousSavedRelationshipUsernames.has(username)) {
-              void analyzeProfile(username, false);
-            }
-          }
-        }
-
+        // Clay-style enrichment behavior: adding or loading a relationship does
+        // not automatically spend AI credits. New rows remain unprocessed until
+        // the user explicitly runs the Who they are enrichment. Existing results
+        // stay visible and are never recomputed merely because Firestore changed.
         previousSavedRelationshipUsernames = nextSavedUsernames;
         publishCompletedSnapshot();
       },
@@ -3553,7 +3553,7 @@ export default function PeoplePage() {
               : status === "no_public_evidence"
                 ? "Profile unavailable"
                 : status === "failed"
-                  ? "Analysis unavailable"
+                  ? "Not enriched"
                   : undefined;
 
           const tags = normalizeAiTags(
@@ -4556,16 +4556,17 @@ function openPersonDetails(
 
 
 
-  async function analyzeAllProfiles(forceRefresh = false) {
+  async function analyzeAllProfiles(force = false) {
     if (!auth.currentUser || !workspaceContext) return;
 
     /*
-     * Existing relationships were previously skipped on the first Firestore
-     * snapshot, so their Who they are / Tags cells could remain "—" forever.
+     * Clay-style manual enrichment. This function is NEVER called just because
+     * the page mounted or a Firestore snapshot changed. The user explicitly
+     * starts the run from the Who they are column.
      *
-     * Run the existing bulk backend once for the authenticated user. The
-     * backend already caches profiles when forceRefresh is false, so this does
-     * not force a fresh OpenAI analysis for every row on every visit.
+     * With force=false the backend keeps cached results and compares the
+     * current evidence hash, so unchanged people do not create a new OpenAI
+     * request. New or changed evidence is analyzed and saved back to Firestore.
      */
     if (isAnalyzingProfilesRef.current) {
       return;
@@ -4579,7 +4580,7 @@ function openPersonDetails(
       const functions = getFunctions(auth.app, "europe-west1");
       const analyzeAllRedditProfiles = httpsCallable<
         {
-          forceRefresh: boolean;
+          force: boolean;
           limit: number;
           organisationId: string;
           workspaceId: string;
@@ -4592,7 +4593,7 @@ function openPersonDetails(
       );
 
       const result = await analyzeAllRedditProfiles({
-        forceRefresh,
+        force,
         limit: PROFILE_ANALYSIS_LIMIT,
         organisationId: workspaceContext.organisationId,
         workspaceId: workspaceContext.workspaceId,
@@ -4607,6 +4608,7 @@ function openPersonDetails(
       const profiles = Array.isArray(result.data.profiles)
         ? result.data.profiles
         : [];
+      const failedUsernames = new Set<string>();
 
       for (const profile of profiles) {
         const username = normalizeRedditUsername(
@@ -4627,8 +4629,12 @@ function openPersonDetails(
             : profile.status === "no_public_evidence"
               ? "Profile unavailable"
               : profile.status === "failed"
-                ? "Analysis unavailable"
+                ? "Not enriched"
                 : "";
+
+        if (profile.status === "failed") {
+          failedUsernames.add(username);
+        }
 
         const tags = normalizeAiTags(
           profile.tags,
@@ -4651,6 +4657,8 @@ function openPersonDetails(
           tags,
         );
       }
+
+      setProfileAnalysisFailedUsernames(failedUsernames);
     } catch (error) {
       console.error(
         "All Reddit profiles could not be analyzed",
@@ -4707,9 +4715,8 @@ function openPersonDetails(
       setBulkProfileAnalysisRunning(false);
 
       /*
-       * A relationship may have been added while the bulk scan was running.
-       * The saved-relationship snapshot queues those usernames. Process them
-       * after the initial bulk run completes.
+       * If a manual single-row run was requested while this manual bulk run was
+       * active, process that queued username after the bulk run completes.
        */
       const nextUsername =
         pendingProfileUsernamesRef.current
@@ -4735,7 +4742,7 @@ function openPersonDetails(
 
   async function analyzeProfile(
     requestedUsername: string,
-    forceRefresh = false,
+    force = false,
   ) {
     const username = normalizeRedditUsername(requestedUsername).trim();
     if (!auth.currentUser || !workspaceContext || !username) return;
@@ -4749,11 +4756,23 @@ function openPersonDetails(
 
     isAnalyzingProfilesRef.current = true;
 
+    setProfileAnalysisRunningUsernames((current) => {
+      const next = new Set(current);
+      next.add(usernameKey);
+      return next;
+    });
+    setProfileAnalysisFailedUsernames((current) => {
+      if (!current.has(usernameKey)) return current;
+      const next = new Set(current);
+      next.delete(usernameKey);
+      return next;
+    });
+
     try {
       const functions = getFunctions(auth.app, "europe-west1");
       const analyzeRedditProfile = httpsCallable<
         {
-          forceRefresh: boolean;
+          force: boolean;
           limit: number;
           username: string;
           organisationId: string;
@@ -4767,7 +4786,7 @@ function openPersonDetails(
       );
 
       const result = await analyzeRedditProfile({
-        forceRefresh,
+        force,
         limit: 1,
         username,
         organisationId: workspaceContext.organisationId,
@@ -4781,6 +4800,7 @@ function openPersonDetails(
       const profiles = Array.isArray(result.data.profiles)
         ? result.data.profiles
         : [];
+      let explicitFailure = profiles.length === 0;
 
       for (const profile of profiles) {
         const analyzedUsername = normalizeRedditUsername(
@@ -4799,8 +4819,12 @@ function openPersonDetails(
             : profile.status === "no_public_evidence"
               ? "Profile unavailable"
               : profile.status === "failed"
-                ? "Analysis unavailable"
+                ? "Not enriched"
                 : "";
+
+        if (profile.status === "failed") {
+          explicitFailure = true;
+        }
 
         const tags = normalizeAiTags(
           profile.tags,
@@ -4816,7 +4840,19 @@ function openPersonDetails(
 
         analyzedTagsRef.current.set(analyzedUsername, tags);
       }
+
+      setProfileAnalysisFailedUsernames((current) => {
+        const next = new Set(current);
+        if (explicitFailure) next.add(usernameKey);
+        else next.delete(usernameKey);
+        return next;
+      });
     } catch (error) {
+      setProfileAnalysisFailedUsernames((current) => {
+        const next = new Set(current);
+        next.add(usernameKey);
+        return next;
+      });
       console.error(`Reddit profile could not be analyzed for ${username}`, error);
     } finally {
       // A single-person analysis may have written its profile snapshot while
@@ -4847,6 +4883,13 @@ function openPersonDetails(
         return completedPeople;
       });
 
+      setProfileAnalysisRunningUsernames((current) => {
+        if (!current.has(usernameKey)) return current;
+        const next = new Set(current);
+        next.delete(usernameKey);
+        return next;
+      });
+
       isAnalyzingProfilesRef.current = false;
 
       const nextUsername = pendingProfileUsernamesRef.current.values().next()
@@ -4861,54 +4904,37 @@ function openPersonDetails(
     }
   }
 
-  useEffect(() => {
-    if (!authenticatedUserId) {
-      autoAnalysisUserRef.current = null;
-      isAnalyzingProfilesRef.current = false;
-      profileRenderingLockedRef.current = false;
-      pendingProfileUsernamesRef.current.clear();
-      setBulkProfileAnalysisRunning(false);
-      return;
-    }
-
-    /*
-     * IMPORTANT:
-     * Authentication becomes ready before the Organisation/WorkSpace resolver
-     * finishes. The old effect marked the user as already analyzed while
-     * workspaceContext was still null, so analyzeAllProfiles() returned early
-     * and never ran again.
-     *
-     * Wait for the actual workspace and key the automatic analysis by
-     * user + organisation + workspace. This also makes switching workspaces
-     * correctly trigger analysis for the newly selected workspace.
-     */
-    if (!workspaceContext) {
-      return;
-    }
-
-    const analysisKey =
-      `${authenticatedUserId}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
-
+  async function analyzeSelectedProfiles() {
     if (
-      autoAnalysisUserRef.current ===
-      analysisKey
+      !auth.currentUser ||
+      !workspaceContext ||
+      bulkProfileAnalysisRunning ||
+      selectedIds.size === 0
     ) {
       return;
     }
 
-    autoAnalysisUserRef.current =
-      analysisKey;
+    const selectedPeople = visiblePeopleRef.current.filter((person) =>
+      selectedIds.has(person.id),
+    );
 
-    void analyzeAllProfiles(false);
+    if (selectedPeople.length === 0) return;
 
-    // analyzeAllProfiles intentionally excluded. Its relevant workspace
-    // identity is represented explicitly in this dependency list.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    authenticatedUserId,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-  ]);
+    /*
+     * Selected-row runs use the same cache-aware single-person backend path.
+     * force=false means a selected row with unchanged evidence is kept
+     * without paying for another OpenAI analysis.
+     */
+    setBulkProfileAnalysisRunning(true);
+
+    try {
+      for (const person of selectedPeople) {
+        await analyzeProfile(person.redditUsername, false);
+      }
+    } finally {
+      setBulkProfileAnalysisRunning(false);
+    }
+  }
 
   function updatePerson(id: string, patch: Partial<Person>) {
     setPeople((current) => {
@@ -6069,6 +6095,34 @@ function openPersonDetails(
             <span className="min-w-0 flex-1 truncate">
               {COLUMN_LABELS[column]}
             </span>
+            {column === "whoTheyAre" ? (
+              <button
+                type="button"
+                aria-label="Run AI profile enrichment"
+                title="Run AI enrichment. Existing results are kept; only new or changed evidence is analyzed."
+                disabled={bulkProfileAnalysisRunning}
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (!bulkProfileAnalysisRunning) {
+                    void analyzeAllProfiles(false);
+                  }
+                }}
+                className="relative z-[70] flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-[#77797d] hover:bg-black/[0.045] hover:text-[#303236] disabled:cursor-wait disabled:opacity-45"
+              >
+                <Zap
+                  className={[
+                    "h-[13px] w-[13px]",
+                    bulkProfileAnalysisRunning ? "animate-pulse" : "",
+                  ].join(" ")}
+                  strokeWidth={1.8}
+                />
+              </button>
+            ) : null}
           </>
         )}
       </HeaderCell>
@@ -6135,6 +6189,42 @@ function openPersonDetails(
     }
 
     if (column === "whoTheyAre") {
+      const usernameKey = normalizeRedditUsername(
+        person.redditUsername,
+      ).toLowerCase();
+      const rowAnalysisRunning =
+        profileAnalysisRunningUsernames.has(usernameKey);
+      const rowAnalysisFailed =
+        profileAnalysisFailedUsernames.has(usernameKey);
+      const resolvedWhoTheyAre =
+        resolveWhoTheyAreDisplay(person.whoTheyAre);
+      const notEnriched =
+        resolvedWhoTheyAre === "Not enriched" ||
+        isPlaceholderWhoTheyAre(person.whoTheyAre);
+
+      const runProfileButton = (
+        <button
+          type="button"
+          aria-label={`Enrich u/${person.redditUsername}`}
+          title="Run AI enrichment for this person"
+          disabled={bulkProfileAnalysisRunning || rowAnalysisRunning}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void analyzeProfile(person.redditUsername, false);
+          }}
+          className="flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[5px] text-[#8d8f93] hover:bg-black/[0.045] hover:text-[#303236] disabled:cursor-wait disabled:opacity-45"
+        >
+          <Zap
+            className={[
+              "h-[12px] w-[12px]",
+              rowAnalysisRunning ? "animate-pulse" : "",
+            ].join(" ")}
+            strokeWidth={1.8}
+          />
+        </button>
+      );
+
       return (
         <td
           key={column}
@@ -6150,28 +6240,42 @@ function openPersonDetails(
               className="h-[10px] w-[92px] animate-pulse rounded-[4px] bg-[#ececef]"
               aria-label="Loading relationship profile"
             />
-          ) : resolveWhoTheyAreDisplay(person.whoTheyAre) ===
-            "Profile unavailable" ? (
-            <span
-              className="text-[12.5px] text-[#9a9ca0]"
-              title="Reddit profile is unavailable or no usable public profile evidence was found."
-            >
-              Profile unavailable
-            </span>
-          ) : resolveWhoTheyAreDisplay(person.whoTheyAre) ===
-            "Analysis unavailable" ? (
-            <span
-              className="text-[12.5px] text-[#9a9ca0]"
-              title="Bantico could not complete profile analysis for this Reddit user."
-            >
-              Analysis unavailable
-            </span>
+          ) : rowAnalysisFailed ? (
+            <div className="flex min-w-0 items-center gap-[5px]">
+              <span
+                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
+                title="The most recent enrichment attempt failed. You can try again."
+              >
+                Analysis unavailable
+              </span>
+              {runProfileButton}
+            </div>
+          ) : resolvedWhoTheyAre === "Profile unavailable" ? (
+            <div className="flex min-w-0 items-center gap-[5px]">
+              <span
+                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
+                title="Reddit profile is unavailable or no usable public profile evidence was found."
+              >
+                Profile unavailable
+              </span>
+              {runProfileButton}
+            </div>
+          ) : notEnriched ? (
+            <div className="flex min-w-0 items-center gap-[5px]">
+              <span
+                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
+                title="This relationship has not been enriched yet."
+              >
+                Not enriched
+              </span>
+              {runProfileButton}
+            </div>
           ) : (
             renderEditableText(
               person,
               "whoTheyAre",
-              resolveWhoTheyAreDisplay(person.whoTheyAre),
-              { muted: isPlaceholderWhoTheyAre(person.whoTheyAre) },
+              resolvedWhoTheyAre,
+              { muted: false },
             )
           )}
         </td>
@@ -6891,6 +6995,52 @@ function openPersonDetails(
                 left: columnMenu.left,
               }}
             >
+              {columnMenu.column === "whoTheyAre" ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={bulkProfileAnalysisRunning}
+                    onClick={() => {
+                      setColumnMenu(null);
+                      void analyzeAllProfiles(false);
+                    }}
+                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-40"
+                    title="Keep existing results and analyze only new or changed evidence"
+                  >
+                    <Zap className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                    <span className="min-w-0 flex-1 truncate">Run / update all</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={bulkProfileAnalysisRunning || selectedIds.size === 0}
+                    onClick={() => {
+                      setColumnMenu(null);
+                      void analyzeSelectedProfiles();
+                    }}
+                    className="flex h-[32px] w-full items-center gap-[8px] rounded-[7px] px-[8px] text-left text-[13px] hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35"
+                    title={
+                      selectedIds.size > 0
+                        ? "Run the AI enrichment for the selected rows"
+                        : "Select one or more rows first"
+                    }
+                  >
+                    <Zap className="h-[15px] w-[15px] shrink-0" strokeWidth={1.8} />
+                    <span className="min-w-0 flex-1 truncate">
+                      Run selected ({selectedIds.size})
+                    </span>
+                  </button>
+
+                  <div className="px-[8px] pb-[6px] pt-[4px] text-[10.5px] leading-[15px] text-[#92949a]">
+                    Existing AI results are kept when the evidence has not changed.
+                  </div>
+
+                  <div className="my-[4px] h-px bg-[#e5e6e8]" />
+                </>
+              ) : null}
+
               <button
                 type="button"
                 role="menuitem"

@@ -554,6 +554,7 @@ type PaywallPlan = {
   description: string;
   monthlyUsd: number;
   bestFor: string;
+  aiCredits?: string;
   features: string[];
 };
 
@@ -567,8 +568,10 @@ const PLANS: PaywallPlan[] = [
       "For founders, marketers, consultants, recruiters, and solo operators building relationships through social conversations.",
     monthlyUsd: 39,
     bestFor: "Solo operators",
+    aiCredits: "2,000 / month",
     features: [
       "Reddit conversations, posts, and replies in one workspace",
+      "2,000 AI credits included each month",
       "Find relevant Reddit conversations",
       "Opportunity discovery and tracking",
       "AI opportunity relevance analysis",
@@ -810,7 +813,14 @@ function PlanCard({
           </span>
         </div>
 
-        <div className="flex min-h-8 items-center justify-between gap-3">
+        <div
+          className={[
+            "flex min-h-8 items-center justify-between gap-3",
+            plan.aiCredits
+              ? "border-b-[0.5px] border-black/[0.12]"
+              : "",
+          ].join(" ")}
+        >
           <span className="text-black/50">
             Billing
           </span>
@@ -821,6 +831,18 @@ function PlanCard({
               : "Monthly"}
           </span>
         </div>
+
+        {plan.aiCredits ? (
+          <div className="flex min-h-8 items-center justify-between gap-3">
+            <span className="text-black/50">
+              AI credits
+            </span>
+
+            <span className="text-right text-black/65">
+              {plan.aiCredits}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div className="mt-7 flex-1">

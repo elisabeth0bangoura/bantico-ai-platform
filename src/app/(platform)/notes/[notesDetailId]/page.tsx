@@ -122,6 +122,7 @@ type BlockColor =
 type NoteTable = {
   headers: string[];
   rows: string[][];
+  columnWidths?: number[];
 };
 
 type NoteBlock = {
@@ -168,6 +169,32 @@ type StyleVars = React.CSSProperties & Record<string, string>;
 const IMAGE_DEFAULT_WIDTH_PCT = 70;
 const IMAGE_MIN_WIDTH_PCT = 25;
 const IMAGE_MAX_WIDTH_PCT = 100;
+
+const TABLE_DEFAULT_COLUMN_WIDTH = 190;
+const TABLE_MIN_COLUMN_WIDTH = 110;
+const TABLE_MAX_COLUMN_WIDTH = 620;
+
+function clampTableColumnWidth(value: unknown) {
+  const numeric = Number(value);
+
+  if (!Number.isFinite(numeric)) {
+    return TABLE_DEFAULT_COLUMN_WIDTH;
+  }
+
+  return Math.min(
+    TABLE_MAX_COLUMN_WIDTH,
+    Math.max(TABLE_MIN_COLUMN_WIDTH, numeric),
+  );
+}
+
+function resolveTableColumnWidths(table: NoteTable) {
+  return table.headers.map((_, index) =>
+    clampTableColumnWidth(
+      table.columnWidths?.[index] ??
+        TABLE_DEFAULT_COLUMN_WIDTH,
+    ),
+  );
+}
 
 const STYLE_VARS: StyleVars = {
   fontFamily: '"OpenRunde","Inter",ui-sans-serif,system-ui,sans-serif',
@@ -776,7 +803,198 @@ function normalizeTable(value: unknown): NoteTable | undefined {
 
   if (!rows.length) return undefined;
 
-  return { headers, rows };
+  let columnWidths: number[] | undefined;
+
+  const rawColumnWidths = data.columnWidths;
+
+  if (Array.isArray(rawColumnWidths)) {
+    columnWidths = headers.map((_, index) =>
+      clampTableColumnWidth(rawColumnWidths[index]),
+    );
+  } else if (
+    data.widths &&
+    typeof data.widths === "object" &&
+    !Array.isArray(data.widths)
+  ) {
+    const widths = data.widths as Record<string, unknown>;
+
+    columnWidths = headers.map((_, index) =>
+      clampTableColumnWidth(widths[`c${index}`]),
+    );
+  }
+
+  return {
+    headers,
+    rows,
+    columnWidths,
+  };
+}
+
+function NoteTableCheckbox({
+  checked,
+  indeterminate = false,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  label: string;
+  onChange: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-label={label}
+      aria-checked={
+        indeterminate
+          ? "mixed"
+          : checked
+      }
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onChange();
+      }}
+      className={[
+        "flex h-[16px] w-[16px] shrink-0 items-center justify-center border transition-colors",
+        checked || indeterminate
+          ? "border-[#8677ff] bg-[#8677ff] text-white"
+          : "border-[#d9dade] bg-[#FAFAFA] text-transparent hover:border-[#a2a4a7]",
+      ].join(" ")}
+      style={{ borderRadius: 5 }}
+    >
+      {indeterminate ? (
+        <span className="h-[1.5px] w-[7px] rounded-full bg-[#FAFAFA]" />
+      ) : (
+        <Check
+          className="h-[10px] w-[10px]"
+          strokeWidth={2.6}
+        />
+      )}
+    </button>
+  );
+}
+
+function NoteTableResizeHandle({
+  columnIndex,
+  onResize,
+  onReset,
+}: {
+  columnIndex: number;
+  onResize: (
+    columnIndex: number,
+    delta: number,
+  ) => void;
+  onReset: (
+    columnIndex: number,
+  ) => void;
+}) {
+  const [dragging, setDragging] =
+    useState(false);
+  const startXRef =
+    useRef(0);
+  const appliedDeltaRef =
+    useRef(0);
+
+  useEffect(() => {
+    if (!dragging) return;
+
+    const handleMove = (
+      event: MouseEvent,
+    ) => {
+      const totalDelta =
+        event.clientX -
+        startXRef.current;
+
+      const incrementalDelta =
+        totalDelta -
+        appliedDeltaRef.current;
+
+      appliedDeltaRef.current =
+        totalDelta;
+
+      onResize(
+        columnIndex,
+        incrementalDelta,
+      );
+    };
+
+    const handleUp = () => {
+      setDragging(false);
+      document.body.style.cursor =
+        "";
+      document.body.style.userSelect =
+        "";
+    };
+
+    window.addEventListener(
+      "mousemove",
+      handleMove,
+    );
+
+    window.addEventListener(
+      "mouseup",
+      handleUp,
+    );
+
+    return () => {
+      window.removeEventListener(
+        "mousemove",
+        handleMove,
+      );
+
+      window.removeEventListener(
+        "mouseup",
+        handleUp,
+      );
+    };
+  }, [
+    columnIndex,
+    dragging,
+    onResize,
+  ]);
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={`Resize column ${
+        columnIndex + 1
+      }`}
+      onDoubleClick={() =>
+        onReset(columnIndex)
+      }
+      onMouseDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        startXRef.current =
+          event.clientX;
+
+        appliedDeltaRef.current =
+          0;
+
+        setDragging(true);
+
+        document.body.style.cursor =
+          "col-resize";
+
+        document.body.style.userSelect =
+          "none";
+      }}
+      className="absolute -right-[5px] top-0 z-30 h-full w-[10px] cursor-col-resize"
+    >
+      <span
+        className={[
+          "absolute bottom-0 left-[4px] top-0 w-px transition-colors",
+          dragging
+            ? "bg-[#8677ff]"
+            : "bg-transparent group-hover/header:bg-[#d5d6d8]",
+        ].join(" ")}
+      />
+    </div>
+  );
 }
 
 function createTableBlock(markdown: string): NoteBlock | null {
@@ -1669,11 +1887,25 @@ function serializeBlocksForFirestore(blocks: NoteBlock[]) {
           return acc;
         }, {});
 
+        const columnWidths =
+          resolveTableColumnWidths(table);
+
+        const widths =
+          columnWidths.reduce<Record<string, number>>(
+            (acc, width, index) => {
+              acc[`c${index}`] =
+                clampTableColumnWidth(width);
+              return acc;
+            },
+            {},
+          );
+
         cleanBlock.table = {
           columnCount: headers.length,
           rowCount: table.rows.length,
           columns,
           rows,
+          widths,
         };
       }
     }
@@ -2484,6 +2716,26 @@ export default function NoteTakeComponent({
   );
   const [blocks, setBlocks] = useState<NoteBlock[]>(() =>
     createDefaultBlocks(note),
+  );
+
+  const [selectedTableRows, setSelectedTableRows] =
+    useState<Record<string, number[]>>({});
+
+  const hasTableBlock = useMemo(
+    () =>
+      blocks.some((block) => {
+        if (block.type !== "table") return false;
+
+        const table =
+          block.table ||
+          parseMarkdownTable(block.text || "");
+
+        return Boolean(
+          table?.headers?.length &&
+            table?.rows?.length,
+        );
+      }),
+    [blocks],
   );
   const [pageLoaded, setPageLoaded] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">(
@@ -3872,6 +4124,181 @@ export default function NoteTakeComponent({
     closeContextMenu();
   }
 
+  function isTableRowSelected(
+    blockId: string,
+    rowIndex: number,
+  ) {
+    return (
+      selectedTableRows[
+        blockId
+      ] || []
+    ).includes(rowIndex);
+  }
+
+  function toggleTableRowSelection(
+    blockId: string,
+    rowIndex: number,
+  ) {
+    setSelectedTableRows(
+      (current) => {
+        const selected =
+          new Set(
+            current[
+              blockId
+            ] || [],
+          );
+
+        if (
+          selected.has(
+            rowIndex,
+          )
+        ) {
+          selected.delete(
+            rowIndex,
+          );
+        } else {
+          selected.add(
+            rowIndex,
+          );
+        }
+
+        return {
+          ...current,
+          [blockId]:
+            Array.from(
+              selected,
+            ).sort(
+              (a, b) =>
+                a - b,
+            ),
+        };
+      },
+    );
+  }
+
+  function toggleAllTableRows(
+    blockId: string,
+    rowCount: number,
+  ) {
+    setSelectedTableRows(
+      (current) => {
+        const selected =
+          current[
+            blockId
+          ] || [];
+
+        const allSelected =
+          rowCount > 0 &&
+          selected.length ===
+            rowCount;
+
+        return {
+          ...current,
+          [blockId]:
+            allSelected
+              ? []
+              : Array.from(
+                  {
+                    length:
+                      rowCount,
+                  },
+                  (
+                    _,
+                    index,
+                  ) =>
+                    index,
+                ),
+        };
+      },
+    );
+  }
+
+  function resizeTableColumn(
+    blockId: string,
+    columnIndex: number,
+    delta: number,
+  ) {
+    setBlocks((current) =>
+      current.map((block) => {
+        if (
+          block.id !== blockId ||
+          block.type !== "table"
+        ) {
+          return block;
+        }
+
+        const table =
+          block.table ||
+          parseMarkdownTable(
+            block.text || "",
+          );
+
+        if (!table) return block;
+
+        const widths =
+          resolveTableColumnWidths(
+            table,
+          );
+
+        widths[columnIndex] =
+          clampTableColumnWidth(
+            widths[columnIndex] +
+              delta,
+          );
+
+        return {
+          ...block,
+          table: {
+            ...table,
+            columnWidths:
+              widths,
+          },
+        };
+      }),
+    );
+  }
+
+  function resetTableColumnWidth(
+    blockId: string,
+    columnIndex: number,
+  ) {
+    setBlocks((current) =>
+      current.map((block) => {
+        if (
+          block.id !== blockId ||
+          block.type !== "table"
+        ) {
+          return block;
+        }
+
+        const table =
+          block.table ||
+          parseMarkdownTable(
+            block.text || "",
+          );
+
+        if (!table) return block;
+
+        const widths =
+          resolveTableColumnWidths(
+            table,
+          );
+
+        widths[columnIndex] =
+          TABLE_DEFAULT_COLUMN_WIDTH;
+
+        return {
+          ...block,
+          table: {
+            ...table,
+            columnWidths:
+              widths,
+          },
+        };
+      }),
+    );
+  }
+
   function updateBlockText(id: string, text: string) {
     hideTemplateStarterActions();
 
@@ -4325,48 +4752,264 @@ export default function NoteTakeComponent({
         );
       }
 
+      const columnWidths =
+        resolveTableColumnWidths(
+          table,
+        );
+
+      const selectedRows =
+        selectedTableRows[
+          block.id
+        ] || [];
+
+      const allRowsSelected =
+        table.rows.length > 0 &&
+        selectedRows.length ===
+          table.rows.length;
+
+      const someRowsSelected =
+        !allRowsSelected &&
+        selectedRows.length > 0;
+
+      const checkboxColumnWidth =
+        42;
+
+      const totalTableWidth =
+        checkboxColumnWidth +
+        columnWidths.reduce(
+          (sum, width) =>
+            sum + width,
+          0,
+        );
+
       return (
-        <div className="my-2 w-full max-w-full overflow-hidden rounded-[14px] border border-[#ececec] bg-white shadow-[0px_1px_2px_rgba(20,20,20,0.04)]">
-          <div className="max-h-[380px] w-full max-w-full overflow-auto overscroll-contain [scrollbar-width:thin] [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-black/20 [&::-webkit-scrollbar-track]:bg-transparent">
-            <table className="w-max min-w-full border-collapse text-left text-[12px]">
-              <thead className="sticky top-0 z-[1]">
-                <tr className="border-b border-[#eeeeee] bg-[#fafafa] shadow-[0_1px_0_rgba(0,0,0,0.04)]">
-                  {table.headers.map((header, index) => (
+        <div
+          className="my-2 w-full overflow-hidden rounded-[9px] border border-[#ececef] bg-[#FAFAFA]"
+          data-note-table="true"
+        >
+          <table
+            className="table-fixed border-separate border-spacing-0 text-left text-[13px]"
+            style={{
+              width:
+                totalTableWidth,
+              minWidth: "100%",
+            }}
+          >
+            <colgroup>
+              <col
+                style={{
+                  width:
+                    checkboxColumnWidth,
+                }}
+              />
+
+              {columnWidths.map(
+                (
+                  width,
+                  index,
+                ) => (
+                  <col
+                    key={`${block.id}-col-${index}`}
+                    style={{
+                      width,
+                    }}
+                  />
+                ),
+              )}
+            </colgroup>
+
+            <thead className="bg-[#FAFAFA]">
+              <tr>
+                <th
+                  className="h-[40px] border-b border-r border-[#ececef] bg-[#FAFAFA] px-[12px]"
+                  style={{
+                    width:
+                      checkboxColumnWidth,
+                  }}
+                >
+                  <NoteTableCheckbox
+                    checked={
+                      allRowsSelected
+                    }
+                    indeterminate={
+                      someRowsSelected
+                    }
+                    label="Select all table rows"
+                    onChange={() =>
+                      toggleAllTableRows(
+                        block.id,
+                        table.rows
+                          .length,
+                      )
+                    }
+                  />
+                </th>
+
+                {table.headers.map(
+                  (
+                    header,
+                    index,
+                  ) => (
                     <th
                       key={`${block.id}-header-${index}`}
-                      title={header}
-                      className="whitespace-nowrap px-3.5 py-2.5 font-semibold text-[#666666]"
+                      title={
+                        header
+                      }
+                      className="group/header relative h-[40px] select-none border-b border-r border-[#ececef] bg-[#FAFAFA] px-[10px] text-left text-[13px] font-[450] text-[#77797d] last:border-r-0"
+                      style={{
+                        width:
+                          columnWidths[
+                            index
+                          ],
+                      }}
                     >
-                      {header}
+                      <div className="min-w-0 truncate pr-1">
+                        {
+                          header
+                        }
+                      </div>
+
+                      <NoteTableResizeHandle
+                        columnIndex={
+                          index
+                        }
+                        onResize={(
+                          columnIndex,
+                          delta,
+                        ) =>
+                          resizeTableColumn(
+                            block.id,
+                            columnIndex,
+                            delta,
+                          )
+                        }
+                        onReset={(
+                          columnIndex,
+                        ) =>
+                          resetTableColumnWidth(
+                            block.id,
+                            columnIndex,
+                          )
+                        }
+                      />
                     </th>
-                  ))}
-                </tr>
-              </thead>
+                  ),
+                )}
+              </tr>
+            </thead>
 
-              <tbody>
-                {table.rows.map((row, rowIndex) => (
-                  <tr
-                    key={`${block.id}-row-${rowIndex}`}
-                    className="border-b border-[#f3f3f3] last:border-b-0 hover:bg-[#fafafa]"
-                  >
-                    {table.headers.map((_, cellIndex) => {
-                      const value = row[cellIndex] || "";
+            <tbody>
+              {table.rows.map(
+                (
+                  row,
+                  rowIndex,
+                ) => {
+                  const selected =
+                    isTableRowSelected(
+                      block.id,
+                      rowIndex,
+                    );
 
-                      return (
-                        <td
-                          key={`${block.id}-cell-${rowIndex}-${cellIndex}`}
-                          title={value}
-                          className="whitespace-nowrap px-3.5 py-2.5 font-medium text-[#181925]"
-                        >
-                          {value}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                  return (
+                    <tr
+                      key={`${block.id}-row-${rowIndex}`}
+                      className="group/row"
+                    >
+                      <td
+                        className={[
+                          "h-[36px] border-b border-r border-[#ececef] px-[12px] transition-colors",
+                          selected
+                            ? "bg-[#f3f1ff]"
+                            : "bg-[#FAFAFA] group-hover/row:bg-white",
+                        ].join(
+                          " ",
+                        )}
+                        style={{
+                          width:
+                            checkboxColumnWidth,
+                        }}
+                      >
+                        <NoteTableCheckbox
+                          checked={
+                            selected
+                          }
+                          label={`Select row ${
+                            rowIndex +
+                            1
+                          }`}
+                          onChange={() =>
+                            toggleTableRowSelection(
+                              block.id,
+                              rowIndex,
+                            )
+                          }
+                        />
+                      </td>
+
+                      {table.headers.map(
+                        (
+                          _,
+                          cellIndex,
+                        ) => {
+                          const value =
+                            row[
+                              cellIndex
+                            ] || "";
+
+                          return (
+                            <td
+                              key={`${block.id}-cell-${rowIndex}-${cellIndex}`}
+                              title={
+                                value
+                              }
+                              className={[
+                                "h-[36px] border-b border-r border-[#ececef] px-[10px] text-[13px] font-[450] text-[#303236] transition-colors last:border-r-0",
+                                selected
+                                  ? "bg-[#f3f1ff]"
+                                  : "bg-[#FAFAFA] group-hover/row:bg-white",
+                              ].join(
+                                " ",
+                              )}
+                              style={{
+                                width:
+                                  columnWidths[
+                                    cellIndex
+                                  ],
+                              }}
+                            >
+                              <div className="min-w-0 truncate">
+                                {
+                                  value
+                                }
+                              </div>
+                            </td>
+                          );
+                        },
+                      )}
+                    </tr>
+                  );
+                },
+              )}
+            </tbody>
+          </table>
+
+          {selectedRows.length >
+          0 ? (
+            <div className="flex h-[36px] items-center border-t border-[#ececef] bg-[#FAFAFA] px-[12px] text-[12px] font-[500] text-[#66686C]">
+              <span className="inline-flex h-[20px] min-w-[20px] items-center justify-center rounded-[5px] bg-[#F0E7FF] px-[6px] text-[11px] font-[500] leading-none text-[#7142B7]">
+                {
+                  selectedRows.length
+                }
+              </span>
+
+              <span className="ml-[7px]">
+                {selectedRows.length ===
+                1
+                  ? "row selected"
+                  : "rows selected"}
+              </span>
+            </div>
+          ) : null}
         </div>
       );
     }
@@ -5145,9 +5788,21 @@ export default function NoteTakeComponent({
 
           openContextMenu(event);
         }}
-        className="notes-page-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-10 sm:px-6 lg:px-8"
+        className={[
+          "notes-page-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 sm:px-6 lg:px-8",
+          hasTableBlock
+            ? "overflow-x-auto"
+            : "overflow-x-hidden",
+        ].join(" ")}
       >
-        <div className="mx-auto w-full max-w-[720px]">
+        <div
+          className={[
+            "mx-auto w-full",
+            hasTableBlock
+              ? "min-w-max max-w-none"
+              : "max-w-[720px]",
+          ].join(" ")}
+        >
           {showTemplateStarterActions ? (
             <div className="relative mb-8 overflow-visible">
               <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-black/35">

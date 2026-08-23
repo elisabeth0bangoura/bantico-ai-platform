@@ -16,6 +16,9 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
 const ZERNIO_BASE_URL = "https://zernio.com/api/v1";
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
+const PROFILE_ANALYSIS_MODEL = "gpt-5-mini";
+const PROFILE_ANALYSIS_PROMPT_VERSION = "2026-08-21-v2";
+const PROFILE_ANALYSIS_LOCK_TTL_MS = 11 * 60 * 1000;
 const MAX_PEOPLE = 250;
 const PROFILE_CONCURRENCY = 3;
 const STORED_COMMENT_POST_CONCURRENCY = 10;
@@ -1255,6 +1258,289 @@ function buildProfileMetadata(username, posts) {
   };
 }
 
+
+function stableSerialize(value) {
+  if (value === null || value === undefined) return JSON.stringify(value);
+
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(",")}]`;
+  }
+
+  if (typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${stableSerialize(value[key])}`)
+      .join(",")}}`;
+  }
+
+  return JSON.stringify(value);
+}
+
+function compactProfileForAnalysis(profile = {}) {
+  return {
+    username: normalizeUsername(profile.username),
+    displayName: cleanString(profile.displayName),
+    publicDescription: cleanString(profile.publicDescription) || null,
+  };
+}
+
+function buildProfileAnalysisInputHash({ username, profile, evidence }) {
+  return crypto
+    .createHash("sha256")
+    .update(
+      stableSerialize({
+        model: PROFILE_ANALYSIS_MODEL,
+        promptVersion: PROFILE_ANALYSIS_PROMPT_VERSION,
+        username: normalizeUsername(username).toLowerCase(),
+        profile: compactProfileForAnalysis(profile),
+        evidence: Array.isArray(evidence) ? evidence : [],
+      }),
+    )
+    .digest("hex");
+}
+
+function normalizeAnalysisShape(value) {
+  if (!value || typeof value !== "object") return null;
+
+  const normalizeList = (items, maxItems) =>
+    Array.isArray(items)
+      ? items.map(cleanString).filter(Boolean).slice(0, maxItems)
+      : [];
+
+  const normalizeTags = (items) => {
+    if (!Array.isArray(items)) return [];
+
+    const tags = [];
+    const seen = new Set();
+
+    for (const item of items) {
+      const tag = cleanString(item).replace(/\s+/g, " ").slice(0, 60);
+      const key = tag.toLowerCase();
+
+      if (!tag || seen.has(key)) continue;
+
+      seen.add(key);
+      tags.push(tag);
+
+      if (tags.length === 3) break;
+    }
+
+    return tags;
+  };
+
+  const rawRole = cleanString(value.whoTheyAre);
+  const role = ALLOWED_ROLES.has(rawRole) ? rawRole : "Unknown";
+
+  return {
+    whoTheyAre: role,
+    personType:
+      cleanString(value.personType) || role.toLowerCase().replace(/\s+/g, "_"),
+    summary: cleanString(value.summary).slice(0, 900),
+    tags: normalizeTags(value.tags),
+    currentlyWorkingOn: normalizeList(value.currentlyWorkingOn, 5),
+    interests: normalizeList(value.interests, 6),
+    currentGoals: normalizeList(value.currentGoals, 5),
+    painPoints: normalizeList(value.painPoints, 5),
+    potentialReasonToContact: cleanString(value.potentialReasonToContact).slice(0, 500),
+    confidence: Math.max(0, Math.min(1, Number(value.confidence) || 0)),
+    evidence: normalizeList(value.evidence, 5),
+  };
+}
+
+function getProfileRef(workspaceRef, username) {
+  return workspaceRef
+    .collection("redditProfiles")
+    .doc(profileDocumentId(username));
+}
+
+async function loadCachedProfileAnalysis({
+  workspaceRef,
+  username,
+  analysisInputHash,
+  allowLegacyCache,
+}) {
+  const ref = getProfileRef(workspaceRef, username);
+  const snapshot = await ref.get();
+
+  if (!snapshot.exists) return null;
+
+  const data = snapshot.data() || {};
+  if (cleanString(data.analysisStatus) !== "analyzed") return null;
+
+  const storedAnalysis =
+    data.aiProfileAnalysis?.analysis &&
+    typeof data.aiProfileAnalysis.analysis === "object"
+      ? data.aiProfileAnalysis.analysis
+      : null;
+
+  const analysis = normalizeAnalysisShape(storedAnalysis);
+  if (!analysis) return null;
+
+  const storedHash =
+    cleanString(data.analysisInputHash) ||
+    cleanString(data.aiProfileAnalysis?.inputHash);
+
+  if (storedHash && storedHash === analysisInputHash) {
+    return {
+      analysis,
+      cacheType: "exact",
+    };
+  }
+
+  // Older profile documents were created before input hashes existed.
+  // Reuse the already-paid-for analysis once and adopt the current evidence
+  // as the cache baseline. A future evidence change will produce a new hash
+  // and trigger a fresh OpenAI request. Pass force=true to bypass this.
+  if (!storedHash && allowLegacyCache) {
+    await ref.update({
+      analysisInputHash,
+      analysisModel: PROFILE_ANALYSIS_MODEL,
+      analysisPromptVersion: PROFILE_ANALYSIS_PROMPT_VERSION,
+      "aiProfileAnalysis.inputHash": analysisInputHash,
+      "aiProfileAnalysis.model": PROFILE_ANALYSIS_MODEL,
+      "aiProfileAnalysis.promptVersion": PROFILE_ANALYSIS_PROMPT_VERSION,
+      cacheAdoptedAt: FieldValue.serverTimestamp(),
+    });
+
+    return {
+      analysis,
+      cacheType: "legacy_adopted",
+    };
+  }
+
+  return null;
+}
+
+async function acquireProfileAnalysisLock({
+  syncRef,
+  runId,
+  uid,
+  organisationId,
+  workspaceId,
+  requestedUsername,
+}) {
+  const now = Date.now();
+  const leaseExpiresAt = admin.firestore.Timestamp.fromMillis(
+    now + PROFILE_ANALYSIS_LOCK_TTL_MS,
+  );
+
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(syncRef);
+    const data = snapshot.exists ? snapshot.data() || {} : {};
+    const existingLeaseMs = toMillis(data.leaseExpiresAt);
+
+    if (
+      data.status === "running" &&
+      existingLeaseMs > now &&
+      cleanString(data.runId) !== runId
+    ) {
+      return {
+        acquired: false,
+        existingRunId: cleanString(data.runId) || null,
+        existingMode: cleanString(data.mode) || null,
+        existingRequestedUsername:
+          normalizeUsername(data.requestedUsername) || null,
+      };
+    }
+
+    transaction.set(
+      syncRef,
+      {
+        status: "running",
+        provider: "zernio",
+        platform: "reddit",
+        organisationId,
+        workspaceId,
+        runId,
+        requestedByUid: uid,
+        mode: requestedUsername ? "single_person" : "all_people",
+        requestedUsername: requestedUsername || null,
+        startedAt: FieldValue.serverTimestamp(),
+        completedAt: null,
+        leaseExpiresAt,
+        processedCount: 0,
+        analyzedCount: 0,
+        cacheHitCount: 0,
+        legacyCacheAdoptedCount: 0,
+        tagGenerationCount: 0,
+        noPublicEvidenceCount: 0,
+        failedCount: 0,
+        failures: [],
+      },
+      { merge: true },
+    );
+
+    return {
+      acquired: true,
+    };
+  });
+}
+
+async function renewProfileAnalysisLock(syncRef, runId) {
+  const leaseExpiresAt = admin.firestore.Timestamp.fromMillis(
+    Date.now() + PROFILE_ANALYSIS_LOCK_TTL_MS,
+  );
+
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(syncRef);
+    if (!snapshot.exists) return;
+
+    const data = snapshot.data() || {};
+    if (cleanString(data.runId) !== runId) return;
+
+    transaction.set(
+      syncRef,
+      {
+        leaseExpiresAt,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  });
+}
+
+async function releaseProfileAnalysisLock(syncRef, runId) {
+  try {
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(syncRef);
+      if (!snapshot.exists) return;
+
+      const data = snapshot.data() || {};
+      if (cleanString(data.runId) !== runId) return;
+
+      transaction.set(
+        syncRef,
+        {
+          leaseExpiresAt: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    });
+  } catch (error) {
+    logger.warn("Could not release Reddit profile analysis lock", {
+      runId,
+      error: errorMessage(error),
+    });
+  }
+}
+
+function logOpenAIUsage({ operation, username, payload }) {
+  const usage = payload?.usage || {};
+
+  logger.info("OpenAI usage", {
+    operation,
+    username: normalizeUsername(username) || null,
+    model: PROFILE_ANALYSIS_MODEL,
+    promptVersion: PROFILE_ANALYSIS_PROMPT_VERSION,
+    inputTokens:
+      Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0,
+    outputTokens:
+      Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0,
+    totalTokens: Number(usage.total_tokens ?? 0) || 0,
+  });
+}
+
 function compactEvidence(posts, comments, conversation = {}) {
   const evidence = [];
 
@@ -1340,7 +1626,11 @@ async function analyzeWithOpenAI({ apiKey, username, profile, evidence }) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "gpt-5-mini",
+      model: PROFILE_ANALYSIS_MODEL,
+      metadata: {
+        bantico_operation: "reddit_profile_analysis",
+        bantico_prompt_version: PROFILE_ANALYSIS_PROMPT_VERSION,
+      },
       input: [
         {
           role: "system",
@@ -1379,7 +1669,11 @@ async function analyzeWithOpenAI({ apiKey, username, profile, evidence }) {
           content: [
             {
               type: "input_text",
-              text: JSON.stringify({ username, profile, evidence }),
+              text: JSON.stringify({
+                username,
+                profile: compactProfileForAnalysis(profile),
+                evidence,
+              }),
             },
           ],
         },
@@ -1462,48 +1756,14 @@ async function analyzeWithOpenAI({ apiKey, username, profile, evidence }) {
     );
   }
 
+  logOpenAIUsage({
+    operation: "reddit_profile_analysis",
+    username,
+    payload,
+  });
+
   const result = parseJsonObject(extractOpenAIText(payload));
-  const role = ALLOWED_ROLES.has(result.whoTheyAre) ? result.whoTheyAre : "Unknown";
-  const normalizeList = (value, maxItems) =>
-    Array.isArray(value)
-      ? value.map(cleanString).filter(Boolean).slice(0, maxItems)
-      : [];
-
-  const normalizeTags = (value) => {
-    if (!Array.isArray(value)) return [];
-
-    const tags = [];
-    const seen = new Set();
-
-    for (const item of value) {
-      const tag = cleanString(item).replace(/\s+/g, " ").slice(0, 60);
-      const key = tag.toLowerCase();
-
-      if (!tag || seen.has(key)) continue;
-
-      seen.add(key);
-      tags.push(tag);
-
-      if (tags.length === 3) break;
-    }
-
-    return tags;
-  };
-
-  return {
-    whoTheyAre: role,
-    personType:
-      cleanString(result.personType) || role.toLowerCase().replace(/\s+/g, "_"),
-    summary: cleanString(result.summary).slice(0, 900),
-    tags: normalizeTags(result.tags),
-    currentlyWorkingOn: normalizeList(result.currentlyWorkingOn, 5),
-    interests: normalizeList(result.interests, 6),
-    currentGoals: normalizeList(result.currentGoals, 5),
-    painPoints: normalizeList(result.painPoints, 5),
-    potentialReasonToContact: cleanString(result.potentialReasonToContact).slice(0, 500),
-    confidence: Math.max(0, Math.min(1, Number(result.confidence) || 0)),
-    evidence: normalizeList(result.evidence, 5),
-  };
+  return normalizeAnalysisShape(result);
 }
 
 async function generateConversationTopicTags({
@@ -1528,7 +1788,11 @@ async function generateConversationTopicTags({
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "gpt-5-mini",
+      model: PROFILE_ANALYSIS_MODEL,
+      metadata: {
+        bantico_operation: "reddit_conversation_topic_tags",
+        bantico_prompt_version: PROFILE_ANALYSIS_PROMPT_VERSION,
+      },
       input: [
         {
           role: "system",
@@ -1605,6 +1869,12 @@ async function generateConversationTopicTags({
     );
   }
 
+  logOpenAIUsage({
+    operation: "reddit_conversation_topic_tags",
+    username,
+    payload,
+  });
+
   const result = parseJsonObject(
     extractOpenAIText(payload),
   );
@@ -1644,6 +1914,7 @@ async function saveProfileResult({
   comments,
   conversation,
   analysis,
+  analysisInputHash,
   status,
   error,
 }) {
@@ -1717,6 +1988,10 @@ async function saveProfileResult({
       analysis?.evidence || [],
     profileConfidence:
       analysis?.confidence || 0,
+    analysisInputHash:
+      cleanString(analysisInputHash) || null,
+    analysisModel: PROFILE_ANALYSIS_MODEL,
+    analysisPromptVersion: PROFILE_ANALYSIS_PROMPT_VERSION,
     analysisStatus: status,
     analysisError:
       error || null,
@@ -1735,7 +2010,9 @@ async function saveProfileResult({
 
     profilePatch.aiProfileAnalysis = {
       provider: "openai",
-      model: "gpt-5-mini",
+      model: PROFILE_ANALYSIS_MODEL,
+      promptVersion: PROFILE_ANALYSIS_PROMPT_VERSION,
+      inputHash: cleanString(analysisInputHash) || null,
       evidenceProvider:
         "zernio_posts_and_reddit_chat",
       analysis:
@@ -1951,9 +2228,11 @@ const analyzeAllRedditPeopleProfiles = onCall(
     const uid = request.auth.uid;
     const zernioApiKey = ZERNIO_API_KEY.value();
     const openAiApiKey = OPENAI_API_KEY.value();
+
     if (!zernioApiKey) {
       throw new HttpsError("failed-precondition", "ZERNIO_API_KEY is missing.");
     }
+
     if (!openAiApiKey) {
       throw new HttpsError("failed-precondition", "OPENAI_API_KEY is missing.");
     }
@@ -1985,136 +2264,324 @@ const analyzeAllRedditPeopleProfiles = onCall(
       ? Math.max(1, Math.min(MAX_PEOPLE, Math.floor(requestedLimit)))
       : MAX_PEOPLE;
 
-    // The exported function name remains unchanged. Passing a username analyzes
-    // only that person; omitting it preserves the existing analyze-all behavior.
+    // Passing a username analyzes only that person. Omitting it preserves the
+    // analyze-all behavior, but unchanged people are now served from cache.
     const requestedUsername = normalizeUsername(request.data?.username);
+    const force = request.data?.force === true;
+    const allowLegacyCache = request.data?.allowLegacyCache !== false;
+    const runId = crypto.randomUUID();
 
     const syncRef = workspaceRef
       .collection("integrationSyncs")
       .doc("redditProfileAnalysis");
 
-    await syncRef.set(
-      {
-        status: "running",
-        provider: "zernio",
-        platform: "reddit",
+    const lock = await acquireProfileAnalysisLock({
+      syncRef,
+      runId,
+      uid,
+      organisationId,
+      workspaceId,
+      requestedUsername,
+    });
+
+    if (!lock.acquired) {
+      logger.info("Skipped duplicate Reddit profile analysis run", {
+        organisationId,
+        workspaceId,
+        requestedUsername: requestedUsername || null,
+        existingRunId: lock.existingRunId,
+        existingMode: lock.existingMode,
+        existingRequestedUsername: lock.existingRequestedUsername,
+      });
+
+      return {
+        success: true,
+        skipped: true,
+        reason: "already_running",
         organisationId,
         workspaceId,
         mode: requestedUsername ? "single_person" : "all_people",
         requestedUsername: requestedUsername || null,
-        startedAt: FieldValue.serverTimestamp(),
-        completedAt: null,
-        processedCount: 0,
-        analyzedCount: 0,
-        noPublicEvidenceCount: 0,
-        failedCount: 0,
-        failures: [],
-      },
-      { merge: true },
-    );
+        existingRunId: lock.existingRunId,
+      };
+    }
 
-    const account = await getConnectedRedditAccount(workspaceContext, zernioApiKey);
-    const allPeople = await loadPeople(workspaceRef);
-    const requestedPerson = requestedUsername
-      ? allPeople.find(
-          (person) =>
-            normalizeUsername(person.username).toLowerCase() ===
-            requestedUsername.toLowerCase(),
-        )
-      : null;
-    const people = requestedUsername
-      ? [
-          requestedPerson || {
-            username: requestedUsername,
-            sources: ["request"],
-            chatDocuments: [],
-            relationshipDocuments: [],
-          },
-        ]
-      : allPeople.slice(0, limit);
+    try {
+      const account = await getConnectedRedditAccount(
+        workspaceContext,
+        zernioApiKey,
+      );
 
-    const storedCommentsByAuthor =
-      await loadStoredZernioCommentsByAuthor(workspaceRef);
+      const allPeople = await loadPeople(workspaceRef);
+      const requestedPerson = requestedUsername
+        ? allPeople.find(
+            (person) =>
+              normalizeUsername(person.username).toLowerCase() ===
+              requestedUsername.toLowerCase(),
+          )
+        : null;
 
-    let processedCount = 0;
-    let analyzedCount = 0;
-    let noPublicEvidenceCount = 0;
-    let failedCount = 0;
-    const failures = [];
+      const people = requestedUsername
+        ? [
+            requestedPerson || {
+              username: requestedUsername,
+              sources: ["request"],
+              chatDocuments: [],
+              relationshipDocuments: [],
+            },
+          ]
+        : allPeople.slice(0, limit);
 
-    const profiles = await mapWithConcurrency(
-      people,
-      PROFILE_CONCURRENCY,
-      async (person) => {
-        const username = normalizeUsername(person.username);
+      const storedCommentsByAuthor =
+        await loadStoredZernioCommentsByAuthor(workspaceRef);
 
-        try {
-          const [posts, conversation] = await Promise.all([
-            searchPostsByAuthor({
-              apiKey: zernioApiKey,
-              accountId: account.accountId,
-              username,
-            }),
-            loadConversationEvidence({
-              person,
-              connectedUsername: account.username,
-            }),
-          ]);
+      let processedCount = 0;
+      let analyzedCount = 0;
+      let openAiAnalysisCount = 0;
+      let cacheHitCount = 0;
+      let legacyCacheAdoptedCount = 0;
+      let tagGenerationCount = 0;
+      let noPublicEvidenceCount = 0;
+      let failedCount = 0;
+      const failures = [];
 
-          const storedComments =
-            storedCommentsByAuthor.get(
-              username.toLowerCase(),
-            ) || [];
+      const profiles = await mapWithConcurrency(
+        people,
+        PROFILE_CONCURRENCY,
+        async (person) => {
+          const username = normalizeUsername(person.username);
 
-          const liveComments =
-            posts.length > 0
-              ? await fetchLiveCommentsForPosts({
-                  apiKey: zernioApiKey,
-                  accountId: account.accountId,
-                  username,
-                  posts,
-                })
-              : [];
+          try {
+            const [posts, conversation] = await Promise.all([
+              searchPostsByAuthor({
+                apiKey: zernioApiKey,
+                accountId: account.accountId,
+                username,
+              }),
+              loadConversationEvidence({
+                person,
+                connectedUsername: account.username,
+              }),
+            ]);
 
-          const commentsById = new Map();
+            const storedComments =
+              storedCommentsByAuthor.get(
+                username.toLowerCase(),
+              ) || [];
 
-          for (const comment of [
-            ...storedComments,
-            ...liveComments,
-          ]) {
-            const key =
-              cleanString(comment.id) ||
-              crypto
-                .createHash("sha1")
-                .update(
-                  `${username}:${cleanString(comment.body)}`,
-                )
-                .digest("hex");
+            const liveComments =
+              posts.length > 0
+                ? await fetchLiveCommentsForPosts({
+                    apiKey: zernioApiKey,
+                    accountId: account.accountId,
+                    username,
+                    posts,
+                  })
+                : [];
 
-            if (!commentsById.has(key)) {
-              commentsById.set(key, comment);
+            const commentsById = new Map();
+
+            for (const comment of [
+              ...storedComments,
+              ...liveComments,
+            ]) {
+              const key =
+                cleanString(comment.id) ||
+                crypto
+                  .createHash("sha1")
+                  .update(
+                    `${username}:${cleanString(comment.body)}`,
+                  )
+                  .digest("hex");
+
+              if (!commentsById.has(key)) {
+                commentsById.set(key, comment);
+              }
             }
-          }
 
-          const comments = [...commentsById.values()]
-            .sort(
-              (first, second) =>
-                Number(second.createdUtc || 0) -
-                Number(first.createdUtc || 0),
-            )
-            .slice(0, 25);
+            const comments = [...commentsById.values()]
+              .sort(
+                (first, second) =>
+                  Number(second.createdUtc || 0) -
+                  Number(first.createdUtc || 0),
+              )
+              .slice(0, 25);
 
-          const profile =
-            buildProfileMetadata(username, posts);
+            const profile =
+              buildProfileMetadata(username, posts);
 
-          const evidence =
-            compactEvidence(
-              posts,
-              comments,
-              conversation,
-            );
+            const evidence =
+              compactEvidence(
+                posts,
+                comments,
+                conversation,
+              );
 
-          if (evidence.length === 0) {
+            const analysisInputHash =
+              buildProfileAnalysisInputHash({
+                username,
+                profile,
+                evidence,
+              });
+
+            if (evidence.length === 0) {
+              await saveProfileResult({
+                workspaceRef,
+                organisationId,
+                workspaceId,
+                username,
+                profile,
+                posts,
+                comments,
+                conversation,
+                analysis: null,
+                analysisInputHash,
+                status: "no_public_evidence",
+                error: null,
+              });
+
+              noPublicEvidenceCount += 1;
+
+              return {
+                username,
+                status: "no_public_evidence",
+                cacheHit: false,
+                openAiCalled: false,
+                whoTheyAre: "No public role found",
+                personType: "unknown",
+                summary: "",
+                tags: [],
+                currentlyWorkingOn: [],
+                interests: [],
+                currentGoals: [],
+                painPoints: [],
+                potentialReasonToContact: "",
+                confidence: 0,
+                recentPostCount: posts.length,
+                recentCommentCount: comments.length,
+                recentChatMessageCount: conversation.messages.length,
+              };
+            }
+
+            if (!force) {
+              const cached = await loadCachedProfileAnalysis({
+                workspaceRef,
+                username,
+                analysisInputHash,
+                allowLegacyCache,
+              });
+
+              if (cached) {
+                cacheHitCount += 1;
+
+                if (cached.cacheType === "legacy_adopted") {
+                  legacyCacheAdoptedCount += 1;
+                }
+
+                const cachedStatus =
+                  cached.analysis.summary
+                    ? "analyzed"
+                    : "no_public_evidence";
+
+                if (cachedStatus === "analyzed") {
+                  analyzedCount += 1;
+                } else {
+                  noPublicEvidenceCount += 1;
+                }
+
+                return {
+                  username,
+                  status: cachedStatus,
+                  cacheHit: true,
+                  cacheType: cached.cacheType,
+                  openAiCalled: false,
+                  whoTheyAre:
+                    cachedStatus === "analyzed"
+                      ? cached.analysis.whoTheyAre
+                      : "No public role found",
+                  personType: cached.analysis.personType,
+                  summary: cached.analysis.summary,
+                  tags: cached.analysis.tags,
+                  currentlyWorkingOn:
+                    cached.analysis.currentlyWorkingOn,
+                  interests: cached.analysis.interests,
+                  currentGoals: cached.analysis.currentGoals,
+                  painPoints: cached.analysis.painPoints,
+                  potentialReasonToContact:
+                    cached.analysis.potentialReasonToContact,
+                  evidence: cached.analysis.evidence,
+                  confidence: cached.analysis.confidence,
+                  recentPostCount: posts.length,
+                  recentCommentCount: comments.length,
+                  recentChatMessageCount:
+                    conversation.messages.length,
+                  storedContextCount:
+                    conversation.storedContext.length,
+                  conversationEvidenceCount:
+                    conversation.messages.length +
+                    conversation.storedContext.length,
+                  tagGenerationAttempted: false,
+                  tagCount: cached.analysis.tags.length,
+                  tagSource:
+                    cached.analysis.tags.length > 0
+                      ? "cached"
+                      : "none",
+                };
+              }
+            }
+
+            const analysis = await analyzeWithOpenAI({
+              apiKey: openAiApiKey,
+              username,
+              profile,
+              evidence,
+            });
+
+            openAiAnalysisCount += 1;
+
+            const hasConversationEvidence =
+              conversation.messages.length > 0 ||
+              conversation.storedContext.length > 0;
+
+            if (
+              analysis.tags.length === 0 &&
+              hasConversationEvidence
+            ) {
+              try {
+                const conversationTags =
+                  await generateConversationTopicTags({
+                    apiKey: openAiApiKey,
+                    username,
+                    evidence,
+                  });
+
+                tagGenerationCount += 1;
+
+                if (conversationTags.length > 0) {
+                  analysis.tags = conversationTags;
+                }
+              } catch (error) {
+                logger.warn(
+                  "Conversation topic tag generation failed",
+                  {
+                    username,
+                    chatMessageCount:
+                      conversation.messages.length,
+                    storedContextCount:
+                      conversation.storedContext.length,
+                    error: errorMessage(error),
+                  },
+                );
+              }
+            }
+
+            // A useful summary can still exist when the exact professional role
+            // is Unknown, so do not discard the full analysis solely because of role.
+            const status =
+              analysis.summary
+                ? "analyzed"
+                : "no_public_evidence";
+
             await saveProfileResult({
               workspaceRef,
               organisationId,
@@ -2124,229 +2591,255 @@ const analyzeAllRedditPeopleProfiles = onCall(
               posts,
               comments,
               conversation,
-              analysis: null,
-              status: "no_public_evidence",
+              analysis,
+              analysisInputHash,
+              status,
               error: null,
             });
 
-            noPublicEvidenceCount += 1;
+            if (status === "analyzed") {
+              await saveAnalysisToPersonSources(person, analysis);
+              analyzedCount += 1;
+            } else {
+              noPublicEvidenceCount += 1;
+            }
+
             return {
               username,
-              status: "no_public_evidence",
+              status,
+              cacheHit: false,
+              openAiCalled: true,
+              whoTheyAre:
+                status === "analyzed"
+                  ? analysis.whoTheyAre
+                  : "No public role found",
+              personType: analysis.personType,
+              summary: analysis.summary,
+              tags: analysis.tags,
+              currentlyWorkingOn: analysis.currentlyWorkingOn,
+              interests: analysis.interests,
+              currentGoals: analysis.currentGoals,
+              painPoints: analysis.painPoints,
+              potentialReasonToContact:
+                analysis.potentialReasonToContact,
+              evidence: analysis.evidence,
+              confidence: analysis.confidence,
+              recentPostCount: posts.length,
+              recentCommentCount: comments.length,
+              recentChatMessageCount:
+                conversation.messages.length,
+              storedContextCount:
+                conversation.storedContext.length,
+              conversationEvidenceCount:
+                conversation.messages.length +
+                conversation.storedContext.length,
+              tagGenerationAttempted:
+                hasConversationEvidence,
+              tagCount: analysis.tags.length,
+              tagSource:
+                analysis.tags.length > 0
+                  ? posts.length > 0 || comments.length > 0
+                    ? "public_and_conversation_evidence"
+                    : "conversation_evidence"
+                  : "none",
+            };
+          } catch (error) {
+            const message = errorMessage(error);
+
+            failedCount += 1;
+            failures.push({
+              username,
+              error: message,
+            });
+
+            await saveProfileResult({
+              workspaceRef,
+              organisationId,
+              workspaceId,
+              username,
+              profile: {
+                username,
+                displayName: username,
+                profileUrl:
+                  `https://www.reddit.com/user/${encodeURIComponent(username)}`,
+                avatarUrl: null,
+                publicDescription: null,
+                source: "zernio",
+              },
+              posts: [],
+              comments: [],
+              conversation: {
+                messages: [],
+                storedContext: [],
+              },
+              analysis: null,
+              analysisInputHash: null,
+              status: "failed",
+              error: message,
+            });
+
+            logger.error("Reddit profile analysis failed", {
+              uid,
+              username,
+              error: message,
+            });
+
+            return {
+              username,
+              status: "failed",
+              cacheHit: false,
+              openAiCalled: false,
               whoTheyAre: "No public role found",
               personType: "unknown",
               summary: "",
               tags: [],
-              currentlyWorkingOn: [],
-              interests: [],
-              currentGoals: [],
-              painPoints: [],
-              potentialReasonToContact: "",
               confidence: 0,
-              recentPostCount: posts.length,
-              recentCommentCount: comments.length,
-              recentChatMessageCount: conversation.messages.length,
+              recentPostCount: 0,
+              error: message,
             };
-          }
+          } finally {
+            processedCount += 1;
 
-          const analysis = await analyzeWithOpenAI({
-            apiKey: openAiApiKey,
-            username,
-            profile,
-            evidence,
-          });
-
-          const hasConversationEvidence =
-            conversation.messages.length > 0 ||
-            conversation.storedContext.length > 0;
-
-          if (
-            analysis.tags.length === 0 &&
-            hasConversationEvidence
-          ) {
-            try {
-              const conversationTags =
-                await generateConversationTopicTags({
-                  apiKey: openAiApiKey,
-                  username,
-                  evidence,
-                });
-
-              if (conversationTags.length > 0) {
-                analysis.tags = conversationTags;
-              }
-            } catch (error) {
-              logger.warn(
-                "Conversation topic tag generation failed",
+            if (
+              processedCount % 5 === 0 ||
+              processedCount === people.length
+            ) {
+              await syncRef.set(
                 {
-                  username,
-                  chatMessageCount:
-                    conversation.messages.length,
-                  storedContextCount:
-                    conversation.storedContext.length,
-                  error: errorMessage(error),
+                  organisationId,
+                  workspaceId,
+                  accountId: account.accountId,
+                  runId,
+                  processedCount,
+                  analyzedCount,
+                  openAiAnalysisCount,
+                  cacheHitCount,
+                  legacyCacheAdoptedCount,
+                  tagGenerationCount,
+                  noPublicEvidenceCount,
+                  failedCount,
+                  failures: failures.slice(0, 100),
+                  leaseExpiresAt:
+                    admin.firestore.Timestamp.fromMillis(
+                      Date.now() + PROFILE_ANALYSIS_LOCK_TTL_MS,
+                    ),
+                  updatedAt:
+                    FieldValue.serverTimestamp(),
                 },
+                { merge: true },
               );
             }
           }
+        },
+      );
 
-          // A useful summary can still exist when the exact professional role is
-          // Unknown, so do not discard the full analysis solely because of the role.
-          const status = analysis.summary ? "analyzed" : "no_public_evidence";
+      await syncRef.set(
+        {
+          status:
+            failedCount > 0
+              ? "completed_with_errors"
+              : "completed",
+          organisationId,
+          workspaceId,
+          accountId: account.accountId,
+          connectedRedditUsername:
+            account.username || null,
+          runId,
+          force,
+          allowLegacyCache,
+          totalPeopleFound: people.length,
+          processedCount,
+          analyzedCount,
+          openAiAnalysisCount,
+          cacheHitCount,
+          legacyCacheAdoptedCount,
+          tagGenerationCount,
+          noPublicEvidenceCount,
+          failedCount,
+          failures: failures.slice(0, 100),
+          completedAt:
+            FieldValue.serverTimestamp(),
+          leaseExpiresAt: null,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
 
-          await saveProfileResult({
-            workspaceRef,
-            organisationId,
-            workspaceId,
-            username,
-            profile,
-            posts,
-            comments,
-            conversation,
-            analysis,
-            status,
-            error: null,
-          });
-
-          if (status === "analyzed") {
-            await saveAnalysisToPersonSources(person, analysis);
-            analyzedCount += 1;
-          }
-          else noPublicEvidenceCount += 1;
-
-          return {
-            username,
-            status,
-            whoTheyAre:
-              status === "analyzed" ? analysis.whoTheyAre : "No public role found",
-            personType: analysis.personType,
-            summary: analysis.summary,
-            tags: analysis.tags,
-            currentlyWorkingOn: analysis.currentlyWorkingOn,
-            interests: analysis.interests,
-            currentGoals: analysis.currentGoals,
-            painPoints: analysis.painPoints,
-            potentialReasonToContact: analysis.potentialReasonToContact,
-            evidence: analysis.evidence,
-            confidence: analysis.confidence,
-            recentPostCount: posts.length,
-            recentCommentCount: comments.length,
-            recentChatMessageCount:
-              conversation.messages.length,
-            storedContextCount:
-              conversation.storedContext.length,
-            conversationEvidenceCount:
-              conversation.messages.length +
-              conversation.storedContext.length,
-            tagGenerationAttempted:
-              hasConversationEvidence,
-            tagCount: analysis.tags.length,
-            tagSource:
-              analysis.tags.length > 0
-                ? posts.length > 0 || comments.length > 0
-                  ? "public_and_conversation_evidence"
-                  : "conversation_evidence"
-                : "none",
-          };
-        } catch (error) {
-          const message = errorMessage(error);
-          failedCount += 1;
-          failures.push({ username, error: message });
-
-          await saveProfileResult({
-            workspaceRef,
-            organisationId,
-            workspaceId,
-            username,
-            profile: {
-              username,
-              displayName: username,
-              profileUrl: `https://www.reddit.com/user/${encodeURIComponent(username)}`,
-              avatarUrl: null,
-              publicDescription: null,
-              source: "zernio",
-            },
-            posts: [],
-            comments: [],
-            conversation: { messages: [], storedContext: [] },
-            analysis: null,
-            status: "failed",
-            error: message,
-          });
-
-          logger.error("Reddit profile analysis failed", {
-            uid,
-            username,
-            error: message,
-          });
-
-          return {
-            username,
-            status: "failed",
-            whoTheyAre: "No public role found",
-            personType: "unknown",
-            summary: "",
-            tags: [],
-            confidence: 0,
-            recentPostCount: 0,
-            error: message,
-          };
-        } finally {
-          processedCount += 1;
-
-          if (processedCount % 5 === 0 || processedCount === people.length) {
-            await syncRef.set(
-              {
-                organisationId,
-                workspaceId,
-                accountId: account.accountId,
-                processedCount,
-                analyzedCount,
-                noPublicEvidenceCount,
-                failedCount,
-                failures: failures.slice(0, 100),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-          }
-        }
-      },
-    );
-
-    await syncRef.set(
-      {
-        status: failedCount > 0 ? "completed_with_errors" : "completed",
+      return {
+        success: true,
+        skipped: false,
         organisationId,
         workspaceId,
-        accountId: account.accountId,
-        connectedRedditUsername: account.username || null,
+        mode:
+          requestedUsername
+            ? "single_person"
+            : "all_people",
+        requestedUsername:
+          requestedUsername || null,
+        runId,
+        force,
+        allowLegacyCache,
         totalPeopleFound: people.length,
         processedCount,
         analyzedCount,
+        openAiAnalysisCount,
+        cacheHitCount,
+        legacyCacheAdoptedCount,
+        tagGenerationCount,
         noPublicEvidenceCount,
         failedCount,
-        failures: failures.slice(0, 100),
-        completedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
+        truncated:
+          !requestedUsername &&
+          people.length >= limit,
+        profiles,
+      };
+    } catch (error) {
+      const message = errorMessage(error);
 
-    return {
-      success: true,
-      organisationId,
-      workspaceId,
-      mode: requestedUsername ? "single_person" : "all_people",
-      requestedUsername: requestedUsername || null,
-      totalPeopleFound: people.length,
-      processedCount,
-      analyzedCount,
-      noPublicEvidenceCount,
-      failedCount,
-      truncated: !requestedUsername && people.length >= limit,
-      profiles,
-    };
+      logger.error("Reddit profile analysis run failed", {
+        uid,
+        organisationId,
+        workspaceId,
+        requestedUsername:
+          requestedUsername || null,
+        runId,
+        error: message,
+      });
+
+      try {
+        await syncRef.set(
+          {
+            status: "failed",
+            organisationId,
+            workspaceId,
+            runId,
+            error: message,
+            completedAt:
+              FieldValue.serverTimestamp(),
+            leaseExpiresAt: null,
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      } catch (syncError) {
+        logger.warn(
+          "Could not persist failed Reddit profile analysis run",
+          {
+            runId,
+            error: errorMessage(syncError),
+          },
+        );
+      }
+
+      throw error;
+    } finally {
+      await releaseProfileAnalysisLock(
+        syncRef,
+        runId,
+      );
+    }
   },
 );
 

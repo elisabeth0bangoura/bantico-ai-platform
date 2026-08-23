@@ -33,6 +33,15 @@ const MAX_PARALLEL_SYNCS = 6;
 const MAX_ACTIVITIES_PER_ANALYSIS_RUN = 100;
 const ANALYSIS_BATCH_SIZE = 20;
 
+// Watchlists are a background-monitoring feature, not a near-realtime poller.
+// Keep the scheduled job hourly; users can still trigger an immediate refresh
+// from the frontend through refreshRelationshipWatchlistUser.
+const WATCHLIST_SYNC_SCHEDULE = "0 * * * *";
+
+// Failed AI analyses must not be retried automatically on every scheduled sync.
+// A manual refresh may retry the same activity, but only a few times.
+const MAX_ANALYSIS_ATTEMPTS_PER_CONTEXT = 3;
+
 function readString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -1309,6 +1318,7 @@ async function analyzePendingWatchlistActivities({
   watchlistRef,
   watchlistData,
   watchingSinceMs,
+  retryFailedAnalysis = false,
 }) {
   const trackedSearchContext = await resolveTrackedSearchContext(
     watchlistContext,
@@ -1345,8 +1355,8 @@ async function analyzePendingWatchlistActivities({
     .orderBy("createdAt", "desc")
     .get();
 
-  const pendingActivities = activitiesSnapshot.docs
-    .filter((document) => {
+  const eligibleActivityDocuments = activitiesSnapshot.docs.filter(
+    (document) => {
       const data = document.data() || {};
       const type = readString(data.type).toLowerCase();
       const createdAtMs =
@@ -1357,30 +1367,75 @@ async function analyzePendingWatchlistActivities({
         typeof data.publishedSinceAdded === "boolean"
           ? data.publishedSinceAdded
           : Boolean(createdAtMs) && createdAtMs >= watchingSinceMs;
-      const alreadyAnalyzedForThisContext =
-        readString(data.analysisStatus).toLowerCase() === "completed" &&
-        readString(data.analysisContextFingerprint) === contextFingerprint;
 
       return (
         type !== "comment" &&
         data.dismissed !== true &&
-        publishedSinceAdded &&
-        !alreadyAnalyzedForThisContext
+        publishedSinceAdded
       );
+    },
+  );
+
+  const failedForCurrentContext = eligibleActivityDocuments.filter(
+    (document) => {
+      const data = document.data() || {};
+      return (
+        readString(data.analysisStatus).toLowerCase() === "error" &&
+        readString(data.analysisContextFingerprint) === contextFingerprint
+      );
+    },
+  );
+
+  const pendingActivities = eligibleActivityDocuments
+    .filter((document) => {
+      const data = document.data() || {};
+      const status = readString(data.analysisStatus).toLowerCase();
+      const sameContext =
+        readString(data.analysisContextFingerprint) === contextFingerprint;
+      const alreadyAnalyzedForThisContext =
+        status === "completed" && sameContext;
+      const failedForThisContext = status === "error" && sameContext;
+      const attemptCount = Math.max(
+        0,
+        Math.floor(readNumber(data.analysisAttemptCount)),
+      );
+      const manualRetryAllowed =
+        retryFailedAnalysis &&
+        failedForThisContext &&
+        attemptCount < MAX_ANALYSIS_ATTEMPTS_PER_CONTEXT;
+
+      // Scheduled runs never retry a failed item for the same tracked-search
+      // context. A user-triggered refresh may retry it explicitly.
+      if (alreadyAnalyzedForThisContext) return false;
+      if (failedForThisContext && !manualRetryAllowed) return false;
+
+      return true;
     })
     .slice(0, MAX_ACTIVITIES_PER_ANALYSIS_RUN);
 
   if (pendingActivities.length === 0) {
+    const failedActivities = failedForCurrentContext.length;
+    const status = failedActivities > 0 ? "error" : "success";
+
     await watchlistRef.set(
       {
-        lastAnalysisStatus: "success",
+        lastAnalysisStatus: status,
         lastAnalysisMessage:
-          "All activity published since this person was added has been checked against the tracked search.",
-        lastAnalysisError: FieldValue.delete(),
+          failedActivities > 0
+            ? `${failedActivities} activit${
+                failedActivities === 1 ? "y has" : "ies have"
+              } a failed relevance analysis. Scheduled syncs will not retry ${
+                failedActivities === 1 ? "it" : "them"
+              } automatically.`
+            : "All activity published since this person was added has been checked against the tracked search.",
+        ...(failedActivities > 0
+          ? {}
+          : { lastAnalysisError: FieldValue.delete() }),
         lastAnalysisModel: OPENAI_RELEVANCE_MODEL,
         lastAnalysisTrackedSearchName: trackedSearchContext.name || null,
         lastAnalysisTrackedSearchQuery: trackedSearchContext.query || null,
         pendingAnalysisCount: 0,
+        failedAnalysisCount: failedActivities,
         lastAnalyzedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -1388,10 +1443,11 @@ async function analyzePendingWatchlistActivities({
     );
 
     return {
-      status: "success",
+      status,
       analyzedActivities: 0,
       relevantActivities: 0,
       pendingActivities: 0,
+      failedActivities,
       trackedSearchName: trackedSearchContext.name,
       trackedSearchQuery: trackedSearchContext.query,
     };
@@ -1437,6 +1493,7 @@ async function analyzePendingWatchlistActivities({
               analysisStatus: "error",
               analysisError:
                 "OpenAI did not return an analysis for this activity.",
+              analysisAttemptCount: FieldValue.increment(1),
               analysisAttemptedAt: FieldValue.serverTimestamp(),
               analysisContextFingerprint: contextFingerprint,
               analysisModel: OPENAI_RELEVANCE_MODEL,
@@ -1467,6 +1524,7 @@ async function analyzePendingWatchlistActivities({
             suggestedAction: analysis.suggestedAction,
             analysisStatus: "completed",
             analysisError: FieldValue.delete(),
+            analysisAttemptCount: 0,
             analysisContextFingerprint: contextFingerprint,
             analysisModel: OPENAI_RELEVANCE_MODEL,
             analyzedAgainstTrackedSearchName:
@@ -1498,6 +1556,7 @@ async function analyzePendingWatchlistActivities({
           {
             analysisStatus: "error",
             analysisError: message.slice(0, 1000),
+            analysisAttemptCount: FieldValue.increment(1),
             analysisAttemptedAt: FieldValue.serverTimestamp(),
             analysisContextFingerprint: contextFingerprint,
             analysisModel: OPENAI_RELEVANCE_MODEL,
@@ -1523,26 +1582,47 @@ async function analyzePendingWatchlistActivities({
     .collection(ACTIVITY_COLLECTION)
     .orderBy("createdAt", "desc")
     .get();
-  const pendingAnalysisCount = remainingSnapshot.docs.filter((document) => {
-    const data = document.data() || {};
-    const type = readString(data.type).toLowerCase();
-    const createdAtMs =
-      toMillis(data.createdAt) ||
-      toMillis(data.createdAtMs) ||
-      toMillis(data.createdUtc);
-    const publishedSinceAdded =
-      typeof data.publishedSinceAdded === "boolean"
-        ? data.publishedSinceAdded
-        : Boolean(createdAtMs) && createdAtMs >= watchingSinceMs;
+  const remainingEligibleDocuments = remainingSnapshot.docs.filter(
+    (document) => {
+      const data = document.data() || {};
+      const type = readString(data.type).toLowerCase();
+      const createdAtMs =
+        toMillis(data.createdAt) ||
+        toMillis(data.createdAtMs) ||
+        toMillis(data.createdUtc);
+      const publishedSinceAdded =
+        typeof data.publishedSinceAdded === "boolean"
+          ? data.publishedSinceAdded
+          : Boolean(createdAtMs) && createdAtMs >= watchingSinceMs;
 
+      return (
+        type !== "comment" &&
+        data.dismissed !== true &&
+        publishedSinceAdded
+      );
+    },
+  );
+
+  const failedAnalysisCount = remainingEligibleDocuments.filter((document) => {
+    const data = document.data() || {};
     return (
-      type !== "comment" &&
-      data.dismissed !== true &&
-      publishedSinceAdded &&
-      !(
-        readString(data.analysisStatus).toLowerCase() === "completed" &&
-        readString(data.analysisContextFingerprint) === contextFingerprint
-      )
+      readString(data.analysisStatus).toLowerCase() === "error" &&
+      readString(data.analysisContextFingerprint) === contextFingerprint
+    );
+  }).length;
+
+  const pendingAnalysisCount = remainingEligibleDocuments.filter((document) => {
+    const data = document.data() || {};
+    const status = readString(data.analysisStatus).toLowerCase();
+    const sameContext =
+      readString(data.analysisContextFingerprint) === contextFingerprint;
+
+    // Completed and failed items for this exact context are terminal for
+    // scheduled runs. A failed item is retried only through an explicit manual
+    // refresh, which passes retryFailedAnalysis=true.
+    return !(
+      sameContext &&
+      (status === "completed" || status === "error")
     );
   }).length;
 
@@ -1554,12 +1634,20 @@ async function analyzePendingWatchlistActivities({
       originTrackedSearchDocumentId:
         trackedSearchContext.documentId || null,
       lastAnalysisStatus:
-        pendingAnalysisCount > 0 ? "partial" : "success",
+        failedAnalysisCount > 0
+          ? "error"
+          : pendingAnalysisCount > 0
+            ? "partial"
+            : "success",
       lastAnalysisMessage:
-        pendingAnalysisCount > 0
-          ? `Analyzed ${analyzedActivities} activities. ${pendingAnalysisCount} remain.`
-          : `Checked ${analyzedActivities} activities against ${trackedSearchContext.name || "the tracked search"}.`,
-      lastAnalysisError: FieldValue.delete(),
+        failedAnalysisCount > 0
+          ? `Analyzed ${analyzedActivities} activities. ${failedAnalysisCount} failed and will not be retried automatically.`
+          : pendingAnalysisCount > 0
+            ? `Analyzed ${analyzedActivities} activities. ${pendingAnalysisCount} remain.`
+            : `Checked ${analyzedActivities} activities against ${trackedSearchContext.name || "the tracked search"}.`,
+      ...(failedAnalysisCount > 0
+        ? {}
+        : { lastAnalysisError: FieldValue.delete() }),
       lastAnalysisModel: OPENAI_RELEVANCE_MODEL,
       lastAnalysisTrackedSearchName:
         trackedSearchContext.name || null,
@@ -1569,6 +1657,7 @@ async function analyzePendingWatchlistActivities({
       lastAnalyzedActivityCount: analyzedActivities,
       lastRelevantActivityCount: relevantActivities,
       pendingAnalysisCount,
+      failedAnalysisCount,
       lastAnalyzedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     },
@@ -1576,10 +1665,16 @@ async function analyzePendingWatchlistActivities({
   );
 
   return {
-    status: pendingAnalysisCount > 0 ? "partial" : "success",
+    status:
+      failedAnalysisCount > 0
+        ? "error"
+        : pendingAnalysisCount > 0
+          ? "partial"
+          : "success",
     analyzedActivities,
     relevantActivities,
     pendingActivities: pendingAnalysisCount,
+    failedActivities: failedAnalysisCount,
     trackedSearchName: trackedSearchContext.name,
     trackedSearchQuery: trackedSearchContext.query,
   };
@@ -1711,6 +1806,7 @@ async function createActivityIfMissing({
       relevanceReason: "",
       suggestedAction: "",
       analysisStatus: type === "comment" ? "skipped" : "pending",
+      analysisAttemptCount: 0,
       source:
         readString(activity.source) ||
         (type === "comment"
@@ -1939,7 +2035,10 @@ async function markWatchlistSyncError(watchlistRef, error) {
   );
 }
 
-async function syncWatchlistDocument(watchlistSnapshot) {
+async function syncWatchlistDocument(
+  watchlistSnapshot,
+  { retryFailedAnalysis = false } = {},
+) {
   const watchlistData = watchlistSnapshot.data() || {};
   const watchlistRef = watchlistSnapshot.ref;
   const watchlistContext = await resolveWatchlistContext(watchlistSnapshot);
@@ -2098,6 +2197,7 @@ async function syncWatchlistDocument(watchlistSnapshot) {
       watchlistRef,
       watchlistData,
       watchingSinceMs,
+      retryFailedAnalysis,
     });
   } catch (error) {
     const message =
@@ -2189,7 +2289,7 @@ async function runInBatches(items, worker, batchSize) {
 
 const monitorRelationshipWatchlistsHourly = onSchedule(
   {
-    schedule: "*/2 * * * *",
+    schedule: WATCHLIST_SYNC_SCHEDULE,
     timeZone: "UTC",
     region: REGION,
     secrets: [ZERNIO_API_KEY, OPENAI_API_KEY],
@@ -2254,7 +2354,7 @@ const monitorRelationshipWatchlistsHourly = onSchedule(
       MAX_PARALLEL_SYNCS,
     );
 
-    logger.info("Two-minute relationship watchlist monitoring finished", {
+    logger.info("Hourly relationship watchlist monitoring finished", {
       watchlists: activeWatchlists.length,
       succeeded,
       failed,
@@ -2504,7 +2604,9 @@ const refreshRelationshipWatchlistUser = onRequest(
     const watchlistRef = watchlistSnapshot.ref;
 
     try {
-      const result = await syncWatchlistDocument(watchlistSnapshot);
+      const result = await syncWatchlistDocument(watchlistSnapshot, {
+        retryFailedAnalysis: true,
+      });
 
       response.status(200).json({
         result: {

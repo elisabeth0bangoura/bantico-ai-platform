@@ -1986,7 +1986,7 @@ export default function CreateOutreachListPage({
 
   return (
     <div
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/[0.12] px-6 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-white/18 px-6 backdrop-blur-[3px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           closeModal();

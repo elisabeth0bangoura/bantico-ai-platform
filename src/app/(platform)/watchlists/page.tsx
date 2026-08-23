@@ -60,6 +60,7 @@ import {
   PanelLeft,
   Phone,
   Plus,
+  RefreshCw,
   Rows3,
   Search,
   SlidersHorizontal,
@@ -505,6 +506,7 @@ type WatchlistBackendSyncResult = {
   watchlistId: string;
   fetchedPosts: number;
   newPosts: number;
+  newComments?: number;
   postsSinceAdded: number;
   commentsSinceAdded: number;
   relevantMatchCount: number;
@@ -2322,6 +2324,9 @@ export default function WatchlistsPage() {
   const [savingWatchlistIds, setSavingWatchlistIds] = useState<Set<string>>(
     new Set(),
   );
+  const [refreshingWatchlistIds, setRefreshingWatchlistIds] = useState<Set<string>>(
+    new Set(),
+  );
   const [actionNotice, setActionNotice] = useState<ExportNotice>(null);
   const visibleNotice = actionNotice || exportNotice;
 
@@ -2351,7 +2356,6 @@ export default function WatchlistsPage() {
   } | null>(null);
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const backendRefreshAttemptedIdsRef = useRef<Set<string>>(new Set());
   const backendRefreshInFlightIdsRef = useRef<Set<string>>(new Set());
   const activityUnsubscribersRef = useRef<Map<string, Unsubscribe>>(new Map());
   const activityWatchStartRef = useRef<Map<string, number>>(new Map());
@@ -2434,7 +2438,6 @@ export default function WatchlistsPage() {
 
 
   useEffect(() => {
-    backendRefreshAttemptedIdsRef.current = new Set();
     backendRefreshInFlightIdsRef.current = new Set();
 
     for (const unsubscribe of activityUnsubscribersRef.current.values()) {
@@ -2493,45 +2496,9 @@ export default function WatchlistsPage() {
           );
         });
 
-        // One-time v2 timing repair.
-        // The previous implementation could preserve old document timestamps,
-        // so people added to the Watchlist together appeared to have different
-        // "Watching since" dates. Version 2 establishes one real watch-session
-        // start and clears fake activity timestamps exactly once.
-        for (const item of activeDocuments) {
-          const data = item.data();
-          const timingVersion = Number(data.watchTimingVersion || 0);
-
-          if (timingVersion < 2) {
-            void setDoc(
-              item.ref,
-              {
-                watchTimingVersion: 2,
-                watchStartedAt: serverTimestamp(),
-                addedToWatchlistAt: serverTimestamp(),
-                watchingSince: serverTimestamp(),
-                latestActivityAt: null,
-                lastActivityAt: null,
-                lastActiveAt: null,
-                postsSinceAdded: 0,
-                commentsSinceAdded: 0,
-                unseenActivityCount: 0,
-                newActivityCount: 0,
-                relevantMatchCount: 0,
-                latestActivity: "",
-                latestActivityUrl: "",
-                latestActivityType: "",
-                updatedAt: serverTimestamp(),
-              },
-              { merge: true },
-            ).catch((error) => {
-              console.error(
-                `Could not repair Watchlist timing for ${item.id}`,
-                error,
-              );
-            });
-          }
-        }
+        // Opening Watchlists is read-only. New entries already receive their
+        // watch-session timestamps when they are created, so this page never
+        // repairs or mutates Watchlist documents just because the user viewed it.
 
         const activeEntries = activeDocuments.map(mapWatchlistDocument);
 
@@ -2615,52 +2582,9 @@ export default function WatchlistsPage() {
         setLoadError(null);
         setIsLoading(false);
 
-        const watchlistIdsToRefresh = activeEntries
-          .map((entry) => entry.id)
-          .filter(
-            (watchlistId) =>
-              !backendRefreshAttemptedIdsRef.current.has(watchlistId) &&
-              !backendRefreshInFlightIdsRef.current.has(watchlistId),
-          );
-
-        for (const watchlistId of watchlistIdsToRefresh) {
-          backendRefreshAttemptedIdsRef.current.add(watchlistId);
-          backendRefreshInFlightIdsRef.current.add(watchlistId);
-
-          void refreshWatchlistFromBackend(watchlistId, resolvedWorkspaceContext)
-            .then((result) => {
-              setWatchlistEntries((currentEntries) =>
-                currentEntries.map((entry) =>
-                  entry.id === watchlistId
-                    ? {
-                        ...entry,
-                        newActivityCount: Math.max(
-                          entry.newActivityCount,
-                          Math.max(0, Number(result.unseenActivityCount) || 0),
-                        ),
-                        postsSinceAdded: Math.max(
-                          entry.postsSinceAdded,
-                          Math.max(0, Number(result.postsSinceAdded) || 0),
-                        ),
-                        commentsSinceAdded: Math.max(
-                          entry.commentsSinceAdded,
-                          Math.max(0, Number(result.commentsSinceAdded) || 0),
-                        ),
-                      }
-                    : entry,
-                ),
-              );
-            })
-            .catch((error) => {
-              console.error(
-                `Watchlist backend refresh failed for ${watchlistId}`,
-                error,
-              );
-            })
-            .finally(() => {
-              backendRefreshInFlightIdsRef.current.delete(watchlistId);
-            });
-        }
+        // Firestore is the source of truth. Do not call the Watchlist backend
+        // when a snapshot arrives; background monitoring or an explicit user
+        // refresh is responsible for fetching Reddit activity.
       },
       (error) => {
         console.error("Watchlist could not be loaded", error);
@@ -2731,46 +2655,8 @@ export default function WatchlistsPage() {
     workspaceContext,
   ]);
 
-  const watchlistRefreshKey = useMemo(
-    () => watchlistEntries.map((entry) => entry.id).sort().join("|"),
-    [watchlistEntries],
-  );
-
-  useEffect(() => {
-    if (!currentUserId || !watchlistRefreshKey || !workspaceContext) return;
-
-    const resolvedWorkspaceContext = workspaceContext;
-
-    const refreshVisibleWatchlists = () => {
-      const watchlistIds = watchlistRefreshKey.split("|").filter(Boolean);
-
-      for (const watchlistId of watchlistIds) {
-        if (backendRefreshInFlightIdsRef.current.has(watchlistId)) continue;
-
-        backendRefreshInFlightIdsRef.current.add(watchlistId);
-        void refreshWatchlistFromBackend(
-          watchlistId,
-          resolvedWorkspaceContext,
-        )
-          .catch((error) => {
-            console.error(
-              `Scheduled Watchlist refresh failed for ${watchlistId}`,
-              error,
-            );
-          })
-          .finally(() => {
-            backendRefreshInFlightIdsRef.current.delete(watchlistId);
-          });
-      }
-    };
-
-    const intervalId = window.setInterval(
-      refreshVisibleWatchlists,
-      2 * 60 * 1000,
-    );
-
-    return () => window.clearInterval(intervalId);
-  }, [currentUserId, watchlistRefreshKey, workspaceContext]);
+  // No frontend polling: opening or leaving this page open must never trigger
+  // Reddit/OpenAI work. The deployed scheduler updates Firestore in the background.
 
   useEffect(() => {
     return () => {
@@ -4296,6 +4182,63 @@ export default function WatchlistsPage() {
     await saveWatchlistState(opportunity, !currentlyWatching);
   }
 
+  async function refreshWatchlistEntry(opportunity: Opportunity) {
+    if (!workspaceContext) {
+      setActionNotice({
+        message: "Your Bantico organisation/workspace is not loaded yet.",
+        tone: "error",
+      });
+      return;
+    }
+
+    const watchlistId = opportunity.id;
+    if (!watchlistId || backendRefreshInFlightIdsRef.current.has(watchlistId)) {
+      return;
+    }
+
+    backendRefreshInFlightIdsRef.current.add(watchlistId);
+    setRefreshingWatchlistIds((current) => {
+      const next = new Set(current);
+      next.add(watchlistId);
+      return next;
+    });
+
+    try {
+      const result = await refreshWatchlistFromBackend(
+        watchlistId,
+        workspaceContext,
+      );
+
+      const newActivityCount =
+        Math.max(0, Number(result.newPosts) || 0) +
+        Math.max(0, Number(result.newComments) || 0);
+
+      setActionNotice({
+        message:
+          newActivityCount > 0
+            ? `u/${opportunity.redditUsername} refreshed.`
+            : `u/${opportunity.redditUsername} is up to date.`,
+        tone: "success",
+      });
+    } catch (error) {
+      console.error(`Watchlist refresh failed for ${watchlistId}`, error);
+      setActionNotice({
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not refresh this Watchlist entry.",
+        tone: "error",
+      });
+    } finally {
+      backendRefreshInFlightIdsRef.current.delete(watchlistId);
+      setRefreshingWatchlistIds((current) => {
+        const next = new Set(current);
+        next.delete(watchlistId);
+        return next;
+      });
+    }
+  }
+
   async function addSelectedRelationships() {
     const selectedOpportunities = rows.filter((opportunity) =>
       selectedIds.has(opportunity.id),
@@ -4490,6 +4433,27 @@ export default function WatchlistsPage() {
               <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-[#303236] hover:underline">
                 u/{opportunity.redditUsername}
               </span>
+            </button>
+            <button
+              type="button"
+              aria-label={`Refresh Watchlist for ${opportunity.redditUsername}`}
+              title="Refresh Watchlist"
+              disabled={refreshingWatchlistIds.has(opportunity.id)}
+              onClick={(event) => {
+                event.stopPropagation();
+                void refreshWatchlistEntry(opportunity);
+              }}
+              className="flex h-[22px] w-[22px] shrink-0 items-center justify-center opacity-0 text-[#9da0a5] transition-opacity hover:bg-black/[0.04] group-hover:opacity-100 disabled:cursor-default disabled:opacity-60"
+              style={{ borderRadius: 5 }}
+            >
+              {refreshingWatchlistIds.has(opportunity.id) ? (
+                <LoaderCircle
+                  className="h-[12px] w-[12px] animate-spin"
+                  strokeWidth={1.8}
+                />
+              ) : (
+                <RefreshCw className="h-[12px] w-[12px]" strokeWidth={1.8} />
+              )}
             </button>
             {(() => {
               const relationshipDocumentId =

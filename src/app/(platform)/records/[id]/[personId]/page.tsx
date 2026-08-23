@@ -2655,6 +2655,8 @@ export default function PersonDetailPage() {
     useState<OpportunityAnalysis | null>(null);
   const [analysisLoading, setAnalysisLoading] =
     useState(false);
+  const [profileEnrichmentLoading, setProfileEnrichmentLoading] =
+    useState(false);
   const [analysisError, setAnalysisError] =
     useState<string | null>(null);
   const [analysisNotice, setAnalysisNotice] =
@@ -3122,192 +3124,10 @@ export default function PersonDetailPage() {
         coreLoaded = true;
 
         /*
-         * AI CONTACT ENRICHMENT
-         *
-         * Do NOT gate this on conversationId. The backend already knows how to
-         * find the Reddit chat from relationshipId + redditUsername. The old
-         * conversationId guard could prevent the AI analyzer from running at all.
-         *
-         * When email is still empty, force one fresh AI pass so the new
-         * contactDetails schema is actually evaluated instead of accepting an
-         * older cached result.
+         * Clay-style enrichment behavior:
+         * opening a relationship only reads stored Firestore data. AI profile/contact
+         * enrichment is run explicitly from the Enrich button below.
          */
-        if (
-          relationshipSnapshot?.exists() &&
-          resolvedRelationship.redditUsername
-        ) {
-          void (async () => {
-            try {
-              const analysisResponse =
-                await callAnalyzeRedditRelationship({
-                  workspaceContext:
-                    resolvedWorkspaceContext,
-                  relationshipId:
-                    resolvedRelationshipDocumentId,
-                  redditUsername:
-                    resolvedRelationship.redditUsername,
-                  forceRefresh:
-                    !resolvedRelationship.email ||
-                    !resolvedRelationship.phone ||
-                    !resolvedRelationship.company ||
-                    !resolvedRelationship.location ||
-                    resolvedRelationship.whoTheyAre === "Not identified yet",
-                });
-
-              if (cancelled) return;
-
-              const analyzedContactDetails =
-                getAnalyzedContactDetails(analysisResponse);
-
-              /*
-               * Re-read the relationship after AI finishes because the backend
-               * may persist contactDetails there. mapRelationshipDocument() now
-               * understands both flat fields and nested contactDetails.
-               */
-              const refreshedRelationshipSnapshot =
-                await getDoc(relationshipRef);
-
-              if (cancelled) return;
-
-              const refreshedRelationship =
-                refreshedRelationshipSnapshot.exists()
-                  ? mapRelationshipDocument(
-                      refreshedRelationshipSnapshot,
-                    )
-                  : null;
-
-              const contactPatch: Record<string, string> = {};
-              const nestedContactPatch: Record<string, string> = {};
-              const currentEmail =
-                refreshedRelationship?.email || resolvedRelationship.email;
-              const currentPhone =
-                refreshedRelationship?.phone || resolvedRelationship.phone;
-              const currentCompany =
-                refreshedRelationship?.company || resolvedRelationship.company;
-              const currentLocation =
-                refreshedRelationship?.location || resolvedRelationship.location;
-
-              if (!currentEmail && analyzedContactDetails.email) {
-                contactPatch.email = analyzedContactDetails.email;
-              }
-              if (!currentPhone && analyzedContactDetails.phone) {
-                contactPatch.phone = analyzedContactDetails.phone;
-              }
-              if (!currentCompany && analyzedContactDetails.company) {
-                contactPatch.company = analyzedContactDetails.company;
-              }
-              if (!currentLocation && analyzedContactDetails.location) {
-                contactPatch.location = analyzedContactDetails.location;
-              }
-              if (analyzedContactDetails.fullName) {
-                nestedContactPatch.fullName = analyzedContactDetails.fullName;
-              }
-              if (analyzedContactDetails.email) {
-                nestedContactPatch.email = analyzedContactDetails.email;
-              }
-              if (analyzedContactDetails.phone) {
-                nestedContactPatch.phone = analyzedContactDetails.phone;
-              }
-              if (analyzedContactDetails.company) {
-                nestedContactPatch.company = analyzedContactDetails.company;
-              }
-              if (analyzedContactDetails.website) {
-                nestedContactPatch.website = analyzedContactDetails.website;
-              }
-              if (analyzedContactDetails.role) {
-                nestedContactPatch.role = analyzedContactDetails.role;
-              }
-              if (analyzedContactDetails.location) {
-                nestedContactPatch.location = analyzedContactDetails.location;
-              }
-
-              // IMPORTANT: show extracted information immediately. A Firestore
-              // permissions/write error must never prevent the UI from displaying
-              // an email that was successfully extracted from the conversation.
-              setRelationship((current) => ({
-                ...current,
-                email:
-                  refreshedRelationship?.email ||
-                  analyzedContactDetails.email ||
-                  current.email,
-                phone:
-                  refreshedRelationship?.phone ||
-                  analyzedContactDetails.phone ||
-                  current.phone,
-                company:
-                  refreshedRelationship?.company ||
-                  analyzedContactDetails.company ||
-                  current.company,
-                location:
-                  refreshedRelationship?.location ||
-                  analyzedContactDetails.location ||
-                  current.location,
-                displayName:
-                  current.displayName !== current.redditUsername
-                    ? current.displayName
-                    : analyzedContactDetails.fullName || current.displayName,
-                whoTheyAre:
-                  refreshedRelationship?.whoTheyAre ||
-                  analysisResponse.analysis?.whoTheyAre ||
-                  analyzedContactDetails.role ||
-                  current.whoTheyAre,
-                relationshipSummary:
-                  refreshedRelationship?.relationshipSummary ||
-                  analysisResponse.analysis?.relationshipSummary ||
-                  current.relationshipSummary,
-                nextStep:
-                  refreshedRelationship?.nextStep ||
-                  analysisResponse.analysis?.nextStep ||
-                  current.nextStep,
-              }));
-
-              if (
-                Object.keys(contactPatch).length > 0 ||
-                Object.keys(nestedContactPatch).length > 0
-              ) {
-                try {
-                  const latestRawData = refreshedRelationshipSnapshot.exists()
-                    ? refreshedRelationshipSnapshot.data()
-                    : {};
-                  const existingNestedContact =
-                    latestRawData.contactDetails &&
-                    typeof latestRawData.contactDetails === "object"
-                      ? (latestRawData.contactDetails as Record<string, unknown>)
-                      : {};
-
-                  await setDoc(
-                    relationshipRef,
-                    {
-                      ...contactPatch,
-                      ...(analyzedContactDetails.website
-                        ? { website: analyzedContactDetails.website }
-                        : {}),
-                      ...(analyzedContactDetails.role
-                        ? { role: analyzedContactDetails.role }
-                        : {}),
-                      contactDetails: {
-                        ...existingNestedContact,
-                        ...nestedContactPatch,
-                      },
-                      updatedAt: serverTimestamp(),
-                    },
-                    { merge: true },
-                  );
-                } catch (contactPersistenceError) {
-                  console.error(
-                    "AI contact details were extracted but could not be persisted:",
-                    contactPersistenceError,
-                  );
-                }
-              }
-            } catch (error) {
-              console.error(
-                "AI relationship analysis/contact extraction failed:",
-                error,
-              );
-            }
-          })();
-        }
 
         if (relationshipSnapshot?.exists()) {
           const relationshipViewedKey = [
@@ -3373,48 +3193,9 @@ export default function PersonDetailPage() {
             });
           }
 
-          setAnalysisLoading(true);
-
-          void callAnalyzeOpportunityAlert({
-            workspaceContext:
-              resolvedWorkspaceContext,
-            trackedSearchId: opportunityTrackedSearchDocumentId,
-            resultId: opportunityResult.id,
-            redditUsername: resolvedRelationship.redditUsername,
-            relationshipId: resolvedRelationshipDocumentId,
-            forceRefresh: false,
-          })
-            .then((analysisResponse) => {
-              if (cancelled) return;
-
-              setOpportunityAnalysis(analysisResponse.analysis);
-              setRelationship((current) =>
-                applyOpportunityAnalysis(current, analysisResponse.analysis),
-              );
-              setAnalysisError(null);
-            })
-            .catch((analysisFailure) => {
-              if (cancelled) return;
-
-              const hasExistingOpportunityContent = Boolean(
-                resolvedRelationship.whyTheyMatch ||
-                  resolvedRelationship.likelyNeed ||
-                  resolvedRelationship.possibleValue ||
-                  resolvedRelationship.intent !== "Unknown" ||
-                  resolvedRelationship.matchScore > 0,
-              );
-
-              setAnalysisError(
-                hasExistingOpportunityContent
-                  ? null
-                  : analysisFailure instanceof Error
-                    ? analysisFailure.message
-                    : "Could not analyze this opportunity.",
-              );
-            })
-            .finally(() => {
-              if (!cancelled) setAnalysisLoading(false);
-            });
+          // Stored opportunity fields are rendered immediately. AI analysis only
+          // runs after the user explicitly clicks Run analysis.
+          setAnalysisLoading(false);
         } else {
           setAnalysisLoading(false);
         }
@@ -3828,12 +3609,20 @@ export default function PersonDetailPage() {
       return;
     }
 
+    // Clay-style behavior: changing rows resets the composer but never spends AI
+    // automatically. The user explicitly clicks Generate reply when they want one.
     replyRequestKeyRef.current = requestKey;
+    stopReplyTyping();
+    replyAbortControllerRef.current?.abort();
+    replyAbortControllerRef.current = null;
+    setReplyDraft("");
+    setReplyDraftId("");
+    setReplyError(null);
+    setReplyCopied(false);
     setReplyPosted(false);
     setReplyPosting(false);
     setReplyPostError(null);
     setPostedCommentId("");
-    void generateOpportunityReply(false);
   }, [
     loading,
     opportunityResultId,
@@ -3947,6 +3736,96 @@ export default function PersonDetailPage() {
     }, 4200);
   }
 
+  async function runRelationshipEnrichment() {
+    if (
+      !workspaceContext ||
+      !relationshipDocumentId ||
+      !relationship.redditUsername
+    ) {
+      showAnalysisNotice("This relationship could not be resolved for enrichment.");
+      return;
+    }
+
+    setProfileEnrichmentLoading(true);
+
+    try {
+      const response = await callAnalyzeRedditRelationship({
+        workspaceContext,
+        relationshipId: relationshipDocumentId,
+        redditUsername: relationship.redditUsername,
+        // Like Clay's "keep existing results": let the backend return the cached
+        // analysis when the underlying relationship evidence has not changed.
+        forceRefresh: false,
+      });
+
+      const analyzedContactDetails = getAnalyzedContactDetails(response);
+      const relationshipRef = doc(
+        collection(
+          getWorkspaceDocumentRef(workspaceContext),
+          "relationships",
+        ),
+        relationshipDocumentId,
+      );
+      const refreshedSnapshot = await getDoc(relationshipRef);
+      const refreshedRelationship = refreshedSnapshot.exists()
+        ? mapRelationshipDocument(refreshedSnapshot)
+        : null;
+
+      setRelationship((current) => ({
+        ...current,
+        ...(refreshedRelationship || {}),
+        email:
+          refreshedRelationship?.email ||
+          analyzedContactDetails.email ||
+          current.email,
+        phone:
+          refreshedRelationship?.phone ||
+          analyzedContactDetails.phone ||
+          current.phone,
+        company:
+          refreshedRelationship?.company ||
+          analyzedContactDetails.company ||
+          current.company,
+        location:
+          refreshedRelationship?.location ||
+          analyzedContactDetails.location ||
+          current.location,
+        displayName:
+          refreshedRelationship?.displayName ||
+          (current.displayName !== current.redditUsername
+            ? current.displayName
+            : analyzedContactDetails.fullName || current.displayName),
+        whoTheyAre:
+          refreshedRelationship?.whoTheyAre ||
+          response.analysis?.whoTheyAre ||
+          analyzedContactDetails.role ||
+          current.whoTheyAre,
+        relationshipSummary:
+          refreshedRelationship?.relationshipSummary ||
+          response.analysis?.relationshipSummary ||
+          current.relationshipSummary,
+        nextStep:
+          refreshedRelationship?.nextStep ||
+          response.analysis?.nextStep ||
+          current.nextStep,
+      }));
+
+      showAnalysisNotice(
+        response.cached
+          ? "Profile enrichment is already up to date."
+          : "Profile enrichment updated.",
+      );
+    } catch (error) {
+      showAnalysisNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not enrich this relationship.",
+      );
+    } finally {
+      setProfileEnrichmentLoading(false);
+    }
+  }
+
   async function refreshOpportunityAnalysis() {
     if (
       !resolvedTrackedSearchId ||
@@ -3985,7 +3864,8 @@ export default function PersonDetailPage() {
             relationship.redditUsername,
           relationshipId:
             relationshipDocumentId,
-          forceRefresh: true,
+          // Preserve existing results when the backend says the evidence is unchanged.
+          forceRefresh: false,
         });
 
       setOpportunityAnalysis(
@@ -3999,7 +3879,9 @@ export default function PersonDetailPage() {
       );
       setAnalysisError(null);
       showAnalysisNotice(
-        "Opportunity analysis updated.",
+        response.cached
+          ? "Opportunity analysis is already up to date."
+          : "Opportunity analysis updated.",
       );
     } catch (error) {
       if (hadExistingAnalysis) {
@@ -5066,7 +4948,7 @@ export default function PersonDetailPage() {
                     )}
                     {analysisLoading
                       ? "Analyzing"
-                      : "Refresh analysis"}
+                      : "Run analysis"}
                   </button>
                 ) : null
               }
@@ -5578,7 +5460,7 @@ export default function PersonDetailPage() {
                   placeholder={
                     replyError
                       ? "Bantico could not create a reply yet."
-                      : "Bantico will write a personalized reply here…"
+                      : "Generate an AI draft…"
                   }
                   className={cn(
                     "min-h-[84px] w-full resize-none bg-transparent px-1 text-[14px] leading-[21px] text-[#333333] outline-none placeholder:text-[#a7a7a7]",
@@ -5611,7 +5493,7 @@ export default function PersonDetailPage() {
                   {replyError && !replyPosting && !replyPosted ? (
                     <button
                       type="button"
-                      onClick={() => void generateOpportunityReply(true)}
+                      onClick={() => void generateOpportunityReply(false)}
                       disabled={!replySourceTitle}
                       className="shrink-0 rounded-[6px] px-2 py-1 font-medium text-[#6f60df] hover:bg-[#f2f0ff] disabled:opacity-40"
                     >
@@ -5622,79 +5504,57 @@ export default function PersonDetailPage() {
               ) : null}
 
               <div className="flex min-h-8 items-center justify-between gap-3">
-                <div className="min-w-0 px-1 text-[10px] leading-4 text-[#999999]">
-                  {replyPosted
-                    ? postedCommentId
-                      ? `Posted to Reddit · ${postedCommentId}`
-                      : "Comment posted to Reddit."
-                    : replyPosting
-                      ? "Posting this comment to Reddit…"
-                      : replyLoading
-                        ? "This can take a few seconds while Bantico checks the opportunity context."
-                        : replyTyping
-                          ? "Bantico is adding the draft to the composer."
-                          : "Review the draft before posting it on Reddit."}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1 px-1">
                   {replyLoading && replyCanCancel ? (
                     <button
                       type="button"
                       onClick={cancelReplyGeneration}
-                      className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium text-[#777777] hover:bg-black/[0.04]"
+                      aria-label="Cancel reply generation"
+                      title="Cancel"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[#777777] hover:bg-black/[0.04]"
                     >
                       <X className="h-3.5 w-3.5" />
-                      Cancel
                     </button>
                   ) : null}
 
-                  <button
-                    type="button"
-                    onClick={() => void generateOpportunityReply(true)}
-                    disabled={
-                      replyLoading ||
-                      replyTyping ||
-                      replyPosting ||
-                      replyPosted ||
-                      !replySourceTitle
-                    }
-                    aria-label="Regenerate Reddit reply"
-                    title="Regenerate reply"
-                    className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[#777777] hover:bg-black/[0.04] disabled:cursor-default disabled:opacity-40"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  </button>
+                  {replyDraft.trim() ? (
+                    <button
+                      type="button"
+                      onClick={() => void generateOpportunityReply(true)}
+                      disabled={
+                        replyLoading ||
+                        replyTyping ||
+                        replyPosting ||
+                        replyPosted ||
+                        !replySourceTitle
+                      }
+                      aria-label="Regenerate Reddit reply"
+                      title="Regenerate reply"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[#777777] hover:bg-black/[0.04] disabled:cursor-default disabled:opacity-40"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void generateOpportunityReply(false)}
+                      disabled={
+                        replyLoading ||
+                        replyTyping ||
+                        replyPosting ||
+                        replyPosted ||
+                        !replySourceTitle
+                      }
+                      aria-label="Generate Reddit reply"
+                      title="Generate reply"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[#8172f4] hover:bg-[#f2f0ff] disabled:cursor-default disabled:opacity-40"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void copyReplyDraft()}
-                    disabled={
-                      !replyDraft.trim() ||
-                      replyLoading ||
-                      replyTyping ||
-                      replyPosting
-                    }
-                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[#dddddd] bg-white px-2 text-[11px] font-medium text-[#555555] hover:bg-[#f6f6f6] disabled:cursor-default disabled:opacity-40"
-                  >
-                    {replyCopied ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {replyCopied ? "Copied" : "Copy"}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={openOpportunityOnReddit}
-                    disabled={!relationship.latestEvidenceUrl}
-                    aria-label="Open the original post on Reddit"
-                    title="Open on Reddit"
-                    className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[#dddddd] bg-white text-[#666666] hover:bg-[#f6f6f6] disabled:cursor-default disabled:opacity-40"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </button>
-
+                <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
                     onClick={() => void postReplyDraft()}
@@ -5711,7 +5571,7 @@ export default function PersonDetailPage() {
                       "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[11px] font-medium transition-colors disabled:cursor-default",
                       replyPosted
                         ? "border border-[#cfe8d5] bg-[#edf8ef] text-[#3f7d4c]"
-                        : "bg-[#8172f4] text-white hover:bg-[#7566ea] disabled:bg-[#e9e7f7]",
+                        : "bg-black text-white hover:bg-[#202020] disabled:bg-[#e9e9e9] disabled:text-[#a3a3a3]",
                     )}
                   >
                     {replyPosting ? (
@@ -5899,6 +5759,20 @@ export default function PersonDetailPage() {
           <section className="border-t border-[#eeeeee] py-[14px]">
             <div className="mb-2 flex items-center justify-between px-[14px]">
               <span className="text-[13px] font-medium text-[#404040]">Contact details</span>
+              <button
+                type="button"
+                onClick={() => void runRelationshipEnrichment()}
+                disabled={profileEnrichmentLoading || !relationship.redditUsername}
+                title="Run profile enrichment. Existing results are reused when the evidence is unchanged."
+                className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[#777777] hover:bg-black/[0.03] hover:text-[#303030] disabled:cursor-default disabled:opacity-50"
+              >
+                {profileEnrichmentLoading ? (
+                  <LoaderCircle className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Zap className="h-3 w-3" />
+                )}
+                {profileEnrichmentLoading ? "Running" : "Enrich"}
+              </button>
             </div>
 
             <DetailRow icon={<AtSign className="h-3.5 w-3.5" />} label="Email">

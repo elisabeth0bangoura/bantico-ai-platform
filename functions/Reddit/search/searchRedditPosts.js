@@ -81,6 +81,13 @@ const MAX_RANKING_CANDIDATES = 120;
 const MAX_GENERATED_SEARCH_QUERIES = 10;
 const RANKING_BATCH_SIZE = 20;
 
+// Cost controls: Discover results are cached briefly, query expansion is reused,
+// and relevance decisions are cached per query + Reddit post content.
+const DISCOVER_SEARCH_RESULT_CACHE_TTL_MS = 15 * 60 * 1000;
+const SEARCH_RESULT_CACHE_VERSION = 2;
+const QUERY_EXPANSION_CACHE_VERSION = 1;
+const RANKING_CACHE_VERSION = 1;
+
 const SECONDS_PER_DAY = 24 * 60 * 60;
 
 const ALLOWED_SORT_VALUES = new Set([
@@ -113,6 +120,262 @@ function createDocumentId(...parts) {
         .join(":"),
     )
     .digest("hex");
+}
+
+function toStoredMillis(value) {
+  if (!value) return 0;
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000
+      ? value * 1000
+      : value;
+  }
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "object") {
+    if (typeof value.toMillis === "function") {
+      return value.toMillis();
+    }
+
+    const seconds = value.seconds ?? value._seconds;
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function getRedditPostIdentity(post) {
+  return String(
+    post?.zernioPostId ||
+      post?.id ||
+      post?.fullname ||
+      post?.permalink ||
+      post?.url ||
+      "",
+  ).trim();
+}
+
+function createRankingInputHash(post) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        id: getRedditPostIdentity(post),
+        title: typeof post?.title === "string" ? post.title : "",
+        text:
+          typeof post?.selftext === "string"
+            ? post.selftext.slice(0, 1600)
+            : "",
+        author: typeof post?.author === "string" ? post.author : "",
+        subreddit:
+          typeof post?.subreddit === "string" ? post.subreddit : "",
+      }),
+    )
+    .digest("hex");
+}
+
+function getRankingCacheRef(
+  organisationId,
+  workspaceId,
+  query,
+  post,
+) {
+  const postIdentity = getRedditPostIdentity(post);
+
+  return getWorkspaceRef(
+    organisationId,
+    workspaceId,
+  )
+    .collection("redditRankingCache")
+    .doc(
+      createDocumentId(
+        `ranking-v${RANKING_CACHE_VERSION}`,
+        query.trim().toLowerCase(),
+        postIdentity,
+      ),
+    );
+}
+
+async function loadCachedRedditRankings({
+  organisationId,
+  workspaceId,
+  query,
+  posts,
+}) {
+  if (!Array.isArray(posts) || posts.length === 0) {
+    return {
+      cachedPosts: [],
+      uncachedPosts: [],
+    };
+  }
+
+  const refs = posts.map((post) =>
+    getRankingCacheRef(
+      organisationId,
+      workspaceId,
+      query,
+      post,
+    ),
+  );
+
+  let snapshots;
+
+  try {
+    snapshots = await db.getAll(...refs);
+  } catch (error) {
+    logger.warn(
+      "Could not read Reddit ranking cache; ranking candidates normally",
+      {
+        organisationId,
+        workspaceId,
+        error: getErrorMessage(error),
+      },
+    );
+
+    return {
+      cachedPosts: [],
+      uncachedPosts: posts,
+    };
+  }
+
+  const cachedPosts = [];
+  const uncachedPosts = [];
+
+  posts.forEach((post, index) => {
+    const snapshot = snapshots[index];
+    const data = snapshot?.exists
+      ? snapshot.data() || {}
+      : {};
+    const inputHash = createRankingInputHash(post);
+
+    if (
+      snapshot?.exists &&
+      data.cacheVersion === RANKING_CACHE_VERSION &&
+      data.inputHash === inputHash &&
+      Number.isFinite(Number(data.relevanceScore)) &&
+      typeof data.matchesOriginalIntent === "boolean"
+    ) {
+      cachedPosts.push({
+        ...post,
+        relevanceScore: Math.max(
+          0,
+          Math.min(100, Number(data.relevanceScore)),
+        ),
+        relevanceReason:
+          typeof data.relevanceReason === "string"
+            ? data.relevanceReason
+            : "",
+        matchesOriginalIntent:
+          data.matchesOriginalIntent === true,
+        __rankingSource: "cache",
+      });
+      return;
+    }
+
+    uncachedPosts.push(post);
+  });
+
+  return {
+    cachedPosts,
+    uncachedPosts,
+  };
+}
+
+async function saveRedditRankingCache({
+  organisationId,
+  workspaceId,
+  query,
+  posts,
+}) {
+  if (!Array.isArray(posts) || posts.length === 0) {
+    return;
+  }
+
+  const bulkWriter = db.bulkWriter();
+
+  bulkWriter.onWriteError((error) => {
+    logger.warn(
+      "Reddit ranking cache write failed",
+      {
+        documentPath: error.documentRef.path,
+        code: error.code,
+        message: error.message,
+        failedAttempts: error.failedAttempts,
+      },
+    );
+
+    return error.failedAttempts < 2;
+  });
+
+  for (const post of posts) {
+    // Only persist real model decisions. Deterministic fallback scores are
+    // intentionally temporary so a later run can retry OpenAI for that post.
+    if (post.__rankingSource !== "openai") continue;
+
+    const postIdentity = getRedditPostIdentity(post);
+    if (!postIdentity) continue;
+
+    const relevanceScore = Number(post.relevanceScore);
+    if (!Number.isFinite(relevanceScore)) continue;
+
+    const cacheRef = getRankingCacheRef(
+      organisationId,
+      workspaceId,
+      query,
+      post,
+    );
+
+    bulkWriter.set(
+      cacheRef,
+      {
+        cacheVersion: RANKING_CACHE_VERSION,
+        query,
+        queryKey: query.trim().toLowerCase(),
+        postIdentity,
+        inputHash: createRankingInputHash(post),
+        relevanceScore: Math.max(
+          0,
+          Math.min(100, relevanceScore),
+        ),
+        relevanceReason:
+          typeof post.relevanceReason === "string"
+            ? post.relevanceReason
+            : "",
+        matchesOriginalIntent:
+          post.matchesOriginalIntent === true,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+
+  await bulkWriter.close();
+}
+
+function sortRankedRedditPosts(posts) {
+  return [...posts].sort((first, second) => {
+    const relevanceDifference =
+      Number(second.relevanceScore || 0) -
+      Number(first.relevanceScore || 0);
+
+    if (relevanceDifference !== 0) {
+      return relevanceDifference;
+    }
+
+    const queryDifference =
+      (second.matchedQueries?.length || 0) -
+      (first.matchedQueries?.length || 0);
+
+    if (queryDifference !== 0) {
+      return queryDifference;
+    }
+
+    return (second.score || 0) - (first.score || 0);
+  });
 }
 
 function getRetryDelayMs(response, attempt) {
@@ -1850,56 +2113,37 @@ text: [
       }
     });
 
-  return candidates
-    .map(({ candidateId, post }) => {
-      const ranking =
-        scoreMap.get(candidateId) ||
-        createDeterministicFallbackRanking(
-          userQuery,
-          post,
-        );
+  // Return every scored candidate, including negative matches. The caller
+  // caches both positive and negative relevance decisions so a refresh never
+  // pays OpenAI again for unchanged Reddit content.
+  return candidates.map(({ candidateId, post }) => {
+    const openAiRanking = scoreMap.get(candidateId);
+    const ranking =
+      openAiRanking ||
+      createDeterministicFallbackRanking(
+        userQuery,
+        post,
+      );
 
-      const guardedRanking =
-        applyDeterministicRankingGuardrails(
-          userQuery,
-          post,
-          ranking,
-        );
+    const guardedRanking =
+      applyDeterministicRankingGuardrails(
+        userQuery,
+        post,
+        ranking,
+      );
 
-      return {
-        ...post,
-        relevanceScore: guardedRanking.score,
-        relevanceReason: guardedRanking.reason,
-        matchesOriginalIntent:
-          guardedRanking.matchesIntent &&
-          guardedRanking.score >= 60,
-      };
-    })
-    .filter(
-      (post) =>
-        post &&
-        post.matchesOriginalIntent === true &&
-        post.relevanceScore >= 60,
-    )
-    .sort((first, second) => {
-      const relevanceDifference =
-        second.relevanceScore -
-        first.relevanceScore;
-
-      if (relevanceDifference !== 0) {
-        return relevanceDifference;
-      }
-
-      const queryDifference =
-        (second.matchedQueries?.length || 0) -
-        (first.matchedQueries?.length || 0);
-
-      if (queryDifference !== 0) {
-        return queryDifference;
-      }
-
-      return (second.score || 0) - (first.score || 0);
-    });
+    return {
+      ...post,
+      relevanceScore: guardedRanking.score,
+      relevanceReason: guardedRanking.reason,
+      matchesOriginalIntent:
+        guardedRanking.matchesIntent &&
+        guardedRanking.score >= 60,
+      __rankingSource: openAiRanking
+        ? "openai"
+        : "deterministic_fallback",
+    };
+  });
 }
 
 
@@ -1996,6 +2240,7 @@ async function saveSearchResults({
   searchId,
   searchData,
   posts,
+  resultRunId,
 }) {
   const searchRef = getWorkspaceRef(
     organisationId,
@@ -2025,6 +2270,8 @@ async function saveSearchResults({
     {
       ...searchData,
       resultCount: posts.length,
+      resultRunId,
+      resultCacheVersion: SEARCH_RESULT_CACHE_VERSION,
       status: "completed",
       searchedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
@@ -2034,7 +2281,7 @@ async function saveSearchResults({
     },
   );
 
-  for (const post of posts) {
+  posts.forEach((post, resultIndex) => {
     const postDocumentId = createDocumentId(
       post.zernioPostId,
     );
@@ -2043,22 +2290,115 @@ async function saveSearchResults({
       .collection("posts")
       .doc(postDocumentId);
 
+    const {
+      __rankingSource,
+      ...storedPost
+    } = post;
+
     bulkWriter.set(
       postRef,
       {
-        ...post,
+        ...storedPost,
         searchId,
         matchedQuery: searchData.query,
+        resultRunId,
+        resultIndex,
         fetchedAt: FieldValue.serverTimestamp(),
       },
       {
         merge: true,
       },
     );
-  }
+  });
 
   await bulkWriter.close();
 }
+
+async function loadFreshDiscoverSearchResult({
+  searchRef,
+  searchId,
+  snapshot,
+}) {
+  if (!snapshot?.exists) {
+    return null;
+  }
+
+  const data = snapshot.data() || {};
+  const searchedAtMs =
+    toStoredMillis(data.searchedAt) ||
+    toStoredMillis(data.updatedAt);
+  const resultRunId = cleanString(data.resultRunId);
+
+  if (
+    data.status !== "completed" ||
+    data.resultCacheVersion !== SEARCH_RESULT_CACHE_VERSION ||
+    !resultRunId ||
+    !searchedAtMs ||
+    Date.now() - searchedAtMs >
+      DISCOVER_SEARCH_RESULT_CACHE_TTL_MS
+  ) {
+    return null;
+  }
+
+  const postsSnapshot = await searchRef
+    .collection("posts")
+    .get();
+
+  const posts = postsSnapshot.docs
+    .map((document) => document.data() || {})
+    .filter((post) => post.resultRunId === resultRunId)
+    .sort(
+      (first, second) =>
+        Number(first.resultIndex || 0) -
+        Number(second.resultIndex || 0),
+    )
+    .map((post) => {
+      const {
+        searchId: storedSearchId,
+        matchedQuery,
+        resultRunId: storedResultRunId,
+        resultIndex,
+        fetchedAt,
+        ...cleanPost
+      } = post;
+
+      return cleanPost;
+    });
+
+  const expectedResultCount = Number(data.resultCount);
+
+  if (
+    Number.isFinite(expectedResultCount) &&
+    expectedResultCount !== posts.length
+  ) {
+    // Never serve a partially written cache run.
+    return null;
+  }
+
+  return {
+    success: true,
+    cacheHit: true,
+    searchId,
+    query: cleanString(data.query),
+    generatedQueries: Array.isArray(data.generatedQueries)
+      ? data.generatedQueries.filter((value) => typeof value === "string")
+      : [],
+    subreddit: data.subreddit || null,
+    requestedSort: cleanString(data.requestedSort) || "new",
+    sort: cleanString(data.sort) || "relevance",
+    resultView: cleanString(data.resultView) || "posts",
+    searchMode: cleanString(data.searchMode) || "discover",
+    lookbackDays: Number(data.lookbackDays) || DEFAULT_POST_LOOKBACK_DAYS,
+    cutoffCreatedUtc: Number(data.cutoffCreatedUtc) || null,
+    resultCount: posts.length,
+    posts,
+    pagination: {
+      after: data.nextAfter || null,
+      before: data.before || null,
+    },
+  };
+}
+
 
 const searchRedditPostsFromZernio = onCall(
   {
@@ -2217,6 +2557,49 @@ const searchRedditPostsFromZernio = onCall(
       .collection("redditSearches")
       .doc(searchId);
 
+    const existingSearchSnapshot = await searchRef.get();
+    const existingSearchData = existingSearchSnapshot.exists
+      ? existingSearchSnapshot.data() || {}
+      : {};
+    const forceRefresh =
+      data.forceRefresh === true ||
+      data.force === true;
+
+    if (searchMode === "discover" && !forceRefresh) {
+      const cachedResponse =
+        await loadFreshDiscoverSearchResult({
+          searchRef,
+          searchId,
+          snapshot: existingSearchSnapshot,
+        });
+
+      if (cachedResponse) {
+        logger.info(
+          "Serving cached Reddit Discover search",
+          {
+            uid,
+            organisationId,
+            workspaceId,
+            searchId,
+            query,
+            resultCount: cachedResponse.resultCount,
+          },
+        );
+
+        return cachedResponse;
+      }
+    }
+
+    const reusableGeneratedQueries =
+      existingSearchData.queryExpansionCacheVersion ===
+        QUERY_EXPANSION_CACHE_VERSION &&
+      Array.isArray(existingSearchData.generatedQueries)
+        ? existingSearchData.generatedQueries
+            .filter((value) => typeof value === "string")
+            .map((value) => value.trim())
+            .filter(Boolean)
+        : [];
+
     await searchRef.set(
       {
         provider: "zernio",
@@ -2226,7 +2609,7 @@ const searchRedditPostsFromZernio = onCall(
         requestedByUid: uid,
         accountId,
         query,
-        generatedQueries: [],
+        generatedQueries: reusableGeneratedQueries,
         subreddit: subreddit || null,
         restrictSubreddit,
         requestedSort,
@@ -2250,39 +2633,66 @@ const searchRedditPostsFromZernio = onCall(
 
     try {
       let generatedQueries;
+      let queryExpansionSource = "deterministic";
 
-      try {
-        generatedQueries = await createRedditSearchQueries(
-          query,
-          openAiApiKey,
-          resultView,
-        );
-
-        generatedQueries = mergeSearchQueries(
-          generatedQueries,
-          buildDeterministicSearchQueries(query),
-        );
-      } catch (error) {
-        // Do not take Discover down just because query expansion is unavailable.
-        // The user's original request is still a valid Reddit search query.
-        logger.warn(
-          "OpenAI Reddit query expansion failed; using original query",
-          {
-            uid,
-            organisationId,
-            workspaceId,
-            searchId,
+      if (searchMode === "refresh") {
+        // Background tracked-search refreshes must never spend OpenAI merely to
+        // rewrite a query. Retrieval uses deterministic query variants and the
+        // ranking cache below only sends genuinely new/changed posts to GPT.
+        generatedQueries =
+          buildDeterministicSearchQueries(query);
+      } else if (reusableGeneratedQueries.length > 0) {
+        generatedQueries = reusableGeneratedQueries;
+        queryExpansionSource = "cache";
+      } else {
+        try {
+          generatedQueries = await createRedditSearchQueries(
             query,
-            error: getErrorMessage(error),
-          },
-        );
+            openAiApiKey,
+            resultView,
+          );
 
-        generatedQueries = buildDeterministicSearchQueries(query);
+          generatedQueries = mergeSearchQueries(
+            generatedQueries,
+            buildDeterministicSearchQueries(query),
+          );
+          queryExpansionSource = "openai";
+        } catch (error) {
+          // Do not take Discover down just because query expansion is unavailable.
+          logger.warn(
+            "OpenAI Reddit query expansion failed; using deterministic queries",
+            {
+              uid,
+              organisationId,
+              workspaceId,
+              searchId,
+              query,
+              error: getErrorMessage(error),
+            },
+          );
 
-        if (generatedQueries.length === 0) {
-          generatedQueries = [query];
+          generatedQueries =
+            buildDeterministicSearchQueries(query);
         }
       }
+
+      if (generatedQueries.length === 0) {
+        generatedQueries = [query];
+      }
+
+      // Persist expansion immediately. If Reddit retrieval or a later write
+      // fails, retrying the same manual search will not pay OpenAI again just
+      // to recreate identical search phrases.
+      await searchRef.set(
+        {
+          generatedQueries,
+          queryExpansionCacheVersion:
+            QUERY_EXPANSION_CACHE_VERSION,
+          queryExpansionSource,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
 
       const settledResponses = await Promise.allSettled(
         generatedQueries.map((generatedQuery) =>
@@ -2416,44 +2826,100 @@ const searchRedditPostsFromZernio = onCall(
         })
         .slice(0, MAX_RANKING_CANDIDATES);
 
-      let rankedPosts;
+      const {
+        cachedPosts: cachedRankedPosts,
+        uncachedPosts: postsNeedingRanking,
+      } = await loadCachedRedditRankings({
+        organisationId,
+        workspaceId,
+        query,
+        posts: candidatePosts,
+      });
 
-      try {
-        rankedPosts = (
-          await rankRedditPostsByIntent(
-            query,
-            candidatePosts,
-            openAiApiKey,
-          )
-        ).slice(0, limit);
-      } catch (error) {
-        // Search results are still useful when AI ranking is temporarily down.
-        // Keep Discover usable instead of returning an HTTP 500.
-        logger.warn(
-          "OpenAI Reddit ranking failed; using deterministic fallback ranking",
-          {
-            uid,
+      let newlyRankedPosts = [];
+      let rankingFallbackUsed = false;
+
+      if (postsNeedingRanking.length > 0) {
+        try {
+          newlyRankedPosts =
+            await rankRedditPostsByIntent(
+              query,
+              postsNeedingRanking,
+              openAiApiKey,
+            );
+
+          rankingFallbackUsed = newlyRankedPosts.some(
+            (post) =>
+              post.__rankingSource !== "openai",
+          );
+
+          // Cache both positive and negative model decisions. Unchanged posts
+          // will not be sent back to OpenAI on later searches or refreshes.
+          // Per-batch deterministic fallbacks are deliberately not persisted.
+          await saveRedditRankingCache({
             organisationId,
             workspaceId,
-            searchId,
             query,
-            error: getErrorMessage(error),
-          },
-        );
+            posts: newlyRankedPosts,
+          });
+        } catch (error) {
+          rankingFallbackUsed = true;
 
-        rankedPosts = candidatePosts
-          .filter((post) =>
-            !requestRequiresHelpSeeking(query) ||
-            postShowsHelpSeekingEvidence(post),
-          )
-          .map((post) => ({
-            ...post,
-            relevanceScore: 60,
-            relevanceReason: "Matched the requested Reddit search.",
-            matchesOriginalIntent: true,
-          }))
-          .slice(0, limit);
+          // Search results are still useful when AI ranking is temporarily down.
+          // Do not cache fallback scores, so a later explicit search can retry AI.
+          logger.warn(
+            "OpenAI Reddit ranking failed; using deterministic fallback ranking",
+            {
+              uid,
+              organisationId,
+              workspaceId,
+              searchId,
+              query,
+              uncachedCandidateCount:
+                postsNeedingRanking.length,
+              error: getErrorMessage(error),
+            },
+          );
+
+          newlyRankedPosts = postsNeedingRanking
+            .map((post) => {
+              const fallback =
+                createDeterministicFallbackRanking(
+                  query,
+                  post,
+                );
+              const guarded =
+                applyDeterministicRankingGuardrails(
+                  query,
+                  post,
+                  fallback,
+                );
+
+              return {
+                ...post,
+                relevanceScore: guarded.score,
+                relevanceReason: guarded.reason,
+                matchesOriginalIntent:
+                  guarded.matchesIntent &&
+                  guarded.score >= 60,
+                __rankingSource:
+                  "deterministic_fallback",
+              };
+            });
+        }
       }
+
+      const rankedPosts = sortRankedRedditPosts([
+        ...cachedRankedPosts,
+        ...newlyRankedPosts,
+      ])
+        .filter(
+          (post) =>
+            post &&
+            post.matchesOriginalIntent === true &&
+            Number(post.relevanceScore) >= 60,
+        )
+        .slice(0, limit);
 
       const posts = rankedPosts
         .filter((post) =>
@@ -2478,6 +2944,11 @@ const searchRedditPostsFromZernio = onCall(
 
       const nextAfter = null;
       const before = null;
+      const resultRunId = createDocumentId(
+        searchId,
+        Date.now(),
+        Math.random(),
+      );
 
       await saveSearchResults({
         organisationId,
@@ -2492,6 +2963,14 @@ const searchRedditPostsFromZernio = onCall(
           accountId,
           query,
           generatedQueries,
+          queryExpansionCacheVersion:
+            QUERY_EXPANSION_CACHE_VERSION,
+          queryExpansionSource,
+          rankingCacheVersion: RANKING_CACHE_VERSION,
+          cachedRankingCount: cachedRankedPosts.length,
+          openAiRankingCandidateCount:
+            postsNeedingRanking.length,
+          rankingFallbackUsed,
           subreddit: subreddit || null,
           restrictSubreddit,
           requestedSort,
@@ -2508,6 +2987,7 @@ const searchRedditPostsFromZernio = onCall(
           before,
         },
         posts,
+        resultRunId,
       });
 
       logger.info(
@@ -2530,6 +3010,11 @@ const searchRedditPostsFromZernio = onCall(
           lookbackDays,
           cutoffCreatedUtc,
           recentCandidateCount: candidatePosts.length,
+          cachedRankingCount: cachedRankedPosts.length,
+          openAiRankingCandidateCount:
+            postsNeedingRanking.length,
+          queryExpansionSource,
+          rankingFallbackUsed,
           resultCount: posts.length,
           nextAfter,
         },
@@ -2537,9 +3022,14 @@ const searchRedditPostsFromZernio = onCall(
 
       return {
         success: true,
+        cacheHit: false,
         searchId,
         query,
         generatedQueries,
+        queryExpansionSource,
+        cachedRankingCount: cachedRankedPosts.length,
+        openAiRankingCandidateCount:
+          postsNeedingRanking.length,
         subreddit: subreddit || null,
         requestedSort,
         sort: retrievalSort,

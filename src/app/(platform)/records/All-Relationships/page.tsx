@@ -172,25 +172,37 @@ type PersonDetailFocus = "notes" | "tasks" | "comments";
 
 type AnalyzeAllRedditProfileItem = {
   username: string;
-  status?: "analyzed" | "no_public_evidence" | "failed" | string;
+  status?:
+    | "analyzed"
+    | "no_public_evidence"
+    | "failed"
+    | "credit_blocked"
+    | string;
   whoTheyAre?: string;
   personType?: string;
   tags?: unknown;
   industryTags?: unknown;
   confidence?: number;
   cached?: boolean;
+  creditReason?: string;
   error?: string;
 };
 
 type AnalyzeAllRedditPeopleProfilesResponse = {
   success: boolean;
-  totalPeopleFound: number;
-  processedCount: number;
-  analyzedCount: number;
-  noPublicEvidenceCount: number;
-  failedCount: number;
-  truncated: boolean;
-  profiles: AnalyzeAllRedditProfileItem[];
+  skipped?: boolean;
+  reason?: string;
+  mode?: "single_person" | "all_people" | string;
+  requestedUsername?: string | null;
+  totalPeopleFound?: number;
+  processedCount?: number;
+  analyzedCount?: number;
+  noPublicEvidenceCount?: number;
+  creditBlockedCount?: number;
+  creditBlockedReason?: string | null;
+  failedCount?: number;
+  truncated?: boolean;
+  profiles?: AnalyzeAllRedditProfileItem[];
 };
 
 const ANALYZE_ALL_REDDIT_PROFILES_FUNCTION =
@@ -2766,6 +2778,10 @@ export default function PeoplePage() {
     useState<Set<string>>(new Set());
   const [profileAnalysisFailedUsernames, setProfileAnalysisFailedUsernames] =
     useState<Set<string>>(new Set());
+  const [
+    profileAnalysisCreditBlockedUsernames,
+    setProfileAnalysisCreditBlockedUsernames,
+  ] = useState<Set<string>>(new Set());
   const [hydrated, setHydrated] = useState(false);
   const [relativeTimeNow, setRelativeTimeNow] = useState(() => Date.now());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -2857,6 +2873,9 @@ export default function PeoplePage() {
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAnalyzingProfilesRef = useRef(false);
+  const autoProfileEnrichmentAttemptedRef = useRef<Set<string>>(new Set());
+  const autoProfileEnrichmentWorkspaceKeyRef = useRef("");
+  const autoProfileEnrichmentCreditBlockedRef = useRef(false);
 
   // While the bulk profile analyzer is running, Firestore profile snapshots
   // are buffered instead of repainting the full 51-row table for every single
@@ -3162,12 +3181,49 @@ export default function PeoplePage() {
 
         if (!storedAnalysis) return person;
 
+        const currentRole = resolveWhoTheyAreDisplay(person.whoTheyAre);
+        const storedRole = resolveWhoTheyAreDisplay(storedAnalysis.role);
+
+        const currentHasRealEnrichment =
+          currentRole !== "Not enriched" &&
+          currentRole !== "Profile unavailable" &&
+          currentRole !== "—";
+
+        const storedHasRealEnrichment =
+          storedRole !== "Not enriched" &&
+          storedRole !== "Profile unavailable" &&
+          storedRole !== "—";
+
+        /*
+         * Firestore source priority:
+         *
+         * 1. Existing relationship/chat enrichment wins first. In particular,
+         *    redditChats/{id}.whoTheyAre, profileAnalysis and
+         *    aiRelationshipAnalysis are already persistent enrichment data.
+         * 2. redditProfiles may fill an empty relationship/chat row.
+         * 3. A failed/blocked/empty redditProfiles result must NEVER overwrite
+         *    valid saved enrichment from redditChats or relationships.
+         */
+        const whoTheyAre = currentHasRealEnrichment
+          ? person.whoTheyAre
+          : storedHasRealEnrichment
+            ? storedAnalysis.role || person.whoTheyAre
+            : currentRole === "Profile unavailable"
+              ? person.whoTheyAre
+              : storedAnalysis.role || person.whoTheyAre;
+
+        // Keep saved relationship/chat tags when they already exist. The profile
+        // collection is a fallback/enrichment source, not permission to erase
+        // persistent tags already stored on redditChats/relationships.
+        const tags =
+          person.tags.length > 0
+            ? person.tags
+            : [...storedAnalysis.tags];
+
         return {
           ...person,
-          whoTheyAre: storedAnalysis.role || person.whoTheyAre,
-          // The profile analyzer is the source of truth for this column.
-          // Empty removes old workflow labels that are not industry tags.
-          tags: [...storedAnalysis.tags],
+          whoTheyAre,
+          tags,
         };
       });
     };
@@ -3180,6 +3236,39 @@ export default function PeoplePage() {
       if (cancelled) return;
 
       const nextPeople = buildCompletePeople();
+
+      const persistedEnrichedUsernames = new Set(
+        nextPeople
+          .filter((person) => {
+            const role = resolveWhoTheyAreDisplay(person.whoTheyAre);
+            return (
+              role !== "Not enriched" &&
+              role !== "Profile unavailable" &&
+              role !== "—"
+            );
+          })
+          .map((person) =>
+            normalizeRedditUsername(person.redditUsername).toLowerCase(),
+          ),
+      );
+
+      if (persistedEnrichedUsernames.size > 0) {
+        setProfileAnalysisCreditBlockedUsernames((current) => {
+          const next = new Set(current);
+          for (const username of persistedEnrichedUsernames) {
+            next.delete(username);
+          }
+          return next;
+        });
+
+        setProfileAnalysisFailedUsernames((current) => {
+          const next = new Set(current);
+          for (const username of persistedEnrichedUsernames) {
+            next.delete(username);
+          }
+          return next;
+        });
+      }
 
       // REALTIME: every Firestore snapshot becomes visible immediately.
       // Do not suppress profile/relationship updates while AI analysis is running.
@@ -3423,6 +3512,7 @@ export default function PeoplePage() {
       (snapshot) => {
         profilesReady = true;
         const nextAnalysis = new Map<string, StoredProfileAnalysis>();
+        const persistedProfileUsernames = new Set<string>();
 
         for (const profileSnapshot of snapshot.docs) {
           const data = profileSnapshot.data();
@@ -3464,6 +3554,17 @@ export default function PeoplePage() {
             tags,
           });
 
+          // Any stored profile document is persistent Firestore state.
+          // Temporary client-side credit/failure states must never override it.
+          if (
+            resolvedRole ||
+            tags.length > 0 ||
+            status === "analyzed" ||
+            status === "no_public_evidence"
+          ) {
+            persistedProfileUsernames.add(username);
+          }
+
           if (resolvedRole) {
             analyzedRolesRef.current.set(
               username,
@@ -3475,6 +3576,25 @@ export default function PeoplePage() {
         }
 
         profileAnalysisByUsername = nextAnalysis;
+
+        if (persistedProfileUsernames.size > 0) {
+          setProfileAnalysisCreditBlockedUsernames((current) => {
+            const next = new Set(current);
+            for (const username of persistedProfileUsernames) {
+              next.delete(username);
+            }
+            return next;
+          });
+
+          setProfileAnalysisFailedUsernames((current) => {
+            const next = new Set(current);
+            for (const username of persistedProfileUsernames) {
+              next.delete(username);
+            }
+            return next;
+          });
+        }
+
         publishCompletedSnapshot();
       },
       (error) => {
@@ -4501,10 +4621,21 @@ function openPersonDetails(
         );
       }
 
+      if (
+        result.data.skipped === true &&
+        result.data.reason === "already_running"
+      ) {
+        console.info(
+          "Reddit profile enrichment is already running for this workspace.",
+        );
+        return;
+      }
+
       const profiles = Array.isArray(result.data.profiles)
         ? result.data.profiles
         : [];
       const failedUsernames = new Set<string>();
+      const creditBlockedUsernames = new Set<string>();
 
       for (const profile of profiles) {
         const username = normalizeRedditUsername(
@@ -4527,6 +4658,11 @@ function openPersonDetails(
               : profile.status === "failed"
                 ? "Not enriched"
                 : "";
+
+        if (profile.status === "credit_blocked") {
+          creditBlockedUsernames.add(username);
+          continue;
+        }
 
         if (profile.status === "failed") {
           failedUsernames.add(username);
@@ -4555,6 +4691,17 @@ function openPersonDetails(
       }
 
       setProfileAnalysisFailedUsernames(failedUsernames);
+      setProfileAnalysisCreditBlockedUsernames(creditBlockedUsernames);
+
+      if (
+        Number(result.data.creditBlockedCount || 0) > 0 ||
+        creditBlockedUsernames.size > 0
+      ) {
+        console.warn(
+          "Reddit profile enrichment was blocked by AI credit availability.",
+          result.data.creditBlockedReason || "ai_credits_unavailable",
+        );
+      }
     } catch (error) {
       console.error(
         "All Reddit profiles could not be analyzed",
@@ -4639,11 +4786,16 @@ function openPersonDetails(
   async function analyzeProfile(
     requestedUsername: string,
     force = false,
+    automatic = false,
   ) {
     const username = normalizeRedditUsername(requestedUsername).trim();
     if (!auth.currentUser || !workspaceContext || !username) return;
 
     const usernameKey = username.toLowerCase();
+
+    if (!automatic) {
+      autoProfileEnrichmentCreditBlockedRef.current = false;
+    }
 
     if (isAnalyzingProfilesRef.current) {
       pendingProfileUsernamesRef.current.add(usernameKey);
@@ -4658,6 +4810,12 @@ function openPersonDetails(
       return next;
     });
     setProfileAnalysisFailedUsernames((current) => {
+      if (!current.has(usernameKey)) return current;
+      const next = new Set(current);
+      next.delete(usernameKey);
+      return next;
+    });
+    setProfileAnalysisCreditBlockedUsernames((current) => {
       if (!current.has(usernameKey)) return current;
       const next = new Set(current);
       next.delete(usernameKey);
@@ -4693,10 +4851,21 @@ function openPersonDetails(
         throw new Error("Profile analysis did not return a successful result.");
       }
 
+      if (
+        result.data.skipped === true &&
+        result.data.reason === "already_running"
+      ) {
+        console.info(
+          `Reddit profile enrichment is already running; u/${username} was not started twice.`,
+        );
+        return;
+      }
+
       const profiles = Array.isArray(result.data.profiles)
         ? result.data.profiles
         : [];
       let explicitFailure = profiles.length === 0;
+      let creditBlocked = false;
 
       for (const profile of profiles) {
         const analyzedUsername = normalizeRedditUsername(
@@ -4718,6 +4887,12 @@ function openPersonDetails(
                 ? "Not enriched"
                 : "";
 
+        if (profile.status === "credit_blocked") {
+          creditBlocked = true;
+          explicitFailure = false;
+          continue;
+        }
+
         if (profile.status === "failed") {
           explicitFailure = true;
         }
@@ -4737,13 +4912,42 @@ function openPersonDetails(
         analyzedTagsRef.current.set(analyzedUsername, tags);
       }
 
+      if (Number(result.data.creditBlockedCount || 0) > 0) {
+        creditBlocked = true;
+        explicitFailure = false;
+      }
+
+      setProfileAnalysisCreditBlockedUsernames((current) => {
+        const next = new Set(current);
+        if (creditBlocked) next.add(usernameKey);
+        else next.delete(usernameKey);
+        return next;
+      });
+
       setProfileAnalysisFailedUsernames((current) => {
         const next = new Set(current);
         if (explicitFailure) next.add(usernameKey);
         else next.delete(usernameKey);
         return next;
       });
+
+      if (creditBlocked) {
+        if (automatic) {
+          autoProfileEnrichmentCreditBlockedRef.current = true;
+        }
+
+        console.warn(
+          `Reddit profile enrichment for u/${username} was blocked by AI credit availability.`,
+          result.data.creditBlockedReason || "ai_credits_unavailable",
+        );
+      }
     } catch (error) {
+      setProfileAnalysisCreditBlockedUsernames((current) => {
+        if (!current.has(usernameKey)) return current;
+        const next = new Set(current);
+        next.delete(usernameKey);
+        return next;
+      });
       setProfileAnalysisFailedUsernames((current) => {
         const next = new Set(current);
         next.add(usernameKey);
@@ -4831,6 +5035,98 @@ function openPersonDetails(
       setBulkProfileAnalysisRunning(false);
     }
   }
+
+  useEffect(() => {
+    if (
+      !authReady ||
+      !currentUserId ||
+      !workspaceContext ||
+      workspaceLoadError ||
+      relationshipsLoading ||
+      bulkProfileAnalysisRunning
+    ) {
+      return;
+    }
+
+    const workspaceKey =
+      `${workspaceContext.organisationId}/${workspaceContext.workspaceId}`;
+
+    if (autoProfileEnrichmentWorkspaceKeyRef.current !== workspaceKey) {
+      autoProfileEnrichmentWorkspaceKeyRef.current = workspaceKey;
+      autoProfileEnrichmentAttemptedRef.current.clear();
+      autoProfileEnrichmentCreditBlockedRef.current = false;
+    }
+
+    // If the backend told us this workspace cannot spend AI credits, do not
+    // hammer the callable for every unresolved row. A manual retry can resume
+    // the automatic fallback after billing/credits have been fixed.
+    if (
+      autoProfileEnrichmentCreditBlockedRef.current ||
+      isAnalyzingProfilesRef.current
+    ) {
+      return;
+    }
+
+    /*
+     * Firestore-first enrichment:
+     *
+     * The visible `people` rows have already been built from the persistent
+     * redditChats + relationships + redditProfiles snapshots at this point.
+     * Existing saved enrichment therefore wins and never calls OpenAI.
+     *
+     * Only the first row that is still genuinely missing enrichment is sent to
+     * the backend. When it finishes, React/Firestore updates this effect and the
+     * next unresolved row is processed. This keeps requests sequential and
+     * avoids duplicate credit usage.
+     */
+    const nextPerson = visiblePeopleRef.current.find((person) => {
+      const usernameKey = normalizeRedditUsername(
+        person.redditUsername,
+      ).toLowerCase();
+
+      if (
+        !usernameKey ||
+        autoProfileEnrichmentAttemptedRef.current.has(usernameKey)
+      ) {
+        return false;
+      }
+
+      const resolvedRole = resolveWhoTheyAreDisplay(person.whoTheyAre);
+
+      // "Profile unavailable" is itself a persisted enrichment result:
+      // the backend already checked and found no usable public evidence.
+      if (resolvedRole === "Profile unavailable") {
+        return false;
+      }
+
+      return (
+        resolvedRole === "Not enriched" ||
+        resolvedRole === "—" ||
+        isPlaceholderWhoTheyAre(person.whoTheyAre)
+      );
+    });
+
+    if (!nextPerson) return;
+
+    const usernameKey = normalizeRedditUsername(
+      nextPerson.redditUsername,
+    ).toLowerCase();
+
+    autoProfileEnrichmentAttemptedRef.current.add(usernameKey);
+    void analyzeProfile(nextPerson.redditUsername, false, true);
+  }, [
+    authReady,
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    workspaceLoadError,
+    relationshipsLoading,
+    bulkProfileAnalysisRunning,
+    people,
+    profileAnalysisRunningUsernames,
+    profileAnalysisCreditBlockedUsernames,
+    profileAnalysisFailedUsernames,
+  ]);
 
   function updatePerson(id: string, patch: Partial<Person>) {
     setPeople((current) => {
@@ -5799,11 +6095,17 @@ function openPersonDetails(
         profileAnalysisRunningUsernames.has(usernameKey);
       const rowAnalysisFailed =
         profileAnalysisFailedUsernames.has(usernameKey);
+      const rowAnalysisCreditBlocked =
+        profileAnalysisCreditBlockedUsernames.has(usernameKey);
       const resolvedWhoTheyAre =
         resolveWhoTheyAreDisplay(person.whoTheyAre);
       const notEnriched =
         resolvedWhoTheyAre === "Not enriched" ||
         isPlaceholderWhoTheyAre(person.whoTheyAre);
+      const hasSavedEnrichment =
+        !notEnriched &&
+        resolvedWhoTheyAre !== "Profile unavailable" &&
+        resolvedWhoTheyAre !== "—";
 
       const runProfileButton = (
         <button
@@ -5843,16 +6145,6 @@ function openPersonDetails(
               className="h-[10px] w-[92px] animate-pulse rounded-[4px] bg-[#ececef]"
               aria-label="Loading relationship profile"
             />
-          ) : rowAnalysisFailed ? (
-            <div className="flex min-w-0 items-center gap-[5px]">
-              <span
-                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
-                title="The most recent enrichment attempt failed. You can try again."
-              >
-                Analysis unavailable
-              </span>
-              {runProfileButton}
-            </div>
           ) : resolvedWhoTheyAre === "Profile unavailable" ? (
             <div className="flex min-w-0 items-center gap-[5px]">
               <span
@@ -5860,6 +6152,26 @@ function openPersonDetails(
                 title="Reddit profile is unavailable or no usable public profile evidence was found."
               >
                 Profile unavailable
+              </span>
+              {runProfileButton}
+            </div>
+          ) : notEnriched && rowAnalysisCreditBlocked ? (
+            <div className="flex min-w-0 items-center gap-[5px]">
+              <span
+                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
+                title="AI credits are unavailable for this workspace. Check the workspace credit allowance and try again."
+              >
+                Credits unavailable
+              </span>
+              {runProfileButton}
+            </div>
+          ) : notEnriched && rowAnalysisFailed ? (
+            <div className="flex min-w-0 items-center gap-[5px]">
+              <span
+                className="min-w-0 truncate text-[12.5px] text-[#9a9ca0]"
+                title="The most recent enrichment attempt failed. You can try again."
+              >
+                Analysis unavailable
               </span>
               {runProfileButton}
             </div>

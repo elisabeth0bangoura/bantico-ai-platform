@@ -33,6 +33,9 @@ const MAX_PARALLEL_SYNCS = 6;
 const MAX_ACTIVITIES_PER_ANALYSIS_RUN = 100;
 const ANALYSIS_BATCH_SIZE = 20;
 
+const AI_CREDIT_FEATURE = "watchlist_analysis";
+const AI_CREDITS_PER_WATCHLIST_ANALYSIS = 1;
+
 // Watchlists are a background-monitoring feature, not a near-realtime poller.
 // Keep the scheduled job hourly; users can still trigger an immediate refresh
 // from the frontend through refreshRelationshipWatchlistUser.
@@ -78,6 +81,334 @@ function toMillis(value) {
   }
 
   return 0;
+}
+
+
+class AiCreditsUnavailableError extends Error {
+  constructor(message, reason = "ai_credits_unavailable") {
+    super(message);
+    this.name = "AiCreditsUnavailableError";
+    this.reason = reason;
+  }
+}
+
+function normalizeNonNegativeNumber(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function createOpenAiUsageAccumulator() {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function addOpenAiUsage(first, second) {
+  const left =
+    first && typeof first === "object"
+      ? first
+      : createOpenAiUsageAccumulator();
+  const right =
+    second && typeof second === "object"
+      ? second
+      : createOpenAiUsageAccumulator();
+
+  return {
+    calls:
+      normalizeNonNegativeNumber(left.calls) +
+      normalizeNonNegativeNumber(right.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(left.inputTokens) +
+      normalizeNonNegativeNumber(right.inputTokens),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(left.cachedInputTokens) +
+      normalizeNonNegativeNumber(right.cachedInputTokens),
+    outputTokens:
+      normalizeNonNegativeNumber(left.outputTokens) +
+      normalizeNonNegativeNumber(right.outputTokens),
+    totalTokens:
+      normalizeNonNegativeNumber(left.totalTokens) +
+      normalizeNonNegativeNumber(right.totalTokens),
+  };
+}
+
+function getOpenAiUsage(payload) {
+  const usage =
+    payload &&
+    typeof payload === "object" &&
+    payload.usage &&
+    typeof payload.usage === "object"
+      ? payload.usage
+      : {};
+
+  const inputDetails =
+    usage.input_tokens_details &&
+    typeof usage.input_tokens_details === "object"
+      ? usage.input_tokens_details
+      : {};
+
+  return {
+    calls: 1,
+    inputTokens:
+      normalizeNonNegativeNumber(
+        usage.input_tokens ?? usage.prompt_tokens,
+      ),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(inputDetails.cached_tokens),
+    outputTokens:
+      normalizeNonNegativeNumber(
+        usage.output_tokens ?? usage.completion_tokens,
+      ),
+    totalTokens:
+      normalizeNonNegativeNumber(usage.total_tokens),
+  };
+}
+
+function buildNextOpenAiUsage({
+  current,
+  addition,
+  periodKey,
+  model,
+  description,
+}) {
+  const base =
+    current && typeof current === "object"
+      ? current
+      : {};
+  const delta =
+    addition && typeof addition === "object"
+      ? addition
+      : createOpenAiUsageAccumulator();
+
+  const next = {
+    calls:
+      normalizeNonNegativeNumber(base.calls) +
+      normalizeNonNegativeNumber(delta.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(base.inputTokens) +
+      normalizeNonNegativeNumber(delta.inputTokens),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(base.cachedInputTokens) +
+      normalizeNonNegativeNumber(delta.cachedInputTokens),
+    outputTokens:
+      normalizeNonNegativeNumber(base.outputTokens) +
+      normalizeNonNegativeNumber(delta.outputTokens),
+    totalTokens:
+      normalizeNonNegativeNumber(base.totalTokens) +
+      normalizeNonNegativeNumber(delta.totalTokens),
+    lastModel: readString(model) || null,
+    lastDescription: readString(description) || null,
+    updatedAt: Timestamp.now(),
+  };
+
+  if (periodKey !== undefined) {
+    next.periodKey = periodKey || "";
+  }
+
+  return next;
+}
+
+async function reserveAiCredits({
+  workspaceRef,
+  amount,
+  feature = AI_CREDIT_FEATURE,
+}) {
+  const normalizedAmount = Math.max(
+    0,
+    Math.floor(Number(amount) || 0),
+  );
+
+  if (!workspaceRef || normalizedAmount <= 0) {
+    throw new AiCreditsUnavailableError(
+      "AI credits require a Bantico Organisation workspace.",
+      "workspace_not_resolved",
+    );
+  }
+
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(workspaceRef);
+
+    if (!snapshot.exists) {
+      throw new AiCreditsUnavailableError(
+        "The Bantico workspace could not be found.",
+        "workspace_not_found",
+      );
+    }
+
+    const data = snapshot.data() || {};
+    const billing =
+      data.billing && typeof data.billing === "object"
+        ? data.billing
+        : {};
+
+    if (billing.accessAllowed === false) {
+      throw new AiCreditsUnavailableError(
+        "This workspace does not currently have billing access.",
+        "billing_access_blocked",
+      );
+    }
+
+    const limit = Number(billing.aiCreditsLimit);
+
+    if (!Number.isFinite(limit) || limit <= 0) {
+      throw new AiCreditsUnavailableError(
+        "AI credits are not configured for this workspace.",
+        "ai_credits_not_configured",
+      );
+    }
+
+    const used = normalizeNonNegativeNumber(
+      billing.aiCreditsUsed,
+    );
+    const reserved = normalizeNonNegativeNumber(
+      billing.aiCreditsReserved,
+    );
+    const available = Math.max(
+      0,
+      limit - used - reserved,
+    );
+
+    if (available < normalizedAmount) {
+      throw new AiCreditsUnavailableError(
+        `Not enough AI credits. ${available} available, ${normalizedAmount} required.`,
+        "insufficient_ai_credits",
+      );
+    }
+
+    transaction.update(workspaceRef, {
+      "billing.aiCreditsReserved":
+        reserved + normalizedAmount,
+      "billing.aiCreditsLastActivityAt":
+        Timestamp.now(),
+    });
+
+    return {
+      workspaceRef,
+      amount: normalizedAmount,
+      feature,
+      periodKey: readString(
+        billing.aiCreditsPeriodKey,
+      ),
+    };
+  });
+}
+
+async function finalizeAiCredits({
+  reservation,
+  chargedAmount,
+  usage,
+  model,
+  description,
+}) {
+  if (!reservation?.workspaceRef) return;
+
+  const reservedAmount =
+    normalizeNonNegativeNumber(reservation.amount);
+  const normalizedChargedAmount = Math.min(
+    reservedAmount,
+    Math.max(
+      0,
+      Math.floor(Number(chargedAmount) || 0),
+    ),
+  );
+  const usageAddition =
+    usage && typeof usage === "object"
+      ? usage
+      : createOpenAiUsageAccumulator();
+
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(
+      reservation.workspaceRef,
+    );
+
+    if (!snapshot.exists) return;
+
+    const data = snapshot.data() || {};
+    const billing =
+      data.billing && typeof data.billing === "object"
+        ? data.billing
+        : {};
+
+    const currentPeriodKey = readString(
+      billing.aiCreditsPeriodKey,
+    );
+    const samePeriod =
+      currentPeriodKey === readString(reservation.periodKey);
+
+    const update = {
+      "billing.aiCreditsLastActivityAt":
+        Timestamp.now(),
+    };
+
+    if (samePeriod) {
+      const currentReserved =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsReserved,
+        );
+      const currentUsed =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsUsed,
+        );
+      const featureUsage =
+        billing.aiCreditUsageByFeature &&
+        typeof billing.aiCreditUsageByFeature === "object"
+          ? { ...billing.aiCreditUsageByFeature }
+          : {};
+
+      update["billing.aiCreditsReserved"] = Math.max(
+        0,
+        currentReserved - reservedAmount,
+      );
+
+      if (normalizedChargedAmount > 0) {
+        update["billing.aiCreditsUsed"] =
+          currentUsed + normalizedChargedAmount;
+
+        featureUsage[reservation.feature] =
+          normalizeNonNegativeNumber(
+            featureUsage[reservation.feature],
+          ) + normalizedChargedAmount;
+
+        update["billing.aiCreditUsageByFeature"] =
+          featureUsage;
+      }
+
+      const periodUsage =
+        billing.openAiUsagePeriod &&
+        typeof billing.openAiUsagePeriod === "object" &&
+        readString(
+          billing.openAiUsagePeriod.periodKey,
+        ) === currentPeriodKey
+          ? billing.openAiUsagePeriod
+          : {};
+
+      update["billing.openAiUsagePeriod"] =
+        buildNextOpenAiUsage({
+          current: periodUsage,
+          addition: usageAddition,
+          periodKey: currentPeriodKey,
+          model,
+          description,
+        });
+    }
+
+    update["billing.openAiUsageLifetime"] =
+      buildNextOpenAiUsage({
+        current: billing.openAiUsageLifetime,
+        addition: usageAddition,
+        model,
+        description,
+      });
+
+    transaction.update(
+      reservation.workspaceRef,
+      update,
+    );
+  });
 }
 
 function normalizeCreatedUtc(value) {
@@ -1104,7 +1435,10 @@ async function analyzeActivitiesAgainstTrackedSearch({
   openAiApiKey,
 }) {
   if (!Array.isArray(activities) || activities.length === 0) {
-    return [];
+    return {
+      analyses: [],
+      openAiUsage: createOpenAiUsageAccumulator(),
+    };
   }
 
   if (!openAiApiKey) {
@@ -1241,19 +1575,27 @@ async function analyzeActivitiesAgainstTrackedSearch({
     body = null;
   }
 
+  const openAiUsage = getOpenAiUsage(body);
+
   if (!response.ok) {
     const message =
       readString(body?.error?.message) ||
       readString(body?.error) ||
       `OpenAI relevance analysis failed with HTTP ${response.status}.`;
 
-    throw new Error(message);
+    const error = new Error(message);
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   const outputText = extractOpenAiOutputText(body);
 
   if (!outputText) {
-    throw new Error("OpenAI did not return Watchlist relevance results.");
+    const error = new Error(
+      "OpenAI did not return Watchlist relevance results.",
+    );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   let parsed = null;
@@ -1261,7 +1603,11 @@ async function analyzeActivitiesAgainstTrackedSearch({
   try {
     parsed = JSON.parse(outputText);
   } catch {
-    throw new Error("OpenAI returned invalid Watchlist relevance JSON.");
+    const error = new Error(
+      "OpenAI returned invalid Watchlist relevance JSON.",
+    );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   const analyses = Array.isArray(parsed?.analyses)
@@ -1272,7 +1618,7 @@ async function analyzeActivitiesAgainstTrackedSearch({
     candidates.map((candidate) => candidate.activityId),
   );
 
-  return analyses
+  const normalizedAnalyses = analyses
     .filter(
       (analysis) =>
         analysis &&
@@ -1311,6 +1657,11 @@ async function analyzeActivitiesAgainstTrackedSearch({
             : "No action needed."),
       };
     });
+
+  return {
+    analyses: normalizedAnalyses,
+    openAiUsage,
+  };
 }
 
 async function analyzePendingWatchlistActivities({
@@ -1461,6 +1812,25 @@ async function analyzePendingWatchlistActivities({
 
   let analyzedActivities = 0;
   let relevantActivities = 0;
+  let openAiUsage = createOpenAiUsageAccumulator();
+  let creditReservation = null;
+
+  try {
+    const workspaceRef =
+      getOrganisationWorkspaceRef(watchlistContext);
+
+    if (!workspaceRef) {
+      throw new AiCreditsUnavailableError(
+        "Watchlist AI analysis requires a Bantico Organisation workspace with AI credits.",
+        "workspace_not_resolved",
+      );
+    }
+
+    creditReservation = await reserveAiCredits({
+      workspaceRef,
+      amount: AI_CREDITS_PER_WATCHLIST_ANALYSIS,
+      feature: AI_CREDIT_FEATURE,
+    });
 
   for (
     let index = 0;
@@ -1473,11 +1843,20 @@ async function analyzePendingWatchlistActivities({
     );
 
     try {
-      const analyses = await analyzeActivitiesAgainstTrackedSearch({
-        trackedSearchContext,
-        activities: batchDocuments,
-        openAiApiKey,
-      });
+      const analysisResponse =
+        await analyzeActivitiesAgainstTrackedSearch({
+          trackedSearchContext,
+          activities: batchDocuments,
+          openAiApiKey,
+        });
+
+      openAiUsage = addOpenAiUsage(
+        openAiUsage,
+        analysisResponse.openAiUsage,
+      );
+
+      const analyses = analysisResponse.analyses;
+
       const analysesById = new Map(
         analyses.map((analysis) => [analysis.activityId, analysis]),
       );
@@ -1544,6 +1923,11 @@ async function analyzePendingWatchlistActivities({
 
       await writeBatch.commit();
     } catch (error) {
+      openAiUsage = addOpenAiUsage(
+        openAiUsage,
+        error?.openAiUsage,
+      );
+
       const message =
         error instanceof Error
           ? error.message
@@ -1664,6 +2048,16 @@ async function analyzePendingWatchlistActivities({
     { merge: true },
   );
 
+  await finalizeAiCredits({
+    reservation: creditReservation,
+    chargedAmount: AI_CREDITS_PER_WATCHLIST_ANALYSIS,
+    usage: openAiUsage,
+    model: OPENAI_RELEVANCE_MODEL,
+    description:
+      `watchlist_analysis:${watchlistRef.id}`,
+  });
+  creditReservation = null;
+
   return {
     status:
       failedAnalysisCount > 0
@@ -1678,6 +2072,37 @@ async function analyzePendingWatchlistActivities({
     trackedSearchName: trackedSearchContext.name,
     trackedSearchQuery: trackedSearchContext.query,
   };
+  } catch (error) {
+    if (creditReservation) {
+      try {
+        await finalizeAiCredits({
+          reservation: creditReservation,
+          chargedAmount: 0,
+          usage: openAiUsage,
+          model: OPENAI_RELEVANCE_MODEL,
+          description:
+            `watchlist_analysis_failed:${watchlistRef.id}`,
+        });
+      } catch (releaseError) {
+        logger.error(
+          "Could not release Watchlist AI credit reservation",
+          {
+            watchlistId: watchlistRef.id,
+            organisationId:
+              readString(watchlistContext.organisationId),
+            workspaceId:
+              readString(watchlistContext.workspaceId),
+            error:
+              releaseError instanceof Error
+                ? releaseError.message
+                : releaseError,
+          },
+        );
+      }
+    }
+
+    throw error;
+  }
 }
 
 async function removeActivitiesOutsideWatchWindow(
@@ -2205,26 +2630,65 @@ async function syncWatchlistDocument(
         ? error.message
         : "Unknown Watchlist relevance-analysis error.";
 
-    logger.error("Watchlist relevance analysis failed", {
-      userId,
-      organisationId: watchlistContext.organisationId,
-      workspaceId: watchlistContext.workspaceId,
-      watchlistId,
-      redditUsername,
-      error: message,
-    });
+    if (error instanceof AiCreditsUnavailableError) {
+      logger.warn(
+        "Watchlist AI analysis paused because credits are unavailable",
+        {
+          userId,
+          organisationId: watchlistContext.organisationId,
+          workspaceId: watchlistContext.workspaceId,
+          watchlistId,
+          redditUsername,
+          reason: error.reason,
+          error: message,
+        },
+      );
 
-    await watchlistRef.set(
-      {
-        lastAnalysisStatus: "error",
-        lastAnalysisError: message.slice(0, 1000),
-        lastAnalysisMessage:
-          "Reddit activity was captured, but relevance analysis failed.",
-        lastAnalysisAttemptedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
+      analysis = {
+        status: "credit_blocked",
+        analyzedActivities: 0,
+        relevantActivities: 0,
+        pendingActivities: 0,
+        trackedSearchName: "",
+        trackedSearchQuery: "",
+        creditBlockedReason: error.reason,
+      };
+
+      await watchlistRef.set(
+        {
+          lastAnalysisStatus: "credit_blocked",
+          lastAnalysisError: message.slice(0, 1000),
+          lastAnalysisMessage:
+            "Reddit activity was captured, but AI analysis is paused because AI credits are unavailable.",
+          lastAnalysisAttemptedAt:
+            FieldValue.serverTimestamp(),
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    } else {
+      logger.error("Watchlist relevance analysis failed", {
+        userId,
+        organisationId: watchlistContext.organisationId,
+        workspaceId: watchlistContext.workspaceId,
+        watchlistId,
+        redditUsername,
+        error: message,
+      });
+
+      await watchlistRef.set(
+        {
+          lastAnalysisStatus: "error",
+          lastAnalysisError: message.slice(0, 1000),
+          lastAnalysisMessage:
+            "Reddit activity was captured, but relevance analysis failed.",
+          lastAnalysisAttemptedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
   }
 
   // Recalculate after AI writes isRelevant/relevanceScore so the parent

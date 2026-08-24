@@ -65,6 +65,10 @@ const COMMENT_FETCH_CONCURRENCY = 4;
 const COMMENT_RESULT_LIMIT = 10;
 const MIN_COMMENT_LENGTH = 16;
 
+const AI_CREDIT_FEATURE =
+  "opportunity_analysis";
+const AI_CREDITS_PER_OPENAI_CALL = 1;
+
 function sleep(milliseconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, milliseconds);
@@ -77,6 +81,398 @@ function getErrorMessage(error) {
   }
 
   return String(error);
+}
+
+class AiCreditsUnavailableError extends Error {
+  constructor(message, reason) {
+    super(message);
+    this.name = "AiCreditsUnavailableError";
+    this.reason = reason || "ai_credits_unavailable";
+  }
+}
+
+function normalizeNonNegativeNumber(value) {
+  const number = Number(value);
+
+  return Number.isFinite(number) && number >= 0
+    ? number
+    : 0;
+}
+
+function getOpenAiUsage(responseBody) {
+  const usage =
+    responseBody &&
+    typeof responseBody === "object" &&
+    responseBody.usage &&
+    typeof responseBody.usage === "object"
+      ? responseBody.usage
+      : {};
+
+  const inputDetails =
+    usage.input_tokens_details &&
+    typeof usage.input_tokens_details === "object"
+      ? usage.input_tokens_details
+      : {};
+
+  return {
+    inputTokens:
+      normalizeNonNegativeNumber(
+        usage.input_tokens,
+      ),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(
+        inputDetails.cached_tokens,
+      ),
+    outputTokens:
+      normalizeNonNegativeNumber(
+        usage.output_tokens,
+      ),
+    totalTokens:
+      normalizeNonNegativeNumber(
+        usage.total_tokens,
+      ),
+  };
+}
+
+function addOpenAiUsage(target, usage) {
+  if (!target || !usage) {
+    return;
+  }
+
+  target.calls =
+    normalizeNonNegativeNumber(target.calls) + 1;
+  target.inputTokens =
+    normalizeNonNegativeNumber(target.inputTokens) +
+    normalizeNonNegativeNumber(usage.inputTokens);
+  target.cachedInputTokens =
+    normalizeNonNegativeNumber(
+      target.cachedInputTokens,
+    ) +
+    normalizeNonNegativeNumber(
+      usage.cachedInputTokens,
+    );
+  target.outputTokens =
+    normalizeNonNegativeNumber(target.outputTokens) +
+    normalizeNonNegativeNumber(usage.outputTokens);
+  target.totalTokens =
+    normalizeNonNegativeNumber(target.totalTokens) +
+    normalizeNonNegativeNumber(usage.totalTokens);
+}
+
+async function reserveAiCredits({
+  workspaceRef,
+  amount,
+  feature = AI_CREDIT_FEATURE,
+}) {
+  const normalizedAmount = Math.max(
+    0,
+    Math.floor(Number(amount) || 0),
+  );
+
+  if (!workspaceRef || normalizedAmount <= 0) {
+    return null;
+  }
+
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot = await transaction.get(
+        workspaceRef,
+      );
+
+      if (!snapshot.exists) {
+        throw new AiCreditsUnavailableError(
+          "The Bantico workspace could not be found.",
+          "workspace_not_found",
+        );
+      }
+
+      const data = snapshot.data() || {};
+      const billing =
+        data.billing &&
+        typeof data.billing === "object"
+          ? data.billing
+          : {};
+
+      if (billing.accessAllowed === false) {
+        throw new AiCreditsUnavailableError(
+          "This workspace does not currently have billing access.",
+          "billing_access_blocked",
+        );
+      }
+
+      const limit = Number(
+        billing.aiCreditsLimit,
+      );
+
+      if (!Number.isFinite(limit) || limit <= 0) {
+        throw new AiCreditsUnavailableError(
+          "AI credits are not configured for this workspace.",
+          "ai_credits_not_configured",
+        );
+      }
+
+      const used =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsUsed,
+        );
+      const reserved =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsReserved,
+        );
+      const available = Math.max(
+        0,
+        limit - used - reserved,
+      );
+
+      if (available < normalizedAmount) {
+        throw new AiCreditsUnavailableError(
+          `Not enough AI credits. ${available} available, ${normalizedAmount} required.`,
+          "insufficient_ai_credits",
+        );
+      }
+
+      transaction.update(
+        workspaceRef,
+        {
+          "billing.aiCreditsReserved":
+            reserved + normalizedAmount,
+          "billing.aiCreditsLastActivityAt":
+            Timestamp.now(),
+        },
+      );
+
+      return {
+        workspaceRef,
+        amount: normalizedAmount,
+        feature,
+        periodKey:
+          readString(
+            billing.aiCreditsPeriodKey,
+          ),
+      };
+    },
+  );
+}
+
+function createUsageAccumulator() {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function buildNextOpenAiUsage({
+  current,
+  addition,
+  periodKey,
+  model,
+  description,
+}) {
+  const base =
+    current && typeof current === "object"
+      ? current
+      : {};
+
+  const next = {
+    calls:
+      normalizeNonNegativeNumber(base.calls) +
+      normalizeNonNegativeNumber(addition.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(
+        base.inputTokens,
+      ) +
+      normalizeNonNegativeNumber(
+        addition.inputTokens,
+      ),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(
+        base.cachedInputTokens,
+      ) +
+      normalizeNonNegativeNumber(
+        addition.cachedInputTokens,
+      ),
+    outputTokens:
+      normalizeNonNegativeNumber(
+        base.outputTokens,
+      ) +
+      normalizeNonNegativeNumber(
+        addition.outputTokens,
+      ),
+    totalTokens:
+      normalizeNonNegativeNumber(
+        base.totalTokens,
+      ) +
+      normalizeNonNegativeNumber(
+        addition.totalTokens,
+      ),
+    lastModel: readString(model) || null,
+    lastDescription:
+      readString(description) || null,
+    updatedAt: Timestamp.now(),
+  };
+
+  if (periodKey !== undefined) {
+    next.periodKey = periodKey || "";
+  }
+
+  return next;
+}
+
+async function finalizeAiCredits({
+  reservation,
+  chargedAmount,
+  usage,
+  model,
+  description,
+}) {
+  if (!reservation?.workspaceRef) {
+    return;
+  }
+
+  const reservedAmount =
+    normalizeNonNegativeNumber(
+      reservation.amount,
+    );
+  const normalizedChargedAmount = Math.min(
+    reservedAmount,
+    Math.max(
+      0,
+      Math.floor(Number(chargedAmount) || 0),
+    ),
+  );
+  const usageAddition =
+    usage && typeof usage === "object"
+      ? usage
+      : createUsageAccumulator();
+
+  await db.runTransaction(
+    async (transaction) => {
+      const snapshot = await transaction.get(
+        reservation.workspaceRef,
+      );
+
+      if (!snapshot.exists) {
+        return;
+      }
+
+      const data = snapshot.data() || {};
+      const billing =
+        data.billing &&
+        typeof data.billing === "object"
+          ? data.billing
+          : {};
+
+      const currentPeriodKey =
+        readString(
+          billing.aiCreditsPeriodKey,
+        );
+      const samePeriod =
+        currentPeriodKey ===
+        readString(reservation.periodKey);
+
+      const update = {
+        "billing.aiCreditsLastActivityAt":
+          Timestamp.now(),
+      };
+
+      if (samePeriod) {
+        const currentReserved =
+          normalizeNonNegativeNumber(
+            billing.aiCreditsReserved,
+          );
+        const currentUsed =
+          normalizeNonNegativeNumber(
+            billing.aiCreditsUsed,
+          );
+        const featureUsage =
+          billing.aiCreditUsageByFeature &&
+          typeof billing.aiCreditUsageByFeature ===
+            "object"
+            ? {
+                ...billing.aiCreditUsageByFeature,
+              }
+            : {};
+
+        update[
+          "billing.aiCreditsReserved"
+        ] = Math.max(
+          0,
+          currentReserved - reservedAmount,
+        );
+
+        if (normalizedChargedAmount > 0) {
+          update[
+            "billing.aiCreditsUsed"
+          ] =
+            currentUsed + normalizedChargedAmount;
+
+          featureUsage[reservation.feature] =
+            normalizeNonNegativeNumber(
+              featureUsage[reservation.feature],
+            ) + normalizedChargedAmount;
+
+          update[
+            "billing.aiCreditUsageByFeature"
+          ] = featureUsage;
+        }
+
+        const periodUsage =
+          billing.openAiUsagePeriod &&
+          typeof billing.openAiUsagePeriod ===
+            "object" &&
+          readString(
+            billing.openAiUsagePeriod.periodKey,
+          ) === currentPeriodKey
+            ? billing.openAiUsagePeriod
+            : {};
+
+        update[
+          "billing.openAiUsagePeriod"
+        ] = buildNextOpenAiUsage({
+          current: periodUsage,
+          addition: usageAddition,
+          periodKey: currentPeriodKey,
+          model,
+          description,
+        });
+      }
+
+      update[
+        "billing.openAiUsageLifetime"
+      ] = buildNextOpenAiUsage({
+        current:
+          billing.openAiUsageLifetime,
+        addition: usageAddition,
+        model,
+        description,
+      });
+
+      transaction.update(
+        reservation.workspaceRef,
+        update,
+      );
+    },
+  );
+}
+
+function addUsageToCreditPool(
+  creditPool,
+  usage,
+  charged,
+) {
+  if (!creditPool) {
+    return;
+  }
+
+  addOpenAiUsage(creditPool.usage, usage);
+
+  if (charged) {
+    creditPool.chargedAmount +=
+      AI_CREDITS_PER_OPENAI_CALL;
+  }
 }
 
 function createDocumentId(...parts) {
@@ -369,12 +765,36 @@ async function openAiJsonRequest({
   apiKey,
   body,
   description,
+  creditContext,
 }) {
+  if (!creditContext?.workspaceRef) {
+    throw new Error(
+      `${description} is missing Bantico AI credit context.`,
+    );
+  }
+
+  const creditPool =
+    creditContext.creditPool || null;
+
+  const standaloneReservation = creditPool
+    ? null
+    : await reserveAiCredits({
+        workspaceRef:
+          creditContext.workspaceRef,
+        amount: AI_CREDITS_PER_OPENAI_CALL,
+        feature:
+          creditContext.feature ||
+          AI_CREDIT_FEATURE,
+      });
+
   const controller = new AbortController();
 
   const timeout = setTimeout(() => {
     controller.abort();
   }, REQUEST_TIMEOUT_MS);
+
+  let usage = getOpenAiUsage(null);
+  let completedSuccessfully = false;
 
   try {
     const response = await fetch(
@@ -402,6 +822,8 @@ async function openAiJsonRequest({
       responseBody = null;
     }
 
+    usage = getOpenAiUsage(responseBody);
+
     if (!response.ok) {
       throw new Error(
         `${description} returned HTTP ${response.status}: ${rawBody}`,
@@ -422,19 +844,101 @@ async function openAiJsonRequest({
       );
     }
 
-    return JSON.parse(outputText);
+    const parsed = JSON.parse(outputText);
+    completedSuccessfully = true;
+
+    if (creditPool) {
+      addUsageToCreditPool(
+        creditPool,
+        usage,
+        true,
+      );
+    } else {
+      await finalizeAiCredits({
+        reservation: standaloneReservation,
+        chargedAmount:
+          AI_CREDITS_PER_OPENAI_CALL,
+        usage: {
+          ...usage,
+          calls: 1,
+        },
+        model: body?.model,
+        description,
+      });
+    }
+
+    return parsed;
+  } catch (error) {
+    if (creditPool) {
+      addUsageToCreditPool(
+        creditPool,
+        usage,
+        false,
+      );
+    } else if (standaloneReservation) {
+      try {
+        await finalizeAiCredits({
+          reservation: standaloneReservation,
+          chargedAmount: 0,
+          usage: {
+            ...usage,
+            calls:
+              usage.inputTokens > 0 ||
+              usage.outputTokens > 0 ||
+              usage.totalTokens > 0
+                ? 1
+                : 0,
+          },
+          model: body?.model,
+          description,
+        });
+      } catch (finalizeError) {
+        logger.error(
+          "Could not release Bantico AI credit reservation",
+          {
+            description,
+            error:
+              getErrorMessage(finalizeError),
+          },
+        );
+      }
+    }
+
+    throw error;
   } finally {
     clearTimeout(timeout);
+
+    if (
+      completedSuccessfully &&
+      creditPool
+    ) {
+      logger.debug(
+        "Bantico AI call completed from reserved credit pool",
+        {
+          description,
+          model: body?.model || null,
+          credits:
+            AI_CREDITS_PER_OPENAI_CALL,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens:
+            usage.cachedInputTokens,
+          outputTokens: usage.outputTokens,
+          totalTokens: usage.totalTokens,
+        },
+      );
+    }
   }
 }
 
 async function createRedditSearchQueries(
   userQuery,
   openAiApiKey,
+  creditContext,
 ) {
   const parsed = await openAiJsonRequest({
     apiKey: openAiApiKey,
     description: "OpenAI Reddit query generation",
+    creditContext,
     body: {
       model: "gpt-5-mini",
       store: false,
@@ -508,6 +1012,7 @@ async function rankRedditPostsByIntent(
   userQuery,
   posts,
   openAiApiKey,
+  creditContext,
 ) {
   if (!Array.isArray(posts) || posts.length === 0) {
     return [];
@@ -532,11 +1037,12 @@ async function rankRedditPostsByIntent(
     );
   }
 
-  const rankedBatches = await Promise.all(
+  const batchResults = await Promise.allSettled(
     batches.map(async (batch) => {
       const parsed = await openAiJsonRequest({
         apiKey: openAiApiKey,
         description: "OpenAI Reddit relevance ranking",
+        creditContext,
         body: {
           model: "gpt-5-mini",
           store: false,
@@ -631,6 +1137,18 @@ async function rankRedditPostsByIntent(
     }),
   );
 
+  const failedBatch = batchResults.find(
+    (result) => result.status === "rejected",
+  );
+
+  if (failedBatch) {
+    throw failedBatch.reason;
+  }
+
+  const rankedBatches = batchResults.map(
+    (result) => result.value,
+  );
+
   const scoreMap = new Map();
 
   rankedBatches
@@ -707,6 +1225,7 @@ async function rankRedditCommentsByIntent(
   userQuery,
   comments,
   openAiApiKey,
+  creditContext,
 ) {
   if (!Array.isArray(comments) || comments.length === 0) {
     return [];
@@ -731,11 +1250,12 @@ async function rankRedditCommentsByIntent(
     );
   }
 
-  const rankedBatches = await Promise.all(
+  const batchResults = await Promise.allSettled(
     batches.map(async (batch) => {
       const parsed = await openAiJsonRequest({
         apiKey: openAiApiKey,
         description: "OpenAI Reddit comment relevance ranking",
+        creditContext,
         body: {
           model: "gpt-5-mini",
           store: false,
@@ -834,6 +1354,18 @@ async function rankRedditCommentsByIntent(
         ? parsed.results
         : [];
     }),
+  );
+
+  const failedBatch = batchResults.find(
+    (result) => result.status === "rejected",
+  );
+
+  if (failedBatch) {
+    throw failedBatch.reason;
+  }
+
+  const rankedBatches = batchResults.map(
+    (result) => result.value,
   );
 
   const scoreMap = new Map();
@@ -1513,6 +2045,8 @@ function getLookbackStartMs(data) {
 }
 
 async function getNewRankedPosts({
+  trackedSearchRef,
+  workspaceRef,
   trackedSearchData,
   apiKey,
   openAiApiKey,
@@ -1564,7 +2098,25 @@ async function getNewRankedPosts({
       : await createRedditSearchQueries(
           query,
           openAiApiKey,
+          {
+            workspaceRef,
+            feature: AI_CREDIT_FEATURE,
+          },
         );
+
+  if (
+    storedGeneratedQueries.length === 0 &&
+    trackedSearchRef
+  ) {
+    await trackedSearchRef.set(
+      {
+        generatedQueries,
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
 
   const responses = await Promise.all(
     generatedQueries.map((generatedQuery) =>
@@ -1695,14 +2247,8 @@ async function getNewRankedPosts({
     })
     .slice(0, MAX_CANDIDATES_FOR_RANKING);
 
-  const rankedPosts = await rankRedditPostsByIntent(
-    query,
-    candidates,
-    openAiApiKey,
-  );
-
-  // Comments are discovered and ranked separately, so they cannot
-  // replace or change the existing hourly post results.
+  // Comments are discovered before AI ranking so Bantico can reserve
+  // the exact maximum number of credits needed for this ranking run.
   const candidateComments =
     await collectRecentComments({
       apiKey,
@@ -1711,12 +2257,110 @@ async function getNewRankedPosts({
       cutoffCreatedUtc: lookbackStartSeconds,
     });
 
-  const rankedComments =
-    await rankRedditCommentsByIntent(
-      query,
-      candidateComments,
-      openAiApiKey,
+  const postCandidatesForRanking =
+    candidates.slice(
+      0,
+      MAX_CANDIDATES_FOR_RANKING,
     );
+  const commentCandidatesForRanking =
+    candidateComments.slice(
+      0,
+      MAX_CANDIDATES_FOR_RANKING,
+    );
+
+  const postRankingCalls = Math.ceil(
+    postCandidatesForRanking.length / 20,
+  );
+  const commentRankingCalls = Math.ceil(
+    commentCandidatesForRanking.length / 20,
+  );
+  const rankingCallCount =
+    postRankingCalls + commentRankingCalls;
+
+  let rankingReservation = null;
+  let creditPool = null;
+  let rankedPosts = [];
+  let rankedComments = [];
+
+  if (rankingCallCount > 0) {
+    rankingReservation = await reserveAiCredits({
+      workspaceRef,
+      amount:
+        rankingCallCount *
+        AI_CREDITS_PER_OPENAI_CALL,
+      feature: AI_CREDIT_FEATURE,
+    });
+
+    creditPool = {
+      chargedAmount: 0,
+      usage: createUsageAccumulator(),
+    };
+
+    try {
+      const rankingResults =
+        await Promise.allSettled([
+          rankRedditPostsByIntent(
+            query,
+            postCandidatesForRanking,
+            openAiApiKey,
+            {
+              workspaceRef,
+              feature: AI_CREDIT_FEATURE,
+              creditPool,
+            },
+          ),
+          rankRedditCommentsByIntent(
+            query,
+            commentCandidatesForRanking,
+            openAiApiKey,
+            {
+              workspaceRef,
+              feature: AI_CREDIT_FEATURE,
+              creditPool,
+            },
+          ),
+        ]);
+
+      const failedRanking =
+        rankingResults.find(
+          (result) =>
+            result.status === "rejected",
+        );
+
+      if (failedRanking) {
+        throw failedRanking.reason;
+      }
+
+      rankedPosts =
+        rankingResults[0].value;
+      rankedComments =
+        rankingResults[1].value;
+    } finally {
+      try {
+        await finalizeAiCredits({
+          reservation: rankingReservation,
+          chargedAmount:
+            creditPool.chargedAmount,
+          usage: creditPool.usage,
+          model: "gpt-5-mini",
+          description:
+            "Hourly tracked Reddit opportunity ranking",
+        });
+      } catch (finalizeError) {
+        logger.error(
+          "Could not finalize tracked-search AI credits",
+          {
+            trackedSearchId:
+              trackedSearchRef?.id || null,
+            error:
+              getErrorMessage(finalizeError),
+          },
+        );
+
+        throw finalizeError;
+      }
+    }
+  }
 
   return {
     accountId,
@@ -2027,6 +2671,31 @@ async function markTrackedSearchFailed(
   );
 }
 
+async function markTrackedSearchCreditBlocked(
+  trackedSearchRef,
+  error,
+) {
+  await trackedSearchRef.set(
+    {
+      runStatus: "idle",
+      runLeaseExpiresAt:
+        FieldValue.delete(),
+      lastRunAt:
+        FieldValue.serverTimestamp(),
+      lastCreditBlockedAt:
+        FieldValue.serverTimestamp(),
+      lastCreditBlockedReason:
+        error?.reason ||
+        "ai_credits_unavailable",
+      lastRunError:
+        getErrorMessage(error).slice(0, 2000),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
 async function runTrackedSearch({
   trackedSearchSnapshot,
   zernioApiKey,
@@ -2102,6 +2771,9 @@ async function runTrackedSearch({
       );
 
     const searchRun = await getNewRankedPosts({
+      trackedSearchRef:
+        freshSnapshot.ref,
+      workspaceRef,
       trackedSearchData,
       apiKey: zernioApiKey,
       openAiApiKey,
@@ -2136,6 +2808,8 @@ async function runTrackedSearch({
           saveResult.commentMatchedCount,
         newResultCount:
           saveResult.newResultCount,
+        aiCreditFeature:
+          AI_CREDIT_FEATURE,
       },
     );
 
@@ -2144,6 +2818,30 @@ async function runTrackedSearch({
       ...saveResult,
     };
   } catch (error) {
+    if (error instanceof AiCreditsUnavailableError) {
+      logger.info(
+        "Hourly tracked Reddit search paused by AI credit limit",
+        {
+          organisationId,
+          workspaceId,
+          trackedSearchId:
+            trackedSearchSnapshot.id,
+          reason: error.reason,
+          error: getErrorMessage(error),
+        },
+      );
+
+      await markTrackedSearchCreditBlocked(
+        trackedSearchRef,
+        error,
+      );
+
+      return {
+        skipped: true,
+        reason: error.reason,
+      };
+    }
+
     logger.error(
       "Hourly tracked Reddit search failed",
       {

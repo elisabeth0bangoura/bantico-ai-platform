@@ -62,6 +62,8 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REGION = "europe-west1";
 const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 const OPENAI_MODEL = "gpt-5-mini";
+const AI_CREDIT_FEATURE = "task_automation";
+const AI_CREDITS_PER_TASK_ANALYSIS = 1;
 
 const MAX_MESSAGES = 60;
 const MAX_OPEN_TASKS = 30;
@@ -185,6 +187,299 @@ function getErrorMessage(error) {
   } catch {
     return "Unknown error";
   }
+}
+
+class AiCreditsUnavailableError extends Error {
+  constructor(message, reason = "ai_credits_unavailable") {
+    super(message);
+    this.name = "AiCreditsUnavailableError";
+    this.reason = reason;
+  }
+}
+
+function normalizeNonNegativeNumber(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function createOpenAiUsageAccumulator() {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function getOpenAiUsage(payload) {
+  const usage =
+    payload &&
+    typeof payload === "object" &&
+    payload.usage &&
+    typeof payload.usage === "object"
+      ? payload.usage
+      : {};
+
+  const inputDetails =
+    usage.input_tokens_details &&
+    typeof usage.input_tokens_details === "object"
+      ? usage.input_tokens_details
+      : {};
+
+  return {
+    calls: 1,
+    inputTokens: normalizeNonNegativeNumber(
+      usage.input_tokens ?? usage.prompt_tokens,
+    ),
+    cachedInputTokens: normalizeNonNegativeNumber(
+      inputDetails.cached_tokens,
+    ),
+    outputTokens: normalizeNonNegativeNumber(
+      usage.output_tokens ?? usage.completion_tokens,
+    ),
+    totalTokens: normalizeNonNegativeNumber(
+      usage.total_tokens,
+    ),
+  };
+}
+
+function buildNextOpenAiUsage({
+  current,
+  addition,
+  periodKey,
+  model,
+  description,
+}) {
+  const base =
+    current && typeof current === "object"
+      ? current
+      : {};
+  const delta =
+    addition && typeof addition === "object"
+      ? addition
+      : createOpenAiUsageAccumulator();
+
+  const next = {
+    calls:
+      normalizeNonNegativeNumber(base.calls) +
+      normalizeNonNegativeNumber(delta.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(base.inputTokens) +
+      normalizeNonNegativeNumber(delta.inputTokens),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(base.cachedInputTokens) +
+      normalizeNonNegativeNumber(delta.cachedInputTokens),
+    outputTokens:
+      normalizeNonNegativeNumber(base.outputTokens) +
+      normalizeNonNegativeNumber(delta.outputTokens),
+    totalTokens:
+      normalizeNonNegativeNumber(base.totalTokens) +
+      normalizeNonNegativeNumber(delta.totalTokens),
+    lastModel: readString(model) || null,
+    lastDescription: readString(description) || null,
+    updatedAt: Timestamp.now(),
+  };
+
+  if (periodKey !== undefined) {
+    next.periodKey = periodKey || "";
+  }
+
+  return next;
+}
+
+async function reserveAiCredits({
+  workspaceRef,
+  amount,
+  feature = AI_CREDIT_FEATURE,
+}) {
+  const normalizedAmount = Math.max(
+    0,
+    Math.floor(Number(amount) || 0),
+  );
+
+  if (!workspaceRef || normalizedAmount <= 0) {
+    throw new AiCreditsUnavailableError(
+      "AI credits require a Bantico Organisation workspace.",
+      "workspace_not_resolved",
+    );
+  }
+
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(workspaceRef);
+
+    if (!snapshot.exists) {
+      throw new AiCreditsUnavailableError(
+        "The Bantico workspace could not be found.",
+        "workspace_not_found",
+      );
+    }
+
+    const data = snapshot.data() || {};
+    const billing =
+      data.billing && typeof data.billing === "object"
+        ? data.billing
+        : {};
+
+    if (billing.accessAllowed === false) {
+      throw new AiCreditsUnavailableError(
+        "This workspace does not currently have billing access.",
+        "billing_access_blocked",
+      );
+    }
+
+    const limit = Number(billing.aiCreditsLimit);
+
+    if (!Number.isFinite(limit) || limit <= 0) {
+      throw new AiCreditsUnavailableError(
+        "AI credits are not configured for this workspace.",
+        "ai_credits_not_configured",
+      );
+    }
+
+    const used = normalizeNonNegativeNumber(
+      billing.aiCreditsUsed,
+    );
+    const reserved = normalizeNonNegativeNumber(
+      billing.aiCreditsReserved,
+    );
+    const available = Math.max(
+      0,
+      limit - used - reserved,
+    );
+
+    if (available < normalizedAmount) {
+      throw new AiCreditsUnavailableError(
+        `Not enough AI credits. ${available} available, ${normalizedAmount} required.`,
+        "insufficient_ai_credits",
+      );
+    }
+
+    transaction.update(workspaceRef, {
+      "billing.aiCreditsReserved":
+        reserved + normalizedAmount,
+      "billing.aiCreditsLastActivityAt":
+        Timestamp.now(),
+    });
+
+    return {
+      workspaceRef,
+      amount: normalizedAmount,
+      feature,
+      periodKey: readString(
+        billing.aiCreditsPeriodKey,
+      ),
+    };
+  });
+}
+
+async function finalizeAiCredits({
+  reservation,
+  chargedAmount,
+  usage,
+  model,
+  description,
+}) {
+  if (!reservation?.workspaceRef) return;
+
+  const reservedAmount =
+    normalizeNonNegativeNumber(reservation.amount);
+  const normalizedChargedAmount = Math.min(
+    reservedAmount,
+    Math.max(
+      0,
+      Math.floor(Number(chargedAmount) || 0),
+    ),
+  );
+  const usageAddition =
+    usage && typeof usage === "object"
+      ? usage
+      : createOpenAiUsageAccumulator();
+
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(
+      reservation.workspaceRef,
+    );
+
+    if (!snapshot.exists) return;
+
+    const data = snapshot.data() || {};
+    const billing =
+      data.billing && typeof data.billing === "object"
+        ? data.billing
+        : {};
+
+    const currentPeriodKey = readString(
+      billing.aiCreditsPeriodKey,
+    );
+    const samePeriod =
+      currentPeriodKey === readString(reservation.periodKey);
+
+    const update = {
+      "billing.aiCreditsLastActivityAt":
+        Timestamp.now(),
+    };
+
+    if (samePeriod) {
+      const currentReserved = normalizeNonNegativeNumber(
+        billing.aiCreditsReserved,
+      );
+      const currentUsed = normalizeNonNegativeNumber(
+        billing.aiCreditsUsed,
+      );
+      const featureUsage =
+        billing.aiCreditUsageByFeature &&
+        typeof billing.aiCreditUsageByFeature === "object"
+          ? { ...billing.aiCreditUsageByFeature }
+          : {};
+
+      update["billing.aiCreditsReserved"] = Math.max(
+        0,
+        currentReserved - reservedAmount,
+      );
+
+      if (normalizedChargedAmount > 0) {
+        update["billing.aiCreditsUsed"] =
+          currentUsed + normalizedChargedAmount;
+        featureUsage[reservation.feature] =
+          normalizeNonNegativeNumber(
+            featureUsage[reservation.feature],
+          ) + normalizedChargedAmount;
+        update["billing.aiCreditUsageByFeature"] =
+          featureUsage;
+      }
+
+      const periodUsage =
+        billing.openAiUsagePeriod &&
+        typeof billing.openAiUsagePeriod === "object" &&
+        readString(billing.openAiUsagePeriod.periodKey) ===
+          currentPeriodKey
+          ? billing.openAiUsagePeriod
+          : {};
+
+      update["billing.openAiUsagePeriod"] =
+        buildNextOpenAiUsage({
+          current: periodUsage,
+          addition: usageAddition,
+          periodKey: currentPeriodKey,
+          model,
+          description,
+        });
+    }
+
+    update["billing.openAiUsageLifetime"] =
+      buildNextOpenAiUsage({
+        current: billing.openAiUsageLifetime,
+        addition: usageAddition,
+        model,
+        description,
+      });
+
+    transaction.update(
+      reservation.workspaceRef,
+      update,
+    );
+  });
 }
 
 function getWorkspaceRef(organisationId, workspaceId) {
@@ -1035,10 +1330,14 @@ async function analyzeConversationWithOpenAI({
     body = null;
   }
 
+  const openAiUsage = getOpenAiUsage(body);
+
   if (!response.ok) {
-    throw new Error(
+    const error = new Error(
       `OpenAI API returned HTTP ${response.status}: ${rawBody}`,
     );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   const outputText =
@@ -1047,9 +1346,11 @@ async function analyzeConversationWithOpenAI({
     );
 
   if (!outputText) {
-    throw new Error(
+    const error = new Error(
       "OpenAI did not return a task analysis.",
     );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   let analysis = null;
@@ -1060,13 +1361,16 @@ async function analyzeConversationWithOpenAI({
         outputText,
       );
   } catch (parseError) {
-    throw new Error(
+    const error = new Error(
       `OpenAI returned invalid task JSON: ${getErrorMessage(parseError)}`,
     );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   return {
-    shouldCreateTask:
+    analysis: {
+      shouldCreateTask:
       analysis.shouldCreateTask ===
       true,
     taskTitle:
@@ -1153,6 +1457,8 @@ async function analyzeConversationWithOpenAI({
             )
             .slice(0, 10)
         : [],
+    },
+    openAiUsage,
   };
 }
 
@@ -1935,6 +2241,45 @@ async function runTaskAutomationForChat({
       participantName,
     );
 
+  let creditReservation = null;
+
+  try {
+    creditReservation = await reserveAiCredits({
+      workspaceRef,
+      amount: AI_CREDITS_PER_TASK_ANALYSIS,
+      feature: AI_CREDIT_FEATURE,
+    });
+  } catch (error) {
+    if (error instanceof AiCreditsUnavailableError) {
+      await automationStateRef.set(
+        {
+          organisationId,
+          workspaceId,
+          redditChatId: chatId,
+          platform: "reddit",
+          lastSkippedChatSignature: chatSignature,
+          lastSkipReason: error.reason,
+          lastAiCreditError: getErrorMessage(error),
+          lastCheckedAt: FieldValue.serverTimestamp(),
+          processingChatSignature: FieldValue.delete(),
+          processingStartedAt: FieldValue.delete(),
+        },
+        { merge: true },
+      );
+
+      return {
+        success: true,
+        skipped: true,
+        creditBlocked: true,
+        reason: error.reason,
+        message: getErrorMessage(error),
+        chatSignature,
+      };
+    }
+
+    throw error;
+  }
+
   await automationStateRef.set(
     {
       organisationId,
@@ -1955,6 +2300,10 @@ async function runTaskAutomationForChat({
         FieldValue.serverTimestamp(),
       messageCount:
         messages.length,
+      aiCreditFeature:
+        AI_CREDIT_FEATURE,
+      aiCreditsReservedForRun:
+        AI_CREDITS_PER_TASK_ANALYSIS,
     },
     {
       merge:
@@ -1962,106 +2311,167 @@ async function runTaskAutomationForChat({
     },
   );
 
-  const analysis =
-    await analyzeConversationWithOpenAI({
-      openAiApiKey,
-      settings,
-      transcript,
-      redditUsername,
-      participantName,
-      openTasks,
-      pendingSuggestions,
-      latestMessage,
-    });
+  let openAiUsage =
+    createOpenAiUsageAccumulator();
+  let creditsFinalized = false;
 
-  const updateResults =
-    await applyTaskUpdates({
-      settings,
-      taskUpdates:
-        analysis.taskUpdates,
-      referenceMap,
-      chatId,
-      chatSignature,
-    });
+  try {
+    const aiResult =
+      await analyzeConversationWithOpenAI({
+        openAiApiKey,
+        settings,
+        transcript,
+        redditUsername,
+        participantName,
+        openTasks,
+        pendingSuggestions,
+        latestMessage,
+      });
 
-  let creationResult = {
-    created:
-      false,
-    reason:
-      "no_actionable_task",
-  };
+    const analysis = aiResult.analysis;
+    openAiUsage = aiResult.openAiUsage;
 
-  if (
-    analysis.shouldCreateTask &&
-    analysis.taskTitle &&
-    analysis.confidence >= 60
-  ) {
-    if (
-      settings.taskCreationMode ===
-      "Auto"
-    ) {
-      creationResult =
-        await createAutomaticTask({
-          workspaceRef,
-          analysis,
-          settings,
-          chatId,
-          chatSignature,
-          relationshipDocument,
-          redditUsername,
-          participantName,
-          latestMessage,
-          organisationId,
-          workspaceId,
-        });
-    } else {
-      creationResult =
-        await createSuggestedTask({
-          workspaceRef,
-          analysis,
-          settings,
-          chatId,
-          chatSignature,
-          relationshipDocument,
-          redditUsername,
-          participantName,
-          latestMessage,
-          organisationId,
-          workspaceId,
-        });
-    }
-  }
-
-  await automationStateRef.set(
-    {
-      lastSuccessfulChatSignature:
+    const updateResults =
+      await applyTaskUpdates({
+        settings,
+        taskUpdates:
+          analysis.taskUpdates,
+        referenceMap,
+        chatId,
         chatSignature,
-      lastAnalysis:
-        analysis,
-      lastCreationResult:
-        creationResult,
-      lastTaskUpdates:
-        updateResults,
-      lastTaskCreationMode:
-        settings.taskCreationMode,
-      lastAutoUpdateTasks:
-        settings.autoUpdateTasks,
-      lastAnalyzedAt:
-        FieldValue.serverTimestamp(),
-      processingChatSignature:
-        FieldValue.delete(),
-      processingStartedAt:
-        FieldValue.delete(),
-    },
-    {
-      merge:
-        true,
-    },
-  );
+      });
 
-  logger.info(
-    "TaskAutoSettings analyzed Reddit chat",
-    {
+    let creationResult = {
+      created:
+        false,
+      reason:
+        "no_actionable_task",
+    };
+
+    if (
+      analysis.shouldCreateTask &&
+      analysis.taskTitle &&
+      analysis.confidence >= 60
+    ) {
+      if (
+        settings.taskCreationMode ===
+        "Auto"
+      ) {
+        creationResult =
+          await createAutomaticTask({
+            workspaceRef,
+            analysis,
+            settings,
+            chatId,
+            chatSignature,
+            relationshipDocument,
+            redditUsername,
+            participantName,
+            latestMessage,
+            organisationId,
+            workspaceId,
+          });
+      } else {
+        creationResult =
+          await createSuggestedTask({
+            workspaceRef,
+            analysis,
+            settings,
+            chatId,
+            chatSignature,
+            relationshipDocument,
+            redditUsername,
+            participantName,
+            latestMessage,
+            organisationId,
+            workspaceId,
+          });
+      }
+    }
+
+    await automationStateRef.set(
+      {
+        lastSuccessfulChatSignature:
+          chatSignature,
+        lastAnalysis:
+          analysis,
+        lastCreationResult:
+          creationResult,
+        lastTaskUpdates:
+          updateResults,
+        lastTaskCreationMode:
+          settings.taskCreationMode,
+        lastAutoUpdateTasks:
+          settings.autoUpdateTasks,
+        lastAnalyzedAt:
+          FieldValue.serverTimestamp(),
+        lastAiCreditFeature:
+          AI_CREDIT_FEATURE,
+        lastAiCreditsCharged:
+          AI_CREDITS_PER_TASK_ANALYSIS,
+        lastOpenAiUsage:
+          openAiUsage,
+        lastAiCreditError:
+          FieldValue.delete(),
+        processingChatSignature:
+          FieldValue.delete(),
+        processingStartedAt:
+          FieldValue.delete(),
+        aiCreditsReservedForRun:
+          FieldValue.delete(),
+      },
+      {
+        merge:
+          true,
+      },
+    );
+
+    await finalizeAiCredits({
+      reservation: creditReservation,
+      chargedAmount: AI_CREDITS_PER_TASK_ANALYSIS,
+      usage: openAiUsage,
+      model: OPENAI_MODEL,
+      description: "reddit_task_automation",
+    });
+    creditsFinalized = true;
+
+    logger.info(
+      "TaskAutoSettings analyzed Reddit chat",
+      {
+        organisationId,
+        workspaceId,
+        chatId,
+        redditUsername:
+          redditUsername || null,
+        relationshipId:
+          relationshipDocument?.id ||
+          null,
+        taskCreationMode:
+          settings.taskCreationMode,
+        autoUpdateTasks:
+          settings.autoUpdateTasks,
+        shouldCreateTask:
+          analysis.shouldCreateTask,
+        confidence:
+          analysis.confidence,
+        taskCreated:
+          creationResult.created === true,
+        taskUpdates:
+          updateResults.length,
+        triggerSource,
+        aiCreditFeature:
+          AI_CREDIT_FEATURE,
+        aiCreditsCharged:
+          AI_CREDITS_PER_TASK_ANALYSIS,
+        openAiUsage,
+      },
+    );
+
+    return {
+      success:
+        true,
+      skipped:
+        false,
       organisationId,
       workspaceId,
       chatId,
@@ -2074,40 +2484,75 @@ async function runTaskAutomationForChat({
         settings.taskCreationMode,
       autoUpdateTasks:
         settings.autoUpdateTasks,
-      shouldCreateTask:
-        analysis.shouldCreateTask,
-      confidence:
-        analysis.confidence,
-      taskCreated:
-        creationResult.created === true,
+      analysis,
+      creationResult,
       taskUpdates:
-        updateResults.length,
-      triggerSource,
-    },
-  );
+        updateResults,
+      aiCreditFeature:
+        AI_CREDIT_FEATURE,
+      aiCreditsCharged:
+        AI_CREDITS_PER_TASK_ANALYSIS,
+    };
+  } catch (error) {
+    const failureUsage =
+      error?.openAiUsage &&
+      typeof error.openAiUsage === "object"
+        ? error.openAiUsage
+        : openAiUsage;
 
-  return {
-    success:
-      true,
-    skipped:
-      false,
-    organisationId,
-    workspaceId,
-    chatId,
-    redditUsername:
-      redditUsername || null,
-    relationshipId:
-      relationshipDocument?.id ||
-      null,
-    taskCreationMode:
-      settings.taskCreationMode,
-    autoUpdateTasks:
-      settings.autoUpdateTasks,
-    analysis,
-    creationResult,
-    taskUpdates:
-      updateResults,
-  };
+    if (!creditsFinalized) {
+      try {
+        await finalizeAiCredits({
+          reservation: creditReservation,
+          chargedAmount: 0,
+          usage: failureUsage,
+          model: OPENAI_MODEL,
+          description: "reddit_task_automation_failed",
+        });
+        creditsFinalized = true;
+      } catch (creditError) {
+        logger.error(
+          "TaskAutoSettings could not release AI credit reservation",
+          {
+            organisationId,
+            workspaceId,
+            chatId,
+            error: getErrorMessage(creditError),
+          },
+        );
+      }
+    }
+
+    try {
+      await automationStateRef.set(
+        {
+          lastAnalysisError:
+            getErrorMessage(error).slice(0, 1200),
+          lastAnalysisFailedAt:
+            FieldValue.serverTimestamp(),
+          processingChatSignature:
+            FieldValue.delete(),
+          processingStartedAt:
+            FieldValue.delete(),
+          aiCreditsReservedForRun:
+            FieldValue.delete(),
+        },
+        { merge: true },
+      );
+    } catch (stateError) {
+      logger.warn(
+        "TaskAutoSettings could not clear failed processing state",
+        {
+          organisationId,
+          workspaceId,
+          chatId,
+          error: getErrorMessage(stateError),
+        },
+      );
+    }
+
+    throw error;
+  }
 }
 
 async function assertCallableWorkspaceAccess({
@@ -2409,7 +2854,7 @@ const runTaskAutoSettings =
       }
 
       try {
-        return await runTaskAutomationForChat({
+        const result = await runTaskAutomationForChat({
           organisationId,
           workspaceId,
           chatId,
@@ -2419,6 +2864,18 @@ const runTaskAutoSettings =
           triggerSource:
             "manual_callable",
         });
+
+        if (result?.creditBlocked === true) {
+          throw new HttpsError(
+            "resource-exhausted",
+            result.message || "Not enough AI credits to analyze this conversation.",
+            {
+              reason: result.reason || "ai_credits_unavailable",
+            },
+          );
+        }
+
+        return result;
       } catch (error) {
         logger.error(
           "Manual TaskAutoSettings run failed",

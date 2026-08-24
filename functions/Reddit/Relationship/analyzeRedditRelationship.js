@@ -11,6 +11,7 @@ const {
 
 const {
   FieldValue,
+  Timestamp,
   getFirestore,
 } = require("firebase-admin/firestore");
 
@@ -41,6 +42,10 @@ const OPENAI_API_URL =
 const MAX_MESSAGES = 500;
 const MAX_MESSAGE_LENGTH = 6000;
 const MAX_TOTAL_CONVERSATION_CHARACTERS = 120000;
+
+const OPENAI_MODEL = "gpt-5-mini";
+const AI_CREDIT_FEATURE = "relationship_enrichment";
+const AI_CREDITS_PER_ANALYSIS = 1;
 
 function getErrorMessage(error) {
   if (error instanceof Error) {
@@ -111,6 +116,575 @@ function getOptionalString(
   }
 
   return normalized;
+}
+
+
+class AiCreditsUnavailableError extends Error {
+  constructor(message, reason) {
+    super(message);
+    this.name = "AiCreditsUnavailableError";
+    this.reason = reason || "ai_credits_unavailable";
+  }
+}
+
+function normalizeNonNegativeNumber(value) {
+  const number = Number(value);
+
+  return Number.isFinite(number) && number >= 0
+    ? number
+    : 0;
+}
+
+function createUsageAccumulator() {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function addOpenAiUsage(first, second) {
+  const left = first && typeof first === "object"
+    ? first
+    : createUsageAccumulator();
+  const right = second && typeof second === "object"
+    ? second
+    : createUsageAccumulator();
+
+  return {
+    calls:
+      normalizeNonNegativeNumber(left.calls) +
+      normalizeNonNegativeNumber(right.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(left.inputTokens) +
+      normalizeNonNegativeNumber(right.inputTokens),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(left.cachedInputTokens) +
+      normalizeNonNegativeNumber(right.cachedInputTokens),
+    outputTokens:
+      normalizeNonNegativeNumber(left.outputTokens) +
+      normalizeNonNegativeNumber(right.outputTokens),
+    totalTokens:
+      normalizeNonNegativeNumber(left.totalTokens) +
+      normalizeNonNegativeNumber(right.totalTokens),
+  };
+}
+
+function getOpenAiUsage(responseBody) {
+  const usage =
+    responseBody &&
+    typeof responseBody === "object" &&
+    responseBody.usage &&
+    typeof responseBody.usage === "object"
+      ? responseBody.usage
+      : {};
+
+  const inputDetails =
+    usage.input_tokens_details &&
+    typeof usage.input_tokens_details === "object"
+      ? usage.input_tokens_details
+      : {};
+
+  return {
+    calls: 1,
+    inputTokens:
+      normalizeNonNegativeNumber(
+        usage.input_tokens,
+      ),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(
+        inputDetails.cached_tokens,
+      ),
+    outputTokens:
+      normalizeNonNegativeNumber(
+        usage.output_tokens,
+      ),
+    totalTokens:
+      normalizeNonNegativeNumber(
+        usage.total_tokens,
+      ),
+  };
+}
+
+function buildNextOpenAiUsage({
+  current,
+  addition,
+  periodKey,
+  model,
+  description,
+}) {
+  const base =
+    current && typeof current === "object"
+      ? current
+      : {};
+
+  const next = {
+    calls:
+      normalizeNonNegativeNumber(base.calls) +
+      normalizeNonNegativeNumber(addition.calls),
+    inputTokens:
+      normalizeNonNegativeNumber(base.inputTokens) +
+      normalizeNonNegativeNumber(addition.inputTokens),
+    cachedInputTokens:
+      normalizeNonNegativeNumber(
+        base.cachedInputTokens,
+      ) +
+      normalizeNonNegativeNumber(
+        addition.cachedInputTokens,
+      ),
+    outputTokens:
+      normalizeNonNegativeNumber(base.outputTokens) +
+      normalizeNonNegativeNumber(addition.outputTokens),
+    totalTokens:
+      normalizeNonNegativeNumber(base.totalTokens) +
+      normalizeNonNegativeNumber(addition.totalTokens),
+    lastModel: readString(model) || null,
+    lastDescription:
+      readString(description) || null,
+    updatedAt: Timestamp.now(),
+  };
+
+  if (periodKey !== undefined) {
+    next.periodKey = periodKey || "";
+  }
+
+  return next;
+}
+
+async function validateCreditWorkspaceAccess({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  const personRef = workspaceRef
+    .collection("People")
+    .doc(uid);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    personSnapshot,
+  ] = await Promise.all([
+    organisationRef.get(),
+    workspaceRef.get(),
+    personRef.get(),
+  ]);
+
+  if (
+    !organisationSnapshot.exists ||
+    !workspaceSnapshot.exists
+  ) {
+    throw new HttpsError(
+      "not-found",
+      "Bantico Organisation or WorkSpace was not found.",
+    );
+  }
+
+  const organisation =
+    organisationSnapshot.data() || {};
+  const workspace =
+    workspaceSnapshot.data() || {};
+  const person = personSnapshot.exists
+    ? personSnapshot.data() || {}
+    : {};
+
+  const personStatus =
+    readString(person.status).toLowerCase();
+
+  const isOwner =
+    readString(organisation.ownerUid) === uid ||
+    readString(workspace.ownerUid) === uid;
+
+  const isActiveWorkspacePerson =
+    personSnapshot.exists &&
+    person.active !== false &&
+    !["disabled", "inactive"].includes(
+      personStatus,
+    );
+
+  if (!isOwner && !isActiveWorkspacePerson) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace.",
+    );
+  }
+
+  return workspaceRef;
+}
+
+async function resolveCreditWorkspace({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const cleanOrganisationId =
+    readString(organisationId);
+  const cleanWorkspaceId =
+    readString(workspaceId);
+
+  if (cleanOrganisationId || cleanWorkspaceId) {
+    if (!cleanOrganisationId || !cleanWorkspaceId) {
+      throw new HttpsError(
+        "invalid-argument",
+        "organisationId and workspaceId must be provided together.",
+      );
+    }
+
+    return validateCreditWorkspaceAccess({
+      uid,
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceId,
+    });
+  }
+
+  const peopleSnapshot = await db
+    .collectionGroup("People")
+    .where("uid", "==", uid)
+    .limit(20)
+    .get();
+
+  for (const personDocument of peopleSnapshot.docs) {
+    const workspaceRef =
+      personDocument.ref.parent.parent;
+    const organisationRef =
+      workspaceRef?.parent?.parent;
+
+    if (
+      !workspaceRef ||
+      workspaceRef.parent?.id !== "WorkSpace" ||
+      !organisationRef ||
+      organisationRef.parent?.id !== "Organisation"
+    ) {
+      continue;
+    }
+
+    try {
+      return await validateCreditWorkspaceAccess({
+        uid,
+        organisationId: organisationRef.id,
+        workspaceId: workspaceRef.id,
+      });
+    } catch (error) {
+      if (
+        error instanceof HttpsError &&
+        ["not-found", "permission-denied"].includes(
+          error.code,
+        )
+      ) {
+        continue;
+      }
+
+      throw error;
+    }
+  }
+
+  const organisationsSnapshot = await db
+    .collection("Organisation")
+    .where("ownerUid", "==", uid)
+    .limit(10)
+    .get();
+
+  for (const organisationDocument of
+    organisationsSnapshot.docs) {
+    const organisation =
+      organisationDocument.data() || {};
+    const currentWorkspaceId =
+      readString(organisation.currentWorkspaceId);
+
+    if (currentWorkspaceId) {
+      try {
+        return await validateCreditWorkspaceAccess({
+          uid,
+          organisationId: organisationDocument.id,
+          workspaceId: currentWorkspaceId,
+        });
+      } catch (error) {
+        if (
+          !(
+            error instanceof HttpsError &&
+            error.code === "not-found"
+          )
+        ) {
+          throw error;
+        }
+      }
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection("WorkSpace")
+        .limit(20)
+        .get();
+
+    for (const workspaceDocument of
+      workspacesSnapshot.docs) {
+      try {
+        return await validateCreditWorkspaceAccess({
+          uid,
+          organisationId: organisationDocument.id,
+          workspaceId: workspaceDocument.id,
+        });
+      } catch (error) {
+        if (
+          error instanceof HttpsError &&
+          ["not-found", "permission-denied"].includes(
+            error.code,
+          )
+        ) {
+          continue;
+        }
+
+        throw error;
+      }
+    }
+  }
+
+  throw new HttpsError(
+    "failed-precondition",
+    "Bantico could not resolve a workspace for AI credit usage.",
+  );
+}
+
+async function reserveAiCredits({
+  workspaceRef,
+  amount,
+  feature = AI_CREDIT_FEATURE,
+}) {
+  const normalizedAmount = Math.max(
+    0,
+    Math.floor(Number(amount) || 0),
+  );
+
+  if (!workspaceRef || normalizedAmount <= 0) {
+    return null;
+  }
+
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot = await transaction.get(
+        workspaceRef,
+      );
+
+      if (!snapshot.exists) {
+        throw new AiCreditsUnavailableError(
+          "The Bantico workspace could not be found.",
+          "workspace_not_found",
+        );
+      }
+
+      const data = snapshot.data() || {};
+      const billing =
+        data.billing &&
+        typeof data.billing === "object"
+          ? data.billing
+          : {};
+
+      if (billing.accessAllowed === false) {
+        throw new AiCreditsUnavailableError(
+          "This workspace does not currently have billing access.",
+          "billing_access_blocked",
+        );
+      }
+
+      const limit = Number(
+        billing.aiCreditsLimit,
+      );
+
+      if (!Number.isFinite(limit) || limit <= 0) {
+        throw new AiCreditsUnavailableError(
+          "AI credits are not configured for this workspace.",
+          "ai_credits_not_configured",
+        );
+      }
+
+      const used =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsUsed,
+        );
+      const reserved =
+        normalizeNonNegativeNumber(
+          billing.aiCreditsReserved,
+        );
+      const available = Math.max(
+        0,
+        limit - used - reserved,
+      );
+
+      if (available < normalizedAmount) {
+        throw new AiCreditsUnavailableError(
+          `Not enough AI credits. ${available} available, ${normalizedAmount} required.`,
+          "insufficient_ai_credits",
+        );
+      }
+
+      transaction.update(
+        workspaceRef,
+        {
+          "billing.aiCreditsReserved":
+            reserved + normalizedAmount,
+          "billing.aiCreditsLastActivityAt":
+            Timestamp.now(),
+        },
+      );
+
+      return {
+        workspaceRef,
+        amount: normalizedAmount,
+        feature,
+        periodKey:
+          readString(
+            billing.aiCreditsPeriodKey,
+          ),
+      };
+    },
+  );
+}
+
+async function finalizeAiCredits({
+  reservation,
+  chargedAmount,
+  usage,
+  model,
+  description,
+}) {
+  if (!reservation?.workspaceRef) {
+    return;
+  }
+
+  const reservedAmount =
+    normalizeNonNegativeNumber(
+      reservation.amount,
+    );
+  const normalizedChargedAmount = Math.min(
+    reservedAmount,
+    Math.max(
+      0,
+      Math.floor(Number(chargedAmount) || 0),
+    ),
+  );
+  const usageAddition =
+    usage && typeof usage === "object"
+      ? usage
+      : createUsageAccumulator();
+
+  await db.runTransaction(
+    async (transaction) => {
+      const snapshot = await transaction.get(
+        reservation.workspaceRef,
+      );
+
+      if (!snapshot.exists) {
+        return;
+      }
+
+      const data = snapshot.data() || {};
+      const billing =
+        data.billing &&
+        typeof data.billing === "object"
+          ? data.billing
+          : {};
+
+      const currentPeriodKey =
+        readString(
+          billing.aiCreditsPeriodKey,
+        );
+      const samePeriod =
+        currentPeriodKey ===
+        readString(reservation.periodKey);
+
+      const update = {
+        "billing.aiCreditsLastActivityAt":
+          Timestamp.now(),
+      };
+
+      if (samePeriod) {
+        const currentReserved =
+          normalizeNonNegativeNumber(
+            billing.aiCreditsReserved,
+          );
+        const currentUsed =
+          normalizeNonNegativeNumber(
+            billing.aiCreditsUsed,
+          );
+        const featureUsage =
+          billing.aiCreditUsageByFeature &&
+          typeof billing.aiCreditUsageByFeature ===
+            "object"
+            ? {
+                ...billing.aiCreditUsageByFeature,
+              }
+            : {};
+
+        update[
+          "billing.aiCreditsReserved"
+        ] = Math.max(
+          0,
+          currentReserved - reservedAmount,
+        );
+
+        if (normalizedChargedAmount > 0) {
+          update[
+            "billing.aiCreditsUsed"
+          ] =
+            currentUsed + normalizedChargedAmount;
+
+          featureUsage[reservation.feature] =
+            normalizeNonNegativeNumber(
+              featureUsage[reservation.feature],
+            ) + normalizedChargedAmount;
+
+          update[
+            "billing.aiCreditUsageByFeature"
+          ] = featureUsage;
+        }
+
+        const periodUsage =
+          billing.openAiUsagePeriod &&
+          typeof billing.openAiUsagePeriod ===
+            "object" &&
+          readString(
+            billing.openAiUsagePeriod.periodKey,
+          ) === currentPeriodKey
+            ? billing.openAiUsagePeriod
+            : {};
+
+        update[
+          "billing.openAiUsagePeriod"
+        ] = buildNextOpenAiUsage({
+          current: periodUsage,
+          addition: usageAddition,
+          periodKey: currentPeriodKey,
+          model,
+          description,
+        });
+      }
+
+      update[
+        "billing.openAiUsageLifetime"
+      ] = buildNextOpenAiUsage({
+        current:
+          billing.openAiUsageLifetime,
+        addition: usageAddition,
+        model,
+        description,
+      });
+
+      transaction.update(
+        reservation.workspaceRef,
+        update,
+      );
+    },
+  );
 }
 
 function normalizeRedditUsername(value) {
@@ -544,7 +1118,7 @@ async function generateRelationshipTagsWithOpenAI({
           "application/json",
       },
       body: JSON.stringify({
-        model: "gpt-5-mini",
+        model: OPENAI_MODEL,
         store: false,
         input: [
           {
@@ -661,10 +1235,14 @@ async function generateRelationshipTagsWithOpenAI({
     body = null;
   }
 
+  const openAiUsage = getOpenAiUsage(body);
+
   if (!response.ok) {
-    throw new Error(
+    const error = new Error(
       `OpenAI API returned HTTP ${response.status}: ${rawBody}`,
     );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
   const outputText =
@@ -684,17 +1262,27 @@ async function generateRelationshipTagsWithOpenAI({
           ?.text;
 
   if (!outputText) {
-    throw new Error(
+    const error = new Error(
       "OpenAI did not return relationship tags.",
     );
+    error.openAiUsage = openAiUsage;
+    throw error;
   }
 
-  const result =
-    JSON.parse(outputText);
+  try {
+    const result =
+      JSON.parse(outputText);
 
-  return normalizeRelationshipTags(
-    result.tags,
-  );
+    return {
+      tags: normalizeRelationshipTags(
+        result.tags,
+      ),
+      usage: openAiUsage,
+    };
+  } catch (error) {
+    error.openAiUsage = openAiUsage;
+    throw error;
+  }
 }
 
 async function analyzeRelationshipWithOpenAI({
@@ -720,7 +1308,7 @@ async function analyzeRelationshipWithOpenAI({
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: "gpt-5-mini",
+        model: OPENAI_MODEL,
         store: false,
         input: [
           {
@@ -1002,10 +1590,14 @@ async function analyzeRelationshipWithOpenAI({
     body = null;
   }
 
+  const primaryUsage = getOpenAiUsage(body);
+
   if (!response.ok) {
-    throw new Error(
+    const error = new Error(
       `OpenAI API returned HTTP ${response.status}: ${rawBody}`,
     );
+    error.openAiUsage = primaryUsage;
+    throw error;
   }
 
   const outputText =
@@ -1022,18 +1614,27 @@ async function analyzeRelationshipWithOpenAI({
           ?.text;
 
   if (!outputText) {
-    throw new Error(
+    const error = new Error(
       "OpenAI did not return a relationship analysis.",
     );
+    error.openAiUsage = primaryUsage;
+    throw error;
   }
 
-  const analysis =
-    JSON.parse(outputText);
+  let analysis;
+
+  try {
+    analysis = JSON.parse(outputText);
+  } catch (error) {
+    error.openAiUsage = primaryUsage;
+    throw error;
+  }
 
   let tags =
     normalizeRelationshipTags(
       analysis.tags,
     );
+  let openAiUsage = primaryUsage;
 
   if (
     tags.length === 0 &&
@@ -1041,18 +1642,35 @@ async function analyzeRelationshipWithOpenAI({
       transcript,
     )
   ) {
-    tags =
-      await generateRelationshipTagsWithOpenAI({
-        openAiApiKey,
-        redditUsername,
-        relationship,
-        transcript,
-      });
+    try {
+      const tagResult =
+        await generateRelationshipTagsWithOpenAI({
+          openAiApiKey,
+          redditUsername,
+          relationship,
+          transcript,
+        });
+
+      tags = tagResult.tags;
+      openAiUsage = addOpenAiUsage(
+        openAiUsage,
+        tagResult.usage,
+      );
+    } catch (error) {
+      error.openAiUsage = addOpenAiUsage(
+        openAiUsage,
+        error?.openAiUsage,
+      );
+      throw error;
+    }
   }
 
   return {
-    ...analysis,
-    tags,
+    analysis: {
+      ...analysis,
+      tags,
+    },
+    usage: openAiUsage,
   };
 }
 
@@ -1277,6 +1895,22 @@ const analyzeRedditRelationship = onCall(
     const forceRefresh =
       data.forceRefresh === true;
 
+    const organisationId =
+      getOptionalString(
+        data.organisationId ||
+          data.organizationId,
+        "organisationId",
+        300,
+      );
+
+    const workspaceId =
+      getOptionalString(
+        data.workspaceId ||
+          data.workSpaceId,
+        "workspaceId",
+        300,
+      );
+
     const signedInUserName =
       getOptionalString(
         data.signedInUserName,
@@ -1341,8 +1975,25 @@ const analyzeRedditRelationship = onCall(
       };
     }
 
+    let creditReservation = null;
+    let openAiUsage = createUsageAccumulator();
+
     try {
-      const analysis =
+      const workspaceRef =
+        await resolveCreditWorkspace({
+          uid,
+          organisationId,
+          workspaceId,
+        });
+
+      creditReservation =
+        await reserveAiCredits({
+          workspaceRef,
+          amount: AI_CREDITS_PER_ANALYSIS,
+          feature: AI_CREDIT_FEATURE,
+        });
+
+      const openAiResult =
         await analyzeRelationshipWithOpenAI({
           openAiApiKey,
           redditUsername,
@@ -1350,6 +2001,11 @@ const analyzeRedditRelationship = onCall(
           messages,
           signedInUserName,
         });
+
+      const analysis = openAiResult.analysis;
+      openAiUsage =
+        openAiResult.usage ||
+        createUsageAccumulator();
 
       const contactDetails =
         normalizeAiContactDetails(
@@ -1367,13 +2023,18 @@ const analyzeRedditRelationship = onCall(
 
       const analysisPayload = {
         provider: "openai",
-        model: "gpt-5-mini",
+        model: OPENAI_MODEL,
         analysisVersion: 4,
         platform: "reddit",
         redditUsername,
         redditChatId,
         messageCount: messages.length,
         analysis,
+        openAiUsage,
+        aiCreditFeature:
+          AI_CREDIT_FEATURE,
+        aiCreditsCharged:
+          AI_CREDITS_PER_ANALYSIS,
         analyzedAt:
           FieldValue.serverTimestamp(),
         updatedAt:
@@ -1562,7 +2223,11 @@ const analyzeRedditRelationship = onCall(
 
       await Promise.all([
         relationshipRef.set(
-          relationshipPatch,
+          {
+            ...relationshipPatch,
+            aiRelationshipAnalysisError:
+              FieldValue.delete(),
+          },
           {
             merge: true,
           },
@@ -1580,6 +2245,17 @@ const analyzeRedditRelationship = onCall(
           },
         ),
       ]);
+
+      await finalizeAiCredits({
+        reservation: creditReservation,
+        chargedAmount:
+          AI_CREDITS_PER_ANALYSIS,
+        usage: openAiUsage,
+        model: OPENAI_MODEL,
+        description:
+          "Reddit relationship analysis",
+      });
+      creditReservation = null;
 
       logger.info(
         "Reddit relationship analysis completed",
@@ -1612,6 +2288,9 @@ const analyzeRedditRelationship = onCall(
           tags,
           tagCount:
             tags.length,
+          aiCreditsCharged:
+            AI_CREDITS_PER_ANALYSIS,
+          openAiUsage,
         },
       );
 
@@ -1631,9 +2310,53 @@ const analyzeRedditRelationship = onCall(
         tagCount:
           tags.length,
         tags,
+        aiCreditsCharged:
+          AI_CREDITS_PER_ANALYSIS,
         analysis,
       };
     } catch (error) {
+      if (
+        error?.openAiUsage &&
+        typeof error.openAiUsage === "object"
+      ) {
+        openAiUsage = error.openAiUsage;
+      }
+
+      if (creditReservation) {
+        try {
+          await finalizeAiCredits({
+            reservation: creditReservation,
+            chargedAmount: 0,
+            usage: openAiUsage,
+            model: OPENAI_MODEL,
+            description:
+              "Reddit relationship analysis failed",
+          });
+        } catch (releaseError) {
+          logger.error(
+            "Could not release reserved AI credits after Reddit relationship analysis failure",
+            {
+              uid,
+              relationshipId,
+              redditUsername,
+              error:
+                getErrorMessage(releaseError),
+            },
+          );
+        }
+
+        creditReservation = null;
+      }
+
+      if (error instanceof AiCreditsUnavailableError) {
+        throw new HttpsError(
+          "resource-exhausted",
+          error.message,
+          {
+            reason: error.reason,
+          },
+        );
+      }
       logger.error(
         "Reddit relationship analysis failed",
         {

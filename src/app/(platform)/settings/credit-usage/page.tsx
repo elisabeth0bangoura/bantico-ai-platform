@@ -422,35 +422,79 @@ function formatResetDate(date: Date | null) {
   }).format(date);
 }
 
-const CREDIT_FEATURE_LABELS: Record<string, string> = {
-  discover_search: "Discover searches",
-  discover: "Discover searches",
-  opportunity_analysis: "Opportunity analysis",
-  opportunity: "Opportunity analysis",
-  relationship_enrichment: "Relationship enrichment",
-  relationship_analysis: "Relationship enrichment",
-  watchlist_analysis: "Watchlist analysis",
-  tracked_result_analysis: "Tracked search analysis",
-  reddit_reply: "Reddit reply drafts",
-  reply_generation: "Reddit reply drafts",
-  task_suggestion: "Task suggestions",
-  task_analysis: "Task suggestions",
-};
+const CREDIT_FEATURES = [
+  {
+    key: "discover_search",
+    label: "Discover searches",
+    usageType: "AI analysis",
+    barColor: "#7C6CF6",
+    aliases: [
+      "discover_search",
+      "discover",
+      "discover_searches",
+    ],
+  },
+  {
+    key: "opportunity_analysis",
+    label: "Opportunity analysis",
+    usageType: "Match analysis",
+    barColor: "#EE74B7",
+    aliases: [
+      "opportunity_analysis",
+      "opportunity",
+      "tracked_result_analysis",
+      "tracked_search_analysis",
+    ],
+  },
+  {
+    key: "relationship_enrichment",
+    label: "Relationship enrichment",
+    usageType: "Enrichment",
+    barColor: "#F47B72",
+    aliases: [
+      "relationship_enrichment",
+      "relationship_analysis",
+      "profile_enrichment",
+      "profile_analysis",
+    ],
+  },
+  {
+    key: "watchlist_analysis",
+    label: "Watchlist analysis",
+    usageType: "Refresh analysis",
+    barColor: "#F5B84B",
+    aliases: [
+      "watchlist_analysis",
+      "watchlist",
+    ],
+  },
+  {
+    key: "reddit_reply",
+    label: "Reddit reply drafts",
+    usageType: "Generation",
+    barColor: "#55CDB8",
+    aliases: [
+      "reddit_reply",
+      "reply_generation",
+      "ai_reply",
+      "ai_reply_draft",
+    ],
+  },
+  {
+    key: "task_automation",
+    label: "Task automation",
+    usageType: "Task analysis",
+    barColor: "#4EA5E8",
+    aliases: [
+      "task_automation",
+      "task_suggestion",
+      "task_analysis",
+    ],
+  },
+] as const;
 
-function formatFeatureLabel(value: string) {
-  const normalized = value.trim();
-
-  if (!normalized) return "AI usage";
-
-  if (CREDIT_FEATURE_LABELS[normalized]) {
-    return CREDIT_FEATURE_LABELS[normalized];
-  }
-
-  return normalized
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (character) =>
-      character.toUpperCase(),
-    );
+function normalizeCreditCount(value: unknown) {
+  return Math.max(0, Number(value) || 0);
 }
 
 export default function CreditUsageSettingsPage() {
@@ -651,22 +695,90 @@ export default function CreditUsageSettingsPage() {
     billing.aiCreditsByFeature ||
     {};
 
-  const featureUsage = Object.entries(
-    featureUsageSource,
-  )
-    .map(([key, value]) => ({
-      key,
-      label: formatFeatureLabel(key),
-      credits: Math.max(
-        0,
-        Number(value) || 0,
-      ),
-    }))
-    .filter((item) => item.credits > 0)
-    .sort(
-      (first, second) =>
-        second.credits - first.credits,
+  const featureUsage = CREDIT_FEATURES.map((feature) => ({
+    key: feature.key,
+    label: feature.label,
+    usageType: feature.usageType,
+    barColor: feature.barColor,
+    credits: feature.aliases.reduce(
+      (total, alias) =>
+        total + normalizeCreditCount(featureUsageSource[alias]),
+      0,
+    ),
+  }));
+
+const knownFeatureKeys = new Set<string>(
+  CREDIT_FEATURES.flatMap((feature) => [...feature.aliases]),
+);
+
+  const unknownFeatureUsage = Object.entries(featureUsageSource)
+    .filter(([key]) => !knownFeatureKeys.has(key))
+    .reduce(
+      (total, [, value]) => total + normalizeCreditCount(value),
+      0,
     );
+
+  const recordedFeatureCredits =
+    featureUsage.reduce(
+      (total, item) => total + item.credits,
+      0,
+    ) + unknownFeatureUsage;
+
+  const unclassifiedCredits = Math.max(
+    0,
+    creditsUsed - recordedFeatureCredits,
+  );
+
+  const visibleFeatureUsage = [
+    ...featureUsage,
+    ...(unknownFeatureUsage > 0
+      ? [{
+          key: "other_feature_usage",
+          label: "Other AI usage",
+          usageType: "AI usage",
+          barColor: "#F5B84B",
+          credits: unknownFeatureUsage,
+        }]
+      : []),
+    ...(unclassifiedCredits > 0
+      ? [{
+          key: "unclassified_usage",
+          label: "Earlier / unclassified usage",
+          usageType: "Unclassified",
+          barColor: "#98A2B3",
+          credits: unclassifiedCredits,
+        }]
+      : []),
+  ];
+
+  // Keep the segmented bar saturated. Usage types are plain text with a
+  // matching strong color dot, so there are no colored pill backgrounds.
+  const usageBarGroups = [
+    ...featureUsage.map((item) => ({
+      key: item.key,
+      credits: item.credits,
+      color: item.barColor,
+    })),
+    ...(unknownFeatureUsage > 0
+      ? [{
+          key: "other_feature_usage",
+          credits: unknownFeatureUsage,
+          color: "#FFF5CC",
+        }]
+      : []),
+    ...(unclassifiedCredits > 0
+      ? [{
+          key: "unclassified_usage",
+          credits: unclassifiedCredits,
+          color: "#EDF0F4",
+        }]
+      : []),
+  ].filter((group) => group.credits > 0);
+
+  const usageBarRecordedCredits = usageBarGroups.reduce(
+    (total, group) => total + group.credits,
+    0,
+  );
 
   return (
     <main className="relative flex min-h-screen w-full flex-1 flex-col overflow-hidden bg-[#f6f6f6]">
@@ -694,7 +806,7 @@ export default function CreditUsageSettingsPage() {
                   </p>
                 </div>
 
-                <div className="flex min-h-[58px] items-center justify-between gap-4 rounded-[8px] bg-white/60 px-4 py-3">
+                <div className="flex min-h-[58px] items-center justify-between gap-4 rounded-[8px] border border-[#E8E8E8] bg-white/[0.44] px-4 py-3">
                   <div className="min-w-0">
                     <div className="text-[13px] font-[600] leading-[18px] text-[#202020]">
                       {planName}
@@ -740,7 +852,7 @@ export default function CreditUsageSettingsPage() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2.1fr)_minmax(285px,1fr)]">
-                  <div className="flex min-h-[145px] flex-col rounded-[10px] border border-[#DADADA] bg-white/75 px-4 py-3.5">
+                  <div className="flex min-h-[145px] flex-col rounded-[10px] border border-[#DDDDDD] bg-white/[0.44] px-4 py-3.5">
                     <div className="flex items-center gap-1.5 text-[13px] font-[425] leading-[18px] text-[#4D4D4D]">
                       AI credits used
                       <span
@@ -769,19 +881,41 @@ export default function CreditUsageSettingsPage() {
                       </span>
                     </div>
 
-                    <div className="mt-auto h-[14px] w-full overflow-hidden rounded-[4px] bg-[#E7E7E7]">
-                      <div
-                        className="h-full rounded-[4px] bg-[#252525] transition-[width] duration-300"
-                        style={{
-                          width: hasCreditAllowance
-                            ? `${usagePercent}%`
-                            : "0%",
-                        }}
-                      />
+                    <div className="mt-auto">
+                      <div className="h-[14px] w-full overflow-hidden rounded-[3px] bg-[#E7E7E7]">
+                        <div
+                          className="flex h-full gap-[3px] transition-[width] duration-300"
+                          style={{
+                            width: hasCreditAllowance
+                              ? `${usagePercent}%`
+                              : "0%",
+                          }}
+                        >
+                          {usageBarGroups.map((group) => (
+                            <div
+                              key={group.key}
+                              className="h-full min-w-[3px] first:rounded-l-[3px] last:rounded-r-[3px]"
+                              style={{
+                                backgroundColor: group.color,
+                                flex:
+                                  usageBarRecordedCredits > 0
+                                    ? group.credits / usageBarRecordedCredits
+                                    : 0,
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="mt-2 text-[11px] font-[425] leading-4 text-[#777777]">
+                        {hasCreditAllowance
+                          ? `${Math.round(usagePercent)}% of allowance used`
+                          : "No AI credit allowance"}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex min-h-[145px] flex-col rounded-[10px] border border-[#DADADA] bg-white/75 px-4 py-3.5">
+                  <div className="flex min-h-[145px] flex-col rounded-[10px] border border-[#DDDDDD] bg-white/[0.44] px-4 py-3.5">
                     <div className="flex items-center gap-1.5 text-[13px] font-[425] leading-[18px] text-[#4D4D4D]">
                       Credits remaining
                       <span
@@ -824,51 +958,72 @@ export default function CreditUsageSettingsPage() {
                   </p>
                 </div>
 
-                <div className="overflow-hidden rounded-[10px] border border-[#DADADA] bg-white/75">
-                  <div className="grid min-h-[40px] grid-cols-[minmax(0,1fr)_170px] items-center border-b border-[#E3E3E3] px-4 text-[12px] font-[425] text-[#858585]">
+                <div className="overflow-hidden rounded-[10px] border border-[#DDDDDD] bg-white/[0.44]">
+                  <div className="grid min-h-[40px] grid-cols-[minmax(0,1fr)_180px_120px] items-center border-b border-[#E3E3E3] bg-transparent px-4 text-[12px] font-[425] text-[#858585]">
                     <div>Feature</div>
+                    <div className="flex items-center gap-1.5">
+                      Usage type
+                      <span
+                        title="The AI action that consumes credits for this feature."
+                        className="inline-flex"
+                      >
+                        <Info
+                          className="h-[13px] w-[13px] text-[#8B8B8B]"
+                          strokeWidth={1.7}
+                        />
+                      </span>
+                    </div>
                     <div className="text-right">
                       Credits used
                     </div>
                   </div>
 
-                  {featureUsage.length > 0 ? (
-                    featureUsage.map(
-                      (item, index) => (
-                        <div
-                          key={item.key}
-                          className={[
-                            "grid min-h-[48px] grid-cols-[minmax(0,1fr)_170px] items-center px-4",
-                            index !==
-                            featureUsage.length -
-                              1
-                              ? "border-b border-[#E8E8E8]"
-                              : "",
-                          ].join(" ")}
-                        >
-                          <div className="truncate text-[13px] font-[425] leading-[18px] text-[#303030]">
-                            {item.label}
-                          </div>
-
-                          <div className="text-right text-[13px] font-[500] leading-[18px] text-[#303030]">
-                            {formatNumber(
-                              item.credits,
-                            )}
-                          </div>
+                  {visibleFeatureUsage.map(
+                    (item, index) => (
+                      <div
+                        key={item.key}
+                        className={[
+                          "grid min-h-[48px] grid-cols-[minmax(0,1fr)_180px_120px] items-center bg-transparent px-4",
+                          index !== visibleFeatureUsage.length - 1
+                            ? "border-b border-[#E8E8E8]"
+                            : "",
+                        ].join(" ")}
+                      >
+                        <div className="truncate pr-4 text-[13px] font-[425] leading-[18px] text-[#303030]">
+                          {item.label}
                         </div>
-                      ),
-                    )
-                  ) : (
-                    <div className="grid min-h-[58px] grid-cols-[minmax(0,1fr)_170px] items-center px-4">
-                      <div className="text-[13px] font-[425] text-[#777777]">
-                        No credit usage recorded yet
-                      </div>
 
-                      <div className="text-right text-[13px] font-[500] text-[#777777]">
-                        —
+                        <div className="min-w-0">
+                          <span className="inline-flex max-w-full items-center gap-1.5 text-[11px] font-[500] leading-[14px] text-[#4D4D4D]">
+                            <span
+                              aria-hidden="true"
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor: item.barColor,
+                              }}
+                            />
+                            <span className="truncate">
+                              {item.usageType}
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="text-right text-[13px] font-[500] leading-[18px] text-[#303030]">
+                          {formatNumber(item.credits)}
+                        </div>
                       </div>
-                    </div>
+                    ),
                   )}
+
+                  <div className="grid min-h-[48px] grid-cols-[minmax(0,1fr)_180px_120px] items-center border-t border-[#E8E8E8] bg-transparent px-4">
+                    <div className="text-[13px] font-[600] leading-[18px] text-[#202020]">
+                      Total
+                    </div>
+                    <div />
+                    <div className="text-right text-[13px] font-[600] leading-[18px] text-[#202020]">
+                      {formatNumber(creditsUsed)}
+                    </div>
+                  </div>
                 </div>
 
                 {creditsReserved > 0 ? (

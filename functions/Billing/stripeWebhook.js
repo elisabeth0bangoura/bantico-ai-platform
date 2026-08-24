@@ -221,7 +221,6 @@ function eventCanResetAiCredits(
   return [
     "checkout.session.completed",
     "invoice.paid",
-    "invoice.payment_succeeded",
   ].includes(
     clean(eventType),
   );
@@ -1039,6 +1038,16 @@ async function syncSubscriptionToWorkspace({
       billingUpdate[
         "billing.aiCreditsReserved"
       ] = 0;
+
+      billingUpdate[
+        "billing.aiCreditUsageByFeature"
+      ] = {
+        discover_search: 0,
+        opportunity_analysis: 0,
+        relationship_enrichment: 0,
+        watchlist_analysis: 0,
+        reddit_reply: 0,
+      };
 
       if (aiCreditPeriod.key) {
         billingUpdate[

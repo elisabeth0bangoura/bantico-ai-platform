@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+
 import CreateOutreachListPage from "./CreateOutreachListPage";
 import DetailPage from "./DetailPage";
 
@@ -18,7 +19,6 @@ export default function OutreachPage() {
     };
 
     syncCreateMode();
-
     window.addEventListener("popstate", syncCreateMode);
 
     return () => {
@@ -39,9 +39,9 @@ export default function OutreachPage() {
   });
 
   return (
-    <>
+    <div className="relative h-full min-h-0 w-full min-w-0 overflow-hidden">
       <DetailPage />
       {isCreate ? <CreateOutreachListPage /> : null}
-    </>
+    </div>
   );
 }

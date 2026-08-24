@@ -356,6 +356,97 @@ function getPipelineWorkspaceRef(
   );
 }
 
+function usePipelineSidebarOverlap() {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [leftInset, setLeftInset] = useState(0);
+
+  useEffect(() => {
+    let resizeObserver: ResizeObserver | null = null;
+    let mutationObserver: MutationObserver | null = null;
+    let observedSidebar: HTMLElement | null = null;
+    let observedParent: HTMLElement | null = null;
+    let frame = 0;
+
+    const update = () => {
+      window.cancelAnimationFrame(frame);
+
+      frame = window.requestAnimationFrame(() => {
+        const shell = shellRef.current;
+        const parent = shell?.parentElement;
+
+        if (!shell || !parent || window.innerWidth < 768) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebar =
+          Array.from(document.querySelectorAll<HTMLElement>("aside"))
+            .map((element) => ({
+              element,
+              rect: element.getBoundingClientRect(),
+              style: window.getComputedStyle(element),
+            }))
+            .filter(
+              ({ rect, style }) =>
+                style.position === "fixed" &&
+                rect.left <= 1 &&
+                rect.width >= 40 &&
+                rect.width <= 360 &&
+                rect.height >= window.innerHeight * 0.45,
+            )
+            .sort((a, b) => b.rect.width - a.rect.width)[0]?.element || null;
+
+        if (!sidebar) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebarRect = sidebar.getBoundingClientRect();
+        const parentRect = parent.getBoundingClientRect();
+
+        const overlap =
+          parentRect.left >= sidebarRect.right - 1
+            ? 0
+            : Math.max(
+                0,
+                Math.min(sidebarRect.right, parentRect.right) - parentRect.left,
+              );
+
+        const nextInset = Math.round(overlap);
+        setLeftInset((current) => (current === nextInset ? current : nextInset));
+
+        if (sidebar !== observedSidebar || parent !== observedParent) {
+          resizeObserver?.disconnect();
+          resizeObserver = new ResizeObserver(update);
+          resizeObserver.observe(sidebar);
+          resizeObserver.observe(parent);
+          observedSidebar = sidebar;
+          observedParent = parent;
+        }
+      });
+    };
+
+    update();
+
+    mutationObserver = new MutationObserver(update);
+    mutationObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+
+    window.addEventListener("resize", update, { passive: true });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  return { shellRef, leftInset };
+}
+
 function getPipelineWorkspaceChildDocRef(
   context: BanticoWorkspaceContext,
   ...pathSegments: string[]
@@ -5122,6 +5213,10 @@ const SETUP_KEY = "bantico:outreach:setup";
 
 export default function DetailPage() {
   const router = useRouter();
+  const {
+    shellRef: pipelineShellRef,
+    leftInset: pipelineSidebarInset,
+  } = usePipelineSidebarOverlap();
   const [urlSearch, setUrlSearch] = useState("");
 
   useEffect(() => {
@@ -8703,6 +8798,8 @@ export default function DetailPage() {
 
   return (
     <div
+      ref={pipelineShellRef}
+      data-pipeline-sidebar-inset={pipelineSidebarInset}
       className={[
         "bantico-campaigns-shell relative h-full min-h-0 min-w-0 w-full max-w-full overflow-hidden rounded-[18px] border border-[#F0F0F0] bg-[#FAFAFA] text-[var(--fg-3)] antialiased shadow-none",
         "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
@@ -8712,6 +8809,15 @@ export default function DetailPage() {
           fontFamily:
             '"OpenRunde","Inter",ui-sans-serif,system-ui,sans-serif',
           letterSpacing: "-0.02em",
+          marginLeft: pipelineSidebarInset
+            ? `${pipelineSidebarInset}px`
+            : undefined,
+          width: pipelineSidebarInset
+            ? `calc(100% - ${pipelineSidebarInset}px)`
+            : "100%",
+          maxWidth: pipelineSidebarInset
+            ? `calc(100% - ${pipelineSidebarInset}px)`
+            : "100%",
           ["--background" as any]: "#ffffff",
           ["--background-subtle" as any]: "#fafafa",
           ["--bg-1" as any]: "#ffffff",
@@ -8735,40 +8841,6 @@ export default function DetailPage() {
       }
     >
       <style jsx global>{`
-        :root {
-          --background: #fff;
-          --background-subtle: #fafafa;
-          --bg-1: #fff;
-          --bg-2: #f5f5f5;
-          --bg-3: #f0f0f0;
-          --bg-4: #e8e8e8;
-          --fg-1: #b3b3b3;
-          --fg-2: #999;
-          --fg-3: #666;
-          --fg-4: #181925;
-          --bg-a1: #00000008;
-          --bg-a2: #0000000d;
-          --bg-a3: #00000014;
-          --bg-a4: #0000001f;
-          --fg-a1: #0000004d;
-          --fg-a2: #0006;
-          --fg-a3: #0009;
-          --fg-a4: #181925e0;
-          --brand: #4f3bf4;
-          --brand-soft: #e8e5ff;
-          --brand-ring: #c9c2ff;
-        }
-
-        html,
-        body {
-          background: var(--background);
-          color: var(--fg-3);
-          font-family:
-            OpenRunde, "Open Runde", Inter, ui-sans-serif, system-ui,
-            sans-serif;
-          letter-spacing: -0.02em;
-        }
-
         .bantico-campaigns-shell,
         .bantico-campaigns-shell .hide-scrollbar,
         .bantico-campaigns-shell .campaign-table-scroll,

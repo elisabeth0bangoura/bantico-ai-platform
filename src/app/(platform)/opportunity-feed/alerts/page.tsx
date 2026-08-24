@@ -42,7 +42,6 @@ import {
   Flame,
   MessageCircle,
   MoreHorizontal,
-  PanelLeft,
   Plus,
   Rows3,
   Search,
@@ -420,6 +419,97 @@ function getWorkspaceDocumentRef(
     "WorkSpace",
     workspaceId,
   );
+}
+
+function useOpportunityFeedSidebarOverlap() {
+  const shellRef = useRef<HTMLElement | null>(null);
+  const [leftInset, setLeftInset] = useState(0);
+
+  useEffect(() => {
+    let resizeObserver: ResizeObserver | null = null;
+    let mutationObserver: MutationObserver | null = null;
+    let observedSidebar: HTMLElement | null = null;
+    let observedParent: HTMLElement | null = null;
+    let frame = 0;
+
+    const update = () => {
+      window.cancelAnimationFrame(frame);
+
+      frame = window.requestAnimationFrame(() => {
+        const shell = shellRef.current;
+        const parent = shell?.parentElement;
+
+        if (!shell || !parent || window.innerWidth < 768) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebar =
+          Array.from(document.querySelectorAll<HTMLElement>("aside"))
+            .map((element) => ({
+              element,
+              rect: element.getBoundingClientRect(),
+              style: window.getComputedStyle(element),
+            }))
+            .filter(
+              ({ rect, style }) =>
+                style.position === "fixed" &&
+                rect.left <= 1 &&
+                rect.width >= 40 &&
+                rect.width <= 360 &&
+                rect.height >= window.innerHeight * 0.45,
+            )
+            .sort((a, b) => b.rect.width - a.rect.width)[0]?.element || null;
+
+        if (!sidebar) {
+          setLeftInset(0);
+          return;
+        }
+
+        const sidebarRect = sidebar.getBoundingClientRect();
+        const parentRect = parent.getBoundingClientRect();
+
+        const overlap =
+          parentRect.left >= sidebarRect.right - 1
+            ? 0
+            : Math.max(
+                0,
+                Math.min(sidebarRect.right, parentRect.right) - parentRect.left,
+              );
+
+        const nextInset = Math.round(overlap);
+        setLeftInset((current) => (current === nextInset ? current : nextInset));
+
+        if (sidebar !== observedSidebar || parent !== observedParent) {
+          resizeObserver?.disconnect();
+          resizeObserver = new ResizeObserver(update);
+          resizeObserver.observe(sidebar);
+          resizeObserver.observe(parent);
+          observedSidebar = sidebar;
+          observedParent = parent;
+        }
+      });
+    };
+
+    update();
+
+    mutationObserver = new MutationObserver(update);
+    mutationObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+
+    window.addEventListener("resize", update, { passive: true });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  return { shellRef, leftInset };
 }
 
 const DEFAULT_COLUMN_WIDTHS: Record<ColumnKey, number> = {
@@ -1563,6 +1653,10 @@ function OpportunityHoverCard({
 function OpportunityFeedPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const {
+    shellRef: opportunityFeedShellRef,
+    leftInset: opportunityFeedSidebarInset,
+  } = useOpportunityFeedSidebarOverlap();
   const selectedSearchId = searchParams.get("trackedSearchId")?.trim() || "";
   const selectedPersonKey = searchParams.get("person")?.trim() || "";
 
@@ -2930,10 +3024,21 @@ function OpportunityFeedPageContent() {
 
   return (
     <main
+      ref={opportunityFeedShellRef}
+      data-opportunity-sidebar-inset={opportunityFeedSidebarInset}
       className="relative flex h-[100dvh] min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-[#FAFAFA] text-[#101112]"
       style={{
         fontFamily:
           "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+        marginLeft: opportunityFeedSidebarInset
+          ? `${opportunityFeedSidebarInset}px`
+          : undefined,
+        width: opportunityFeedSidebarInset
+          ? `calc(100% - ${opportunityFeedSidebarInset}px)`
+          : "100%",
+        maxWidth: opportunityFeedSidebarInset
+          ? `calc(100% - ${opportunityFeedSidebarInset}px)`
+          : "100%",
       }}
       onClick={() => {
         setOpenMenu(null);
@@ -2943,15 +3048,6 @@ function OpportunityFeedPageContent() {
     >
       <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ececef] bg-[#FAFAFA] px-[12px]">
         <div className="flex min-w-0 items-center gap-[8px]">
-          <button
-            type="button"
-            aria-label="Toggle sidebar"
-            className="flex h-[28px] w-[28px] shrink-0 items-center justify-center text-[#4f5155] hover:bg-black/[0.04]"
-            style={{ borderRadius: 7 }}
-          >
-            <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.8} />
-          </button>
-
           <div className="flex min-w-0 items-center gap-[7px]">
             <Target className="h-[15px] w-[15px] shrink-0 text-[#55575b]" strokeWidth={1.8} />
             <h1 className="truncate text-[14px] font-[500] text-[#26272a]">

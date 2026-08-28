@@ -12,6 +12,25 @@ import {
   ChevronDown,
 } from "lucide-react";
 
+import {
+  onAuthStateChanged,
+  updateProfile,
+  type User,
+} from "firebase/auth";
+
+import {
+  doc,
+  getDoc,
+  serverTimestamp,
+  updateDoc,
+  type DocumentReference,
+} from "firebase/firestore";
+
+import {
+  auth,
+  db,
+} from "@/lib/firebaseClient";
+
 type ProfileForm = {
   firstName: string;
   lastName: string;
@@ -45,12 +64,77 @@ const TIMEZONES: SelectOption[] = [
 ];
 
 const INITIAL_FORM: ProfileForm = {
-  firstName: "Jasmine",
-  lastName: "Anderson",
-  email: "elisabeth97bangoura@gmail.com",
+  firstName: "",
+  lastName: "",
+  email: "",
   language: "en-US",
   timezone: "Europe/Berlin",
 };
+
+function cleanId(value: unknown) {
+  const raw = String(
+    value ?? "",
+  ).trim();
+
+  if (
+    !raw ||
+    raw === "null" ||
+    raw === "undefined" ||
+    raw === "[object Object]"
+  ) {
+    return "";
+  }
+
+  return raw;
+}
+
+function getActiveWorkspaceIds() {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  return {
+    organisationId:
+      cleanId(
+        window.sessionStorage.getItem(
+          "bantico.signup.organisationId",
+        ),
+      ) ||
+      cleanId(
+        window.localStorage.getItem(
+          "banticoOrganisationId",
+        ),
+      ) ||
+      cleanId(
+        window.localStorage.getItem(
+          "organisationId",
+        ),
+      ),
+
+    workspaceId:
+      cleanId(
+        window.sessionStorage.getItem(
+          "bantico.signup.workspaceId",
+        ),
+      ) ||
+      cleanId(
+        window.localStorage.getItem(
+          "bantico:selectedWorkspaceId",
+        ),
+      ) ||
+      cleanId(
+        window.localStorage.getItem(
+          "workspaceId",
+        ),
+      ),
+  };
+}
 
 function WhiteCardSelect({
   value,
@@ -231,6 +315,36 @@ function WhiteCardSelect({
 }
 
 export default function ProfileSettingsPage() {
+  const [
+    currentUser,
+    setCurrentUser,
+  ] =
+    useState<User | null>(
+      null,
+    );
+
+  const [
+    personRef,
+    setPersonRef,
+  ] =
+    useState<DocumentReference | null>(
+      null,
+    );
+
+  const [
+    loading,
+    setLoading,
+  ] =
+    useState(true);
+
+  const [
+    saveError,
+    setSaveError,
+  ] =
+    useState<string | null>(
+      null,
+    );
+
   const [form, setForm] =
     useState<ProfileForm>(
       INITIAL_FORM,
@@ -246,6 +360,150 @@ export default function ProfileSettingsPage() {
 
   const [saving, setSaving] =
     useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const unsubscribe =
+      onAuthStateChanged(
+        auth,
+        async (user) => {
+          setCurrentUser(user);
+          setSaveError(null);
+
+          if (!user) {
+            setPersonRef(null);
+            setForm(INITIAL_FORM);
+            setSavedForm(
+              INITIAL_FORM,
+            );
+            setLoading(false);
+            return;
+          }
+
+          const {
+            organisationId,
+            workspaceId,
+          } =
+            getActiveWorkspaceIds();
+
+          if (
+            !organisationId ||
+            !workspaceId
+          ) {
+            setPersonRef(null);
+            setSaveError(
+              "Active workspace could not be resolved.",
+            );
+            setLoading(false);
+            return;
+          }
+
+          setLoading(true);
+
+          try {
+            /*
+             * IMPORTANT:
+             * Use the CURRENT signed-in user's People/{uid} document
+             * in the CURRENT workspace. This is the same member record
+             * created during team signup.
+             */
+            const ref =
+              doc(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+                workspaceId,
+                "People",
+                user.uid,
+              );
+
+            const snapshot =
+              await getDoc(ref);
+
+            if (cancelled) {
+              return;
+            }
+
+            if (
+              !snapshot.exists()
+            ) {
+              setPersonRef(null);
+              setSaveError(
+                "Your workspace profile could not be found.",
+              );
+              setLoading(false);
+              return;
+            }
+
+            const person =
+              snapshot.data();
+
+            const nextForm:
+              ProfileForm = {
+              firstName:
+                String(
+                  person.firstName ||
+                    "",
+                ).trim(),
+
+              lastName:
+                String(
+                  person.lastName ||
+                    "",
+                ).trim(),
+
+              email:
+                String(
+                  person.email ||
+                    user.email ||
+                    "",
+                ).trim(),
+
+              language:
+                String(
+                  person.language ||
+                    "en-US",
+                ).trim(),
+
+              timezone:
+                String(
+                  person.timezone ||
+                    "Europe/Berlin",
+                ).trim(),
+            };
+
+            setPersonRef(ref);
+            setForm(nextForm);
+            setSavedForm(
+              nextForm,
+            );
+          } catch (error) {
+            console.error(
+              "Failed to load current profile:",
+              error,
+            );
+
+            if (!cancelled) {
+              setPersonRef(null);
+              setSaveError(
+                "Your profile could not be loaded.",
+              );
+            }
+          } finally {
+            if (!cancelled) {
+              setLoading(false);
+            }
+          }
+        },
+      );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
 
   const hasChanges = useMemo(
     () =>
@@ -273,18 +531,90 @@ export default function ProfileSettingsPage() {
 
     if (
       !hasChanges ||
-      saving
+      saving ||
+      loading
     ) {
       return;
     }
 
+    if (
+      !currentUser ||
+      !personRef
+    ) {
+      setSaveError(
+        "Your workspace profile could not be found.",
+      );
+      return;
+    }
+
+    const firstName =
+      form.firstName.trim();
+
+    const lastName =
+      form.lastName.trim();
+
+    if (!firstName) {
+      setSaveError(
+        "First name is required.",
+      );
+      return;
+    }
+
+    const fullName =
+      [firstName, lastName]
+        .filter(Boolean)
+        .join(" ");
+
     setSaving(true);
+    setSaveError(null);
 
     try {
-      // Replace this with your Firestore/profile update call.
-      await Promise.resolve();
+      await updateDoc(
+        personRef,
+        {
+          firstName,
+          lastName,
+          fullName,
+          name:
+            fullName,
+          language:
+            form.language,
+          timezone:
+            form.timezone,
+          updatedAt:
+            serverTimestamp(),
+        },
+      );
 
-      setSavedForm(form);
+      await updateProfile(
+        currentUser,
+        {
+          displayName:
+            fullName,
+        },
+      );
+
+      const nextForm = {
+        ...form,
+        firstName,
+        lastName,
+      };
+
+      setForm(nextForm);
+      setSavedForm(
+        nextForm,
+      );
+    } catch (error) {
+      console.error(
+        "Failed to update current profile:",
+        error,
+      );
+
+      setSaveError(
+        error instanceof Error
+          ? error.message
+          : "Your profile could not be updated.",
+      );
     } finally {
       setSaving(false);
     }
@@ -413,15 +743,24 @@ export default function ProfileSettingsPage() {
                 type="submit"
                 disabled={
                   !hasChanges ||
-                  saving
+                  saving ||
+                  loading
                 }
                 className="inline-flex h-8 shrink-0 items-center justify-center rounded-md border-[0.5px] border-black bg-black px-3 text-[12px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] outline-none transition hover:bg-[#171717] disabled:cursor-default disabled:border-black/[0.08] disabled:bg-black/[0.04] disabled:text-black/25 disabled:shadow-none"
               >
                 {saving
                   ? "Updating…"
-                  : "Update"}
+                  : loading
+                    ? "Loading…"
+                    : "Update"}
               </button>
             </div>
+
+            {saveError ? (
+              <p className="mt-3 text-[12px] font-[450] text-[#b42318]">
+                {saveError}
+              </p>
+            ) : null}
           </form>
         </div>
       </div>

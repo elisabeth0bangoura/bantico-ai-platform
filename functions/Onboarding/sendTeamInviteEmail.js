@@ -114,7 +114,16 @@ function makeInviteToken() {
     .slice(2, 14)}`;
 }
 
-function buildInviteUrl({
+function generateLoginCode() {
+  return String(
+    Math.floor(
+      100000 +
+        Math.random() * 900000,
+    ),
+  );
+}
+
+function buildInviteNextPath({
   organisationId,
   workspaceId,
   inviteId,
@@ -128,20 +137,30 @@ function buildInviteUrl({
       login_hint: inviteeEmail,
     });
 
-  const next =
-    `/team/invite/${encodeURIComponent(
-      workspaceId,
-    )}/${encodeURIComponent(
-      inviteId,
-    )}?${inviteParams.toString()}`;
+  return `/team/invite/${encodeURIComponent(
+    workspaceId,
+  )}/${encodeURIComponent(
+    inviteId,
+  )}?${inviteParams.toString()}`;
+}
 
-  const loginParams =
+function buildInviteUrl({
+  inviteeEmail,
+  loginCode,
+  next,
+  role,
+}) {
+  const signupParams =
     new URLSearchParams({
+      email: inviteeEmail,
+      code: loginCode,
+      team_invite: "1",
       next,
-      login_hint: inviteeEmail,
+      invite_role:
+        normalizeRole(role),
     });
 
-  return `${APP_URL}/login?${loginParams.toString()}`;
+  return `${APP_URL}/team-signup/create-profile?${signupParams.toString()}`;
 }
 
 function inviteEmailHtml({
@@ -558,6 +577,8 @@ const sendTeamInviteEmail =
         requestedInviteToken;
 
       let inviteUrl = "";
+      let inviteNext = "";
+      let inviteLoginCode = "";
 
       const inviterName =
         clean(sender.fullName) ||
@@ -627,14 +648,87 @@ const sendTeamInviteEmail =
           }
         }
 
-        inviteUrl =
-          buildInviteUrl({
+        inviteNext =
+          buildInviteNextPath({
             organisationId,
             workspaceId,
             inviteId,
             inviteToken,
             inviteeEmail:
               email,
+          });
+
+        const otpRef =
+          db
+            .collection("emailOtp")
+            .doc(email);
+
+        const previousOtpSnapshot =
+          await otpRef.get();
+
+        const previousOtp =
+          previousOtpSnapshot.exists
+            ? previousOtpSnapshot.data() || {}
+            : {};
+
+        const previousCode =
+          clean(previousOtp.code);
+
+        const canReuseInviteCode =
+          previousOtp.authContext ===
+            "team_invite" &&
+          previousOtp.next ===
+            inviteNext &&
+          previousOtp.used !== true &&
+          /^\d{6}$/.test(
+            previousCode,
+          ) &&
+          Number(
+            previousOtp.expiresAtMs ||
+              0,
+          ) > Date.now();
+
+        inviteLoginCode =
+          canReuseInviteCode
+            ? previousCode
+            : generateLoginCode();
+
+        const inviteExpiresAtMs =
+          Date.now() +
+          INVITE_EXPIRY_MS;
+
+        await otpRef.set(
+          {
+            email,
+            code:
+              inviteLoginCode,
+            authContext:
+              "team_invite",
+            next:
+              inviteNext,
+            expiresAtMs:
+              inviteExpiresAtMs,
+            lastSentAtMs:
+              Date.now(),
+            updatedAt:
+              FieldValue
+                .serverTimestamp(),
+            used: false,
+          },
+          {
+            merge: true,
+          },
+        );
+
+        inviteUrl =
+          buildInviteUrl({
+            inviteeEmail:
+              email,
+            loginCode:
+              inviteLoginCode,
+            next:
+              inviteNext,
+            role,
           });
 
         const payload = {
@@ -672,8 +766,7 @@ const sendTeamInviteEmail =
             inviterName,
 
           expiresAtMs:
-            Date.now() +
-            INVITE_EXPIRY_MS,
+            inviteExpiresAtMs,
 
           updatedAt:
             FieldValue
@@ -858,6 +951,9 @@ This invitation expires in 7 days.`,
           inviteId,
           inviteToken,
           inviteUrl,
+          inviteNext,
+          inviteFlow:
+            "direct_team_signup",
 
           email,
           role,

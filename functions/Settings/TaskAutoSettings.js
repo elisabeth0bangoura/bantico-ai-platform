@@ -678,6 +678,340 @@ function normalizeMessage(document) {
   };
 }
 
+
+function normalizeComparableRequestText(
+  value,
+) {
+  return cleanText(
+    value,
+    12000,
+  )
+    .toLowerCase()
+    .replace(
+      /[“”"'`´]/g,
+      "",
+    )
+    .replace(
+      /[^a-z0-9@._\s-]+/g,
+      " ",
+    )
+    .replace(
+      /\s+/g,
+      " ",
+    )
+    .trim();
+}
+
+function buildDirectRequestTaskTitle({
+  text,
+  participantName,
+  redditUsername,
+}) {
+  const normalized =
+    normalizeComparableRequestText(
+      text,
+    );
+
+  const target =
+    redditUsername
+      ? `u/${redditUsername}`
+      : cleanText(
+          participantName,
+          160,
+        ) ||
+        "Reddit contact";
+
+  /*
+   * A single inbound message can request multiple deliverables.
+   *
+   * Example:
+   *   "Could you send me the proposal and your pricing?"
+   *
+   * We keep ONE task, but include every requested deliverable:
+   *   "Send proposal and pricing to u/..."
+   */
+  const deliverableMatchers = [
+    {
+      label:
+        "contact details",
+      pattern:
+        /\b(contact details?|contact info(?:rmation)?)\b/,
+    },
+    {
+      label:
+        "company details",
+      pattern:
+        /\b(company details?|company info(?:rmation)?|business details?|business info(?:rmation)?)\b/,
+    },
+    {
+      label:
+        "pricing",
+      pattern:
+        /\b(pricing|price|prices|pricing details|quote|quotation)\b/,
+    },
+    {
+      label:
+        "link",
+      pattern:
+        /\b(link|url)\b/,
+    },
+    {
+      label:
+        "proposal",
+      pattern:
+        /\bproposal\b/,
+    },
+    {
+      label:
+        "contract",
+      pattern:
+        /\b(contract|agreement)\b/,
+    },
+    {
+      label:
+        "case study",
+      pattern:
+        /\b(case study|case studies)\b/,
+    },
+    {
+      label:
+        "deck",
+      pattern:
+        /\b(deck|pitch deck|presentation)\b/,
+    },
+  ];
+
+  const deliverables =
+    deliverableMatchers
+      .map(
+        ({
+          label,
+          pattern,
+        }) => {
+          const match =
+            normalized.match(
+              pattern,
+            );
+
+          return match
+            ? {
+                label,
+                index:
+                  match.index ?? 0,
+              }
+            : null;
+        },
+      )
+      .filter(Boolean)
+      .sort(
+        (
+          first,
+          second,
+        ) =>
+          first.index -
+          second.index,
+      )
+      .map(
+        (item) =>
+          item.label,
+      );
+
+  if (
+    deliverables.length > 0
+  ) {
+    let deliverableText = "";
+
+    if (
+      deliverables.length === 1
+    ) {
+      deliverableText =
+        deliverables[0];
+    } else if (
+      deliverables.length === 2
+    ) {
+      deliverableText =
+        `${deliverables[0]} and ${deliverables[1]}`;
+    } else {
+      deliverableText =
+        `${deliverables
+          .slice(
+            0,
+            -1,
+          )
+          .join(", ")}, and ${
+          deliverables[
+            deliverables.length -
+              1
+          ]
+        }`;
+    }
+
+    return `Send ${deliverableText} to ${target}`;
+  }
+
+  if (
+    /\b(schedule|book|set up|setup)\b/.test(
+      normalized,
+    ) &&
+    /\b(call|meeting|demo)\b/.test(
+      normalized,
+    )
+  ) {
+    return `Schedule a call with ${target}`;
+  }
+
+  if (
+    /\b(call me|give me a call)\b/.test(
+      normalized,
+    )
+  ) {
+    return `Call ${target}`;
+  }
+
+  if (
+    /\b(email me|send me an email)\b/.test(
+      normalized,
+    )
+  ) {
+    return `Email ${target}`;
+  }
+
+  return `Respond to request from ${target}`;
+}
+
+function detectDirectInboundTaskRequest({
+  latestMessage,
+  participantName,
+  redditUsername,
+}) {
+  if (
+    !latestMessage ||
+    latestMessage.direction !==
+      "inbound"
+  ) {
+    return null;
+  }
+
+  const text =
+    cleanText(
+      latestMessage.text,
+      12000,
+    );
+
+  const normalized =
+    normalizeComparableRequestText(
+      text,
+    );
+
+  if (!normalized) {
+    return null;
+  }
+
+  /*
+   * High-precision request patterns only.
+   *
+   * These are deliberately narrower than the AI rules because
+   * this path creates a REAL task without waiting for AI.
+   */
+  const directRequestPatterns = [
+    /\b(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:send|share|provide|give|email|forward|confirm|prepare|schedule|book|call|reply|respond)\b/,
+    /\bplease\s+(?:send|share|provide|give|email|forward|confirm|prepare|schedule|book|call|reply|respond)\b/,
+    /^(?:send|share|provide|give|email|forward|confirm|prepare|schedule|book|call|reply|respond)\b/,
+    /\b(?:can|could|would)\s+we\s+(?:schedule|book|set up|setup)\b/,
+    /\b(?:when|what time)\s+(?:can|could)\s+we\s+(?:talk|meet|call)\b/,
+  ];
+
+  const matchesDirectRequest =
+    directRequestPatterns.some(
+      (pattern) =>
+        pattern.test(
+          normalized,
+        ),
+    );
+
+  if (
+    !matchesDirectRequest
+  ) {
+    return null;
+  }
+
+  return {
+    shouldCreateTask:
+      true,
+
+    explicitRequest:
+      true,
+
+    taskTitle:
+      buildDirectRequestTaskTitle({
+        text,
+        participantName,
+        redditUsername,
+      }),
+
+    dueDate:
+      "",
+
+    reason:
+      "The latest inbound Reddit message directly asks the Bantico user to take a concrete action.",
+
+    confidence:
+      100,
+
+    evidence: [
+      text,
+    ],
+
+    taskUpdates: [],
+  };
+}
+
+function hasMatchingOpenTaskForDirectRequest({
+  openTasks,
+  latestMessage,
+  taskTitle,
+}) {
+  const requestText =
+    normalizeComparableRequestText(
+      latestMessage?.text,
+    );
+
+  const normalizedTitle =
+    normalizeComparableRequestText(
+      taskTitle,
+    );
+
+  return openTasks.some(
+    (task) => {
+      const taskMessage =
+        normalizeComparableRequestText(
+          task.sourceMessageText,
+        );
+
+      if (
+        requestText &&
+        taskMessage &&
+        requestText ===
+          taskMessage
+      ) {
+        return true;
+      }
+
+      const existingTitle =
+        normalizeComparableRequestText(
+          task.title,
+        );
+
+      return Boolean(
+        normalizedTitle &&
+        existingTitle &&
+        normalizedTitle ===
+          existingTitle,
+      );
+    },
+  );
+}
+
 async function loadRecentMessages(chatRef) {
   const messagesRef = chatRef.collection("messages");
   const documentsById = new Map();
@@ -891,6 +1225,17 @@ function normalizeTaskForAI(
         data.source ||
           data.creationSource,
         100,
+      ),
+
+    sourceMessageText:
+      cleanText(
+        data.sourceMessageText,
+        12000,
+      ),
+
+    sourceMessageId:
+      readString(
+        data.sourceMessageId,
       ),
   };
 }
@@ -1151,6 +1496,9 @@ async function analyzeConversationWithOpenAI({
                     "8. Existing tasks may only be completed when the conversation clearly proves the action happened, was delivered, was cancelled, or is no longer needed.",
                     "9. Existing tasks may only be updated when the conversation clearly changes the task or due date.",
                     `10. Today is ${today}. Resolve words like today/tomorrow/next week relative to this date.`,
+                    "11. IMPORTANT: if the latest INBOUND message directly asks the Bantico user to send, provide, share, confirm, prepare, schedule, book, call, email, reply with, or otherwise deliver something, that is a concrete task. shouldCreateTask MUST be true.",
+                    "12. For a direct inbound request like 'please send the contact details', 'can you send pricing?', 'send me the link', or 'can we schedule a call?', set explicitRequest=true and confidence to at least 90.",
+                    "13. explicitRequest must be false when the latest message is only a greeting, thank-you, reaction, vague interest, or does not directly ask the Bantico user to do something.",
                     "",
                     `Task creation mode: ${settings.taskCreationMode}.`,
                     `Automatic task updates enabled: ${settings.autoUpdateTasks ? "YES" : "NO"}.`,
@@ -1218,6 +1566,10 @@ async function analyzeConversationWithOpenAI({
                   false,
                 properties: {
                   shouldCreateTask: {
+                    type:
+                      "boolean",
+                  },
+                  explicitRequest: {
                     type:
                       "boolean",
                   },
@@ -1300,6 +1652,7 @@ async function analyzeConversationWithOpenAI({
                 },
                 required: [
                   "shouldCreateTask",
+                  "explicitRequest",
                   "taskTitle",
                   "dueDate",
                   "reason",
@@ -1372,6 +1725,9 @@ async function analyzeConversationWithOpenAI({
     analysis: {
       shouldCreateTask:
       analysis.shouldCreateTask ===
+      true,
+    explicitRequest:
+      analysis.explicitRequest ===
       true,
     taskTitle:
       cleanText(
@@ -1462,6 +1818,177 @@ async function analyzeConversationWithOpenAI({
   };
 }
 
+
+function getPersonTaskAssignee(
+  document,
+) {
+  if (
+    !document ||
+    !document.exists
+  ) {
+    return null;
+  }
+
+  const data =
+    document.data() || {};
+
+  const status =
+    readString(
+      data.status,
+    ).toLowerCase();
+
+  if (
+    [
+      "inactive",
+      "disabled",
+      "removed",
+      "deleted",
+    ].includes(status)
+  ) {
+    return null;
+  }
+
+  const assignedToId =
+    readString(
+      data.id ||
+        data.uid ||
+        data.userId ||
+        document.id,
+    ) ||
+    document.id;
+
+  const assignedToEmail =
+    readString(
+      data.email ||
+        data.userEmail ||
+        data.memberEmail,
+    ).toLowerCase();
+
+  const assignedTo =
+    cleanText(
+      data.fullName ||
+        data.displayName ||
+        data.name ||
+        [
+          data.firstName,
+          data.lastName,
+        ]
+          .map(readString)
+          .filter(Boolean)
+          .join(" ") ||
+        assignedToEmail ||
+        "Bantico user",
+      300,
+    );
+
+  return {
+    assignedTo,
+    assignedToId,
+    assignedToEmail,
+  };
+}
+
+async function resolveDefaultTaskAssignee({
+  workspaceRef,
+  workspaceSnapshot,
+}) {
+  const workspace =
+    workspaceSnapshot?.exists
+      ? workspaceSnapshot.data() || {}
+      : {};
+
+  const peopleRef =
+    workspaceRef.collection(
+      "People",
+    );
+
+  const ownerUid =
+    readString(
+      workspace.ownerUid ||
+        workspace.ownerId ||
+        workspace.userId,
+    );
+
+  if (ownerUid) {
+    const directOwner =
+      await peopleRef
+        .doc(ownerUid)
+        .get();
+
+    const assignee =
+      getPersonTaskAssignee(
+        directOwner,
+      );
+
+    if (assignee) {
+      return assignee;
+    }
+  }
+
+  try {
+    const ownerSnapshot =
+      await peopleRef
+        .where(
+          "isOwner",
+          "==",
+          true,
+        )
+        .limit(1)
+        .get();
+
+    if (
+      !ownerSnapshot.empty
+    ) {
+      const assignee =
+        getPersonTaskAssignee(
+          ownerSnapshot.docs[0],
+        );
+
+      if (assignee) {
+        return assignee;
+      }
+    }
+  } catch (error) {
+    logger.debug(
+      "TaskAutoSettings could not query workspace owner People document",
+      {
+        workspacePath:
+          workspaceRef.path,
+        error:
+          getErrorMessage(error),
+      },
+    );
+  }
+
+  const peopleSnapshot =
+    await peopleRef
+      .limit(25)
+      .get();
+
+  for (
+    const document
+    of peopleSnapshot.docs
+  ) {
+    const assignee =
+      getPersonTaskAssignee(
+        document,
+      );
+
+    if (assignee) {
+      return assignee;
+    }
+  }
+
+  return {
+    assignedTo:
+      "Bantico user",
+    assignedToId:
+      ownerUid || "",
+    assignedToEmail:
+      "",
+  };
+}
+
 function getTaskRecordFields({
   relationshipDocument,
   redditUsername,
@@ -1525,6 +2052,7 @@ async function createSuggestedTask({
   latestMessage,
   organisationId,
   workspaceId,
+  taskAssignee,
 }) {
   const title =
     analysis.taskTitle;
@@ -1547,7 +2075,9 @@ async function createSuggestedTask({
     `reddit_${hash(
       [
         chatId,
-        chatSignature,
+        latestMessage?.id ||
+          latestMessage?.timestamp ||
+          chatSignature,
         title.toLowerCase(),
       ].join("|"),
       32,
@@ -1625,6 +2155,17 @@ async function createSuggestedTask({
         relationshipDocument?.id ||
         null,
       ...record,
+
+      assignedTo:
+        taskAssignee?.assignedTo ||
+        "Bantico user",
+      assignedToId:
+        taskAssignee?.assignedToId ||
+        "",
+      assignedToEmail:
+        taskAssignee?.assignedToEmail ||
+        "",
+
       organisationId,
       workspaceId,
       taskCreationMode:
@@ -1662,6 +2203,481 @@ async function createSuggestedTask({
   };
 }
 
+
+function getTaskSourceIdentity({
+  chatId,
+  latestMessage,
+}) {
+  const normalizedText =
+    normalizeComparableRequestText(
+      latestMessage?.text,
+    );
+
+  const timestampMs =
+    Number(
+      latestMessage?.timestampMs,
+    ) ||
+    (
+      latestMessage?.timestamp
+        ? Date.parse(
+            latestMessage.timestamp,
+          )
+        : 0
+    );
+
+  /*
+   * Prefer original message time + normalized text.
+   *
+   * This is intentionally stronger than using only the Firestore
+   * document/message ID because the same Reddit message can sometimes
+   * be synced twice under different local document IDs.
+   */
+  if (
+    timestampMs > 0 &&
+    normalizedText
+  ) {
+    return [
+      "reddit",
+      chatId,
+      Math.floor(
+        timestampMs / 1000,
+      ),
+      hash(
+        normalizedText,
+        32,
+      ),
+    ].join("|");
+  }
+
+  const sourceMessageId =
+    readString(
+      latestMessage?.id,
+    );
+
+  if (sourceMessageId) {
+    return [
+      "reddit",
+      chatId,
+      sourceMessageId,
+    ].join("|");
+  }
+
+  if (normalizedText) {
+    return [
+      "reddit",
+      chatId,
+      hash(
+        normalizedText,
+        32,
+      ),
+    ].join("|");
+  }
+
+  return "";
+}
+
+function getTaskSourceDedupeRef({
+  workspaceRef,
+  chatId,
+  latestMessage,
+}) {
+  const identity =
+    getTaskSourceIdentity({
+      chatId,
+      latestMessage,
+    });
+
+  if (!identity) {
+    return null;
+  }
+
+  return workspaceRef
+    .collection(
+      "taskAutomationDedupe",
+    )
+    .doc(
+      `reddit_message_${hash(
+        identity,
+        40,
+      )}`,
+    );
+}
+
+async function findExistingTaskForSourceMessage({
+  workspaceRef,
+  relationshipDocument,
+  latestMessage,
+}) {
+  const sourceMessageId =
+    readString(
+      latestMessage?.id,
+    );
+
+  const sourceMessageText =
+    cleanText(
+      latestMessage?.text,
+      12000,
+    );
+
+  const sourceTimestampMs =
+    Number(
+      latestMessage?.timestampMs,
+    ) ||
+    (
+      latestMessage?.timestamp
+        ? Date.parse(
+            latestMessage.timestamp,
+          )
+        : 0
+    );
+
+  const taskCollections = [
+    workspaceRef.collection(
+      "tasks",
+    ),
+  ];
+
+  if (
+    relationshipDocument
+  ) {
+    taskCollections.unshift(
+      relationshipDocument.ref.collection(
+        "tasks",
+      ),
+    );
+  }
+
+  for (
+    const tasksRef
+    of taskCollections
+  ) {
+    if (sourceMessageId) {
+      try {
+        const byId =
+          await tasksRef
+            .where(
+              "sourceMessageId",
+              "==",
+              sourceMessageId,
+            )
+            .limit(1)
+            .get();
+
+        if (!byId.empty) {
+          return byId.docs[0];
+        }
+      } catch (error) {
+        logger.debug(
+          "TaskAutoSettings could not check sourceMessageId task duplicate",
+          {
+            taskCollectionPath:
+              tasksRef.path,
+            sourceMessageId,
+            error:
+              getErrorMessage(error),
+          },
+        );
+      }
+    }
+
+    /*
+     * Extra protection for duplicated Reddit sync records that have
+     * different local IDs but represent the same Reddit message.
+     *
+     * Only treat equal text as the same message when its original
+     * timestamp is also effectively the same.
+     */
+    if (
+      sourceMessageText &&
+      sourceTimestampMs > 0
+    ) {
+      try {
+        const byText =
+          await tasksRef
+            .where(
+              "sourceMessageText",
+              "==",
+              sourceMessageText,
+            )
+            .limit(10)
+            .get();
+
+        const matching =
+          byText.docs.find(
+            (document) => {
+              const data =
+                document.data() ||
+                {};
+
+              const existingAt =
+                toMillis(
+                  data.sourceMessageAt,
+                );
+
+              return Boolean(
+                existingAt > 0 &&
+                Math.abs(
+                  existingAt -
+                    sourceTimestampMs,
+                ) <= 1000,
+              );
+            },
+          );
+
+        if (matching) {
+          return matching;
+        }
+      } catch (error) {
+        logger.debug(
+          "TaskAutoSettings could not check sourceMessageText task duplicate",
+          {
+            taskCollectionPath:
+              tasksRef.path,
+            error:
+              getErrorMessage(error),
+          },
+        );
+      }
+    }
+  }
+
+  return null;
+}
+
+async function claimTaskSourceMessage({
+  workspaceRef,
+  chatId,
+  latestMessage,
+  title,
+}) {
+  const dedupeRef =
+    getTaskSourceDedupeRef({
+      workspaceRef,
+      chatId,
+      latestMessage,
+    });
+
+  if (!dedupeRef) {
+    return {
+      claimed:
+        true,
+      dedupeRef:
+        null,
+    };
+  }
+
+  const result =
+    await db.runTransaction(
+      async (
+        transaction,
+      ) => {
+        const snapshot =
+          await transaction.get(
+            dedupeRef,
+          );
+
+        if (
+          snapshot.exists
+        ) {
+          const data =
+            snapshot.data() ||
+            {};
+
+          const status =
+            readString(
+              data.status,
+            ).toLowerCase();
+
+          if (
+            status ===
+              "created" ||
+            status ===
+              "handled"
+          ) {
+            return {
+              claimed:
+                false,
+              reason:
+                "source_message_already_handled",
+              taskPath:
+                readString(
+                  data.taskPath,
+                ),
+            };
+          }
+
+          const processingAtMs =
+            toMillis(
+              data.processingStartedAt,
+            );
+
+          if (
+            status ===
+              "processing" &&
+            processingAtMs > 0 &&
+            Date.now() -
+              processingAtMs <
+              5 * 60 * 1000
+          ) {
+            return {
+              claimed:
+                false,
+              reason:
+                "source_message_processing",
+              taskPath:
+                readString(
+                  data.taskPath,
+                ),
+            };
+          }
+        }
+
+        transaction.set(
+          dedupeRef,
+          {
+            status:
+              "processing",
+            redditChatId:
+              chatId,
+            sourceMessageId:
+              readString(
+                latestMessage?.id,
+              ) ||
+              null,
+            sourceMessageText:
+              cleanText(
+                latestMessage?.text,
+                12000,
+              ) ||
+              null,
+            sourceMessageAt:
+              latestMessage?.timestamp ||
+              null,
+            taskTitle:
+              cleanText(
+                title,
+                300,
+              ),
+            processingStartedAt:
+              FieldValue.serverTimestamp(),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge:
+              true,
+          },
+        );
+
+        return {
+          claimed:
+            true,
+          dedupeRef,
+        };
+      },
+    );
+
+  return {
+    ...result,
+    dedupeRef,
+  };
+}
+
+async function completeTaskSourceMessageClaim({
+  dedupeRef,
+  taskRef = null,
+  reason = "task_created",
+}) {
+  if (!dedupeRef) {
+    return;
+  }
+
+  await dedupeRef.set(
+    {
+      status:
+        "created",
+      reason,
+      taskId:
+        taskRef?.id ||
+        null,
+      taskPath:
+        taskRef?.path ||
+        null,
+      createdAt:
+        FieldValue.serverTimestamp(),
+      processingStartedAt:
+        FieldValue.delete(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge:
+        true,
+    },
+  );
+}
+
+async function releaseTaskSourceMessageClaim({
+  dedupeRef,
+  error,
+}) {
+  if (!dedupeRef) {
+    return;
+  }
+
+  await dedupeRef.set(
+    {
+      status:
+        "failed",
+      processingStartedAt:
+        FieldValue.delete(),
+      lastError:
+        getErrorMessage(
+          error,
+        ).slice(
+          0,
+          1200,
+        ),
+      lastErrorAt:
+        FieldValue.serverTimestamp(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge:
+        true,
+    },
+  );
+}
+
+async function markExistingTaskSourceMessageHandled({
+  workspaceRef,
+  chatId,
+  latestMessage,
+  title,
+}) {
+  const claim =
+    await claimTaskSourceMessage({
+      workspaceRef,
+      chatId,
+      latestMessage,
+      title,
+    });
+
+  if (
+    !claim.claimed
+  ) {
+    return;
+  }
+
+  await completeTaskSourceMessageClaim({
+    dedupeRef:
+      claim.dedupeRef,
+    reason:
+      "existing_task_for_source_message",
+  });
+}
+
 async function createAutomaticTask({
   workspaceRef,
   analysis,
@@ -1674,6 +2690,7 @@ async function createAutomaticTask({
   latestMessage,
   organisationId,
   workspaceId,
+  taskAssignee,
 }) {
   const title =
     analysis.taskTitle;
@@ -1690,11 +2707,78 @@ async function createAutomaticTask({
     };
   }
 
+  /*
+   * First check already-existing tasks, INCLUDING completed tasks.
+   * A completed task must never be recreated from the same Reddit message.
+   */
+  const existingSourceTask =
+    await findExistingTaskForSourceMessage({
+      workspaceRef,
+      relationshipDocument,
+      latestMessage,
+    });
+
+  if (
+    existingSourceTask
+  ) {
+    await markExistingTaskSourceMessageHandled({
+      workspaceRef,
+      chatId,
+      latestMessage,
+      title,
+    });
+
+    return {
+      created:
+        false,
+      reason:
+        "source_message_task_already_exists",
+      taskId:
+        existingSourceTask.id,
+      taskPath:
+        existingSourceTask.ref.path,
+    };
+  }
+
+  /*
+   * Global workspace-level claim.
+   *
+   * This is the important concurrency fix: the Firestore trigger and
+   * runTaskAutoSettings callable can both reach this code at the same time.
+   * Only one execution is allowed to claim this Reddit source message.
+   */
+  const sourceClaim =
+    await claimTaskSourceMessage({
+      workspaceRef,
+      chatId,
+      latestMessage,
+      title,
+    });
+
+  if (
+    !sourceClaim.claimed
+  ) {
+    return {
+      created:
+        false,
+      reason:
+        sourceClaim.reason ||
+        "source_message_already_handled",
+      taskPath:
+        sourceClaim.taskPath ||
+        null,
+    };
+  }
+
   const taskId =
     `reddit_ai_${hash(
       [
         chatId,
-        chatSignature,
+        getTaskSourceIdentity({
+          chatId,
+          latestMessage,
+        }) ||
+          chatSignature,
         title.toLowerCase(),
       ].join("|"),
       32,
@@ -1714,21 +2798,6 @@ async function createAutomaticTask({
       taskId,
     );
 
-  const existing =
-    await taskRef.get();
-
-  if (existing.exists) {
-    return {
-      created:
-        false,
-      reason:
-        "task_already_exists",
-      taskId,
-      taskPath:
-        taskRef.path,
-    };
-  }
-
   const record =
     getTaskRecordFields({
       relationshipDocument,
@@ -1736,7 +2805,8 @@ async function createAutomaticTask({
       participantName,
     });
 
-  await taskRef.set({
+  try {
+    await taskRef.set({
     title,
     dueDate:
       analysis.dueDate || "",
@@ -1750,6 +2820,16 @@ async function createAutomaticTask({
       "task",
 
     ...record,
+
+    assignedTo:
+      taskAssignee?.assignedTo ||
+      "Bantico user",
+    assignedToId:
+      taskAssignee?.assignedToId ||
+      "",
+    assignedToEmail:
+      taskAssignee?.assignedToEmail ||
+      "",
 
     platform:
       "reddit",
@@ -1780,6 +2860,9 @@ async function createAutomaticTask({
 
     taskCreationModeAtCreation:
       settings.taskCreationMode,
+    autoCreatedBecauseExplicitRequest:
+      analysis.explicitRequest ===
+      true,
     autoUpdateTasksAtCreation:
       settings.autoUpdateTasks,
     taskAutomationPromptAtCreation:
@@ -1801,15 +2884,32 @@ async function createAutomaticTask({
       FieldValue.serverTimestamp(),
     updatedAt:
       FieldValue.serverTimestamp(),
-  });
+    });
 
-  return {
-    created:
-      true,
-    taskId,
-    taskPath:
-      taskRef.path,
-  };
+    await completeTaskSourceMessageClaim({
+      dedupeRef:
+        sourceClaim.dedupeRef,
+      taskRef,
+      reason:
+        "task_created",
+    });
+
+    return {
+      created:
+        true,
+      taskId,
+      taskPath:
+        taskRef.path,
+    };
+  } catch (error) {
+    await releaseTaskSourceMessageClaim({
+      dedupeRef:
+        sourceClaim.dedupeRef,
+      error,
+    });
+
+    throw error;
+  }
 }
 
 async function applyTaskUpdates({
@@ -2235,11 +3335,223 @@ async function runTaskAutomationForChat({
       chatId,
     });
 
+  /*
+   * DIRECT REQUEST FAST PATH
+   * ------------------------
+   *
+   * Do not make obvious requests depend on an LLM classification.
+   *
+   * Example:
+   *   "can you please send the contact details?"
+   *
+   * That is deterministically actionable, so create the real task
+   * immediately. This also means this path still works if AI credits
+   * are temporarily unavailable.
+   */
+  const directRequestAnalysis =
+    detectDirectInboundTaskRequest({
+      latestMessage,
+      participantName,
+      redditUsername,
+    });
+
+  if (
+    directRequestAnalysis
+  ) {
+    const matchingOpenTask =
+      hasMatchingOpenTaskForDirectRequest({
+        openTasks,
+        latestMessage,
+        taskTitle:
+          directRequestAnalysis.taskTitle,
+      });
+
+    let directCreationResult;
+
+    if (
+      matchingOpenTask
+    ) {
+      await markExistingTaskSourceMessageHandled({
+        workspaceRef,
+        chatId,
+        latestMessage,
+        title:
+          directRequestAnalysis.taskTitle,
+      });
+
+      directCreationResult = {
+        created:
+          false,
+        reason:
+          "matching_open_task_exists",
+      };
+    } else {
+      const taskAssignee =
+        await resolveDefaultTaskAssignee({
+          workspaceRef,
+          workspaceSnapshot,
+        });
+
+      directCreationResult =
+        await createAutomaticTask({
+          workspaceRef,
+          analysis:
+            directRequestAnalysis,
+          settings,
+          chatId,
+          chatSignature,
+          relationshipDocument,
+          redditUsername,
+          participantName,
+          latestMessage,
+          organisationId,
+          workspaceId,
+          taskAssignee,
+        });
+    }
+
+    await automationStateRef.set(
+      {
+        organisationId,
+        workspaceId,
+        redditChatId:
+          chatId,
+        redditUsername:
+          redditUsername || null,
+        relationshipId:
+          relationshipDocument?.id ||
+          null,
+        platform:
+          "reddit",
+        triggerSource,
+        lastSuccessfulChatSignature:
+          chatSignature,
+        lastAnalysis:
+          directRequestAnalysis,
+        lastCreationResult:
+          directCreationResult,
+        lastTaskUpdates:
+          [],
+        lastTaskCreationMode:
+          settings.taskCreationMode,
+        lastAutoUpdateTasks:
+          settings.autoUpdateTasks,
+        lastAnalyzedAt:
+          FieldValue.serverTimestamp(),
+        lastDeterministicExplicitRequest:
+          true,
+        lastAiCreditsCharged:
+          0,
+        processingChatSignature:
+          FieldValue.delete(),
+        processingStartedAt:
+          FieldValue.delete(),
+        aiCreditsReservedForRun:
+          FieldValue.delete(),
+      },
+      {
+        merge:
+          true,
+      },
+    );
+
+    logger.info(
+      "TaskAutoSettings handled direct inbound Reddit request",
+      {
+        organisationId,
+        workspaceId,
+        chatId,
+        redditUsername:
+          redditUsername || null,
+        sourceMessageId:
+          latestMessage?.id ||
+          null,
+        sourceMessageText:
+          latestMessage?.text ||
+          null,
+        taskTitle:
+          directRequestAnalysis.taskTitle,
+        taskCreated:
+          directCreationResult.created ===
+          true,
+        taskCreationReason:
+          directCreationResult.reason ||
+          null,
+        taskPath:
+          directCreationResult.taskPath ||
+          null,
+      },
+    );
+
+    return {
+      success:
+        true,
+      skipped:
+        false,
+      deterministicExplicitRequest:
+        true,
+      organisationId,
+      workspaceId,
+      chatId,
+      redditUsername:
+        redditUsername || null,
+      analysis:
+        directRequestAnalysis,
+      creationResult:
+        directCreationResult,
+      taskUpdates:
+        [],
+      aiCreditFeature:
+        AI_CREDIT_FEATURE,
+      aiCreditsCharged:
+        0,
+    };
+  }
+
   const transcript =
     buildTranscript(
       messages,
       participantName,
     );
+
+  if (!openAiApiKey) {
+    await automationStateRef.set(
+      {
+        organisationId,
+        workspaceId,
+        redditChatId:
+          chatId,
+        platform:
+          "reddit",
+        lastSkippedChatSignature:
+          chatSignature,
+        lastSkipReason:
+          "openai_api_key_missing",
+        lastAiCreditError:
+          "OPENAI_API_KEY is missing.",
+        lastCheckedAt:
+          FieldValue.serverTimestamp(),
+        processingChatSignature:
+          FieldValue.delete(),
+        processingStartedAt:
+          FieldValue.delete(),
+      },
+      {
+        merge:
+          true,
+      },
+    );
+
+    return {
+      success:
+        true,
+      skipped:
+        true,
+      reason:
+        "openai_api_key_missing",
+      chatSignature,
+    };
+  }
 
   let creditReservation = null;
 
@@ -2353,9 +3665,31 @@ async function runTaskAutomationForChat({
       analysis.taskTitle &&
       analysis.confidence >= 60
     ) {
-      if (
+      const taskAssignee =
+        await resolveDefaultTaskAssignee({
+          workspaceRef,
+          workspaceSnapshot,
+        });
+
+      /*
+       * A direct inbound request is concrete work, not merely an AI idea.
+       * Example: "Can you please send the contact details?"
+       *
+       * Even in Suggested mode, a direct request from the lead becomes a
+       * real open task. Less-certain follow-up ideas still stay suggestions.
+       */
+      const shouldCreateRealTask =
         settings.taskCreationMode ===
-        "Auto"
+          "Auto" ||
+        (
+          analysis.explicitRequest ===
+            true &&
+          latestMessage?.direction ===
+            "inbound"
+        );
+
+      if (
+        shouldCreateRealTask
       ) {
         creationResult =
           await createAutomaticTask({
@@ -2370,6 +3704,7 @@ async function runTaskAutomationForChat({
             latestMessage,
             organisationId,
             workspaceId,
+            taskAssignee,
           });
       } else {
         creationResult =
@@ -2385,6 +3720,7 @@ async function runTaskAutomationForChat({
             latestMessage,
             organisationId,
             workspaceId,
+            taskAssignee,
           });
       }
     }
@@ -2452,10 +3788,19 @@ async function runTaskAutomationForChat({
           settings.autoUpdateTasks,
         shouldCreateTask:
           analysis.shouldCreateTask,
+        explicitRequest:
+          analysis.explicitRequest ===
+          true,
         confidence:
           analysis.confidence,
         taskCreated:
           creationResult.created === true,
+        taskCreationReason:
+          creationResult.reason ||
+          null,
+        taskPath:
+          creationResult.taskPath ||
+          null,
         taskUpdates:
           updateResults.length,
         triggerSource,
@@ -2712,21 +4057,6 @@ const TaskAutoSettings =
 
       const openAiApiKey =
         OPENAI_API_KEY.value();
-
-      if (!openAiApiKey) {
-        logger.error(
-          "TaskAutoSettings OPENAI_API_KEY is missing",
-          {
-            organisationId:
-              event.params.organisationId,
-            workspaceId:
-              event.params.workspaceId,
-            chatId:
-              event.params.chatId,
-          },
-        );
-        return null;
-      }
 
       try {
         return await runTaskAutomationForChat({

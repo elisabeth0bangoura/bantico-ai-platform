@@ -1113,9 +1113,9 @@ const analyzeOpportunityAlert = onCall(
 );
 
 
-// ─────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Bantico Offering Research Agent
-// ─────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // Frontend:
 //   POST { websiteUrl: "https://example.com" }
@@ -1124,6 +1124,7 @@ const analyzeOpportunityAlert = onCall(
 // {
 //   name,
 //   type,
+//   industry,
 //   description,
 //   targetCustomers,
 //   problemsSolved,
@@ -1155,6 +1156,22 @@ const OFFERING_TYPES = [
   "Service",
   "Course",
   "Community",
+  "Other",
+];
+
+const OFFERING_INDUSTRIES = [
+  "Software & AI",
+  "Marketing & Advertising",
+  "E-commerce & Retail",
+  "Financial Services & Fintech",
+  "Healthcare & Wellness",
+  "Education",
+  "Media & Creator Economy",
+  "Real Estate",
+  "Professional Services",
+  "Recruiting & HR",
+  "Consumer Products",
+  "Travel & Hospitality",
   "Other",
 ];
 
@@ -1723,6 +1740,9 @@ async function analyzeOfferingWithAgent({
       type: z.enum(
         OFFERING_TYPES,
       ),
+      industry: z.enum(
+        OFFERING_INDUSTRIES,
+      ),
       description: z
         .string()
         .min(1)
@@ -1780,6 +1800,7 @@ async function analyzeOfferingWithAgent({
         "If the website offers multiple products or services, summarize the primary commercial offering at the company level.",
         "name should be the clearest product, service, or company offering name.",
         `type must be exactly one of: ${OFFERING_TYPES.join(", ")}.`,
+        `industry must be the primary customer market and exactly one of: ${OFFERING_INDUSTRIES.join(", ")}.`,
         "description should be concise and useful in a CRM: normally 1 to 3 sentences.",
         "targetCustomers should contain concise customer categories, not fabricated company names.",
         "problemsSolved should describe customer problems/outcomes supported by the website.",
@@ -2022,6 +2043,8 @@ const analyzeOfferingWebsite =
               OFFERING_AGENT_MODEL,
             type:
               analysis.type,
+            industry:
+              analysis.industry,
             confidence:
               analysis.confidence,
             sourcePageCount:
@@ -2038,6 +2061,8 @@ const analyzeOfferingWebsite =
               analysis.name,
             type:
               analysis.type,
+            industry:
+              analysis.industry,
             description:
               analysis.description,
             targetCustomers:

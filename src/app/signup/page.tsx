@@ -1425,7 +1425,7 @@ export default function SignUpPage() {
                 the{" "}
                 <a
                   className="font-[500] text-black/60 hover:text-black"
-                  href="https://bantico.com/terms"
+                  href="https://www.bantico.com/legal/terms"
                   rel="noopener noreferrer"
                   target="_blank"
                 >
@@ -1434,7 +1434,7 @@ export default function SignUpPage() {
                 and{" "}
                 <a
                   className="font-[500] text-black/60 hover:text-black"
-                  href="https://bantico.com/privacy"
+                  href="https://www.bantico.com/legal/privacy"
                   rel="noopener noreferrer"
                   target="_blank"
                 >

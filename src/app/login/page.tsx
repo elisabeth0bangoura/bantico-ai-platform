@@ -11,11 +11,14 @@ import {
 } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  deleteUser,
+  getAdditionalUserInfo,
   GoogleAuthProvider,
   getAuth,
   onAuthStateChanged,
   signInWithCustomToken,
   signInWithPopup,
+  signOut,
 } from "firebase/auth";
 import {
   collection,
@@ -36,11 +39,21 @@ const REQUEST_LOGIN_EMAIL_CODE_URL =
 const GET_LOGIN_AUTH_TOKEN_URL =
   process.env.NEXT_PUBLIC_GET_LOGIN_AUTH_TOKEN_URL;
 
+const NO_BANTICO_ACCOUNT_MESSAGE =
+  "No Bantico account was found for this email. Please create a new account.";
+
 
 type BanticoWorkspaceContext = {
   organisationId: string;
   workspaceId: string;
 };
+
+class NoBanticoAccountError extends Error {
+  constructor() {
+    super(NO_BANTICO_ACCOUNT_MESSAGE);
+    this.name = "NoBanticoAccountError";
+  }
+}
 
 const ORGANISATION_ID_KEY =
   "bantico.signup.organisationId";
@@ -152,6 +165,57 @@ function readStoredWorkspaceIds():
   }
 }
 
+function clearStoredWorkspaceIds() {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return;
+  }
+
+  try {
+    window.sessionStorage.removeItem(
+      ORGANISATION_ID_KEY,
+    );
+    window.sessionStorage.removeItem(
+      WORKSPACE_ID_KEY,
+    );
+    window.localStorage.removeItem(
+      "banticoOrganisationId",
+    );
+    window.localStorage.removeItem(
+      "organisationId",
+    );
+    window.localStorage.removeItem(
+      "bantico:selectedWorkspaceId",
+    );
+    window.localStorage.removeItem(
+      "workspaceId",
+    );
+  } catch {
+    // Storage cleanup must never block auth routing.
+  }
+}
+
+function isPermissionDenied(
+  error: unknown,
+) {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("code" in error)
+  ) {
+    return false;
+  }
+
+  const code = String(
+    (error as { code?: unknown }).code ?? "",
+  );
+
+  return code === "permission-denied" ||
+    code === "firestore/permission-denied";
+}
+
 async function resolveBanticoWorkspaceContext(
   uid: string,
 ): Promise<BanticoWorkspaceContext> {
@@ -162,21 +226,33 @@ async function resolveBanticoWorkspaceContext(
     stored.organisationId &&
     stored.workspaceId
   ) {
-    const storedWorkspace =
-      await getDoc(
-        doc(
-          db,
-          "Organisation",
-          stored.organisationId,
-          "WorkSpace",
-          stored.workspaceId,
-        ),
-      );
+    try {
+      const storedWorkspace =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            stored.organisationId,
+            "WorkSpace",
+            stored.workspaceId,
+          ),
+        );
 
-    if (
-      storedWorkspace.exists()
-    ) {
-      return stored;
+      if (
+        storedWorkspace.exists()
+      ) {
+        return stored;
+      }
+
+      clearStoredWorkspaceIds();
+    } catch (error: unknown) {
+      if (!isPermissionDenied(error)) {
+        throw error;
+      }
+
+      // IDs can belong to a previous test account or removed workspace.
+      // Discard them and securely discover this authenticated user's access.
+      clearStoredWorkspaceIds();
     }
   }
 
@@ -371,9 +447,7 @@ async function resolveBanticoWorkspaceContext(
     return result;
   }
 
-  throw new Error(
-    "Your Bantico organisation or workspace could not be found.",
-  );
+  throw new NoBanticoAccountError();
 }
 
 function buildDiscoverUrl(
@@ -780,6 +854,16 @@ function LoginPageContent() {
                     workspaceError,
                   );
 
+                  if (
+                    workspaceError instanceof
+                    NoBanticoAccountError
+                  ) {
+                    await signOut(auth);
+                    setErr(
+                      NO_BANTICO_ACCOUNT_MESSAGE,
+                    );
+                  }
+
                   setAuthResolved(
                     true,
                   );
@@ -913,9 +997,53 @@ function LoginPageContent() {
           : {}),
       });
       const credential = await signInWithPopup(auth, googleProvider);
+
+      /*
+       * Firebase creates an Auth identity on the first Google sign-in even
+       * from /login. That is not a completed Bantico account. Only /signup
+       * may continue into Organisation / WorkSpace / People creation.
+       */
+      if (
+        getAdditionalUserInfo(
+          credential,
+        )?.isNewUser
+      ) {
+        try {
+          await deleteUser(
+            credential.user,
+          );
+        } catch (cleanupError) {
+          console.error(
+            "Failed to remove provisional login user:",
+            cleanupError,
+          );
+          await signOut(auth);
+        }
+
+        setErr(
+          NO_BANTICO_ACCOUNT_MESSAGE,
+        );
+        return;
+      }
+
       await routeAfterLogin(credential.user.uid);
     } catch (error: unknown) {
-      setErr(getAxiosError(error));
+      console.error(
+        "Google login failed:",
+        error,
+      );
+
+      if (
+        error instanceof
+        NoBanticoAccountError
+      ) {
+        await signOut(auth);
+        setErr(
+          NO_BANTICO_ACCOUNT_MESSAGE,
+        );
+      } else {
+        setErr(getAxiosError(error));
+      }
     } finally {
       setBusy(false);
     }
@@ -972,7 +1100,22 @@ function LoginPageContent() {
 
       await routeAfterLogin(credential.user.uid);
     } catch (error: unknown) {
-      setErr(getAxiosError(error));
+      console.error(
+        "Email-code login failed:",
+        error,
+      );
+
+      if (
+        error instanceof
+        NoBanticoAccountError
+      ) {
+        await signOut(auth);
+        setErr(
+          NO_BANTICO_ACCOUNT_MESSAGE,
+        );
+      } else {
+        setErr(getAxiosError(error));
+      }
       verifyingRef.current = false;
     } finally {
       setBusy(false);

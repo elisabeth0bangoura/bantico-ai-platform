@@ -65,6 +65,8 @@ import { Comment, LinkSquare } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 
 
 type SidebarSubItem = {
@@ -672,7 +674,7 @@ function createTrackedSearchFallbackLabel(query: string) {
   if (!cleaned) return "Tracked search";
   if (cleaned.length <= 42) return cleaned;
 
-  return `${cleaned.slice(0, 39).trimEnd()}…`;
+  return `${cleaned.slice(0, 39).trimEnd()}Ã¢â‚¬Â¦`;
 }
 
 function getTrackedSearchDisplayName(search: TrackedSearchDoc) {
@@ -696,7 +698,7 @@ function getDiscoverHistoryDisplayName(search: DiscoverHistoryDoc) {
   if (!displayName) return "Untitled search";
   if (displayName.length <= 46) return displayName;
 
-  return `${displayName.slice(0, 43).trimEnd()}…`;
+  return `${displayName.slice(0, 43).trimEnd()}Ã¢â‚¬Â¦`;
 }
 
 function getTrackedSearchHref(search: TrackedSearchDoc) {
@@ -1074,7 +1076,7 @@ function SimpleSidebarItem({
               className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
             >
               <SquarePen className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{renaming ? "Renaming…" : "Rename"}</span>
+              <span>{renaming ? "RenamingÃ¢â‚¬Â¦" : "Rename"}</span>
             </button>
           ) : null}
 
@@ -1091,7 +1093,7 @@ function SimpleSidebarItem({
               className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
             >
               <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
-              <span>{deleting ? "Deleting…" : "Delete"}</span>
+              <span>{deleting ? "DeletingÃ¢â‚¬Â¦" : "Delete"}</span>
             </button>
           ) : null}
         </div>
@@ -1210,6 +1212,7 @@ function DesktopSidebar() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [currentMemberProfile, setCurrentMemberProfile] =
     useState<DocumentData | null>(null);
+  const [hasInternalAdminAccess, setHasInternalAdminAccess] = useState(false);
 
   // Records pages should never arrive with only the 48px collapsed rail.
   // This also fixes Fast Refresh preserving a previously-collapsed state.
@@ -1256,6 +1259,7 @@ function DesktopSidebar() {
   const [hiddenTrackedPipelineIds, setHiddenTrackedPipelineIds] =
     useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
+  const [openTaskCount, setOpenTaskCount] = useState(0);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
   const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
@@ -1286,6 +1290,8 @@ function DesktopSidebar() {
       workspaceId,
     );
   }, [organisationId, workspaceId]);
+
+  const canAccessCustomerHealthAdmin = hasInternalAdminAccess;
 
   function trackSidebarEvent(
     eventName: string,
@@ -1550,6 +1556,7 @@ function DesktopSidebar() {
             label: "Tasks",
             href: "/tasks",
             icon: ListTodo,
+            count: openTaskCount > 0 ? openTaskCount : undefined,
           },
           {
             label: "Notes",
@@ -1558,6 +1565,20 @@ function DesktopSidebar() {
           },
         ],
       },
+      ...(canAccessCustomerHealthAdmin
+        ? [
+            {
+              label: "Admin",
+              items: [
+                {
+                  label: "Support inbox",
+                  href: "/admin/inbox",
+                  icon: MessagesSquare,
+                },
+              ],
+            },
+          ]
+        : []),
   
     ];
   }, [
@@ -1568,6 +1589,8 @@ function DesktopSidebar() {
     hiddenTrackedPipelineIds,
     discoverHistory,
     effectiveWorkspaceId,
+    canAccessCustomerHealthAdmin,
+    openTaskCount,
   ]);
 
 
@@ -1594,6 +1617,49 @@ function DesktopSidebar() {
 
     return () => unsubscribe();
   }, []);
+
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setHasInternalAdminAccess(false);
+      return;
+    }
+
+    const internalTeamMemberRef = doc(
+      db,
+      "Organisation",
+      INTERNAL_ADMIN_ORGANISATION_ID,
+      "WorkSpace",
+      INTERNAL_ADMIN_WORKSPACE_ID,
+      "People",
+      currentUser.uid,
+    );
+
+    const unsubscribe = onSnapshot(
+      internalTeamMemberRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setHasInternalAdminAccess(false);
+          return;
+        }
+
+        const member = snapshot.data() as DocumentData;
+        const status = normalizeStatusKey(member.status);
+
+        setHasInternalAdminAccess(
+          member.active !== false &&
+            status !== "disabled" &&
+            status !== "inactive" &&
+            status !== "deleted",
+        );
+      },
+      (error) => {
+        console.error("Failed to verify internal admin access:", error);
+        setHasInternalAdminAccess(false);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1654,6 +1720,367 @@ function DesktopSidebar() {
 
     return () => unsubscribe();
   }, [workspaceRef, currentUser?.uid]);
+
+  useEffect(() => {
+    if (!workspaceRef) {
+      setOpenTaskCount(0);
+      return;
+    }
+
+    /*
+     * TASK BADGE = OPEN TASKS ONLY.
+     *
+     * Use the exact same task locations as the Tasks page:
+     * 1. WorkSpace/{workspaceId}/tasks
+     * 2. WorkSpace/{workspaceId}/relationships/{relationshipId}/tasks
+     * 3. WorkSpace/{workspaceId}/relationshipWatchlist/{watchlistId}/tasks
+     *
+     * Completed / closed / deleted / archived / cancelled tasks do NOT count.
+     */
+    const taskBuckets =
+      new Map<string, number>();
+
+    const relationshipTaskListeners =
+      new Map<string, () => void>();
+
+    const watchlistTaskListeners =
+      new Map<string, () => void>();
+
+    const isOpenTask = (
+      data: Record<string, unknown>,
+    ) => {
+      const status =
+        normalizeStatusKey(
+          data.status,
+        );
+
+      if (
+        data.done === true ||
+        data.completed === true
+      ) {
+        return false;
+      }
+
+      if (
+        status === "completed" ||
+        status === "done" ||
+        status === "closed" ||
+        status === "deleted" ||
+        status === "archived" ||
+        status === "cancelled" ||
+        status === "canceled"
+      ) {
+        return false;
+      }
+
+      if (
+        data.deleted === true ||
+        data.archived === true
+      ) {
+        return false;
+      }
+
+      return true;
+    };
+
+    const countOpenTasks = (
+      snapshot: {
+        docs: Array<{
+          data: () => DocumentData;
+        }>;
+      },
+    ) =>
+      snapshot.docs.reduce(
+        (total, taskDocument) =>
+          total +
+          (
+            isOpenTask(
+              taskDocument.data() as Record<
+                string,
+                unknown
+              >,
+            )
+              ? 1
+              : 0
+          ),
+        0,
+      );
+
+    const publishOpenTaskCount =
+      () => {
+        let total = 0;
+
+        taskBuckets.forEach(
+          (count) => {
+            total += count;
+          },
+        );
+
+        setOpenTaskCount(total);
+      };
+
+    const removeBucketsByPrefix =
+      (prefix: string) => {
+        Array.from(
+          taskBuckets.keys(),
+        ).forEach(
+          (key) => {
+            if (
+              key.startsWith(prefix)
+            ) {
+              taskBuckets.delete(key);
+            }
+          },
+        );
+      };
+
+    const clearNestedListeners = (
+      listeners: Map<
+        string,
+        () => void
+      >,
+      prefix: string,
+    ) => {
+      listeners.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+
+      listeners.clear();
+      removeBucketsByPrefix(prefix);
+    };
+
+    // 1. Workspace-level tasks.
+    const unsubscribeWorkspaceTasks =
+      onSnapshot(
+        collection(
+          workspaceRef,
+          "tasks",
+        ),
+        (snapshot) => {
+          taskBuckets.set(
+            "workspace",
+            countOpenTasks(
+              snapshot,
+            ),
+          );
+
+          publishOpenTaskCount();
+        },
+        (error) => {
+          console.error(
+            "Failed to load open workspace task count:",
+            error,
+          );
+
+          taskBuckets.set(
+            "workspace",
+            0,
+          );
+
+          publishOpenTaskCount();
+        },
+      );
+
+    // 2. Tasks nested under relationships.
+    const unsubscribeRelationships =
+      onSnapshot(
+        collection(
+          workspaceRef,
+          "relationships",
+        ),
+        (relationshipSnapshot) => {
+          clearNestedListeners(
+            relationshipTaskListeners,
+            "relationship:",
+          );
+
+          relationshipSnapshot.docs.forEach(
+            (
+              relationshipDocument,
+            ) => {
+              const bucketKey =
+                `relationship:${relationshipDocument.id}`;
+
+              const unsubscribe =
+                onSnapshot(
+                  collection(
+                    workspaceRef,
+                    "relationships",
+                    relationshipDocument.id,
+                    "tasks",
+                  ),
+                  (taskSnapshot) => {
+                    taskBuckets.set(
+                      bucketKey,
+                      countOpenTasks(
+                        taskSnapshot,
+                      ),
+                    );
+
+                    publishOpenTaskCount();
+                  },
+                  (error) => {
+                    console.error(
+                      `Failed to load open relationship task count for ${relationshipDocument.id}:`,
+                      error,
+                    );
+
+                    taskBuckets.set(
+                      bucketKey,
+                      0,
+                    );
+
+                    publishOpenTaskCount();
+                  },
+                );
+
+              relationshipTaskListeners.set(
+                relationshipDocument.id,
+                unsubscribe,
+              );
+            },
+          );
+
+          publishOpenTaskCount();
+        },
+        (error) => {
+          console.error(
+            "Failed to load relationships for task badge:",
+            error,
+          );
+
+          clearNestedListeners(
+            relationshipTaskListeners,
+            "relationship:",
+          );
+
+          publishOpenTaskCount();
+        },
+      );
+
+    // 3. Tasks nested under watchlists.
+    const unsubscribeWatchlists =
+      onSnapshot(
+        collection(
+          workspaceRef,
+          "relationshipWatchlist",
+        ),
+        (watchlistSnapshot) => {
+          clearNestedListeners(
+            watchlistTaskListeners,
+            "watchlist:",
+          );
+
+          watchlistSnapshot.docs.forEach(
+            (
+              watchlistDocument,
+            ) => {
+              const watchlist =
+                watchlistDocument.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const watchlistStatus =
+                normalizeStatusKey(
+                  watchlist.status,
+                );
+
+              const isVisibleWatchlist =
+                watchlist.active !== false &&
+                watchlist.deleted !== true &&
+                watchlist.archived !== true &&
+                watchlistStatus !==
+                  "deleted" &&
+                watchlistStatus !==
+                  "archived" &&
+                watchlistStatus !==
+                  "removed";
+
+              if (!isVisibleWatchlist) {
+                return;
+              }
+
+              const bucketKey =
+                `watchlist:${watchlistDocument.id}`;
+
+              const unsubscribe =
+                onSnapshot(
+                  collection(
+                    workspaceRef,
+                    "relationshipWatchlist",
+                    watchlistDocument.id,
+                    "tasks",
+                  ),
+                  (taskSnapshot) => {
+                    taskBuckets.set(
+                      bucketKey,
+                      countOpenTasks(
+                        taskSnapshot,
+                      ),
+                    );
+
+                    publishOpenTaskCount();
+                  },
+                  (error) => {
+                    console.error(
+                      `Failed to load open watchlist task count for ${watchlistDocument.id}:`,
+                      error,
+                    );
+
+                    taskBuckets.set(
+                      bucketKey,
+                      0,
+                    );
+
+                    publishOpenTaskCount();
+                  },
+                );
+
+              watchlistTaskListeners.set(
+                watchlistDocument.id,
+                unsubscribe,
+              );
+            },
+          );
+
+          publishOpenTaskCount();
+        },
+        (error) => {
+          console.error(
+            "Failed to load watchlists for task badge:",
+            error,
+          );
+
+          clearNestedListeners(
+            watchlistTaskListeners,
+            "watchlist:",
+          );
+
+          publishOpenTaskCount();
+        },
+      );
+
+    return () => {
+      unsubscribeWorkspaceTasks();
+      unsubscribeRelationships();
+      unsubscribeWatchlists();
+
+      relationshipTaskListeners.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+
+      watchlistTaskListeners.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+
+      relationshipTaskListeners.clear();
+      watchlistTaskListeners.clear();
+    };
+  }, [workspaceRef]);
 
   useEffect(() => {
     if (!workspaceRef) {
@@ -2131,7 +2558,7 @@ function DesktopSidebar() {
                 ? profileBoringAvatarColors
                 : ["#c4ddd6", "#a970ff", "#ecc9a7", "#d8bee4", "#ececdd"]
             }
-            variant="sunset"
+            variant="marble"
           />
         </span>
       );
@@ -3320,7 +3747,7 @@ function DesktopSidebar() {
                                 aria-hidden="true"
                                 className="text-[13px] font-[600] text-[#666666]"
                               >
-                                ✓
+                                Ã¢Å“â€œ
                               </span>
                             ) : null}
                           </button>
@@ -3345,7 +3772,7 @@ function DesktopSidebar() {
                   disabled={!relationshipListName.trim() || creatingRelationshipList}
                   className="flex h-6 items-center justify-center rounded-[6px] border-[0.5px] border-[#cfcfcf] bg-white px-[7px] py-0.5 text-[12px] font-medium text-[#303030] shadow-[0_1px_2px_rgba(0,0,0,0.05)] transition-colors hover:bg-[#f7f7f7] disabled:cursor-default disabled:border-[#e4e4e4] disabled:bg-[#fafafa] disabled:text-[#bdbdbd] disabled:shadow-none"
                 >
-                  {creatingRelationshipList ? "Creating…" : "Create"}
+                  {creatingRelationshipList ? "CreatingÃ¢â‚¬Â¦" : "Create"}
                 </button>
               </div>
             </form>

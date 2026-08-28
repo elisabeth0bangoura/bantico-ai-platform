@@ -10,6 +10,9 @@ export const runtime = "nodejs";
 const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
 const AI_CREDIT_POLICY_VERSION = 1;
 
+const WELCOME_EMAIL_URL =
+  "https://sendwelcomeemail-d75swaux4a-ey.a.run.app";
+
 type BillingMetadata = {
   organisationId: string;
   workspaceId: string;
@@ -313,6 +316,63 @@ async function getWorkspaceRef(
   return null;
 }
 
+async function triggerWelcomeEmail({
+  organisationId,
+  workspaceId,
+  personId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  personId: string;
+}) {
+  const internalSecret =
+    process.env.WELCOME_EMAIL_INTERNAL_SECRET?.trim();
+
+  if (!internalSecret) {
+    throw new Error(
+      "Missing WELCOME_EMAIL_INTERNAL_SECRET.",
+    );
+  }
+
+  const response = await fetch(
+    WELCOME_EMAIL_URL,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-bantico-internal-secret": internalSecret,
+      },
+      body: JSON.stringify({
+        organisationId,
+        workspaceId,
+        personId,
+      }),
+    },
+  );
+
+  const raw = await response.text();
+
+  let payload: unknown = null;
+
+  try {
+    payload = raw ? JSON.parse(raw) : null;
+  } catch {
+    payload = raw;
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Welcome email function failed (${response.status}): ${
+        typeof payload === "string"
+          ? payload
+          : JSON.stringify(payload)
+      }`,
+    );
+  }
+
+  return payload;
+}
+
 async function saveCheckoutCompleted(
   session: Stripe.Checkout.Session,
   eventType: string,
@@ -460,6 +520,95 @@ async function saveCheckoutCompleted(
         "[Stripe webhook] Checkout was saved, but subscription enrichment was skipped:",
         error,
       );
+    }
+  }
+
+  /*
+   * Welcome email:
+   * send only after a genuinely paid Checkout.
+   *
+   * checkout.session.completed is the initial Checkout flow,
+   * not a monthly renewal event. The Firestore marker also
+   * prevents another Checkout from sending a second welcome.
+   */
+  if (session.payment_status === "paid") {
+    const latestWorkspaceSnapshot =
+      await workspaceRef.get();
+
+    const latestWorkspace =
+      latestWorkspaceSnapshot.data() || {};
+
+    const latestBilling =
+      latestWorkspace.billing &&
+      typeof latestWorkspace.billing === "object"
+        ? (latestWorkspace.billing as Record<string, unknown>)
+        : {};
+
+    const alreadySentWelcome =
+      Boolean(latestBilling.welcomeEmailSentAt);
+
+    if (!alreadySentWelcome) {
+      const resolvedOrganisationId =
+        metadata.organisationId ||
+        workspaceRef.parent.parent?.id ||
+        "";
+
+      const resolvedWorkspaceId =
+        metadata.workspaceId ||
+        workspaceRef.id;
+
+      const resolvedPersonId =
+        metadata.userId ||
+        clean(latestBilling.userId);
+
+      if (
+        resolvedOrganisationId &&
+        resolvedWorkspaceId &&
+        resolvedPersonId
+      ) {
+        await triggerWelcomeEmail({
+          organisationId: resolvedOrganisationId,
+          workspaceId: resolvedWorkspaceId,
+          personId: resolvedPersonId,
+        });
+
+        await workspaceRef.set(
+          {
+            billing: {
+              welcomeEmailSentAt:
+                FieldValue.serverTimestamp(),
+              welcomeEmailCheckoutSessionId:
+                session.id,
+            },
+          },
+          {
+            merge: true,
+          },
+        );
+
+        console.log(
+          "[Stripe webhook] Welcome email triggered:",
+          {
+            organisationId: resolvedOrganisationId,
+            workspaceId: resolvedWorkspaceId,
+            personId: resolvedPersonId,
+            checkoutSessionId: session.id,
+          },
+        );
+      } else {
+        console.warn(
+          "[Stripe webhook] Paid checkout could not trigger welcome email because Bantico identity is incomplete.",
+          {
+            organisationId:
+              resolvedOrganisationId || "missing",
+            workspaceId:
+              resolvedWorkspaceId || "missing",
+            personId:
+              resolvedPersonId || "missing",
+            checkoutSessionId: session.id,
+          },
+        );
+      }
     }
   }
 }

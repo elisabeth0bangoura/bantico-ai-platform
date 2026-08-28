@@ -30,6 +30,7 @@ type OfferingState = {
   websiteUrl: string;
   name: string;
   type: string;
+  industry: string;
   description: string;
   targetCustomers: string[];
   problemsSolved: string[];
@@ -43,6 +44,7 @@ type OfferingState = {
 type OfferingAgentResponse = {
   name: string;
   type: string;
+  industry: string;
   description: string;
   targetCustomers: string[];
   problemsSolved: string[];
@@ -99,6 +101,7 @@ function createEmptyOffering(): OfferingState {
     websiteUrl: "",
     name: "",
     type: "",
+    industry: "",
     description: "",
     targetCustomers: [],
     problemsSolved: [],
@@ -699,6 +702,12 @@ async function requestOfferingAnalysis(
         ? data.type.trim()
         : "";
 
+    const industry =
+      typeof data.industry ===
+      "string"
+        ? data.industry.trim()
+        : "";
+
     const description =
       typeof data.description ===
       "string"
@@ -717,6 +726,7 @@ async function requestOfferingAnalysis(
     return {
       name,
       type,
+      industry,
       description,
 
       targetCustomers:
@@ -987,6 +997,8 @@ export default function OfferingPage() {
           analysis.name,
         type:
           analysis.type,
+        industry:
+          analysis.industry,
         description:
           analysis.description,
         targetCustomers:
@@ -1025,6 +1037,8 @@ export default function OfferingPage() {
             analysis.name,
           offeringType:
             analysis.type,
+          offeringIndustry:
+            analysis.industry,
           targetCustomerCount:
             analysis.targetCustomers
               .length,
@@ -1119,6 +1133,8 @@ export default function OfferingPage() {
         signup.offering.name.trim(),
       type:
         signup.offering.type.trim(),
+      industry:
+        signup.offering.industry.trim(),
       description:
         signup.offering.description.trim(),
       targetCustomers:
@@ -1171,6 +1187,10 @@ export default function OfferingPage() {
         organisationRef,
         {
           offering,
+          companyType:
+            offering.type || null,
+          industry:
+            offering.industry || null,
           updatedAt:
             serverTimestamp(),
         },
@@ -1183,6 +1203,10 @@ export default function OfferingPage() {
         workspaceRef,
         {
           offering,
+          companyType:
+            offering.type || null,
+          industry:
+            offering.industry || null,
           updatedAt:
             serverTimestamp(),
         },
@@ -1219,6 +1243,9 @@ export default function OfferingPage() {
         offeringType:
           offering.type ||
           null,
+        offeringIndustry:
+          offering.industry ||
+          null,
         organisationId,
         workspaceId,
         onboardingStep:
@@ -1245,6 +1272,9 @@ export default function OfferingPage() {
             null,
           offeringType:
             offering.type ||
+            null,
+          offeringIndustry:
+            offering.industry ||
             null,
           hasDescription:
             offering.description.length >
@@ -1321,6 +1351,7 @@ export default function OfferingPage() {
                     event.target.value,
                   name: "",
                   type: "",
+                  industry: "",
                   description: "",
                   targetCustomers: [],
                   problemsSolved: [],
@@ -1379,6 +1410,23 @@ export default function OfferingPage() {
                 onChange={(event) =>
                   setOffering({
                     type:
+                      event.target.value,
+                  })
+                }
+                className="h-[40px] w-full rounded-[7px] border border-[#D8D9DC] bg-transparent px-3 text-[14px] text-[#2E2F33] outline-none transition hover:border-[#BFC0C5] focus:border-[#AEB0B5]"
+              />
+            </label>
+
+            <label className="block">
+              <span className="mb-[7px] block text-[14px] font-[450] text-[#66676C]">
+                Industry
+              </span>
+
+              <input
+                value={o.industry}
+                onChange={(event) =>
+                  setOffering({
+                    industry:
                       event.target.value,
                   })
                 }

@@ -31,6 +31,12 @@ const WORKSPACE_ID_KEY =
 const SIGNUP_STORAGE_KEY =
   "bantico_signup_draft";
 
+const INTERNAL_ADMIN_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+
+const INTERNAL_ADMIN_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
+
 type WorkspaceIds = {
   organisationId: string;
   workspaceId: string;
@@ -187,6 +193,26 @@ function roleCanManageBilling(
   );
 }
 
+function internalMemberAllowsAccess(
+  member:
+    | Record<string, unknown>
+    | undefined,
+) {
+  if (!member) {
+    return false;
+  }
+
+  const status =
+    clean(member.status).toLowerCase();
+
+  return (
+    member.active !== false &&
+    status !== "disabled" &&
+    status !== "inactive" &&
+    status !== "deleted"
+  );
+}
+
 function BanticoMark() {
   return (
     <div className="flex h-[44px] items-center">
@@ -235,6 +261,10 @@ export default function SubscriptionAccessGate({
       | (() => void)
       | null = null;
 
+    let internalTeamUnsubscribe:
+      | (() => void)
+      | null = null;
+
     let cancelled = false;
 
     const authUnsubscribe =
@@ -243,9 +273,11 @@ export default function SubscriptionAccessGate({
         (user) => {
           workspaceUnsubscribe?.();
           memberUnsubscribe?.();
+          internalTeamUnsubscribe?.();
 
           workspaceUnsubscribe = null;
           memberUnsubscribe = null;
+          internalTeamUnsubscribe = null;
 
           if (!user) {
             if (!cancelled) {
@@ -287,6 +319,33 @@ export default function SubscriptionAccessGate({
             setAccessState("loading");
           }
 
+          let internalAccessResolved = false;
+          let internalAccessAllowed = false;
+          let workspaceAccessResolved = false;
+          let workspaceAccessAllowed = false;
+
+          const updateAccessState = () => {
+            if (cancelled) {
+              return;
+            }
+
+            if (internalAccessAllowed) {
+              setAccessState("allowed");
+              return;
+            }
+
+            if (
+              internalAccessResolved &&
+              workspaceAccessResolved
+            ) {
+              setAccessState(
+                workspaceAccessAllowed
+                  ? "allowed"
+                  : "blocked",
+              );
+            }
+          };
+
           const workspaceRef =
             doc(
               db,
@@ -307,6 +366,45 @@ export default function SubscriptionAccessGate({
               user.uid,
             );
 
+          const internalTeamMemberRef =
+            doc(
+              db,
+              "Organisation",
+              INTERNAL_ADMIN_ORGANISATION_ID,
+              "WorkSpace",
+              INTERNAL_ADMIN_WORKSPACE_ID,
+              "People",
+              user.uid,
+            );
+
+          internalTeamUnsubscribe =
+            onSnapshot(
+              internalTeamMemberRef,
+              (snapshot) => {
+                internalAccessResolved = true;
+                internalAccessAllowed =
+                  snapshot.exists() &&
+                  internalMemberAllowsAccess(
+                    snapshot.data() as Record<
+                      string,
+                      unknown
+                    >,
+                  );
+
+                updateAccessState();
+              },
+              (error) => {
+                console.error(
+                  "[SubscriptionAccessGate] internal team listener failed:",
+                  error,
+                );
+
+                internalAccessResolved = true;
+                internalAccessAllowed = false;
+                updateAccessState();
+              },
+            );
+
           workspaceUnsubscribe =
             onSnapshot(
               workspaceRef,
@@ -320,9 +418,9 @@ export default function SubscriptionAccessGate({
                    * Missing workspace is not a billing failure.
                    * Let existing workspace/auth recovery logic handle it.
                    */
-                  setAccessState(
-                    "allowed",
-                  );
+                  workspaceAccessResolved = true;
+                  workspaceAccessAllowed = true;
+                  updateAccessState();
                   return;
                 }
 
@@ -332,13 +430,12 @@ export default function SubscriptionAccessGate({
                     unknown
                   >;
 
-                setAccessState(
+                workspaceAccessResolved = true;
+                workspaceAccessAllowed =
                   billingAllowsAccess(
                     workspace,
-                  )
-                    ? "allowed"
-                    : "blocked",
-                );
+                  );
+                updateAccessState();
               },
               (error) => {
                 console.error(
@@ -352,9 +449,9 @@ export default function SubscriptionAccessGate({
                  * read the workspace and know access is disabled.
                  */
                 if (!cancelled) {
-                  setAccessState(
-                    "allowed",
-                  );
+                  workspaceAccessResolved = true;
+                  workspaceAccessAllowed = true;
+                  updateAccessState();
                 }
               },
             );
@@ -399,6 +496,7 @@ export default function SubscriptionAccessGate({
       authUnsubscribe();
       workspaceUnsubscribe?.();
       memberUnsubscribe?.();
+      internalTeamUnsubscribe?.();
     };
   }, []);
 

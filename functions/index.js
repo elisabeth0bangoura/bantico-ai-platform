@@ -1,59 +1,58 @@
+"use strict";
+
 // index.js
 
-const {
-  requestEmailCode,
-} = require("./Onboarding/requestEmailCode");
+const { requestEmailCode } = require("./Onboarding/requestEmailCode");
+const { getAuthToken } = require("./Onboarding/getAuthToken");
+const { requestLogInEmailCode } = require("./Login/requestLogInEmailCode");
+const { getLoginAuthToken } = require("./Login/getLoginAuthToken");
 
-const {
-  getAuthToken,
-} = require("./Onboarding/getAuthToken");
-
-const {
-  requestLogInEmailCode,
-} = require("./Login/requestLogInEmailCode");
-
-const {
-  getLoginAuthToken,
-} = require("./Login/getLoginAuthToken");
-
-const {
-  connectStripe,
-} = require("./Integrations/stripe/connectStripe");
-
+const { connectStripe } = require("./Integrations/stripe/connectStripe");
 const {
   syncStripeHttp,
   syncStripeScheduled,
 } = require("./Integrations/stripe/syncStripe");
-
 const {
   createStripeSubscription,
 } = require("./Integrations/stripe/stripeCreateSubscription");
 
-const {
-  connectDodo,
-} = require("./Integrations/dodo/connectDodo");
-
+const { connectDodo } = require("./Integrations/dodo/connectDodo");
 const {
   syncDodoHttp,
   syncDodoScheduled,
 } = require("./Integrations/dodo/syncDodo");
 
-const {
-  connectPolar,
-} = require("./Integrations/polar/connectPolar");
-
+const { connectPolar } = require("./Integrations/polar/connectPolar");
 const {
   syncPolarHttp,
   syncPolarScheduled,
 } = require("./Integrations/polar/syncPolar");
 
-const {
-  connectSlackV2,
-} = require("./Integrations/slack/connectSlack");
+const { connectSlackV2 } = require("./Integrations/slack/connectSlack");
 
 const {
   sendPaidWelcomeEmail,
 } = require("./Onboarding/sendPaidWelcomeEmail");
+
+const {
+  checkActivationEmails,
+  getNotActivatedMixpanelProfiles,
+} = require("./Emails/activationCheckInEmail");
+
+const {
+  sendWelcomeEmail,
+  sendWelcomeEmailForPerson,
+} = require("./Emails/welcomeEmail");
+
+
+
+const {
+  checkAtRiskEmails,
+  getAtRiskMixpanelProfiles,
+} = require("./Emails/atRiskEmail");
+
+
+
 
 const {
   sendTeamInviteEmail,
@@ -87,10 +86,7 @@ const {
   composeFollowUpEmail,
 } = require("./Integrations/gmail/ai/composeFollowUpEmail");
 
-const {
-  sendGmail,
-} = require("./Integrations/gmail/ai/Sendgmail");
-
+const { sendGmail } = require("./Integrations/gmail/ai/Sendgmail");
 
 const {
   generateOverviewVisibility,
@@ -167,45 +163,79 @@ const {
   refreshRelationshipWatchlistUser,
 } = require("./Reddit/watchlists/watchListMonitor");
 
-
 const {
   TaskAutoSettings,
   runTaskAutoSettings,
 } = require("./Settings/TaskAutoSettings");
 
-
-
 const {
-createStripePortalSession
+  createStripePortalSession,
 } = require("./Billing/createStripePortalSession");
 
-
 const {
-stripeBillingWebhook
+  stripeBillingWebhook,
 } = require("./Billing/stripeWebhook");
 
-
 const {
-stripeSandboxBillingWebhook
+  stripeSandboxBillingWebhook,
 } = require("./Billing/stripeWebhookTest");
 
+const {
+  createStripeSandboxPortalSession,
+} = require("./Billing/createStripeSandboxPortalSession");
+
+
 
 const {
-createStripeSandboxPortalSession
-} = require("./Billing/createStripeSandboxPortalSession");
+  checkNeedsAttentionEmails,
+  
+} = require("./Emails/needsAttentionEmail");
+
+
+
+const {
+  checkInactiveEmails,
+  getInactiveMixpanelProfiles,
+} = require("./Emails/inactiveEmail");
+
+
+const {
+  sendActivityNotificationEmail,
+  sendNewOpportunityEmail,
+  sendWatchlistActivityEmail,
+  sendTaskReminderEmails,
+} = require("./Emails/platformNotification_email");
+
 
 
 
 
 module.exports = {
+
+  sendActivityNotificationEmail,
+  sendNewOpportunityEmail,
+  sendWatchlistActivityEmail,
+  sendTaskReminderEmails,
+
+    checkInactiveEmails,
+  getInactiveMixpanelProfiles,
+  
+    checkNeedsAttentionEmails,
+
+  checkAtRiskEmails,
+  getAtRiskMixpanelProfiles,
+
+    sendWelcomeEmail,
+  sendWelcomeEmailForPerson,
+
   createStripeSandboxPortalSession,
   stripeSandboxBillingWebhook,
   stripeBillingWebhook,
   createStripePortalSession,
-  
-    TaskAutoSettings,
+
+  TaskAutoSettings,
   runTaskAutoSettings,
-  
+
   // Reddit Watchlists
   monitorRelationshipWatchlistsHourly,
   refreshRelationshipWatchlistUser,
@@ -241,8 +271,6 @@ module.exports = {
   // Overview
   generateOverviewVisibility,
 
-  // Payments
-
   // Authentication
   requestEmailCode,
   getAuthToken,
@@ -251,6 +279,8 @@ module.exports = {
 
   // Onboarding
   sendPaidWelcomeEmail,
+  checkActivationEmails,
+    getNotActivatedMixpanelProfiles,
   sendTeamInviteEmail,
   acceptTeamInvite,
 

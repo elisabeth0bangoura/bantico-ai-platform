@@ -55,32 +55,33 @@ const ACCEPT_TEAM_INVITE_URL =
 const TEAM_IMAGE_KEY =
   "bantico.teamSignup.profileImage";
 
-const BORING_AVATAR_COLORS = [
-  "#c4ddd6",
-  "#a970ff",
-  "#ecc9a7",
-  "#d8bee4",
-  "#ececdd",
-];
-
-const AVATAR_OPTIONS = [
-  { id: "avatar-1", seed: "Maya River" },
-  { id: "avatar-2", seed: "Noah Ember" },
-  { id: "avatar-3", seed: "Luna Cedar" },
-  { id: "avatar-4", seed: "Theo Coral" },
-  { id: "avatar-5", seed: "Nia Meadow" },
-  { id: "avatar-6", seed: "Leo Quartz" },
-  { id: "avatar-7", seed: "Zara Willow" },
-  { id: "avatar-8", seed: "Milo Dune" },
-  { id: "avatar-9", seed: "Ava Bloom" },
-  { id: "avatar-10", seed: "Kai Forest" },
-  { id: "avatar-11", seed: "Sofia Mist" },
-  { id: "avatar-12", seed: "Eli Stone" },
-  { id: "avatar-13", seed: "Amara Cove" },
-  { id: "avatar-14", seed: "Finn Vale" },
-  { id: "avatar-15", seed: "Ivy Lake" },
-  { id: "avatar-16", seed: "Jude Sky" },
+const BORING_AVATAR_SEEDS = [
+  "Amelia",
+  "Maya",
+  "Mary",
+  "Margaret",
 ] as const;
+
+const BORING_AVATAR_PALETTES = [
+  ["#7c7adc", "#ed0b65", "#5191c2", "#fcae11", "#b58dbf"],
+  ["#ff4746", "#e8da5e", "#92b55f", "#487d76", "#4b4452"],
+  ["#ffc52c", "#fb0c06", "#fb0c06", "#fcae11", "#77477e"],
+  ["#fa3419", "#f3e1b6", "#7cbc9a", "#23998e", "#1d5e69"],
+  ["#fb6f24", "#8ca315", "#5191c1", "#1e6495", "#0a4b75"],
+  ["#fb6f24", "#1552a2", "#5191c1", "#1e6495", "#0a4b75"],
+] as const;
+
+const AVATAR_OPTIONS =
+  BORING_AVATAR_PALETTES.flatMap(
+    (colors, paletteIndex) =>
+      BORING_AVATAR_SEEDS.map(
+        (seed) => ({
+          id: `palette-${paletteIndex + 1}-${seed.toLowerCase()}`,
+          seed,
+          colors: [...colors],
+        }),
+      ),
+  );
 
 const PROFESSIONAL_ROLE_OPTIONS = [
   {
@@ -986,9 +987,9 @@ function TeamProfilePageContent() {
             name:
               selectedAvatar.seed,
             variant:
-              "sunset",
+              "marble",
             colors: [
-              ...BORING_AVATAR_COLORS,
+              ...selectedAvatar.colors,
             ],
           };
       }
@@ -1222,9 +1223,9 @@ function TeamProfilePageContent() {
                     selectedAvatar.seed
                   }
                   colors={
-                    BORING_AVATAR_COLORS
+                    selectedAvatar.colors
                   }
-                  variant="sunset"
+                  variant="marble"
                 />
               ) : (
                 <ImageIcon className="h-[17px] w-[17px] text-[#999BA1]" />
@@ -1537,12 +1538,12 @@ function TeamProfilePageContent() {
                           TEAM_IMAGE_KEY,
                         );
                       }}
-                      className={`grid aspect-square place-items-center overflow-hidden rounded-lg border bg-white transition ${
+                      className={`grid aspect-square place-items-center overflow-hidden rounded-full bg-white transition ${
                         selectedAvatarId ===
                           avatar.id &&
                         !profileImage
-                          ? "border-[#7A74FF] ring-2 ring-[#7A74FF]/15"
-                          : "border-[#E5E7E6] hover:border-[#C9C6FF]"
+                          ? "border-[#7A74FF] rounded-full ring-2 ring-[#7A74FF]/45"
+                          : " hover:border-[#7A74FF]"
                       }`}
                       aria-label={`Choose avatar ${avatar.id}`}
                     >
@@ -1552,9 +1553,9 @@ function TeamProfilePageContent() {
                           avatar.seed
                         }
                         colors={
-                          BORING_AVATAR_COLORS
+                          avatar.colors
                         }
-                        variant="sunset"
+                        variant="marble"
                       />
                     </button>
                   ),

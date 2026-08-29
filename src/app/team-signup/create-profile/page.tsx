@@ -268,6 +268,60 @@ function persistInviteWorkspaceContext(
   invite: InviteData,
 ) {
   try {
+    /*
+     * Team-invite onboarding must never inherit owner-signup state
+     * from a different account/workspace in the same browser.
+     * Clear the owner signup draft/context first, then persist the
+     * workspace from the verified invite below.
+     */
+    window.sessionStorage.removeItem(
+      "bantico_signup_draft",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.ownerProfileImage",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico_signup_progress",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.uid",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.email",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.authMethod",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.organisationId",
+    );
+
+    window.sessionStorage.removeItem(
+      "bantico.signup.workspaceId",
+    );
+
+    window.localStorage.removeItem(
+      "banticoOrganisationId",
+    );
+
+    window.localStorage.removeItem(
+      "organisationId",
+    );
+
+    window.localStorage.removeItem(
+      "bantico:selectedWorkspaceId",
+    );
+
+    window.localStorage.removeItem(
+      "workspaceId",
+    );
+
     window.localStorage.setItem(
       "banticoOrganisationId",
       invite.organisationId,

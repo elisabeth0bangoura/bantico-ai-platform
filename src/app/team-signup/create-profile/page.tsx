@@ -1670,7 +1670,7 @@ export default function TeamCreateProfilePage() {
         <TeamProfileFallback />
       }
     >
-      <TeamProfilePageContent />
+      <TeamProfilePageContent/>
     </Suspense>
   );
 }

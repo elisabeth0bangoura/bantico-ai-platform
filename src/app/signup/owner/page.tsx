@@ -1342,61 +1342,6 @@ export default function OwnerProfilePage() {
             </div>
 
             <div className="px-6 py-6">
-              <button
-                type="button"
-                onClick={
-                  openFilePicker
-                }
-                onDragOver={(
-                  event,
-                ) => {
-                  event.preventDefault();
-
-                  setDragging(
-                    true,
-                  );
-                }}
-                onDragLeave={() =>
-                  setDragging(
-                    false,
-                  )
-                }
-                onDrop={(
-                  event,
-                ) => {
-                  event.preventDefault();
-
-                  setDragging(
-                    false,
-                  );
-
-                  const file =
-                    event.dataTransfer
-                      .files?.[0];
-
-                  if (file) {
-                    void useImageFile(
-                      file,
-                    );
-                  }
-                }}
-                className={`flex h-[118px] w-full flex-col items-center justify-center rounded-lg border border-dashed transition ${
-                  dragging
-                    ? "border-[#7A74FF] bg-[#F7F6FF]"
-                    : "border-[#D7DADD] bg-white hover:border-[#BEB9FF] hover:bg-[#FCFCFF]"
-                }`}
-              >
-                <Upload className="h-5 w-5 text-[#69707D]" />
-
-                <span className="mt-3 text-[13px] font-medium text-[#7A74FF]">
-                  Browse files or drag and drop here
-                </span>
-
-                <span className="mt-1 text-[11px] text-[#979B99]">
-                  PNG, JPG or WEBP · max 5 MB
-                </span>
-              </button>
-
               <input
                 ref={
                   fileInputRef
@@ -1422,19 +1367,102 @@ export default function OwnerProfilePage() {
                 }}
               />
 
-              {imageError ? (
-                <p className="mt-3 text-[12px] text-red-500">
-                  {imageError}
-                </p>
-              ) : null}
+              {profileImage || selectedAvatar ? (
+                <div className="mb-5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={openFilePicker}
+                    className="h-[120px] w-[120px] overflow-hidden rounded-full border border-[#D9DADD] transition hover:border-[#BEB9FF]"
+                    aria-label="Change profile image"
+                  >
+                    {profileImage ? (
+                      <img
+                        src={profileImage}
+                        alt=""
+                        className="h-full w-full object-cover"
+                      />
+                    ) : selectedAvatar ? (
+                      <Avatar
+                        size={120}
+                        name={selectedAvatar.seed}
+                        colors={selectedAvatar.colors}
+                        variant="marble"
+                      />
+                    ) : null}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={
+                      openFilePicker
+                    }
+                    onDragOver={(
+                      event,
+                    ) => {
+                      event.preventDefault();
 
-              <div className="my-5 flex items-center gap-3">
-                <div className="h-px flex-1 bg-[#ECEDEF]" />
-                <span className="text-[11px] text-[#9A9E9C]">
-                  or
-                </span>
-                <div className="h-px flex-1 bg-[#ECEDEF]" />
-              </div>
+                      setDragging(
+                        true,
+                      );
+                    }}
+                    onDragLeave={() =>
+                      setDragging(
+                        false,
+                      )
+                    }
+                    onDrop={(
+                      event,
+                    ) => {
+                      event.preventDefault();
+
+                      setDragging(
+                        false,
+                      );
+
+                      const file =
+                        event.dataTransfer
+                          .files?.[0];
+
+                      if (file) {
+                        void useImageFile(
+                          file,
+                        );
+                      }
+                    }}
+                    className={`flex h-[118px] w-full flex-col items-center justify-center rounded-lg border border-dashed transition ${
+                      dragging
+                        ? "border-[#7A74FF] bg-[#F7F6FF]"
+                        : "border-[#D7DADD] bg-white hover:border-[#BEB9FF] hover:bg-[#FCFCFF]"
+                    }`}
+                  >
+                    <Upload className="h-5 w-5 text-[#69707D]" />
+
+                    <span className="mt-3 text-[13px] font-medium text-[#7A74FF]">
+                      Browse files or drag and drop here
+                    </span>
+
+                    <span className="mt-1 text-[11px] text-[#979B99]">
+                      PNG, JPG or WEBP · max 5 MB
+                    </span>
+                  </button>
+
+                  {imageError ? (
+                    <p className="mt-3 text-[12px] text-red-500">
+                      {imageError}
+                    </p>
+                  ) : null}
+
+                  <div className="my-5 flex items-center gap-3">
+                    <div className="h-px flex-1 bg-[#ECEDEF]" />
+                    <span className="text-[11px] text-[#9A9E9C]">
+                      or
+                    </span>
+                    <div className="h-px flex-1 bg-[#ECEDEF]" />
+                  </div>
+                </>
+              )}
 
               <div className="text-[13px] font-medium text-[#414141]">
                 Choose an avatar

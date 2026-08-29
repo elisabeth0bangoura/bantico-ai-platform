@@ -10,8 +10,8 @@ export const runtime = "nodejs";
 const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
 const AI_CREDIT_POLICY_VERSION = 1;
 
-const WELCOME_EMAIL_URL =
-  "https://sendwelcomeemail-d75swaux4a-ey.a.run.app";
+const RESEND_EMAILS_URL =
+  "https://api.resend.com/emails";
 
 type BillingMetadata = {
   organisationId: string;
@@ -320,49 +320,126 @@ async function triggerWelcomeEmail({
   organisationId,
   workspaceId,
   personId,
+  checkoutSessionId,
 }: {
   organisationId: string;
   workspaceId: string;
   personId: string;
+  checkoutSessionId: string;
 }) {
-  const internalSecret =
-    process.env.WELCOME_EMAIL_INTERNAL_SECRET?.trim();
+  /*
+   * Send the welcome email directly from this server-side Stripe webhook.
+   *
+   * This removes the fragile Vercel -> Firebase Function hop and the
+   * WELCOME_EMAIL_INTERNAL_SECRET dependency. The webhook already runs on
+   * the server and can safely use the Resend API key from Vercel.
+   */
+  const resendApiKey =
+    process.env.RESEND_API_KEY?.trim();
 
-  if (!internalSecret) {
+  const templateId =
+    process.env.RESEND_WELCOME_TEMPLATE_ID?.trim();
+
+  const from =
+    process.env.RESEND_FROM_EMAIL?.trim();
+
+  const firstNameVariable =
+    process.env.RESEND_WELCOME_FIRST_NAME_VARIABLE?.trim() ||
+    "FIRST_NAME";
+
+  if (!resendApiKey) {
     throw new Error(
-      "Missing WELCOME_EMAIL_INTERNAL_SECRET.",
+      "Missing RESEND_API_KEY.",
+    );
+  }
+
+  if (!templateId) {
+    throw new Error(
+      "Missing RESEND_WELCOME_TEMPLATE_ID.",
+    );
+  }
+
+  if (!from) {
+    throw new Error(
+      "Missing RESEND_FROM_EMAIL.",
+    );
+  }
+
+  const personRef = adminDb
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId)
+    .collection("People")
+    .doc(personId);
+
+  const personSnapshot =
+    await personRef.get();
+
+  if (!personSnapshot.exists) {
+    throw new Error(
+      `Welcome email person not found: ${personId}`,
+    );
+  }
+
+  const person =
+    personSnapshot.data() || {};
+
+  const email =
+    clean(person.email).toLowerCase();
+
+  const firstName =
+    clean(person.firstName) || "there";
+
+  if (!email) {
+    throw new Error(
+      `Welcome email recipient has no email address: ${personId}`,
     );
   }
 
   const response = await fetch(
-    WELCOME_EMAIL_URL,
+    RESEND_EMAILS_URL,
     {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
-        "x-bantico-internal-secret": internalSecret,
+        Authorization:
+          `Bearer ${resendApiKey}`,
+        "Content-Type":
+          "application/json",
+        "Idempotency-Key":
+          `welcome-email/${checkoutSessionId}`,
       },
       body: JSON.stringify({
-        organisationId,
-        workspaceId,
-        personId,
+        from,
+        to: email,
+        template: {
+          id: templateId,
+          variables: {
+            [firstNameVariable]:
+              firstName,
+          },
+        },
       }),
     },
   );
 
-  const raw = await response.text();
+  const raw =
+    await response.text();
 
   let payload: unknown = null;
 
   try {
-    payload = raw ? JSON.parse(raw) : null;
+    payload =
+      raw
+        ? JSON.parse(raw)
+        : null;
   } catch {
     payload = raw;
   }
 
   if (!response.ok) {
     throw new Error(
-      `Welcome email function failed (${response.status}): ${
+      `Resend welcome email failed (${response.status}): ${
         typeof payload === "string"
           ? payload
           : JSON.stringify(payload)
@@ -370,7 +447,27 @@ async function triggerWelcomeEmail({
     );
   }
 
-  return payload;
+  const resendEmailId =
+    payload &&
+    typeof payload === "object" &&
+    "id" in payload &&
+    typeof (
+      payload as {
+        id?: unknown;
+      }
+    ).id === "string"
+      ? (
+          payload as {
+            id: string;
+          }
+        ).id
+      : "";
+
+  return {
+    email,
+    firstName,
+    resendEmailId,
+  };
 }
 
 async function saveCheckoutCompleted(
@@ -531,7 +628,7 @@ async function saveCheckoutCompleted(
    * not a monthly renewal event. The Firestore marker also
    * prevents another Checkout from sending a second welcome.
    */
-  if (session.payment_status === "paid") {
+  if (paymentConfirmed) {
     const latestWorkspaceSnapshot =
       await workspaceRef.get();
 
@@ -566,11 +663,17 @@ async function saveCheckoutCompleted(
         resolvedWorkspaceId &&
         resolvedPersonId
       ) {
-        await triggerWelcomeEmail({
-          organisationId: resolvedOrganisationId,
-          workspaceId: resolvedWorkspaceId,
-          personId: resolvedPersonId,
-        });
+        const welcomeEmail =
+          await triggerWelcomeEmail({
+            organisationId:
+              resolvedOrganisationId,
+            workspaceId:
+              resolvedWorkspaceId,
+            personId:
+              resolvedPersonId,
+            checkoutSessionId:
+              session.id,
+          });
 
         await workspaceRef.set(
           {
@@ -579,6 +682,9 @@ async function saveCheckoutCompleted(
                 FieldValue.serverTimestamp(),
               welcomeEmailCheckoutSessionId:
                 session.id,
+              welcomeEmailResendId:
+                welcomeEmail.resendEmailId ||
+                null,
             },
           },
           {
@@ -593,6 +699,9 @@ async function saveCheckoutCompleted(
             workspaceId: resolvedWorkspaceId,
             personId: resolvedPersonId,
             checkoutSessionId: session.id,
+            resendEmailId:
+              welcomeEmail.resendEmailId ||
+              null,
           },
         );
       } else {

@@ -2,30 +2,30 @@
 
 import React, {
   useEffect,
-  useMemo,
   useRef,
   useState,
-  type ClipboardEvent,
-  type KeyboardEvent,
 } from "react";
 import { useRouter } from "next/navigation";
 import {
-  getAuth,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithCustomToken,
-  signInWithPopup,
-} from "firebase/auth";
+  ChevronDown,
+  Image as ImageIcon,
+  Upload,
+  X,
+} from "lucide-react";
+import Avatar from "boring-avatars";
+import { getAuth, signOut } from "firebase/auth";
 import {
   collection,
-  collectionGroup,
   doc,
-  getDoc,
-  getDocs,
-  limit,
-  query as firestoreQuery,
-  where,
+  serverTimestamp,
+  writeBatch,
 } from "firebase/firestore";
+import {
+  getDownloadURL,
+  getStorage,
+  ref as storageRef,
+  uploadBytes,
+} from "firebase/storage";
 
 import {
   app,
@@ -37,1562 +37,1609 @@ import {
   trackMixpanel,
 } from "@/components/analytics/MixpanelAnalytics";
 
-const REQUEST_EMAIL_CODE_URL =
-  process.env.NEXT_PUBLIC_REQUEST_EMAIL_CODE_URL ||
-  "https://requestemailcode-d75swaux4a-ey.a.run.app";
+const SIGNUP_DRAFT_KEY =
+  "bantico_signup_draft";
 
-const GET_AUTH_TOKEN_URL =
-  process.env.NEXT_PUBLIC_GET_AUTH_TOKEN_URL ||
-  "https://getauthtoken-d75swaux4a-ey.a.run.app";
-
-function GoogleIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-4 w-4 shrink-0"
-      viewBox="0 0 2444 2501"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <path
-        d="M2443.99 1278.22C2443.99 1175.74 2435.67 1100.95 2417.68 1023.4H1247.42V1485.96H1934.33C1920.49 1600.91 1845.7 1774.03 1679.51 1890.35L1677.18 1905.84L2047.19 2192.48L2072.83 2195.04C2308.26 1977.61 2443.99 1657.69 2443.99 1278.22Z"
-        fill="#4285F4"
-      />
-      <path
-        d="M1247.42 2496.95C1583.95 2496.95 1866.47 2386.15 2072.83 2195.04L1679.51 1890.35C1574.26 1963.75 1432.99 2014.99 1247.42 2014.99C917.809 2014.99 638.057 1797.57 538.334 1497.04L523.716 1498.28L138.971 1796.04L133.939 1810.03C338.905 2217.19 759.922 2496.95 1247.42 2496.95Z"
-        fill="#34A853"
-      />
-      <path
-        d="M538.334 1497.04C512.021 1419.49 496.792 1336.39 496.792 1250.53C496.792 1164.65 512.021 1081.56 536.949 1004.01L536.252 987.491L146.685 684.949L133.939 691.012C49.4625 859.974 0.989746 1049.71 0.989746 1250.53C0.989746 1451.34 49.4625 1641.07 133.939 1810.03L538.334 1497.04Z"
-        fill="#FBBC05"
-      />
-      <path
-        d="M1247.42 486.046C1481.47 486.046 1639.34 587.145 1729.37 671.631L2081.14 328.168C1865.1 127.355 1583.95 4.09668 1247.42 4.09668C759.922 4.09668 338.905 283.849 133.939 691.012L536.949 1004.01C638.058 703.481 917.809 486.046 1247.42 486.046Z"
-        fill="#EB4335"
-      />
-    </svg>
-  );
-}
-
-function isValidEmail(
-  value: string,
-) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
-    value.trim(),
-  );
-}
-
-type JsonObject =
-  Record<string, unknown>;
-
-async function postJson<T extends JsonObject>(
-  url: string,
-  body: JsonObject,
-): Promise<T> {
-  const response =
-    await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type":
-          "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-
-  let data:
-    | JsonObject
-    | null = null;
-
-  try {
-    data =
-      (await response.json()) as
-        JsonObject;
-  } catch {
-    data = null;
-  }
-
-  if (!response.ok) {
-    const message =
-      typeof data?.error ===
-      "string"
-        ? data.error
-        : typeof data?.details ===
-            "string"
-          ? data.details
-          : `Request failed (${response.status}).`;
-
-    throw new Error(message);
-  }
-
-  return (data || {}) as T;
-}
-
-function getErrorMessage(
-  error: unknown,
-) {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Something went wrong. Please try again.";
-}
-
-type BanticoWorkspaceContext = {
-  organisationId: string;
-  workspaceId: string;
-};
+const OWNER_IMAGE_KEY =
+  "bantico.signup.ownerProfileImage";
 
 const ORGANISATION_ID_KEY =
   "bantico.signup.organisationId";
+
 const WORKSPACE_ID_KEY =
   "bantico.signup.workspaceId";
 
-function cleanWorkspaceId(
-  value: unknown,
-) {
-  return typeof value === "string"
-    ? value.trim()
-    : "";
-}
+const ONBOARDING_STARTED_ANALYTICS_KEY =
+  "bantico.analytics.onboardingStarted";
 
-function persistWorkspaceIds(
-  ids: BanticoWorkspaceContext,
-) {
-  if (
-    typeof window ===
-    "undefined"
-  ) {
-    return;
-  }
+const BORING_AVATAR_SEEDS = [
+  "Amelia",
+  "Maya",
+  "Mary",
+  "Margaret",
+] as const;
 
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_KEY,
-      ids.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_KEY,
-      ids.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      ids.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      ids.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      ids.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      ids.workspaceId,
-    );
-  } catch {
-    // Storage must never block auth routing.
-  }
-}
+const BORING_AVATAR_PALETTES = [
+  
+["#7c7adc","#ed0b65","#5191c2","#fcae11","#b58dbf", ],
+["#ff4746","#e8da5e","#92b55f","#487d76","#4b4452"],
+["#ffc52c","#fb0c06", "#fb0c06", "#fcae11", "#77477e"],
+["#fa3419","#f3e1b6","#7cbc9a","#23998e","#1d5e69"],
+["#fb6f24","#8ca315","#5191c1","#1e6495","#0a4b75"],
+["#fb6f24","#1552a2","#5191c1","#1e6495","#0a4b75"]
+] as const;
 
-function readStoredWorkspaceIds():
-  BanticoWorkspaceContext {
-  if (
-    typeof window ===
-    "undefined"
-  ) {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
+const AVATAR_OPTIONS =
+  BORING_AVATAR_PALETTES.flatMap(
+    (colors, paletteIndex) =>
+      BORING_AVATAR_SEEDS.map(
+        (seed) => ({
+          id: `palette-${paletteIndex + 1}-${seed.toLowerCase()}`,
+          seed,
+          colors: [...colors],
+        }),
+      ),
+  );
 
-  try {
-    return {
-      organisationId:
-        window.sessionStorage
-          .getItem(
-            ORGANISATION_ID_KEY,
-          )
-          ?.trim() ||
-        window.localStorage
-          .getItem(
-            "banticoOrganisationId",
-          )
-          ?.trim() ||
-        window.localStorage
-          .getItem(
-            "organisationId",
-          )
-          ?.trim() ||
-        "",
-      workspaceId:
-        window.sessionStorage
-          .getItem(
-            WORKSPACE_ID_KEY,
-          )
-          ?.trim() ||
-        window.localStorage
-          .getItem(
-            "bantico:selectedWorkspaceId",
-          )
-          ?.trim() ||
-        window.localStorage
-          .getItem(
-            "workspaceId",
-          )
-          ?.trim() ||
-        "",
-    };
-  } catch {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
-}
+const PROFESSIONAL_ROLE_OPTIONS = [
+  {
+    value: "FOUNDER_STARTUP_LEADER",
+    label: "Founder",
+  },
+  {
+    value: "SALES_ONLY",
+    label: "Sales & Growth",
+  },
+  {
+    value: "MARKETING_BRAND",
+    label: "Marketing & Brand",
+  },
+  {
+    value: "PARTNERSHIPS_BIZDEV",
+    label: "Partnerships & BizDev",
+  },
+  {
+    value: "PRODUCT_ENGINEERING",
+    label: "Product & Engineering",
+  },
+  {
+    value: "CUSTOMER_SUCCESS",
+    label: "Customer Success",
+  },
+  {
+    value: "OPERATIONS",
+    label: "Operations",
+  },
+  {
+    value: "OTHER",
+    label: "Other",
+  },
+] as const;
 
-async function resolveBanticoWorkspaceContext(
-  uid: string,
-): Promise<BanticoWorkspaceContext> {
-  const stored =
-    readStoredWorkspaceIds();
+type ProfessionalRole =
+  (typeof PROFESSIONAL_ROLE_OPTIONS)[number]["value"];
 
-  if (
-    stored.organisationId &&
-    stored.workspaceId
-  ) {
-    const storedWorkspace =
-      await getDoc(
-        doc(
-          db,
-          "Organisation",
-          stored.organisationId,
-          "WorkSpace",
-          stored.workspaceId,
-        ),
-      );
+type AvatarOptionId =
+  (typeof AVATAR_OPTIONS)[number]["id"];
+
+type OwnerDraft = {
+  uid?: string;
+  firstName?: string;
+  lastName?: string;
+  fullName?: string;
+  email?: string;
+  role?: "owner";
+  professionalRole?: ProfessionalRole;
+  professionalRoleLabel?: string;
+  profileImageDataUrl?: string;
+  avatarId?: AvatarOptionId;
+  avatarSeed?: string;
+};
+
+function ProgressLine({
+  step,
+}: {
+  step: number;
+}) {
+  const total = 10;
+
+  const targetProgress =
+    (step / total) * 100;
+
+  const fallbackProgress =
+    Math.max(
+      0,
+      ((step - 1) / total) * 100,
+    );
+
+  const [progress, setProgress] =
+    useState(
+      fallbackProgress,
+    );
+
+  useEffect(() => {
+    let previousProgress =
+      fallbackProgress;
 
     if (
-      storedWorkspace.exists()
+      typeof window !==
+      "undefined"
     ) {
-      return stored;
-    }
-  }
-
-  const organisations =
-    await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-        ),
-        where(
-          "ownerUid",
-          "==",
-          uid,
-        ),
-        limit(5),
-      ),
-    );
-
-  const selectedWorkspaceHint =
-    typeof window !==
-    "undefined"
-      ? (
-          window.localStorage.getItem(
-            "bantico:selectedWorkspaceId",
-          ) ||
-          window.localStorage.getItem(
-            "workspaceId",
-          ) ||
-          ""
-        ).trim()
-      : "";
-
-  for (
-    const organisationDocument
-    of organisations.docs
-  ) {
-    const organisationId =
-      organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as
-        Record<string, unknown>;
-    const currentWorkspaceId =
-      cleanWorkspaceId(
-        organisationData.currentWorkspaceId,
-      );
-
-    const workspaceCandidates =
-      Array.from(
-        new Set(
-          [
-            selectedWorkspaceHint,
-            currentWorkspaceId,
-          ].filter(Boolean),
-        ),
-      );
-
-    for (
-      const workspaceId
-      of workspaceCandidates
-    ) {
-      const workspaceSnapshot =
-        await getDoc(
-          doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId,
-          ),
+      const stored =
+        window.sessionStorage.getItem(
+          "bantico_signup_progress",
         );
+
+      const parsed =
+        stored !== null
+          ? Number(stored)
+          : NaN;
 
       if (
-        workspaceSnapshot.exists()
+        Number.isFinite(parsed)
       ) {
-        const result = {
-          organisationId,
-          workspaceId,
-        };
-
-        persistWorkspaceIds(
-          result,
-        );
-
-        return result;
+        previousProgress =
+          Math.max(
+            0,
+            Math.min(
+              100,
+              parsed,
+            ),
+          );
       }
     }
 
-    const workspaces =
-      await getDocs(
-        firestoreQuery(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-          ),
-          where(
-            "ownerUid",
-            "==",
-            uid,
-          ),
-          limit(5),
-        ),
+    setProgress(
+      previousProgress,
+    );
+
+    let secondFrame = 0;
+
+    const firstFrame =
+      window.requestAnimationFrame(
+        () => {
+          secondFrame =
+            window.requestAnimationFrame(
+              () => {
+                setProgress(
+                  targetProgress,
+                );
+              },
+            );
+        },
       );
 
-    if (
-      !workspaces.empty
-    ) {
-      const result = {
-        organisationId,
-        workspaceId:
-          workspaces.docs[0].id,
-      };
-
-      persistWorkspaceIds(
-        result,
-      );
-
-      return result;
-    }
-  }
-
-  const people =
-    await getDocs(
-      firestoreQuery(
-        collectionGroup(
-          db,
-          "People",
-        ),
-        where(
-          "uid",
-          "==",
-          uid,
-        ),
-        limit(10),
+    window.sessionStorage.setItem(
+      "bantico_signup_progress",
+      String(
+        targetProgress,
       ),
     );
 
-  for (
-    const personDocument
-    of people.docs
-  ) {
-    const data =
-      personDocument.data() as
-        Record<string, unknown>;
-
-    const status =
-      cleanWorkspaceId(
-        data.status,
-      ).toLowerCase();
-
-    if (
-      status === "disabled" ||
-      status === "inactive"
-    ) {
-      continue;
-    }
-
-    const organisationId =
-      cleanWorkspaceId(
-        data.organisationId,
-      ) ||
-      cleanWorkspaceId(
-        data.organizationId,
+    return () => {
+      window.cancelAnimationFrame(
+        firstFrame,
       );
 
-    const workspaceId =
-      cleanWorkspaceId(
-        data.workspaceId,
-      ) ||
-      cleanWorkspaceId(
-        data.workSpaceId,
-      );
-
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
-      continue;
-    }
-
-    const result = {
-      organisationId,
-      workspaceId,
+      if (secondFrame) {
+        window.cancelAnimationFrame(
+          secondFrame,
+        );
+      }
     };
+  }, [
+    fallbackProgress,
+    targetProgress,
+  ]);
 
-    persistWorkspaceIds(
-      result,
-    );
-
-    return result;
-  }
-
-  throw new Error(
-    "Your Bantico organisation or workspace could not be found.",
+  return (
+    <div
+      className="h-[3px] w-full overflow-hidden bg-[#ECECEF]"
+      aria-label={`Onboarding step ${step} of ${total}`}
+    >
+      <div
+        className="h-full bg-[#7A74FF] will-change-[width]"
+        style={{
+          width:
+            `${progress}%`,
+          transition:
+            "width 650ms cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
+      />
+    </div>
   );
 }
 
-function buildDiscoverUrl(
-  uid: string,
-  workspace:
-    BanticoWorkspaceContext,
-) {
-  const params =
-    new URLSearchParams({
-      organisationId:
-        workspace.organisationId,
-      workspaceId:
-        workspace.workspaceId,
-      userId:
-        uid,
-    });
+function readSignupDraft() {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return {};
+  }
 
-  return `/discover?${params.toString()}`;
+  try {
+    const stored =
+      window.sessionStorage.getItem(
+        SIGNUP_DRAFT_KEY,
+      );
+
+    if (!stored) {
+      return {};
+    }
+
+    return JSON.parse(
+      stored,
+    ) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    return {};
+  }
 }
 
-export default function SignUpPage() {
-  const router = useRouter();
 
-  const auth =
-    useMemo(
-      () => getAuth(app),
-      [],
+function clearStaleSignupStateForUser(
+  uid: string,
+) {
+  if (
+    typeof window ===
+    "undefined"
+  ) {
+    return false;
+  }
+
+  const draft =
+    readSignupDraft();
+
+  const storedUid =
+    window.sessionStorage
+      .getItem(
+        "bantico.signup.uid",
+      )
+      ?.trim() ||
+    "";
+
+  const draftUid =
+    typeof draft.uid ===
+    "string"
+      ? draft.uid.trim()
+      : "";
+
+  const belongsToDifferentUser =
+    Boolean(
+      storedUid &&
+        storedUid !== uid,
+    ) ||
+    Boolean(
+      draftUid &&
+        draftUid !== uid,
     );
 
-  const [step, setStep] =
-    useState<
-      "email" | "verify"
-    >("email");
+  if (!belongsToDifferentUser) {
+    return false;
+  }
 
-  const [email, setEmail] =
-    useState("");
+  window.sessionStorage.removeItem(
+    ORGANISATION_ID_KEY,
+  );
 
-  const [digits, setDigits] =
-    useState([
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-    ]);
+  window.sessionStorage.removeItem(
+    WORKSPACE_ID_KEY,
+  );
 
-  const [busy, setBusy] =
-    useState(false);
+  window.sessionStorage.removeItem(
+    SIGNUP_DRAFT_KEY,
+  );
 
-  const [googleBusy, setGoogleBusy] =
-    useState(false);
+  window.sessionStorage.removeItem(
+    OWNER_IMAGE_KEY,
+  );
 
-  const [authResolved, setAuthResolved] =
-    useState(false);
+  window.sessionStorage.removeItem(
+    "bantico_signup_progress",
+  );
 
-  const [error, setError] =
-    useState<string | null>(
+  window.sessionStorage.removeItem(
+    ONBOARDING_STARTED_ANALYTICS_KEY,
+  );
+
+  window.localStorage.removeItem(
+    "banticoOrganisationId",
+  );
+
+  window.localStorage.removeItem(
+    "organisationId",
+  );
+
+  window.localStorage.removeItem(
+    "bantico:selectedWorkspaceId",
+  );
+
+  window.localStorage.removeItem(
+    "workspaceId",
+  );
+
+  window.sessionStorage.setItem(
+    "bantico.signup.uid",
+    uid,
+  );
+
+  return true;
+}
+
+export default function OwnerProfilePage() {
+  const router = useRouter();
+
+  const fileInputRef =
+    useRef<HTMLInputElement | null>(
       null,
     );
 
-  const inputRefs =
-    useRef<
-      Array<HTMLInputElement | null>
-    >([]);
+  const [firstName, setFirstName] =
+    useState("");
 
-  const verifyingRef =
+  const [lastName, setLastName] =
+    useState("");
+
+  const [
+    displayEmail,
+    setDisplayEmail,
+  ] = useState("");
+
+  const [
+    professionalRole,
+    setProfessionalRole,
+  ] =
+    useState<ProfessionalRole | null>(
+      null,
+    );
+
+  const [
+    roleDropdownOpen,
+    setRoleDropdownOpen,
+  ] = useState(false);
+
+  const [profileImage, setProfileImage] =
+    useState("");
+
+  const [
+    selectedProfileFile,
+    setSelectedProfileFile,
+  ] = useState<File | null>(
+    null,
+  );
+
+  const [isSaving, setIsSaving] =
+    useState(false);
+
+  const ownerStepViewedRef =
     useRef(false);
 
-  const signupStartedRef =
-    useRef(false);
+  const [
+    selectedAvatarId,
+    setSelectedAvatarId,
+  ] =
+    useState<AvatarOptionId | null>(
+      null,
+    );
 
-  const signupViewedRef =
-    useRef(false);
+  const [
+    imageModalOpen,
+    setImageModalOpen,
+  ] = useState(false);
+
+  const [
+    dragging,
+    setDragging,
+  ] = useState(false);
+
+  const [
+    imageError,
+    setImageError,
+  ] = useState<
+    string | null
+  >(null);
 
   useEffect(() => {
-    let settled = false;
-    let unsubscribe =
-      () => {};
+    const authenticatedUser =
+      getAuth(app).currentUser;
 
-    unsubscribe =
-      onAuthStateChanged(
-        auth,
-        (user) => {
-          if (settled) {
-            return;
-          }
+    const staleStateCleared =
+      authenticatedUser
+        ? clearStaleSignupStateForUser(
+            authenticatedUser.uid,
+          )
+        : false;
 
-          settled = true;
-          unsubscribe();
+    const draft =
+      staleStateCleared
+        ? {}
+        : readSignupDraft();
 
-          if (user) {
-            void (
-              async () => {
-                try {
-                  const workspace =
-                    await resolveBanticoWorkspaceContext(
-                      user.uid,
-                    );
+    const owner =
+      (
+        draft.owner ||
+        {}
+      ) as OwnerDraft;
 
-                  router.replace(
-                    buildDiscoverUrl(
-                      user.uid,
-                      workspace,
-                    ),
-                  );
-                } catch (
-                  workspaceError
-                ) {
-                  console.error(
-                    "Failed to resolve workspace for authenticated signup redirect:",
-                    workspaceError,
-                  );
+    setDisplayEmail(
+      authenticatedUser?.email
+        ?.trim()
+        .toLowerCase() ||
+        (
+          typeof owner.email ===
+          "string"
+            ? owner.email
+            : ""
+        ) ||
+        window.sessionStorage.getItem(
+          "bantico.signup.email",
+        ) ||
+        "",
+    );
 
-                  setAuthResolved(
-                    true,
-                  );
-                }
-              }
-            )();
-
-            return;
-          }
-
-          setAuthResolved(
-            true,
-          );
-        },
-      );
-
-    return () => {
-      settled = true;
-      unsubscribe();
-    };
-  }, [
-    auth,
-    router,
-  ]);
-
-  useEffect(() => {
     if (
-      !authResolved ||
-      typeof window ===
-      "undefined"
+      typeof owner.firstName ===
+      "string"
     ) {
-      return;
+      setFirstName(
+        owner.firstName,
+      );
     }
 
-    window.sessionStorage.removeItem(
-      "bantico_signup_progress",
-    );
-
     if (
-      !signupViewedRef.current
+      typeof owner.lastName ===
+      "string"
     ) {
-      signupViewedRef.current =
-        true;
-
-      trackMixpanel(
-        "Sign Up Page Viewed",
-        {
-          page: "/signup",
-          funnel: "signup_paid_activation",
-        },
+      setLastName(
+        owner.lastName,
       );
     }
 
-    const storedEmail =
-      window.sessionStorage.getItem(
-        "bantico.signup.email",
-      );
-
-    if (storedEmail) {
-      setEmail(storedEmail);
-    }
-  }, [authResolved]);
-
-  const cleanEmail =
-    email
-      .trim()
-      .toLowerCase();
-
-  const canContinue =
-    isValidEmail(cleanEmail) &&
-    !busy &&
-    !googleBusy;
-
-  const enteredCode =
-    digits.join("");
-
-  function saveAuthenticatedUser(
-    uid: string,
-    verifiedEmail: string,
-    authMethod:
-      | "email"
-      | "google",
-  ) {
     if (
-      typeof window ===
-      "undefined"
-    ) {
-      return;
-    }
-
-    const previousUid =
-      window.sessionStorage.getItem(
-        "bantico.signup.uid",
-      );
-
-    /*
-     * A different authenticated user must never inherit
-     * Organisation / WorkSpace IDs or onboarding state
-     * from a previous signup in this browser.
-     */
-    if (previousUid !== uid) {
-      window.sessionStorage.removeItem(
-        ORGANISATION_ID_KEY,
-      );
-
-      window.sessionStorage.removeItem(
-        WORKSPACE_ID_KEY,
-      );
-
-      window.sessionStorage.removeItem(
-        "bantico_signup_draft",
-      );
-
-      window.sessionStorage.removeItem(
-        "bantico.signup.ownerProfileImage",
-      );
-
-      window.sessionStorage.removeItem(
-        "bantico_signup_progress",
-      );
-
-      window.localStorage.removeItem(
-        "banticoOrganisationId",
-      );
-
-      window.localStorage.removeItem(
-        "organisationId",
-      );
-
-      window.localStorage.removeItem(
-        "bantico:selectedWorkspaceId",
-      );
-
-      window.localStorage.removeItem(
-        "workspaceId",
-      );
-    }
-
-    window.sessionStorage.setItem(
-      "bantico.signup.uid",
-      uid,
-    );
-
-    window.sessionStorage.setItem(
-      "bantico.signup.email",
-      verifiedEmail,
-    );
-
-    window.sessionStorage.setItem(
-      "bantico.signup.authMethod",
-      authMethod,
-    );
-
-    window.sessionStorage.setItem(
-      "bantico_signup_draft",
-      JSON.stringify({
-        uid,
-        email:
-          verifiedEmail,
-        authMethod,
-      }),
-    );
-  }
-
-  async function requestVerificationCode(
-    reason:
-      | "initial"
-      | "resend" = "initial",
-  ) {
-    if (
-      !isValidEmail(
-        cleanEmail,
+      typeof owner.professionalRole ===
+        "string" &&
+      PROFESSIONAL_ROLE_OPTIONS.some(
+        (option) =>
+          option.value ===
+          owner.professionalRole,
       )
     ) {
-      setError(
-        "Please enter a valid email address.",
+      setProfessionalRole(
+        owner.professionalRole as ProfessionalRole,
       );
-
-      return;
     }
 
-    if (busy) return;
+    if (
+      typeof owner.avatarId ===
+        "string" &&
+      AVATAR_OPTIONS.some(
+        (avatar) =>
+          avatar.id ===
+          owner.avatarId,
+      )
+    ) {
+      setSelectedAvatarId(
+        owner.avatarId as AvatarOptionId,
+      );
+    }
 
-    setBusy(true);
-    setError(null);
+    const storedImage =
+      window.sessionStorage.getItem(
+        OWNER_IMAGE_KEY,
+      );
+
+    if (storedImage) {
+      setProfileImage(
+        storedImage,
+      );
+    } else if (
+      typeof owner.profileImageDataUrl ===
+      "string"
+    ) {
+      setProfileImage(
+        owner.profileImageDataUrl,
+      );
+    }
 
     if (
-      reason === "initial" &&
-      !signupStartedRef.current
+      !ownerStepViewedRef.current
     ) {
-      signupStartedRef.current =
+      ownerStepViewedRef.current =
         true;
 
       trackMixpanel(
-        "Sign Up Started",
+        "Onboarding Step Viewed",
         {
-          authMethod:
-            "email",
-          page: "/signup",
-          funnel: "signup_paid_activation",
+          step:
+            "owner_profile",
+          stepNumber: 1,
+          totalSteps: 10,
         },
       );
     }
+  }, []);
+
+  const selectedAvatar =
+    AVATAR_OPTIONS.find(
+      (avatar) =>
+        avatar.id ===
+        selectedAvatarId,
+    ) || null;
+
+  const selectedProfessionalRole =
+    PROFESSIONAL_ROLE_OPTIONS.find(
+      (option) =>
+        option.value ===
+        professionalRole,
+    ) || null;
+
+  const canContinue =
+    firstName.trim().length >
+      0 &&
+    lastName.trim().length >
+      0 &&
+    Boolean(professionalRole);
+
+  async function saveOwnerAndContinue() {
+    if (
+      !canContinue ||
+      isSaving
+    ) {
+      return;
+    }
+
+    setIsSaving(true);
 
     try {
-      await postJson<{
-        ok?: boolean;
-      }>(
-        REQUEST_EMAIL_CODE_URL,
+      const currentUser =
+        getAuth(app).currentUser;
+
+      if (!currentUser) {
+        throw new Error(
+          "You are not signed in. Please sign in again.",
+        );
+      }
+
+      const uid =
+        currentUser.uid;
+
+      clearStaleSignupStateForUser(
+        uid,
+      );
+
+      const verifiedEmail =
+        currentUser.email
+          ?.trim()
+          .toLowerCase() ||
+        window.sessionStorage.getItem(
+          "bantico.signup.email",
+        ) ||
+        "";
+
+      const draft =
+        readSignupDraft();
+
+      const cleanFirstName =
+        firstName.trim();
+
+      const cleanLastName =
+        lastName.trim();
+
+      let organisationId =
+        window.sessionStorage.getItem(
+          ORGANISATION_ID_KEY,
+        ) ||
+        (
+          draft.organisationId as
+            | string
+            | undefined
+        ) ||
+        "";
+
+      const organisationAlreadyExisted =
+        Boolean(organisationId);
+
+      if (!organisationId) {
+        organisationId =
+          doc(
+            collection(
+              db,
+              "Organisation",
+            ),
+          ).id;
+      }
+
+      const organisationRef =
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+        );
+
+      let workspaceId =
+        window.sessionStorage.getItem(
+          WORKSPACE_ID_KEY,
+        ) ||
+        (
+          draft.workspaceId as
+            | string
+            | undefined
+        ) ||
+        "";
+
+      const workspaceAlreadyExisted =
+        Boolean(workspaceId);
+
+      if (!workspaceId) {
+        workspaceId =
+          doc(
+            collection(
+              organisationRef,
+              "WorkSpace",
+            ),
+          ).id;
+      }
+
+      const workspaceRef =
+        doc(
+          organisationRef,
+          "WorkSpace",
+          workspaceId,
+        );
+
+      const personRef =
+        doc(
+          workspaceRef,
+          "People",
+          uid,
+        );
+
+      let profileImageUrl =
+        "";
+
+      if (
+        selectedProfileFile
+      ) {
+        const extension =
+          selectedProfileFile.name
+            .split(".")
+            .pop()
+            ?.toLowerCase() ||
+          "jpg";
+
+        const storage =
+          getStorage(app);
+
+        const imageRef =
+          storageRef(
+            storage,
+            `Organisation/${organisationId}/WorkSpace/${workspaceId}/People/${uid}/profile/avatar.${extension}`,
+          );
+
+        await uploadBytes(
+          imageRef,
+          selectedProfileFile,
+          {
+            contentType:
+              selectedProfileFile.type,
+          },
+        );
+
+        profileImageUrl =
+          await getDownloadURL(
+            imageRef,
+          );
+      }
+
+      const owner: OwnerDraft = {
+        uid,
+        firstName:
+          cleanFirstName,
+        lastName:
+          cleanLastName,
+        fullName:
+          `${cleanFirstName} ${cleanLastName}`,
+        email:
+          verifiedEmail,
+        role: "owner",
+        professionalRole:
+          professionalRole ||
+          undefined,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          undefined,
+        avatarId:
+          selectedAvatar?.id ||
+          undefined,
+        avatarSeed:
+          selectedAvatar?.seed ||
+          undefined,
+        profileImageDataUrl:
+          profileImage ||
+          undefined,
+      };
+
+      const batch =
+        writeBatch(db);
+
+      batch.set(
+        organisationRef,
         {
-          email:
-            cleanEmail,
+          id:
+            organisationId,
+          organisationId,
+          ownerUid:
+            uid,
+          status:
+            "onboarding",
+          updatedAt:
+            serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      batch.set(
+        workspaceRef,
+        {
+          id:
+            workspaceId,
+          workspaceId,
+          organisationId,
+          ownerUid:
+            uid,
+          status:
+            "onboarding",
+          updatedAt:
+            serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      const personData: Record<
+        string,
+        unknown
+      > = {
+        id: uid,
+        personId: uid,
+        uid,
+        organisationId,
+        workspaceId,
+
+        firstName:
+          cleanFirstName,
+        lastName:
+          cleanLastName,
+        fullName:
+          `${cleanFirstName} ${cleanLastName}`,
+        email:
+          verifiedEmail,
+
+        role: "owner",
+        isOwner: true,
+        status: "active",
+
+        professionalRole:
+          professionalRole,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          "",
+
+        profileType:
+          profileImageUrl
+            ? "uploaded_image"
+            : selectedAvatar
+              ? "boring_avatar"
+              : "none",
+
+        updatedAt:
+          serverTimestamp(),
+      };
+
+      if (profileImageUrl) {
+        personData.profileImageUrl =
+          profileImageUrl;
+      }
+
+      if (selectedAvatar) {
+        personData.boringAvatar = {
+          id:
+            selectedAvatar.id,
+          seed:
+            selectedAvatar.seed,
+          name:
+            selectedAvatar.seed,
+          variant:
+            "marble",
+          colors: [
+            ...selectedAvatar.colors,
+          ],
+        };
+      }
+
+      batch.set(
+        personRef,
+        personData,
+        {
+          merge: true,
+        },
+      );
+
+      await batch.commit();
+
+      identifyMixpanelUser(
+        uid,
+      );
+
+      if (!workspaceAlreadyExisted) {
+        trackMixpanel(
+          "Workspace Created",
+          {
+            userId: uid,
+            organisationId,
+            workspaceId,
+            source: "signup_owner",
+            funnel:
+              "signup_paid_activation",
+            organisationCreated:
+              !organisationAlreadyExisted,
+          },
+        );
+      }
+
+      const onboardingStartedTracked =
+        window.sessionStorage.getItem(
+          ONBOARDING_STARTED_ANALYTICS_KEY,
+        ) === "true";
+
+      if (!onboardingStartedTracked) {
+        trackMixpanel(
+          "Onboarding Started",
+          {
+            userId: uid,
+            organisationId,
+            workspaceId,
+            source: "signup_owner",
+            step:
+              "owner_profile",
+            stepNumber: 1,
+            totalSteps: 10,
+            funnel:
+              "signup_paid_activation",
+          },
+        );
+
+        window.sessionStorage.setItem(
+          ONBOARDING_STARTED_ANALYTICS_KEY,
+          "true",
+        );
+      }
+
+      setMixpanelPeople({
+        $email:
+          verifiedEmail,
+        $first_name:
+          cleanFirstName,
+        $last_name:
+          cleanLastName,
+        $name:
+          `${cleanFirstName} ${cleanLastName}`,
+        role:
+          "owner",
+        professionalRole:
+          professionalRole,
+        professionalRoleLabel:
+          selectedProfessionalRole?.label ||
+          "",
+        organisationId,
+        workspaceId,
+        onboardingStep:
+          "owner_profile",
+        onboardingStepNumber:
+          1,
+      });
+
+      trackMixpanel(
+        "Onboarding Step Completed",
+        {
+          step:
+            "owner_profile",
+          stepNumber: 1,
+          totalSteps: 10,
+          organisationId,
+          workspaceId,
+          funnel:
+            "signup_paid_activation",
+          role:
+            "owner",
+          professionalRole:
+            professionalRole,
+          professionalRoleLabel:
+            selectedProfessionalRole?.label ||
+            "",
+          profileType:
+            profileImageUrl
+              ? "uploaded_image"
+              : selectedAvatar
+                ? "boring_avatar"
+                : "none",
+          hasProfileImage:
+            Boolean(
+              profileImageUrl,
+            ),
+          avatarId:
+            selectedAvatar?.id ||
+            null,
+          avatarSeed:
+            selectedAvatar?.seed ||
+            null,
+          avatarVariant:
+            selectedAvatar
+              ? "marble"
+              : null,
         },
       );
 
       window.sessionStorage.setItem(
+        ORGANISATION_ID_KEY,
+        organisationId,
+      );
+
+      window.sessionStorage.setItem(
+        WORKSPACE_ID_KEY,
+        workspaceId,
+      );
+
+      window.sessionStorage.setItem(
+        "bantico.signup.uid",
+        uid,
+      );
+
+      window.sessionStorage.setItem(
         "bantico.signup.email",
-        cleanEmail,
+        verifiedEmail,
       );
 
-      setEmail(cleanEmail);
-
-      trackMixpanel(
-        reason === "resend"
-          ? "Email Code Resent"
-          : "Email Code Sent",
-        {
-          authMethod:
-            "email",
-        },
+      window.sessionStorage.setItem(
+        SIGNUP_DRAFT_KEY,
+        JSON.stringify({
+          ...draft,
+          uid,
+          email:
+            verifiedEmail,
+          organisationId,
+          workspaceId,
+          owner: {
+            ...owner,
+            profileImageUrl:
+              profileImageUrl ||
+              undefined,
+            boringAvatar:
+              selectedAvatar
+                ? {
+                    id:
+                      selectedAvatar.id,
+                    seed:
+                      selectedAvatar.seed,
+                    name:
+                      selectedAvatar.seed,
+                    variant:
+                      "marble",
+                    colors: [
+                      ...selectedAvatar.colors,
+                    ],
+                  }
+                : undefined,
+          },
+        }),
       );
 
-      setDigits([
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-      ]);
+      if (profileImage) {
+        window.sessionStorage.setItem(
+          OWNER_IMAGE_KEY,
+          profileImage,
+        );
+      } else {
+        window.sessionStorage.removeItem(
+          OWNER_IMAGE_KEY,
+        );
+      }
 
-      verifyingRef.current =
-        false;
-
-      setStep("verify");
-
-      window.setTimeout(
-        () =>
-          inputRefs.current[
-            0
-          ]?.focus(),
-        50,
+      router.push(
+        "/signup/business",
       );
-    } catch (caught) {
-      setError(
-        getErrorMessage(
-          caught,
-        ),
+    } catch (error) {
+      console.error(
+        "Failed to save owner profile:",
+        error,
+      );
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Could not save your profile. Please try again.",
       );
     } finally {
-      setBusy(false);
+      setIsSaving(false);
     }
   }
 
-  async function verifyCodeAndContinue(
-    codeOverride?: string,
+  function openFilePicker() {
+    fileInputRef.current?.click();
+  }
+
+  async function useImageFile(
+    file: File,
   ) {
-    const code =
-      (
-        codeOverride ??
-        digits.join("")
-      ).trim();
+    setImageError(null);
 
     if (
-      verifyingRef.current ||
-      busy
-    ) {
-      return;
-    }
-
-    if (
-      !/^\d{6}$/.test(
-        code,
+      !file.type.startsWith(
+        "image/",
       )
     ) {
-      setError(
-        "Please enter the 6-digit code.",
+      setImageError(
+        "Please choose an image file.",
       );
 
       return;
     }
 
-    verifyingRef.current =
-      true;
+    if (
+      file.size >
+      5 * 1024 * 1024
+    ) {
+      setImageError(
+        "Image must be smaller than 5 MB.",
+      );
 
-    setBusy(true);
-    setError(null);
+      return;
+    }
 
-    try {
-      const result =
-        await postJson<{
-          ok?: boolean;
-          customToken?: string;
-          uid?: string;
-          email?: string;
-        }>(
-          GET_AUTH_TOKEN_URL,
-          {
-            email:
-              cleanEmail,
-            code,
-          },
-        );
+    const reader =
+      new FileReader();
 
+    reader.onload = () => {
       if (
-        !result.customToken
+        typeof reader.result ===
+        "string"
       ) {
-        throw new Error(
-          "Authentication token was not returned.",
-        );
-      }
-
-      /*
-       * getAuthToken already created/loaded the Firebase Auth user.
-       * This signs the browser into that exact Firebase account.
-       */
-      const credential =
-        await signInWithCustomToken(
-          auth,
-          result.customToken,
+        setProfileImage(
+          reader.result,
         );
 
-      const uid =
-        credential.user.uid;
+        setSelectedProfileFile(
+          file,
+        );
 
-      const verifiedEmail =
-        credential.user.email
-          ?.trim()
-          .toLowerCase() ||
-        result.email
-          ?.trim()
-          .toLowerCase() ||
-        cleanEmail;
+        setSelectedAvatarId(
+          null,
+        );
 
-      saveAuthenticatedUser(
-        uid,
-        verifiedEmail,
-        "email",
-      );
-
-      identifyMixpanelUser(
-        uid,
-      );
-
-      setMixpanelPeople({
-        $email:
-          verifiedEmail,
-        authMethod:
-          "email",
-        signupStatus:
-          "email_verified",
-      });
-
-      trackMixpanel(
-        "Account Created",
-        {
-          authMethod:
-            "email",
-          userId: uid,
-          page: "/signup",
-          funnel: "signup_paid_activation",
-        },
-      );
-
-      trackMixpanel(
-        "Email Verified",
-        {
-          authMethod:
-            "email",
-          userId: uid,
-        },
-      );
-
-      /*
-       * Do NOT create the People Firestore document here.
-       *
-       * That document belongs at:
-       * Organisation/{OrganisationId}/WorkSpace/{WorkSpaceId}/People/{uid}
-       *
-       * OrganisationId + WorkSpaceId are created later in onboarding.
-       */
-
-      router.push(
-        "/signup/owner",
-      );
-    } catch (caught) {
-      verifyingRef.current =
-        false;
-
-      setError(
-        getErrorMessage(
-          caught,
-        ),
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function resendCode() {
-    if (busy) return;
-
-    verifyingRef.current =
-      false;
-
-    setDigits([
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-    ]);
-
-    await requestVerificationCode("resend");
-  }
-
-  function changeEmail() {
-    verifyingRef.current =
-      false;
-
-    setDigits([
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-    ]);
-
-    setError(null);
-    setStep("email");
-  }
-
-  function handleDigitChange(
-    index: number,
-    value: string,
-  ) {
-    const digit =
-      value
-        .replace(/\D/g, "")
-        .slice(-1);
-
-    const next = [
-      ...digits,
-    ];
-
-    next[index] =
-      digit;
-
-    setDigits(next);
-    setError(null);
-
-    verifyingRef.current =
-      false;
-
-    if (
-      digit &&
-      index < 5
-    ) {
-      inputRefs.current[
-        index + 1
-      ]?.focus();
-    }
-
-    const joined =
-      next.join("");
-
-    if (
-      joined.length === 6 &&
-      !next.includes("") &&
-      !busy
-    ) {
-      void verifyCodeAndContinue(
-        joined,
-      );
-    }
-  }
-
-  function handleKeyDown(
-    index: number,
-    event:
-      KeyboardEvent<HTMLInputElement>,
-  ) {
-    if (
-      event.key ===
-      "Backspace"
-    ) {
-      if (digits[index]) {
-        const next = [
-          ...digits,
-        ];
-
-        next[index] = "";
-
-        setDigits(next);
-
-        verifyingRef.current =
-          false;
-
-        return;
+        window.sessionStorage.setItem(
+          OWNER_IMAGE_KEY,
+          reader.result,
+        );
       }
+    };
 
-      if (index > 0) {
-        const next = [
-          ...digits,
-        ];
+    reader.onerror = () => {
+      setImageError(
+        "Could not read this image.",
+      );
+    };
 
-        next[
-          index - 1
-        ] = "";
-
-        setDigits(next);
-
-        inputRefs.current[
-          index - 1
-        ]?.focus();
-
-        verifyingRef.current =
-          false;
-      }
-    }
-
-    if (
-      event.key ===
-        "ArrowLeft" &&
-      index > 0
-    ) {
-      inputRefs.current[
-        index - 1
-      ]?.focus();
-    }
-
-    if (
-      event.key ===
-        "ArrowRight" &&
-      index < 5
-    ) {
-      inputRefs.current[
-        index + 1
-      ]?.focus();
-    }
+    reader.readAsDataURL(
+      file,
+    );
   }
 
-  function handlePaste(
-    event:
-      ClipboardEvent<HTMLInputElement>,
-  ) {
-    event.preventDefault();
-
-    const pasted =
-      event.clipboardData
-        .getData("text")
-        .replace(/\D/g, "")
-        .slice(0, 6);
-
-    if (!pasted) return;
-
-    const next = [
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-    ];
-
-    pasted
-      .split("")
-      .forEach(
-        (
-          character,
-          index,
-        ) => {
-          next[index] =
-            character;
-        },
-      );
-
-    setDigits(next);
-    setError(null);
-
-    verifyingRef.current =
-      false;
-
-    const focusIndex =
-      Math.min(
-        Math.max(
-          pasted.length -
-            1,
-          0,
-        ),
-        5,
-      );
-
-    inputRefs.current[
-      focusIndex
-    ]?.focus();
-
-    if (
-      pasted.length === 6 &&
-      !busy
-    ) {
-      void verifyCodeAndContinue(
-        next.join(""),
-      );
-    }
-  }
-
-  async function continueWithGoogle() {
-    if (
-      busy ||
-      googleBusy
-    ) {
-      return;
-    }
-
-    setGoogleBusy(true);
-    setError(null);
-
-    if (
-      !signupStartedRef.current
-    ) {
-      signupStartedRef.current =
-        true;
-
-      trackMixpanel(
-        "Sign Up Started",
-        {
-          authMethod:
-            "google",
-          page: "/signup",
-          funnel: "signup_paid_activation",
-        },
-      );
-    }
-
+  async function handleLogout() {
     try {
-      const provider =
-        new GoogleAuthProvider();
-
-      provider.setCustomParameters({
-        prompt:
-          "select_account",
-      });
-
-      const credential =
-        await signInWithPopup(
-          auth,
-          provider,
-        );
-
-      const googleEmail =
-        credential.user.email
-          ?.trim()
-          .toLowerCase();
-
-      if (!googleEmail) {
-        throw new Error(
-          "Google did not return an email address.",
-        );
-      }
-
-      saveAuthenticatedUser(
-        credential.user.uid,
-        googleEmail,
-        "google",
-      );
-
-      identifyMixpanelUser(
-        credential.user.uid,
-      );
-
-      setMixpanelPeople({
-        $email:
-          googleEmail,
-        authMethod:
-          "google",
-        signupStatus:
-          "email_verified",
-      });
-
-      trackMixpanel(
-        "Account Created",
-        {
-          authMethod:
-            "google",
-          userId:
-            credential.user.uid,
-          page: "/signup",
-          funnel: "signup_paid_activation",
-        },
-      );
-
-      trackMixpanel(
-        "Email Verified",
-        {
-          authMethod:
-            "google",
-          userId:
-            credential.user.uid,
-        },
-      );
-
-      /*
-       * Same rule for Google:
-       * the People document is created later when OrganisationId
-       * and WorkSpaceId exist.
-       */
-
-      router.push(
-        "/signup/owner",
-      );
-    } catch (caught) {
-      setError(
-        getErrorMessage(
-          caught,
-        ),
+      await signOut(
+        getAuth(app),
       );
     } finally {
-      setGoogleBusy(false);
+      router.replace(
+        "/login",
+      );
     }
-  }
-
-  if (!authResolved) {
-    return null;
   }
 
   return (
-    <main
-      className="relative min-h-screen bg-[#F5F5F5] text-[#34343A]"
+    <div
+      className="relative min-h-screen bg-[#F5F5F5] text-[#6D6F76]"
       style={{
         fontFamily:
-          '"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+          'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
       }}
     >
-      <div className="flex min-h-screen w-full items-center justify-center px-6 py-16">
-        <div className="flex w-full max-w-[480px] flex-col items-center justify-center">
-          <button
-            type="button"
-            onClick={() => router.push("/")}
-            className="flex h-[44px] w-[44px] items-center justify-start self-start rounded-[6px] outline-none transition hover:bg-black/[0.06] focus-visible:ring-2 focus-visible:ring-[#7A74FF]/25"
-            aria-label="Go to Bantico home"
+      <div className="absolute inset-x-0 top-0 z-50">
+        <ProgressLine step={1} />
+      </div>
+
+      <div className="absolute top-[3px] z-40 flex h-[40px] w-full items-center justify-between px-[14px] text-[#A1A2A8]">
+        <div className="flex flex-1 items-center justify-start">
+          <span
+            className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden"
+            style={{
+              width: 20,
+              height: 20,
+              minWidth: 20,
+              minHeight: 20,
+              maxWidth: 20,
+              maxHeight: 20,
+            }}
           >
             <img
               src="/Bantico_logo.svg"
-              alt=""
-              width={24}
-              height={24}
-              className="h-6 w-6 object-contain"
+              alt="Bantico"
+              width={20}
+              height={20}
+              className="block h-5 w-5 object-contain"
+              style={{
+                width: 20,
+                height: 20,
+                minWidth: 20,
+                minHeight: 20,
+                maxWidth: 20,
+                maxHeight: 20,
+              }}
               draggable={false}
             />
+          </span>
+        </div>
+
+        <div className="flex flex-1 items-center justify-center" />
+
+        <div className="flex flex-1 items-center justify-end gap-2 text-[12px] font-[450]">
+          <span className="hidden sm:inline">
+            {displayEmail}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              void handleLogout()
+            }
+            className="text-[#313238] transition hover:text-black"
+          >
+            Log out
           </button>
+        </div>
+      </div>
 
-          <div className="flex w-full flex-col gap-[6px] py-6">
-            <div className="text-[28px] font-[500] leading-[1.28] tracking-[-0.015em] text-[#2B2C31]">
-              Bantico
-            </div>
+      <div className="flex min-h-screen items-center justify-center overflow-auto bg-[#F5F5F5] py-8">
+        <form
+          className="flex w-full flex-col gap-4 px-9 sm:w-[480px] sm:px-0"
+          onSubmit={(
+            event,
+          ) => {
+            event.preventDefault();
 
-            <div className="text-[15px] font-[425] leading-6 text-black/50">
-              {step === "email"
-                ? "Sign up to continue"
-                : "Enter the code we sent to your email"}
-            </div>
-          </div>
+            void saveOwnerAndContinue();
+          }}
+        >
+          <h1 className="mb-2 text-[24px] font-[500] leading-[1.25] tracking-[-0.03em] text-[#27282D]">
+            Create your profile
+          </h1>
 
-          {step === "email" ? (
-            <>
-              <div className="flex w-full flex-col items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => void continueWithGoogle()}
-                  disabled={busy || googleBusy}
-                  className="flex h-11 w-full items-center justify-center gap-2 rounded-md border-[0.5px] border-black bg-black px-[14px] text-[15px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.06)] outline-none transition hover:bg-[#1F1F1F] focus-visible:border-[#7A74FF]/50 disabled:cursor-default disabled:opacity-40"
-                >
-                  <span className="flex h-6 w-6 shrink-0 items-center justify-center">
-                    <GoogleIcon />
-                  </span>
+          <div className="flex items-center gap-3 py-1">
+            <button
+              type="button"
+              onClick={() =>
+                setImageModalOpen(
+                  true,
+                )
+              }
+              className="grid h-[54px] w-[54px] shrink-0 place-items-center overflow-hidden rounded-full border border-[#D9DADD] bg-[#FAFAFA] transition hover:border-[#BEB9FF]"
+              aria-label="Choose profile image"
+            >
+              {profileImage ? (
+                <img
+                  src={
+                    profileImage
+                  }
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              ) : selectedAvatar ? (
+                <Avatar
+                  size={54}
+                  name={
+                    selectedAvatar.seed
+                  }
+                  colors={
+                    selectedAvatar.colors
+                  }
+                  variant="marble"
+                />
+              ) : (
+                <ImageIcon className="h-[17px] w-[17px] text-[#999BA1]" />
+              )}
+            </button>
 
-                  <span className="leading-6">
-                    {googleBusy
-                      ? "Connecting…"
-                      : "Continue with Google"}
-                  </span>
-                </button>
-              </div>
-
-              <div className="relative flex w-full items-center gap-[6px]">
-                <div className="grow border-t border-black/[0.12]" />
-
-                <span className="py-6 text-[13px] font-[425] text-black/35">
-                  or
-                </span>
-
-                <div className="grow border-t border-black/[0.12]" />
-              </div>
-
-              <form
-                className="grid w-full items-center justify-items-center"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void requestVerificationCode();
-                }}
-              >
-                <div className="relative h-[44px] w-full">
-                  <input
-                    id="email"
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder="Enter your work email…"
-                    value={email}
-                    disabled={busy || googleBusy}
-                    onChange={(event) => {
-                      setEmail(event.target.value);
-                      setError(null);
-                    }}
-                    aria-invalid={Boolean(error)}
-                    className="flex min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-black/[0.16] bg-transparent py-2 pr-10 pl-3 text-[15px] text-[#2D2E33] outline-none transition placeholder:text-black/35 hover:border-black/30 focus:border-[#7A74FF]/60 focus:ring-1 focus:ring-[#7A74FF]/20 disabled:cursor-not-allowed disabled:opacity-50"
-                  />
-
-                  <button
-                    type="submit"
-                    aria-label="Continue with email"
-                    disabled={!canContinue}
-                    className="absolute right-2 top-1/2 flex h-6 min-w-6 -translate-y-1/2 items-center justify-center rounded-md border border-transparent bg-transparent px-[7px] text-[#2D2E33] outline-none transition hover:opacity-60 disabled:cursor-default disabled:opacity-30"
-                  >
-                    <svg
-                      aria-hidden="true"
-                      width="18"
-                      height="18"
-                      viewBox="0 0 64 64"
-                      className="h-[18px] w-[18px] fill-current"
-                    >
-                      <path d="M38.4276 48.4568C37.6464 49.239 36.3791 49.2398 35.5969 48.4585C34.8148 47.6773 34.814 46.41 35.5952 45.6278L47.2162 34.0209H12.01C10.9054 34.0209 10.01 33.1255 10.01 32.0209C10.01 30.9164 10.9054 30.0209 12.01 30.0209H47.1823L35.5952 18.4478C34.814 17.6657 34.8148 16.3984 35.5969 15.6171C36.3791 14.8359 37.6464 14.8367 38.4276 15.6188L53.45 30.6233C54.2312 31.403 54.2326 32.6683 53.4529 33.4495C53.452 33.4505 53.451 33.4515 53.45 33.4524L38.4276 48.4568Z" />
-                    </svg>
-                  </button>
-
-                  <div
-                    aria-live="polite"
-                    className="mt-1 min-h-4 text-left text-[12px] text-rose-600"
-                  >
-                    {error || ""}
-                  </div>
-                </div>
-              </form>
-
-              <p className="mt-6 mb-0 w-full text-[13px] leading-5 text-black/45">
-                By continuing, you acknowledge that you understand and agree to
-                the{" "}
-                <a
-                  className="font-[500] text-black/60 hover:text-black"
-                  href="https://www.bantico.com/legal/terms"
-                  rel="noopener noreferrer"
-                  target="_blank"
-                >
-                  Terms &amp; Conditions
-                </a>{" "}
-                and{" "}
-                <a
-                  className="font-[500] text-black/60 hover:text-black"
-                  href="https://www.bantico.com/legal/privacy"
-                  rel="noopener noreferrer"
-                  target="_blank"
-                >
-                  Privacy Policy
-                </a>
-                .
-              </p>
-
-              <p className="mt-5 w-full text-[13px] text-black/45">
-                Already have an account?{" "}
-                <button
-                  type="button"
-                  onClick={() => router.push("/login")}
-                  className="font-[500] text-black/65 transition hover:text-black"
-                >
-                  Log in
-                </button>
-              </p>
-            </>
-          ) : (
-            <div className="w-full">
-              <p className="text-[13px] leading-5 text-black/50">
-                Enter the 6-digit code sent to{" "}
-                <span className="font-[500] text-[#2D2E33]">
-                  {cleanEmail}
-                </span>
-                .
-              </p>
-
-              <div className="mt-6 grid grid-cols-6 gap-2">
-                {digits.map((digit, index) => (
-                  <input
-                    key={index}
-                    ref={(element) => {
-                      inputRefs.current[index] = element;
-                    }}
-                    value={digit}
-                    onChange={(event) =>
-                      handleDigitChange(index, event.target.value)
-                    }
-                    onKeyDown={(event) =>
-                      handleKeyDown(index, event)
-                    }
-                    onPaste={handlePaste}
-                    inputMode="numeric"
-                    autoComplete={
-                      index === 0
-                        ? "one-time-code"
-                        : "off"
-                    }
-                    maxLength={1}
-                    disabled={busy}
-                    aria-label={`Verification digit ${index + 1}`}
-                    className="h-11 min-w-0 rounded-md border-[0.5px] border-black/[0.16] bg-transparent text-center text-[17px] font-[500] text-[#2D2E33] outline-none transition hover:border-black/30 focus:border-[#7A74FF]/60 focus:ring-1 focus:ring-[#7A74FF]/20 disabled:opacity-50"
-                  />
-                ))}
-              </div>
-
-              <div
-                aria-live="polite"
-                className="mt-2 min-h-4 text-[12px] text-rose-600"
-              >
-                {error || ""}
+            <div>
+              <div className="text-[13px] font-[500] text-[#34353A]">
+                Profile image
               </div>
 
               <button
                 type="button"
-                onClick={() => void verifyCodeAndContinue()}
-                disabled={
-                  busy ||
-                  enteredCode.length !== 6
+                onClick={() =>
+                  setImageModalOpen(
+                    true,
+                  )
                 }
-                className="mt-4 flex h-11 w-full items-center justify-center rounded-md bg-[#2D2E33] px-[14px] text-[15px] font-[500] text-white outline-none transition hover:bg-black disabled:cursor-default disabled:opacity-35"
+                className="mt-0.5 text-[12px] font-[500] text-[#7A74FF] transition hover:text-[#665FF0]"
               >
-                {busy
-                  ? "Verifying…"
-                  : "Continue"}
+                Upload or choose avatar
+              </button>
+            </div>
+          </div>
+
+          <label className="text-[15px] font-[450] text-[#606168]">
+            Name
+
+            <div className="mt-2 flex flex-col gap-[10px] sm:flex-row">
+              <input
+                autoComplete="given-name"
+                name="firstName"
+                placeholder="First"
+                type="text"
+                value={
+                  firstName
+                }
+                onChange={(
+                  event,
+                ) =>
+                  setFirstName(
+                    event.target.value,
+                  )
+                }
+                className="min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] pr-2.5 text-[15px] text-[#292A2F] outline-none transition placeholder:text-[#A2A4AA] hover:border-[#AEB0B5] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              />
+
+              <input
+                autoComplete="family-name"
+                name="lastName"
+                placeholder="Last"
+                type="text"
+                value={
+                  lastName
+                }
+                onChange={(
+                  event,
+                ) =>
+                  setLastName(
+                    event.target.value,
+                  )
+                }
+                className="min-h-11 w-full min-w-0 rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] pr-2.5 text-[15px] text-[#292A2F] outline-none transition placeholder:text-[#A2A4AA] hover:border-[#AEB0B5] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              />
+            </div>
+          </label>
+
+          <label className="text-[15px] font-[450] text-[#606168]">
+            What&apos;s your role?
+
+            <div className="relative mt-2">
+              <button
+                type="button"
+                role="combobox"
+                aria-expanded={roleDropdownOpen}
+                onClick={() =>
+                  setRoleDropdownOpen(
+                    (open) => !open,
+                  )
+                }
+                className="flex min-h-11 w-full items-center justify-between rounded-md border-[0.5px] border-[#CDCED2] bg-transparent px-[14px] text-left text-[15px] text-[#292A2F] outline-none transition hover:border-[#AEB0B5] hover:bg-black/[0.01] focus:border-[#7A74FF] focus:ring-1 focus:ring-[#7A74FF]/20"
+              >
+                <span
+                  className={
+                    selectedProfessionalRole
+                      ? "text-[#292A2F]"
+                      : "text-[#A2A4AA]"
+                  }
+                >
+                  {selectedProfessionalRole?.label ||
+                    "Select your role"}
+                </span>
+
+                <ChevronDown
+                  className={`h-[18px] w-[18px] shrink-0 text-[#777980] transition-transform ${
+                    roleDropdownOpen
+                      ? "rotate-180"
+                      : ""
+                  }`}
+                />
               </button>
 
-              <div className="mt-5 flex items-center justify-between text-[12px]">
-                <button
-                  type="button"
-                  onClick={changeEmail}
-                  disabled={busy}
-                  className="font-[500] text-black/45 transition hover:text-black/70 disabled:opacity-40"
-                >
-                  Change email
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    void resendCode()
-                  }
-                  disabled={busy}
-                  className="font-[500] text-black/55 transition hover:text-black disabled:opacity-40"
-                >
-                  Resend code
-                </button>
-              </div>
+              {roleDropdownOpen ? (
+                <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-md border border-black/[0.08] bg-white py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)]">
+                  {PROFESSIONAL_ROLE_OPTIONS.map(
+                    (option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => {
+                          setProfessionalRole(
+                            option.value,
+                          );
+                          setRoleDropdownOpen(
+                            false,
+                          );
+                        }}
+                        className={`flex w-full items-center px-[14px] py-[9px] text-left text-[14px] transition hover:bg-[#F5F5F5] ${
+                          professionalRole ===
+                          option.value
+                            ? "bg-[#F5F5F5] font-[500] text-[#292A2F]"
+                            : "text-[#4F5056]"
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ),
+                  )}
+                </div>
+              ) : null}
             </div>
-          )}
-        </div>
+          </label>
+
+          <button
+            className="mt-2 inline-flex h-11 w-full items-center justify-center rounded-md border-[0.5px] border-[#1F2024] bg-[#1F2024] px-[14px] text-[15px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-black disabled:border-[#D1D2D5] disabled:bg-[#E7E7E9] disabled:text-[#9A9BA0] disabled:cursor-not-allowed disabled:shadow-none"
+            disabled={
+              !canContinue ||
+              isSaving
+            }
+            type="submit"
+          >
+            {isSaving
+              ? "Saving…"
+              : "Continue"}
+          </button>
+        </form>
       </div>
 
-      <footer className="fixed inset-x-0 bottom-0 flex w-full justify-center gap-8 px-0 py-5 text-[12px]">
-        <a
-          className="text-black/45 transition hover:text-black/65"
-          href="https://bantico.com/terms"
-          rel="noopener noreferrer"
-          target="_blank"
+      {imageModalOpen ? (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/25 px-4"
+          onMouseDown={(
+            event,
+          ) => {
+            if (
+              event.target ===
+              event.currentTarget
+            ) {
+              setImageModalOpen(
+                false,
+              );
+            }
+          }}
         >
-          Terms
-        </a>
+          <div className="w-full max-w-[520px] overflow-hidden rounded-xl border border-black/[0.08] bg-white shadow-[0_24px_80px_rgba(0,0,0,0.18)]">
+            <div className="flex items-center justify-between border-b border-[#ECEDEF] px-6 py-5">
+              <div className="flex items-center gap-2.5">
+                <ImageIcon className="h-4 w-4 text-[#414141]" />
 
-        <a
-          className="text-black/45 transition hover:text-black/65"
-          href="https://bantico.com/privacy"
-          rel="noopener noreferrer"
-          target="_blank"
-        >
-          Privacy
-        </a>
+                <h2 className="text-[15px] font-semibold text-[#333638]">
+                  Profile image
+                </h2>
+              </div>
 
-        <a
-          className="text-black/45 transition hover:text-black/65"
-          href="https://bantico.com"
-          rel="noopener noreferrer"
-          target="_blank"
-        >
-          Support
-        </a>
-      </footer>
-    </main>
+              <button
+                type="button"
+                onClick={() =>
+                  setImageModalOpen(
+                    false,
+                  )
+                }
+                className="grid h-7 w-7 place-items-center rounded-md text-[#69707D] transition hover:bg-[#F4F4F5] hover:text-[#333638]"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="px-6 py-6">
+              <input
+                ref={
+                  fileInputRef
+                }
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(
+                  event,
+                ) => {
+                  const file =
+                    event.target
+                      .files?.[0];
+
+                  if (file) {
+                    void useImageFile(
+                      file,
+                    );
+                  }
+
+                  event.currentTarget.value =
+                    "";
+                }}
+              />
+
+              {profileImage || selectedAvatar ? (
+                <div className="mb-5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={openFilePicker}
+                    className="h-[120px] w-[120px] overflow-hidden rounded-full border border-[#D9DADD] transition hover:border-[#BEB9FF]"
+                    aria-label="Change profile image"
+                  >
+                    {profileImage ? (
+                      <img
+                        src={profileImage}
+                        alt=""
+                        className="h-full w-full object-cover"
+                      />
+                    ) : selectedAvatar ? (
+                      <Avatar
+                        size={120}
+                        name={selectedAvatar.seed}
+                        colors={selectedAvatar.colors}
+                        variant="marble"
+                      />
+                    ) : null}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={
+                      openFilePicker
+                    }
+                    onDragOver={(
+                      event,
+                    ) => {
+                      event.preventDefault();
+
+                      setDragging(
+                        true,
+                      );
+                    }}
+                    onDragLeave={() =>
+                      setDragging(
+                        false,
+                      )
+                    }
+                    onDrop={(
+                      event,
+                    ) => {
+                      event.preventDefault();
+
+                      setDragging(
+                        false,
+                      );
+
+                      const file =
+                        event.dataTransfer
+                          .files?.[0];
+
+                      if (file) {
+                        void useImageFile(
+                          file,
+                        );
+                      }
+                    }}
+                    className={`flex h-[118px] w-full flex-col items-center justify-center rounded-lg border border-dashed transition ${
+                      dragging
+                        ? "border-[#7A74FF] bg-[#F7F6FF]"
+                        : "border-[#D7DADD] bg-white hover:border-[#BEB9FF] hover:bg-[#FCFCFF]"
+                    }`}
+                  >
+                    <Upload className="h-5 w-5 text-[#69707D]" />
+
+                    <span className="mt-3 text-[13px] font-medium text-[#7A74FF]">
+                      Browse files or drag and drop here
+                    </span>
+
+                    <span className="mt-1 text-[11px] text-[#979B99]">
+                      PNG, JPG or WEBP · max 5 MB
+                    </span>
+                  </button>
+
+                  {imageError ? (
+                    <p className="mt-3 text-[12px] text-red-500">
+                      {imageError}
+                    </p>
+                  ) : null}
+
+                  <div className="my-5 flex items-center gap-3">
+                    <div className="h-px flex-1 bg-[#ECEDEF]" />
+                    <span className="text-[11px] text-[#9A9E9C]">
+                      or
+                    </span>
+                    <div className="h-px flex-1 bg-[#ECEDEF]" />
+                  </div>
+                </>
+              )}
+
+              <div className="text-[13px] font-medium text-[#414141]">
+                Choose an avatar
+              </div>
+
+              <div className="mt-3 grid grid-cols-4 gap-3 sm:grid-cols-8">
+                {AVATAR_OPTIONS.map(
+                  (avatar) => (
+                    <button
+                      key={
+                        avatar.id
+                      }
+                      type="button"
+                      onClick={() => {
+                        setSelectedAvatarId(
+                          avatar.id,
+                        );
+
+                        setProfileImage(
+                          "",
+                        );
+
+                        setSelectedProfileFile(
+                          null,
+                        );
+
+                        window.sessionStorage.removeItem(
+                          OWNER_IMAGE_KEY,
+                        );
+                      }}
+                      className={`grid aspect-square place-items-center overflow-hidden rounded-full bg-white transition ${
+                        selectedAvatarId ===
+                          avatar.id &&
+                        !profileImage
+                          ? "border-[#7A74FF] rounded-full ring-2 ring-[#7A74FF]/45"
+                          : " hover:border-[#7A74FF]"
+                      }`}
+                      aria-label={`Choose avatar ${avatar.id}`}
+                    >
+                      <Avatar
+                        size={44}
+                        name={
+                          avatar.seed
+                        }
+                        colors={
+                          avatar.colors
+                        }
+                        variant="marble"
+                      />
+                    </button>
+                  ),
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end border-t border-[#ECEDEF] px-6 py-4">
+              <button
+                type="button"
+                onClick={() =>
+                  setImageModalOpen(
+                    false,
+                  )
+                }
+                className="inline-flex h-9 items-center justify-center rounded-md bg-[#918DEF] px-4 text-[13px] font-medium text-white transition hover:bg-[#7A74FF]"
+              >
+                Save changes
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }

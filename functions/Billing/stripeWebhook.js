@@ -1356,6 +1356,15 @@ exports.stripeBillingWebhook =
                 ids,
             });
 
+            /*
+             * Welcome email is intentionally NOT sent from this Stripe webhook.
+             *
+             * Updating billing.status/accessAllowed above writes the WorkSpace
+             * document. functions/Emails/welcomeEmail.js watches that document
+             * and sends the paid welcome email automatically when billing
+             * becomes active/trialing.
+             */
+
             break;
           }
 

@@ -7,11 +7,18 @@ import { stripe } from "@/lib/stripeServer";
 
 export const runtime = "nodejs";
 
+/*
+ * IMPORTANT:
+ * This route may remain as a billing webhook fallback, but the canonical
+ * production Stripe webhook is the Firebase `stripeBillingWebhook`.
+ *
+ * Welcome email delivery is handled separately by the Firestore-triggered
+ * `sendWelcomeEmail` function after billing becomes active.
+ */
+
 const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
 const AI_CREDIT_POLICY_VERSION = 1;
 
-const RESEND_EMAILS_URL =
-  "https://api.resend.com/emails";
 
 type BillingMetadata = {
   organisationId: string;
@@ -316,160 +323,6 @@ async function getWorkspaceRef(
   return null;
 }
 
-async function triggerWelcomeEmail({
-  organisationId,
-  workspaceId,
-  personId,
-  checkoutSessionId,
-}: {
-  organisationId: string;
-  workspaceId: string;
-  personId: string;
-  checkoutSessionId: string;
-}) {
-  /*
-   * Send the welcome email directly from this server-side Stripe webhook.
-   *
-   * This removes the fragile Vercel -> Firebase Function hop and the
-   * WELCOME_EMAIL_INTERNAL_SECRET dependency. The webhook already runs on
-   * the server and can safely use the Resend API key from Vercel.
-   */
-  const resendApiKey =
-    process.env.RESEND_API_KEY?.trim();
-
-  const templateId =
-    process.env.RESEND_WELCOME_TEMPLATE_ID?.trim();
-
-  const from =
-    process.env.RESEND_FROM_EMAIL?.trim();
-
-  const firstNameVariable =
-    process.env.RESEND_WELCOME_FIRST_NAME_VARIABLE?.trim() ||
-    "FIRST_NAME";
-
-  if (!resendApiKey) {
-    throw new Error(
-      "Missing RESEND_API_KEY.",
-    );
-  }
-
-  if (!templateId) {
-    throw new Error(
-      "Missing RESEND_WELCOME_TEMPLATE_ID.",
-    );
-  }
-
-  if (!from) {
-    throw new Error(
-      "Missing RESEND_FROM_EMAIL.",
-    );
-  }
-
-  const personRef = adminDb
-    .collection("Organisation")
-    .doc(organisationId)
-    .collection("WorkSpace")
-    .doc(workspaceId)
-    .collection("People")
-    .doc(personId);
-
-  const personSnapshot =
-    await personRef.get();
-
-  if (!personSnapshot.exists) {
-    throw new Error(
-      `Welcome email person not found: ${personId}`,
-    );
-  }
-
-  const person =
-    personSnapshot.data() || {};
-
-  const email =
-    clean(person.email).toLowerCase();
-
-  const firstName =
-    clean(person.firstName) || "there";
-
-  if (!email) {
-    throw new Error(
-      `Welcome email recipient has no email address: ${personId}`,
-    );
-  }
-
-  const response = await fetch(
-    RESEND_EMAILS_URL,
-    {
-      method: "POST",
-      headers: {
-        Authorization:
-          `Bearer ${resendApiKey}`,
-        "Content-Type":
-          "application/json",
-        "Idempotency-Key":
-          `welcome-email/${checkoutSessionId}`,
-      },
-      body: JSON.stringify({
-        from,
-        to: email,
-        template: {
-          id: templateId,
-          variables: {
-            [firstNameVariable]:
-              firstName,
-          },
-        },
-      }),
-    },
-  );
-
-  const raw =
-    await response.text();
-
-  let payload: unknown = null;
-
-  try {
-    payload =
-      raw
-        ? JSON.parse(raw)
-        : null;
-  } catch {
-    payload = raw;
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Resend welcome email failed (${response.status}): ${
-        typeof payload === "string"
-          ? payload
-          : JSON.stringify(payload)
-      }`,
-    );
-  }
-
-  const resendEmailId =
-    payload &&
-    typeof payload === "object" &&
-    "id" in payload &&
-    typeof (
-      payload as {
-        id?: unknown;
-      }
-    ).id === "string"
-      ? (
-          payload as {
-            id: string;
-          }
-        ).id
-      : "";
-
-  return {
-    email,
-    firstName,
-    resendEmailId,
-  };
-}
-
 async function saveCheckoutCompleted(
   session: Stripe.Checkout.Session,
   eventType: string,
@@ -621,105 +474,15 @@ async function saveCheckoutCompleted(
   }
 
   /*
-   * Welcome email:
-   * send only after a genuinely paid Checkout.
+   * Welcome email is intentionally NOT sent from this Next.js webhook.
    *
-   * checkout.session.completed is the initial Checkout flow,
-   * not a monthly renewal event. The Firestore marker also
-   * prevents another Checkout from sending a second welcome.
+   * Production flow:
+   * Stripe -> Firebase stripeBillingWebhook -> Firestore billing update
+   * -> sendWelcomeEmail Firestore trigger -> Resend.
+   *
+   * This avoids duplicate welcome emails if this fallback webhook route
+   * is ever configured alongside the Firebase production webhook.
    */
-  if (paymentConfirmed) {
-    const latestWorkspaceSnapshot =
-      await workspaceRef.get();
-
-    const latestWorkspace =
-      latestWorkspaceSnapshot.data() || {};
-
-    const latestBilling =
-      latestWorkspace.billing &&
-      typeof latestWorkspace.billing === "object"
-        ? (latestWorkspace.billing as Record<string, unknown>)
-        : {};
-
-    const alreadySentWelcome =
-      Boolean(latestBilling.welcomeEmailSentAt);
-
-    if (!alreadySentWelcome) {
-      const resolvedOrganisationId =
-        metadata.organisationId ||
-        workspaceRef.parent.parent?.id ||
-        "";
-
-      const resolvedWorkspaceId =
-        metadata.workspaceId ||
-        workspaceRef.id;
-
-      const resolvedPersonId =
-        metadata.userId ||
-        clean(latestBilling.userId);
-
-      if (
-        resolvedOrganisationId &&
-        resolvedWorkspaceId &&
-        resolvedPersonId
-      ) {
-        const welcomeEmail =
-          await triggerWelcomeEmail({
-            organisationId:
-              resolvedOrganisationId,
-            workspaceId:
-              resolvedWorkspaceId,
-            personId:
-              resolvedPersonId,
-            checkoutSessionId:
-              session.id,
-          });
-
-        await workspaceRef.set(
-          {
-            billing: {
-              welcomeEmailSentAt:
-                FieldValue.serverTimestamp(),
-              welcomeEmailCheckoutSessionId:
-                session.id,
-              welcomeEmailResendId:
-                welcomeEmail.resendEmailId ||
-                null,
-            },
-          },
-          {
-            merge: true,
-          },
-        );
-
-        console.log(
-          "[Stripe webhook] Welcome email triggered:",
-          {
-            organisationId: resolvedOrganisationId,
-            workspaceId: resolvedWorkspaceId,
-            personId: resolvedPersonId,
-            checkoutSessionId: session.id,
-            resendEmailId:
-              welcomeEmail.resendEmailId ||
-              null,
-          },
-        );
-      } else {
-        console.warn(
-          "[Stripe webhook] Paid checkout could not trigger welcome email because Bantico identity is incomplete.",
-          {
-            organisationId:
-              resolvedOrganisationId || "missing",
-            workspaceId:
-              resolvedWorkspaceId || "missing",
-            personId:
-              resolvedPersonId || "missing",
-            checkoutSessionId: session.id,
-          },
-        );
-      }
-    }
-  }
 }
 
 async function saveSubscription(

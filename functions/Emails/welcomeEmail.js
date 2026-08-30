@@ -1,8 +1,8 @@
 "use strict";
 
 const {
-  onRequest,
-} = require("firebase-functions/v2/https");
+  onDocumentWritten,
+} = require("firebase-functions/v2/firestore");
 
 const {
   defineSecret,
@@ -15,102 +15,200 @@ const {
 
 const {
   getFirestore,
+  FieldValue,
 } = require("firebase-admin/firestore");
-
-const {
-  getAuth,
-} = require("firebase-admin/auth");
 
 const {
   Resend,
 } = require("resend");
-
-const crypto = require("crypto");
 
 if (getApps().length === 0) {
   initializeApp();
 }
 
 const db = getFirestore();
-const auth = getAuth();
 
 const RESEND_API_KEY =
   defineSecret("RESEND_API_KEY");
 
-const WELCOME_EMAIL_INTERNAL_SECRET =
-  defineSecret(
-    "WELCOME_EMAIL_INTERNAL_SECRET",
-  );
+const EMAIL_TYPE =
+  "paid_subscription_welcome";
 
-function secretsMatch(
-  provided,
-  expected,
-) {
-  const a = Buffer.from(
-    String(provided || ""),
-  );
+const LOG_PREFIX =
+  "[sendWelcomeEmail]";
 
-  const b = Buffer.from(
-    String(expected || ""),
-  );
-
-  if (
-    a.length === 0 ||
-    b.length === 0 ||
-    a.length !== b.length
-  ) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(
-    a,
-    b,
-  );
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
 }
 
-/**
- * Sends the Resend "Welcome to Bantico" template
- * to a person stored at:
- *
- * Organisation/{organisationId}
- *   /WorkSpace/{workspaceId}
- *     /People/{personId}
- */
+function renderWelcomeEmailHtml({
+  firstName,
+  unsubscribeUrl,
+}) {
+  const safeFirstName =
+    escapeHtml(firstName);
+
+  const safeUnsubscribeUrl =
+    escapeHtml(unsubscribeUrl);
+
+  const unsubscribeMarkup =
+    safeUnsubscribeUrl
+      ? `<br /><a
+          href="${safeUnsubscribeUrl}"
+          rel="noopener noreferrer nofollow"
+          style="color:#9CA3AF;text-decoration-line:none;text-decoration:none;font-weight:600"
+          target="_blank"
+        >Unsubscribe</a>`
+      : "";
+
+  return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html dir="ltr" lang="en">
+  <head>
+    <meta content="width=device-width" name="viewport" />
+    <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="IE=edge" http-equiv="X-UA-Compatible" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="telephone=no,address=no,email=no,date=no,url=no" name="format-detection" />
+    <style>
+      @media (prefers-color-scheme: dark){li::marker{color:#c4c4c4}}
+    </style>
+  </head>
+  <body dir="ltr" lang="en" style="margin:0;padding-top:0;padding-bottom:0;padding-right:0;padding-left:0">
+    <table border="0" width="100%" cellpadding="0" cellspacing="0" role="presentation" align="center">
+      <tbody>
+        <tr>
+          <td
+            dir="ltr"
+            lang="en"
+            style="margin:0px;padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px"
+          >
+            <table
+              align="left"
+              width="100%"
+              border="0"
+              cellpadding="0"
+              cellspacing="0"
+              role="presentation"
+              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px"
+            >
+              <tbody>
+                <tr style="width:100%">
+                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
+                    <div
+                      style="margin:0;padding:0;display:none;max-height:0;overflow:hidden;opacity:0;color:transparent"
+                    >
+                      <p style="margin:0;padding:0">Welcome to Bantico — here’s how to get started.</p>
+                    </div>
+                    <table
+                      width="100%"
+                      border="0"
+                      cellpadding="0"
+                      cellspacing="0"
+                      role="presentation"
+                      style="margin-top:0;margin-right:0;margin-bottom:0;margin-left:0;padding-top:0;padding-right:0;padding-bottom:0;padding-left:0;width:100%;border-collapse:collapse"
+                    >
+                      <tbody>
+                        <tr style="margin:0;padding:0">
+                          <td align="center" data-id="__react-email-column" style="margin:0;padding:40px 20px">
+                            <table
+                              align="left"
+                              width="100%"
+                              border="0"
+                              cellpadding="0"
+                              cellspacing="0"
+                              role="presentation"
+                              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px;border-collapse:collapse"
+                            >
+                              <tbody>
+                                <tr style="width:100%">
+                                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
+                                    <p style="margin:0 0 21px;padding:0">
+                                      Hi ${safeFirstName},
+                                    </p>
+                                    <p style="margin:0 0 21px;padding:0">
+                                      Welcome to <strong>Bantico</strong>. I’m Elisabeth, the founder of
+                                      <span style="color:#4966CE">Bantico</span>.
+                                    </p>
+                                    <p style="margin:0 0 21px;padding:0">
+                                      <span style="color:#4966CE">Bantico</span> helps you find high-intent
+                                      conversations, turn the right people into relationships, and stay on top of the
+                                      follow-ups that matter.
+                                    </p>
+                                    <p style="margin:0 0 21px;padding:0">A good place to start:</p>
+                                    <p style="margin:0 0 21px;padding:0">
+                                      - Connect Reddit<br />- Create your first tracked search<br />- Review your
+                                      opportunity feed<br />- Save promising people as relationships<br />- Create
+                                      follow-ups for conversations you want to pursue
+                                    </p>
+                                    <p style="margin:0 0 21px;padding:0">
+                                      If you get stuck or want help setting things up, just reply to this email. I’m
+                                      happy to help.
+                                    </p>
+                                    <p style="margin:0;padding:0">Elisabeth</p>
+                                    <p style="margin:42px 0 0;padding:0;font-size:12px;line-height:18px;color:#9CA3AF">
+                                      You are receiving this email because you signed up for
+                                      <span style="color:#4966CE">Bantico</span>.<br /><span style="color:#4966CE"
+                                        >Bantico</span
+                                      >, 20 Wenlock Road, London N1 7GU, England${unsubscribeMarkup}
+                                    </p>
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </body>
+</html>`;
+}
+
+function buildWelcomeEmailText({
+  firstName,
+}) {
+  const greeting =
+    firstName
+      ? `Hi ${firstName},`
+      : "Hi,";
+
+  return `${greeting}
+
+Welcome to Bantico. I’m Elisabeth, the founder of Bantico.
+
+Bantico helps you find high-intent conversations, turn the right people into relationships, and stay on top of the follow-ups that matter.
+
+A good place to start:
+
+- Connect Reddit
+- Create your first tracked search
+- Review your opportunity feed
+- Save promising people as relationships
+- Create follow-ups for conversations you want to pursue
+
+If you get stuck or want help setting things up, just reply to this email. I’m happy to help.
+
+Elisabeth`;
+}
+
 async function sendWelcomeEmailForPerson({
   organisationId,
   workspaceId,
   personId,
 }) {
-  organisationId = String(
-    organisationId || "",
-  ).trim();
-
-  workspaceId = String(
-    workspaceId || "",
-  ).trim();
-
-  personId = String(
-    personId || "",
-  ).trim();
-
-  if (!organisationId) {
-    throw new Error(
-      "organisationId is required.",
-    );
-  }
-
-  if (!workspaceId) {
-    throw new Error(
-      "workspaceId is required.",
-    );
-  }
-
-  if (!personId) {
-    throw new Error(
-      "personId is required.",
-    );
-  }
-
   const personRef = db
     .collection("Organisation")
     .doc(organisationId)
@@ -124,274 +222,293 @@ async function sendWelcomeEmailForPerson({
 
   if (!personSnap.exists) {
     throw new Error(
-      "Person not found.",
+      `Person not found: Organisation/${organisationId}/WorkSpace/${workspaceId}/People/${personId}`,
     );
   }
 
   const person =
     personSnap.data() || {};
 
-  const email = String(
-    person.email || "",
-  )
-    .trim()
-    .toLowerCase();
+  const email =
+    String(
+      person.email || "",
+    )
+      .trim()
+      .toLowerCase();
 
   const firstName =
     String(
       person.firstName || "",
-    ).trim() || "there";
+    ).trim();
 
   if (!email) {
     throw new Error(
-      "Person does not have an email address.",
+      `Person does not have an email address: ${personId}`,
     );
   }
 
-  const templateId = String(
-    process.env
-      .RESEND_WELCOME_TEMPLATE_ID ||
-      "",
-  ).trim();
+  const from =
+    String(
+      process.env.RESEND_FROM_EMAIL ||
+        "Bantico <hello@bantico.com>",
+    ).trim();
 
-  if (!templateId) {
-    throw new Error(
-      "RESEND_WELCOME_TEMPLATE_ID is missing.",
+  const unsubscribeUrl =
+    String(
+      process.env.RESEND_UNSUBSCRIBE_URL ||
+        "",
+    ).trim();
+
+  const resend =
+    new Resend(
+      RESEND_API_KEY.value(),
     );
-  }
 
-  const from = String(
-    process.env.RESEND_FROM_EMAIL ||
-      "",
-  ).trim();
-
-  if (!from) {
-    throw new Error(
-      "RESEND_FROM_EMAIL is missing.",
-    );
-  }
-
-  const resend = new Resend(
-    RESEND_API_KEY.value(),
-  );
-
-  const {
-    data,
-    error,
-  } = await resend.emails.send(
-    {
+  const result =
+    await resend.emails.send({
       from,
       to: email,
-      template: {
-        id: templateId,
-        variables: {
-          FIRST_NAME:
-            firstName,
-        },
-      },
-    },
-    {
-      idempotencyKey:
-        `welcome-email/${organisationId}/${workspaceId}/${personId}`,
-    },
-  );
+      subject:
+        "Welcome to Bantico",
+      html:
+        renderWelcomeEmailHtml({
+          firstName:
+            firstName || "there",
+          unsubscribeUrl,
+        }),
+      text:
+        buildWelcomeEmailText({
+          firstName,
+        }),
+      reply_to:
+        "hello@bantico.com",
+    });
 
-  if (error) {
-    console.error(
-      "Resend welcome email error:",
-      error,
-    );
-
+  if (result?.error) {
     throw new Error(
-      error.message ||
-        "Failed to send welcome email.",
+      result.error.message ||
+        String(result.error),
     );
   }
 
-  console.log(
-    "Welcome email sent:",
-    {
-      organisationId,
-      workspaceId,
-      personId,
-      email,
-      resendEmailId:
-        data?.id || null,
-    },
-  );
-
   return {
-    ok: true,
     email,
     firstName,
     resendEmailId:
-      data?.id || null,
+      result?.data?.id || null,
   };
 }
 
 /**
- * HTTP endpoint.
+ * Automatic paid welcome email.
  *
- * It supports:
+ * Stripe only needs to update:
+ * Organisation/{organisationId}/WorkSpace/{workspaceId}
+ * billing.status -> active
  *
- * 1. Logged-in Bantico users for manual/testing calls
- *    using Authorization: Bearer <Firebase ID token>
- *
- * 2. Bantico's Stripe webhook for trusted server-to-server
- *    calls using x-bantico-internal-secret.
+ * This Firestore trigger notices the active workspace and sends
+ * the welcome email exactly once.
  */
-const sendWelcomeEmail = onRequest(
-  {
-    region:
-      "europe-west3",
+const sendWelcomeEmail =
+  onDocumentWritten(
+    {
+      region:
+        "europe-west3",
 
-    maxInstances:
-      10,
+      document:
+        "Organisation/{organisationId}/WorkSpace/{workspaceId}",
 
-    invoker:
-      "public",
+      secrets: [
+        RESEND_API_KEY,
+      ],
 
-    cors:
-      true,
+      maxInstances:
+        10,
+    },
 
-    secrets: [
-      RESEND_API_KEY,
-      WELCOME_EMAIL_INTERNAL_SECRET,
-    ],
-  },
+    async (event) => {
+      const afterSnap =
+        event.data?.after;
 
-  async (req, res) => {
-    try {
-      if (
-        req.method !==
-        "POST"
-      ) {
-        return res
-          .status(405)
-          .json({
-            error:
-              "Method not allowed.",
-          });
+      if (!afterSnap?.exists) {
+        return;
       }
-
-      const providedInternalSecret =
-        String(
-          req.headers[
-            "x-bantico-internal-secret"
-          ] || "",
-        ).trim();
-
-      const expectedInternalSecret =
-        WELCOME_EMAIL_INTERNAL_SECRET.value();
-
-      const isTrustedInternalCall =
-        secretsMatch(
-          providedInternalSecret,
-          expectedInternalSecret,
-        );
-
-      let decodedToken = null;
-
-      /*
-       * Normal browser/manual calls still require
-       * Firebase authentication.
-       *
-       * Only the Stripe backend can bypass that
-       * requirement with the shared internal secret.
-       */
-      if (!isTrustedInternalCall) {
-        const authorization =
-          String(
-            req.headers
-              .authorization ||
-              "",
-          ).trim();
-
-        if (
-          !authorization.startsWith(
-            "Bearer ",
-          )
-        ) {
-          return res
-            .status(401)
-            .json({
-              error:
-                "Authentication required.",
-            });
-        }
-
-        const idToken =
-          authorization.slice(7);
-
-        try {
-          decodedToken =
-            await auth.verifyIdToken(
-              idToken,
-            );
-        } catch (error) {
-          console.error(
-            "verifyIdToken failed:",
-            error,
-          );
-
-          return res
-            .status(401)
-            .json({
-              error:
-                "Invalid authentication token.",
-            });
-        }
-      }
-
-      const body =
-        req.body &&
-        typeof req.body ===
-          "object"
-          ? req.body
-          : {};
 
       const organisationId =
-        String(
-          body.organisationId ||
-            "",
-        ).trim();
+        event.params.organisationId;
 
       const workspaceId =
+        event.params.workspaceId;
+
+      const workspace =
+        afterSnap.data() || {};
+
+      const billing =
+        workspace.billing &&
+        typeof workspace.billing ===
+          "object"
+          ? workspace.billing
+          : {};
+
+      const status =
         String(
-          body.workspaceId ||
-            "",
-        ).trim();
+          billing.status || "",
+        )
+          .trim()
+          .toLowerCase();
+
+      const isActive =
+        status === "active" ||
+        status === "trialing";
+
+      if (!isActive) {
+        return;
+      }
 
       const personId =
         String(
-          body.personId ||
-            decodedToken?.uid ||
+          billing.userId ||
+            workspace.ownerUid ||
             "",
         ).trim();
 
-      /*
-       * A normal authenticated user can only
-       * send their own welcome email.
-       *
-       * The trusted Stripe backend is allowed
-       * to send for the paid person supplied
-       * in Stripe metadata.
-       */
-      if (
-        !isTrustedInternalCall &&
-        personId !==
-          decodedToken?.uid
-      ) {
-        return res
-          .status(403)
-          .json({
-            error:
-              "You cannot send a welcome email for another user.",
-          });
+      if (!personId) {
+        console.warn(
+          `${LOG_PREFIX} missing personId`,
+          {
+            organisationId,
+            workspaceId,
+          },
+        );
+
+        return;
       }
 
-      const result =
-        await sendWelcomeEmailForPerson(
+      const workspaceRef =
+        afterSnap.ref;
+
+      const lockRef =
+        workspaceRef
+          .collection("_emailLocks")
+          .doc(EMAIL_TYPE);
+
+      const lockCreated =
+        await db.runTransaction(
+          async (tx) => {
+            const [
+              latestWorkspaceSnap,
+              lockSnap,
+            ] =
+              await Promise.all([
+                tx.get(workspaceRef),
+                tx.get(lockRef),
+              ]);
+
+            if (
+              !latestWorkspaceSnap.exists
+            ) {
+              return false;
+            }
+
+            const latestWorkspace =
+              latestWorkspaceSnap.data() ||
+              {};
+
+            const latestBilling =
+              latestWorkspace.billing &&
+              typeof latestWorkspace
+                .billing === "object"
+                ? latestWorkspace.billing
+                : {};
+
+            const latestStatus =
+              String(
+                latestBilling.status ||
+                  "",
+              )
+                .trim()
+                .toLowerCase();
+
+            const latestIsActive =
+              latestStatus === "active" ||
+              latestStatus ===
+                "trialing";
+
+            if (!latestIsActive) {
+              return false;
+            }
+
+            if (
+              latestBilling
+                .welcomeEmailSentAt
+            ) {
+              return false;
+            }
+
+            if (lockSnap.exists) {
+              const lock =
+                lockSnap.data() || {};
+
+              if (
+                lock.status ===
+                  "sending" ||
+                lock.status === "sent"
+              ) {
+                return false;
+              }
+            }
+
+            tx.set(
+              lockRef,
+              {
+                type:
+                  EMAIL_TYPE,
+
+                status:
+                  "sending",
+
+                personId,
+
+                createdAt:
+                  FieldValue
+                    .serverTimestamp(),
+
+                updatedAt:
+                  FieldValue
+                    .serverTimestamp(),
+              },
+              {
+                merge: true,
+              },
+            );
+
+            tx.set(
+              workspaceRef,
+              {
+                billing: {
+                  welcomeEmailStatus:
+                    "sending",
+
+                  welcomeEmailQueuedAt:
+                    FieldValue
+                      .serverTimestamp(),
+
+                  welcomeEmailType:
+                    EMAIL_TYPE,
+                },
+              },
+              {
+                merge: true,
+              },
+            );
+
+            return true;
+          },
+        );
+
+      if (!lockCreated) {
+        console.log(
+          `${LOG_PREFIX} skipped duplicate`,
           {
             organisationId,
             workspaceId,
@@ -399,26 +516,154 @@ const sendWelcomeEmail = onRequest(
           },
         );
 
-      return res
-        .status(200)
-        .json(result);
-    } catch (err) {
-      console.error(
-        "sendWelcomeEmail error:",
-        err,
-      );
+        return;
+      }
 
-      return res
-        .status(500)
-        .json({
-          error:
-            "Failed to send welcome email.",
-          details:
-            err.message,
-        });
-    }
-  },
-);
+      try {
+        const result =
+          await sendWelcomeEmailForPerson(
+            {
+              organisationId,
+              workspaceId,
+              personId,
+            },
+          );
+
+        await Promise.all([
+          lockRef.set(
+            {
+              status:
+                "sent",
+
+              email:
+                result.email,
+
+              resendId:
+                result.resendEmailId,
+
+              sentAt:
+                FieldValue
+                  .serverTimestamp(),
+
+              updatedAt:
+                FieldValue
+                  .serverTimestamp(),
+            },
+            {
+              merge: true,
+            },
+          ),
+
+          workspaceRef.set(
+            {
+              billing: {
+                welcomeEmailStatus:
+                  "sent",
+
+                welcomeEmailSentAt:
+                  FieldValue
+                    .serverTimestamp(),
+
+                welcomeEmailQueuedAt:
+                  null,
+
+                welcomeEmailError:
+                  null,
+
+                welcomeEmailType:
+                  EMAIL_TYPE,
+
+                welcomeEmailResendId:
+                  result
+                    .resendEmailId ||
+                  null,
+              },
+            },
+            {
+              merge: true,
+            },
+          ),
+        ]);
+
+        console.log(
+          `${LOG_PREFIX} sent`,
+          {
+            organisationId,
+            workspaceId,
+            personId,
+            email:
+              result.email,
+            resendId:
+              result.resendEmailId,
+          },
+        );
+      } catch (error) {
+        const message =
+          error instanceof Error
+            ? error.message
+            : String(error);
+
+        console.error(
+          `${LOG_PREFIX} failed`,
+          {
+            organisationId,
+            workspaceId,
+            personId,
+            error:
+              message,
+          },
+        );
+
+        await Promise.all([
+          lockRef.set(
+            {
+              status:
+                "failed",
+
+              error:
+                message,
+
+              failedAt:
+                FieldValue
+                  .serverTimestamp(),
+
+              updatedAt:
+                FieldValue
+                  .serverTimestamp(),
+            },
+            {
+              merge: true,
+            },
+          ),
+
+          workspaceRef.set(
+            {
+              billing: {
+                welcomeEmailStatus:
+                  "failed",
+
+                welcomeEmailError:
+                  message,
+
+                welcomeEmailFailedAt:
+                  FieldValue
+                    .serverTimestamp(),
+
+                welcomeEmailQueuedAt:
+                  null,
+
+                welcomeEmailType:
+                  EMAIL_TYPE,
+              },
+            },
+            {
+              merge: true,
+            },
+          ),
+        ]);
+      }
+    },
+  );
 
 module.exports = {
   sendWelcomeEmail,

@@ -53,8 +53,6 @@ const MIXPANEL_QUERY_BASE_URL =
 const MIXPANEL_INACTIVE_COHORT_ID =
   "6157686";
 
-const RESEND_EVENT_NAME =
-  "bantico.inactive";
 
 const INACTIVE_LOCK_MS =
   30 * 60 * 1000;
@@ -396,6 +394,165 @@ async function claimInactiveEmail({
   );
 }
 
+const INACTIVE_EMAIL_HTML = String.raw`<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html dir="ltr" lang="en">
+  <head>
+    <meta content="width=device-width" name="viewport" />
+    <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="IE=edge" http-equiv="X-UA-Compatible" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="telephone=no,address=no,email=no,date=no,url=no" name="format-detection" />
+    <title>If Bantico wasn&#x27;t giving you what you expected, I want to help.</title>
+    <style>
+      @media (prefers-color-scheme: dark){li::marker{color:#c4c4c4}}
+    </style>
+  </head>
+  <body dir="ltr" lang="en" style="margin:0;padding-top:0;padding-bottom:0;padding-right:0;padding-left:0">
+    <div
+      style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0"
+      data-skip-in-text="true"
+    >
+      If Bantico wasn&#x27;t giving you what you expected, I want to help.
+    </div>
+    <table border="0" width="100%" cellpadding="0" cellspacing="0" role="presentation" align="center">
+      <tbody>
+        <tr>
+          <td dir="ltr" lang="en" style="margin:0px;padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
+            <table align="left" width="100%" border="0" cellpadding="0" cellspacing="0" role="presentation"
+              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px">
+              <tbody>
+                <tr style="width:100%">
+                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
+                    <table width="100%" border="0" cellpadding="0" cellspacing="0" role="presentation"
+                      style="margin-top:0;margin-right:0;margin-bottom:0;margin-left:0;padding-top:0;padding-right:0;padding-bottom:0;padding-left:0;width:100%;border-collapse:collapse;background-color:#ffffff">
+                      <tbody>
+                        <tr style="margin:0;padding:0">
+                          <td align="center" data-id="__react-email-column" style="margin:0;padding:0">
+                            <table align="left" width="100%" border="0" cellpadding="0" cellspacing="0" role="presentation"
+                              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px;border-collapse:collapse">
+                              <tbody>
+                                <tr style="width:100%">
+                                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px;padding:0">
+                                    <p style="margin:0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      Hey {{FIRST_NAME}},
+                                    </p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      I noticed you haven&#x27;t been back to
+                                      <span style="color:#4966CE">Bantico</span> in a little while, so I wanted to check in.
+                                    </p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      If you stopped because the opportunities weren&#x27;t relevant enough, your searches were hard to set up, or
+                                      <span style="color:#4966CE">Bantico</span> wasn&#x27;t doing what you expected,
+                                      reply to this email and tell me what happened.
+                                    </p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      If you want to give it another try, you don&#x27;t need to start over. Open
+                                      <span style="color:#4966CE">Bantico</span>, take one of your existing searches,
+                                      and make it specific to a problem your ideal customer is actively trying to solve.
+                                    </p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      If you tell me what you sell and who you&#x27;re trying to reach, I&#x27;ll help
+                                      you tighten the search and get better opportunities coming in.
+                                    </p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">Elisabeth</p>
+                                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                                      PS: Even a one-line reply is enough. I read these myself.
+                                    </p>
+                                    <p style="margin:42px 0 0;padding:24px 0 10px;font-family:Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, &#x27;Segoe UI&#x27;, sans-serif;font-size:12px;line-height:18px;color:#9CA3AF;text-align:left">
+                                      You are receiving this email because you have an active
+                                      <span style="color:#4966CE">Bantico</span> account. <br />
+                                      <span style="color:#4966CE">Bantico LTD</span>, 20 Wenlock Road, London N1 7GU, England
+                                      <br /><a href="{{{RESEND_UNSUBSCRIBE_URL}}}" rel="noopener noreferrer nofollow"
+                                      style="color:#9CA3AF;text-decoration-line:none;text-decoration:none;font-size:12px;line-height:18px;font-weight:600"
+                                      target="_blank">Unsubscribe</a>
+                                    </p>
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </body>
+</html>`;
+
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function renderInactiveEmailHtml({
+  firstName,
+}) {
+  const safeFirstName =
+    escapeHtml(firstName || "there");
+
+  const unsubscribeUrl =
+    String(
+      process.env.RESEND_UNSUBSCRIBE_URL || "",
+    ).trim();
+
+  let rendered =
+    INACTIVE_EMAIL_HTML
+      .replace(
+        /{{{FIRST_NAME}}}/g,
+        safeFirstName,
+      )
+      .replace(
+        /{{FIRST_NAME}}/g,
+        safeFirstName,
+      )
+      .replace(
+        /{{{RESEND_UNSUBSCRIBE_URL}}}/g,
+        escapeHtml(unsubscribeUrl),
+      )
+      .replace(
+        /{{RESEND_UNSUBSCRIBE_URL}}/g,
+        escapeHtml(unsubscribeUrl),
+      );
+
+  if (!unsubscribeUrl) {
+    rendered = rendered.replace(
+      /<br \/><a href=""[^>]*>Unsubscribe<\/a>/g,
+      "",
+    );
+  }
+
+  return rendered;
+}
+
+function buildInactiveEmailText({
+  firstName,
+}) {
+  return `Hey ${firstName || "there"},
+
+I noticed you haven't been back to Bantico in a little while, so I wanted to check in.
+
+If you stopped because the opportunities weren't relevant enough, your searches were hard to set up, or Bantico wasn't doing what you expected, reply to this email and tell me what happened.
+
+If you want to give it another try, you don't need to start over. Open Bantico, take one of your existing searches, and make it specific to a problem your ideal customer is actively trying to solve.
+
+If you tell me what you sell and who you're trying to reach, I'll help you tighten the search and get better opportunities coming in.
+
+Elisabeth
+
+PS: Even a one-line reply is enough. I read these myself.`;
+}
+
 async function triggerResendInactiveAutomation({
   organisationId,
   workspaceId,
@@ -411,24 +568,37 @@ async function triggerResendInactiveAutomation({
   const {
     data,
     error,
-  } = await resend.events.send({
-    event:
-      RESEND_EVENT_NAME,
+  } = await resend.emails.send({
+    from:
+      String(
+        process.env.RESEND_FROM_EMAIL ||
+          "Bantico <hello@bantico.com>",
+      ).trim(),
 
-    email,
+    to:
+      email,
 
-    payload: {
-      firstName,
-      organisationId,
-      workspaceId,
-      personId,
-    },
+    subject:
+      "Need any help with Bantico?",
+
+    html:
+      renderInactiveEmailHtml({
+        firstName,
+      }),
+
+    text:
+      buildInactiveEmailText({
+        firstName,
+      }),
+
+    reply_to:
+      "hello@bantico.com",
   });
 
   if (error) {
     throw new Error(
       error.message ||
-        "Resend inactive automation event failed",
+        "Resend inactive email delivery failed",
     );
   }
 
@@ -537,7 +707,7 @@ async function processMixpanelProfile(
     });
 
     logger.info(
-      "Inactive automation triggered",
+      "Inactive email sent",
       {
         organisationId,
         workspaceId,
@@ -597,11 +767,8 @@ async function processMixpanelProfile(
  * - queries that saved cohort
  * - resolves the Bantico person
  * - prevents duplicate emails
- * - fires the Resend event
+ * - sends the email directly through Resend
  *
- * Resend:
- * bantico.inactive
- *      -> Inactive Email
  */
 const checkInactiveEmails =
   onSchedule(

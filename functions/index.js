@@ -30,9 +30,6 @@ const {
 
 const { connectSlackV2 } = require("./Integrations/slack/connectSlack");
 
-const {
-  sendPaidWelcomeEmail,
-} = require("./Onboarding/sendPaidWelcomeEmail");
 
 const {
   checkActivationEmails,
@@ -40,8 +37,7 @@ const {
 } = require("./Emails/activationCheckInEmail");
 
 const {
-  sendWelcomeEmail,
-  sendWelcomeEmailForPerson,
+ sendWelcomeEmail,
 } = require("./Emails/welcomeEmail");
 
 
@@ -226,7 +222,6 @@ module.exports = {
   getAtRiskMixpanelProfiles,
 
     sendWelcomeEmail,
-  sendWelcomeEmailForPerson,
 
   createStripeSandboxPortalSession,
   stripeSandboxBillingWebhook,
@@ -278,7 +273,7 @@ module.exports = {
   getLoginAuthToken,
 
   // Onboarding
-  sendPaidWelcomeEmail,
+
   checkActivationEmails,
     getNotActivatedMixpanelProfiles,
   sendTeamInviteEmail,

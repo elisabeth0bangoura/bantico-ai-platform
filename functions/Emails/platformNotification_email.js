@@ -69,17 +69,10 @@ const RESEND_API_KEY =
  * 4. Open task due today / overdue
  *    -> one daily task-reminder email per assignee.
  *
- * Resend Automations:
- *
- *   bantico.activity_notification
- *   bantico.task_reminder
+ * Email delivery is handled directly through Resend from this file.
  */
 
-const ACTIVITY_NOTIFICATION_EVENT =
-  "bantico.activity_notification";
 
-const TASK_REMINDER_EVENT =
-  "bantico.task_reminder";
 
 const REGION =
   "europe-west3";
@@ -474,6 +467,270 @@ async function getWorkspaceRecipients({
     : people;
 }
 
+
+function escapeEmailHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function getEmailFooterHtml() {
+  const unsubscribeUrl = clean(
+    process.env.RESEND_UNSUBSCRIBE_URL,
+  );
+
+  const unsubscribeHtml =
+    unsubscribeUrl
+      ? `<br /><a href="${escapeEmailHtml(unsubscribeUrl)}" rel="noopener noreferrer nofollow" style="color:#9CA3AF;text-decoration:none;font-size:12px;line-height:18px;font-weight:600" target="_blank">Unsubscribe</a>`
+      : "";
+
+  return `
+    <p style="margin:42px 0 0;padding:24px 0 10px;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:12px;line-height:18px;color:#9CA3AF;text-align:left">
+      You are receiving this email because you have an active
+      <span style="color:#4966CE">Bantico</span> account.
+      <br />
+      <span style="color:#4966CE">Bantico LTD</span>, 20 Wenlock Road, London N1 7GU, England
+      ${unsubscribeHtml}
+    </p>
+  `;
+}
+
+function renderActivityNotificationEmailHtml(
+  payload,
+) {
+  const firstName =
+    escapeEmailHtml(
+      payload.firstName || "there",
+    );
+
+  const title =
+    escapeEmailHtml(
+      payload.title ||
+        "New activity in Bantico",
+    );
+
+  const message =
+    escapeEmailHtml(
+      payload.message ||
+        "You have new activity in Bantico.",
+    );
+
+  const trackedSearchName =
+    escapeEmailHtml(
+      payload.trackedSearchName || "",
+    );
+
+  const redditUsername =
+    escapeEmailHtml(
+      payload.redditUsername || "",
+    );
+
+  const subreddit =
+    escapeEmailHtml(
+      payload.subreddit || "",
+    );
+
+  const whyThisMatches =
+    escapeEmailHtml(
+      payload.whyThisMatches || "",
+    );
+
+  const matchScore =
+    escapeEmailHtml(
+      payload.matchScore || "",
+    );
+
+  const actionUrl =
+    escapeEmailHtml(
+      payload.actionUrl || "",
+    );
+
+  const opportunity =
+    isOpportunityNotificationType(
+      payload.notificationType,
+    );
+
+  const redditLine =
+    [
+      redditUsername
+        ? `u/${redditUsername.replace(/^u\//i, "")}`
+        : "",
+      subreddit
+        ? `r/${subreddit.replace(/^r\//i, "")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+  const detailSections = [];
+
+  if (
+    opportunity &&
+    trackedSearchName
+  ) {
+    detailSections.push(`
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;font-weight:600;color:#2b2b2d">Matched search</p>
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">${trackedSearchName}</p>
+    `);
+  }
+
+  if (redditLine) {
+    detailSections.push(`
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;font-weight:600;color:#2b2b2d">Reddit</p>
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">${redditLine}</p>
+    `);
+  }
+
+  if (
+    opportunity &&
+    whyThisMatches
+  ) {
+    detailSections.push(`
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;font-weight:600;color:#2b2b2d">Why this matches</p>
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">${whyThisMatches}</p>
+    `);
+  }
+
+  if (
+    opportunity &&
+    matchScore
+  ) {
+    detailSections.push(`
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;font-weight:600;color:#2b2b2d">Match score</p>
+      <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">${matchScore}</p>
+    `);
+  }
+
+  const buttonHtml =
+    actionUrl
+      ? `
+        <p style="margin:28px 0 0;padding:0">
+          <a href="${actionUrl}" style="display:inline-block;min-width:142px;border-radius:4px;background:#111111;padding:8px 18px;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:13px;line-height:18px;font-weight:500;color:#ffffff;text-align:center;text-decoration:none" target="_blank">
+            View in Bantico
+          </a>
+        </p>
+      `
+      : "";
+
+  return `<!DOCTYPE html>
+<html dir="ltr" lang="en">
+  <head>
+    <meta content="width=device-width" name="viewport" />
+    <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="IE=edge" http-equiv="X-UA-Compatible" />
+  </head>
+  <body dir="ltr" lang="en" style="margin:0;padding:0">
+    <table border="0" width="100%" cellpadding="0" cellspacing="0" role="presentation">
+      <tbody>
+        <tr>
+          <td style="padding:44px 28px 36px">
+            <table align="left" width="100%" border="0" cellpadding="0" cellspacing="0" role="presentation" style="max-width:600px;width:100%">
+              <tbody>
+                <tr>
+                  <td>
+                    <p style="margin:0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">Hey ${firstName},</p>
+                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                      ${
+                        opportunity
+                          ? '<span style="color:#4966CE">Bantico</span> found a new opportunity from one of your tracked searches.'
+                          : title
+                      }
+                    </p>
+                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">${message}</p>
+                    ${detailSections.join("")}
+                    ${buttonHtml}
+                    ${getEmailFooterHtml()}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </body>
+</html>`;
+}
+
+function buildActivityNotificationEmailText(
+  payload,
+) {
+  const lines = [
+    `Hey ${payload.firstName || "there"},`,
+    "",
+  ];
+
+  if (
+    isOpportunityNotificationType(
+      payload.notificationType,
+    )
+  ) {
+    lines.push(
+      "Bantico found a new opportunity from one of your tracked searches.",
+      "",
+    );
+  }
+
+  lines.push(
+    payload.message ||
+      payload.title ||
+      "You have new activity in Bantico.",
+  );
+
+  if (payload.trackedSearchName) {
+    lines.push(
+      "",
+      `Matched search: ${payload.trackedSearchName}`,
+    );
+  }
+
+  const redditLine =
+    [
+      payload.redditUsername
+        ? `u/${String(payload.redditUsername).replace(/^u\//i, "")}`
+        : "",
+      payload.subreddit
+        ? `r/${String(payload.subreddit).replace(/^r\//i, "")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+  if (redditLine) {
+    lines.push(
+      "",
+      `Reddit: ${redditLine}`,
+    );
+  }
+
+  if (payload.whyThisMatches) {
+    lines.push(
+      "",
+      `Why this matches: ${payload.whyThisMatches}`,
+    );
+  }
+
+  if (payload.matchScore) {
+    lines.push(
+      "",
+      `Match score: ${payload.matchScore}`,
+    );
+  }
+
+  if (payload.actionUrl) {
+    lines.push(
+      "",
+      `View in Bantico: ${payload.actionUrl}`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
 async function triggerResendActivityNotification({
   email,
   payload,
@@ -486,19 +743,38 @@ async function triggerResendActivityNotification({
   const {
     data,
     error,
-  } = await resend.events.send({
-    event:
-      ACTIVITY_NOTIFICATION_EVENT,
+  } = await resend.emails.send({
+    from:
+      clean(
+        process.env.RESEND_FROM_EMAIL,
+      ) ||
+      "Bantico <hello@bantico.com>",
 
-    email,
+    to:
+      email,
 
-    payload,
+    subject:
+      clean(payload.title) ||
+      "New activity in Bantico",
+
+    html:
+      renderActivityNotificationEmailHtml(
+        payload,
+      ),
+
+    text:
+      buildActivityNotificationEmailText(
+        payload,
+      ),
+
+    reply_to:
+      "hello@bantico.com",
   });
 
   if (error) {
     throw new Error(
       error.message ||
-        "Resend activity notification event failed.",
+        "Resend activity notification delivery failed.",
     );
   }
 
@@ -524,6 +800,7 @@ function buildActivityPayload({
   redditUsername = "",
   subreddit = "",
   matchScore = "",
+  whyThisMatches = "",
 }) {
   return {
     firstName:
@@ -596,6 +873,11 @@ function buildActivityPayload({
     matchScore:
       String(
         matchScore ?? "",
+      ),
+
+    whyThisMatches:
+      clean(
+        whyThisMatches,
       ),
   };
 }
@@ -1034,7 +1316,7 @@ const sendActivityNotificationEmail =
         );
 
         logger.info(
-          "Activity notification email triggered",
+          "Activity notification email sent",
           {
             organisationId,
             workspaceId,
@@ -1648,6 +1930,10 @@ const sendNewOpportunityEmail =
                     ),
                   )
                 : "",
+
+            whyThisMatches:
+              relevanceReason ||
+              "This conversation matches the intent of your tracked search.",
           });
 
         try {
@@ -2811,6 +3097,143 @@ function buildTaskReminderPayload({
   };
 }
 
+
+function renderTaskReminderEmailHtml(
+  payload,
+) {
+  const firstName =
+    escapeEmailHtml(
+      payload.firstName || "there",
+    );
+
+  const openTaskCount =
+    escapeEmailHtml(
+      payload.openTaskCount || "0",
+    );
+
+  const dueTodayCount =
+    escapeEmailHtml(
+      payload.dueTodayCount || "0",
+    );
+
+  const overdueCount =
+    escapeEmailHtml(
+      payload.overdueCount || "0",
+    );
+
+  const tasks =
+    clean(payload.taskTitles)
+      .split(" • ")
+      .filter(Boolean);
+
+  const taskListHtml =
+    tasks.length
+      ? `
+        <div style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+          ${tasks
+            .map(
+              (task) =>
+                `<div style="margin:0;padding:0">- ${escapeEmailHtml(task)}</div>`,
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const tasksUrl =
+    escapeEmailHtml(
+      payload.tasksUrl || "",
+    );
+
+  const buttonHtml =
+    tasksUrl
+      ? `
+        <p style="margin:28px 0 0;padding:0">
+          <a href="${tasksUrl}" style="display:inline-block;min-width:142px;border-radius:4px;background:#111111;padding:8px 18px;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:13px;line-height:18px;font-weight:500;color:#ffffff;text-align:center;text-decoration:none" target="_blank">
+            View tasks
+          </a>
+        </p>
+      `
+      : "";
+
+  return `<!DOCTYPE html>
+<html dir="ltr" lang="en">
+  <head>
+    <meta content="width=device-width" name="viewport" />
+    <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
+  </head>
+  <body dir="ltr" lang="en" style="margin:0;padding:0">
+    <table border="0" width="100%" cellpadding="0" cellspacing="0" role="presentation">
+      <tbody>
+        <tr>
+          <td style="padding:44px 28px 36px">
+            <table align="left" width="100%" border="0" cellpadding="0" cellspacing="0" role="presentation" style="max-width:600px;width:100%">
+              <tbody>
+                <tr>
+                  <td>
+                    <p style="margin:0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">Hey ${firstName},</p>
+                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                      You still have ${openTaskCount} tasks that need your attention.
+                    </p>
+                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">
+                      ${dueTodayCount} due today and ${overdueCount} overdue.
+                    </p>
+                    ${taskListHtml}
+                    ${buttonHtml}
+                    <p style="margin:21px 0 0;padding:0;font-size:14px;line-height:21px;color:#2b2b2d">Elisabeth</p>
+                    ${getEmailFooterHtml()}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </body>
+</html>`;
+}
+
+function buildTaskReminderEmailText(
+  payload,
+) {
+  const tasks =
+    clean(payload.taskTitles)
+      .split(" • ")
+      .filter(Boolean);
+
+  const lines = [
+    `Hey ${payload.firstName || "there"},`,
+    "",
+    `You still have ${payload.openTaskCount || "0"} tasks that need your attention.`,
+    "",
+    `${payload.dueTodayCount || "0"} due today and ${payload.overdueCount || "0"} overdue.`,
+  ];
+
+  if (tasks.length) {
+    lines.push(
+      "",
+      ...tasks.map(
+        (task) => `- ${task}`,
+      ),
+    );
+  }
+
+  if (payload.tasksUrl) {
+    lines.push(
+      "",
+      `View tasks: ${payload.tasksUrl}`,
+    );
+  }
+
+  lines.push(
+    "",
+    "Elisabeth",
+  );
+
+  return lines.join("\n");
+}
+
 async function triggerResendTaskReminder({
   email,
   payload,
@@ -2823,19 +3246,37 @@ async function triggerResendTaskReminder({
   const {
     data,
     error,
-  } = await resend.events.send({
-    event:
-      TASK_REMINDER_EVENT,
+  } = await resend.emails.send({
+    from:
+      clean(
+        process.env.RESEND_FROM_EMAIL,
+      ) ||
+      "Bantico <hello@bantico.com>",
 
-    email,
+    to:
+      email,
 
-    payload,
+    subject:
+      `You have ${payload.openTaskCount || "0"} open tasks`,
+
+    html:
+      renderTaskReminderEmailHtml(
+        payload,
+      ),
+
+    text:
+      buildTaskReminderEmailText(
+        payload,
+      ),
+
+    reply_to:
+      "hello@bantico.com",
   });
 
   if (error) {
     throw new Error(
       error.message ||
-        "Resend task reminder event failed.",
+        "Resend task reminder delivery failed.",
     );
   }
 
@@ -2963,7 +3404,7 @@ async function processTaskReminderGroup({
       );
 
     logger.info(
-      "Task reminder email automation triggered",
+      "Task reminder email sent",
       {
         organisationId:
           group.organisationId,

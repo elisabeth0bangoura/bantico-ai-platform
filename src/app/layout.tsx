@@ -1,9 +1,12 @@
 import "./globals.css";
+
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+
 import localFont from "next/font/local";
 import { Geist } from "next/font/google";
 import Script from "next/script";
+
 import { cn } from "@/lib/utils";
 import MixpanelAnalytics from "@/components/analytics/MixpanelAnalytics";
 
@@ -46,7 +49,8 @@ const literata = localFont({
   variable: "--font-literata",
 });
 
-const banticoToken = process.env.NEXT_PUBLIC_BANTICO_TOKEN;
+const banticoToken =
+  process.env.NEXT_PUBLIC_BANTICO_TOKEN;
 
 const siteDescription =
   "Bantico tells outbound teams when someone from their Clay, Apollo, or CRM list is on their website right now, what they viewed, and when to follow up.";
@@ -54,11 +58,18 @@ const siteDescription =
 const structuredData = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
+
   name: "Bantico App",
-  applicationCategory: "BusinessApplication",
+
+  applicationCategory:
+    "BusinessApplication",
+
   operatingSystem: "Web",
+
   url: "https://app.bantico.com",
+
   description: siteDescription,
+
   offers: {
     "@type": "Offer",
     price: "49",
@@ -67,14 +78,20 @@ const structuredData = {
 };
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://app.bantico.com"),
+  metadataBase: new URL(
+    "https://app.bantico.com",
+  ),
 
   title: {
-    default: "Bantico App | Know Which Leads Are Warm Right Now",
-    template: "%s | Bantico",
+    default:
+      "Bantico App | Know Which Leads Are Warm Right Now",
+
+    template:
+      "%s | Bantico",
   },
 
-  description: siteDescription,
+  description:
+    siteDescription,
 
   keywords: [
     "Bantico app",
@@ -123,56 +140,108 @@ export const metadata: Metadata = {
     "agency client reporting",
   ],
 
-  applicationName: "Bantico",
-  authors: [{ name: "Bantico" }],
-  creator: "Bantico",
-  publisher: "Bantico",
+  applicationName:
+    "Bantico",
+
+  authors: [
+    {
+      name: "Bantico",
+    },
+  ],
+
+  creator:
+    "Bantico",
+
+  publisher:
+    "Bantico",
 
   alternates: {
-    canonical: "https://app.bantico.com",
+    canonical:
+      "https://app.bantico.com",
   },
 
   openGraph: {
-    title: "Bantico App | Know Which Leads Are Warm Right Now",
-    description: siteDescription,
-    url: "https://app.bantico.com",
-    siteName: "Bantico",
-    type: "website",
+    title:
+      "Bantico App | Know Which Leads Are Warm Right Now",
+
+    description:
+      siteDescription,
+
+    url:
+      "https://app.bantico.com",
+
+    siteName:
+      "Bantico",
+
+    type:
+      "website",
 
     images: [
       {
-        url: "/og-image.png",
-        width: 1200,
-        height: 630,
-        alt: "Bantico — know when someone from your Clay, Apollo, or CRM list is warm right now",
+        url:
+          "/og-image.png",
+
+        width:
+          1200,
+
+        height:
+          630,
+
+        alt:
+          "Bantico — know when someone from your Clay, Apollo, or CRM list is warm right now",
       },
     ],
   },
 
   twitter: {
-    card: "summary_large_image",
-    title: "Bantico App | Know Which Leads Are Warm Right Now",
-    description: siteDescription,
-    images: ["/og-image.png"],
+    card:
+      "summary_large_image",
+
+    title:
+      "Bantico App | Know Which Leads Are Warm Right Now",
+
+    description:
+      siteDescription,
+
+    images: [
+      "/og-image.png",
+    ],
   },
 
   robots: {
-    index: false,
-    follow: false,
+    index:
+      false,
+
+    follow:
+      false,
 
     googleBot: {
-      index: false,
-      follow: false,
-      "max-image-preview": "large",
-      "max-snippet": -1,
-      "max-video-preview": -1,
+      index:
+        false,
+
+      follow:
+        false,
+
+      "max-image-preview":
+        "large",
+
+      "max-snippet":
+        -1,
+
+      "max-video-preview":
+        -1,
     },
   },
 
   icons: {
-    icon: "/favicon.ico?v=305",
-    shortcut: "/favicon.ico?v=305",
-    apple: "/apple-icon.png?v=305",
+    icon:
+      "/favicon.ico?v=305",
+
+    shortcut:
+      "/favicon.ico?v=305",
+
+    apple:
+      "/apple-icon.png?v=305",
   },
 };
 
@@ -185,9 +254,23 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      style={{ backgroundColor: "#EFEFEB" }}
-      className={cn("font-sans", geist.variable)}
+      style={{
+        backgroundColor:
+          "#EFEFEB",
+      }}
+      className={cn(
+        "font-sans",
+        geist.variable,
+      )}
     >
+      <head>
+        <script
+          src="https://cdn.visitors.now/v.js"
+          data-token="3775883f-b888-42d0-aaf0-cdb6c8be2663"
+          data-persist
+        ></script>
+      </head>
+
       <body
         className={`${inter.className} ${inter.variable} ${literata.variable}`}
         suppressHydrationWarning
@@ -195,7 +278,6 @@ export default function RootLayout({
         <MixpanelAnalytics />
 
         {children}
-      
       </body>
     </html>
   );

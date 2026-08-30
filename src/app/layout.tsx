@@ -53,27 +53,57 @@ const banticoToken =
   process.env.NEXT_PUBLIC_BANTICO_TOKEN;
 
 const siteDescription =
-  "Bantico tells outbound teams when someone from their Clay, Apollo, or CRM list is on their website right now, what they viewed, and when to follow up.";
+  "Bantico helps founders and teams find people on Reddit already talking about problems their product solves, turn conversations into relationships, and follow up until they become customers.";
 
 const structuredData = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
 
-  name: "Bantico App",
+  name: "Bantico",
 
   applicationCategory:
     "BusinessApplication",
 
-  operatingSystem: "Web",
+  applicationSubCategory:
+    "Reddit CRM and customer acquisition software",
 
-  url: "https://app.bantico.com",
+  operatingSystem:
+    "Web",
 
-  description: siteDescription,
+  url:
+    "https://app.bantico.com",
+
+  description:
+    siteDescription,
 
   offers: {
     "@type": "Offer",
-    price: "49",
+    price: "39",
     priceCurrency: "USD",
+  },
+
+  featureList: [
+    "Find high-intent Reddit conversations",
+    "Discover potential customers on Reddit",
+    "Track Reddit opportunities",
+    "Save Reddit users as relationships",
+    "Preserve conversation context",
+    "Track replies and interactions",
+    "Monitor relevant Reddit activity",
+    "Relationship watchlists",
+    "Saved Reddit searches",
+    "AI conversation summaries",
+    "AI opportunity relevance analysis",
+    "Tasks and follow-ups",
+    "Custom relationship lists",
+    "Shared team workspaces",
+  ],
+
+  audience: {
+    "@type": "BusinessAudience",
+
+    audienceType:
+      "Founders, startups, marketers, agencies, consultants, sales teams, and customer-facing teams",
   },
 };
 
@@ -84,7 +114,7 @@ export const metadata: Metadata = {
 
   title: {
     default:
-      "Bantico App | Know Which Leads Are Warm Right Now",
+      "Bantico App — Reddit CRM for Customer Acquisition",
 
     template:
       "%s | Bantico",
@@ -94,50 +124,41 @@ export const metadata: Metadata = {
     siteDescription,
 
   keywords: [
+    "Bantico",
     "Bantico app",
-    "known lead intent",
-    "warm lead alerts",
-    "warm lead tracking",
-    "real-time lead intent",
-    "website intent alerts",
-    "known lead website tracking",
-    "live website visitor alerts",
-    "lead visit notifications",
-    "lead engagement tracking",
-    "lead list website tracking",
-    "Clay lead tracking",
-    "Clay website intent",
-    "Clay outbound tracking",
-    "Apollo lead tracking",
-    "Apollo website intent",
-    "CRM lead intent",
-    "CRM website tracking",
-    "CSV lead tracking",
-    "outbound lead intent",
-    "outbound engagement alerts",
-    "outbound sales signals",
-    "outbound follow-up alerts",
-    "cold email tracking",
-    "cold outreach tracking",
-    "LinkedIn outreach tracking",
-    "pricing page alerts",
-    "sales intent alerts",
-    "sales signal platform",
-    "sales follow-up software",
-    "follow-up timing",
-    "Slack lead alerts",
-    "email lead alerts",
-    "B2B lead tracking",
-    "campaign tracking",
-    "tracked lead links",
-    "AI follow-up drafts",
-    "outreach attribution",
-    "Instantly follow-up tracking",
-    "Smartlead follow-up tracking",
-    "HubSpot lead intent",
-    "Salesforce lead intent",
-    "B2B cold email agencies",
-    "agency client reporting",
+
+    "Reddit CRM",
+    "Reddit customer acquisition",
+    "find customers on Reddit",
+    "Reddit lead generation",
+    "Reddit leads",
+    "Reddit prospecting",
+    "Reddit outreach",
+    "Reddit sales",
+    "Reddit marketing",
+
+    "Reddit monitoring",
+    "Reddit conversation monitoring",
+    "Reddit social listening",
+    "Reddit opportunity tracking",
+    "Reddit relationship management",
+
+    "find Reddit conversations",
+    "find potential customers on Reddit",
+    "high intent Reddit conversations",
+    "Reddit buying intent",
+
+    "startup customer acquisition",
+    "founder led sales",
+    "early stage customer acquisition",
+
+    "relationship CRM",
+    "social CRM",
+    "customer relationship software",
+
+    "Reddit follow up",
+    "Reddit relationship tracking",
+    "Reddit watchlists",
   ],
 
   applicationName:
@@ -162,7 +183,7 @@ export const metadata: Metadata = {
 
   openGraph: {
     title:
-      "Bantico App | Know Which Leads Are Warm Right Now",
+      "Bantico — Turn Reddit Conversations Into Customers",
 
     description:
       siteDescription,
@@ -188,7 +209,7 @@ export const metadata: Metadata = {
           630,
 
         alt:
-          "Bantico — know when someone from your Clay, Apollo, or CRM list is warm right now",
+          "Bantico — turn Reddit conversations into customers",
       },
     ],
   },
@@ -198,7 +219,7 @@ export const metadata: Metadata = {
       "summary_large_image",
 
     title:
-      "Bantico App | Know Which Leads Are Warm Right Now",
+      "Bantico — Turn Reddit Conversations Into Customers",
 
     description:
       siteDescription,
@@ -269,6 +290,19 @@ export default function RootLayout({
           data-token="3775883f-b888-42d0-aaf0-cdb6c8be2663"
           data-persist
         ></script>
+
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{
+            __html:
+              JSON.stringify(
+                structuredData,
+              ).replace(
+                /</g,
+                "\\u003c",
+              ),
+          }}
+        />
       </head>
 
       <body
@@ -278,6 +312,21 @@ export default function RootLayout({
         <MixpanelAnalytics />
 
         {children}
+
+        <Script
+          id="bantico-app-structured-data"
+          type="application/ld+json"
+          strategy="afterInteractive"
+          dangerouslySetInnerHTML={{
+            __html:
+              JSON.stringify(
+                structuredData,
+              ).replace(
+                /</g,
+                "\\u003c",
+              ),
+          }}
+        />
       </body>
     </html>
   );

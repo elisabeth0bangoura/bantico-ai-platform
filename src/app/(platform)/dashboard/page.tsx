@@ -4009,6 +4009,15 @@ export default function BanticoVisitorsFull() {
       canEdit
   );
 
+  // Lead discovery should not depend on the campaign editor role check.
+  // As soon as the signed-in user and Bantico IDs are resolved, the dashboard
+  // Run button can call findLeadsAutomatically again.
+  const leadDiscoveryReady = Boolean(
+    user &&
+      organisationId &&
+      workspaceId
+  );
+
   useEffect(() => {
     return onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
@@ -4776,7 +4785,7 @@ export default function BanticoVisitorsFull() {
 
   const runLeadDiscovery = async () => {
     if (
-      !workspaceReady ||
+      !leadDiscoveryReady ||
       !organisationId ||
       !workspaceId ||
       dashboardLeadsLoading
@@ -5535,7 +5544,7 @@ export default function BanticoVisitorsFull() {
                   loading={dashboardLeadsLoading}
                   error={dashboardLeadsError}
                   status={dashboardLeadsStatus}
-                  canRun={workspaceReady}
+                  canRun={leadDiscoveryReady}
                   onRun={runLeadDiscovery}
                 />
                 <LatestRepliesCard replies={dashboardReplies}/>

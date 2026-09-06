@@ -2775,393 +2775,480 @@ function TeamMembersPageContent() {
     !authReady ||
     !canonicalContextReady;
 
-  const gridColumns =
-    "grid-cols-[minmax(320px,1.2fr)_minmax(320px,1.1fr)_minmax(220px,0.7fr)_minmax(240px,0.75fr)_minmax(190px,0.6fr)_minmax(160px,0.45fr)]";
-
   return (
     <div
-      className="h-full min-h-0 w-full overflow-y-auto bg-[#f6f6f6] text-[#2a2a2a] antialiased"
+      className="min-h-screen w-full bg-[#fff] text-[#18181b] antialiased"
       style={{
         fontFamily:
           '"Inter","OpenRunde",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-        letterSpacing: "0",
+        letterSpacing: "-0.02em",
       }}
     >
-      <div className="mx-auto flex w-full max-w-[850px] flex-col px-6 pb-[120px] pt-[72px]">
-        <header className="mb-3 flex flex-col gap-1 px-1.5">
-          <h1 className="m-0 text-[24px] font-[500] leading-[31px] tracking-[-0.0125em] text-[#2b2b2b]">
-            Members
+      <div className="w-full pt-20">
+        <div className="flex w-full flex-col items-center justify-center gap-1 px-5">
+          <h1 className="text-2xl font-medium tracking-tight text-[#18181b]">
+            Team members
           </h1>
-        </header>
 
-        {accessLoading ? (
-          <div className="px-1.5 py-8 text-[13px] font-[425] text-black/40">
-            Loading members…
-          </div>
-        ) : !canonicalWorkspaceContext ? (
-          <div className="rounded-lg border border-black/[0.08] bg-white px-4 py-6 text-[13px] font-[425] text-black/45">
-            Could not resolve this workspace from Firebase People.
-          </div>
-        ) : (
-          <>
-            <form
-              onSubmit={handleCreateInvite}
-              className="flex items-start gap-2 pb-5"
-            >
-              <div className="relative flex h-7 min-w-0 flex-1 items-center rounded-md border-[0.5px] border-black/[0.10] bg-transparent">
-                <div className="flex min-w-0 flex-1 items-center overflow-hidden px-1.5">
-                  {isValidEmail(normalizeEmail(email)) ? (
-                    <span className="inline-flex h-[20px] max-w-full shrink-0 items-center gap-1 rounded-[5px] bg-black/[0.045] pl-1.5 pr-1 text-[12px] font-[450] leading-none text-[#3a3a3a]">
-                      <span className="max-w-[320px] truncate">
-                        {normalizeEmail(email)}
-                      </span>
+          <p className="max-w-sm text-center text-sm text-black/45">
+            Manage who has access to your workspace
+          </p>
+        </div>
 
-                      <button
-                        type="button"
-                        aria-label={`Remove ${normalizeEmail(email)}`}
-                        disabled={!canManageTeam || creatingInvite}
-                        onClick={() => {
-                          setEmail("");
-                          setInviteError("");
-                          setCreatedInviteUrl("");
+        <div className="mx-auto w-full max-w-[520px] px-5 pb-32 pt-12">
+          {accessLoading ? (
+            <div className="text-center text-sm text-black/40">
+              Loading members…
+            </div>
+          ) : !canonicalWorkspaceContext ? (
+            <div className="rounded-2xl bg-white px-4 py-4 text-sm text-black/45 shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+              Could not resolve this workspace from Firebase People.
+            </div>
+          ) : (
+            <div className="flex w-full flex-col gap-6">
+              <section className="w-full overflow-visible rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Invite member
+                  </h2>
 
-                          window.requestAnimationFrame(() => {
-                            const input = document.querySelector<HTMLInputElement>(
-                              '[data-members-invite-email-input="true"]',
-                            );
-                            input?.focus();
-                          });
-                        }}
-                        className="grid h-4 w-4 shrink-0 place-items-center rounded-[4px] text-black/30 transition hover:bg-black/[0.06] hover:text-black/55 disabled:cursor-default disabled:opacity-50"
-                      >
-                        <X size={11} strokeWidth={1.8} />
-                      </button>
-                    </span>
-                  ) : null}
-
-                  <input
-                    data-members-invite-email-input="true"
-                    value={isValidEmail(normalizeEmail(email)) ? "" : email}
-                    onChange={(event) => {
-                      setEmail(event.target.value);
-                      setInviteError("");
-                      setCreatedInviteUrl("");
-                    }}
-                    placeholder={
-                      isValidEmail(normalizeEmail(email))
-                        ? ""
-                        : "Invite via email"
-                    }
-                    inputMode="email"
-                    disabled={
-                      !canManageTeam ||
-                      creatingInvite ||
-                      isValidEmail(normalizeEmail(email))
-                    }
-                    className={[
-                      "h-full min-w-0 bg-transparent text-[13px] font-[425] leading-none text-[#2b2b2b] outline-none placeholder:text-black/30 disabled:cursor-default",
-                      isValidEmail(normalizeEmail(email))
-                        ? "w-0 flex-none p-0 opacity-0"
-                        : "flex-1 px-0.5",
-                    ].join(" ")}
-                  />
+                  <p className="text-sm leading-[1.45] text-black/45">
+                    Invite someone to join your Bantico workspace.
+                  </p>
                 </div>
 
-                <div ref={roleMenuRef} className="relative m-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      canManageTeam &&
-                      !creatingInvite &&
-                      setRoleMenuOpen((current) => !current)
-                    }
-                    disabled={!canManageTeam || creatingInvite}
-                    className={[
-                      "inline-flex h-6 min-w-[68px] items-center justify-center gap-1 rounded-md px-[7px] text-[12px] font-[500] text-[#303030] outline-none transition",
-                      roleMenuOpen
-                        ? "bg-black/[0.055]"
-                        : "hover:bg-black/[0.035]",
-                      "disabled:cursor-default disabled:text-black/30",
-                    ].join(" ")}
-                    aria-haspopup="menu"
-                    aria-expanded={roleMenuOpen}
-                  >
-                    <span className="truncate">
-                      {getRoleDropdownLabel(role)}
-                    </span>
-                    <ChevronDown
-                      size={14}
-                      strokeWidth={1.7}
-                      className="shrink-0 text-black/55"
-                    />
-                  </button>
+                <form onSubmit={handleCreateInvite}>
+                  <div className="flex flex-col gap-3 px-4 pb-4">
+                    <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                      Email address
 
-                  {roleMenuOpen ? (
-                    <div
-                      role="menu"
-                      className="absolute right-0 top-[27px] z-[100] w-[390px] max-w-[calc(100vw-48px)] rounded-[9px] border border-black/[0.09] bg-[#fdfdfd] p-1 shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
-                    >
-                      {ROLE_OPTIONS.map((option) => {
-                        const selected = role === option.value;
-
-                        return (
-                          <button
-                            key={option.value}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => handleRoleChange(option.value)}
-                            className={[
-                              "flex w-full items-start justify-between rounded-[6px] px-2 py-[7px] text-left transition",
-                              selected
-                                ? "bg-black/[0.035]"
-                                : "hover:bg-black/[0.025]",
-                            ].join(" ")}
-                          >
-                            <span className="min-w-0 pr-3">
-                              <span className="block text-[13px] font-[500] leading-[17px] text-[#303030]">
-                                {option.label}
-                              </span>
-                              <span className="mt-[1px] block text-[12px] font-[425] leading-[16px] text-black/50">
-                                {option.description}
-                              </span>
+                      <div className="flex h-10 w-full items-center rounded-lg bg-[#f5f5f5] px-3 outline-2 outline-transparent transition hover:bg-[#f1f1f1] focus-within:outline-[#7A74FF]/45 focus-within:ring-2 focus-within:ring-[#7A74FF]/10">
+                        {isValidEmail(normalizeEmail(email)) ? (
+                          <span className="inline-flex h-7 max-w-full shrink-0 items-center gap-1.5 rounded-full bg-white pl-2.5 pr-1.5 text-[12px] font-medium text-black/65 shadow-[0_1px_2px_rgba(0,0,0,0.05),0_0_0_1px_rgba(0,0,0,0.04)]">
+                            <span className="max-w-[320px] truncate">
+                              {normalizeEmail(email)}
                             </span>
 
-                            {selected ? (
-                              <Check
-                                size={14}
-                                strokeWidth={1.8}
-                                className="mt-[2px] shrink-0 text-black/45"
-                              />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${normalizeEmail(email)}`}
+                              disabled={!canManageTeam || creatingInvite}
+                              onClick={() => {
+                                setEmail("");
+                                setInviteError("");
+                                setCreatedInviteUrl("");
 
-              <button
-                type="submit"
-                disabled={
-                  !canManageTeam ||
-                  creatingInvite ||
-                  !isValidEmail(normalizeEmail(email))
-                }
-                className="inline-flex h-7 shrink-0 items-center justify-center rounded-md border-[0.5px] border-transparent bg-black/[0.045] px-2.5 text-[13px] font-[500] text-[#303030] transition hover:bg-black/[0.07] disabled:cursor-default disabled:text-black/25 disabled:hover:bg-black/[0.045]"
-              >
-                {creatingInvite ? "Inviting…" : "Invite"}
-              </button>
-            </form>
+                                window.requestAnimationFrame(() => {
+                                  const input =
+                                    document.querySelector<HTMLInputElement>(
+                                      '[data-members-invite-email-input="true"]',
+                                    );
+                                  input?.focus();
+                                });
+                              }}
+                              className="grid h-5 w-5 shrink-0 place-items-center rounded-full text-black/25 transition hover:bg-black/[0.05] hover:text-black/55 disabled:cursor-default disabled:opacity-50"
+                            >
+                              <X size={11} strokeWidth={1.8} />
+                            </button>
+                          </span>
+                        ) : null}
 
-            {inviteError ? (
-              <p className="-mt-3 mb-4 px-1.5 text-[12px] font-[425] text-[#b42318]">
-                {inviteError}
-              </p>
-            ) : null}
-
-            <h2 className="mb-3 mt-6 px-1.5 text-[13px] font-[500] leading-[18px] text-[#303030]">
-              {lightfieldActiveMemberCount}{" "}
-              {lightfieldActiveMemberCount === 1 ? "member" : "members"}
-            </h2>
-
-            <div className="flex flex-col overflow-visible rounded-lg border-[0.5px] border-black/[0.10] bg-[#fefefe]">
-              {lightfieldRows.length > 0 ? (
-                lightfieldRows.map((row, index) => {
-                  const label = row.fullName || row.email || "Member";
-                  const parts = label
-                    .trim()
-                    .split(/\s+/)
-                    .filter(Boolean);
-
-                  const initials =
-                    parts.length >= 2
-                      ? `${parts[0]?.[0] || ""}${parts[1]?.[0] || ""}`.toUpperCase()
-                      : (parts[0]?.slice(0, 2) || "M").toUpperCase();
-
-                  const isOwner = Boolean(row.isOwner);
-                  const boringAvatarSeed =
-                    row.boringAvatar?.seed ||
-                    row.boringAvatar?.name ||
-                    label;
-                  const boringAvatarColors =
-                    row.boringAvatar?.colors &&
-                    row.boringAvatar.colors.length > 0
-                      ? row.boringAvatar.colors
-                      : [
-                          "#c4ddd6",
-                          "#a970ff",
-                          "#ecc9a7",
-                          "#d8bee4",
-                          "#ececdd",
-                        ];
-
-                  return (
-                    <div
-                      key={`${row.status}-${row.id}`}
-                      className={[
-                        "group relative flex min-h-[52px] items-center px-4 py-3 antialiased",
-                        index > 0
-                          ? "before:absolute before:inset-x-4 before:top-0 before:h-px before:scale-y-50 before:bg-black/[0.10] before:content-['']"
-                          : "",
-                      ].join(" ")}
-                    >
-                      <span className="flex h-8 w-8 shrink-0 select-none items-center justify-center overflow-hidden rounded-full bg-[#c8c8c8] text-[13px] font-[500] leading-none text-white">
-                        {row.boringAvatar ? (
-                          <Avatar
-                            size={32}
-                            name={boringAvatarSeed}
-                            variant="sunset"
-                            colors={boringAvatarColors}
-                          />
-                        ) : row.profileImageUrl ? (
-                          <img
-                            src={row.profileImageUrl}
-                            alt=""
-                            className="h-8 w-8 rounded-full object-cover"
-                            draggable={false}
-                          />
-                        ) : (
-                          initials
-                        )}
-                      </span>
-
-                      <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 px-2.5">
-                        <div className="truncate text-[13px] font-[500] leading-[18px] text-[#303030]">
-                          {label}
-                        </div>
-
-                        <span className="truncate text-[12px] font-[425] leading-[16px] text-black/42">
-                          {row.email || (row.status === "pending" ? "Pending invite" : "")}
-                        </span>
-                      </div>
-
-                      {row.status === "pending" ? (
-                        <span className="mr-2 shrink-0 text-[12px] font-[425] text-black/35">
-                          Pending
-                        </span>
-                      ) : null}
-
-                      {!isOwner && canManageTeam ? (
-                        <DeleteTeamMemberButton
-                          organisationIdForReads={organisationIdForReads}
-                          ownerUidForReads={
-                            cleanId(
-                              canonicalCurrentPerson?.isOwner === true
-                                ? user?.uid
-                                : activeMembership?.ownerUid,
-                            )
+                        <input
+                          data-members-invite-email-input="true"
+                          value={
+                            isValidEmail(normalizeEmail(email))
+                              ? ""
+                              : email
                           }
-                          workspaceIdForReads={workspaceIdForReads}
-                          memberDocId={row.id}
-                          memberUid={row.memberUid || row.id}
-                          memberName={row.fullName}
-                          memberEmail={row.email}
-                          memberRole={row.isOwner ? "owner" : row.role}
-                          memberStatus={row.status}
-                          currentRole={workspaceRole}
-                          currentUserUid={user?.uid}
-                          className="mr-1 opacity-0 transition-opacity group-hover:opacity-100"
+                          onChange={(event) => {
+                            setEmail(event.target.value);
+                            setInviteError("");
+                            setCreatedInviteUrl("");
+                          }}
+                          placeholder={
+                            isValidEmail(normalizeEmail(email))
+                              ? ""
+                              : "name@company.com"
+                          }
+                          inputMode="email"
+                          disabled={
+                            !canManageTeam ||
+                            creatingInvite ||
+                            isValidEmail(normalizeEmail(email))
+                          }
+                          className={[
+                            "h-full min-w-0 bg-transparent text-sm font-medium text-black/75 outline-none placeholder:text-black/30 disabled:cursor-default",
+                            isValidEmail(normalizeEmail(email))
+                              ? "w-0 flex-none p-0 opacity-0"
+                              : "flex-1 px-1",
+                          ].join(" ")}
                         />
-                      ) : null}
+                      </div>
+                    </label>
 
-                      <span className="ml-auto flex shrink-0 items-center rounded-md px-2 py-1 text-[13px] font-[425] text-black/60">
-                        {getRoleLabel(row.role)}
+                    <div className="flex flex-col gap-2">
+                      <span className="text-sm font-medium text-black/75">
+                        Role
                       </span>
-                    </div>
-                  );
-                })
-              ) : (
-                <div className="px-4 py-8 text-center text-[13px] font-[425] text-black/35">
-                  No members yet.
-                </div>
-              )}
-            </div>
 
-            {pendingInvites.length > 0 ? (
-              <>
-                <h2 className="mb-3 mt-6 px-1.5 text-[13px] font-[500] leading-[18px] text-[#303030]">
-                  {pendingInvites.length} pending{" "}
-                  {pendingInvites.length === 1 ? "invite" : "invites"}
-                </h2>
+                      <div ref={roleMenuRef} className="relative">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            canManageTeam &&
+                            !creatingInvite &&
+                            setRoleMenuOpen((current) => !current)
+                          }
+                          disabled={!canManageTeam || creatingInvite}
+                          className={[
+                            "flex h-10 w-full items-center justify-between rounded-lg bg-[#f5f5f5] px-4 text-left text-sm font-medium text-black/70 outline-2 outline-transparent transition",
+                            "hover:bg-[#f1f1f1]",
+                            roleMenuOpen
+                              ? "outline-[#7A74FF]/45 ring-2 ring-[#7A74FF]/10"
+                              : "",
+                            "disabled:cursor-default disabled:text-black/30",
+                          ].join(" ")}
+                          aria-haspopup="menu"
+                          aria-expanded={roleMenuOpen}
+                        >
+                          <span className="truncate">
+                            {getRoleDropdownLabel(role)}
+                          </span>
 
-                <div className="flex flex-col overflow-hidden rounded-lg border-[0.5px] border-black/[0.10] bg-[#fefefe]">
-                  {pendingInvites.map((invite, index) => {
-                    const resendBusy =
-                      inviteActionId === `resend:${invite.id}`;
-                    const revokeBusy =
-                      inviteActionId === `revoke:${invite.id}`;
-
-                    return (
-                      <div
-                        key={`pending-${invite.sourcePath || invite.id}`}
-                        className={[
-                          "relative flex min-h-[52px] items-center px-4 py-3 antialiased",
-                          index > 0
-                            ? "before:absolute before:inset-x-4 before:top-0 before:h-px before:scale-y-50 before:bg-black/[0.10] before:content-['']"
-                            : "",
-                        ].join(" ")}
-                      >
-                        <span className="relative flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#c8c8c8]">
-                          <UserRound
-                            size={18}
-                            strokeWidth={1.9}
-                            className="text-white"
+                          <ChevronDown
+                            size={14}
+                            strokeWidth={1.8}
+                            className={[
+                              "shrink-0 text-black/40 transition-transform duration-150",
+                              roleMenuOpen ? "rotate-180" : "",
+                            ].join(" ")}
                           />
-                        </span>
+                        </button>
 
-                        <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 px-2.5">
-                          <div className="truncate text-[13px] font-[500] leading-[18px] text-[#303030]">
-                            {invite.email || invite.fullName}
+                        {roleMenuOpen ? (
+                          <div
+                            role="menu"
+                            className="absolute left-0 right-0 top-[44px] z-[100] overflow-hidden rounded-xl border border-black/[0.07] bg-white p-1 shadow-[0_10px_30px_rgba(0,0,0,0.10),0_2px_8px_rgba(0,0,0,0.05)]"
+                          >
+                            {ROLE_OPTIONS.map((option) => {
+                              const selected =
+                                role === option.value;
+
+                              return (
+                                <button
+                                  key={option.value}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() =>
+                                    handleRoleChange(option.value)
+                                  }
+                                  className={[
+                                    "flex w-full items-start justify-between rounded-lg px-3 py-2.5 text-left transition",
+                                    selected
+                                      ? "bg-black/[0.045]"
+                                      : "hover:bg-black/[0.03]",
+                                  ].join(" ")}
+                                >
+                                  <span className="min-w-0 pr-3">
+                                    <span className="block text-[13px] font-medium leading-[17px] text-black/80">
+                                      {option.label}
+                                    </span>
+
+                                    <span className="mt-0.5 block text-[12px] leading-[16px] text-black/45">
+                                      {option.description}
+                                    </span>
+                                  </span>
+
+                                  {selected ? (
+                                    <Check
+                                      size={14}
+                                      strokeWidth={1.8}
+                                      className="mt-0.5 shrink-0 text-black/45"
+                                    />
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {inviteError ? (
+                      <p className="text-xs font-medium text-[#b42318]">
+                        {inviteError}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex min-h-12 items-center justify-between gap-4 border-t border-black/[0.06] px-4 py-2">
+                    <p className="text-xs text-black/40">
+                      An invitation will be sent by email.
+                    </p>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        !canManageTeam ||
+                        creatingInvite ||
+                        !isValidEmail(normalizeEmail(email))
+                      }
+                      className="inline-flex h-8 shrink-0 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                    >
+                      {creatingInvite ? "Inviting…" : "Invite"}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section className="w-full overflow-visible rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Members
+                  </h2>
+
+                  <p className="text-sm text-black/45">
+                    {lightfieldActiveMemberCount}{" "}
+                    {lightfieldActiveMemberCount === 1
+                      ? "member has"
+                      : "members have"}{" "}
+                    access to this workspace.
+                  </p>
+                </div>
+
+                <div className="border-t border-black/[0.06]">
+                  {lightfieldRows.length > 0 ? (
+                    lightfieldRows.map((row, index) => {
+                      const label =
+                        row.fullName || row.email || "Member";
+
+                      const parts = label
+                        .trim()
+                        .split(/\s+/)
+                        .filter(Boolean);
+
+                      const initials =
+                        parts.length >= 2
+                          ? `${parts[0]?.[0] || ""}${
+                              parts[1]?.[0] || ""
+                            }`.toUpperCase()
+                          : (
+                              parts[0]?.slice(0, 2) || "M"
+                            ).toUpperCase();
+
+                      const isOwner = Boolean(row.isOwner);
+
+                      const boringAvatarSeed =
+                        row.boringAvatar?.seed ||
+                        row.boringAvatar?.name ||
+                        label;
+
+                      const boringAvatarColors =
+                        row.boringAvatar?.colors &&
+                        row.boringAvatar.colors.length > 0
+                          ? row.boringAvatar.colors
+                          : [
+                              "#c4ddd6",
+                              "#a970ff",
+                              "#ecc9a7",
+                              "#d8bee4",
+                              "#ececdd",
+                            ];
+
+                      return (
+                        <div
+                          key={`${row.status}-${row.id}`}
+                          className={[
+                            "group flex min-h-[58px] items-center gap-3 px-4 py-3",
+                            index !== lightfieldRows.length - 1
+                              ? "border-b border-black/[0.06]"
+                              : "",
+                          ].join(" ")}
+                        >
+                          <span className="flex h-8 w-8 shrink-0 select-none items-center justify-center overflow-hidden rounded-full bg-[#c8c8c8] text-[13px] font-medium leading-none text-white">
+                            {row.boringAvatar ? (
+                              <Avatar
+                                size={32}
+                                name={boringAvatarSeed}
+                                variant="sunset"
+                                colors={boringAvatarColors}
+                              />
+                            ) : row.profileImageUrl ? (
+                              <img
+                                src={row.profileImageUrl}
+                                alt=""
+                                className="h-8 w-8 rounded-full object-cover"
+                                draggable={false}
+                              />
+                            ) : (
+                              initials
+                            )}
+                          </span>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate text-[13px] font-medium text-black/80">
+                                {label}
+                              </span>
+
+                              {isOwner ? (
+                                <span className="shrink-0 rounded bg-black/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-black/40">
+                                  Owner
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div className="mt-0.5 truncate text-[12px] text-black/40">
+                              {row.email ||
+                                (row.status === "pending"
+                                  ? "Pending invite"
+                                  : "")}
+                            </div>
                           </div>
 
-                          <span className="truncate text-[12px] font-[425] leading-[16px] text-black/42">
-                            Invited as {getRoleLabel(invite.role)}
+                          {row.status === "pending" ? (
+                            <span className="shrink-0 text-xs text-black/35">
+                              Pending
+                            </span>
+                          ) : null}
+
+                          <span className="shrink-0 rounded-full bg-black/[0.035] px-2.5 py-1 text-[11px] font-medium text-black/50">
+                            {getRoleLabel(row.role)}
                           </span>
-                        </div>
 
-                        <div className="ml-auto flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={Boolean(inviteActionId)}
-                            onClick={() =>
-                              void handleResendInvite(invite)
-                            }
-                            className="inline-flex h-7 items-center justify-center rounded-md px-2 text-[12px] font-[500] text-[#303030] transition hover:bg-black/[0.035] disabled:cursor-default disabled:opacity-40"
-                          >
-                            {resendBusy ? "Sending…" : "Resend"}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={Boolean(inviteActionId)}
-                            onClick={() =>
-                              void handleRevokeInvite(invite)
-                            }
-                            className="inline-flex h-7 items-center justify-center rounded-md px-2 text-[12px] font-[500] text-[#303030] transition hover:bg-black/[0.035] disabled:cursor-default disabled:opacity-40"
-                          >
-                            {revokeBusy ? "Revoking…" : "Revoke"}
-                          </button>
+                          {!isOwner && canManageTeam ? (
+                            <DeleteTeamMemberButton
+                              organisationIdForReads={
+                                organisationIdForReads
+                              }
+                              ownerUidForReads={cleanId(
+                                canonicalCurrentPerson?.isOwner === true
+                                  ? user?.uid
+                                  : activeMembership?.ownerUid,
+                              )}
+                              workspaceIdForReads={workspaceIdForReads}
+                              memberDocId={row.id}
+                              memberUid={row.memberUid || row.id}
+                              memberName={row.fullName}
+                              memberEmail={row.email}
+                              memberRole={
+                                row.isOwner ? "owner" : row.role
+                              }
+                              memberStatus={row.status}
+                              currentRole={workspaceRole}
+                              currentUserUid={user?.uid}
+                              className="opacity-50 transition-opacity hover:opacity-100"
+                            />
+                          ) : null}
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })
+                  ) : (
+                    <div className="px-4 py-8 text-center text-sm text-black/35">
+                      No members yet.
+                    </div>
+                  )}
                 </div>
-              </>
-            ) : null}
-          </>
-        )}
+              </section>
+
+              {pendingInvites.length > 0 ? (
+                <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                  <div className="flex flex-col gap-1.5 px-4 py-4">
+                    <h2 className="text-[15px] font-medium leading-none text-black/85">
+                      Pending invites
+                    </h2>
+
+                    <p className="text-sm text-black/45">
+                      {pendingInvites.length}{" "}
+                      {pendingInvites.length === 1
+                        ? "invitation is"
+                        : "invitations are"}{" "}
+                      waiting to be accepted.
+                    </p>
+                  </div>
+
+                  <div className="border-t border-black/[0.06]">
+                    {pendingInvites.map((invite, index) => {
+                      const resendBusy =
+                        inviteActionId === `resend:${invite.id}`;
+
+                      const revokeBusy =
+                        inviteActionId === `revoke:${invite.id}`;
+
+                      return (
+                        <div
+                          key={`pending-${
+                            invite.sourcePath || invite.id
+                          }`}
+                          className={[
+                            "flex min-h-[58px] items-center gap-3 px-4 py-3",
+                            index !== pendingInvites.length - 1
+                              ? "border-b border-black/[0.06]"
+                              : "",
+                          ].join(" ")}
+                        >
+                          <span className="relative flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-black/[0.08]">
+                            <UserRound
+                              size={17}
+                              strokeWidth={1.8}
+                              className="text-black/35"
+                            />
+                          </span>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13px] font-medium text-black/80">
+                              {invite.email || invite.fullName}
+                            </div>
+
+                            <div className="mt-0.5 truncate text-[12px] text-black/40">
+                              Invited as {getRoleLabel(invite.role)}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={Boolean(inviteActionId)}
+                              onClick={() =>
+                                void handleResendInvite(invite)
+                              }
+                              className="inline-flex h-8 items-center justify-center rounded-full bg-black/[0.04] px-3 text-xs font-medium text-black/55 transition hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40"
+                            >
+                              {resendBusy ? "Sending…" : "Resend"}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={Boolean(inviteActionId)}
+                              onClick={() =>
+                                void handleRevokeInvite(invite)
+                              }
+                              className="inline-flex h-8 items-center justify-center rounded-full bg-black/[0.04] px-3 text-xs font-medium text-black/55 transition hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40"
+                            >
+                              {revokeBusy ? "Revoking…" : "Revoke"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          )}
+        </div>
       </div>
 
       {inviteToast ? (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-7 right-7 z-[99999] flex h-[40px] min-w-[340px] items-center gap-2 rounded-[8px] border border-black/[0.08] bg-white px-3.5 text-[12px] font-[500] text-[#303030] shadow-[0_8px_28px_rgba(0,0,0,0.10)]"
+          className="fixed bottom-7 right-7 z-[99999] flex min-h-10 items-center gap-2 rounded-xl border border-black/[0.06] bg-white px-3.5 text-xs font-medium text-black/65 shadow-[0_10px_30px_rgba(0,0,0,0.10),0_2px_8px_rgba(0,0,0,0.05)]"
         >
-          <span className="grid h-[16px] w-[16px] shrink-0 place-items-center rounded-full border border-black/35 text-[10px] font-[600] leading-none text-black/55">
+          <span className="grid h-4 w-4 shrink-0 place-items-center rounded-full bg-black/[0.05] text-[10px] font-semibold text-black/45">
             i
           </span>
+
           <span>{inviteToast}</span>
         </div>
       ) : null}

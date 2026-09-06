@@ -396,7 +396,7 @@ function PlatformShell({
         {children}
       </main>
 
-      <CustomerSupportWidget />
+    
     </div>
   );
 }

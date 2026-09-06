@@ -6,6 +6,10 @@ const {
 } = require("firebase-admin/app");
 
 const {
+  getAuth,
+} = require("firebase-admin/auth");
+
+const {
   FieldValue,
   getFirestore,
 } = require("firebase-admin/firestore");
@@ -1114,6 +1118,199 @@ const analyzeOpportunityAlert = onCall(
 
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+async function requireFirebaseUserFromHttpRequest(
+  request,
+) {
+  const authorization =
+    readString(
+      request.headers?.authorization,
+    );
+
+  const match =
+    authorization.match(
+      /^Bearer\s+(.+)$/i,
+    );
+
+  if (!match) {
+    throw new Error(
+      "Authentication is required.",
+    );
+  }
+
+  try {
+    return await getAuth().verifyIdToken(
+      match[1],
+    );
+  } catch {
+    throw new Error(
+      "Authentication is invalid or expired.",
+    );
+  }
+}
+
+function normalizeFirestoreDocumentId(
+  value,
+  fieldName,
+) {
+  const id = getRequiredString(
+    value,
+    fieldName,
+    500,
+  );
+
+  if (
+    id === "." ||
+    id === ".." ||
+    id.includes("/")
+  ) {
+    throw new Error(
+      `${fieldName} is invalid.`,
+    );
+  }
+
+  return id;
+}
+
+async function assertUserCanAccessWorkspace({
+  uid,
+  organisationId,
+  workspaceId,
+}) {
+  const workspaceRef = db
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  const workspaceSnapshot =
+    await workspaceRef.get();
+
+  if (!workspaceSnapshot.exists) {
+    throw new Error(
+      "The workspace could not be found.",
+    );
+  }
+
+  const workspace =
+    workspaceSnapshot.data() || {};
+
+  const ownerUid =
+    readString(
+      workspace.ownerUid,
+    );
+
+  if (ownerUid === uid) {
+    return workspaceRef;
+  }
+
+  const personSnapshot =
+    await workspaceRef
+      .collection("People")
+      .doc(uid)
+      .get();
+
+  if (!personSnapshot.exists) {
+    throw new Error(
+      "You do not have access to this workspace.",
+    );
+  }
+
+  const person =
+    personSnapshot.data() || {};
+
+  const membershipStatus =
+    readString(
+      person.status,
+    ).toLowerCase();
+
+  if (
+    membershipStatus === "removed" ||
+    membershipStatus === "disabled"
+  ) {
+    throw new Error(
+      "You do not have access to this workspace.",
+    );
+  }
+
+  return workspaceRef;
+}
+
+async function saveOfferingAnalysisToWorkspace({
+  workspaceRef,
+  uid,
+  analysis,
+  websiteUrl,
+  sourcePages,
+}) {
+  const businessProfile = {
+    offering:
+      readString(analysis.name) ||
+      readString(
+        analysis.description,
+      ),
+    description:
+      readString(
+        analysis.description,
+      ),
+    targetCustomers:
+      readStringArray(
+        analysis.targetCustomers,
+      ),
+    customerProblems:
+      readStringArray(
+        analysis.problemsSolved,
+      ),
+
+    buyingSignals:
+      readStringArray(
+        analysis.buyingSignals,
+      ),
+    targetDetails:
+      readStringArray(
+        analysis.targetDetails,
+      ),
+
+    websiteUrl:
+      websiteUrl.toString(),
+    offeringType:
+      readString(analysis.type),
+    industry:
+      readString(analysis.industry),
+    sourcePages:
+      readStringArray(sourcePages),
+    researchConfidence:
+      Number.isFinite(
+        Number(analysis.confidence),
+      )
+        ? Number(analysis.confidence)
+        : null,
+    researchProvider:
+      "openai-agents",
+    researchModel:
+      OFFERING_AGENT_MODEL,
+    researchedAt:
+      FieldValue.serverTimestamp(),
+    updatedAt:
+      FieldValue.serverTimestamp(),
+    updatedBy:
+      uid,
+  };
+
+  await workspaceRef.set(
+    {
+      businessProfile,
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
+  return businessProfile;
+}
+
 // Bantico Offering Research Agent
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
@@ -1763,6 +1960,22 @@ async function analyzeOfferingWithAgent({
             .max(180),
         )
         .max(8),
+      buyingSignals: z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(180),
+        )
+        .max(15),
+      targetDetails: z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(120),
+        )
+        .max(15),
       sourcePages: z
         .array(
           z
@@ -1804,6 +2017,8 @@ async function analyzeOfferingWithAgent({
         "description should be concise and useful in a CRM: normally 1 to 3 sentences.",
         "targetCustomers should contain concise customer categories, not fabricated company names.",
         "problemsSolved should describe customer problems/outcomes supported by the website.",
+        "buyingSignals should contain concise phrases or situations that indicate a person may actively need this offering. Write them in natural language similar to what the target customer might post or ask online, for example 'struggling to find customers', 'looking for an alternative', or 'how do I solve X'. Keep every signal specific to this business and supported by the offering context.",
+        "targetDetails should contain concise targeting keywords/tags that describe the market, customer type, business model, role, use case, industry, or other useful audience context supported by the website. Examples of the format are 'B2B', 'SaaS', 'Founders', 'Agencies', or 'Customer acquisition'. Do not add unsupported geography or demographics.",
         "sourcePages should contain first-party URLs that materially informed the result.",
         "confidence is 0-100 and should be lower when the site is sparse, ambiguous, blocked, or mostly generic.",
         "Return only the structured output required by the schema.",
@@ -1959,6 +2174,46 @@ const analyzeOfferingWebsite =
         return;
       }
 
+      let decodedToken;
+      let organisationId;
+      let workspaceId;
+      let workspaceRef;
+
+      try {
+        decodedToken =
+          await requireFirebaseUserFromHttpRequest(
+            request,
+          );
+
+        organisationId =
+          normalizeFirestoreDocumentId(
+            body.organisationId,
+            "organisationId",
+          );
+
+        workspaceId =
+          normalizeFirestoreDocumentId(
+            body.workspaceId,
+            "workspaceId",
+          );
+
+        workspaceRef =
+          await assertUserCanAccessWorkspace({
+            uid: decodedToken.uid,
+            organisationId,
+            workspaceId,
+          });
+      } catch (error) {
+        response
+          .status(401)
+          .json({
+            error:
+              getErrorMessage(error),
+          });
+
+        return;
+      }
+
       let websiteUrl;
 
       try {
@@ -2034,6 +2289,16 @@ const analyzeOfferingWebsite =
             ),
           ).slice(0, 10);
 
+        await saveOfferingAnalysisToWorkspace({
+          workspaceRef,
+          uid:
+            decodedToken.uid,
+          analysis,
+          websiteUrl:
+            resolvedWebsiteUrl,
+          sourcePages,
+        });
+
         logger.info(
           "Offering website analysis completed",
           {
@@ -2049,6 +2314,10 @@ const analyzeOfferingWebsite =
               analysis.confidence,
             sourcePageCount:
               sourcePages.length,
+            organisationId,
+            workspaceId,
+            savedBusinessProfile:
+              true,
           },
         );
 
@@ -2069,6 +2338,10 @@ const analyzeOfferingWebsite =
               analysis.targetCustomers,
             problemsSolved:
               analysis.problemsSolved,
+            buyingSignals:
+              analysis.buyingSignals,
+            targetDetails:
+              analysis.targetDetails,
             sourcePages,
             confidence:
               analysis.confidence,
@@ -2079,6 +2352,11 @@ const analyzeOfferingWebsite =
               "openai-agents",
             model:
               OFFERING_AGENT_MODEL,
+
+            saved:
+              true,
+            organisationId,
+            workspaceId,
           });
       } catch (error) {
         logger.error(

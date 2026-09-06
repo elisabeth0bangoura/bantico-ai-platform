@@ -491,7 +491,7 @@ function buildDiscoverUrl(
         uid,
     });
 
-  return `/discover?${params.toString()}`;
+  return `/dashboard?${params.toString()}`;
 }
 
 export default function SignUpPage() {

@@ -308,7 +308,7 @@ function sourceColor(label: string) {
     LinkedIn: "#0a66c2",
     G2: "#ff492c",
     ProductHunt: "#da552f",
-    Bantico: "#8B7CF6",
+    Bantico: "#BBE62C",
   };
 
   return colors[label] ?? "#a1a1aa";
@@ -842,7 +842,7 @@ export default function Charts({
         apiEventsByBucket={apiEventsByBucket}
         periodLabel={timeline}
         legendItems={[
-          { label: "People", color: "#8B7CF6" },
+          { label: "People", color: "#BBE62C" },
           { label: "Views", color: "#D7D9DF" },
         ]}
         yMin={0}

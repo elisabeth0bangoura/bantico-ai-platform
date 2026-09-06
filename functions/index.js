@@ -2,53 +2,22 @@
 
 // index.js
 
-const { requestEmailCode } = require("./Onboarding/requestEmailCode");
-const { getAuthToken } = require("./Onboarding/getAuthToken");
-const { requestLogInEmailCode } = require("./Login/requestLogInEmailCode");
-const { getLoginAuthToken } = require("./Login/getLoginAuthToken");
-
-const { connectStripe } = require("./Integrations/stripe/connectStripe");
+// Authentication / onboarding
 const {
-  syncStripeHttp,
-  syncStripeScheduled,
-} = require("./Integrations/stripe/syncStripe");
-const {
-  createStripeSubscription,
-} = require("./Integrations/stripe/stripeCreateSubscription");
-
-const { connectDodo } = require("./Integrations/dodo/connectDodo");
-const {
-  syncDodoHttp,
-  syncDodoScheduled,
-} = require("./Integrations/dodo/syncDodo");
-
-const { connectPolar } = require("./Integrations/polar/connectPolar");
-const {
-  syncPolarHttp,
-  syncPolarScheduled,
-} = require("./Integrations/polar/syncPolar");
-
-const { connectSlackV2 } = require("./Integrations/slack/connectSlack");
-
+  requestEmailCode,
+} = require("./Onboarding/requestEmailCode");
 
 const {
-  checkActivationEmails,
-  getNotActivatedMixpanelProfiles,
-} = require("./Emails/activationCheckInEmail");
+  getAuthToken,
+} = require("./Onboarding/getAuthToken");
 
 const {
- sendWelcomeEmail,
-} = require("./Emails/welcomeEmail");
-
-
+  requestLogInEmailCode,
+} = require("./Login/requestLogInEmailCode");
 
 const {
-  checkAtRiskEmails,
-  getAtRiskMixpanelProfiles,
-} = require("./Emails/atRiskEmail");
-
-
-
+  getLoginAuthToken,
+} = require("./Login/getLoginAuthToken");
 
 const {
   sendTeamInviteEmail,
@@ -58,81 +27,12 @@ const {
   acceptTeamInvite,
 } = require("./Onboarding/acceptTeamInvite");
 
-// Gmail OAuth onboarding
-const {
-  startGmailOAuth,
-  gmailOAuthCallback,
-  getGmailConnection,
-  disconnectGmail,
-} = require("./Onboarding/gmailOAuth");
-
-const {
-  connectSlack,
-  sendSlackLeadActivityNotification,
-  onTargetVisited,
-} = require("./Integrations/slack/sendSlackLeadActivityNotification");
-
-// Gmail
-const {
-  connectGmail,
-  syncGmailInbox,
-} = require("./Integrations/gmail/connectGmail");
-
-const {
-  composeFollowUpEmail,
-} = require("./Integrations/gmail/ai/composeFollowUpEmail");
-
-const { sendGmail } = require("./Integrations/gmail/ai/Sendgmail");
-
-const {
-  generateOverviewVisibility,
-} = require("./Overview/generateOverviewVisibility");
-
-const {
-  syncRedditChatsFromZernio,
-} = require("./Reddit/inbox/chats");
-
-const {
-  syncRedditCommentsFromZernio,
-} = require("./Reddit/inbox/comments");
-
-const {
-  searchRedditPostsFromZernio,
-  enrichRedditProfiles,
-} = require("./Reddit/search/searchRedditPosts");
-
-const {
-  refreshTrackedRedditSearchesHourly,
-} = require("./Reddit/find-opportunity/trackedSearchesHourly");
-
-const {
-  analyzeRedditRelationship,
-} = require("./Reddit/Relationship/analyzeRedditRelationship");
-
-const {
-  analyzeOpportunityAlert,
-} = require("./Reddit/Relationship/analyzeOpportunityAlert");
 
 // Website / Offering AI Agent
 const {
   analyzeOfferingWebsite,
 } = require("./Reddit/Relationship/website_Offering");
 
-const {
-  generateRedditOpportunityReply,
-} = require("./Reddit/Relationship/generateRedditOpportunityReply");
-
-const {
-  postRedditOpportunityComment,
-} = require("./Reddit/Relationship/postRedditOpportunityComment");
-
-const {
-  sendRedditOpportunityDm,
-} = require("./Reddit/Relationship/sendRedditOpportunityDm");
-
-const {
-  generateRedditOpportunityDmDraft,
-} = require("./Reddit/Relationship/generateRedditOpportunityDmDraft");
 
 // Reddit / Zernio OAuth connection
 const {
@@ -141,6 +41,22 @@ const {
   disconnectMyZernioReddit,
 } = require("./Onboarding/zernioRedditConnect");
 
+
+// Reddit / Zernio inbox sync + campaign outreach
+const {
+  syncRedditChatsFromZernio,
+  runRedditCampaignOutreach,
+  runRedditCampaignOutreachNow,
+} = require("./Reddit/redditOutreach/runCampaignOutreach");
+
+
+// Reddit comments
+const {
+  syncRedditCommentsFromZernio,
+} = require("./Reddit/inbox/comments");
+
+
+// Reddit notifications
 const {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
@@ -148,21 +64,26 @@ const {
   refreshMyZernioRedditNotifications,
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
-// Keep the analyzer grouped so Firebase exposes:
-// redditProfileFunctions-analyzeAllRedditPeopleProfiles
-const redditProfileFunctions = require(
-  "./Reddit/Relationship/redditprofileanalysis",
-);
+
+// Bantico lead discovery
+const {
+  findLeadsAutomatically,
+} = require("./Reddit/search/searchRedditPosts");
+
+
+// Stripe
+const {
+  connectStripe,
+} = require("./Integrations/stripe/connectStripe");
 
 const {
-  monitorRelationshipWatchlistsHourly,
-  refreshRelationshipWatchlistUser,
-} = require("./Reddit/watchlists/watchListMonitor");
+  syncStripeHttp,
+  syncStripeScheduled,
+} = require("./Integrations/stripe/syncStripe");
 
 const {
-  TaskAutoSettings,
-  runTaskAutoSettings,
-} = require("./Settings/TaskAutoSettings");
+  createStripeSubscription,
+} = require("./Integrations/stripe/stripeCreateSubscription");
 
 const {
   createStripePortalSession,
@@ -181,13 +102,82 @@ const {
 } = require("./Billing/createStripeSandboxPortalSession");
 
 
+// Dodo
+const {
+  connectDodo,
+} = require("./Integrations/dodo/connectDodo");
+
+const {
+  syncDodoHttp,
+  syncDodoScheduled,
+} = require("./Integrations/dodo/syncDodo");
+
+
+// Polar
+const {
+  connectPolar,
+} = require("./Integrations/polar/connectPolar");
+
+const {
+  syncPolarHttp,
+  syncPolarScheduled,
+} = require("./Integrations/polar/syncPolar");
+
+
+// Gmail OAuth onboarding
+const {
+  startGmailOAuth,
+  gmailOAuthCallback,
+  getGmailConnection,
+  disconnectGmail,
+} = require("./Onboarding/gmailOAuth");
+
+
+// Gmail
+const {
+  connectGmail,
+  syncGmailInbox,
+} = require("./Integrations/gmail/connectGmail");
+
+const {
+  composeFollowUpEmail,
+} = require("./Integrations/gmail/ai/composeFollowUpEmail");
+
+const {
+  sendGmail,
+} = require("./Integrations/gmail/ai/Sendgmail");
+
+
+// Slack
+const {
+  connectSlackV2,
+} = require("./Integrations/slack/connectSlack");
+
+const {
+  connectSlack,
+  sendSlackLeadActivityNotification,
+  onTargetVisited,
+} = require("./Integrations/slack/sendSlackLeadActivityNotification");
+
+
+// Lifecycle emails
+const {
+  checkActivationEmails,
+  getNotActivatedMixpanelProfiles,
+} = require("./Emails/activationCheckInEmail");
+
+const {
+  sendWelcomeEmail,
+} = require("./Emails/welcomeEmail");
+
+const {
+  checkAtRiskEmails,
+  getAtRiskMixpanelProfiles,
+} = require("./Emails/atRiskEmail");
 
 const {
   checkNeedsAttentionEmails,
-  
 } = require("./Emails/needsAttentionEmail");
-
-
 
 const {
   checkInactiveEmails,
@@ -195,76 +185,36 @@ const {
 } = require("./Emails/inactiveEmail");
 
 
+// Overview
 const {
-  sendActivityNotificationEmail,
-  sendNewOpportunityEmail,
-  sendWatchlistActivityEmail,
-  sendTaskReminderEmails,
-} = require("./Emails/platformNotification_email");
+  generateOverviewVisibility,
+} = require("./Overview/generateOverviewVisibility");
 
 
-
-
-
+// Exports
 module.exports = {
+  // Bantico
+  analyzeOfferingWebsite,
+  findLeadsAutomatically,
 
-  sendActivityNotificationEmail,
-  sendNewOpportunityEmail,
-  sendWatchlistActivityEmail,
-  sendTaskReminderEmails,
-
-    checkInactiveEmails,
-  getInactiveMixpanelProfiles,
-  
-    checkNeedsAttentionEmails,
-
-  checkAtRiskEmails,
-  getAtRiskMixpanelProfiles,
-
-    sendWelcomeEmail,
-
-  createStripeSandboxPortalSession,
-  stripeSandboxBillingWebhook,
-  stripeBillingWebhook,
-  createStripePortalSession,
-
-  TaskAutoSettings,
-  runTaskAutoSettings,
-
-  // Reddit Watchlists
-  monitorRelationshipWatchlistsHourly,
-  refreshRelationshipWatchlistUser,
-
-  // Reddit profile analyzer group
-  redditProfileFunctions,
-
-  // Reddit / Zernio OAuth connection
+  // Reddit connection
   startZernioRedditConnect,
   getMyZernioRedditConnection,
   disconnectMyZernioReddit,
 
-  // Reddit
+  // Reddit inbox / comments
+  syncRedditChatsFromZernio,
+  syncRedditCommentsFromZernio,
+
+  // Reddit campaign outreach
+  runRedditCampaignOutreach,
+  runRedditCampaignOutreachNow,
+
+  // Reddit notifications
   refreshMyZernioRedditNotifications,
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshZernioRedditNotificationFallback,
-  generateRedditOpportunityDmDraft,
-  sendRedditOpportunityDm,
-  postRedditOpportunityComment,
-  generateRedditOpportunityReply,
-  analyzeOpportunityAlert,
-  analyzeRedditRelationship,
-  refreshTrackedRedditSearchesHourly,
-  enrichRedditProfiles,
-  searchRedditPostsFromZernio,
-  syncRedditCommentsFromZernio,
-  syncRedditChatsFromZernio,
-
-  // Website / Offering AI Agent
-  analyzeOfferingWebsite,
-
-  // Overview
-  generateOverviewVisibility,
 
   // Authentication
   requestEmailCode,
@@ -273,23 +223,31 @@ module.exports = {
   getLoginAuthToken,
 
   // Onboarding
-
-  checkActivationEmails,
-    getNotActivatedMixpanelProfiles,
   sendTeamInviteEmail,
   acceptTeamInvite,
 
-  // Gmail OAuth onboarding
-  startGmailOAuth,
-  gmailOAuthCallback,
-  getGmailConnection,
-  disconnectGmail,
+  // Lifecycle emails
+  checkActivationEmails,
+  getNotActivatedMixpanelProfiles,
+  sendWelcomeEmail,
+  checkAtRiskEmails,
+  getAtRiskMixpanelProfiles,
+  checkNeedsAttentionEmails,
+  checkInactiveEmails,
+  getInactiveMixpanelProfiles,
+
+  // Overview
+  generateOverviewVisibility,
 
   // Stripe
   connectStripe,
   syncStripeHttp,
   syncStripeScheduled,
   createStripeSubscription,
+  createStripePortalSession,
+  stripeBillingWebhook,
+  stripeSandboxBillingWebhook,
+  createStripeSandboxPortalSession,
 
   // Dodo
   connectDodo,
@@ -300,6 +258,12 @@ module.exports = {
   connectPolar,
   syncPolarHttp,
   syncPolarScheduled,
+
+  // Gmail OAuth onboarding
+  startGmailOAuth,
+  gmailOAuthCallback,
+  getGmailConnection,
+  disconnectGmail,
 
   // Gmail
   connectGmail,

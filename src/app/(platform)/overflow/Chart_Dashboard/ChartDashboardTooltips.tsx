@@ -7,18 +7,14 @@ import { motion } from "framer-motion";
 import { CircleFlag } from "react-circle-flags";
 import {
   Activity,
-  BadgeDollarSign,
   Bot,
   Code2,
-  CreditCard,
-  Eye,
   Flame,
   History,
   Megaphone,
   MousePointerClick,
   Route,
   Target,
-  UserCheck,
   UsersRound,
 } from "lucide-react";
 
@@ -110,6 +106,22 @@ export type TooltipVisitor = {
   currentPage?: string;
   lastPage?: string;
   path?: string;
+
+  // Reddit outreach campaign fields
+  redditUsername?: string;
+  subreddit?: string;
+  community?: string;
+  campaignId?: string;
+  campaignName?: string;
+  dmSent?: boolean;
+  messageSent?: boolean;
+  contacted?: boolean;
+  replied?: boolean;
+  positiveReply?: boolean;
+  interested?: boolean;
+  replyStatus?: string;
+  outreachStatus?: string;
+  intentLabel?: string;
 };
 
 export type TooltipPayment = {
@@ -137,6 +149,16 @@ export type TooltipPayment = {
   target_id?: string;
   leadName?: string;
   leadEmail?: string;
+
+  // Reddit outreach reply fields
+  redditUsername?: string;
+  subreddit?: string;
+  community?: string;
+  campaignName?: string;
+  replyStatus?: string;
+  responseType?: string;
+  positiveReply?: boolean;
+  interested?: boolean;
 };
 
 export type TooltipApiEvent = {
@@ -201,6 +223,14 @@ export type TooltipApiEvent = {
   value?: number;
   currency?: string;
   status?: string;
+
+  // Reddit outreach event fields
+  redditUsername?: string;
+  subreddit?: string;
+  community?: string;
+  campaignName?: string;
+  outreachStatus?: string;
+  replyStatus?: string;
 };
 
 const TOOLTIP_SPRING = { type: "spring", duration: 0.2, bounce: 0.2 } as const;
@@ -257,6 +287,8 @@ type SourceLike = {
   source?: string;
   sourcePlatform?: string;
   referrer?: string;
+  subreddit?: string;
+  community?: string;
 };
 
 type ConvertedLeadLine = {
@@ -481,7 +513,8 @@ function useTooltipRightPanelBridge(scope: ResolvedTooltipScope) {
 }
 
 function sourceColor(label: string) {
-  return SOURCE_COLORS[label] ?? "#a1a1aa";
+  if (label.startsWith("r/")) return SOURCE_COLORS.Reddit;
+  return SOURCE_COLORS[label] ?? SOURCE_COLORS.Reddit;
 }
 
 export function displaySourceLabel(label: string) {
@@ -507,15 +540,24 @@ function hostnameFromMaybeUrl(value: string) {
 }
 
 export function normalizeSource(input: SourceLike) {
+  const subreddit =
+    input.subreddit?.trim() ||
+    input.community?.trim() ||
+    "";
+
+  if (subreddit) {
+    return subreddit.startsWith("r/") ? subreddit : `r/${subreddit}`;
+  }
+
   const raw =
     input.utmSource?.trim() ||
     input.utm_source?.trim() ||
     input.sourcePlatform?.trim() ||
     input.source?.trim() ||
     input.referrer?.trim() ||
-    "Direct";
+    "Reddit";
 
-  if (!raw) return "Direct";
+  if (!raw) return "Reddit";
 
   const lower = raw.toLowerCase();
   const host = hostnameFromMaybeUrl(raw);
@@ -527,7 +569,7 @@ export function normalizeSource(input: SourceLike) {
     lower === "null" ||
     lower === "unknown"
   ) {
-    return "Direct";
+    return "Reddit";
   }
 
   if (
@@ -601,6 +643,8 @@ export function normalizeSource(input: SourceLike) {
 }
 
 function sourceInitial(label: string) {
+  if (label.startsWith("r/")) return "r/";
+
   switch (label) {
     case "Google":
       return "G";
@@ -640,6 +684,8 @@ function sourceInitial(label: string) {
 }
 
 function resolveSourceDomain(label: string) {
+  if (label.startsWith("r/")) return "reddit.com";
+
   const mapped = SOURCE_DOMAINS[label];
   if (mapped !== undefined) return mapped;
 
@@ -697,16 +743,14 @@ function getTopSourceBadgeItems(visitors: TooltipVisitor[], max = 3) {
 export function getTopPaymentSourceLabel(payments: TooltipPayment[]) {
   if (!payments.length) return null;
 
-  const revenueBySource = new Map<string, number>();
+  const repliesBySubreddit = new Map<string, number>();
 
-  for (const payment of payments) {
-    const label = normalizeSource(payment);
-    const amount = toMoneyNumber(payment.amount);
-
-    revenueBySource.set(label, (revenueBySource.get(label) ?? 0) + amount);
+  for (const reply of payments) {
+    const label = normalizeSource(reply);
+    repliesBySubreddit.set(label, (repliesBySubreddit.get(label) ?? 0) + 1);
   }
 
-  const top = Array.from(revenueBySource.entries()).sort((a, b) => b[1] - a[1])[0];
+  const top = Array.from(repliesBySubreddit.entries()).sort((a, b) => b[1] - a[1])[0];
   return top?.[0] ?? null;
 }
 
@@ -783,6 +827,12 @@ function visitorSearchText(visitor: TooltipVisitor) {
     visitor.currentPage,
     visitor.lastPage,
     visitor.path,
+    visitor.subreddit,
+    visitor.community,
+    visitor.campaignName,
+    visitor.replyStatus,
+    visitor.outreachStatus,
+    visitor.intentLabel,
     ...(Array.isArray(visitor.pages) ? visitor.pages : []),
   ]
     .filter(Boolean)
@@ -792,23 +842,32 @@ function visitorSearchText(visitor: TooltipVisitor) {
 
 function hasIntentKeyword(text: string) {
   return [
-    "pricing",
-    "checkout",
-    "signup",
-    "sign up",
-    "demo",
-    "book",
-    "calendar",
-    "contact",
-    "payment",
-    "subscribe",
-    "docs",
-    "documentation",
+    "need customers",
+    "looking for customers",
+    "find customers",
+    "get customers",
+    "customer acquisition",
+    "lead generation",
+    "outreach",
+    "sales",
+    "gtm",
+    "go to market",
+    "growth",
+    "marketing",
+    "recommend",
+    "tool",
+    "agency",
+    "founder",
+    "saas",
   ].some((word) => text.includes(word));
 }
 
 function visitorClicked(visitor: TooltipVisitor) {
   return (
+    visitor.dmSent === true ||
+    visitor.messageSent === true ||
+    visitor.contacted === true ||
+    visitor.replied === true ||
     visitor.clicked === true ||
     visitor.hasClicked === true ||
     visitor.linkClicked === true ||
@@ -819,16 +878,11 @@ function visitorClicked(visitor: TooltipVisitor) {
 
 function visitorHighIntent(visitor: TooltipVisitor) {
   if (
+    visitor.positiveReply === true ||
+    visitor.interested === true ||
+    visitor.replied === true ||
     visitor.highIntent === true ||
-    visitor.isHighIntent === true ||
-    visitor.viewedPricing === true ||
-    visitor.pricingViewed === true ||
-    visitor.viewedDemo === true ||
-    visitor.demoViewed === true ||
-    visitor.startedSignup === true ||
-    visitor.signupStarted === true ||
-    visitor.checkoutStarted === true ||
-    visitor.startedCheckout === true
+    visitor.isHighIntent === true
   ) {
     return true;
   }
@@ -836,6 +890,17 @@ function visitorHighIntent(visitor: TooltipVisitor) {
   const score = Number(visitor.intentScore ?? visitor.leadScore ?? visitor.score ?? 0);
 
   if (Number.isFinite(score) && score >= 60) {
+    return true;
+  }
+
+  const statusText = `${visitor.replyStatus ?? ""} ${visitor.outreachStatus ?? ""}`.toLowerCase();
+
+  if (
+    statusText.includes("interested") ||
+    statusText.includes("positive") ||
+    statusText.includes("qualified") ||
+    statusText.includes("replied")
+  ) {
     return true;
   }
 
@@ -870,13 +935,19 @@ function visitorWarm(visitor: TooltipVisitor) {
 }
 
 function getPaymentProvider(payment: TooltipPayment) {
-  const raw = cleanText(payment.provider).toLowerCase();
+  const raw = firstCleanString(
+    payment.replyStatus,
+    payment.responseType,
+    payment.status
+  ).toLowerCase();
 
-  if (raw.includes("stripe") || payment.stripeCustomerId) return "Stripe";
-  if (raw.includes("polar")) return "Polar";
-  if (raw.includes("dodo")) return "Dodo";
+  if (payment.interested === true || payment.positiveReply === true) return "Positive";
+  if (raw.includes("interested") || raw.includes("positive")) return "Positive";
+  if (raw.includes("not interested") || raw.includes("negative")) return "Negative";
+  if (raw.includes("reply") || raw.includes("replied")) return "Replied";
+  if (raw.includes("delivered")) return "Delivered";
 
-  return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "Revenue";
+  return raw ? titleCaseWords(raw) : "Replied";
 }
 
 function getPaymentLeadKey(payment: TooltipPayment) {
@@ -891,6 +962,9 @@ function getPaymentLeadKey(payment: TooltipPayment) {
 }
 
 function getPaymentLeadLabel(payment: TooltipPayment) {
+  const username = cleanText(payment.redditUsername);
+  if (username) return username.startsWith("u/") ? username : `u/${username}`;
+
   const explicitName = cleanText(payment.leadName) || cleanText(payment.customerName);
   if (explicitName) return explicitName;
 
@@ -904,6 +978,7 @@ function getPaymentLeadMeta(payment: TooltipPayment) {
   const source = displaySourceLabel(normalizeSource(payment));
   const provider = getPaymentProvider(payment);
   const campaign =
+    cleanText(payment.campaignName) ||
     cleanText(payment.utmCampaign) ||
     cleanText(payment.utm_campaign) ||
     cleanText(payment.campaignId) ||
@@ -918,6 +993,7 @@ function getTopCampaignLabel(payments: TooltipPayment[]) {
 
   for (const payment of payments) {
     const label =
+      cleanText(payment.campaignName) ||
       cleanText(payment.utmCampaign) ||
       cleanText(payment.utm_campaign) ||
       cleanText(payment.campaignId) ||
@@ -943,7 +1019,7 @@ function normalizeApiEventName(value: unknown) {
 
 function prettyEventName(value: string) {
   const normalized = normalizeApiEventName(value);
-  if (!normalized) return "API event";
+  if (!normalized) return "Campaign action";
   return titleCaseWords(normalized);
 }
 
@@ -1610,11 +1686,11 @@ export function SourceStack({
 
       {extra > 0 ? (
         <span className="text-[11px] font-medium text-[#6B7280]">
-          +{extra} sources
+          +{extra} subreddits
         </span>
       ) : (
         <span className="text-[11px] font-medium text-[#6B7280]">
-          top sources
+          top subreddits
         </span>
       )}
     </div>
@@ -1716,26 +1792,48 @@ export function VisitorHoverTooltip({
 
   useTooltipRightPanelBridge(resolvedScope);
 
-  const sourceSignals = useMemo(
-    () => hoveredVisitors.filter(visitorWarm).length,
+  const replyCount = useMemo(
+    () =>
+      hoveredVisitors.filter((visitor) => {
+        const status = `${visitor.replyStatus ?? ""} ${visitor.outreachStatus ?? ""}`.toLowerCase();
+
+        return (
+          visitor.replied === true ||
+          visitor.positiveReply === true ||
+          visitor.interested === true ||
+          status.includes("reply") ||
+          status.includes("replied") ||
+          status.includes("positive") ||
+          status.includes("interested")
+        );
+      }).length,
     [hoveredVisitors]
   );
 
-  const strongMentions = useMemo(
-    () => hoveredVisitors.filter(visitorHighIntent).length,
+  const positiveReplyCount = useMemo(
+    () =>
+      hoveredVisitors.filter((visitor) => {
+        const status = `${visitor.replyStatus ?? ""} ${visitor.outreachStatus ?? ""}`.toLowerCase();
+
+        return (
+          visitor.positiveReply === true ||
+          visitor.interested === true ||
+          status.includes("positive") ||
+          status.includes("interested")
+        );
+      }).length,
     [hoveredVisitors]
   );
 
-  const topSource = useMemo(() => {
-    const counts = new Map<string, number>();
+  const interestedCount = useMemo(
+    () =>
+      hoveredVisitors.filter((visitor) => {
+        const status = `${visitor.replyStatus ?? ""} ${visitor.outreachStatus ?? ""}`.toLowerCase();
 
-    for (const visitor of hoveredVisitors) {
-      const label = normalizeSource(visitor);
-      counts.set(label, (counts.get(label) ?? 0) + 1);
-    }
-
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
-  }, [hoveredVisitors]);
+        return visitor.interested === true || status.includes("interested");
+      }).length,
+    [hoveredVisitors]
+  );
 
   return (
     <div
@@ -1757,39 +1855,38 @@ export function VisitorHoverTooltip({
 
         <div className="space-y-1 overflow-visible px-3 pb-3">
           <TooltipMetricRow
-            label="Your brand"
+            label="Leads found"
             value={people}
             dotColor={BRAND_COLOR}
           />
 
           <TooltipMetricRow
-            label="Competitor avg"
+            label="DMs sent"
             value={views}
             dotColor="#111827"
           />
 
           <TooltipMetricRow
-            label="Top source"
-            value={topSource ? displaySourceLabel(topSource) : "—"}
-            icon={<Route size={13} strokeWidth={1.9} />}
-            muted={!topSource}
+            label="Replies"
+            value={formatCount(replyCount)}
+            icon={<UsersRound size={13} strokeWidth={1.9} />}
+            muted={replyCount <= 0}
           />
 
           <TooltipMetricRow
-            label="Source signals"
-            value={formatCount(sourceSignals)}
-            icon={<Bot size={13} strokeWidth={1.9} />}
-            muted={sourceSignals <= 0}
+            label="Positive replies"
+            value={formatCount(positiveReplyCount)}
+            icon={<Flame size={13} strokeWidth={1.9} />}
+            muted={positiveReplyCount <= 0}
           />
 
           <TooltipMetricRow
-            label="Strong mentions"
-            value={formatCount(strongMentions)}
+            label="Interested"
+            value={formatCount(interestedCount)}
             icon={<Target size={13} strokeWidth={1.9} />}
-            muted={strongMentions <= 0}
+            muted={interestedCount <= 0}
           />
 
-          <SourceStack visitors={hoveredVisitors} />
         </div>
       </motion.div>
     </div>
@@ -1885,20 +1982,20 @@ export function ApiEventsHoverTooltip({
 
         <div className="space-y-1.5">
           <TooltipMetricRow
-            label="API events"
+            label="Campaign actions"
             value={formatCount(totalEvents)}
             icon={<Activity size={13} strokeWidth={1.9} />}
             dotColor={API_EVENT_COLOR}
           />
 
           <TooltipMetricRow
-            label="Triggered by"
+            label="Leads touched"
             value={formatCount(uniqueActors)}
             icon={<UsersRound size={13} strokeWidth={1.9} />}
           />
 
           <TooltipMetricRow
-            label="Pages touched"
+            label="Threads touched"
             value={formatCount(uniquePaths)}
             icon={<Code2 size={13} strokeWidth={1.9} />}
             muted
@@ -1910,7 +2007,7 @@ export function ApiEventsHoverTooltip({
         <div>
           <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
             <Bot size={12} strokeWidth={1.9} />
-            <span>Top event</span>
+            <span>Top action</span>
           </div>
 
           {topEvent ? (
@@ -1938,7 +2035,7 @@ export function ApiEventsHoverTooltip({
             </div>
           ) : (
             <div className="text-[12px] font-normal text-[#111827]">
-              No API event yet
+              No campaign action yet
             </div>
           )}
         </div>
@@ -1948,7 +2045,7 @@ export function ApiEventsHoverTooltip({
         <div>
           <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
             <Route size={12} strokeWidth={1.9} />
-            <span>Top source</span>
+            <span>Top subreddit</span>
           </div>
 
           {topSource ? (
@@ -1971,16 +2068,16 @@ export function ApiEventsHoverTooltip({
             </div>
           ) : (
             <div className="text-[12px] font-normal text-[#111827]">
-              No source yet
+              No subreddit yet
             </div>
           )}
 
           <p className="mt-2 text-[11px] leading-[1.45] text-[#6B7280]">
             {topSource
-              ? `Most API event activity came from ${displaySourceLabel(
+              ? `Most campaign activity came from ${displaySourceLabel(
                   topSource.label
                 )}.`
-              : "No attributed API event source yet."}
+              : "No attributed subreddit yet."}
           </p>
         </div>
 
@@ -1990,7 +2087,7 @@ export function ApiEventsHoverTooltip({
 
             <div>
               <div className="mb-2 text-[11px] font-medium text-[#6B7280]">
-                Event mix
+                Action mix
               </div>
 
               <div className="space-y-1.5">
@@ -2063,75 +2160,78 @@ export function BuyerHoverTooltip({
 
   useTooltipRightPanelBridge(resolvedScope);
 
-  const revenueCurrency =
-    hoveredPayments[0]?.currency || previousPayments[0]?.currency || "USD";
-
-  const attributedRevenue = useMemo(() => {
-    return hoveredPayments.reduce((sum, payment) => {
-      return sum + toMoneyNumber(payment.amount);
-    }, 0);
+  const replyCount = useMemo(() => {
+    const ids = new Set<string>();
+    hoveredPayments.forEach((reply) => ids.add(getPaymentLeadKey(reply)));
+    return ids.size;
   }, [hoveredPayments]);
 
-  const previousRevenue = useMemo(() => {
-    return previousPayments.reduce((sum, payment) => {
-      return sum + toMoneyNumber(payment.amount);
-    }, 0);
+  const previousReplyCount = useMemo(() => {
+    const ids = new Set<string>();
+    previousPayments.forEach((reply) => ids.add(getPaymentLeadKey(reply)));
+    return ids.size;
   }, [previousPayments]);
 
-  const convertedLeadCount = useMemo(() => {
+  const positiveReplyCount = useMemo(() => {
     const ids = new Set<string>();
 
-    for (const payment of hoveredPayments) {
-      ids.add(getPaymentLeadKey(payment));
-    }
+    hoveredPayments.forEach((reply) => {
+      const status = firstCleanString(
+        reply.replyStatus,
+        reply.responseType,
+        reply.status
+      ).toLowerCase();
+
+      if (
+        reply.interested === true ||
+        reply.positiveReply === true ||
+        status.includes("interested") ||
+        status.includes("positive")
+      ) {
+        ids.add(getPaymentLeadKey(reply));
+      }
+    });
 
     return ids.size;
   }, [hoveredPayments]);
 
-  const providerLines = useMemo(() => {
+  const outcomeLines = useMemo(() => {
     const map = new Map<string, number>();
 
-    for (const payment of hoveredPayments) {
-      const provider = getPaymentProvider(payment);
-      map.set(provider, (map.get(provider) ?? 0) + toMoneyNumber(payment.amount));
-    }
+    hoveredPayments.forEach((reply) => {
+      const outcome = getPaymentProvider(reply);
+      map.set(outcome, (map.get(outcome) ?? 0) + 1);
+    });
 
     return Array.from(map.entries())
-      .map(([provider, amount]) => ({ provider, amount }))
-      .filter((item) => item.amount > 0)
-      .sort((a, b) => b.amount - a.amount);
+      .map(([outcome, count]) => ({ outcome, count }))
+      .sort((a, b) => b.count - a.count);
   }, [hoveredPayments]);
 
-  const topRevenueSource = useMemo(() => {
+  const topSubreddit = useMemo(() => {
     if (!hoveredPayments.length) return null;
 
-    const revenueBySource = new Map<
+    const counts = new Map<
       string,
-      { label: string; revenue: number; countryCode?: string }
+      { label: string; count: number; countryCode?: string }
     >();
 
-    for (const payment of hoveredPayments) {
-      const label = normalizeSource(payment);
-      const amount = toMoneyNumber(payment.amount);
+    hoveredPayments.forEach((reply) => {
+      const label = normalizeSource(reply);
+      const current = counts.get(label);
 
-      const existing = revenueBySource.get(label);
-
-      if (existing) {
-        existing.revenue += amount;
+      if (current) {
+        current.count += 1;
       } else {
-        revenueBySource.set(label, {
+        counts.set(label, {
           label,
-          revenue: amount,
-          countryCode: payment.countryCode || undefined,
+          count: 1,
+          countryCode: reply.countryCode || undefined,
         });
       }
-    }
+    });
 
-    const top = Array.from(revenueBySource.values()).sort(
-      (a, b) => b.revenue - a.revenue
-    )[0];
-
-    return top ?? null;
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count)[0] ?? null;
   }, [hoveredPayments]);
 
   const topCampaign = useMemo(
@@ -2139,56 +2239,49 @@ export function BuyerHoverTooltip({
     [hoveredPayments]
   );
 
-  const convertedLeadLines = useMemo(() => {
+  const repliedLeads = useMemo(() => {
     const map = new Map<string, ConvertedLeadLine>();
 
-    for (const payment of hoveredPayments) {
-      const id = getPaymentLeadKey(payment);
-      const existing = map.get(id);
-      const amount = toMoneyNumber(payment.amount);
+    hoveredPayments.forEach((reply) => {
+      const id = getPaymentLeadKey(reply);
+      const current = map.get(id);
 
-      if (existing) {
-        existing.amount += amount;
+      if (current) {
+        current.amount += 1;
       } else {
-        const sourceLabel = normalizeSource(payment);
+        const sourceLabel = normalizeSource(reply);
 
         map.set(id, {
           id,
-          label: getPaymentLeadLabel(payment),
-          meta: getPaymentLeadMeta(payment),
+          label: getPaymentLeadLabel(reply),
+          meta: getPaymentLeadMeta(reply),
           sourceLabel,
-          amount,
-          countryCode: payment.countryCode || undefined,
+          amount: 1,
+          countryCode: reply.countryCode || undefined,
         });
       }
-    }
+    });
 
     return Array.from(map.values()).sort((a, b) => b.amount - a.amount);
   }, [hoveredPayments]);
 
-  const topSourceCountryCode: string | undefined =
-    topRevenueSource?.countryCode ??
+  const topSubredditCountryCode: string | undefined =
+    topSubreddit?.countryCode ??
     hoveredVisitors.find(
-      (v) => normalizeSource(v) === topRevenueSource?.label
+      (visitor) => normalizeSource(visitor) === topSubreddit?.label
     )?.countryCode ??
     undefined;
 
-  const insight = topRevenueSource
-    ? `Most revenue came from ${displaySourceLabel(topRevenueSource.label)}.`
-    : "No attributed revenue yet in this window.";
-
   const leadSummaryText = useMemo(() => {
-    if (!convertedLeadLines.length) return "No converted leads yet.";
+    if (!repliedLeads.length) return "No replies yet.";
 
-    const names = convertedLeadLines.slice(0, 2).map((lead) => lead.label);
-    const remaining = Math.max(0, convertedLeadLines.length - names.length);
+    const names = repliedLeads.slice(0, 2).map((lead) => lead.label);
+    const remaining = Math.max(0, repliedLeads.length - names.length);
 
-    if (remaining > 0) {
-      return `${names.join(", ")} +${remaining} more`;
-    }
-
-    return names.join(", ");
-  }, [convertedLeadLines]);
+    return remaining > 0
+      ? `${names.join(", ")} +${remaining} more`
+      : names.join(", ");
+  }, [repliedLeads]);
 
   return (
     <div
@@ -2210,20 +2303,20 @@ export function BuyerHoverTooltip({
 
         <div className="space-y-1.5">
           <TooltipMetricRow
-            label="Attributed revenue"
-            value={formatMoney(attributedRevenue, revenueCurrency)}
-            icon={<BadgeDollarSign size={13} strokeWidth={1.9} />}
+            label="Replies"
+            value={formatCount(replyCount)}
+            icon={<UsersRound size={13} strokeWidth={1.9} />}
           />
 
           <TooltipMetricRow
-            label="Converted leads"
-            value={formatCount(convertedLeadCount)}
-            icon={<UserCheck size={13} strokeWidth={1.9} />}
+            label="Positive replies"
+            value={formatCount(positiveReplyCount)}
+            icon={<Flame size={13} strokeWidth={1.9} />}
           />
 
           <TooltipMetricRow
             label="Previous period"
-            value={formatMoney(previousRevenue, revenueCurrency)}
+            value={formatCount(previousReplyCount)}
             icon={<History size={13} strokeWidth={1.9} />}
             muted
           />
@@ -2234,35 +2327,37 @@ export function BuyerHoverTooltip({
         <div>
           <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
             <Route size={12} strokeWidth={1.9} />
-            <span>Top source</span>
+            <span>Top subreddit</span>
           </div>
 
-          {topRevenueSource ? (
+          {topSubreddit ? (
             <div className="flex items-center gap-2">
               <SourceIcon
-                label={topRevenueSource.label}
-                countryCode={topSourceCountryCode}
+                label={topSubreddit.label}
+                countryCode={topSubredditCountryCode}
                 size={18}
               />
 
               <div className="min-w-0 flex-1">
                 <div className="truncate text-[12px] font-normal text-[#111827]">
-                  {displaySourceLabel(topRevenueSource.label)}
+                  {displaySourceLabel(topSubreddit.label)}
                 </div>
               </div>
 
               <div className="text-[12px] font-normal text-[#111827]">
-                {formatMoney(topRevenueSource.revenue, revenueCurrency)}
+                {formatCount(topSubreddit.count)}
               </div>
             </div>
           ) : (
             <div className="text-[12px] font-normal text-[#111827]">
-              No source yet
+              No subreddit yet
             </div>
           )}
 
           <p className="mt-2 text-[11px] leading-[1.45] text-[#6B7280]">
-            {insight}
+            {topSubreddit
+              ? `Most replies came from ${displaySourceLabel(topSubreddit.label)}.`
+              : "No subreddit has generated a reply in this window yet."}
           </p>
         </div>
 
@@ -2273,7 +2368,7 @@ export function BuyerHoverTooltip({
             <div>
               <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
                 <Megaphone size={12} strokeWidth={1.9} />
-                <span>Top campaign</span>
+                <span>Campaign</span>
               </div>
 
               <div className="truncate text-[12px] font-normal text-[#111827]">
@@ -2283,28 +2378,28 @@ export function BuyerHoverTooltip({
           </>
         ) : null}
 
-        {providerLines.length > 0 ? (
+        {outcomeLines.length > 0 ? (
           <>
             <div className="my-3 h-px bg-black/[0.06]" />
 
             <div>
               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
-                <CreditCard size={12} strokeWidth={1.9} />
-                <span>Revenue providers</span>
+                <Target size={12} strokeWidth={1.9} />
+                <span>Reply outcomes</span>
               </div>
 
               <div className="space-y-1.5">
-                {providerLines.map((line) => (
+                {outcomeLines.map((line) => (
                   <div
-                    key={line.provider}
+                    key={line.outcome}
                     className="flex items-center justify-between gap-2"
                   >
                     <span className="text-[12px] font-normal text-[#111827]">
-                      {line.provider}
+                      {line.outcome}
                     </span>
 
                     <span className="text-[12px] font-normal text-[#111827]">
-                      {formatMoney(line.amount, revenueCurrency)}
+                      {formatCount(line.count)}
                     </span>
                   </div>
                 ))}
@@ -2313,22 +2408,22 @@ export function BuyerHoverTooltip({
           </>
         ) : null}
 
-        {convertedLeadLines.length > 0 ? (
+        {repliedLeads.length > 0 ? (
           <>
             <div className="my-3 h-px bg-black/[0.06]" />
 
             <div>
               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#6B7280]">
                 <MousePointerClick size={12} strokeWidth={1.9} />
-                <span>Converted leads</span>
+                <span>Replied leads</span>
               </div>
 
               <div className="flex items-center gap-3">
-                <ConvertedLeadAvatarStack leads={convertedLeadLines} max={4} />
+                <ConvertedLeadAvatarStack leads={repliedLeads} max={4} />
 
                 <div className="min-w-0 flex-1">
                   <div className="text-[12px] font-normal text-[#111827]">
-                    {formatCount(convertedLeadCount)} converted leads
+                    {formatCount(replyCount)} replied leads
                   </div>
 
                   <div className="truncate text-[10.5px] font-medium text-[#6B7280]">

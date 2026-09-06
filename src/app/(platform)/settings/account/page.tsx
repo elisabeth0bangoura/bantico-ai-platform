@@ -621,149 +621,178 @@ export default function ProfileSettingsPage() {
   }
 
   return (
-    <div className="relative min-h-screen w-full bg-[#f6f6f6]">
-      <div className="min-h-screen w-full overflow-y-auto bg-[#f6f6f6]">
-        <div className="mx-auto flex min-h-screen w-full max-w-[850px] flex-col px-6 pb-[120px] pt-[72px]">
-          <form
-            onSubmit={
-              handleSubmit
-            }
-            className="flex w-full flex-col"
-          >
-            <header className="mb-9 flex flex-col gap-1 px-1.5">
-              <h2 className="m-0 text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/85">
-                Profile
-              </h2>
+    <div className="min-h-screen w-full bg-[#fff] text-[#18181b]">
+      <div className="w-full pt-20">
+        <div className="flex w-full flex-col items-center justify-center gap-1 px-5">
+          <h1 className="text-2xl font-medium tracking-tight text-[#18181b]">
+            Settings
+          </h1>
+          <p className="max-w-sm text-center text-sm text-black/45">
+            Manage your account settings
+          </p>
+        </div>
 
-              <p className="m-0 text-[13px] font-[425] leading-[1.38] text-black/50">
-                Manage settings
-                for your personal
-                profile.
-              </p>
-            </header>
+        <div className="mx-auto w-full max-w-[520px] px-5 pb-32 pt-12">
+          <main className="flex w-full flex-col">
+            <form onSubmit={handleSubmit} className="flex w-full flex-col gap-6">
+              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Name
+                  </h2>
+                  <p className="text-sm text-black/45">
+                    This is your name as it will be displayed on Bantico.
+                  </p>
+                </div>
 
-            <div className="flex flex-col">
-              <div className="flex w-full items-center justify-between gap-2">
-                <label className="mt-4 block w-full text-[13px] font-[425] leading-[1.38] text-black/60">
-                  First name
+                <div className="grid grid-cols-1 gap-4 px-4 pb-4 sm:grid-cols-2">
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    First name
+                    <input
+                      type="text"
+                      value={form.firstName}
+                      onChange={(event) =>
+                        updateField("firstName", event.target.value)
+                      }
+                      placeholder="First name"
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                  </label>
 
-                  <input
-                    type="text"
-                    value={
-                      form.firstName
-                    }
-                    onChange={(
-                      event,
-                    ) =>
-                      updateField(
-                        "firstName",
-                        event.target
-                          .value,
-                      )
-                    }
-                    placeholder="First name"
-                    className="mt-1 inline-block h-8 min-h-8 w-full appearance-none rounded-md border-[0.5px] border-black/[0.08] bg-transparent px-3 py-2 text-[13px] font-[425] text-black/85 caret-[#6f6aff] outline-none transition placeholder:text-black/35 hover:border-black/[0.14] focus:border-[#7A74FF]/45 focus:ring-1 focus:ring-[#7A74FF]/10"
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Last name
+                    <input
+                      type="text"
+                      value={form.lastName}
+                      onChange={(event) =>
+                        updateField("lastName", event.target.value)
+                      }
+                      placeholder="Last name"
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex min-h-12 items-center justify-between border-t border-black/[0.06] px-4 py-2">
+                  <p className="text-xs text-black/40">
+                    Your public profile name.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={!hasChanges || saving || loading}
+                    className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                  >
+                    {saving ? "Saving…" : loading ? "Loading…" : "Save"}
+                  </button>
+                </div>
+              </section>
+
+              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Email
+                  </h2>
+                  <p className="text-sm text-black/45">
+                    The email address associated with your Bantico account.
+                  </p>
+                </div>
+
+                <div className="px-4 pb-4">
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Email address
+                    <input
+                      type="email"
+                      value={form.email}
+                      disabled
+                      placeholder="Email"
+                      className="h-10 w-full cursor-not-allowed rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/40 outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex min-h-12 items-center border-t border-black/[0.06] px-4 py-2">
+                  <p className="text-xs text-black/40">
+                    Email cannot be changed here.
+                  </p>
+                </div>
+              </section>
+
+              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Language
+                  </h2>
+                  <p className="text-sm text-black/45">
+                    Choose the language Bantico uses for your account.
+                  </p>
+                </div>
+
+                <div className="px-4 pb-4">
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Language
+                    <input
+                      type="text"
+                      value="English (US)"
+                      disabled
+                      aria-label="Language"
+                      className="h-10 w-full cursor-not-allowed rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/40 outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex min-h-12 items-center border-t border-black/[0.06] px-4 py-2">
+                  <p className="text-xs text-black/40">
+                    More languages are coming later.
+                  </p>
+                </div>
+              </section>
+
+              <section className="w-full overflow-visible rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+                <div className="flex flex-col gap-1.5 px-4 py-4">
+                  <h2 className="text-[15px] font-medium leading-none text-black/85">
+                    Timezone
+                  </h2>
+                  <p className="text-sm text-black/45">
+                    Used for activity, automations and scheduled actions.
+                  </p>
+                </div>
+
+                <div className="px-4 pb-4">
+                  <label className="mb-2 block text-sm font-medium text-black/75">
+                    Timezone
+                  </label>
+                  <WhiteCardSelect
+                    value={form.timezone}
+                    options={TIMEZONES}
+                    ariaLabel="Timezone"
+                    onChange={(value) => updateField("timezone", value)}
                   />
-                </label>
+                </div>
 
-                <label className="mt-4 block w-full text-[13px] font-[425] leading-[1.38] text-black/60">
-                  Last name
+                <div className="flex min-h-12 items-center justify-between border-t border-black/[0.06] px-4 py-2">
+                  <p className="text-xs text-black/40">
+                    Times in Bantico will use this timezone.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={!hasChanges || saving || loading}
+                    className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                  >
+                    {saving ? "Saving…" : loading ? "Loading…" : "Save"}
+                  </button>
+                </div>
+              </section>
 
-                  <input
-                    type="text"
-                    value={
-                      form.lastName
-                    }
-                    onChange={(
-                      event,
-                    ) =>
-                      updateField(
-                        "lastName",
-                        event.target
-                          .value,
-                      )
-                    }
-                    placeholder="Last name"
-                    className="mt-1 inline-block h-8 min-h-8 w-full appearance-none rounded-md border-[0.5px] border-black/[0.08] bg-transparent px-3 py-2 text-[13px] font-[425] text-black/85 caret-[#6f6aff] outline-none transition placeholder:text-black/35 hover:border-black/[0.14] focus:border-[#7A74FF]/45 focus:ring-1 focus:ring-[#7A74FF]/10"
-                  />
-                </label>
-              </div>
-
-              <label className="mt-4 block text-[13px] font-[425] leading-[1.38] text-black/60">
-                Email
-
-                <input
-                  type="text"
-                  value={
-                    form.email
-                  }
-                  disabled
-                  placeholder="Email"
-                  className="mt-1 inline-block h-8 min-h-8 w-full appearance-none rounded-md border-[0.5px] border-black/[0.08] bg-black/[0.025] px-3 py-2 text-[13px] font-[425] text-black/40 outline-none disabled:cursor-not-allowed"
-                />
-              </label>
-
-              <label className="mt-4 block text-[13px] font-[425] leading-[1.38] text-black/60">
-                Language
-
-                <input
-                  type="text"
-                  value="English (US)"
-                  disabled
-                  aria-label="Language"
-                  className="mt-1 inline-block h-8 min-h-8 w-full appearance-none rounded-md border-[0.5px] border-black/[0.08] bg-black/[0.025] px-3 py-2 text-[12px] font-[500] text-black/40 outline-none disabled:cursor-not-allowed"
-                />
-              </label>
-
-              <label className="mb-[5px] mt-4 block text-[13px] font-[425] leading-[1.38] text-black/60">
-                Timezone
-              </label>
-
-              <WhiteCardSelect
-                value={
-                  form.timezone
-                }
-                options={
-                  TIMEZONES
-                }
-                ariaLabel="Timezone"
-                onChange={(
-                  value,
-                ) =>
-                  updateField(
-                    "timezone",
-                    value,
-                  )
-                }
-              />
-            </div>
-
-            <div className="mt-8 flex shrink-0 flex-row">
-              <button
-                type="submit"
-                disabled={
-                  !hasChanges ||
-                  saving ||
-                  loading
-                }
-                className="inline-flex h-8 shrink-0 items-center justify-center rounded-md border-[0.5px] border-black bg-black px-3 text-[12px] font-[500] text-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] outline-none transition hover:bg-[#171717] disabled:cursor-default disabled:border-black/[0.08] disabled:bg-black/[0.04] disabled:text-black/25 disabled:shadow-none"
-              >
-                {saving
-                  ? "Updating…"
-                  : loading
-                    ? "Loading…"
-                    : "Update"}
-              </button>
-            </div>
-
-            {saveError ? (
-              <p className="mt-3 text-[12px] font-[450] text-[#b42318]">
-                {saveError}
-              </p>
-            ) : null}
-          </form>
+              {saveError ? (
+                <p className="px-1 text-xs font-medium text-[#b42318]">
+                  {saveError}
+                </p>
+              ) : null}
+            </form>
+          </main>
         </div>
       </div>
     </div>
+
   );
 }

@@ -236,7 +236,7 @@ type TooltipState =
     }
   | null;
 
-const CHART_PURPLE = "#8B7CF6";
+const CHART_PURPLE = "#D6FE51";
 const CHART_GRAY = "#D7D9DF";
 const API_EVENT_COLOR = CHART_PURPLE;
 const CURRENT_LINE_AMBER = "#F59E0B";
@@ -913,7 +913,9 @@ export function VisitorsChartView({
   const chartBottom = svgHeight - padBottom;
   const usableHeight = chartBottom - padTop;
 
-  const axisPadX = 0;
+  // Keep the first/last bucket and current-time pill safely
+  // inside the chart canvas instead of clipping against the sidebar.
+  const axisPadX = 28;
   const guideLabelPadX = 12;
 
   const effectiveYMaxGray = yMaxGray ?? yMax;

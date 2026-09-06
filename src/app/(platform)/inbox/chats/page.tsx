@@ -1,13 +1,6 @@
 "use client";
 
-import React, {
-  type FormEvent,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
@@ -16,800 +9,1101 @@ import {
   getDocs,
   limit,
   onSnapshot,
-  query as firestoreQuery,
-  serverTimestamp,
-  setDoc,
+  query,
   where,
-  type DocumentData,
-  type QueryDocumentSnapshot,
 } from "firebase/firestore";
-import {
-  Activity,
-  AtSign,
-  Bookmark,
-  Building2,
-  Check,
-  CircleUserRound,
-  ClipboardList,
-  Copy,
-  EllipsisVertical,
-  File,
-  FileText,
-  Filter,
-  FolderOpen,
-  Globe2,
-  Hash,
-  Link2,
-  ListPlus,
-  LoaderCircle,
-  Mail,
-  MapPin,
-  MessageSquare,
-  MoreHorizontal,
-  Paperclip,
-  RefreshCw,
-  Reply,
-  Rows3,
-  Search,
-  Sparkles,
-  Star,
-  Tag,
-  UserRound,
-  Users,
-  Workflow,
-  X,
-} from "lucide-react";
-import { Send12 } from "reicon-react";
 
 import { auth, db } from "@/lib/firebaseClient";
-import {
-  identifyMixpanelUser,
-  trackMixpanel,
-} from "@/components/analytics/MixpanelAnalytics";
+
+type InboxTab = "primary" | "interested" | "requests";
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
 
-const SYNCED_USERS_THIS_PAGE_LOAD = new Set<string>();
+/*
+ * Firestore itself is realtime. The only latency is pulling fresh Reddit
+ * replies from Zernio into Firestore. While Inbox is visible, refresh that
+ * upstream source every 5 seconds. syncInFlight below prevents overlapping
+ * requests if one sync takes longer than the interval.
+ */
+const INBOX_SYNC_INTERVAL_MS = 5_000;
+
+type Conversation = {
+  id: string;
+  username: string;
+  name: string;
+  avatar: string;
+  preview: string;
+  time: string;
+  updatedAtMs: number;
+  unread?: boolean;
+  tab: InboxTab;
+  intent?: "Interested" | "Pricing" | "Demo" | "Follow up";
+};
+
+type Message = {
+  id: string;
+  direction: "incoming" | "outgoing";
+  text: string;
+  time: string;
+  createdAtMs: number;
+};
+
+const visitorsCss = `
+:root {
+  --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+  --color-black: #000;
+  --color-white: #fff;
+
+  --text-xs: .75rem;
+  --text-sm: .875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --radius-1: .125rem;
+  --radius-2: .25rem;
+  --radius-3: .375rem;
+  --radius-4: .5rem;
+  --radius-5: .75rem;
+  --radius-6: 1rem;
+  --radius-2xl: 1rem;
+
+  --ease-out: cubic-bezier(0,0,.2,1);
+
+  --background: #fff;
+  --background-subtle: #fafafa;
+
+  --bg-1: #fff;
+  --bg-2: #f5f5f5;
+  --bg-3: #f0f0f0;
+  --bg-4: #e8e8e8;
+
+  --fg-1: #b3b3b3;
+  --fg-2: #999;
+  --fg-3: #666;
+  --fg-4: #181925;
+
+  --bg-a1: #00000008;
+  --bg-a2: #0000000d;
+  --bg-a3: #00000014;
+  --bg-a4: #0000001f;
+
+  --green-1: #effbf2;
+  --green-2: #c2efcd;
+  --green-3: #71da8b;
+  --green-4: #33c758;
+
+  --purple-1: #f1f1fe;
+  --purple-2: #dad9fc;
+  --purple-3: #b5b3f9;
+  --purple-4: #918df6;
+  --purple-5: #6f61f6;
+
+  --amber-1: #fff8eb;
+  --amber-4: #ffa600;
+
+  --red-1: #fff3f0;
+  --red-4: #ff2f00;
+
+  --shadow-1: 0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
+  --shadow-2: 0px 1px 3px #00000014,0px 0px 0px 1px #00000005;
+  --shadow-3: 0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
+
+  --default-font-family: "OpenRunde","Open Runde","Inter",sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+.inbox-page {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--fg-3);
+  background: var(--background);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  letter-spacing: -.02em;
+  -webkit-font-smoothing: antialiased;
+}
+
+.inbox-shell {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  overflow: hidden;
+  border-radius: 0;
+  background: var(--background);
+  box-shadow: none;
+}
+
+/* LEFT: Instagram structure, Visitors visual system */
+
+.thread-panel {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--bg-a2);
+  background: var(--background);
+}
+
+.thread-header {
+  height: 64px;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.thread-header-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.thread-header-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--background);
+  color: var(--fg-3);
+  box-shadow: var(--shadow-1);
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.icon-button:hover {
+  background: var(--bg-a1);
+  color: var(--fg-4);
+}
+
+.inbox-tabs {
+  height: 44px;
+  padding: 0 12px;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--bg-a2);
+}
+
+.inbox-tab {
+  position: relative;
+  flex: 1;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.inbox-tab:hover {
+  color: var(--fg-4);
+}
+
+.inbox-tab.active {
+  color: var(--fg-4);
+}
+
+.inbox-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 999px 999px 0 0;
+  background: var(--fg-4);
+}
+
+.tab-count {
+  height: 18px;
+  min-width: 18px;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--purple-1);
+  color: var(--purple-4);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.search-area {
+  padding: 12px 12px 8px;
+}
+
+.search-box {
+  height: 36px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  color: var(--fg-2);
+}
+
+.search-box input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.search-box input::placeholder {
+  color: var(--fg-2);
+}
+
+.thread-list {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 8px 10px;
+  scrollbar-width: none;
+}
+
+.thread-list::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes inboxSkeletonPulse {
+  0%, 100% { opacity: .55; }
+  50% { opacity: 1; }
+}
+
+.inbox-skeleton {
+  background: var(--bg-2);
+  animation: inboxSkeletonPulse 1.35s ease-in-out infinite;
+}
+
+.thread-skeleton-row {
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.thread-skeleton-avatar {
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  border-radius: 999px;
+}
+
+.thread-skeleton-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.thread-skeleton-name {
+  width: 42%;
+  height: 11px;
+  border-radius: 999px;
+}
+
+.thread-skeleton-preview {
+  width: 76%;
+  height: 9px;
+  border-radius: 999px;
+}
+
+.chat-skeleton {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-skeleton-header {
+  height: 68px;
+  flex-shrink: 0;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid var(--bg-a2);
+}
+
+.chat-skeleton-header-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.chat-skeleton-header-name {
+  width: 126px;
+  height: 11px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-header-sub {
+  width: 86px;
+  height: 9px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-body {
+  min-height: 0;
+  flex: 1;
+  padding: 34px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.chat-skeleton-profile {
+  width: 96px;
+  height: 96px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-profile-name {
+  width: 150px;
+  height: 12px;
+  margin-top: 14px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-profile-sub {
+  width: 112px;
+  height: 9px;
+  margin-top: 8px;
+  border-radius: 999px;
+}
+
+.chat-skeleton-messages {
+  width: 100%;
+  margin-top: auto;
+  padding-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chat-skeleton-bubble {
+  height: 38px;
+  border-radius: 16px;
+}
+
+.chat-skeleton-bubble.left {
+  width: 44%;
+  align-self: flex-start;
+}
+
+.chat-skeleton-bubble.right {
+  width: 52%;
+  align-self: flex-end;
+}
+
+.chat-skeleton-composer {
+  height: 64px;
+  flex-shrink: 0;
+  padding: 8px 14px 12px;
+}
+
+.chat-skeleton-composer-inner {
+  width: 100%;
+  height: 44px;
+  border-radius: 999px;
+}
+
+.thread-row {
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s var(--ease-out);
+}
+
+.thread-row:hover {
+  background: var(--bg-a1);
+}
+
+.thread-row.selected {
+  background: var(--bg-a2);
+}
+
+.thread-avatar-wrap {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+}
+
+.thread-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  object-fit: cover;
+  background: var(--bg-3);
+}
+
+.unread-dot {
+  position: absolute;
+  right: -1px;
+  bottom: 1px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--background);
+  border-radius: 999px;
+  background: var(--purple-4);
+}
+
+.thread-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.thread-topline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+}
+
+.thread-time {
+  flex-shrink: 0;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.thread-bottomline {
+  min-width: 0;
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-preview {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* exact same badge language used around Visitors */
+
+.intent-badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.intent-badge.green {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.intent-badge.purple {
+  background: var(--purple-1);
+  color: var(--purple-4);
+}
+
+.intent-badge.neutral {
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.intent-badge.amber {
+  background: var(--amber-1);
+  color: var(--amber-4);
+}
+
+/* RIGHT: IG conversation pane, Visitors styling */
+
+.chat-panel {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+}
+
+.chat-header {
+  height: 68px;
+  flex-shrink: 0;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--bg-a2);
+  background: var(--background);
+}
+
+.chat-profile {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-avatar {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  object-fit: cover;
+  background: var(--bg-3);
+}
+
+.chat-profile-copy {
+  min-width: 0;
+}
+
+.chat-profile-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.chat-profile-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 19px;
+  font-weight: 500;
+}
+
+.chat-profile-sub {
+  margin-top: 1px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.chat-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.soft-action {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.soft-action:hover {
+  background: var(--bg-a2);
+  color: var(--fg-4);
+}
+
+/*
+ * Instagram-style right pane:
+ * profile card at the top, conversation naturally sits at the bottom,
+ * composer locked to the bottom edge.
+ */
+.message-area {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 14px 8px;
+  display: flex;
+  flex-direction: column;
+  scrollbar-width: none;
+}
+
+.message-area::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-intro {
+  flex-shrink: 0;
+  padding: 34px 24px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.chat-intro .chat-avatar {
+  width: 96px;
+  height: 96px;
+}
+
+.chat-intro-name {
+  max-width: 620px;
+  margin-top: 12px;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 21px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.chat-intro-username {
+  margin-top: 3px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.chat-intro-action {
+  height: 32px;
+  margin-top: 14px;
+  padding: 0 14px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-2);
+  color: var(--fg-4);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.chat-intro-action:hover {
+  background: var(--bg-3);
+}
+
+.message-thread {
+  width: 100%;
+  margin-top: auto;
+  padding-top: 56px;
+}
+
+.conversation-context {
+  max-width: 760px;
+  margin: 0 auto 14px;
+  padding: 0 18px;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.message-date {
+  margin: 0 0 14px;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.message-row {
+  width: 100%;
+  margin: 5px 0;
+  display: flex;
+}
+
+.message-row.incoming {
+  justify-content: flex-start;
+}
+
+.message-row.outgoing {
+  justify-content: flex-end;
+}
+
+.message-wrap {
+  max-width: min(72%, 560px);
+}
+
+.message-row.outgoing .message-wrap {
+  text-align: right;
+}
+
+.message-bubble {
+  width: fit-content;
+  max-width: 100%;
+  padding: 9px 12px;
+  border-radius: 16px;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  text-align: left;
+}
+
+.message-row.incoming .message-bubble {
+  background: var(--bg-2);
+  color: var(--fg-4);
+  border-bottom-left-radius: 6px;
+}
+
+.message-row.outgoing .message-bubble {
+  margin-left: auto;
+  background: var(--purple-5);
+  color: #fff;
+  border-bottom-right-radius: 6px;
+}
+
+.message-meta {
+  margin: 3px 3px 0;
+  color: var(--fg-1);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.composer-wrap {
+  position: relative;
+  flex-shrink: 0;
+  padding: 8px 14px 12px;
+  background: var(--background);
+}
+
+.composer {
+  min-height: 44px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 5px 4px 6px;
+  border-radius: 999px;
+  background: var(--background);
+  border: 1px solid #dbdfe5;
+}
+
+.composer:focus-within {
+  border-color: #c9ced6;
+}
+
+.composer-icon-button {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--fg-4);
+  cursor: pointer;
+  transition: background .15s var(--ease-out), transform .15s var(--ease-out);
+}
+
+.composer-icon-button:hover {
+  background: var(--bg-a1);
+}
+
+.composer-icon-button:active {
+  transform: scale(.96);
+}
+
+.composer textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  max-height: 110px;
+  padding: 7px 4px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.composer textarea::placeholder {
+  color: var(--fg-2);
+}
+
+.send-button {
+  width: 46px;
+  height: 32px;
+  flex-shrink: 0;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--purple-5);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(24,25,37,.12);
+  transition:
+    opacity .15s var(--ease-out),
+    transform .15s var(--ease-out),
+    background .15s var(--ease-out);
+}
+
+.send-button:hover {
+  background: #6557ee;
+}
+
+.send-button:active {
+  transform: scale(.97);
+}
+
+.emoji-popover {
+  position: absolute;
+  left: 18px;
+  bottom: 62px;
+  z-index: 50;
+  width: 260px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--background);
+  box-shadow: var(--shadow-3);
+}
+
+.emoji-popover-title {
+  padding: 2px 4px 8px;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+}
+
+.emoji-option {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.emoji-option:hover {
+  background: var(--bg-a1);
+}
+
+.empty-chat {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  text-align: center;
+}
+
+.empty-chat-inner {
+  max-width: 320px;
+}
+
+.empty-chat-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.empty-chat-title {
+  margin-top: 12px;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.empty-chat-copy {
+  margin-top: 5px;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+@media (max-width: 820px) {
+  .inbox-shell {
+    grid-template-columns: 320px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 680px) {
+  .inbox-shell {
+    display: block;
+  }
+
+  .thread-panel {
+    height: 100%;
+    border-right: 0;
+  }
+
+  .chat-panel {
+    display: none;
+  }
+}
+`;
+
 
 type BanticoWorkspaceContext = {
   organisationId: string;
   workspaceId: string;
 };
 
-const ORGANISATION_ID_SESSION_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_SESSION_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+function cleanId(value: unknown): string {
+  if (Array.isArray(value)) return cleanId(value[0]);
 
-function cleanWorkspaceId(value: unknown) {
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return (
+      cleanId(record.organisationId) ||
+      cleanId(record.organizationId) ||
+      cleanId(record.workspaceId) ||
+      cleanId(record.id)
+    );
+  }
+
   const raw = String(value ?? "").trim();
 
   if (
     !raw ||
-    raw === "." ||
-    raw === ".." ||
-    raw === "/" ||
     raw === "null" ||
     raw === "undefined" ||
-    raw === "false" ||
     raw === "[object Object]"
   ) {
     return "";
   }
 
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  return raw;
 }
 
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage should never block Reddit chats.
-  }
+function cleanText(value: unknown): string {
+  return String(value ?? "").trim();
 }
 
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanWorkspaceId(params.get("organisationId")) ||
-      cleanWorkspaceId(params.get("organizationId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("banticoOrganisationId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("organisationId"),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(params.get("workspaceId")) ||
-      cleanWorkspaceId(params.get("workSpaceId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("workspaceId"),
-      );
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft =
-        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanWorkspaceId(draft.organisationId) ||
-          cleanWorkspaceId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanWorkspaceId(draft.workspaceId) ||
-          cleanWorkspaceId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Ignore unavailable or malformed browser storage.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readStoredWorkspaceContext();
-
-  if (stored.organisationId && stored.workspaceId) {
-    const storedWorkspaceSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        stored.organisationId,
-        "WorkSpace",
-        stored.workspaceId,
-      ),
-    );
-
-    if (storedWorkspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const organisations = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(5),
-    ),
-  );
-
-  for (const organisationDocument of organisations.docs) {
-    const organisationId = organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId =
-      cleanWorkspaceId(organisationData.currentWorkspaceId);
-
-    if (currentWorkspaceId) {
-      const currentWorkspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          currentWorkspaceId,
-        ),
-      );
-
-      if (currentWorkspaceSnapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId: currentWorkspaceId,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const workspaces = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-        ),
-        where("ownerUid", "==", user.uid),
-        limit(5),
-      ),
-    );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId: workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation/WorkSpace could not be resolved.",
-  );
-}
-
-function getWorkspaceRef(context: BanticoWorkspaceContext) {
-  return doc(
-    db,
-    "Organisation",
-    context.organisationId,
-    "WorkSpace",
-    context.workspaceId,
-  );
-}
-
-export type ConversationItem = {
-  id: string;
-  firestoreId: string;
-  username: string;
-  subject: string;
-  preview: string;
-  fullMessage: string;
-  date: string;
-  avatarUrl?: string;
-  lastActivityAt: number;
-  messageCount: number;
-  zernioConversationId?: string;
-  zernioAccountId?: string;
-};
-
-export type RedditMessageItem = {
-  id: string;
-  message: string;
-  senderName?: string;
-  direction?: string;
-  createdAt: number;
-};
-
-type LeadDetails = {
-  redditUsername: string;
-  fullName?: string;
-  email?: string;
-  company?: string;
-  website?: string;
-  role?: string;
-  location?: string;
-  need?: string;
-  source?: string;
-  stage: "New lead" | "Replied" | "Qualified" | "Meeting";
-};
-
-type RightTab =
-  | "activity"
-  | "messages"
-  | "relationship"
-  | "notes"
-  | "tasks"
-  | "files";
-
-type SyncResult = {
-  success?: boolean;
-  conversationsFound?: number;
-  conversationsSynced?: number;
-  messagesSynced?: number;
-  failedConversations?: Array<unknown> | number;
-};
-
-type SendRedditChatMessageResult = {
-  success?: boolean;
-  accountId?: string;
-  conversationId?: string;
-  messageId?: string;
-  sentAt?: string;
-};
-
-type CallableResponse<T> = {
-  result?: T;
-  error?: {
-    message?: string;
-    status?: string;
-    details?: unknown;
-  };
-};
-
-type RightTabDefinition = {
-  id: RightTab;
-  label: string;
-  icon: React.ComponentType<{
-    className?: string;
-    strokeWidth?: number;
-  }>;
-  count?: number;
-};
-
-const RIGHT_TABS: RightTabDefinition[] = [
-  {
-    id: "activity",
-    label: "Activity",
-    icon: Activity,
-  },
-  {
-    id: "messages",
-    label: "Messages",
-    icon: MessageSquare,
-  },
-  {
-    id: "relationship",
-    label: "Relationship",
-    icon: Users,
-  },
-  {
-    id: "notes",
-    label: "Notes",
-    icon: FileText,
-    count: 0,
-  },
-  {
-    id: "tasks",
-    label: "Tasks",
-    icon: Rows3,
-    count: 0,
-  },
-  {
-    id: "files",
-    label: "Files",
-    icon: FolderOpen,
-  },
-];
-
-function readString(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function readNumber(value: unknown) {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : 0;
-  }
-
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-
-  return 0;
-}
-
-function readNestedString(
-  value: unknown,
-  paths: ReadonlyArray<ReadonlyArray<string>>,
-) {
-  if (!value || typeof value !== "object") {
-    return "";
-  }
-
-  for (const path of paths) {
-    let current: unknown = value;
-
-    for (const key of path) {
-      if (!current || typeof current !== "object") {
-        current = undefined;
-        break;
-      }
-
-      current = (current as Record<string, unknown>)[key];
-    }
-
-    const result = readString(current);
-
-    if (result) {
-      return result;
-    }
-  }
-
-  return "";
-}
-
-function normalizeRedditUsername(value: string) {
-  return value.replace(/^\/?u\//i, "").trim();
-}
-
-function getRedditRelationshipDocumentId(username: string) {
-  const normalized = normalizeRedditUsername(username).toLowerCase();
-
-  if (!normalized) {
-    return "";
-  }
-
-  // Same deterministic relationship ID used elsewhere in Bantico.
-  return encodeURIComponent(`reddit:${normalized}`);
-}
-
-function buildRedditChatRelationshipData(
-  conversation: ConversationItem,
-  leadDetails: LeadDetails,
-  isNewRelationship: boolean,
-) {
-  const username = normalizeRedditUsername(conversation.username);
-  const personKey = `reddit:${username.toLowerCase()}`;
-
-  const data: Record<string, unknown> = {
-    personKey,
-    platform: "reddit",
-    source: "reddit_chat",
-    relationshipOrigin: "reddit_chat",
-    redditUsername: username,
-    username,
-    displayName: leadDetails.fullName || username,
-    redditChatId: conversation.firestoreId,
-    stage: leadDetails.stage,
-    updatedAt: serverTimestamp(),
-  };
-
-  if (conversation.avatarUrl) {
-    data.avatarUrl = conversation.avatarUrl;
-  }
-
-  if (leadDetails.fullName) {
-    data.fullName = leadDetails.fullName;
-    data.personName = leadDetails.fullName;
-  }
-
-  if (leadDetails.email) {
-    const email = leadDetails.email.toLowerCase();
-    data.email = email;
-    data.primaryEmail = email;
-  }
-
-  if (leadDetails.company) {
-    data.company = leadDetails.company;
-  }
-
-  if (leadDetails.website) {
-    data.website = leadDetails.website;
-  }
-
-  if (leadDetails.role) {
-    data.role = leadDetails.role;
-  }
-
-  if (leadDetails.location) {
-    data.location = leadDetails.location;
-  }
-
-  if (leadDetails.need) {
-    data.need = leadDetails.need;
-  }
-
-  if (leadDetails.source) {
-    data.redditSource = leadDetails.source;
-  }
-
-  if (isNewRelationship) {
-    data.createdAt = serverTimestamp();
-  }
-
-  return data;
-}
-
-async function persistRedditChatRelationship({
-  workspaceContext,
-  conversation,
-  leadDetails,
-  createIfMissing,
-}: {
-  workspaceContext: BanticoWorkspaceContext;
-  conversation: ConversationItem;
-  leadDetails: LeadDetails;
-  createIfMissing: boolean;
-}) {
-  const relationshipDocumentId =
-    getRedditRelationshipDocumentId(conversation.username);
-
-  if (!relationshipDocumentId) {
-    throw new Error("This Reddit relationship cannot be saved.");
-  }
-
-  const relationshipRef = doc(
-    collection(
-      getWorkspaceRef(workspaceContext),
-      "relationships",
-    ),
-    relationshipDocumentId,
-  );
-
-  const existingSnapshot = await getDoc(relationshipRef);
-  const isNewRelationship = !existingSnapshot.exists();
-
-  if (isNewRelationship && !createIfMissing) {
-    return {
-      relationshipDocumentId,
-      saved: false,
-      created: false,
-      emailChanged: false,
-    };
-  }
-
-  const existingData = existingSnapshot.exists()
-    ? existingSnapshot.data()
-    : {};
-
-  const normalizedEmail = leadDetails.email?.trim().toLowerCase() || "";
-  const existingEmail =
-    readString(existingData.email).toLowerCase() ||
-    readString(existingData.primaryEmail).toLowerCase();
-
-  const emailChanged =
-    Boolean(normalizedEmail) &&
-    normalizedEmail !== existingEmail;
-
-  if (!isNewRelationship && !createIfMissing && !emailChanged) {
-    return {
-      relationshipDocumentId,
-      saved: true,
-      created: false,
-      emailChanged: false,
-    };
-  }
-
-  await setDoc(
-    relationshipRef,
-    buildRedditChatRelationshipData(
-      conversation,
-      leadDetails,
-      isNewRelationship,
-    ),
-    { merge: true },
-  );
-
-  return {
-    relationshipDocumentId,
-    saved: true,
-    created: isNewRelationship,
-    emailChanged,
-  };
-}
-
-function normalizeAvatarUrl(value: string) {
-  const cleaned = value
-    .replaceAll("&amp;", "&")
-    .replaceAll("\\u0026", "&")
+function normalizeRedditUsername(value: unknown): string {
+  return cleanText(value)
+    .replace(/^https?:\/\/(?:www\.)?reddit\.com\/user\//i, "")
+    .replace(/^\/?u\//i, "")
+    .replace(/^@/, "")
+    .replace(/\/+$/, "")
     .trim();
-
-  if (!cleaned) {
-    return "";
-  }
-
-  if (cleaned.startsWith("//")) {
-    return `https:${cleaned}`;
-  }
-
-  if (/^http:\/\//i.test(cleaned)) {
-    return cleaned.replace(/^http:\/\//i, "https://");
-  }
-
-  return cleaned;
 }
 
-function extractStoredAvatarUrl(data: DocumentData) {
-  const avatar = readNestedString(data, [
-    ["participantPicture"],
-    ["participantAvatar"],
-    ["participantAvatarUrl"],
-    ["participantImage"],
-    ["participantImageUrl"],
-    ["participantPhoto"],
-    ["participantPhotoUrl"],
-    ["participantProfilePicture"],
-    ["participant_picture"],
-    ["participant_avatar"],
-    ["participant_avatar_url"],
-    ["avatar"],
-    ["avatarUrl"],
-    ["avatar_url"],
-    ["profilePicture"],
-    ["profilePictureUrl"],
-    ["iconImg"],
-    ["icon_img"],
-    ["snoovatarImg"],
-    ["snoovatar_img"],
-    ["participant", "picture"],
-    ["participant", "avatar"],
-    ["participant", "avatarUrl"],
-    ["participant", "imageUrl"],
-    ["participant", "profilePicture"],
-    ["user", "avatar"],
-    ["user", "avatarUrl"],
-    ["profile", "avatar"],
-    ["profile", "avatarUrl"],
-  ]);
+function normalizeRedditAvatar(value: unknown): string {
+  const raw = cleanText(value)
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&");
 
-  return normalizeAvatarUrl(avatar) || undefined;
-}
-
-function readMessageText(value: unknown): string {
-  if (typeof value === "string") {
-    return value.trim();
+  if (!raw) return "";
+  if (raw.startsWith("//")) return `https:${raw}`;
+  if (/^http:\/\//i.test(raw)) {
+    return raw.replace(/^http:\/\//i, "https://");
   }
 
-  if (!value || typeof value !== "object") {
-    return "";
-  }
-
-  const record = value as Record<string, unknown>;
-
-  return (
-    readString(record.message) ||
-    readString(record.text) ||
-    readString(record.body) ||
-    readString(record.content)
-  );
-}
-
-function toMillis(value: unknown): number {
-  if (!value) {
-    return 0;
-  }
-
-  if (typeof value === "number") {
-    return value < 10_000_000_000 ? value * 1000 : value;
-  }
-
-  if (typeof value === "string") {
-    const numeric = Number(value);
-
-    if (Number.isFinite(numeric) && value.trim()) {
-      return numeric < 10_000_000_000 ? numeric * 1000 : numeric;
-    }
-
-    const parsed = Date.parse(value);
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-
-  if (typeof value === "object") {
-    const timestamp = value as {
-      seconds?: number;
-      _seconds?: number;
-      toMillis?: () => number;
-      toDate?: () => Date;
-    };
-
-    if (typeof timestamp.toMillis === "function") {
-      return timestamp.toMillis();
-    }
-
-    if (typeof timestamp.toDate === "function") {
-      return timestamp.toDate().getTime();
-    }
-
-    const seconds = timestamp.seconds ?? timestamp._seconds;
-
-    if (typeof seconds === "number") {
-      return seconds * 1000;
-    }
-  }
-
-  return 0;
-}
-
-function formatChatDate(timestamp: number) {
-  if (!timestamp) {
-    return "";
-  }
-
-  const date = new Date(timestamp);
-  const now = new Date();
-  const startOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  ).getTime();
-  const startOfDate = new Date(
-    date.getFullYear(),
-    date.getMonth(),
-    date.getDate(),
-  ).getTime();
-  const dayDifference = Math.round(
-    (startOfToday - startOfDate) / 86_400_000,
-  );
-
-  if (dayDifference === 0) {
-    return date.toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  }
-
-  if (dayDifference === 1) {
-    return "Yesterday";
-  }
-
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString("en-GB", {
-      day: "numeric",
-      month: "short",
-    });
-  }
-
-  return date.toLocaleDateString("en-GB", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
-}
-
-function formatMessageTimestamp(timestamp: number) {
-  if (!timestamp) {
-    return "";
-  }
-
-  return new Date(timestamp).toLocaleString([], {
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return raw;
 }
 
 function getRedditFallbackAvatar(username: string) {
@@ -822,2704 +1116,1648 @@ function getRedditFallbackAvatar(username: string) {
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
 }
 
-function mapConversationDocument(
-  snapshot: QueryDocumentSnapshot<DocumentData>,
-): ConversationItem {
-  const data = snapshot.data();
-  const username = normalizeRedditUsername(
-    readString(data.participantName) ||
-      readString(data.participantId) ||
-      readString(data.username) ||
-      "Unknown Reddit user",
-  );
-  const lastMessageRecord =
-    data.lastMessage && typeof data.lastMessage === "object"
-      ? (data.lastMessage as Record<string, unknown>)
-      : undefined;
-  const lastMessage =
-    readMessageText(data.lastMessage) ||
-    readString(data.preview) ||
-    readString(data.subject) ||
-    "No messages yet";
-  const lastActivityAt =
-    toMillis(data.lastMessageAt) ||
-    toMillis(data.lastMessageTimestamp) ||
-    toMillis(lastMessageRecord?.createdAt) ||
-    toMillis(lastMessageRecord?.sentAt) ||
-    toMillis(lastMessageRecord?.timestamp) ||
-    toMillis(data.createdAt);
-
-  return {
-    id: snapshot.id,
-    firestoreId: snapshot.id,
-    username,
-    subject:
-      readString(data.subject) ||
-      readString(data.title) ||
-      `Chat with u/${username}`,
-    preview: lastMessage,
-    fullMessage: lastMessage,
-    date: formatChatDate(lastActivityAt),
-    avatarUrl: extractStoredAvatarUrl(data),
-    lastActivityAt,
-    messageCount:
-      readNumber(data.messageCount) ||
-      readNumber(data.messagesCount),
-    zernioConversationId:
-      readString(data.zernioConversationId) || undefined,
-    zernioAccountId:
-      readString(data.zernioAccountId) || undefined,
-  };
-}
-
-function mapMessageDocument(
-  snapshot: QueryDocumentSnapshot<DocumentData>,
-): RedditMessageItem {
-  const data = snapshot.data();
-
-  return {
-    id: snapshot.id,
-    message:
-      readMessageText(data.message) ||
-      readMessageText(data.text) ||
-      readMessageText(data.body) ||
-      readMessageText(data.content),
-    senderName:
-      readString(data.senderName) ||
-      readString(data.authorName) ||
-      readString(data.username) ||
-      undefined,
-    direction: readString(data.direction) || undefined,
-    createdAt:
-      toMillis(data.createdAt) ||
-      toMillis(data.sentAt) ||
-      toMillis(data.timestamp),
-  };
-}
-
-function isOutgoingMessage(direction?: string) {
-  return /outgoing|outbound|sent|self/i.test(direction ?? "");
-}
-
-function isRedditSystemConversation(conversation: ConversationItem) {
-  const username = conversation.username.toLowerCase();
-  const text = `${conversation.subject}\n${conversation.preview}`.toLowerCase();
-
+function firestoreTimeToMillis(value: unknown): number {
   if (
-    username.startsWith("#") ||
-    username === "reddit" ||
-    username === "redditadmin" ||
-    username === "automoderator" ||
-    username === "[deleted]"
+    value &&
+    typeof value === "object" &&
+    "toMillis" in value &&
+    typeof (value as { toMillis?: unknown }).toMillis === "function"
   ) {
-    return true;
-  }
-
-  return /(?:you have been (?:temporarily )?(?:muted|banned)|moderator team|modmail muting|participating in r\/)/i.test(
-    text,
-  );
-}
-
-async function callRedditChatSync(
-  user: User,
-  workspaceContext: BanticoWorkspaceContext,
-): Promise<SyncResult> {
-  const idToken = await user.getIdToken();
-  const response = await fetch(SYNC_REDDIT_CHATS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      data: {
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-      },
-    }),
-  });
-  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
-    SyncResult
-  >;
-
-  if (!response.ok || payload.error) {
-    throw new Error(
-      payload.error?.message ||
-        `Reddit chat sync failed with status ${response.status}.`,
-    );
-  }
-
-  return payload.result ?? {};
-}
-
-async function callSendRedditChatMessage({
-  user,
-  workspaceContext,
-  conversation,
-  message,
-}: {
-  user: User;
-  workspaceContext: BanticoWorkspaceContext;
-  conversation: ConversationItem;
-  message: string;
-}): Promise<SendRedditChatMessageResult> {
-  const conversationId = conversation.zernioConversationId;
-
-  if (!conversationId) {
-    throw new Error("This Reddit conversation is missing its Zernio ID.");
-  }
-
-  const idToken = await user.getIdToken();
-
-  const response = await fetch(SYNC_REDDIT_CHATS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      data: {
-        action: "send_message",
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        conversationId,
-        accountId: conversation.zernioAccountId || undefined,
-        message,
-      },
-    }),
-  });
-
-  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
-    SendRedditChatMessageResult
-  >;
-
-  if (!response.ok || payload.error || !payload.result?.success) {
-    throw new Error(
-      payload.error?.message ||
-        `Reddit reply failed with status ${response.status}.`,
-    );
-  }
-
-  return payload.result;
-}
-
-function cleanExtractedValue(value?: string) {
-  return value
-    ?.trim()
-    .replace(/^["'“”‘’]+|["'“”‘’.,!?;:()]+$/g, "")
-    .trim();
-}
-
-function toWebsiteHref(value: string) {
-  return /^https?:\/\//i.test(value) ? value : `https://${value}`;
-}
-
-function isRedditOwnedHostname(hostname: string) {
-  const normalized = hostname.toLowerCase().replace(/^www\./, "");
-
-  return [
-    "reddit.com",
-    "redd.it",
-    "reddithelp.com",
-    "redditstatic.com",
-    "redditmedia.com",
-  ].some(
-    (domain) => normalized === domain || normalized.endsWith(`.${domain}`),
-  );
-}
-
-function extractExternalWebsite(text: string) {
-  const textWithoutEmails = text.replace(
-    /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
-    " ",
-  );
-  const candidates =
-    textWithoutEmails.match(
-      /(?:https?:\/\/|www\.)[^\s<>()]+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s<>()]*)?/gi,
-    ) ?? [];
-
-  for (const candidate of candidates) {
-    const cleaned = cleanExtractedValue(candidate)?.replace(/[\]\[}>]+$/g, "");
-
-    if (!cleaned) {
-      continue;
-    }
-
     try {
-      const hostname = new URL(toWebsiteHref(cleaned)).hostname;
-
-      if (!isRedditOwnedHostname(hostname)) {
-        return cleaned;
-      }
+      return (value as { toMillis: () => number }).toMillis();
     } catch {
-      // Ignore malformed URL-like values.
+      return 0;
+    }
+  }
+
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  const parsed = Date.parse(cleanText(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function formatRelativeTime(value: unknown): string {
+  const timestamp = firestoreTimeToMillis(value);
+  if (!timestamp) return "";
+
+  const diff = Math.max(0, Date.now() - timestamp);
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+
+  if (diff < minute) return "now";
+  if (diff < hour) return `${Math.floor(diff / minute)}m`;
+  if (diff < day) return `${Math.floor(diff / hour)}h`;
+  if (diff < 7 * day) return `${Math.floor(diff / day)}d`;
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+  }).format(new Date(timestamp));
+}
+
+function formatMessageTime(value: unknown): string {
+  const timestamp = firestoreTimeToMillis(value);
+  if (!timestamp) return "";
+
+  return new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(timestamp));
+}
+
+function normalizeIntent(
+  data: Record<string, unknown>
+): Conversation["intent"] | undefined {
+  const candidates = [
+    data.intent,
+    data.intentLabel,
+    data.leadIntent,
+    data.classification,
+    data.replyIntent,
+    data.status,
+  ]
+    .map((value) => cleanText(value).toLowerCase())
+    .filter(Boolean);
+
+  for (const value of candidates) {
+    if (value.includes("pricing")) return "Pricing";
+    if (value.includes("demo")) return "Demo";
+    if (
+      value.includes("interested") ||
+      value.includes("positive")
+    ) {
+      return "Interested";
+    }
+    if (
+      value.includes("follow") ||
+      value.includes("reply")
+    ) {
+      return "Follow up";
     }
   }
 
   return undefined;
 }
 
-function extractLeadDetails(
-  conversation: ConversationItem,
-  messages: RedditMessageItem[],
-): LeadDetails {
-  const text =
-    messages
-      .map((message) => message.message)
-      .filter(Boolean)
-      .join("\n\n") ||
-    conversation.fullMessage ||
-    conversation.preview;
-  const email = cleanExtractedValue(
-    text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0],
-  );
-  const website = extractExternalWebsite(text);
-  const nameMatch = text.match(
-    /(?:[Mm]y name is|I['’]m|I am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?=[,.\s])/,
-  );
-  const fullName = cleanExtractedValue(nameMatch?.[1]);
-  const companyMatch = text.match(
-    /(?:our\s+(?:company|product|startup|app)\s+is\s+called|(?:company|product|startup|app)\s+is\s+called|founder\s+of)\s+([A-Z][A-Za-z0-9&_-]*(?:\s+[A-Z][A-Za-z0-9&_-]*){0,3})(?=[.,!?]|$)/,
-  );
-  const company = cleanExtractedValue(companyMatch?.[1]);
-  const roleMatch = text.match(
-    /(?:i'm|i am)\s+(?:the\s+)?(founder|co-founder|ceo|owner|marketing manager|growth lead|developer)/i,
-  );
-  const role = /founder\s+of/i.test(text)
-    ? "Founder"
-    : cleanExtractedValue(roleMatch?.[1]);
-  const source = cleanExtractedValue(text.match(/r\/[A-Za-z0-9_]+/)?.[0]);
+function normalizeInboxTab(
+  data: Record<string, unknown>,
+  intent?: Conversation["intent"]
+): InboxTab {
+  const raw = [
+    data.tab,
+    data.inboxTab,
+    data.bucket,
+    data.category,
+    data.folder,
+    data.status,
+  ]
+    .map((value) => cleanText(value).toLowerCase())
+    .find(Boolean);
 
-  let need: string | undefined;
-
-  if (/social media campaigns?|social media testing/i.test(text)) {
-    need = "Social media campaign validation";
-  } else if (/validat(?:e|ing|ion).*(?:launch|app|product)/i.test(text)) {
-    need = "Product validation";
-  } else if (/website/i.test(text)) {
-    need = "Website support";
-  } else if (/lead generation|finding clients|client acquisition/i.test(text)) {
-    need = "Client acquisition";
+  if (
+    raw === "requests" ||
+    raw === "request" ||
+    raw === "message_request"
+  ) {
+    return "requests";
   }
 
-  const hasOutgoingMessage = messages.some((message) =>
-    isOutgoingMessage(message.direction),
+  if (
+    raw === "interested" ||
+    intent === "Interested" ||
+    intent === "Pricing" ||
+    intent === "Demo"
+  ) {
+    return "interested";
+  }
+
+  return "primary";
+}
+
+function getConversationUsername(
+  data: Record<string, unknown>
+): string {
+  return normalizeRedditUsername(
+    data.participantUsername ||
+    data.username ||
+    data.redditUsername ||
+    data.participantName ||
+    data.name
   );
+}
+
+function getConversationAvatar(
+  data: Record<string, unknown>,
+  username: string
+): string {
+  return (
+    normalizeRedditAvatar(data.participantPicture) ||
+    getRedditFallbackAvatar(username || "reddit")
+  );
+}
+
+function getConversationPreview(
+  data: Record<string, unknown>
+): string {
+  return (
+    cleanText(data.lastMessage) ||
+    cleanText(data.preview) ||
+    cleanText(data.messagePreview) ||
+    cleanText(data.snippet) ||
+    "No messages yet"
+  );
+}
+
+function getConversationUpdatedValue(
+  data: Record<string, unknown>
+): unknown {
+  return (
+    data.lastMessageAt ||
+    data.lastMessageTimestamp ||
+    data.updatedTime ||
+    data.updatedAt ||
+    data.syncedAt ||
+    data.createdAt
+  );
+}
+
+function normalizeConversation(
+  id: string,
+  data: Record<string, unknown>
+): Conversation {
+  const username = getConversationUsername(data);
+  const intent = normalizeIntent(data);
+  const updatedValue = getConversationUpdatedValue(data);
+
+  const unread =
+    data.unread === true ||
+    data.needsReply === true ||
+    Number(data.unreadCount || 0) > 0;
 
   return {
-    redditUsername: conversation.username,
-    fullName,
-    email,
-    company,
-    website,
-    role,
-    location: undefined,
-    need,
-    source,
-    stage: hasOutgoingMessage ? "Replied" : "New lead",
+    id,
+    username,
+    name:
+      username
+        ? `u/${username}`
+        : cleanText(data.participantName) ||
+          "Reddit user",
+    avatar:
+      getConversationAvatar(data, username),
+    preview:
+      getConversationPreview(data),
+    time:
+      formatRelativeTime(updatedValue),
+    updatedAtMs:
+      firestoreTimeToMillis(updatedValue),
+    unread,
+    tab:
+      normalizeInboxTab(data, intent),
+    intent,
   };
 }
 
-function IconButton({
-  children,
-  label,
-  className = "",
-  onClick,
-}: {
-  children: React.ReactNode;
-  label: string;
-  className?: string;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      onClick={onClick}
-      className={`inline-flex h-8 w-8 items-center justify-center rounded-[8px] text-[#64676c] transition hover:bg-black/[0.045] ${className}`}
-    >
-      {children}
-    </button>
-  );
+function normalizeMessage(
+  id: string,
+  data: Record<string, unknown>
+): Message | null {
+  const text =
+    cleanText(data.message) ||
+    cleanText(data.text) ||
+    cleanText(data.body) ||
+    cleanText(data.content);
+
+  if (!text) return null;
+
+  const directionValue =
+    cleanText(data.direction).toLowerCase();
+
+  const outgoing =
+    directionValue === "outgoing" ||
+    directionValue === "sent" ||
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true;
+
+  const createdValue =
+    data.sentAt ||
+    data.createdAt ||
+    data.timestamp ||
+    data.createdTime ||
+    data.updatedAt;
+
+  return {
+    id,
+    direction:
+      outgoing ? "outgoing" : "incoming",
+    text,
+    time:
+      formatMessageTime(createdValue),
+    createdAtMs:
+      firestoreTimeToMillis(createdValue),
+  };
 }
 
-function HeaderButton({
-  children,
-  icon,
-  onClick,
-  disabled = false,
-}: {
-  children: React.ReactNode;
-  icon: React.ReactNode;
-  onClick?: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="inline-flex h-[36px] items-center gap-[7px] rounded-[9px] border border-[#e4e5e7] bg-[#FAFAFA] px-[12px] text-[13px] font-[500] text-[#303236] shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-black/[0.025] disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      {icon}
-      {children}
-    </button>
-  );
-}
-
-const PASTEL_PILL = {
-  purple: "bg-[#F0E7FF] text-[#7142B7]",
-  pink: "bg-[#F8E4F1] text-[#A12D71]",
-  cherry: "bg-[#F9E4EA] text-[#A12A56]",
-  red: "bg-[#F9E8E4] text-[#A33B2E]",
-  vermilion: "bg-[#FAE9DF] text-[#A74519]",
-  orange: "bg-[#F9EAD9] text-[#A25B08]",
-  amber: "bg-[#F9EED7] text-[#956A05]",
-  yellow: "bg-[#F8F1C7] text-[#7E7200]",
-  lime: "bg-[#EAF5D5] text-[#5D7D08]",
-  shamrock: "bg-[#DDF5D9] text-[#258438]",
-  green: "bg-[#DDF7E7] text-[#18783A]",
-  teal: "bg-[#D7F5EC] text-[#187B69]",
-  mint: "bg-[#D9F7EC] text-[#1A8369]",
-  turquoise: "bg-[#D8F7F5] text-[#137D82]",
-  sky: "bg-[#DFF4FA] text-[#176C8A]",
-  blue: "bg-[#E2F2FB] text-[#1768AE]",
-  indigo: "bg-[#E5F0FB] text-[#2F65AE]",
-  sapphire: "bg-[#E6EEF9] text-[#355EAD]",
-  violet: "bg-[#ECE9FC] text-[#6650B8]",
-  grape: "bg-[#EFEBFA] text-[#674BB0]",
-  neutral: "bg-[#F1F1F3] text-[#66686C]",
-} as const;
-
-const PASTEL_PILL_BASE =
-  "inline-flex h-[20px] shrink-0 items-center justify-center gap-1 rounded-[5px] px-[7px] text-[11px] font-[500] leading-none";
-
-function getStagePillClass(stage: LeadDetails["stage"]) {
-  if (stage === "Qualified") return PASTEL_PILL.green;
-  if (stage === "Meeting") return PASTEL_PILL.amber;
-  if (stage === "Replied") return PASTEL_PILL.sky;
-  return PASTEL_PILL.purple;
-}
-
-function CountBadge({ count }: { count: number }) {
-  return (
-    <span className={`${PASTEL_PILL_BASE} min-w-[20px] ${PASTEL_PILL.neutral}`}>
-      {count}
-    </span>
-  );
-}
-
-function PersonAvatar({
-  username,
-  avatarUrl,
-  size = 34,
-}: {
-  username: string;
-  avatarUrl?: string;
-  size?: number;
-}) {
-  const [imageFailed, setImageFailed] = useState(false);
-
-  useEffect(() => {
-    setImageFailed(false);
-  }, [avatarUrl]);
-
-  const resolvedAvatarUrl =
-    avatarUrl && !imageFailed
-      ? avatarUrl
-      : getRedditFallbackAvatar(username || "reddit");
-
-  return (
-    <div
-      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#ececef]"
-      style={{ width: size, height: size }}
-    >
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src={resolvedAvatarUrl}
-        alt={`u/${username} avatar`}
-        className="h-full w-full object-cover"
-        referrerPolicy="no-referrer"
-        loading="lazy"
-        decoding="async"
-        onError={() => setImageFailed(true)}
-      />
-    </div>
-  );
-}
-
-function ConversationRow({
-  conversation,
-  selected,
-  onSelect,
-}: {
-  conversation: ConversationItem;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      className={`flex min-h-[104px] w-full items-start gap-[11px] border-b border-[#ececee] px-[18px] py-[14px] text-left transition ${
-        selected ? "bg-[#F4F4F3]" : "bg-[#FAFAFA] hover:bg-[#F4F4F3]/55"
-      }`}
-    >
-      <PersonAvatar
-        username={conversation.username}
-        avatarUrl={conversation.avatarUrl}
-        size={34}
-      />
-
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-start justify-between gap-[12px]">
-          <div className="min-w-0">
-            <p className="truncate text-[13px] font-[600] leading-[18px] text-[#2a2b2e]">
-              u/{conversation.username}
-            </p>
-            <p className="mt-0.5 truncate text-[11.5px] leading-[17px] text-[#7b7e83]">
-              Reddit chat
-            </p>
-          </div>
-
-          <span className="shrink-0 pt-[1px] text-[11.5px] text-[#94979c]">
-            {conversation.date}
-          </span>
-        </div>
-
-        <p className="mt-[4px] line-clamp-2 text-[12.5px] leading-[18px] text-[#56595e]">
-          {stripRedditMarkdownForPreview(conversation.preview)}
-        </p>
-
-        {conversation.messageCount > 0 ? (
-          <div className="mt-[7px]">
-            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
-              <MessageSquare className="h-[12px] w-[12px]" />
-              {conversation.messageCount} messages
-            </span>
-          </div>
-        ) : null}
-      </div>
-    </button>
-  );
-}
-
-function SectionHeader({
-  title,
-  action,
-}: {
-  title: string;
-  action?: React.ReactNode;
-}) {
-  return (
-    <div className="mt-2 flex h-[30px] w-full items-center justify-between gap-1.5">
-      <div className="min-w-0 flex-1 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/50">
-        {title}
-      </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
-    </div>
-  );
-}
-
-function EmptySection({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/30">
-      {children}
-    </p>
-  );
-}
-
-function DetailRow({
-  icon,
-  label,
-  children,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="grid min-h-[38px] grid-cols-[150px_minmax(0,1fr)] items-center gap-4">
-      <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-[425] text-black/45">
-        <span className="grid h-4 w-4 shrink-0 place-items-center text-black/45">
-          {icon}
-        </span>
-        <span className="truncate">{label}</span>
-      </div>
-      <div className="min-w-0 text-[13px] font-[425] text-black/[0.78]">
-        {children}
-      </div>
-    </div>
-  );
-}
-
-function DetailSection({
-  title,
-  action,
-  children,
-}: {
-  title: string;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="border-b border-black/[0.07] py-[20px] last:border-b-0">
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <h3 className="text-[13px] font-[500] text-black/[0.82]">{title}</h3>
-        {action}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-
-function decodeRedditMarkdownEntities(value: string) {
-  return value
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replaceAll("&apos;", "'");
-}
-
-function stripRedditMarkdownForPreview(value: string) {
-  return decodeRedditMarkdownEntities(value || "")
-    .replace(/\[([^\]]+)\]\((?:https?:\/\/|\/)[^)]+\)/g, "$1")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/^\s{0,3}>\s?/gm, "")
-    .replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, "")
-    .replace(/(?:\*\*|__|~~|`|\*|_)/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function renderRedditInlineMarkdown(
-  value: string,
-  keyPrefix: string,
-): React.ReactNode[] {
-  const tokenPattern =
-    /(\[[^\]\n]+\]\((?:https?:\/\/|\/)[^)\n]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_)/g;
-  const nodes: React.ReactNode[] = [];
-  let lastIndex = 0;
-  let tokenIndex = 0;
-
-  for (const match of value.matchAll(tokenPattern)) {
-    const index = match.index ?? 0;
-    const token = match[0];
-
-    if (index > lastIndex) {
-      nodes.push(value.slice(lastIndex, index));
-    }
-
-    const key = `${keyPrefix}-${tokenIndex}`;
-
-    if (token.startsWith("[")) {
-      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-
-      if (linkMatch) {
-        const [, label, href] = linkMatch;
-
-        nodes.push(
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(event) => event.stopPropagation()}
-            className="font-[500] text-[#3f6fae] underline decoration-[#3f6fae]/35 underline-offset-[2px] hover:decoration-[#3f6fae]"
-          >
-            {renderRedditInlineMarkdown(label, `${key}-label`)}
-          </a>,
-        );
-      } else {
-        nodes.push(token);
-      }
-    } else if (
-      (token.startsWith("**") && token.endsWith("**")) ||
-      (token.startsWith("__") && token.endsWith("__"))
-    ) {
-      nodes.push(
-        <strong key={key} className="font-[650] text-black/[0.9]">
-          {renderRedditInlineMarkdown(token.slice(2, -2), `${key}-strong`)}
-        </strong>,
-      );
-    } else if (token.startsWith("~~") && token.endsWith("~~")) {
-      nodes.push(
-        <del key={key} className="text-black/55">
-          {renderRedditInlineMarkdown(token.slice(2, -2), `${key}-strike`)}
-        </del>,
-      );
-    } else if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code
-          key={key}
-          className="rounded-[4px] bg-black/[0.055] px-[4px] py-[1px] font-mono text-[0.88em] text-black/[0.78]"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (
-      (token.startsWith("*") && token.endsWith("*")) ||
-      (token.startsWith("_") && token.endsWith("_"))
-    ) {
-      nodes.push(
-        <em key={key} className="italic">
-          {renderRedditInlineMarkdown(token.slice(1, -1), `${key}-em`)}
-        </em>,
-      );
-    } else {
-      nodes.push(token);
-    }
-
-    lastIndex = index + token.length;
-    tokenIndex += 1;
+function readStoredWorkspaceContext(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
   }
 
-  if (lastIndex < value.length) {
-    nodes.push(value.slice(lastIndex));
-  }
-
-  return nodes;
+  return {
+    organisationId:
+      cleanId(
+        window.localStorage.getItem("bantico:organisationId") ||
+        window.localStorage.getItem("organisationId") ||
+        window.localStorage.getItem("organizationId") ||
+        ""
+      ),
+    workspaceId:
+      cleanId(
+        window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+        window.localStorage.getItem("bantico:workspaceId") ||
+        window.localStorage.getItem("workspaceId") ||
+        ""
+      ),
+  };
 }
 
-function renderRedditInlineLines(
-  lines: string[],
-  keyPrefix: string,
+function persistWorkspaceContext(
+  context: BanticoWorkspaceContext
 ) {
-  return lines.map((line, index) => (
-    <React.Fragment key={`${keyPrefix}-line-${index}`}>
-      {index > 0 ? <br /> : null}
-      {renderRedditInlineMarkdown(line, `${keyPrefix}-${index}`)}
-    </React.Fragment>
-  ));
+  if (typeof window === "undefined") return;
+
+  window.localStorage.setItem(
+    "bantico:organisationId",
+    context.organisationId
+  );
+  window.localStorage.setItem(
+    "bantico:selectedWorkspaceId",
+    context.workspaceId
+  );
 }
 
-function RedditMarkdown({
-  value,
-  className = "",
-}: {
-  value: string;
-  className?: string;
-}) {
-  const source = decodeRedditMarkdownEntities(value || "")
-    .replace(/\r\n?/g, "\n")
-    .trim();
+type SyncRedditChatsResult = {
+  success?: boolean;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  messagesSynced?: number;
+};
 
-  if (!source) return null;
+type CallableResponse<T> = {
+  result?: T;
+  error?: {
+    message?: string;
+  };
+};
 
-  const lines = source.split("\n");
-  const blocks: React.ReactNode[] = [];
-  let index = 0;
-  let blockIndex = 0;
+async function syncRedditChatsFromZernio(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext
+): Promise<SyncRedditChatsResult> {
+  const idToken = await user.getIdToken();
 
-  const isBlockStart = (line: string) =>
-    /^\s*$/.test(line) ||
-    /^\s{0,3}#{1,6}\s+/.test(line) ||
-    /^\s{0,3}>\s?/.test(line) ||
-    /^\s{0,3}[-+*]\s+/.test(line) ||
-    /^\s{0,3}\d+[.)]\s+/.test(line) ||
-    /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
-
-  while (index < lines.length) {
-    const current = lines[index];
-
-    if (!current.trim()) {
-      index += 1;
-      continue;
+  const response = await fetch(
+    SYNC_REDDIT_CHATS_URL,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: {
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+        },
+      }),
     }
+  );
 
-    const key = `reddit-markdown-${blockIndex}`;
-    const heading = current.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+  const payload = (await response
+    .json()
+    .catch(() => ({}))) as CallableResponse<SyncRedditChatsResult>;
 
-    if (heading) {
-      const level = heading[1].length;
-      const headingClass =
-        level <= 2
-          ? "text-[18px] font-[650] leading-[1.35]"
-          : "text-[15px] font-[650] leading-[1.45]";
-
-      blocks.push(
-        <div
-          key={key}
-          className={`mb-2 mt-3 first:mt-0 ${headingClass} text-black/[0.9]`}
-        >
-          {renderRedditInlineMarkdown(heading[2], `${key}-heading`)}
-        </div>,
-      );
-      index += 1;
-      blockIndex += 1;
-      continue;
-    }
-
-    if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(current)) {
-      blocks.push(
-        <div key={key} className="my-3 h-px bg-black/[0.09]" />,
-      );
-      index += 1;
-      blockIndex += 1;
-      continue;
-    }
-
-    if (/^\s{0,3}>\s?/.test(current)) {
-      const quoteLines: string[] = [];
-
-      while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
-        quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
-        index += 1;
-      }
-
-      blocks.push(
-        <blockquote
-          key={key}
-          className="mb-3 border-l-2 border-black/[0.14] pl-3 text-black/65 last:mb-0"
-        >
-          {renderRedditInlineLines(quoteLines, `${key}-quote`)}
-        </blockquote>,
-      );
-      blockIndex += 1;
-      continue;
-    }
-
-    if (/^\s{0,3}[-+*]\s+/.test(current)) {
-      const items: string[] = [];
-
-      while (index < lines.length && /^\s{0,3}[-+*]\s+/.test(lines[index])) {
-        items.push(lines[index].replace(/^\s{0,3}[-+*]\s+/, ""));
-        index += 1;
-      }
-
-      blocks.push(
-        <ul
-          key={key}
-          className="mb-3 list-disc space-y-1 pl-[22px] marker:text-black/45 last:mb-0"
-        >
-          {items.map((item, itemIndex) => (
-            <li key={`${key}-item-${itemIndex}`} className="pl-1">
-              {renderRedditInlineMarkdown(item, `${key}-item-${itemIndex}`)}
-            </li>
-          ))}
-        </ul>,
-      );
-      blockIndex += 1;
-      continue;
-    }
-
-    if (/^\s{0,3}\d+[.)]\s+/.test(current)) {
-      const items: string[] = [];
-
-      while (
-        index < lines.length &&
-        /^\s{0,3}\d+[.)]\s+/.test(lines[index])
-      ) {
-        items.push(lines[index].replace(/^\s{0,3}\d+[.)]\s+/, ""));
-        index += 1;
-      }
-
-      blocks.push(
-        <ol
-          key={key}
-          className="mb-3 list-decimal space-y-1 pl-[24px] marker:text-black/55 last:mb-0"
-        >
-          {items.map((item, itemIndex) => (
-            <li key={`${key}-item-${itemIndex}`} className="pl-1">
-              {renderRedditInlineMarkdown(item, `${key}-item-${itemIndex}`)}
-            </li>
-          ))}
-        </ol>,
-      );
-      blockIndex += 1;
-      continue;
-    }
-
-    const paragraphLines = [current];
-    index += 1;
-
-    while (
-      index < lines.length &&
-      lines[index].trim() &&
-      !isBlockStart(lines[index])
-    ) {
-      paragraphLines.push(lines[index]);
-      index += 1;
-    }
-
-    blocks.push(
-      <p key={key} className="mb-3 last:mb-0">
-        {renderRedditInlineLines(paragraphLines, `${key}-paragraph`)}
-      </p>,
+  if (!response.ok || payload.error) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit inbox sync failed with status ${response.status}.`
     );
-    blockIndex += 1;
   }
 
-  return (
-    <div
-      className={`select-text break-words text-[15px] font-[425] leading-[1.6] tracking-[0] text-black/[0.85] ${className}`}
-    >
-      {blocks}
-    </div>
-  );
+  return payload.result ?? {};
 }
 
-function MessageActivityItem({
-  message,
-  isLast,
-  conversation,
-  onCopy,
-}: {
-  message: RedditMessageItem;
-  isLast: boolean;
-  conversation: ConversationItem;
-  onCopy: (message: RedditMessageItem) => void;
-}) {
-  const outgoing = isOutgoingMessage(message.direction);
-  const displayUsername = outgoing
-    ? "you"
-    : message.senderName || conversation.username;
+async function resolveWorkspaceContext(
+  user: User
+): Promise<BanticoWorkspaceContext> {
+  const stored =
+    readStoredWorkspaceContext();
 
-  return (
-    <article className="mx-1.5 grid grid-cols-[24px_minmax(0,1fr)] gap-1.5">
-      <div className="flex flex-col items-center">
-        <div className="flex h-7 w-6 items-center justify-center">
-          <PersonAvatar
-            username={displayUsername}
-            avatarUrl={outgoing ? undefined : conversation.avatarUrl}
-            size={18}
-          />
-        </div>
-        {!isLast ? (
-          <div className="w-px flex-1 origin-center scale-x-50 rounded-full bg-black/25" />
-        ) : null}
-      </div>
-
-      <div className="group/activityparent min-w-0 pb-[13px]">
-        <div className="flex w-full items-start justify-between">
-          <div className="min-w-0 flex-1 pb-[3px] pr-3 pt-[5px] text-left">
-            <span className="block min-w-0 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/75">
-              <span className="font-[500] text-black/[0.85]">
-                {outgoing ? "You sent a message" : `u/${displayUsername} sent you a message`}
-              </span>{" "}
-              {message.createdAt ? (
-                <span className="text-black/50">
-                  · {formatMessageTimestamp(message.createdAt)}
-                </span>
-              ) : null}
-            </span>
-          </div>
-
-          <div className="flex h-7 w-6 shrink-0 items-center justify-center opacity-0 transition group-hover/activityparent:opacity-100 focus-within:opacity-100">
-            <button
-              type="button"
-              aria-label="Copy message"
-              onClick={() => onCopy(message)}
-              className="grid h-6 w-6 place-items-center rounded-[6px] text-black/60 hover:bg-black/[0.04]"
-            >
-              <Copy className="h-[13px] w-[13px]" />
-            </button>
-          </div>
-        </div>
-
-        <RedditMarkdown value={message.message} />
-
-      </div>
-    </article>
-  );
-}
-
-function EmptyTab({
-  label,
-  icon: TabIcon = File,
-}: {
-  label: string;
-  icon?: React.ComponentType<{
-    className?: string;
-    strokeWidth?: number;
-  }>;
-}) {
-  return (
-    <div className="flex h-full min-h-[500px] items-center justify-center bg-[#FAFAFA]">
-      <div className="text-center">
-        <div className="mx-auto flex h-[42px] w-[42px] items-center justify-center rounded-[12px] border border-[#e5e6e8] bg-[#FAFAFA] text-[#85888d]">
-          <TabIcon className="h-[18px] w-[18px]" strokeWidth={1.6} />
-        </div>
-        <p className="mt-[10px] text-[13px] font-[500] text-[#404247]">
-          No {label.toLowerCase()} yet
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function ChatMessagesView({
-  workspaceContext,
-  conversation,
-  messages,
-  leadDetails,
-  relationshipSaved,
-  relationshipResolved,
-  onToggleSaved,
-  onToggleResolved,
-}: {
-  workspaceContext: BanticoWorkspaceContext;
-  conversation: ConversationItem;
-  messages: RedditMessageItem[];
-  leadDetails: LeadDetails;
-  relationshipSaved: boolean;
-  relationshipResolved: boolean;
-  onToggleSaved: () => void;
-  onToggleResolved: () => void;
-}) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const [replyText, setReplyText] = useState("");
-  const [replyNotice, setReplyNotice] = useState("");
-  const [replyNoticeTone, setReplyNoticeTone] = useState<"success" | "error">(
-    "success",
-  );
-  const [isSendingReply, setIsSendingReply] = useState(false);
-  const [relationshipMenuOpen, setRelationshipMenuOpen] = useState(false);
-
-  const incomingMessages = useMemo(
-    () => messages.filter((message) => !isOutgoingMessage(message.direction)),
-    [messages],
-  );
-  const outgoingMessages = useMemo(
-    () => messages.filter((message) => isOutgoingMessage(message.direction)),
-    [messages],
-  );
-  const latestMessage = messages.at(-1);
-  const latestIncomingMessage = incomingMessages.at(-1);
-  const needsReply = Boolean(
-    latestMessage && !isOutgoingMessage(latestMessage.direction),
-  );
-  const capturedValues = [
-    leadDetails.fullName,
-    leadDetails.email,
-    leadDetails.company,
-    leadDetails.website,
-    leadDetails.role,
-    leadDetails.location,
-    leadDetails.need,
-    leadDetails.source,
-  ].filter(Boolean).length;
-  const conversationSummary = useMemo(() => {
-    if (messages.length === 0) {
-      return "No Reddit messages have been synced for this conversation yet.";
-    }
-
-    return `This conversation contains ${messages.length} ${
-      messages.length === 1 ? "message" : "messages"
-    }. ${incomingMessages.length} ${
-      incomingMessages.length === 1 ? "message was" : "messages were"
-    } sent by u/${conversation.username}, and ${outgoingMessages.length} ${
-      outgoingMessages.length === 1 ? "reply was" : "replies were"
-    } sent by you. ${
-      capturedValues > 0
-        ? `${capturedValues} useful ${
-            capturedValues === 1 ? "detail was" : "details were"
-          } captured from the conversation.`
-        : "No additional contact or company details have been captured yet."
-    }`;
-  }, [
-    capturedValues,
-    conversation.username,
-    incomingMessages.length,
-    messages.length,
-    outgoingMessages.length,
-  ]);
-
-  useEffect(() => {
-    setReplyText("");
-    setReplyNotice("");
-    setReplyNoticeTone("success");
-    setIsSendingReply(false);
-    setRelationshipMenuOpen(false);
-
-    const frame = window.requestAnimationFrame(() => {
-      if (scrollContainerRef.current) {
-        scrollContainerRef.current.scrollTop = 0;
-      }
-    });
-
-    return () => window.cancelAnimationFrame(frame);
-  }, [conversation.id]);
-
-  const submitReply = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
-    const cleanedReply = replyText.trim();
-
-    if (!cleanedReply || isSendingReply) {
-      return;
-    }
-
-    const currentUser = auth.currentUser;
-
-    if (!currentUser) {
-      setReplyNoticeTone("error");
-      setReplyNotice("You must be signed in to send a Reddit reply.");
-      return;
-    }
-
-    setIsSendingReply(true);
-    setReplyNotice("");
-
-    try {
-      const sendResult = await callSendRedditChatMessage({
-        user: currentUser,
-        workspaceContext,
-        conversation,
-        message: cleanedReply,
-      });
-
-      identifyMixpanelUser(currentUser.uid);
-      trackMixpanel("Reply Sent", {
-        source: "reddit_chats",
-        platform: "reddit",
-        messageLength: cleanedReply.length,
-        previousMessageCount: messages.length,
-        wasFollowUp: Boolean(
-          messages.at(-1) &&
-            !isOutgoingMessage(messages.at(-1)?.direction),
-        ),
-      });
-
-      setReplyText("");
-      setReplyNoticeTone("success");
-      setReplyNotice("Sent on Reddit.");
-    } catch (error) {
-      console.error("Could not send Reddit reply:", error);
-      setReplyNoticeTone("error");
-      setReplyNotice(
-        error instanceof Error
-          ? error.message
-          : "Could not send the Reddit reply.",
+  if (
+    stored.organisationId &&
+    stored.workspaceId
+  ) {
+    const workspaceSnapshot =
+      await getDoc(
+        doc(
+          db,
+          "Organisation",
+          stored.organisationId,
+          "WorkSpace",
+          stored.workspaceId
+        )
       );
-    } finally {
-      setIsSendingReply(false);
+
+    if (workspaceSnapshot.exists()) {
+      persistWorkspaceContext(stored);
+      return stored;
     }
-  };
+  }
 
-  const copyMessage = async (message: RedditMessageItem) => {
-    if (message.message) {
-      await navigator.clipboard.writeText(message.message);
+  const ownedOrganisations =
+    await getDocs(
+      query(
+        collection(db, "Organisation"),
+        where("ownerUid", "==", user.uid),
+        limit(5)
+      )
+    );
 
-      const currentUser = auth.currentUser;
+  const selectedWorkspaceHint =
+    typeof window !== "undefined"
+      ? cleanId(
+          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
+          window.localStorage.getItem("workspaceId") ||
+          ""
+        )
+      : "";
 
-      if (currentUser) {
-        identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Reddit Message Copied", {
-          source: "reddit_chats",
-          platform: "reddit",
-          direction: isOutgoingMessage(message.direction)
-            ? "outgoing"
-            : "incoming",
-        });
+  for (
+    const organisationDocument
+    of ownedOrganisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+
+    const organisationData =
+      organisationDocument.data() as Record<string, unknown>;
+
+    const currentWorkspaceId =
+      cleanId(
+        organisationData.currentWorkspaceId
+      );
+
+    for (
+      const workspaceId
+      of Array.from(
+        new Set(
+          [
+            selectedWorkspaceHint,
+            currentWorkspaceId,
+          ].filter(Boolean)
+        )
+      )
+    ) {
+      const workspaceSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId
+          )
+        );
+
+      if (workspaceSnapshot.exists()) {
+        const context = {
+          organisationId,
+          workspaceId,
+        };
+
+        persistWorkspaceContext(context);
+        return context;
       }
     }
-  };
 
-  return (
-    <div className="relative flex h-full min-h-0 flex-col overflow-hidden !bg-[#FAFAFA]">
-      <div
-        ref={scrollContainerRef}
-        className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-y-none !bg-[#FAFAFA] px-4 pb-[132px] pt-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
-      >
-        <div className="mx-auto flex min-h-0 w-full max-w-[732px] flex-col !bg-[#FAFAFA]">
-          <div className="mb-6 flex items-start gap-4 px-1.5">
-            <PersonAvatar
-              username={conversation.username}
-              avatarUrl={conversation.avatarUrl}
-              size={42}
-            />
-            <div className="min-w-0 pt-[3px]">
-              <h2 className="break-words text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/[0.85]">
-                Chat with u/{conversation.username}
-              </h2>
-              <p className="mt-1 text-[12px] font-[425] text-black/45">
-                {messages.length} {messages.length === 1 ? "message" : "messages"} · Reddit
-              </p>
-            </div>
-          </div>
+    const workspaces =
+      await getDocs(
+        query(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace"
+          ),
+          where("ownerUid", "==", user.uid),
+          limit(5)
+        )
+      );
 
-          <div className="flex grow flex-col gap-[18px] px-1.5 pb-2">
-            <section>
-              <SectionHeader title="Conversation summary" />
-              <p className="select-text text-[15px] font-[425] leading-[1.6] text-black/[0.85]">
-                {conversationSummary}
-              </p>
-            </section>
+    if (!workspaces.empty) {
+      const context = {
+        organisationId,
+        workspaceId:
+          workspaces.docs[0].id,
+      };
 
-            <section>
-              <SectionHeader title="Latest message from lead" />
-              {latestIncomingMessage ? (
-                <RedditMarkdown value={latestIncomingMessage.message} />
-              ) : (
-                <EmptySection>No incoming message found</EmptySection>
-              )}
-            </section>
-
-            <section>
-              <SectionHeader title="Relationship" />
-              <div className="relative flex w-full items-center gap-2 rounded-[7px] py-1 hover:bg-black/[0.025]">
-                <button
-                  type="button"
-                  onClick={() => replyInputRef.current?.focus()}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                >
-                  <PersonAvatar
-                    username={conversation.username}
-                    avatarUrl={conversation.avatarUrl}
-                    size={20}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-black/[0.82]">
-                    u/{conversation.username}
-                  </span>
-                </button>
-
-                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
-                  {leadDetails.stage}
-                </span>
-
-                {relationshipSaved ? (
-                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.violet}`}>
-                    <Check className="h-[10px] w-[10px]" /> Saved
-                  </span>
-                ) : null}
-
-                {relationshipResolved ? (
-                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.green}`}>
-                    <Check className="h-[10px] w-[10px]" /> Resolved
-                  </span>
-                ) : null}
-
-                <button
-                  type="button"
-                  aria-label="Relationship actions"
-                  onClick={() => setRelationshipMenuOpen((current) => !current)}
-                  className="grid h-6 w-6 shrink-0 place-items-center rounded-[6px] text-black/45 hover:bg-black/[0.04] hover:text-black/75"
-                >
-                  <MoreHorizontal className="h-[16px] w-[16px]" />
-                </button>
-
-                {relationshipMenuOpen ? (
-                  <div className="absolute right-0 top-8 z-20 w-[190px] rounded-[9px] border border-black/[0.10] bg-[#FAFAFA] p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.14)]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRelationshipMenuOpen(false);
-                        replyInputRef.current?.focus();
-                      }}
-                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
-                    >
-                      <Reply className="h-[13px] w-[13px]" /> Reply
-                    </button>
-                    <button
-                      type="button"
-                      disabled={relationshipSaved}
-                      onClick={() => {
-                        onToggleSaved();
-                        setRelationshipMenuOpen(false);
-                      }}
-                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035] disabled:cursor-default disabled:opacity-55 disabled:hover:bg-transparent"
-                    >
-                      <ListPlus className="h-[13px] w-[13px]" />
-                      {relationshipSaved
-                        ? "Relationship saved"
-                        : "Save relationship"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onToggleResolved();
-                        setRelationshipMenuOpen(false);
-                      }}
-                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
-                    >
-                      <Check className="h-[13px] w-[13px]" />
-                      {relationshipResolved ? "Mark unresolved" : "Mark resolved"}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            </section>
-
-            <section>
-              <SectionHeader title="Open follow-up" />
-              {needsReply ? (
-                <button
-                  type="button"
-                  onClick={() => replyInputRef.current?.focus()}
-                  className="flex w-full items-center justify-between gap-3 rounded-[7px] py-1 text-left hover:bg-black/[0.025]"
-                >
-                  <span className="truncate text-[13px] font-[425] text-black/[0.78]">
-                    Reply to u/{conversation.username}
-                  </span>
-                  <span className="shrink-0 text-[12px] text-black/45">
-                    {conversation.date || "Now"}
-                  </span>
-                </button>
-              ) : (
-                <EmptySection>No open follow-up</EmptySection>
-              )}
-            </section>
-
-            <section>
-              <SectionHeader
-                title="Activity"
-                action={
-                  messages.length > 0 ? (
-                    <span className="text-[12px] font-[425] text-black/45">
-                      {messages.length} {messages.length === 1 ? "message" : "messages"}
-                    </span>
-                  ) : null
-                }
-              />
-
-              {messages.length === 0 ? (
-                <EmptySection>No messages found</EmptySection>
-              ) : (
-                <div className="pt-0.5">
-                  {messages.map((message, index) => (
-                    <MessageActivityItem
-                      key={message.id}
-                      message={message}
-                      isLast={index === messages.length - 1}
-                      conversation={conversation}
-                      onCopy={(selectedMessage) => void copyMessage(selectedMessage)}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
-      </div>
-
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-5 pb-2 pt-8">
-        <div className="pointer-events-auto mx-auto w-full max-w-[732px] px-1.5">
-          <form
-            onSubmit={submitReply}
-            className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-[#fff] px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
-          >
-            <div className="mb-1 flex items-center justify-between gap-3">
-              <span className={`${PASTEL_PILL_BASE} max-w-[280px] ${PASTEL_PILL.indigo}`}>
-                <MessageSquare className="h-[11px] w-[11px]" />
-                <span className="truncate">
-                  Replying to u/{conversation.username}
-                </span>
-              </span>
-            </div>
-
-            <textarea
-              ref={replyInputRef}
-              value={replyText}
-              onChange={(event) => {
-                setReplyText(event.target.value);
-                if (replyNotice) {
-                  setReplyNotice("");
-                }
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
-              }}
-              rows={1}
-              placeholder="Write a Reddit reply"
-              disabled={isSendingReply}
-              className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30 disabled:cursor-wait"
-            />
-
-            <div className="flex h-7 items-center justify-between">
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  aria-label="Draft reply with AI"
-                  className="grid h-7 w-7 place-items-center rounded-[6px] text-black/60 hover:bg-black/[0.04]"
-                >
-                  <Sparkles className="h-[15px] w-[15px]" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Saved replies"
-                  className="grid h-7 w-7 place-items-center rounded-[6px] text-black/60 hover:bg-black/[0.04]"
-                >
-                  <Bookmark className="h-[15px] w-[15px]" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  aria-label="Attach file"
-                  className="grid h-7 w-7 place-items-center rounded-[6px] text-black/60 hover:bg-black/[0.04]"
-                >
-                  <Paperclip className="h-[15px] w-[15px]" />
-                </button>
-                <button
-                  type="submit"
-                  aria-label="Send Reddit reply"
-                  disabled={!replyText.trim() || isSendingReply}
-                  className="grid h-7 w-7 place-items-center rounded-[7px] bg-[#6250EE] text-white transition enabled:hover:bg-[#5745dc] disabled:cursor-default disabled:bg-black/[0.05] disabled:text-black/20"
-                >
-                  {isSendingReply ? (
-                    <LoaderCircle className="h-[14px] w-[14px] animate-spin" />
-                  ) : (
-                    <Send12 className="h-[14px] w-[14px]" strokeWidth={1.8} />
-                  )}
-                </button>
-              </div>
-            </div>
-          </form>
-
-          {replyNotice ? (
-            <p
-              className={`mt-1.5 px-1 text-[11px] ${
-                replyNoticeTone === "error"
-                  ? "text-[#A94442]"
-                  : "text-[#4D744F]"
-              }`}
-            >
-              {replyNotice}
-            </p>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ActivityView({
-  conversation,
-  messages,
-}: {
-  conversation: ConversationItem;
-  messages: RedditMessageItem[];
-}) {
-  const copyMessage = async (message: RedditMessageItem) => {
-    if (message.message) {
-      await navigator.clipboard.writeText(message.message);
+      persistWorkspaceContext(context);
+      return context;
     }
-  };
+  }
 
-  return (
-    <div className="h-full overflow-y-auto bg-[#FAFAFA] px-4 py-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-      <div className="mx-auto w-full max-w-[732px] px-1.5">
-        <h2 className="text-[24px] font-[500] tracking-[-0.0125em] text-black/[0.85]">
-          Activity with u/{conversation.username}
-        </h2>
-        <p className="mt-1 text-[12px] text-black/45">
-          Complete Reddit conversation history
-        </p>
+  const organisations =
+    await getDocs(
+      query(
+        collection(db, "Organisation"),
+        limit(25)
+      )
+    );
 
-        <div className="mt-7">
-          {messages.length === 0 ? (
-            <EmptySection>No messages found</EmptySection>
-          ) : (
-            messages.map((message, index) => (
-              <MessageActivityItem
-                key={message.id}
-                message={message}
-                isLast={index === messages.length - 1}
-                conversation={conversation}
-                onCopy={(selectedMessage) => void copyMessage(selectedMessage)}
-              />
-            ))
-          )}
-        </div>
-      </div>
-    </div>
+  for (
+    const organisationDocument
+    of organisations.docs
+  ) {
+    const organisationId =
+      organisationDocument.id;
+
+    const workspaces =
+      await getDocs(
+        query(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace"
+          ),
+          limit(25)
+        )
+      );
+
+    for (
+      const workspaceDocument
+      of workspaces.docs
+    ) {
+      const memberSnapshot =
+        await getDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceDocument.id,
+            "People",
+            user.uid
+          )
+        );
+
+      if (!memberSnapshot.exists()) {
+        continue;
+      }
+
+      const memberData =
+        memberSnapshot.data() as Record<string, unknown>;
+
+      const status =
+        cleanText(memberData.status)
+          .toLowerCase();
+
+      if (
+        memberData.active === false ||
+        status === "disabled" ||
+        status === "inactive" ||
+        status === "removed"
+      ) {
+        continue;
+      }
+
+      const context = {
+        organisationId,
+        workspaceId:
+          workspaceDocument.id,
+      };
+
+      persistWorkspaceContext(context);
+      return context;
+    }
+  }
+
+  throw new Error(
+    "Your Bantico Organisation / WorkSpace could not be found."
   );
 }
 
-function RelationshipView({
-  conversation,
-  messages,
-  leadDetails,
-  relationshipSaved,
-  relationshipResolved,
-  onToggleSaved,
-  onToggleResolved,
-}: {
-  conversation: ConversationItem;
-  messages: RedditMessageItem[];
-  leadDetails: LeadDetails;
-  relationshipSaved: boolean;
-  relationshipResolved: boolean;
-  onToggleSaved: () => void;
-  onToggleResolved: () => void;
-}) {
-  const latestMessage = messages.at(-1);
-  const needsReply = Boolean(
-    latestMessage && !isOutgoingMessage(latestMessage.direction),
-  );
-  const capturedValues = [
-    leadDetails.fullName,
-    leadDetails.email,
-    leadDetails.company,
-    leadDetails.website,
-    leadDetails.role,
-    leadDetails.location,
-    leadDetails.need,
-    leadDetails.source,
-  ].filter(Boolean).length;
 
+function SearchIcon() {
   return (
-    <div className="h-full overflow-y-auto bg-[#FAFAFA] px-4 py-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-      <div className="mx-auto w-full max-w-[732px] px-1.5">
-        <div className="flex items-start justify-between gap-5">
-          <div className="flex min-w-0 items-start gap-4">
-            <PersonAvatar
-              username={conversation.username}
-              avatarUrl={conversation.avatarUrl}
-              size={42}
-            />
-            <div className="min-w-0 pt-[3px]">
-              <h2 className="break-words text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/[0.85]">
-                u/{conversation.username}
-              </h2>
-              <p className="mt-1 text-[12px] text-black/45">
-                Reddit relationship · {leadDetails.stage}
-              </p>
-            </div>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <circle
+        cx="7"
+        cy="7"
+        r="4.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path
+        d="M10.5 10.5L14 14"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function ComposeIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M7 2.5H3.75A1.75 1.75 0 0 0 2 4.25v8A1.75 1.75 0 0 0 3.75 14h8A1.75 1.75 0 0 0 13.5 12.25V9"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M6 10L6.45 7.95L11.55 2.85a1.3 1.3 0 0 1 1.84 0l.76.76a1.3 1.3 0 0 1 0 1.84L9.05 10.55L7 11l-1-.99Z"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function ChevronDown() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+      <path
+        d="M3 4.5L6 7.5L9 4.5"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function EmojiIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+      <circle
+        cx="12"
+        cy="12"
+        r="9"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <circle cx="9" cy="10" r="1" fill="currentColor" />
+      <circle cx="15" cy="10" r="1" fill="currentColor" />
+      <path
+        d="M8.5 14.5C9.4 15.6 10.55 16.2 12 16.2C13.45 16.2 14.6 15.6 15.5 14.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function SendIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M2 8L14 2.5L10.5 13.5L7.5 9.5L2 8Z"
+        fill="currentColor"
+      />
+    </svg>
+  );
+}
+
+function MoreIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <circle cx="3" cy="8" r="1" fill="currentColor" />
+      <circle cx="8" cy="8" r="1" fill="currentColor" />
+      <circle cx="13" cy="8" r="1" fill="currentColor" />
+    </svg>
+  );
+}
+
+function InboxThreadSkeleton() {
+  return (
+    <>
+      {Array.from({ length: 7 }).map((_, index) => (
+        <div className="thread-skeleton-row" key={index} aria-hidden="true">
+          <div className="thread-skeleton-avatar inbox-skeleton" />
+          <div className="thread-skeleton-copy">
+            <div className="thread-skeleton-name inbox-skeleton" />
+            <div className="thread-skeleton-preview inbox-skeleton" />
           </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={onToggleSaved}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-black/[0.08] px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
-            >
-              {relationshipSaved ? (
-                <Check className="h-[13px] w-[13px]" />
-              ) : (
-                <ListPlus className="h-[13px] w-[13px]" />
-              )}
-              {relationshipSaved ? "Saved" : "Save relationship"}
-            </button>
-            <button
-              type="button"
-              onClick={onToggleResolved}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-black/[0.08] px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
-            >
-              <Check className="h-[13px] w-[13px]" />
-              {relationshipResolved ? "Resolved" : "Mark resolved"}
-            </button>
-          </div>
         </div>
-
-        <div className="mt-7">
-          <DetailSection title="Details">
-            <div className="space-y-[1px]">
-              <DetailRow
-                icon={<Hash className="h-[13px] w-[13px]" />}
-                label="Reddit profile"
-              >
-                u/{conversation.username}
-              </DetailRow>
-              <DetailRow
-                icon={<UserRound className="h-[13px] w-[13px]" />}
-                label="Full name"
-              >
-                {leadDetails.fullName || (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-              <DetailRow
-                icon={<AtSign className="h-[13px] w-[13px]" />}
-                label="Email"
-              >
-                {leadDetails.email ? (
-                  <a href={`mailto:${leadDetails.email}`} className="hover:underline">
-                    {leadDetails.email}
-                  </a>
-                ) : (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-              <DetailRow
-                icon={<MapPin className="h-[13px] w-[13px]" />}
-                label="Location"
-              >
-                {leadDetails.location || (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-            </div>
-          </DetailSection>
-
-          <DetailSection title="Company">
-            <div className="space-y-[1px]">
-              <DetailRow
-                icon={<Building2 className="h-[13px] w-[13px]" />}
-                label="Company name"
-              >
-                {leadDetails.company || (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-              <DetailRow
-                icon={<Globe2 className="h-[13px] w-[13px]" />}
-                label="Website"
-              >
-                {leadDetails.website ? (
-                  <a
-                    href={toWebsiteHref(leadDetails.website)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="hover:underline"
-                  >
-                    {leadDetails.website}
-                  </a>
-                ) : (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-              <DetailRow
-                icon={<CircleUserRound className="h-[13px] w-[13px]" />}
-                label="Role"
-              >
-                {leadDetails.role || (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-            </div>
-          </DetailSection>
-
-          <DetailSection title="Opportunity">
-            <div className="space-y-[1px]">
-              <DetailRow
-                icon={<Tag className="h-[13px] w-[13px]" />}
-                label="What they need"
-              >
-                {leadDetails.need || (
-                  <span className="text-black/30">Not provided yet</span>
-                )}
-              </DetailRow>
-              <DetailRow
-                icon={<Link2 className="h-[13px] w-[13px]" />}
-                label="Source"
-              >
-                {leadDetails.source || "Reddit chat"}
-              </DetailRow>
-              <DetailRow
-                icon={<Rows3 className="h-[13px] w-[13px]" />}
-                label="Stage"
-              >
-                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
-                  {leadDetails.stage}
-                </span>
-              </DetailRow>
-            </div>
-          </DetailSection>
-
-          <DetailSection title="Conversation">
-            <div className="space-y-[1px]">
-              <DetailRow
-                icon={<MessageSquare className="h-[13px] w-[13px]" />}
-                label="Messages"
-              >
-                {messages.length}
-              </DetailRow>
-              <DetailRow
-                icon={<Reply className="h-[13px] w-[13px]" />}
-                label="Need reply"
-              >
-                <span
-                  className={`${PASTEL_PILL_BASE} ${
-                    needsReply
-                      ? PASTEL_PILL.orange
-                      : PASTEL_PILL.green
-                  }`}
-                >
-                  {needsReply ? "Yes" : "No"}
-                </span>
-              </DetailRow>
-              <DetailRow
-                icon={<Sparkles className="h-[13px] w-[13px]" />}
-                label="Captured"
-              >
-                {capturedValues} {capturedValues === 1 ? "value" : "values"}
-              </DetailRow>
-              <DetailRow
-                icon={<FileText className="h-[13px] w-[13px]" />}
-                label="Updated"
-              >
-                {conversation.date || "Not available"}
-              </DetailRow>
-            </div>
-          </DetailSection>
-
-          <DetailSection title="Contact actions">
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={onToggleSaved}
-                className="inline-flex h-8 items-center gap-2 rounded-[7px] border border-black/[0.08] px-2.5 text-[12.5px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
-              >
-                <ListPlus className="h-[13px] w-[13px]" /> Add to list
-              </button>
-              <button
-                type="button"
-                className="inline-flex h-8 items-center gap-2 rounded-[7px] border border-black/[0.08] px-2.5 text-[12.5px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
-              >
-                <ClipboardList className="h-[13px] w-[13px]" /> Create task
-              </button>
-              {leadDetails.email ? (
-                <a
-                  href={`mailto:${leadDetails.email}`}
-                  className="inline-flex h-8 items-center gap-2 rounded-[7px] border border-black/[0.08] px-2.5 text-[12.5px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
-                >
-                  <Mail className="h-[13px] w-[13px]" /> Compose email
-                </a>
-              ) : null}
-            </div>
-          </DetailSection>
-        </div>
-      </div>
-    </div>
+      ))}
+    </>
   );
 }
 
-function LoadingChats() {
+function InboxChatSkeleton() {
   return (
-    <div className="flex h-full min-h-[300px] items-center justify-center">
-      <div className="flex items-center gap-[8px] text-[12.5px] text-[#777a80]">
-        <LoaderCircle className="h-[16px] w-[16px] animate-spin" />
-        Loading Reddit chats…
+    <div className="chat-skeleton" aria-hidden="true">
+      <div className="chat-skeleton-header">
+        <div className="chat-skeleton-header-avatar inbox-skeleton" />
+        <div className="chat-skeleton-header-copy">
+          <div className="chat-skeleton-header-name inbox-skeleton" />
+          <div className="chat-skeleton-header-sub inbox-skeleton" />
+        </div>
+      </div>
+
+      <div className="chat-skeleton-body">
+        <div className="chat-skeleton-profile inbox-skeleton" />
+        <div className="chat-skeleton-profile-name inbox-skeleton" />
+        <div className="chat-skeleton-profile-sub inbox-skeleton" />
+
+        <div className="chat-skeleton-messages">
+          <div className="chat-skeleton-bubble left inbox-skeleton" />
+          <div className="chat-skeleton-bubble right inbox-skeleton" />
+          <div className="chat-skeleton-bubble left inbox-skeleton" />
+        </div>
+      </div>
+
+      <div className="chat-skeleton-composer">
+        <div className="chat-skeleton-composer-inner inbox-skeleton" />
       </div>
     </div>
   );
 }
 
-export default function ChatsRecordPage() {
-  const [activeTab, setActiveTab] = useState<RightTab>("messages");
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+function IntentBadge({ value }: { value?: Conversation["intent"] }) {
+  if (!value) return null;
+
+  const className =
+    value === "Interested" || value === "Demo"
+      ? "green"
+      : value === "Pricing"
+        ? "purple"
+        : value === "Follow up"
+          ? "neutral"
+          : "neutral";
+
+  return <span className={`intent-badge ${className}`}>{value}</span>;
+}
+
+export default function BanticoInboxPage() {
+  const [tab, setTab] = useState<InboxTab>("primary");
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState("");
+  const [draft, setDraft] = useState("");
+  const [emojiOpen, setEmojiOpen] = useState(false);
+
+  const messageAreaRef =
+    useRef<HTMLDivElement | null>(null);
+
   const [workspaceContext, setWorkspaceContext] =
     useState<BanticoWorkspaceContext | null>(null);
-  const [workspaceReady, setWorkspaceReady] = useState(false);
-  const [authReady, setAuthReady] = useState(false);
-  const [conversations, setConversations] = useState<ConversationItem[]>([]);
-  const [selectedConversationId, setSelectedConversationId] = useState("");
-  const [selectedMessages, setSelectedMessages] = useState<RedditMessageItem[]>([]);
-  const [loadingChats, setLoadingChats] = useState(true);
-  const [loadingMessages, setLoadingMessages] = useState(false);
-  const [syncingChats, setSyncingChats] = useState(false);
-  const [loadError, setLoadError] = useState("");
-  const [syncSummary, setSyncSummary] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [starred, setStarred] = useState(false);
-  const [rightPanelWidth, setRightPanelWidth] = useState(1050);
-  const [relationshipSaved, setRelationshipSaved] = useState(false);
-  const [relationshipResolved, setRelationshipResolved] = useState(false);
-  const [savingRelationship, setSavingRelationship] = useState(false);
+  const [conversations, setConversations] =
+    useState<Conversation[]>([]);
+  const [messagesByConversation, setMessagesByConversation] =
+    useState<Record<string, Message[]>>({});
+  const [inboxLoading, setInboxLoading] = useState(true);
+  const [inboxError, setInboxError] = useState("");
 
-  const autoSyncedUidRef = useRef<string | null>(null);
-  const persistedRelationshipEmailRef = useRef("");
-  const chatsViewedRef = useRef(false);
-
-  const runChatSync = useCallback(async (force = false) => {
-    const user = auth.currentUser;
-
-    if (!user) {
-      setLoadError("You must be signed in before Reddit chats can be loaded.");
-      return;
-    }
-
-    if (!workspaceContext) {
-      setLoadError("Bantico workspace is still loading.");
-      return;
-    }
-
-    const syncKey =
-      `${user.uid}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
-
-    if (!force && SYNCED_USERS_THIS_PAGE_LOAD.has(syncKey)) {
-      return;
-    }
-
-    SYNCED_USERS_THIS_PAGE_LOAD.add(syncKey);
-    setSyncingChats(true);
-    setLoadError("");
-    setSyncSummary("");
-
-    try {
-      const result = await callRedditChatSync(
-        user,
-        workspaceContext,
-      );
-      const syncedConversations = result.conversationsSynced ?? 0;
-      const syncedMessages = result.messagesSynced ?? 0;
-
-      setSyncSummary(
-        `${syncedConversations} conversations and ${syncedMessages} messages synced`,
-      );
-
-      identifyMixpanelUser(user.uid);
-      trackMixpanel("Reddit Chats Synced", {
-        source: "reddit_chats",
-        platform: "reddit",
-        syncMethod: force ? "manual" : "automatic",
-        conversationCount: syncedConversations,
-        messageCount: syncedMessages,
-      });
-    } catch (error) {
-      SYNCED_USERS_THIS_PAGE_LOAD.delete(syncKey);
-      setLoadError(
-        error instanceof Error
-          ? error.message
-          : "Reddit chats could not be synced.",
-      );
-    } finally {
-      setSyncingChats(false);
-    }
-  }, [workspaceContext]);
+  const emojis = [
+    "😀", "😃", "😄", "😁", "😅", "😂", "🙂", "😊",
+    "😍", "🥰", "😎", "🤝", "👍", "🙏", "🔥", "🚀",
+    "💯", "✨", "🎉", "👀", "💬", "❤️", "✅", "🙌",
+  ];
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(
-      auth,
-      (user) => {
-        setCurrentUserId(user?.uid ?? null);
-        setWorkspaceContext(null);
-        setWorkspaceReady(false);
+    let cancelled = false;
 
-        if (!user) {
-          setAuthReady(true);
-          setWorkspaceReady(true);
-          setConversations([]);
-          setSelectedConversationId("");
-          setSelectedMessages([]);
-          setLoadingChats(false);
-          setLoadError("Sign in to load your Reddit chats.");
-          return;
-        }
-
-        setAuthReady(true);
-        setLoadingChats(true);
-        setLoadError("");
-
-        void resolveWorkspaceContext(user)
-          .then((context) => {
-            setWorkspaceContext(context);
-            setWorkspaceReady(true);
-          })
-          .catch((error) => {
+    const unsubscribeAuth =
+      onAuthStateChanged(
+        auth,
+        (user) => {
+          if (!user) {
             setWorkspaceContext(null);
-            setWorkspaceReady(true);
-            setLoadingChats(false);
-            setLoadError(
-              error instanceof Error
-                ? error.message
-                : "Could not resolve the Bantico workspace.",
+            setConversations([]);
+            setMessagesByConversation({});
+            setSelectedId("");
+            setInboxLoading(false);
+            setInboxError(
+              "Please sign in to load Reddit conversations."
             );
-          });
-      },
-      (error) => {
-        setAuthReady(true);
-        setLoadingChats(false);
-        setLoadError(`Could not read Firebase authentication: ${error.message}`);
-      },
-    );
+            return;
+          }
 
-    return unsubscribe;
+          setInboxLoading(true);
+          setInboxError("");
+
+          void resolveWorkspaceContext(user)
+            .then((context) => {
+              if (cancelled) return;
+              setWorkspaceContext(context);
+            })
+            .catch((error) => {
+              if (cancelled) return;
+
+              console.error(
+                "Inbox workspace could not be resolved:",
+                error
+              );
+
+              setWorkspaceContext(null);
+              setConversations([]);
+              setMessagesByConversation({});
+              setSelectedId("");
+              setInboxLoading(false);
+              setInboxError(
+                error instanceof Error
+                  ? error.message
+                  : "Inbox workspace could not be loaded."
+              );
+            });
+        }
+      );
+
+    return () => {
+      cancelled = true;
+      unsubscribeAuth();
+    };
   }, []);
 
   useEffect(() => {
-    if (!currentUserId || !workspaceContext) {
-      if (workspaceReady) {
-        setLoadingChats(false);
-      }
+    if (!workspaceContext) {
       return;
     }
 
-    setLoadingChats(true);
-    setLoadError("");
+    let disposed = false;
+    let syncInFlight = false;
 
-    const chatsReference = collection(
-      getWorkspaceRef(workspaceContext),
-      "redditChats",
-    );
-
-    return onSnapshot(
-      chatsReference,
-      (snapshot) => {
-        const nextConversations = snapshot.docs
-          .map(mapConversationDocument)
-          .filter((conversation) => !isRedditSystemConversation(conversation))
-          .sort(
-            (first, second) =>
-              second.lastActivityAt - first.lastActivityAt ||
-              first.id.localeCompare(second.id),
-          );
-
-        setConversations(nextConversations);
-        setLoadingChats(false);
-        setLoadError("");
-
-        if (!chatsViewedRef.current) {
-          chatsViewedRef.current = true;
-
-          identifyMixpanelUser(currentUserId);
-          trackMixpanel("Reddit Chats Viewed", {
-            source: "reddit_chats",
-            platform: "reddit",
-            conversationCount: nextConversations.length,
-          });
-        }
-      },
-      (error) => {
-        setLoadingChats(false);
-        setLoadError(`Could not load Reddit chats: ${error.message}`);
-      },
-    );
-  }, [
-    currentUserId,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-    workspaceReady,
-  ]);
-
-  useEffect(() => {
-    if (conversations.length === 0) {
-      setSelectedConversationId("");
-      return;
-    }
-
-    const selectedStillExists = conversations.some(
-      (conversation) => conversation.id === selectedConversationId,
-    );
-
-    if (!selectedStillExists) {
-      setSelectedConversationId(conversations[0].id);
-    }
-  }, [conversations, selectedConversationId]);
-
-  const selectedConversation = useMemo(
-    () =>
-      conversations.find(
-        (conversation) => conversation.id === selectedConversationId,
-      ) ?? null,
-    [conversations, selectedConversationId],
-  );
-
-  const openConversation = useCallback(
-    (conversation: ConversationItem) => {
-      if (conversation.id === selectedConversationId) {
+    const runSync = async () => {
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState === "hidden"
+      ) {
         return;
       }
 
-      const currentUser = auth.currentUser;
+      const user = auth.currentUser;
 
-      if (currentUser) {
-        identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Conversation Opened", {
-          source: "reddit_chats",
-          platform: "reddit",
-          messageCount: conversation.messageCount,
-        });
+      if (!user) {
+        return;
       }
 
-      setSelectedConversationId(conversation.id);
-    },
-    [selectedConversationId],
-  );
+      syncInFlight = true;
 
-  useEffect(() => {
-    if (
-      !currentUserId ||
-      !workspaceContext ||
-      !selectedConversation?.firestoreId
-    ) {
-      setSelectedMessages([]);
-      setLoadingMessages(false);
-      return;
-    }
+      try {
+        const result =
+          await syncRedditChatsFromZernio(
+            user,
+            workspaceContext
+          );
 
-    setLoadingMessages(true);
+        console.debug(
+          "[Bantico Inbox] Zernio sync complete:",
+          result
+        );
+      } catch (error) {
+        console.error(
+          "[Bantico Inbox] Zernio sync failed:",
+          error
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
 
-    const messagesReference = collection(
-      getWorkspaceRef(workspaceContext),
-      "redditChats",
-      selectedConversation.firestoreId,
-      "messages",
+    const handleFocus = () => {
+      void runSync();
+    };
+
+    const handlePageShow = () => {
+      void runSync();
+    };
+
+    const handleOnline = () => {
+      void runSync();
+    };
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible"
+      ) {
+        void runSync();
+      }
+    };
+
+    // Sync immediately when Inbox opens.
+    void runSync();
+
+    // Near-real-time upstream sync while Inbox is open.
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runSync();
+        },
+        INBOX_SYNC_INTERVAL_MS
+      );
+
+    window.addEventListener(
+      "focus",
+      handleFocus
     );
-    return onSnapshot(
-      messagesReference,
-      (snapshot) => {
-        const messages = snapshot.docs
-          .map(mapMessageDocument)
-          .filter((message) => message.message)
-          .sort((first, second) => first.createdAt - second.createdAt);
 
-        setSelectedMessages(messages);
-        setLoadingMessages(false);
-      },
-      (error) => {
-        setSelectedMessages([]);
-        setLoadingMessages(false);
-        setLoadError(`Could not load Reddit messages: ${error.message}`);
-      },
+    window.addEventListener(
+      "pageshow",
+      handlePageShow
     );
-  }, [
-    currentUserId,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-    selectedConversation?.firestoreId,
-  ]);
 
-  useEffect(() => {
-    if (!currentUserId || !workspaceContext) {
-      return;
-    }
+    window.addEventListener(
+      "online",
+      handleOnline
+    );
 
-    const syncKey =
-      `${currentUserId}:${workspaceContext.organisationId}:${workspaceContext.workspaceId}`;
-
-    if (autoSyncedUidRef.current === syncKey) {
-      return;
-    }
-
-    autoSyncedUidRef.current = syncKey;
-    void runChatSync();
-  }, [
-    currentUserId,
-    runChatSync,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-  ]);
-
-  useEffect(() => {
-    setRelationshipResolved(false);
-    persistedRelationshipEmailRef.current = "";
-
-    if (!currentUserId || !workspaceContext || !selectedConversation) {
-      setRelationshipSaved(false);
-      return;
-    }
-
-    let cancelled = false;
-
-    const relationshipDocumentId =
-      getRedditRelationshipDocumentId(selectedConversation.username);
-
-    if (!relationshipDocumentId) {
-      setRelationshipSaved(false);
-      return;
-    }
-
-    void getDoc(
-      doc(
-        collection(
-          getWorkspaceRef(workspaceContext),
-          "relationships",
-        ),
-        relationshipDocumentId,
-      ),
-    )
-      .then((snapshot) => {
-        if (cancelled) {
-          return;
-        }
-
-        setRelationshipSaved(snapshot.exists());
-
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          persistedRelationshipEmailRef.current =
-            readString(data.email).toLowerCase() ||
-            readString(data.primaryEmail).toLowerCase();
-        }
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          console.error("Could not load relationship state:", error);
-          setRelationshipSaved(false);
-        }
-      });
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange
+    );
 
     return () => {
-      cancelled = true;
+      disposed = true;
+
+      window.clearInterval(
+        intervalId
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus
+      );
+
+      window.removeEventListener(
+        "pageshow",
+        handlePageShow
+      );
+
+      window.removeEventListener(
+        "online",
+        handleOnline
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange
+      );
     };
-  }, [
-    currentUserId,
-    selectedConversation,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-  ]);
+  }, [workspaceContext]);
 
-  const filteredConversations = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-
-    if (!query) {
-      return conversations;
-    }
-
-    return conversations.filter((conversation) =>
-      [
-        conversation.username,
-        conversation.subject,
-        conversation.preview,
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(query),
-    );
-  }, [conversations, searchQuery]);
-
-  const leadDetails = useMemo(
-    () =>
-      selectedConversation
-        ? extractLeadDetails(selectedConversation, selectedMessages)
-        : null,
-    [selectedConversation, selectedMessages],
-  );
-
-  /*
-   * If an email address appears in a Reddit chat and this person is already
-   * a saved relationship, persist that address on the relationship.
-   *
-   * The Gmail sync then uses the relationship email to connect incoming
-   * Gmail threads back to the same Reddit person.
-   *
-   * Important: seeing an email in a chat does NOT automatically create a
-   * relationship.
-   */
   useEffect(() => {
-    if (
-      !currentUserId ||
-      !workspaceContext ||
-      !selectedConversation ||
-      !leadDetails?.email ||
-      !relationshipSaved
-    ) {
+    if (!workspaceContext) {
       return;
     }
 
-    const normalizedEmail = leadDetails.email.trim().toLowerCase();
+    const chatsRef =
+      collection(
+        db,
+        "Organisation",
+        workspaceContext.organisationId,
+        "WorkSpace",
+        workspaceContext.workspaceId,
+        "redditChats"
+      );
 
-    if (
-      !normalizedEmail ||
-      persistedRelationshipEmailRef.current === normalizedEmail
-    ) {
-      return;
-    }
+    const messageUnsubscribes =
+      new Map<string, () => void>();
 
-    let cancelled = false;
+    /*
+     * Zernio / older backend writes can leave more than one redditChats
+     * document for the same Reddit participant. The Inbox must still show
+     * ONE person = ONE thread.
+     *
+     * Keep each source chat's messages separately, then merge all source
+     * chats that belong to the same normalized Reddit username.
+     */
+    const sourceMessages =
+      new Map<string, Message[]>();
 
-    void persistRedditChatRelationship({
-      workspaceContext,
-      conversation: selectedConversation,
-      leadDetails,
-      createIfMissing: false,
-    })
-      .then((result) => {
-        if (
-          !cancelled &&
-          result.saved &&
-          result.emailChanged
-        ) {
-          persistedRelationshipEmailRef.current = normalizedEmail;
-        }
-      })
-      .catch((error) => {
-        if (!cancelled) {
+    const sourceConversationKeys =
+      new Map<string, string>();
+
+    setInboxLoading(true);
+    setInboxError("");
+
+    console.debug(
+      "[Bantico Inbox] Loading Reddit chats from:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/redditChats`
+    );
+
+    const clearMessageListeners = () => {
+      messageUnsubscribes.forEach(
+        (unsubscribe) => unsubscribe()
+      );
+      messageUnsubscribes.clear();
+      sourceMessages.clear();
+      sourceConversationKeys.clear();
+    };
+
+    const conversationKeyFor = (
+      chatDocumentId: string,
+      conversation: Conversation
+    ) => {
+      const username =
+        normalizeRedditUsername(
+          conversation.username
+        ).toLowerCase();
+
+      return username || chatDocumentId;
+    };
+
+    const mergeMessagesForConversation = (
+      conversationKey: string
+    ) => {
+      const merged =
+        Array.from(
+          sourceConversationKeys.entries()
+        )
+          .filter(
+            ([, key]) =>
+              key === conversationKey
+          )
+          .flatMap(
+            ([sourceChatId]) =>
+              sourceMessages.get(
+                sourceChatId
+              ) || []
+          )
+          .sort(
+            (first, second) =>
+              first.createdAtMs -
+              second.createdAtMs
+          );
+
+      /*
+       * The same Reddit message may be present in multiple Firestore chat
+       * documents. Deduplicate by message content + direction + timestamp,
+       * with message id as an additional fallback.
+       */
+      const seen =
+        new Set<string>();
+
+      const deduped =
+        merged.filter((message) => {
+          const contentKey =
+            [
+              message.direction,
+              message.createdAtMs,
+              message.text.trim(),
+            ].join("|");
+
+          const key =
+            contentKey ||
+            message.id;
+
+          if (seen.has(key)) {
+            return false;
+          }
+
+          seen.add(key);
+          return true;
+        });
+
+      setMessagesByConversation(
+        (current) => ({
+          ...current,
+          [conversationKey]:
+            deduped,
+        })
+      );
+    };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsRef,
+        {
+          includeMetadataChanges: true,
+        },
+        (snapshot) => {
+          /*
+           * Firestore can emit an empty cache snapshot before the server
+           * result arrives. Do not flash "No conversations" in that case.
+           */
+          if (
+            snapshot.metadata.fromCache &&
+            snapshot.empty
+          ) {
+            setInboxLoading(true);
+            return;
+          }
+
+          clearMessageListeners();
+
+          /*
+           * Dedupe ALL redditChats documents by normalized Reddit username.
+           * When duplicates exist, keep the newest chat metadata/preview,
+           * but all source chat documents will contribute messages below.
+           */
+          const conversationByKey =
+            new Map<string, Conversation>();
+
+          snapshot.docs.forEach(
+            (chatDocument) => {
+              const rawConversation =
+                normalizeConversation(
+                  chatDocument.id,
+                  chatDocument.data() as Record<
+                    string,
+                    unknown
+                  >
+                );
+
+              const conversationKey =
+                conversationKeyFor(
+                  chatDocument.id,
+                  rawConversation
+                );
+
+              const conversation: Conversation = {
+                ...rawConversation,
+                id: conversationKey,
+              };
+
+              const existing =
+                conversationByKey.get(
+                  conversationKey
+                );
+
+              if (
+                !existing ||
+                conversation.updatedAtMs >
+                  existing.updatedAtMs
+              ) {
+                conversationByKey.set(
+                  conversationKey,
+                  conversation
+                );
+              } else if (
+                conversation.unread &&
+                !existing.unread
+              ) {
+                /*
+                 * Preserve unread state even when the newest duplicate doc
+                 * is not the one carrying the unread flag.
+                 */
+                conversationByKey.set(
+                  conversationKey,
+                  {
+                    ...existing,
+                    unread: true,
+                  }
+                );
+              }
+
+              sourceConversationKeys.set(
+                chatDocument.id,
+                conversationKey
+              );
+            }
+          );
+
+          const nextConversations =
+            Array.from(
+              conversationByKey.values()
+            ).sort(
+              (first, second) =>
+                second.updatedAtMs -
+                first.updatedAtMs
+            );
+
+          setConversations(
+            nextConversations
+          );
+          setInboxLoading(false);
+          setInboxError("");
+
+          setSelectedId((current) => {
+            if (
+              current &&
+              nextConversations.some(
+                (conversation) =>
+                  conversation.id === current
+              )
+            ) {
+              return current;
+            }
+
+            return (
+              nextConversations[0]?.id ??
+              ""
+            );
+          });
+
+          const liveIds =
+            new Set(
+              nextConversations.map(
+                (conversation) =>
+                  conversation.id
+              )
+            );
+
+          setMessagesByConversation(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(
+                  current
+                ).filter(
+                  ([conversationId]) =>
+                    liveIds.has(
+                      conversationId
+                    )
+                )
+              )
+          );
+
+          /*
+           * Listen to every underlying Firestore chat document. Duplicate
+           * chat documents for one Reddit user are intentionally kept as
+           * data sources, but their messages are merged into the ONE
+           * canonical Inbox conversation keyed by username.
+           */
+          snapshot.docs.forEach(
+            (chatDocument) => {
+              const conversationKey =
+                sourceConversationKeys.get(
+                  chatDocument.id
+                );
+
+              if (!conversationKey) {
+                return;
+              }
+
+              const messagesRef =
+                collection(
+                  chatDocument.ref,
+                  "messages"
+                );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  messagesRef,
+                  (messagesSnapshot) => {
+                    const nextMessages =
+                      messagesSnapshot.docs
+                        .map(
+                          (
+                            messageDocument
+                          ) =>
+                            normalizeMessage(
+                              messageDocument.id,
+                              messageDocument.data() as Record<
+                                string,
+                                unknown
+                              >
+                            )
+                        )
+                        .filter(
+                          (
+                            message
+                          ): message is Message =>
+                            message !== null
+                        );
+
+                    sourceMessages.set(
+                      chatDocument.id,
+                      nextMessages
+                    );
+
+                    mergeMessagesForConversation(
+                      conversationKey
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `Could not load Reddit messages for ${chatDocument.id}:`,
+                      error
+                    );
+
+                    sourceMessages.set(
+                      chatDocument.id,
+                      []
+                    );
+
+                    mergeMessagesForConversation(
+                      conversationKey
+                    );
+                  }
+                );
+
+              messageUnsubscribes.set(
+                chatDocument.id,
+                unsubscribeMessages
+              );
+            }
+          );
+        },
+        (error) => {
           console.error(
-            "Could not persist captured Reddit email to relationship:",
-            error,
+            "Could not load Reddit chats:",
+            error
+          );
+
+          clearMessageListeners();
+          setConversations([]);
+          setMessagesByConversation({});
+          setSelectedId("");
+          setInboxLoading(false);
+          setInboxError(
+            error instanceof Error
+              ? error.message
+              : "Reddit chats could not be loaded."
           );
         }
-      });
+      );
 
     return () => {
-      cancelled = true;
+      unsubscribeChats();
+      clearMessageListeners();
     };
-  }, [
-    currentUserId,
-    leadDetails,
-    relationshipSaved,
-    selectedConversation,
-    workspaceContext,
-  ]);
+  }, [workspaceContext]);
 
-  const saveSelectedRelationship = useCallback(async () => {
-    if (
-      !currentUserId ||
-      !workspaceContext ||
-      !selectedConversation ||
-      !leadDetails ||
-      savingRelationship ||
-      relationshipSaved
-    ) {
+  const visibleConversations = useMemo(() => {
+    const q = query.trim().toLowerCase();
+
+    return conversations.filter((conversation) => {
+      // Primary is the complete Reddit inbox.
+      // Interested and Requests are focused filters on top of it.
+      const matchesTab =
+        tab === "primary"
+          ? true
+          : conversation.tab === tab;
+
+      const matchesQuery =
+        !q ||
+        conversation.name.toLowerCase().includes(q) ||
+        conversation.preview.toLowerCase().includes(q);
+
+      return matchesTab && matchesQuery;
+    });
+  }, [conversations, query, tab]);
+
+  const selected =
+    conversations.find((conversation) => conversation.id === selectedId) ?? null;
+
+  const messages = selected ? messagesByConversation[selected.id] ?? [] : [];
+
+  /*
+   * Always open the conversation at the latest message.
+   * Also keep it pinned to the latest message whenever Firestore/Zernio
+   * adds a new message to the currently selected conversation.
+   */
+  useEffect(() => {
+    if (!selectedId) {
       return;
     }
 
-    setSavingRelationship(true);
-    setLoadError("");
+    const frameId =
+      window.requestAnimationFrame(
+        () => {
+          const messageArea =
+            messageAreaRef.current;
 
-    try {
-      const result = await persistRedditChatRelationship({
-        workspaceContext,
-        conversation: selectedConversation,
-        leadDetails,
-        createIfMissing: true,
-      });
+          if (!messageArea) {
+            return;
+          }
 
-      setRelationshipSaved(result.saved);
-
-      if (leadDetails.email) {
-        persistedRelationshipEmailRef.current =
-          leadDetails.email.trim().toLowerCase();
-      }
-
-      if (result.created) {
-        identifyMixpanelUser(currentUserId);
-        trackMixpanel("Relationship Created", {
-          source: "reddit_chats",
-          platform: "reddit",
-          creationMethod: "reddit_chat",
-          hasEmail: Boolean(leadDetails.email),
-          capturedValueCount: [
-            leadDetails.fullName,
-            leadDetails.email,
-            leadDetails.company,
-            leadDetails.website,
-            leadDetails.role,
-            leadDetails.location,
-            leadDetails.need,
-            leadDetails.source,
-          ].filter(Boolean).length,
-          stage: leadDetails.stage,
-        });
-      }
-    } catch (error) {
-      setLoadError(
-        error instanceof Error
-          ? error.message
-          : "Could not save this relationship.",
+          messageArea.scrollTop =
+            messageArea.scrollHeight;
+        }
       );
-    } finally {
-      setSavingRelationship(false);
-    }
+
+    return () => {
+      window.cancelAnimationFrame(
+        frameId
+      );
+    };
   }, [
-    currentUserId,
-    leadDetails,
-    relationshipSaved,
-    savingRelationship,
-    selectedConversation,
-    workspaceContext,
+    selectedId,
+    messages.length,
+    messages[
+      messages.length - 1
+    ]?.id,
+    messages[
+      messages.length - 1
+    ]?.createdAtMs,
   ]);
-
-  const latestMessage = selectedMessages.at(-1);
-  const needsReply = Boolean(
-    latestMessage && !isOutgoingMessage(latestMessage.direction),
-  );
-  const capturedValues = leadDetails
-    ? [
-        leadDetails.fullName,
-        leadDetails.email,
-        leadDetails.company,
-        leadDetails.website,
-        leadDetails.role,
-        leadDetails.location,
-        leadDetails.need,
-        leadDetails.source,
-      ].filter(Boolean).length
-    : 0;
-
-  const copyFullConversation = async () => {
-    if (!selectedConversation) {
-      return;
-    }
-
-    const transcript = selectedMessages
-      .map((message) => {
-        const sender = isOutgoingMessage(message.direction)
-          ? "You"
-          : message.senderName || `u/${selectedConversation.username}`;
-        const timestamp = formatMessageTimestamp(message.createdAt);
-        return `${sender}${timestamp ? ` · ${timestamp}` : ""}\n${message.message}`;
-      })
-      .join("\n\n");
-
-    if (transcript) {
-      await navigator.clipboard.writeText(transcript);
-
-      const currentUser = auth.currentUser;
-
-      if (currentUser) {
-        identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Reddit Chat Copied", {
-          source: "reddit_chats",
-          platform: "reddit",
-          messageCount: selectedMessages.length,
-        });
-      }
-    }
-  };
-
-  const handleRightPanelResize = (
-    event: React.PointerEvent<HTMLDivElement>,
-  ) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = rightPanelWidth;
-    const availableWidth =
-      event.currentTarget.parentElement?.getBoundingClientRect().width ??
-      window.innerWidth;
-
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      const minimumWidth = 320;
-      const maximumWidth = Math.max(
-        minimumWidth,
-        Math.min(1220, availableWidth - 320),
-      );
-      const nextWidth = startWidth + (startX - moveEvent.clientX);
-
-      setRightPanelWidth(
-        Math.min(maximumWidth, Math.max(minimumWidth, nextWidth)),
-      );
-    };
-
-    const stopResizing = () => {
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", stopResizing);
-      window.removeEventListener("pointercancel", stopResizing);
-    };
-
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", stopResizing);
-    window.addEventListener("pointercancel", stopResizing);
-  };
-
-  const renderRightContent = () => {
-    if (!selectedConversation || !leadDetails) {
-      return (
-        <div className="flex h-full items-center justify-center px-[28px] text-center">
-          <div>
-            <MessageSquare className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
-            <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-              Select a Reddit chat
-            </p>
-            <p className="mt-[3px] text-[11.5px] leading-[17px] text-[#92959a]">
-              Its messages and relationship context will appear here.
-            </p>
-          </div>
-        </div>
-      );
-    }
-
-    if (loadingMessages) {
-      return (
-        <div className="flex h-full items-center justify-center text-[12.5px] text-[#777a80]">
-          <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
-          Loading messages…
-        </div>
-      );
-    }
-
-    if (activeTab === "messages") {
-      if (!workspaceContext) {
-        return (
-          <div className="flex h-full items-center justify-center text-[12.5px] text-[#777a80]">
-            <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
-            Loading workspace…
-          </div>
-        );
-      }
-
-      return (
-        <ChatMessagesView
-          workspaceContext={workspaceContext}
-          conversation={selectedConversation}
-          messages={selectedMessages}
-          leadDetails={leadDetails}
-          relationshipSaved={relationshipSaved}
-          relationshipResolved={relationshipResolved}
-          onToggleSaved={() => void saveSelectedRelationship()}
-          onToggleResolved={() =>
-            setRelationshipResolved((current) => !current)
-          }
-        />
-      );
-    }
-
-    if (activeTab === "activity") {
-      return (
-        <ActivityView
-          conversation={selectedConversation}
-          messages={selectedMessages}
-        />
-      );
-    }
-
-    if (activeTab === "relationship") {
-      return (
-        <RelationshipView
-          conversation={selectedConversation}
-          messages={selectedMessages}
-          leadDetails={leadDetails}
-          relationshipSaved={relationshipSaved}
-          relationshipResolved={relationshipResolved}
-          onToggleSaved={() => void saveSelectedRelationship()}
-          onToggleResolved={() =>
-            setRelationshipResolved((current) => !current)
-          }
-        />
-      );
-    }
-
-    const selectedTab = RIGHT_TABS.find((tab) => tab.id === activeTab);
-
-    return (
-      <EmptyTab
-        label={selectedTab?.label || "Items"}
-        icon={selectedTab?.icon}
-      />
-    );
-  };
-
-  const pageTitle = selectedConversation
-    ? `Chat with u/${selectedConversation.username}`
-    : "Reddit chats";
 
   return (
-    <main
-      className="h-[100dvh] overflow-hidden bg-[#FAFAFA] text-[#282a2e]"
-      style={{
-        fontFamily:
-          "Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-      }}
-    >
-      <div className="flex h-full min-h-0 flex-col overflow-hidden pt-[48px] md:pt-0">
-        <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ebebed] px-[20px]">
-          <div className="flex min-w-0 items-center gap-[9px] text-[12.5px]">
-            <div className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] bg-[#6250EE] text-white">
-              <MessageSquare className="h-[12px] w-[12px]" strokeWidth={2} />
-            </div>
-            <span className="font-[500] text-[#55585d]">Chats</span>
-            <span className="text-[#a0a2a6]">/</span>
-            <span className="max-w-[520px] truncate font-[600] text-[#2c2e32]">
-              {pageTitle}
-            </span>
+    <>
+      <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
 
-            {selectedConversation ? (
-              <button
-                type="button"
-                aria-label="Favorite chat"
-                onClick={() => setStarred((current) => !current)}
-                className="ml-[1px] flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#8c8f94] hover:bg-black/[0.04]"
-              >
-                <Star
-                  className={`h-[14px] w-[14px] ${
-                    starred ? "fill-[#f1bc3f] text-[#f1bc3f]" : ""
-                  }`}
-                  strokeWidth={1.7}
-                />
+      <main className="inbox-page">
+        <section className="inbox-shell">
+          <aside className="thread-panel">
+            <div className="thread-header">
+              <button className="thread-header-title" type="button">
+                <span>Inbox</span>
+                <ChevronDown />
               </button>
-            ) : null}
-          </div>
 
-          <IconButton label="More chat actions">
-            <EllipsisVertical className="h-[15px] w-[15px]" strokeWidth={1.7} />
-          </IconButton>
-        </header>
-
-        <section className="flex h-[58px] shrink-0 items-center justify-between border-b border-[#ebebed] px-[20px]">
-          {selectedConversation ? (
-            <>
-              <div className="flex min-w-0 items-center gap-[12px]">
-                <PersonAvatar
-                  username={selectedConversation.username}
-                  avatarUrl={selectedConversation.avatarUrl}
-                  size={34}
-                />
-                <div className="min-w-0">
-                  <h1 className="max-w-[720px] truncate text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
-                    Chat with u/{selectedConversation.username}
-                  </h1>
-                  <p className="truncate text-[11.5px] text-[#878a8f]">
-                    Reddit · {selectedConversation.date || "No recent activity"}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-[8px]">
-                <HeaderButton
-                  icon={<Workflow className="h-[15px] w-[15px]" strokeWidth={1.7} />}
-                >
-                  Run workflow
-                </HeaderButton>
-                <HeaderButton
-                  onClick={() => void copyFullConversation()}
-                  disabled={selectedMessages.length === 0}
-                  icon={<Copy className="h-[15px] w-[15px]" strokeWidth={1.7} />}
-                >
-                  Copy chat
-                </HeaderButton>
-              </div>
-            </>
-          ) : (
-            <div className="flex w-full items-center justify-between">
-              <div>
-                <h1 className="text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
-                  Reddit chats
-                </h1>
-                <p className="text-[11.5px] text-[#878a8f]">
-                  Synchronize conversations from your connected Reddit account.
-                </p>
-              </div>
-
-              <HeaderButton
-                onClick={() => void runChatSync(true)}
-                disabled={syncingChats}
-                icon={
-                  syncingChats ? (
-                    <LoaderCircle className="h-[15px] w-[15px] animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-[15px] w-[15px]" />
-                  )
-                }
+              <button
+                className="icon-button"
+                type="button"
+                aria-label="New message"
               >
-                {syncingChats ? "Synchronizing" : "Sync Reddit"}
-              </HeaderButton>
+                <ComposeIcon />
+              </button>
             </div>
-          )}
-        </section>
 
-        {selectedConversation ? (
-          <section className="flex min-h-[44px] shrink-0 items-center gap-[8px] border-b border-[#ebebed] px-[20px]">
-            <span className="inline-flex h-[22px] items-center gap-[5px] px-[2px] text-[11px] font-[500] text-[#6f7277]">
-              <Sparkles className="h-[12px] w-[12px]" strokeWidth={2} />
-              {capturedValues} captured {capturedValues === 1 ? "value" : "values"}
-            </span>
-            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
-              <MessageSquare className="h-[12px] w-[12px]" strokeWidth={1.7} />
-              {selectedMessages.length} messages
-            </span>
-            {needsReply ? (
-              <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.orange}`}>
-                1 needs reply
-              </span>
-            ) : null}
-          </section>
-        ) : null}
+            <div className="inbox-tabs" role="tablist">
+              <button
+                className={`inbox-tab ${tab === "primary" ? "active" : ""}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === "primary"}
+                onClick={() => setTab("primary")}
+              >
+                Primary
+              </button>
 
-        {loadError || syncSummary ? (
-          <div
-            className={`flex min-h-[36px] shrink-0 items-center justify-between border-b px-[20px] text-[11.5px] ${
-              loadError
-                ? "border-[#f0d8d8] bg-[#fff7f7] text-[#8d3f3f]"
-                : "border-[#dfeadf] bg-[#f6fbf6] text-[#4d744f]"
-            }`}
-          >
-            <span className="truncate">{loadError || syncSummary}</span>
-            <button
-              type="button"
-              onClick={() => {
-                setLoadError("");
-                setSyncSummary("");
-              }}
-              className="ml-[10px] flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[6px] hover:bg-black/[0.04]"
-              aria-label="Dismiss status"
-            >
-              <X className="h-[13px] w-[13px]" />
-            </button>
-          </div>
-        ) : null}
+              <button
+                className={`inbox-tab ${tab === "interested" ? "active" : ""}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === "interested"}
+                onClick={() => setTab("interested")}
+              >
+                Interested
+              </button>
 
-        <div
-          className="relative flex min-h-0 flex-1 flex-col"
-          style={
-            {
-              "--right-panel-width": `${rightPanelWidth}px`,
-            } as React.CSSProperties
-          }
-        >
-          <div
-            onPointerDown={handleRightPanelResize}
-            role="separator"
-            aria-label="Resize chat workspace"
-            aria-orientation="vertical"
-            className="group absolute bottom-0 top-0 z-30 hidden w-[9px] cursor-col-resize touch-none xl:block"
-            style={{
-              right: "calc(var(--right-panel-width) - 4px)",
-            }}
-          >
-            <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition group-hover:bg-[#b9bbc0]" />
-          </div>
+              <button
+                className={`inbox-tab ${tab === "requests" ? "active" : ""}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === "requests"}
+                onClick={() => setTab("requests")}
+              >
+                Requests
+                {conversations.filter((conversation) => conversation.tab === "requests").length > 0 ? (
+                  <span className="tab-count">
+                    {
+                      conversations.filter(
+                        (conversation) =>
+                          conversation.tab === "requests"
+                      ).length
+                    }
+                  </span>
+                ) : null}
+              </button>
+            </div>
 
-          <div className="grid h-[44px] shrink-0 grid-cols-1 border-b border-[#ebebed] xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
-            <div className="relative flex min-w-0 items-center gap-[8px] overflow-visible px-[12px]">
-              <div className="relative min-w-0 flex-1">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-[13px] w-[13px] -translate-y-1/2 text-[#9a9da2]" />
+            <div className="search-area">
+              <label className="search-box">
+                <SearchIcon />
                 <input
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="Search chats"
-                  className="h-[32px] w-full rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] pl-9 pr-3 text-[12px] text-[#33353a] outline-none placeholder:text-[#a0a3a8] focus:border-[#cfd1d5]"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="Search"
+                  aria-label="Search inbox"
                 />
-              </div>
+              </label>
+            </div>
 
-              <button
-                type="button"
-                disabled={syncingChats}
-                onClick={() => void runChatSync(true)}
-                className="inline-flex h-[32px] shrink-0 items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {syncingChats ? (
-                  <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
-                ) : (
-                  <RefreshCw className="h-[13px] w-[13px]" />
-                )}
-                {syncingChats ? "Syncing" : "Sync"}
-              </button>
+            <div className="thread-list">
+              {inboxLoading ? (
+                <InboxThreadSkeleton />
+              ) : inboxError ? (
+                <div
+                  style={{
+                    padding: "18px 12px",
+                    color: "var(--red-4)",
+                    fontSize: 12,
+                    lineHeight: "17px",
+                  }}
+                >
+                  {inboxError}
+                </div>
+              ) : visibleConversations.length === 0 ? (
+                <div
+                  style={{
+                    padding: "18px 12px",
+                    color: "var(--fg-2)",
+                    fontSize: 12,
+                  }}
+                >
+                  {tab === "primary"
+                    ? "No Reddit conversations yet."
+                    : `No ${tab} conversations.`}
+                </div>
+              ) : null}
 
-              <button
-                type="button"
-                onClick={() => setFiltersOpen((current) => !current)}
-                className="inline-flex h-[32px] shrink-0 items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025]"
-              >
-                <Filter className="h-[13px] w-[13px]" /> Filters
-              </button>
+              {visibleConversations.map((conversation) => (
+                <button
+                  className={`thread-row ${
+                    selectedId === conversation.id ? "selected" : ""
+                  }`}
+                  key={conversation.id}
+                  type="button"
+                  onClick={() => setSelectedId(conversation.id)}
+                >
+                  <span className="thread-avatar-wrap">
+                    <img
+                      className="thread-avatar"
+                      src={conversation.avatar}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                    />
+                    {conversation.unread ? (
+                      <span className="unread-dot" aria-hidden="true" />
+                    ) : null}
+                  </span>
 
-              {filtersOpen ? (
-                <div className="absolute right-[12px] top-[39px] z-40 w-[230px] rounded-[10px] border border-[#dedfe2] bg-[#FAFAFA] p-[8px] shadow-[0_12px_35px_rgba(0,0,0,0.12)]">
-                  <div className="flex items-center justify-between px-[7px] py-[4px]">
-                    <span className="text-[12px] font-[600] text-[#34363b]">
-                      Filter chats
+                  <span className="thread-copy">
+                    <span className="thread-topline">
+                      <span className="thread-name">{conversation.name}</span>
+                      <span className="thread-time">{conversation.time}</span>
                     </span>
+
+                    <span className="thread-bottomline">
+                      <span className="thread-preview">
+                        {conversation.preview}
+                      </span>
+                      <IntentBadge value={conversation.intent} />
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </aside>
+
+          <section className="chat-panel">
+            {inboxLoading ? (
+              <InboxChatSkeleton />
+            ) : selected ? (
+              <>
+                <header className="chat-header">
+                  <div className="chat-profile">
+                    <img
+                      className="chat-avatar"
+                      src={selected.avatar}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                    />
+
+                    <div className="chat-profile-copy">
+                      <div className="chat-profile-name-row">
+                        <span className="chat-profile-name">{selected.name}</span>
+                        <IntentBadge value={selected.intent} />
+                      </div>
+                      <div className="chat-profile-sub">
+                        u/{selected.username.replace(/^u\//, "")}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="chat-actions">
+                    <button className="soft-action" type="button">
+                      View lead
+                    </button>
                     <button
+                      className="icon-button"
                       type="button"
-                      onClick={() => setFiltersOpen(false)}
-                      className="grid h-6 w-6 place-items-center rounded-[6px] hover:bg-black/[0.04]"
-                      aria-label="Close filters"
+                      aria-label="More"
                     >
-                      <X className="h-[13px] w-[13px]" />
+                      <MoreIcon />
+                    </button>
+                  </div>
+                </header>
+
+                <div className="message-area" ref={messageAreaRef}>
+                  <div className="chat-intro">
+                    <img
+                      className="chat-avatar"
+                      src={selected.avatar}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                    />
+
+                    <div className="chat-intro-name">{selected.name}</div>
+
+                    <div className="chat-intro-username">
+                      u/{selected.username.replace(/^u\//, "")} · Reddit
+                    </div>
+
+                    <button className="chat-intro-action" type="button">
+                      View lead
                     </button>
                   </div>
 
-                  {["Needs reply", "Has email", "Has company", "Date updated"].map(
-                    (item) => (
-                      <button
-                        key={item}
-                        type="button"
-                        className="flex h-[32px] w-full items-center rounded-[7px] px-[8px] text-left text-[12px] text-[#55585d] hover:bg-[#f6f6f7]"
-                      >
-                        {item}
-                      </button>
-                    ),
-                  )}
+                  <div className="message-thread">
+                    <div className="conversation-context">
+                      Bantico found this prospect through a campaign based on
+                      their recent Reddit activity and buying intent.
+                    </div>
+
+                    <div className="message-date">
+                      {messages.length > 0 ? "Conversation" : ""}
+                    </div>
+
+                    {messages.length > 0 ? (
+                      messages.map((message) => (
+                        <div
+                          className={`message-row ${message.direction}`}
+                          key={message.id}
+                        >
+                          <div className="message-wrap">
+                            <div className="message-bubble">{message.text}</div>
+                            <div className="message-meta">{message.time}</div>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="message-date">
+                        No messages in this conversation yet.
+                      </div>
+                    )}
+                  </div>
                 </div>
-              ) : null}
-            </div>
 
-            <nav className="hidden min-w-0 items-end overflow-x-auto border-l border-[#ebebed] px-[10px] xl:flex">
-              {RIGHT_TABS.map((tab) => {
-                const TabIcon = tab.icon;
-                const active = activeTab === tab.id;
-                const count =
-                  tab.id === "messages"
-                    ? selectedMessages.length
-                    : tab.id === "relationship"
-                      ? capturedValues
-                      : tab.count;
-
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => {
-                      if (activeTab !== tab.id) {
-                        const currentUser = auth.currentUser;
-
-                        if (currentUser) {
-                          identifyMixpanelUser(currentUser.uid);
-                          trackMixpanel("Reddit Chats Tab Viewed", {
-                            source: "reddit_chats",
-                            platform: "reddit",
-                            tab: tab.id,
-                          });
-                        }
-                      }
-
-                      setActiveTab(tab.id);
-                    }}
-                    className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
-                      active
-                        ? "text-[#2f3135]"
-                        : "text-[#777a80] hover:text-[#4a4d52]"
-                    }`}
-                  >
-                    <TabIcon className="h-[14px] w-[14px]" strokeWidth={1.7} />
-                    {tab.label}
-                    {typeof count === "number" ? <CountBadge count={count} /> : null}
-                    {active ? (
-                      <span className="absolute inset-x-[6px] bottom-0 h-px bg-black" />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          <div className="grid min-h-0 flex-1 overflow-hidden grid-cols-1 xl:grid-cols-[minmax(0,1fr)_var(--right-panel-width)]">
-            <section className="min-h-0 overflow-hidden bg-[#FAFAFA]">
-              <div className="h-full min-h-0 overflow-y-auto overscroll-contain touch-pan-y">
-                {!authReady || !workspaceReady || loadingChats ? (
-                  <LoadingChats />
-                ) : !currentUserId ? (
-                  <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
-                    <div className="text-center">
-                      <UserRound className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
-                      <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-                        Sign in to load Reddit chats
-                      </p>
+                <div className="composer-wrap">
+                  {emojiOpen ? (
+                    <div className="emoji-popover">
+                      <div className="emoji-popover-title">Emojis</div>
+                      <div className="emoji-grid">
+                        {emojis.map((emoji) => (
+                          <button
+                            key={emoji}
+                            className="emoji-option"
+                            type="button"
+                            onClick={() => {
+                              setDraft((current) => `${current}${emoji}`);
+                              setEmojiOpen(false);
+                            }}
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                ) : filteredConversations.length === 0 ? (
-                  <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
-                    <div className="text-center">
-                      {syncingChats ? (
-                        <LoaderCircle className="mx-auto h-[22px] w-[22px] animate-spin text-[#a2a5aa]" />
-                      ) : (
-                        <MessageSquare className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
-                      )}
-                      <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-                        {syncingChats
-                          ? "Synchronizing Reddit chats"
-                          : searchQuery.trim()
-                            ? "No matching Reddit chats"
-                            : "No Reddit chats found"}
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  filteredConversations.map((conversation) => (
-                    <ConversationRow
-                      key={conversation.id}
-                      conversation={conversation}
-                      selected={selectedConversation?.id === conversation.id}
-                      onSelect={() => openConversation(conversation)}
+                  ) : null}
+
+                  <div className="composer">
+                    <button
+                      className="composer-icon-button"
+                      type="button"
+                      aria-label="Emoji"
+                      aria-expanded={emojiOpen}
+                      onClick={() => setEmojiOpen((open) => !open)}
+                    >
+                      <EmojiIcon />
+                    </button>
+
+                    <textarea
+                      value={draft}
+                      onChange={(event) => setDraft(event.target.value)}
+                      placeholder={`Message ${selected.name}`}
+                      rows={1}
                     />
-                  ))
-                )}
-              </div>
-            </section>
 
-            <aside className="hidden min-h-0 overflow-hidden border-l border-black/[0.07] !bg-[#FAFAFA] xl:block">
-              {renderRightContent()}
-            </aside>
-          </div>
-        </div>
-      </div>
-    </main>
+                    <button
+                      className="send-button"
+                      type="button"
+                      aria-label="Send message"
+                    >
+                      <SendIcon />
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="empty-chat">
+                <div className="empty-chat-inner">
+                  <div className="empty-chat-icon">
+                    <ComposeIcon />
+                  </div>
+                  <div className="empty-chat-title">Your messages</div>
+                  <div className="empty-chat-copy">
+                    Select a conversation or start a new message.
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        </section>
+      </main>
+    </>
   );
 }

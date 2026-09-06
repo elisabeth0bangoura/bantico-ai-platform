@@ -35,6 +35,7 @@ import {
   ListPlus,
   BookmarkPlus,
   Trash2,
+  Brain,
 } from "lucide-react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
@@ -61,12 +62,18 @@ import {
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
-import { Comment, LinkSquare } from "reicon-react";
+import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
 const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
+const FREE_DAILY_CREDITS = 10;
+
+function getUtcDayKey(date = new Date()) {
+  return date.toISOString().slice(0, 10);
+}
+
 
 
 type SidebarSubItem = {
@@ -944,8 +951,8 @@ function SimpleSidebarItem({
         ? "justify-between py-0 pl-2 pr-[34px]"
         : "justify-between px-2",
     active
-      ? "bg-[#e7e7e5] text-[#272727]"
-      : "text-[#404040] hover:bg-black/[0.045]",
+      ? "bg-[#f1f1f1] text-[#272727]"
+      : "text-[#404040] hover:bg-[#f7f7f7]",
   ].join(" ");
 
   if (editing) {
@@ -1260,6 +1267,12 @@ function DesktopSidebar() {
     useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
   const [openTaskCount, setOpenTaskCount] = useState(0);
+  const [creditDayKey, setCreditDayKey] =
+    useState(() => getUtcDayKey());
+  const [dailyCreditsUsed, setDailyCreditsUsed] =
+    useState(0);
+  const [dailyCreditsReserved, setDailyCreditsReserved] =
+    useState(0);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
   const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
@@ -1291,6 +1304,129 @@ function DesktopSidebar() {
     );
   }, [organisationId, workspaceId]);
 
+  useEffect(() => {
+    const refreshDayKey = () => {
+      const nextDayKey = getUtcDayKey();
+
+      setCreditDayKey((current) =>
+        current === nextDayKey
+          ? current
+          : nextDayKey,
+      );
+    };
+
+    refreshDayKey();
+
+    const intervalId = window.setInterval(
+      refreshDayKey,
+      60_000,
+    );
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!workspaceRef) {
+      setDailyCreditsUsed(0);
+      setDailyCreditsReserved(0);
+      return;
+    }
+
+    /*
+     * Source of truth:
+     * /Organisation/{organisationId}/WorkSpace/{workspaceId}/outreachUsage
+     *
+     * The backend writes one record per Reddit account/day.
+     * We query today's UTC dayKey and sum across connected Reddit accounts.
+     */
+    const usageQuery = firestoreQuery(
+      collection(
+        workspaceRef,
+        "outreachUsage",
+      ),
+      where(
+        "dayKey",
+        "==",
+        creditDayKey,
+      ),
+    );
+
+    return onSnapshot(
+      usageQuery,
+      (snapshot) => {
+        let sentCount = 0;
+        let reservedCount = 0;
+
+        snapshot.docs.forEach(
+          (usageDocument) => {
+            const data =
+              usageDocument.data() as Record<
+                string,
+                unknown
+              >;
+
+            if (
+              safeString(
+                data.platform,
+              ).toLowerCase() !==
+              "reddit"
+            ) {
+              return;
+            }
+
+            sentCount += Math.max(
+              0,
+              Number(data.sentCount) || 0,
+            );
+
+            reservedCount += Math.max(
+              0,
+              Number(data.reservedCount) || 0,
+            );
+          },
+        );
+
+        setDailyCreditsUsed(sentCount);
+        setDailyCreditsReserved(
+          reservedCount,
+        );
+      },
+      (error) => {
+        console.error(
+          "Failed to load today's outreach credits:",
+          error,
+        );
+
+        setDailyCreditsUsed(0);
+        setDailyCreditsReserved(0);
+      },
+    );
+  }, [workspaceRef, creditDayKey]);
+
+  const dailyCreditsLeft = Math.max(
+    0,
+    FREE_DAILY_CREDITS -
+      dailyCreditsUsed -
+      dailyCreditsReserved,
+  );
+
+  const dailyCreditsProgress =
+    FREE_DAILY_CREDITS > 0
+      ? dailyCreditsLeft /
+        FREE_DAILY_CREDITS
+      : 0;
+
+  const dailyCreditsRingDegrees =
+    Math.max(
+      0,
+      Math.min(
+        360,
+        dailyCreditsProgress * 360,
+      ),
+    );
+
   const canAccessCustomerHealthAdmin = hasInternalAdminAccess;
 
   function trackSidebarEvent(
@@ -1316,283 +1452,66 @@ function DesktopSidebar() {
   }
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
-    // Every sidebar destination is a normal object with a literal href.
-    // Only user-created records use their Firestore document ID in the URL.
-
-    const discoverItems: SidebarItem[] = discoverHistory.map((savedSearch) => ({
-      label: getDiscoverHistoryDisplayName(savedSearch),
-      href: `/discover?searchId=${encodeURIComponent(savedSearch.id)}`,
-      icon: History,
-      discoverSearchId: savedSearch.id,
-    }));
-
-    const opportunityFeedItems: SidebarItem[] = trackedSearches.map(
-      (trackedSearch) => {
-        const unreadCount = Number(trackedSearch.unreadCount);
-
-        return {
-          label: getTrackedSearchDisplayName(trackedSearch),
-          href: `/opportunity-feed/alerts?trackedSearchId=${encodeURIComponent(
-            cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id),
-          )}`,
-          icon: BookmarkPlus,
-          trackedSearchDocumentId: cleanId(trackedSearch.id),
-          trackedSearchCanonicalId:
-            cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id),
-          count:
-            Number.isFinite(unreadCount) && unreadCount > 0
-              ? unreadCount
-              : undefined,
-        };
-      },
-    );
-
-    const customRelationshipItems: SidebarItem[] = lists
-      .filter((list) => {
-        const id = cleanId(list.id).toLowerCase();
-        const name = getListDisplayName(list)
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "");
-        const kind = normalizeStatusKey(list.type || list.view);
-
-        return (
-          id !== "all-relationships" &&
-          name !== "allrelationships" &&
-          !kind.includes("watchlist")
-        );
-      })
-      .map((list) => {
-        const id = cleanId(list.id);
-
-        return {
-          label: getListDisplayName(list),
-          href: `/records/${encodeURIComponent(id)}`,
-          icon: getListIcon(list),
-          relationshipListId: id,
-        };
-      })
-      .filter((item) => Boolean(item.href));
-
-    const customWatchlistItems: SidebarItem[] = lists
-      .filter((list) => {
-        const kind = normalizeStatusKey(list.type || list.view);
-        return kind.includes("watchlist");
-      })
-      .map((list) => {
-        const id = cleanId(list.id);
-
-        return {
-          label: getListDisplayName(list),
-          href: `/records/${encodeURIComponent(id)}`,
-          icon: BookmarkPlus,
-          relationshipListId: id,
-        };
-      })
-      .filter((item) => Boolean(item.href));
-
-    const trackedSearchByAlias = new Map<string, TrackedSearchDoc>();
-
-    trackedSearches.forEach((trackedSearch) => {
-      [cleanId(trackedSearch.id), cleanId(trackedSearch.searchId)]
-        .filter(Boolean)
-        .forEach((alias) => trackedSearchByAlias.set(alias, trackedSearch));
-    });
-
-    const pipelineResultsByTrackedSearch = new Map<string, Set<string>>();
-
-    pipelinePostings.forEach((posting) => {
-      if (normalizeStatusKey(posting.status) !== "posted") return;
-
-      const trackedSearch = trackedSearchByAlias.get(
-        cleanId(posting.trackedSearchId),
-      );
-      if (!trackedSearch) return;
-
-      const trackedSearchId =
-        cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id);
-      const resultId = cleanId(posting.resultId) || cleanId(posting.id);
-
-      if (!trackedSearchId || !resultId) return;
-
-      const resultIds =
-        pipelineResultsByTrackedSearch.get(trackedSearchId) || new Set<string>();
-      resultIds.add(resultId);
-      pipelineResultsByTrackedSearch.set(trackedSearchId, resultIds);
-    });
-
-    const trackedPipelineItems: SidebarSubItem[] = trackedSearches.flatMap(
-      (trackedSearch) => {
-        const trackedSearchId =
-          cleanId(trackedSearch.searchId) || cleanId(trackedSearch.id);
-        const trackedSearchDocumentId = cleanId(trackedSearch.id);
-        const resultIds = pipelineResultsByTrackedSearch.get(trackedSearchId);
-
-        if (
-          !trackedSearchId ||
-          hiddenTrackedPipelineIds.has(trackedSearchId) ||
-          hiddenTrackedPipelineIds.has(trackedSearchDocumentId) ||
-          !resultIds?.size
-        ) {
-          return [];
-        }
-
-        return [
-          {
-            label: getTrackedSearchDisplayName(trackedSearch),
-            href: `/pipeline?trackedSearchId=${encodeURIComponent(
-              trackedSearchId,
-            )}`,
-            icon: LinkSquare,
-            trackedSearchId,
-            count: resultIds.size,
-          },
-        ];
-      },
-    );
-
-    const workspacePipelineItems: SidebarSubItem[] = workspacePipelines.map(
-      (pipeline) => {
-        const params = new URLSearchParams();
-        params.set("pipelineId", pipeline.id);
-        params.set("view", "detail");
-
-        if (effectiveWorkspaceId) {
-          params.set("workspaceId", effectiveWorkspaceId);
-        }
-
-        const leadCount = Math.max(
-          Number(pipeline.leadCount) || 0,
-          Number(pipeline.contactCount) || 0,
-          Number(pipeline.totalContacts) || 0,
-        );
-
-        return {
-          label: getWorkspacePipelineDisplayName(pipeline),
-          href: `/pipeline?${params.toString()}`,
-          icon: LinkSquare,
-          pipelineId: pipeline.id,
-          count: leadCount > 0 ? leadCount : undefined,
-        };
-      },
-    );
-
-    const pipelineChildren = Array.from(
-      new Map(
-        [...workspacePipelineItems, ...trackedPipelineItems].map((item) => [
-          item.href,
-          item,
-        ]),
-      ).values(),
-    );
-
-    const pipelineCount = pipelineChildren.reduce(
-      (total, item) => total + (Number(item.count) || 0),
-      0,
-    );
-
     return [
       {
-        label: "Find",
-        items: discoverItems,
-      },
-      {
-        label: "Opportunity feed",
-        items: opportunityFeedItems,
-      },
-      {
-        label: "Pipeline",
+        label: "Dashboard",
         items: [
           {
-            label: "Opportunities",
-            href: "/pipeline",
-            icon: LinkSquare,
-            count: pipelineCount > 0 ? pipelineCount : undefined,
-            children: pipelineChildren,
-          },
-        ],
-      },
-      {
-        label: "Conversations",
-        items: [
-          {
-            label: "Chats",
-            href: "/inbox/chats",
-            icon: MessagesSquare,
+            label: "Dashboard",
+            href: "/dashboard",
+            icon: MusicDashboard2,
+            exact: true,
           },
           {
-            label: "Comments",
-            href: "/inbox/comments",
-            icon: Comment,
+            label: "Campaigns",
+            href: "/campaigns",
+            icon: Send,
           },
-        ],
-      },
-      {
-        label: "Relationships",
-        items: [
           {
-            label: "All relationships",
-            href: "/records/All-Relationships",
+            label: "Leads",
+            href: "/view-leads",
             icon: Users,
           },
-          ...customRelationshipItems,
         ],
       },
       {
-        label: "Watchlists",
+        label: "Automation",
         items: [
           {
-            label: "All watchlists",
-            href: "/watchlists",
-            icon: BookmarkPlus,
+            label: "Flows",
+            href: "/automation",
+            icon: Brain,
+            exact: true,
           },
-          ...customWatchlistItems,
+          {
+            label: "Messages",
+            href: "/automation/messages",
+            icon: MessagesSquare,
+          },
         ],
       },
       {
-        label: "Follow-up",
+        label: "Workspace",
         items: [
           {
-            label: "Tasks",
-            href: "/tasks",
-            icon: ListTodo,
-            count: openTaskCount > 0 ? openTaskCount : undefined,
+            label: "Inbox",
+            href: "/inbox/chats",
+            icon: Inbox,
           },
           {
-            label: "Notes",
-            href: "/notes",
-            icon: NotebookPen,
+            label: "Insights",
+            href: "/insights",
+            icon: Eye,
+          },
+          {
+            label: "Settings",
+            href: "/settings/account",
+            icon: Settings,
           },
         ],
       },
-      ...(canAccessCustomerHealthAdmin
-        ? [
-            {
-              label: "Admin",
-              items: [
-                {
-                  label: "Support inbox",
-                  href: "/admin/inbox",
-                  icon: MessagesSquare,
-                },
-              ],
-            },
-          ]
-        : []),
-  
     ];
-  }, [
-    lists,
-    workspacePipelines,
-    trackedSearches,
-    pipelinePostings,
-    hiddenTrackedPipelineIds,
-    discoverHistory,
-    effectiveWorkspaceId,
-    canAccessCustomerHealthAdmin,
-    openTaskCount,
-  ]);
-
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -3034,7 +2953,7 @@ function DesktopSidebar() {
           bottom: 0,
           width: "48px",
         }}
-        className="fixed left-0 z-[60] hidden border-r border-[#f3f3f3] bg-[#F4F4F3] md:block"
+        className="fixed left-0 z-[60] hidden border-r border-[#f3f3f3] bg-white md:block"
       >
         <button
           type="button"
@@ -3057,7 +2976,7 @@ function DesktopSidebar() {
         bottom: 0,
         width: "250px",
       }}
-      className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-[#F4F4F3] transition-[width] duration-150 md:flex"
+      className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-white transition-[width] duration-150 md:flex"
     >
       <div
         ref={accountMenuRef}
@@ -3482,8 +3401,94 @@ function DesktopSidebar() {
         })}
       </div>
 
-      <div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[6px]">
-        <button
+      {!collapsed ? (
+        <div className="shrink-0 px-[8px] pb-[8px]">
+          <div className="overflow-hidden rounded-[12px] border border-black/[0.08] bg-[#f3f3f3] shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+            <div className="relative h-[96px] w-full overflow-hidden bg-[#e9e9e9]">
+              <img
+                src="/sidebar-updates-new.png"
+                alt=""
+                draggable={false}
+                className="h-full w-full object-cover"
+                onError={(event) => {
+                  event.currentTarget.style.display = "none";
+                }}
+              />
+
+              <button
+                type="button"
+                aria-label="Dismiss updates card"
+                className="absolute right-[7px] top-[7px] flex h-[20px] w-[20px] items-center justify-center rounded-full bg-white/80 text-[#878787] backdrop-blur-[6px] transition-colors hover:bg-white hover:text-[#555555]"
+              >
+                <X className="h-[12px] w-[12px]" strokeWidth={1.8} />
+              </button>
+            </div>
+
+            <div className="px-[12px] pb-[11px] pt-[9px]">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-[600] leading-[16px] text-[#303030]">
+                    Upgrade to Pro
+                  </div>
+                  <div className="mt-[1px] text-[11px] leading-[15px] text-[#808080]">
+                    Unlock more leads and outreach
+                  </div>
+                </div>
+
+                <span className="mt-[1px] flex h-[17px] w-[17px] shrink-0 items-center justify-center text-[#8a8a8a]">
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6 3.5H3.75C3.05964 3.5 2.5 4.05964 2.5 4.75V12.25C2.5 12.9404 3.05964 13.5 3.75 13.5H11.25C11.9404 13.5 12.5 12.9404 12.5 12.25V10"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M9 2.5H13.5V7M13.25 2.75L7 9"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-[8px] flex min-h-[58px] items-center justify-between rounded-[12px] bg-[#f5f5f5] px-[12px] py-[9px]">
+            <div className="min-w-0 pr-2">
+              <div className="text-[12px] font-[600] leading-[16px] text-[#303030]">
+                {dailyCreditsLeft} credits left today
+              </div>
+              <div className="mt-[1px] text-[11px] leading-[15px] text-[#888888]">
+                Upgrade plan to refill
+              </div>
+            </div>
+
+            <div
+              aria-label={`${dailyCreditsLeft} of ${FREE_DAILY_CREDITS} credits remaining today`}
+              title={`${dailyCreditsLeft} of ${FREE_DAILY_CREDITS} credits remaining today`}
+              className="relative h-[28px] w-[28px] shrink-0 rounded-full"
+              style={{
+                background: `conic-gradient(#33c758 0deg ${dailyCreditsRingDegrees}deg, #dedede ${dailyCreditsRingDegrees}deg 360deg)`,
+              }}
+            >
+              <div className="absolute inset-[4px] rounded-full bg-[#f5f5f5]" />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+<div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[12px] pb-[12px]">
+  <button
           type="button"
           onClick={() => {
             if (!roadmapOpen) {
@@ -3512,7 +3517,9 @@ function DesktopSidebar() {
 
       <div
         className={[
-          "flex h-[43px] shrink-0 items-center",
+          !collapsed && selectedProjectLogo
+            ? "flex h-[43px] shrink-0 items-center"
+            : "h-[6px] shrink-0",
           collapsed ? "justify-center px-0" : "justify-between px-[13px]",
         ].join(" ")}
       >
@@ -3791,7 +3798,7 @@ function DesktopSidebar() {
 
 function MobileTopShell() {
   return (
-    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-[#F4F4F3] px-3 md:hidden">
+    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-white px-3 md:hidden">
       <div className="flex items-center gap-2">
         <BanticoLogoMark />
 
@@ -3802,7 +3809,7 @@ function MobileTopShell() {
 
       <Link
         href="/discover"
-        className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-[#F4F4F3] px-2.5 text-[12px] font-medium text-[#303030]"
+        className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-white px-2.5 text-[12px] font-medium text-[#303030]"
       >
         <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />
         Discover
@@ -3817,6 +3824,14 @@ export default function BanticoSidebarShell() {
       <style>{`
         .bantico-sidebar-shell-safe img {
           max-width: 100%;
+        }
+
+        /* Keep the Notifications trigger identical to the other sidebar rows.
+           This fixes typography without replacing/removing the sidebar. */
+        .bantico-sidebar-shell-safe [data-notifications-trigger] {
+          font-size: 13px !important;
+          line-height: 16px !important;
+          font-weight: 450 !important;
         }
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">

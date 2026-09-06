@@ -627,7 +627,7 @@ function buildZernioConversationData(
       conversation.participantPicture
     );
 
-  return {
+  const data = {
     ...conversation,
 
     provider:
@@ -645,8 +645,6 @@ function buildZernioConversationData(
       String(
         conversation.id
       ),
-
-    messageCount,
 
     // Overwrite the canonical field on every synchronization. Deleting it
     // when absent prevents an older or incorrect image from remaining.
@@ -713,6 +711,18 @@ function buildZernioConversationData(
       FieldValue
         .serverTimestamp(),
   };
+
+  // Only overwrite the canonical count after the message history was fetched
+  // successfully. This prevents a temporary per-thread API failure from
+  // resetting an existing conversation count or hiding a brand-new thread.
+  if (
+    Number.isFinite(messageCount)
+  ) {
+    data.messageCount =
+      messageCount;
+  }
+
+  return data;
 }
 
 function createDocumentId(...parts) {
@@ -1274,10 +1284,41 @@ async function sendRedditConversationMessage({
   };
 }
 
-async function fetchRedditConversationsByStatus(
+function getNextCursor(response) {
+  const pagination =
+    response &&
+    typeof response === "object"
+      ? response.pagination
+      : undefined;
+
+  if (!pagination) {
+    return undefined;
+  }
+
+  const nextCursor =
+    pagination.nextCursor ||
+    pagination.cursor;
+
+  const hasValidCursor =
+    typeof nextCursor === "string" &&
+    nextCursor.trim().length > 0;
+
+  // Match the working Reddit-comments sync: follow a valid cursor unless
+  // Zernio explicitly says there are no more pages.
+  if (
+    !hasValidCursor ||
+    pagination.hasMore === false
+  ) {
+    return undefined;
+  }
+
+  return nextCursor.trim();
+}
+
+
+async function fetchAllRedditConversations(
   apiKey,
-  accountId,
-  status
+  accountId
 ) {
   const conversations = [];
 
@@ -1288,6 +1329,7 @@ async function fetchRedditConversationsByStatus(
     new Set();
 
   const failedAccounts = [];
+  const skippedAccounts = [];
 
   let cursor;
   let pageNumber = 0;
@@ -1297,10 +1339,12 @@ async function fetchRedditConversationsByStatus(
   do {
     pageNumber += 1;
 
+    // Do NOT split the sweep into status=active/status=archived. The Zernio
+    // list endpoint already returns all conversations when status is omitted,
+    // and this matches the comments sync that is reliably picking up new data.
     const query =
       new URLSearchParams({
         platform: "reddit",
-        status,
         sortOrder: "desc",
         limit:
           String(PAGE_SIZE),
@@ -1332,42 +1376,6 @@ async function fetchRedditConversationsByStatus(
       )
         ? response.data
         : [];
-
-    for (
-      const conversation
-      of pageConversations
-    ) {
-      if (
-        !conversation ||
-        String(
-          conversation.platform || ""
-        ).toLowerCase() !==
-          "reddit" ||
-        !conversation.id ||
-        !conversation.accountId
-      ) {
-        continue;
-      }
-
-      const key =
-        `${conversation.accountId}:${conversation.id}`;
-
-      if (
-        seenConversationKeys.has(
-          key
-        )
-      ) {
-        continue;
-      }
-
-      seenConversationKeys.add(
-        key
-      );
-
-      conversations.push(
-        conversation
-      );
-    }
 
     const pageAccountsQueried =
       Number(
@@ -1416,14 +1424,14 @@ async function fetchRedditConversationsByStatus(
         of response.meta
           .failedAccounts
       ) {
-        const key =
+        const failureKey =
           `${failedAccount?.accountId || ""}:${failedAccount?.code || ""}:${failedAccount?.error || ""}`;
 
         if (
           !failedAccounts.some(
             (item) =>
               `${item?.accountId || ""}:${item?.code || ""}:${item?.error || ""}` ===
-              key
+              failureKey
           )
         ) {
           failedAccounts.push(
@@ -1433,24 +1441,74 @@ async function fetchRedditConversationsByStatus(
       }
     }
 
+    if (
+      Array.isArray(
+        response.meta
+          ?.accountsSkipped
+      )
+    ) {
+      for (
+        const skippedAccount
+        of response.meta
+          .accountsSkipped
+      ) {
+        const skippedKey =
+          `${skippedAccount?.accountId || ""}:${skippedAccount?.platform || ""}`;
+
+        if (
+          !skippedAccounts.some(
+            (item) =>
+              `${item?.accountId || ""}:${item?.platform || ""}` ===
+              skippedKey
+          )
+        ) {
+          skippedAccounts.push(
+            skippedAccount
+          );
+        }
+      }
+    }
+
+    for (
+      const conversation
+      of pageConversations
+    ) {
+      if (
+        !conversation ||
+        String(
+          conversation.platform || ""
+        ).toLowerCase() !==
+          "reddit" ||
+        !conversation.id ||
+        !conversation.accountId
+      ) {
+        continue;
+      }
+
+      const key =
+        `${conversation.accountId}:${conversation.id}`;
+
+      if (
+        seenConversationKeys.has(
+          key
+        )
+      ) {
+        continue;
+      }
+
+      seenConversationKeys.add(
+        key
+      );
+
+      conversations.push(
+        conversation
+      );
+    }
+
     const nextCursor =
-      response.pagination
-        ?.nextCursor;
+      getNextCursor(response);
 
-    // Continue whenever Zernio returns a cursor unless it explicitly says
-    // there are no more pages. This protects against a partial pagination
-    // response where nextCursor exists but hasMore is omitted.
-    const hasNextCursor =
-      typeof nextCursor ===
-        "string" &&
-      nextCursor.trim().length > 0;
-
-    const canContinue =
-      hasNextCursor &&
-      response.pagination
-        ?.hasMore !== false;
-
-    if (!canContinue) {
+    if (!nextCursor) {
       cursor = undefined;
     } else if (
       seenCursors.has(
@@ -1460,7 +1518,6 @@ async function fetchRedditConversationsByStatus(
       logger.warn(
         "Stopping repeated Zernio conversation cursor",
         {
-          status,
           nextCursor,
         }
       );
@@ -1478,8 +1535,6 @@ async function fetchRedditConversationsByStatus(
     logger.info(
       "Fetched Zernio Reddit conversation page",
       {
-        status,
-
         pageNumber,
 
         pageSize:
@@ -1500,101 +1555,15 @@ async function fetchRedditConversationsByStatus(
             0,
             20
           ),
+
+        skippedAccounts:
+          skippedAccounts.slice(
+            0,
+            20
+          ),
       }
     );
   } while (cursor);
-
-  return {
-    conversations,
-
-    pageCount:
-      pageNumber,
-
-    accountsQueried,
-
-    accountsFailed,
-
-    failedAccounts,
-  };
-}
-
-
-async function fetchAllRedditConversations(
-  apiKey,
-  accountId
-) {
-  // IMPORTANT:
-  // Fetch BOTH active and archived conversations. Older Reddit relationships
-  // can live in archived Zernio inbox threads and must still be mirrored into
-  // Bantico's canonical Organisation/WorkSpace redditChats collection.
-  const statuses = [
-    "active",
-    "archived",
-  ];
-
-  const conversations = [];
-
-  const seenConversationKeys =
-    new Set();
-
-  const statusResults = {};
-
-  for (
-    const status
-    of statuses
-  ) {
-    const result =
-      await fetchRedditConversationsByStatus(
-        apiKey,
-        accountId,
-        status
-      );
-
-    statusResults[status] = {
-      conversationsFound:
-        result
-          .conversations
-          .length,
-
-      pageCount:
-        result.pageCount,
-
-      accountsQueried:
-        result.accountsQueried,
-
-      accountsFailed:
-        result.accountsFailed,
-
-      failedAccounts:
-        result
-          .failedAccounts
-          .slice(0, 20),
-    };
-
-    for (
-      const conversation
-      of result.conversations
-    ) {
-      const key =
-        `${conversation.accountId}:${conversation.id}`;
-
-      if (
-        seenConversationKeys.has(
-          key
-        )
-      ) {
-        continue;
-      }
-
-      seenConversationKeys.add(
-        key
-      );
-
-      conversations.push(
-        conversation
-      );
-    }
-  }
 
   conversations.sort(
     (first, second) => {
@@ -1633,6 +1602,27 @@ async function fetchAllRedditConversations(
       );
     }
   );
+
+  const statusResults = {
+    all: {
+      conversationsFound:
+        conversations.length,
+      pageCount:
+        pageNumber,
+      accountsQueried,
+      accountsFailed,
+      failedAccounts:
+        failedAccounts.slice(
+          0,
+          20
+        ),
+      skippedAccounts:
+        skippedAccounts.slice(
+          0,
+          20
+        ),
+    },
+  };
 
   logger.info(
     "Finished fetching all Zernio Reddit conversations",
@@ -1731,17 +1721,9 @@ async function fetchAllConversationMessages(
     }
 
     const nextCursor =
-      response.pagination
-        ?.nextCursor;
+      getNextCursor(response);
 
-    const hasMore =
-      response.pagination
-        ?.hasMore === true &&
-      typeof nextCursor ===
-        "string" &&
-      nextCursor.length > 0;
-
-    if (!hasMore) {
+    if (!nextCursor) {
       cursor = undefined;
     } else if (
       seenCursors.has(
@@ -1800,6 +1782,47 @@ async function fetchAllConversationMessages(
   } while (cursor);
 
   return messages;
+}
+
+function saveConversationMetadata({
+  workspaceRef,
+  organisationId,
+  workspaceId,
+  connectedByUid,
+  conversation,
+  bulkWriter,
+}) {
+  const chatId =
+    createDocumentId(
+      conversation.accountId,
+      conversation.id
+    );
+
+  const chatRef =
+    workspaceRef
+      .collection(
+        "redditChats"
+      )
+      .doc(chatId);
+
+  bulkWriter.set(
+    chatRef,
+    {
+      ...buildZernioConversationData(
+        conversation
+      ),
+
+      organisationId,
+
+      workspaceId,
+
+      connectedByUid:
+        connectedByUid || null,
+    },
+    {
+      merge: true,
+    }
+  );
 }
 
 function saveConversationAndMessages({
@@ -1917,6 +1940,18 @@ async function processConversation({
   apiKey,
   bulkWriter,
 }) {
+  // Store the conversation immediately from the list endpoint. If Zernio's
+  // per-thread message endpoint temporarily fails for a brand-new Reddit DM,
+  // the conversation still appears in Bantico and can be retried on next sync.
+  saveConversationMetadata({
+    workspaceRef,
+    organisationId,
+    workspaceId,
+    connectedByUid,
+    conversation,
+    bulkWriter,
+  });
+
   const messages =
     await fetchAllConversationMessages(
       apiKey,
@@ -2321,7 +2356,9 @@ const syncRedditChatsFromZernio =
               conversations.length,
 
             conversationsSynced:
-              conversations.length -
+              conversations.length,
+
+            conversationsWithMessageSyncErrors:
               failedConversations
                 .length,
 
@@ -2379,7 +2416,9 @@ const syncRedditChatsFromZernio =
             conversations.length,
 
           conversationsSynced:
-            conversations.length -
+            conversations.length,
+
+          conversationsWithMessageSyncErrors:
             failedConversations
               .length,
 

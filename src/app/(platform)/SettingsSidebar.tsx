@@ -63,8 +63,8 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
     label: "Workspace",
     items: [
       {
-        label: "General",
-        href: "/settings/general",
+        label: "Knowledge",
+        href: "/settings/knowledge",
         icon: Settings,
       },
       {
@@ -72,27 +72,15 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         href: "/settings/team-members",
         icon: Users,
       },
-      {
-        label: "Pipeline Stages",
-        href: "/settings/pipeline-stages",
-        icon: ListFilter,
-      },
-      {
-        label: "Tasks",
-        href: "/settings/tasks",
-        icon: ListTodo,
-      },
+
       {
         label: "Billing",
         href: "/settings/billing",
         icon: CreditCard,
         adminOnly: true,
       },
-      {
-        label: "Integrations",
-        href: "/settings/integrations",
-        icon: Plug,
-      },
+
+   
     ],
   },
 ];
@@ -338,7 +326,7 @@ function SettingsSidebarItem({
     "group flex h-[32px] w-full min-w-0 items-center gap-[8px] rounded-[6px] px-[7px]",
     "text-[13px] font-[450] transition-colors duration-100",
     active
-      ? "bg-[#E7E7E5] text-[#272727]"
+      ? "bg-[#fff] text-[#272727]"
       : "text-[#4D4D4D] hover:bg-black/[0.045] hover:text-[#272727]",
   ].join(" ");
 
@@ -457,7 +445,7 @@ export default function SettingsSidebar() {
             organisationId,
             workspaceId,
             returnUrl:
-              `${window.location.origin}/discover`,
+              `${window.location.origin}/dashboard`,
           }),
         });
 
@@ -520,7 +508,7 @@ export default function SettingsSidebar() {
     <>
       <aside
         aria-label="Settings sidebar"
-        className="fixed left-0 z-[60] hidden w-[250px] flex-col border-r border-[#E7E7E7] bg-[#F4F4F3] md:flex"
+        className="fixed left-0 z-[60] hidden w-[250px] flex-col border-r border-[#E7E7E7] bg-[#fff] md:flex"
         style={{
           top: `${shellTopPx}px`,
           bottom: 0,
@@ -528,7 +516,7 @@ export default function SettingsSidebar() {
       >
         <div className="flex h-[44px] shrink-0 items-center px-[8px]">
           <Link
-            href="/discover"
+            href="/dashboard"
             className="inline-flex h-[28px] min-w-0 items-center gap-[7px] rounded-[6px] px-[6px] text-[13px] font-medium text-[#4D4D4D] transition-colors hover:bg-black/[0.045] hover:text-[#272727]"
           >
             <ArrowLeft
@@ -581,7 +569,7 @@ export default function SettingsSidebar() {
 
       <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center border-b border-[#E7E7E7] bg-[#F4F4F3] px-3 md:hidden">
         <Link
-          href="/discover"
+          href="/dashboard"
           className="inline-flex h-[30px] items-center gap-2 rounded-[6px] px-2 text-[13px] font-medium text-[#404040] hover:bg-black/[0.045]"
         >
           <ArrowLeft

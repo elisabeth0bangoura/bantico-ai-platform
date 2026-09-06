@@ -251,7 +251,7 @@ async function resolveBanticoWorkspaceContext(
       }
 
       // IDs can belong to a previous test account or removed workspace.
-      // Discard them and securely discover this authenticated user's access.
+      // Discard them and securely dashboard this authenticated user's access.
       clearStoredWorkspaceIds();
     }
   }
@@ -465,7 +465,7 @@ function buildDiscoverUrl(
         uid,
     });
 
-  return `/discover?${params.toString()}`;
+  return `/dashboard?${params.toString()}`;
 }
 
 type WorkspaceMembership = {

@@ -26,6 +26,10 @@ const {
   onCall,
 } = require("firebase-functions/v2/https");
 
+const {
+  onSchedule,
+} = require("firebase-functions/v2/scheduler");
+
 if (getApps().length === 0) {
   initializeApp();
 }
@@ -86,6 +90,21 @@ const DISCOVER_RETRIEVAL_LIMIT_PER_QUERY = 50;
 const MAX_RANKING_CANDIDATES = 120;
 const MAX_GENERATED_SEARCH_QUERIES = 10;
 const RANKING_BATCH_SIZE = 20;
+
+const AUTOMATIC_LEAD_LOOKBACK_DAYS = 30;
+const AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS = 10;
+const AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT = 50;
+const AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT = 20;
+const AUTOMATIC_LEAD_COMMENTS_PER_POST = 25;
+const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 60;
+const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 60;
+const AUTOMATIC_LEAD_MAX_RESULTS = 50;
+const AUTOMATIC_LEAD_MIN_SCORE = 70;
+const AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY = 4;
+
+const AI_CREDIT_FEATURE_AUTOMATIC_LEADS =
+  "automatic_lead_discovery";
+const AI_CREDITS_PER_AUTOMATIC_LEAD_RUN = 1;
 
 // Cost controls: Discover results are cached briefly, query expansion is reused,
 // and relevance decisions are cached per query + Reddit post content.
@@ -467,7 +486,10 @@ function toStoredMillis(value) {
 
 function getRedditPostIdentity(post) {
   return String(
-    post?.zernioPostId ||
+    post?.sourceId ||
+      post?.zernioCommentId ||
+      post?.commentId ||
+      post?.zernioPostId ||
       post?.id ||
       post?.fullname ||
       post?.permalink ||
@@ -481,7 +503,15 @@ function createRankingInputHash(post) {
     .update(
       JSON.stringify({
         id: getRedditPostIdentity(post),
+        sourceType:
+          typeof post?.sourceType === "string"
+            ? post.sourceType
+            : "reddit_post",
         title: typeof post?.title === "string" ? post.title : "",
+        parentTitle:
+          typeof post?.parentTitle === "string"
+            ? post.parentTitle
+            : "",
         text:
           typeof post?.selftext === "string"
             ? post.selftext.slice(0, 1600)
@@ -2242,9 +2272,9 @@ async function rankRedditPostsByIntent(
                   {
                     type: "input_text",
 text: [
-  "You are a general relevance ranker for Reddit opportunity and people discovery.",
+  "You are a relevance ranker for Reddit lead discovery. Candidates may be Reddit posts or Reddit comments, and each candidate is evidence about its author.",
   "Judge every candidate only against the user's ORIGINAL request.",
-  "When the request is for people, agencies, companies, freelancers, consultants, or other providers, treat a Reddit post as evidence about its author and decide whether the author appears to match the requested type or activity.",
+  "Treat each Reddit post or comment as evidence about its own author and decide whether that author appears to be a potential customer matching the original request.",
   "For a request asking for people offering a service, a credible self-promotional, for-hire, agency, consultant, portfolio, case-study, or service-description post can be strong positive evidence rather than a negative signal.",
   "Do not assume any industry, audience, product, service, use case, or desired outcome unless the user states it.",
 
@@ -2257,7 +2287,7 @@ text: [
   "When the original request requires a specific action or relationship, require evidence that the author is genuinely performing it.",
   "Do not treat one relationship as another merely because the same topic or target is mentioned.",
 
-  "Judge the primary purpose of the post, not only individual sentences or questions.",
+  "Judge the primary purpose of the candidate evidence, not only individual sentences or questions. For a comment, the comment body is the primary evidence; parent-post context may clarify the topic but must never be attributed to the commenter.",
   "A closing question does not override a post whose primary purpose is promotion, advertising, selling, recruiting, research, or engagement.",
   "Self-promotional content represents promoting or offering something, not automatically asking for help, unless the original request explicitly asks for people promoting or offering it.",
   "When the request asks for people who need help with an outcome, require evidence of difficulty, uncertainty, a request for advice, or a stated inability to achieve that outcome.",
@@ -2279,7 +2309,7 @@ text: [
   "Explicit exclusions must not be violated.",
   "Optional details may be missing.",
 
-  "For posts with no meaningful body text, judge only from the title and do not invent missing context.",
+  "For posts with no meaningful body text, judge only from the title. For comments, judge from the comment text plus limited parent-post context, and do not invent statements the commenter did not make.",
   "When the requested target or required relationship does not match, set matchesIntent to false regardless of keyword overlap.",
 
   "Calibrate scores carefully and use the full 0-100 range instead of defaulting many candidates to the same high score.",
@@ -2313,7 +2343,10 @@ text: [
                       originalRequest: userQuery,
                       candidates: batch.map(({ candidateId, post }) => ({
                         candidateId,
+                        sourceType:
+                          post.sourceType || "reddit_post",
                         title: post.title || "",
+                        parentTitle: post.parentTitle || "",
                         text: (post.selftext || "").slice(0, 1600),
                         author: post.author || null,
                         subreddit: post.subreddit || null,
@@ -2741,6 +2774,1672 @@ async function loadFreshDiscoverSearchResult({
     },
   };
 }
+
+
+function normalizeBusinessProfileStringArray(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return [
+    ...new Set(
+      value
+        .map((item) => cleanString(item))
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function normalizeWorkspaceBusinessProfile(workspaceData) {
+  const raw =
+    workspaceData?.businessProfile &&
+    typeof workspaceData.businessProfile === "object"
+      ? workspaceData.businessProfile
+      : {};
+
+  return {
+    offering: cleanString(raw.offering),
+    description: cleanString(raw.description),
+    targetCustomers:
+      normalizeBusinessProfileStringArray(
+        raw.targetCustomers,
+      ),
+    customerProblems:
+      normalizeBusinessProfileStringArray(
+        raw.customerProblems,
+      ),
+    buyingSignals:
+      normalizeBusinessProfileStringArray(
+        raw.buyingSignals,
+      ),
+    targetDetails:
+      normalizeBusinessProfileStringArray(
+        raw.targetDetails,
+      ),
+    industry: cleanString(raw.industry),
+    offeringType:
+      cleanString(raw.offeringType),
+    websiteUrl:
+      cleanString(raw.websiteUrl),
+  };
+}
+
+function businessProfileHasLeadContext(profile) {
+  return Boolean(
+    profile.offering ||
+      profile.description ||
+      profile.targetCustomers.length > 0 ||
+      profile.customerProblems.length > 0 ||
+      profile.buyingSignals.length > 0,
+  );
+}
+
+function buildBusinessLeadIntent(profile) {
+  const context = [
+    "Find people on Reddit who are plausible potential customers for this business.",
+    "Evidence may come from something the person wrote as a Reddit post or as a Reddit comment.",
+    "The person's own words must show a relevant problem, need, buying signal, recommendation request, comparison, frustration, active search, or credible fit.",
+  ];
+
+  if (profile.offering) {
+    context.push(
+      `What the business sells: ${profile.offering}`,
+    );
+  }
+
+  if (profile.description) {
+    context.push(
+      `About the business: ${profile.description}`,
+    );
+  }
+
+  if (profile.targetCustomers.length > 0) {
+    context.push(
+      `Ideal customers: ${profile.targetCustomers.join(", ")}`,
+    );
+  }
+
+  if (profile.customerProblems.length > 0) {
+    context.push(
+      `Problems the business solves: ${profile.customerProblems.join(", ")}`,
+    );
+  }
+
+  if (profile.buyingSignals.length > 0) {
+    context.push(
+      `Buying signals to look for: ${profile.buyingSignals.join(", ")}`,
+    );
+  }
+
+  if (profile.targetDetails.length > 0) {
+    context.push(
+      `Targeting context: ${profile.targetDetails.join(", ")}`,
+    );
+  }
+
+  if (profile.industry) {
+    context.push(
+      `Industry: ${profile.industry}`,
+    );
+  }
+
+  context.push(
+    "Reject providers promoting their own competing service, generic discussion with no need, job seekers, irrelevant commenters, and keyword-only matches.",
+  );
+  context.push(
+    "For comments, use the commenter's own text as the main evidence. The parent post only provides topic context and must not be treated as something the commenter said.",
+  );
+
+  return context.join("\n");
+}
+
+function buildBusinessLeadSearchSignals(profile) {
+  const candidates = [
+    ...profile.buyingSignals,
+    ...profile.customerProblems,
+    ...profile.targetCustomers.map(
+      (customer) =>
+        `${customer} looking for help`,
+    ),
+    profile.offering
+      ? `looking for ${profile.offering}`
+      : "",
+    profile.offering
+      ? `need help with ${profile.offering}`
+      : "",
+  ];
+
+  const signals = [];
+  const seen = new Set();
+
+  for (const raw of candidates) {
+    const value = cleanString(raw)
+      .replace(/\s+/g, " ");
+
+    const key = value.toLowerCase();
+
+    if (
+      !value ||
+      value.length < 3 ||
+      seen.has(key)
+    ) {
+      continue;
+    }
+
+    seen.add(key);
+    signals.push(value);
+
+    if (
+      signals.length >=
+      AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS
+    ) {
+      break;
+    }
+  }
+
+  return signals;
+}
+
+function normalizeCommentCreatedUtc(value) {
+  if (
+    typeof value === "string" &&
+    value.trim()
+  ) {
+    const parsed = Date.parse(value);
+
+    if (Number.isFinite(parsed)) {
+      return Math.floor(parsed / 1000);
+    }
+  }
+
+  return normalizeCreatedUtc(value);
+}
+
+function getCommentAuthor(comment) {
+  const from =
+    comment?.from &&
+    typeof comment.from === "object"
+      ? comment.from
+      : {};
+
+  return normalizeRedditUsername(
+    from.username ||
+      comment?.author ||
+      from.name,
+  );
+}
+
+function normalizeRedditComment(
+  comment,
+  parentPost,
+  depth = 0,
+) {
+  const id =
+    cleanString(
+      comment?.id ||
+        comment?.commentId,
+    );
+
+  const message =
+    cleanString(
+      comment?.message ||
+        comment?.body ||
+        comment?.text,
+    );
+
+  const author =
+    getCommentAuthor(comment);
+
+  if (
+    !id ||
+    !message ||
+    !author
+  ) {
+    return null;
+  }
+
+  const parentPostId =
+    getRedditPostIdentity(
+      parentPost,
+    );
+
+  return {
+    id,
+    sourceId: `comment:${id}`,
+    sourceType:
+      "reddit_comment",
+    provider: "zernio",
+    platform: "reddit",
+
+    zernioCommentId: id,
+    commentId: id,
+    parentPostId,
+    parentTitle:
+      cleanString(
+        parentPost?.title,
+      ),
+    parentAuthor:
+      normalizeRedditUsername(
+        parentPost?.author,
+      ),
+
+    // Keep the existing ranker shape.
+    title:
+      cleanString(
+        parentPost?.title,
+      ),
+    selftext: message,
+    author,
+    authorDisplayName:
+      cleanString(
+        comment?.from?.name,
+      ) || author,
+    authorAvatarUrl:
+      cleanString(
+        comment?.from?.picture,
+      ) || null,
+
+    subreddit:
+      cleanString(
+        parentPost?.subreddit,
+      ) || null,
+
+    permalink:
+      cleanString(
+        comment?.url,
+      ) ||
+      cleanString(
+        parentPost?.permalink,
+      ) ||
+      null,
+
+    url:
+      cleanString(
+        comment?.url,
+      ) ||
+      cleanString(
+        parentPost?.url,
+      ) ||
+      cleanString(
+        parentPost?.permalink,
+      ) ||
+      null,
+
+    score:
+      Number.isFinite(
+        Number(comment?.likeCount),
+      )
+        ? Number(comment.likeCount)
+        : 0,
+
+    numComments:
+      Number.isFinite(
+        Number(comment?.replyCount),
+      )
+        ? Number(comment.replyCount)
+        : 0,
+
+    createdUtc:
+      normalizeCommentCreatedUtc(
+        comment?.createdTime ||
+          comment?.createdUtc ||
+          comment?.created_utc,
+      ),
+
+    commentDepth: depth,
+  };
+}
+
+function flattenRedditComments(
+  comments,
+  parentPost,
+  depth = 0,
+) {
+  if (!Array.isArray(comments)) {
+    return [];
+  }
+
+  const output = [];
+
+  for (const comment of comments) {
+    const normalized =
+      normalizeRedditComment(
+        comment,
+        parentPost,
+        depth,
+      );
+
+    if (normalized) {
+      output.push(normalized);
+    }
+
+    if (
+      Array.isArray(comment?.replies) &&
+      comment.replies.length > 0
+    ) {
+      output.push(
+        ...flattenRedditComments(
+          comment.replies,
+          parentPost,
+          depth + 1,
+        ),
+      );
+    }
+  }
+
+  return output;
+}
+
+async function searchZernioPostComments({
+  apiKey,
+  accountId,
+  post,
+  limit =
+    AUTOMATIC_LEAD_COMMENTS_PER_POST,
+}) {
+  const postId =
+    cleanString(
+      post?.zernioPostId ||
+        post?.id ||
+        post?.fullname,
+    );
+
+  if (!postId) {
+    return [];
+  }
+
+  const params =
+    new URLSearchParams({
+      accountId,
+      limit: String(limit),
+    });
+
+  if (post?.subreddit) {
+    params.set(
+      "subreddit",
+      String(post.subreddit),
+    );
+  }
+
+  const response =
+    await zernioGet(
+      `/inbox/comments/${encodeURIComponent(postId)}?${params.toString()}`,
+      apiKey,
+    );
+
+  const comments =
+    Array.isArray(
+      response?.comments,
+    )
+      ? response.comments
+      : Array.isArray(
+            response?.data?.comments,
+          )
+        ? response.data.comments
+        : [];
+
+  return flattenRedditComments(
+    comments,
+    post,
+  );
+}
+
+function sortRawLeadEvidence(
+  first,
+  second,
+) {
+  const queryDifference =
+    (second.matchedQueries?.length || 0) -
+    (first.matchedQueries?.length || 0);
+
+  if (queryDifference !== 0) {
+    return queryDifference;
+  }
+
+  const dateDifference =
+    (second.createdUtc || 0) -
+    (first.createdUtc || 0);
+
+  if (dateDifference !== 0) {
+    return dateDifference;
+  }
+
+  return (
+    Number(second.score || 0) -
+    Number(first.score || 0)
+  );
+}
+
+function buildLeadEvidenceItem(item) {
+  return {
+    sourceType:
+      item.sourceType ||
+      "reddit_post",
+    sourceId:
+      getRedditPostIdentity(item),
+    postId:
+      item.parentPostId ||
+      item.zernioPostId ||
+      item.id ||
+      null,
+    commentId:
+      item.commentId ||
+      null,
+    title:
+      cleanString(
+        item.parentTitle ||
+          item.title,
+      ),
+    text:
+      cleanString(
+        item.selftext,
+      ).slice(0, 3000),
+    subreddit:
+      cleanString(
+        item.subreddit,
+      ) || null,
+    url:
+      item.url ||
+      item.permalink ||
+      null,
+    createdUtc:
+      item.createdUtc ||
+      null,
+    matchScore:
+      Number(
+        item.relevanceScore,
+      ) || 0,
+    whyTheyMatch:
+      cleanString(
+        item.relevanceReason,
+      ),
+  };
+}
+
+function aggregateRankedEvidenceIntoLeads({
+  rankedItems,
+  connectedRedditUsername,
+}) {
+  const connectedUsernameKey =
+    cleanString(
+      connectedRedditUsername,
+    ).toLowerCase();
+
+  const leadMap = new Map();
+
+  for (const item of rankedItems) {
+    if (
+      !item ||
+      item.matchesOriginalIntent !== true ||
+      Number(item.relevanceScore) <
+        AUTOMATIC_LEAD_MIN_SCORE
+    ) {
+      continue;
+    }
+
+    const username =
+      normalizeRedditUsername(
+        item.author,
+      );
+
+    if (!username) {
+      continue;
+    }
+
+    const usernameKey =
+      username.toLowerCase();
+
+    if (
+      connectedUsernameKey &&
+      usernameKey ===
+        connectedUsernameKey
+    ) {
+      continue;
+    }
+
+    const evidence =
+      buildLeadEvidenceItem(
+        item,
+      );
+
+    const existing =
+      leadMap.get(
+        usernameKey,
+      );
+
+    if (!existing) {
+      leadMap.set(
+        usernameKey,
+        {
+          redditUsername:
+            username,
+          authorDisplayName:
+            cleanString(
+              item.authorDisplayName,
+            ) || username,
+          authorAvatarUrl:
+            cleanString(
+              item.authorAvatarUrl,
+            ) || null,
+          matchScore:
+            Number(
+              item.relevanceScore,
+            ) || 0,
+          whyTheyMatch:
+            cleanString(
+              item.relevanceReason,
+            ),
+          bestSourceType:
+            item.sourceType ||
+            "reddit_post",
+          bestEvidence:
+            evidence,
+          evidence: [evidence],
+          sourceTypes:
+            new Set([
+              item.sourceType ||
+                "reddit_post",
+            ]),
+        },
+      );
+      continue;
+    }
+
+    existing.evidence.push(
+      evidence,
+    );
+    existing.sourceTypes.add(
+      item.sourceType ||
+        "reddit_post",
+    );
+
+    if (
+      Number(
+        item.relevanceScore,
+      ) >
+      existing.matchScore
+    ) {
+      existing.matchScore =
+        Number(
+          item.relevanceScore,
+        ) || 0;
+      existing.whyTheyMatch =
+        cleanString(
+          item.relevanceReason,
+        );
+      existing.bestSourceType =
+        item.sourceType ||
+        "reddit_post";
+      existing.bestEvidence =
+        evidence;
+    }
+  }
+
+  return [...leadMap.values()]
+    .map((lead) => ({
+      ...lead,
+      evidence:
+        lead.evidence
+          .sort(
+            (first, second) =>
+              second.matchScore -
+              first.matchScore,
+          )
+          .slice(0, 5),
+      sourceTypes:
+        [...lead.sourceTypes],
+    }))
+    .sort(
+      (first, second) =>
+        second.matchScore -
+        first.matchScore,
+    )
+    .slice(
+      0,
+      AUTOMATIC_LEAD_MAX_RESULTS,
+    );
+}
+
+function getRedditLeadRef(
+  workspaceRef,
+  username,
+) {
+  return workspaceRef
+    .collection("Leads")
+    .doc(
+      createDocumentId(
+        "reddit",
+        username.toLowerCase(),
+      ),
+    );
+}
+
+async function saveDiscoveredRedditLeads({
+  workspaceRef,
+  organisationId,
+  workspaceId,
+  profile,
+  runId,
+  leads,
+}) {
+  if (
+    !Array.isArray(leads) ||
+    leads.length === 0
+  ) {
+    return;
+  }
+
+  const refs =
+    leads.map((lead) =>
+      getRedditLeadRef(
+        workspaceRef,
+        lead.redditUsername,
+      ),
+    );
+
+  let snapshots = [];
+
+  try {
+    snapshots =
+      await db.getAll(...refs);
+  } catch (error) {
+    logger.warn(
+      "Could not preload existing Lead documents",
+      {
+        organisationId,
+        workspaceId,
+        error:
+          getErrorMessage(error),
+      },
+    );
+  }
+
+  const snapshotByPath =
+    new Map(
+      snapshots.map(
+        (snapshot) => [
+          snapshot.ref.path,
+          snapshot,
+        ],
+      ),
+    );
+
+  const writer =
+    db.bulkWriter();
+
+  writer.onWriteError(
+    (error) => {
+      logger.error(
+        "Automatic Lead write failed",
+        {
+          documentPath:
+            error.documentRef.path,
+          code: error.code,
+          message:
+            error.message,
+          failedAttempts:
+            error.failedAttempts,
+        },
+      );
+
+      return (
+        error.failedAttempts < 2
+      );
+    },
+  );
+
+  leads.forEach(
+    (lead, index) => {
+      const ref =
+        refs[index];
+
+      const existing =
+        snapshotByPath.get(
+          ref.path,
+        );
+
+      const best =
+        lead.bestEvidence ||
+        {};
+
+      const update = {
+        organisationId,
+        workspaceId,
+
+        platform: "reddit",
+        provider: "zernio",
+
+        redditUsername:
+          lead.redditUsername,
+        username:
+          lead.redditUsername,
+        displayName:
+          lead.authorDisplayName ||
+          lead.redditUsername,
+        avatarUrl:
+          lead.authorAvatarUrl ||
+          null,
+        profileUrl:
+          `https://www.reddit.com/user/${encodeURIComponent(lead.redditUsername)}`,
+
+        matchScore:
+          lead.matchScore,
+        whyTheyMatch:
+          lead.whyTheyMatch,
+
+        signal:
+          lead.whyTheyMatch,
+        bestSourceType:
+          lead.bestSourceType,
+        foundFromPosts:
+          lead.sourceTypes.includes(
+            "reddit_post",
+          ),
+        foundFromComments:
+          lead.sourceTypes.includes(
+            "reddit_comment",
+          ),
+
+        sourceTitle:
+          best.title || "",
+        sourceText:
+          best.text || "",
+        sourceUrl:
+          best.url || null,
+        subreddit:
+          best.subreddit || null,
+        sourceCreatedUtc:
+          best.createdUtc ||
+          null,
+
+        evidenceCount:
+          lead.evidence.length,
+        evidence:
+          lead.evidence,
+
+        automaticDiscovery:
+          true,
+        discoveryRunId:
+          runId,
+
+        businessContext: {
+          offering:
+            profile.offering,
+          targetCustomers:
+            profile.targetCustomers,
+          customerProblems:
+            profile.customerProblems,
+          buyingSignals:
+            profile.buyingSignals,
+          targeting:
+            profile.targetDetails,
+        },
+
+        lastFoundAt:
+          FieldValue.serverTimestamp(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      };
+
+      // Discovery must never reset a lead that is already in a campaign.
+      if (!existing?.exists) {
+        update.status = "found";
+        update.campaignId = null;
+        update.outreachStatus =
+          "not_started";
+        update.createdAt =
+          FieldValue.serverTimestamp();
+      }
+
+      writer.set(
+        ref,
+        update,
+        {
+          merge: true,
+        },
+      );
+    },
+  );
+
+  await writer.close();
+}
+
+async function runAutomaticLeadDiscovery({
+  organisationId,
+  workspaceId,
+  workspaceRef,
+}) {
+  const workspaceSnapshot =
+    await workspaceRef.get();
+
+  if (!workspaceSnapshot.exists) {
+    return {
+      success: false,
+      skipped: true,
+      reason:
+        "workspace_not_found",
+    };
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() ||
+    {};
+
+  const profile =
+    normalizeWorkspaceBusinessProfile(
+      workspaceData,
+    );
+
+  if (
+    !businessProfileHasLeadContext(
+      profile,
+    )
+  ) {
+    return {
+      success: false,
+      skipped: true,
+      reason:
+        "business_profile_missing",
+    };
+  }
+
+  const integrationSnapshot =
+    await workspaceRef
+      .collection(
+        "Integrations",
+      )
+      .doc("reddit")
+      .get();
+
+  if (
+    !integrationSnapshot.exists
+  ) {
+    return {
+      success: false,
+      skipped: true,
+      reason:
+        "reddit_not_connected",
+    };
+  }
+
+  const integration =
+    integrationSnapshot.data() ||
+    {};
+
+  const redditConnected =
+    integration.connected ===
+      true ||
+    cleanString(
+      integration.connectionStatus,
+    ).toLowerCase() ===
+      "connected";
+
+  if (!redditConnected) {
+    return {
+      success: false,
+      skipped: true,
+      reason:
+        "reddit_not_connected",
+    };
+  }
+
+  const apiKey =
+    ZERNIO_API_KEY.value();
+  const openAiApiKey =
+    OPENAI_API_KEY.value();
+
+  if (!apiKey) {
+    throw new Error(
+      "The ZERNIO_API_KEY Firebase secret is missing.",
+    );
+  }
+
+  if (!openAiApiKey) {
+    throw new Error(
+      "The OPENAI_API_KEY Firebase secret is missing.",
+    );
+  }
+
+  const redditAccount =
+    await resolveCurrentZernioRedditAccount({
+      workspaceRef,
+    });
+
+  const accountId =
+    redditAccount.accountId;
+
+  const fullIntent =
+    buildBusinessLeadIntent(
+      profile,
+    );
+
+  let searchSignals =
+    buildBusinessLeadSearchSignals(
+      profile,
+    );
+
+  // If Settings/website research did not produce enough explicit buying
+  // signals, derive additional Reddit-style searches from the complete
+  // business context.
+  if (searchSignals.length < 5) {
+    try {
+      const generated =
+        await createRedditSearchQueries(
+          fullIntent,
+          openAiApiKey,
+          "people",
+        );
+
+      searchSignals =
+        mergeSearchQueries(
+          searchSignals,
+          generated,
+        );
+    } catch (error) {
+      logger.warn(
+        "Automatic Lead query expansion failed",
+        {
+          organisationId,
+          workspaceId,
+          error:
+            getErrorMessage(error),
+        },
+      );
+    }
+  }
+
+  searchSignals =
+    searchSignals.slice(
+      0,
+      AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS,
+    );
+
+  if (
+    searchSignals.length === 0
+  ) {
+    return {
+      success: false,
+      skipped: true,
+      reason:
+        "no_search_signals",
+    };
+  }
+
+  const cutoffCreatedUtc =
+    Math.floor(
+      Date.now() / 1000,
+    ) -
+    AUTOMATIC_LEAD_LOOKBACK_DAYS *
+      SECONDS_PER_DAY;
+
+  const searchResponses =
+    await Promise.allSettled(
+      searchSignals.map(
+        (signal) =>
+          searchZernioPosts({
+            apiKey,
+            accountId,
+            query: signal,
+            subreddit:
+              undefined,
+            restrictSubreddit:
+              false,
+            sort: "new",
+            limit:
+              AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
+          }),
+      ),
+    );
+
+  const postMap =
+    new Map();
+
+  searchResponses.forEach(
+    (
+      result,
+      queryIndex,
+    ) => {
+      if (
+        result.status !==
+        "fulfilled"
+      ) {
+        logger.warn(
+          "Skipping failed automatic Lead Reddit search",
+          {
+            organisationId,
+            workspaceId,
+            signal:
+              searchSignals[
+                queryIndex
+              ],
+            error:
+              getErrorMessage(
+                result.reason,
+              ),
+          },
+        );
+        return;
+      }
+
+      const signal =
+        searchSignals[
+          queryIndex
+        ];
+
+      const body =
+        result.value;
+
+      const rawItems =
+        Array.isArray(
+          body?.items,
+        )
+          ? body.items
+          : Array.isArray(
+                body?.data,
+              )
+            ? body.data
+            : [];
+
+      rawItems
+        .map(normalizePost)
+        .filter(Boolean)
+        .filter(
+          (post) =>
+            postIsInsideLookback(
+              post,
+              cutoffCreatedUtc,
+            ),
+        )
+        .forEach(
+          (
+            post,
+            itemIndex,
+          ) => {
+            const identity =
+              getRedditPostIdentity(
+                post,
+              );
+
+            if (!identity) {
+              return;
+            }
+
+            if (
+              !postMap.has(
+                identity,
+              )
+            ) {
+              postMap.set(
+                identity,
+                {
+                  ...post,
+                  sourceType:
+                    "reddit_post",
+                  sourceId:
+                    `post:${identity}`,
+                  matchedQueries:
+                    [signal],
+                  __bestRetrievalRank:
+                    itemIndex,
+                },
+              );
+              return;
+            }
+
+            const existing =
+              postMap.get(
+                identity,
+              );
+
+            existing.matchedQueries =
+              [
+                ...new Set([
+                  ...(
+                    existing.matchedQueries ||
+                    []
+                  ),
+                  signal,
+                ]),
+              ];
+
+            existing.__bestRetrievalRank =
+              Math.min(
+                Number.isFinite(
+                  existing.__bestRetrievalRank,
+                )
+                  ? existing.__bestRetrievalRank
+                  : Number.MAX_SAFE_INTEGER,
+                itemIndex,
+              );
+          },
+        );
+    },
+  );
+
+  const allPosts =
+    [...postMap.values()]
+      .sort(
+        sortRawLeadEvidence,
+      );
+
+  // People can be discovered directly from authors of matching posts.
+  const postCandidates =
+    allPosts.slice(
+      0,
+      AUTOMATIC_LEAD_MAX_POST_CANDIDATES,
+    );
+
+  // Zernio's Reddit search endpoint searches posts. To discover commenters,
+  // fetch comments from the strongest matching posts and treat each comment
+  // as separate evidence about that comment author.
+  const commentParents =
+    allPosts
+      .filter(
+        (post) =>
+          Number(
+            post.numComments,
+          ) > 0,
+      )
+      .slice(
+        0,
+        AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT,
+      );
+
+  const commentsByParent =
+    await mapWithConcurrency(
+      commentParents,
+      AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY,
+      async (post) => {
+        try {
+          const comments =
+            await searchZernioPostComments({
+              apiKey,
+              accountId,
+              post,
+            });
+
+          return comments.map(
+            (comment) => ({
+              ...comment,
+              matchedQueries:
+                post.matchedQueries ||
+                [],
+            }),
+          );
+        } catch (error) {
+          logger.warn(
+            "Could not fetch comments for automatic Lead discovery",
+            {
+              organisationId,
+              workspaceId,
+              postId:
+                getRedditPostIdentity(
+                  post,
+                ),
+              error:
+                getErrorMessage(
+                  error,
+                ),
+            },
+          );
+          return [];
+        }
+      },
+    );
+
+  const commentCandidates =
+    commentsByParent
+      .flat()
+      .filter(Boolean)
+      .filter(
+        (comment) =>
+          postIsInsideLookback(
+            comment,
+            cutoffCreatedUtc,
+          ),
+      )
+      .sort(
+        sortRawLeadEvidence,
+      )
+      .slice(
+        0,
+        AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES,
+      );
+
+  const candidateEvidence =
+    [
+      ...postCandidates,
+      ...commentCandidates,
+    ].slice(
+      0,
+      MAX_RANKING_CANDIDATES,
+    );
+
+  if (
+    candidateEvidence.length ===
+    0
+  ) {
+    return {
+      success: true,
+      skipped: false,
+      resultCount: 0,
+      postCandidateCount: 0,
+      commentCandidateCount: 0,
+      searchSignals,
+    };
+  }
+
+  const {
+    cachedPosts:
+      cachedRankedEvidence,
+    uncachedPosts:
+      evidenceNeedingRanking,
+  } =
+    await loadCachedRedditRankings({
+      organisationId,
+      workspaceId,
+      query: fullIntent,
+      posts:
+        candidateEvidence,
+    });
+
+  let reservation = null;
+  let openAiUsage =
+    createUsageAccumulator();
+  let successfulOpenAiCalls =
+    0;
+
+  const ensureReservation =
+    async () => {
+      if (reservation) {
+        return reservation;
+      }
+
+      reservation =
+        await reserveAiCredits({
+          workspaceRef,
+          amount:
+            AI_CREDITS_PER_AUTOMATIC_LEAD_RUN,
+          feature:
+            AI_CREDIT_FEATURE_AUTOMATIC_LEADS,
+        });
+
+      return reservation;
+    };
+
+  try {
+    let newlyRankedEvidence =
+      [];
+
+    if (
+      evidenceNeedingRanking.length >
+      0
+    ) {
+      newlyRankedEvidence =
+        await rankRedditPostsByIntent(
+          fullIntent,
+          evidenceNeedingRanking,
+          openAiApiKey,
+          {
+            beforeOpenAiCall:
+              ensureReservation,
+            onOpenAiUsage:
+              (usage) => {
+                openAiUsage =
+                  addOpenAiUsage(
+                    openAiUsage,
+                    usage,
+                  );
+              },
+            onOpenAiSuccess:
+              () => {
+                successfulOpenAiCalls +=
+                  1;
+              },
+          },
+        );
+
+      await saveRedditRankingCache({
+        organisationId,
+        workspaceId,
+        query: fullIntent,
+        posts:
+          newlyRankedEvidence,
+      });
+    }
+
+    const rankedEvidence =
+      sortRankedRedditPosts([
+        ...cachedRankedEvidence,
+        ...newlyRankedEvidence,
+      ]);
+
+    const leads =
+      aggregateRankedEvidenceIntoLeads({
+        rankedItems:
+          rankedEvidence,
+        connectedRedditUsername:
+          redditAccount.username,
+      });
+
+    const runId =
+      createDocumentId(
+        "automatic-lead-discovery",
+        organisationId,
+        workspaceId,
+        Date.now(),
+        Math.random(),
+      );
+
+    await saveDiscoveredRedditLeads({
+      workspaceRef,
+      organisationId,
+      workspaceId,
+      profile,
+      runId,
+      leads,
+    });
+
+    await workspaceRef
+      .collection(
+        "LeadDiscoveryRuns",
+      )
+      .doc(runId)
+      .set({
+        type:
+          "automatic_reddit_lead_discovery",
+        platform: "reddit",
+        source:
+          "businessProfile",
+        status: "completed",
+
+        searchSignals,
+
+        rawPostCount:
+          allPosts.length,
+        postCandidateCount:
+          postCandidates.length,
+        commentParentCount:
+          commentParents.length,
+        commentCandidateCount:
+          commentCandidates.length,
+        totalEvidenceCount:
+          candidateEvidence.length,
+        rankedEvidenceCount:
+          rankedEvidence.length,
+
+        resultCount:
+          leads.length,
+        minimumMatchScore:
+          AUTOMATIC_LEAD_MIN_SCORE,
+
+        createdAt:
+          FieldValue.serverTimestamp(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      });
+
+    if (reservation) {
+      await finalizeAiCredits({
+        reservation,
+        chargedAmount:
+          successfulOpenAiCalls > 0
+            ? AI_CREDITS_PER_AUTOMATIC_LEAD_RUN
+            : 0,
+        usage:
+          openAiUsage,
+        model: "gpt-5-mini",
+        description:
+          "automatic_reddit_lead_discovery",
+      });
+    }
+
+    return {
+      success: true,
+      skipped: false,
+      runId,
+      resultCount:
+        leads.length,
+      postCandidateCount:
+        postCandidates.length,
+      commentCandidateCount:
+        commentCandidates.length,
+      searchSignals,
+      leads,
+    };
+  } catch (error) {
+    if (reservation) {
+      try {
+        await finalizeAiCredits({
+          reservation,
+          chargedAmount: 0,
+          usage:
+            openAiUsage,
+          model:
+            "gpt-5-mini",
+          description:
+            "automatic_reddit_lead_discovery_failed",
+        });
+      } catch (
+        finalizeError
+      ) {
+        logger.error(
+          "Could not release automatic Lead AI credits",
+          {
+            organisationId,
+            workspaceId,
+            error:
+              getErrorMessage(
+                finalizeError,
+              ),
+          },
+        );
+      }
+    }
+
+    throw error;
+  }
+}
+
+const findLeadsAutomatically =
+  onCall(
+    {
+      region:
+        "europe-west1",
+      timeoutSeconds: 300,
+      memory: "1GiB",
+      maxInstances: 10,
+      secrets: [
+        ZERNIO_API_KEY,
+        OPENAI_API_KEY,
+      ],
+    },
+    async (request) => {
+      if (!request.auth) {
+        throw new HttpsError(
+          "unauthenticated",
+          "You must be signed in to find leads.",
+        );
+      }
+
+      const data =
+        request.data &&
+        typeof request.data ===
+          "object"
+          ? request.data
+          : {};
+
+      const organisationId =
+        getRequiredString(
+          data.organisationId ??
+            data.organizationId ??
+            data.OrganisationId,
+          "organisationId",
+          200,
+        );
+
+      const workspaceId =
+        getRequiredString(
+          data.workspaceId ??
+            data.workSpaceId ??
+            data.WorkSpaceId,
+          "workspaceId",
+          200,
+        );
+
+      const workspaceRef =
+        await assertWorkspaceAccess({
+          organisationId,
+          workspaceId,
+          uid:
+            request.auth.uid,
+        });
+
+      try {
+        return await runAutomaticLeadDiscovery({
+          organisationId,
+          workspaceId,
+          workspaceRef,
+        });
+      } catch (error) {
+        logger.error(
+          "Automatic Reddit Lead discovery failed",
+          {
+            organisationId,
+            workspaceId,
+            uid:
+              request.auth.uid,
+            error:
+              getErrorMessage(error),
+          },
+        );
+
+        if (
+          error instanceof
+          AiCreditsUnavailableError
+        ) {
+          throw new HttpsError(
+            "resource-exhausted",
+            error.message,
+            {
+              reason:
+                error.reason,
+            },
+          );
+        }
+
+        if (
+          error instanceof
+          HttpsError
+        ) {
+          throw error;
+        }
+
+        throw new HttpsError(
+          "internal",
+          "Could not find Reddit leads automatically.",
+          {
+            originalError:
+              getErrorMessage(
+                error,
+              ),
+          },
+        );
+      }
+    },
+  );
+
+const findLeadsScheduled =
+  onSchedule(
+    {
+      region:
+        "europe-west1",
+      schedule:
+        "every 6 hours",
+      timeZone: "UTC",
+      timeoutSeconds: 540,
+      memory: "1GiB",
+      maxInstances: 1,
+      secrets: [
+        ZERNIO_API_KEY,
+        OPENAI_API_KEY,
+      ],
+    },
+    async () => {
+      const workspaces =
+        await db
+          .collectionGroup(
+            "WorkSpace",
+          )
+          .get();
+
+      let processed = 0;
+      let completed = 0;
+      let skipped = 0;
+      let failed = 0;
+
+      for (
+        const workspaceSnapshot of
+        workspaces.docs
+      ) {
+        const workspaceRef =
+          workspaceSnapshot.ref;
+
+        const organisationRef =
+          workspaceRef.parent
+            .parent;
+
+        if (!organisationRef) {
+          continue;
+        }
+
+        processed += 1;
+
+        try {
+          const result =
+            await runAutomaticLeadDiscovery({
+              organisationId:
+                organisationRef.id,
+              workspaceId:
+                workspaceSnapshot.id,
+              workspaceRef,
+            });
+
+          if (result.skipped) {
+            skipped += 1;
+          } else {
+            completed += 1;
+          }
+        } catch (error) {
+          failed += 1;
+
+          logger.error(
+            "Scheduled Reddit Lead discovery failed for workspace",
+            {
+              organisationId:
+                organisationRef.id,
+              workspaceId:
+                workspaceSnapshot.id,
+              error:
+                getErrorMessage(
+                  error,
+                ),
+            },
+          );
+        }
+      }
+
+      logger.info(
+        "Scheduled Reddit Lead discovery finished",
+        {
+          processed,
+          completed,
+          skipped,
+          failed,
+        },
+      );
+    },
+  );
 
 
 const searchRedditPostsFromZernio = onCall(
@@ -3614,6 +5313,11 @@ const enrichRedditProfiles = onCall(
 );
 
 module.exports = {
+  // New Bantico: business-profile-driven people discovery
+  findLeadsAutomatically,
+  findLeadsScheduled,
+
+  // Existing functions kept for compatibility while the new product is migrated
   searchRedditPostsFromZernio,
   enrichRedditProfiles,
 };

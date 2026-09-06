@@ -819,7 +819,7 @@ export default function ToolsPage() {
       );
 
       router.push(
-        "/signup/choose-start",
+        "/signup/paywall",
       );
     } catch (error) {
       console.error(

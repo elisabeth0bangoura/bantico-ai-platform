@@ -191,8 +191,18 @@ const {
 } = require("./Overview/generateOverviewVisibility");
 
 
+// automation
+const {
+automationOutreach_runAutomationFlows,
+automationOutreach_runAutomationFlowsNow
+} = require("./Reddit/automation_outreach/automation");
+
+
 // Exports
 module.exports = {
+// automation
+  automationOutreach_runAutomationFlows,
+automationOutreach_runAutomationFlowsNow,
   // Bantico
   analyzeOfferingWebsite,
   findLeadsAutomatically,

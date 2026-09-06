@@ -31,6 +31,7 @@ import {
   OctagonPause,
   Plus,
   Search,
+  Trash2,
 } from "lucide-react";
 
 /**
@@ -74,6 +75,9 @@ export type StepNode = {
   caption?: string;
   icon?: "trigger" | "message" | "wait" | "check" | "stop";
   condition?: boolean;
+  conditionValue?: string;
+  waitValue?: number;
+  waitUnit?: "minutes" | "hours" | "days";
 };
 
 type Edge = {
@@ -450,6 +454,8 @@ const DEFAULT_STEPS: StepNode[] = [
     icon: "wait",
     title: "Wait 2 days",
     caption: "Continue only if the prospect has not replied",
+    waitValue: 2,
+    waitUnit: "days",
   },
   {
     id: "condition",
@@ -458,6 +464,7 @@ const DEFAULT_STEPS: StepNode[] = [
     w: 390,
     kind: { label: "If / Else", hue: AMBER },
     condition: true,
+    conditionValue: "has replied",
   },
   {
     id: "stop",
@@ -619,8 +626,11 @@ const flowCss = `
 /* Lift the ENTIRE workflow node when a dropdown is open.
    Child z-index values cannot escape a lower parent stacking context. */
 .bf-node-wrap:has(.bf-select[aria-expanded="true"]),
-.bf-node-wrap:has(.bf-menu) {
-  z-index: 5000 !important;
+.bf-node-wrap:has(.bf-menu),
+.bf-node-wrap:has(.bf-wait-unit-menu),
+.bf-node-wrap:has(.bf-message-picker),
+.bf-node-wrap[data-message-picker-open="true"] {
+  z-index: 100000 !important;
 }
 
 .bf-kind-pill {
@@ -632,6 +642,57 @@ const flowCss = `
   font-size: 11.5px;
   line-height: 16px;
   font-weight: 500;
+}
+
+.bf-node-delete {
+  position: absolute;
+  z-index: 30;
+  top: 30px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255,255,255,.94);
+  color: #999;
+  box-shadow: 0 0 0 1px rgba(0,0,0,.06);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition:
+    opacity .15s ease,
+    color .15s ease,
+    background .15s ease,
+    box-shadow .15s ease;
+}
+
+.bf-node-wrap:hover .bf-node-delete,
+.bf-node-wrap:focus-within .bf-node-delete {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bf-node-delete:hover {
+  color: #dc2626;
+  background: #fff;
+  box-shadow:
+    0 1px 3px rgba(0,0,0,.10),
+    0 0 0 1px rgba(220,38,38,.16);
+}
+
+.bf-node-delete:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  outline: 2px solid rgba(220,38,38,.18);
+  outline-offset: 2px;
+}
+
+.bf-node-wrap:not(:has(.bf-kind-pill)) .bf-node-delete {
+  top: 8px;
 }
 
 .bf-card {
@@ -704,6 +765,105 @@ const flowCss = `
 
 .bf-message-select-area {
   padding: 0 12px 12px 59px;
+}
+
+.bf-wait-config {
+  padding: 0 12px 12px 59px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bf-wait-input {
+  width: 72px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  outline: none;
+  background: var(--bf-bg-2);
+  color: var(--bf-fg-4);
+  box-shadow: inset 0 0 0 1px var(--bf-bg-a1);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bf-wait-input:focus {
+  background: var(--bf-background);
+  box-shadow:
+    inset 0 0 0 1px #b5b3f9,
+    0 0 0 2px #f1f1fe;
+}
+
+.bf-wait-unit-wrap {
+  position: relative;
+  flex: 1;
+}
+
+.bf-wait-unit-button {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bf-bg-2);
+  color: var(--bf-fg-4);
+  box-shadow: inset 0 0 0 1px var(--bf-bg-a1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bf-wait-unit-button[aria-expanded="true"] {
+  background: var(--bf-background);
+  box-shadow:
+    inset 0 0 0 1px #b5b3f9,
+    0 0 0 2px #f1f1fe;
+}
+
+.bf-wait-unit-menu {
+  position: absolute;
+  z-index: 100010;
+  left: 0;
+  top: calc(100% + 6px);
+  width: 100%;
+  min-width: 118px;
+  padding: 5px;
+  border-radius: 10px;
+  background: #fff;
+  color: var(--bf-fg-4);
+  box-shadow:
+    0 1px 3px rgba(0,0,0,.08),
+    0 8px 18px rgba(0,0,0,.08),
+    0 0 0 1px rgba(0,0,0,.06);
+}
+
+.bf-wait-unit-option {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bf-fg-4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bf-wait-unit-option:hover {
+  background: var(--bf-bg-a1);
 }
 
 .bf-message-select-button {
@@ -810,7 +970,7 @@ const flowCss = `
 }
 
 .bf-select-wrap:has(.bf-select[aria-expanded="true"]) {
-  z-index: 5100;
+  z-index: 100010;
 }
 
 .bf-select {
@@ -838,7 +998,7 @@ const flowCss = `
   position: absolute;
   left: 0;
   bottom: calc(100% + 7px);
-  z-index: 5100;
+  z-index: 100010;
   width: 220px;
   min-width: 8rem;
   padding: 5px;
@@ -902,7 +1062,7 @@ const flowCss = `
 
 .bf-message-picker {
   position: absolute;
-  z-index: 100010;
+  z-index: 100020;
   top: calc(100% + 8px);
   left: 50%;
   width: 340px;
@@ -1100,7 +1260,7 @@ const flowCss = `
 
 /* Only the + whose menu is actually open gets lifted. */
 .bf-add-wrap:has(.bf-add-menu) {
-  z-index: 6000;
+  z-index: 90000;
 }
 
 .bf-add-button {
@@ -1139,7 +1299,7 @@ const flowCss = `
   position: absolute;
   left: 50%;
   top: calc(100% + 7px);
-  z-index: 6100;
+  z-index: 100020;
   width: 220px;
   min-width: 8rem;
   padding: 5px;
@@ -1228,7 +1388,7 @@ const flowCss = `
   position: absolute;
   left: calc(100% + 8px);
   top: 50%;
-  z-index: 6200;
+  z-index: 100030;
 
   display: none;
 
@@ -1256,6 +1416,37 @@ const flowCss = `
   display: block;
 }
 
+
+.bf-branch-add {
+  position: absolute;
+  z-index: 20;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+
+.bf-branch-add:has(.bf-add-menu) {
+  z-index: 90000;
+}
+
+.bf-branch-label {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bf-background);
+  color: var(--bf-fg-2);
+  box-shadow: var(--bf-shadow-1);
+  font-size: 10.5px;
+  line-height: 20px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
 .bf-leaf-add {
   position: absolute;
   z-index: 20;
@@ -1263,7 +1454,7 @@ const flowCss = `
 }
 
 .bf-leaf-add:has(.bf-add-menu) {
-  z-index: 6000;
+  z-index: 90000;
 }
 
 
@@ -1651,10 +1842,9 @@ const flowCss = `
   pointer-events:none;
 }
 
-/* Stacking order:
-   nodes 3 < + controls 20 < open select 5000 < open add menu 6000.
-   Do not give every + control a huge z-index; that causes sibling controls
-   to overlay menus because menus remain inside their parent stacking context. */
+/* Global stacking order:
+   normal nodes < + controls < open add menus < any node-owned dropdown/picker.
+   When a node owns an open overlay, lift the entire node stacking context too. */
 
 @media (max-width: 760px) {
   .bf-canvas {
@@ -1740,6 +1930,22 @@ function CheckIcon() {
       <path d="M20 6L9 17l-5-5" />
     </svg>
   );
+}
+
+function formatWaitTitle(
+  value: number | undefined,
+  unit: StepNode["waitUnit"],
+) {
+  const safeValue = Math.max(1, Number.isFinite(value) ? Number(value) : 2);
+  const safeUnit = unit ?? "days";
+
+  const labels = {
+    minutes: safeValue === 1 ? "minute" : "minutes",
+    hours: safeValue === 1 ? "hour" : "hours",
+    days: safeValue === 1 ? "day" : "days",
+  };
+
+  return `Wait ${safeValue} ${labels[safeUnit]}`;
 }
 
 function Handle() {
@@ -1991,11 +2197,14 @@ function AddStepMenu({
   );
 }
 
-function ConditionBody() {
+function ConditionBody({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
   const [open, setOpen] = useState<string | null>(null);
-  const [values, setValues] = useState({
-    status: "has replied",
-  });
 
   useEffect(() => {
     if (!open) return;
@@ -2013,8 +2222,8 @@ function ConditionBody() {
   const toggle = (id: string) =>
     setOpen((current) => (current === id ? null : id));
 
-  const pick = (id: string, value: string) => {
-    setValues((current) => ({ ...current, [id]: value }));
+  const pick = (_id: string, nextValue: string) => {
+    onChange(nextValue);
     setOpen(null);
   };
 
@@ -2027,14 +2236,20 @@ function ConditionBody() {
         <SelectChip
           id="status"
           label="Condition"
-          value={values.status}
-          items={["has replied", "has not replied", "is interested"]}
+          value={value}
+          items={[
+            "has replied",
+            "has not replied",
+            "answered yes",
+            "answered no",
+            "asked why",
+            "is interested",
+          ]}
           open={open === "status"}
           onToggle={toggle}
           onPick={pick}
         />
       </div>
-
     </div>
   );
 }
@@ -2193,8 +2408,10 @@ export default function BanticoAutomationFlowPage() {
   const [addMenu, setAddMenu] = useState<
     | { type: "edge"; from: string; to: string }
     | { type: "leaf"; from: string }
+    | { type: "branch"; from: string; label: "Yes" | "No" }
     | null
   >(null);
+  const [openWaitUnitNodeId, setOpenWaitUnitNodeId] = useState<string | null>(null);
 
   const [zoom, setZoom] = useState(1);
   const [width, setWidth] = useState(0);
@@ -2805,6 +3022,7 @@ export default function BanticoAutomationFlowPage() {
         w: 390,
         kind: { label: "If / Else", hue: AMBER },
         condition: true,
+        conditionValue: "has replied",
       };
     }
 
@@ -2817,8 +3035,10 @@ export default function BanticoAutomationFlowPage() {
         kind: { label: "Wait", hue: GRAY },
         hue: GRAY,
         icon: "wait",
-        title: "Wait",
+        title: "Wait 2 days",
         caption: "Choose how long to pause",
+        waitValue: 2,
+        waitUnit: "days",
       };
     }
 
@@ -2862,6 +3082,12 @@ export default function BanticoAutomationFlowPage() {
 
       if (!fromNode || !toNode) return;
 
+      const originalEdge = edges.find(
+        (edge) =>
+          edge.from === addMenu.from &&
+          edge.to === addMenu.to,
+      );
+
       const insertRow = toNode.row;
       const newX = (fromNode.x + toNode.x) / 2;
       const inserted = makeNode(kind, insertRow, newX);
@@ -2885,8 +3111,44 @@ export default function BanticoAutomationFlowPage() {
               edge.to === addMenu.to
             ),
         ),
-        { from: addMenu.from, to: inserted.id },
+        {
+          from: addMenu.from,
+          to: inserted.id,
+          // Keep Yes/No on the segment leaving the If/Else node.
+          label: originalEdge?.label,
+        },
         { from: inserted.id, to: addMenu.to },
+      ]);
+    } else if (addMenu.type === "branch") {
+      const fromNode = steps.find(
+        (node) => node.id === addMenu.from,
+      );
+
+      if (!fromNode) return;
+
+      const nextRow =
+        Math.max(
+          fromNode.row + 1,
+          ...steps.map((node) => node.row),
+        );
+
+      // Yes goes left, No goes right. If one side already exists, keep
+      // both branches visually separated and aligned on the same row.
+      const branchX =
+        addMenu.label === "Yes"
+          ? Math.max(0.22, fromNode.x - 0.2)
+          : Math.min(0.78, fromNode.x + 0.2);
+
+      const inserted = makeNode(kind, nextRow, branchX);
+
+      setSteps((current) => [...current, inserted]);
+      setEdges((current) => [
+        ...current,
+        {
+          from: addMenu.from,
+          to: inserted.id,
+          label: addMenu.label,
+        },
       ]);
     } else {
       const fromNode = steps.find(
@@ -2913,6 +3175,122 @@ export default function BanticoAutomationFlowPage() {
     setAddMenu(null);
   };
 
+  const deleteStep = (nodeId: string) => {
+    // The trigger is the root of the workflow and should always remain.
+    if (nodeId === "trigger") return;
+
+    const nodeToDelete = steps.find((node) => node.id === nodeId);
+    if (!nodeToDelete) return;
+
+    const incomingEdges = edges.filter((edge) => edge.to === nodeId);
+    const outgoingEdges = edges.filter((edge) => edge.from === nodeId);
+
+    /*
+     * Reconnect the workflow around the deleted node.
+     *
+     * Example:
+     * A -> Wait -> B
+     * becomes:
+     * A -> B
+     *
+     * For an If / Else node, its outgoing branch labels are preserved so
+     * deleting the condition does not silently destroy both branches.
+     */
+    const bridgedEdges: Edge[] = [];
+
+    for (const incoming of incomingEdges) {
+      for (const outgoing of outgoingEdges) {
+        if (incoming.from === outgoing.to) continue;
+
+        bridgedEdges.push({
+          from: incoming.from,
+          to: outgoing.to,
+          label: outgoing.label ?? incoming.label,
+        });
+      }
+    }
+
+    setEdges((current) => {
+      const remaining = current.filter(
+        (edge) => edge.from !== nodeId && edge.to !== nodeId,
+      );
+
+      const next = [...remaining];
+
+      for (const edge of bridgedEdges) {
+        const duplicate = next.some(
+          (candidate) =>
+            candidate.from === edge.from &&
+            candidate.to === edge.to &&
+            candidate.label === edge.label,
+        );
+
+        if (!duplicate) {
+          next.push(edge);
+        }
+      }
+
+      return next;
+    });
+
+    setSteps((current) => {
+      const remaining = current.filter((node) => node.id !== nodeId);
+
+      // Close the visual gap only when the deleted node was the final node
+      // occupying its row. This keeps parallel branches aligned.
+      const rowStillUsed = remaining.some(
+        (node) => node.row === nodeToDelete.row,
+      );
+
+      if (rowStillUsed) {
+        return remaining;
+      }
+
+      return remaining.map((node) =>
+        node.row > nodeToDelete.row
+          ? { ...node, row: node.row - 1 }
+          : node,
+      );
+    });
+
+    setMessageSelections((current) => {
+      if (!(nodeId in current)) return current;
+
+      const next = { ...current };
+      delete next[nodeId];
+      return next;
+    });
+
+    setOffsets((current) => {
+      if (!(nodeId in current)) return current;
+
+      const next = { ...current };
+      delete next[nodeId];
+      return next;
+    });
+
+    setHeights((current) => {
+      if (!(nodeId in current)) return current;
+
+      const next = { ...current };
+      delete next[nodeId];
+      return next;
+    });
+
+    nodeRefs.current.delete(nodeId);
+
+    setSelected((current) =>
+      current === nodeId ? null : current,
+    );
+
+    setMessagePickerNodeId((current) =>
+      current === nodeId ? null : current,
+    );
+
+    setMessageSearch("");
+    setAddMenu(null);
+  };
+
   const edgePlusPosition = (edge: Edge) => {
     const fromNode = steps.find(
       (node) => node.id === edge.from,
@@ -2934,9 +3312,24 @@ export default function BanticoAutomationFlowPage() {
 
   const leafNodes = steps.filter(
     (node) =>
+      !node.condition &&
       !edges.some((edge) => edge.from === node.id) &&
       node.icon !== "stop",
   );
+
+  const conditionBranches = steps
+    .filter((node) => node.condition)
+    .flatMap((node) => {
+      const existingLabels = new Set(
+        edges
+          .filter((edge) => edge.from === node.id)
+          .map((edge) => edge.label),
+      );
+
+      return (["Yes", "No"] as const)
+        .filter((label) => !existingLabels.has(label))
+        .map((label) => ({ node, label }));
+    });
 
   if (!flowHydrated) {
     return (
@@ -3105,6 +3498,54 @@ export default function BanticoAutomationFlowPage() {
             );
           })}
 
+          {conditionBranches.map(({ node, label }) => {
+            const anchor = anchors(node).bottom;
+            const branchOffset = label === "Yes" ? -92 : 92;
+            const isOpen =
+              addMenu?.type === "branch" &&
+              addMenu.from === node.id &&
+              addMenu.label === label;
+
+            return (
+              <div
+                key={`branch-add-${node.id}-${label}`}
+                className="bf-branch-add"
+                style={{
+                  left: anchor.x + branchOffset,
+                  top: anchor.y + 28,
+                }}
+                data-flow-ui
+              >
+                <span className="bf-branch-label">{label}</span>
+
+                <button
+                  type="button"
+                  className="bf-add-button"
+                  data-open={isOpen}
+                  aria-label={`Add ${label} branch step`}
+                  aria-expanded={isOpen}
+                  onClick={() =>
+                    setAddMenu(
+                      isOpen
+                        ? null
+                        : {
+                            type: "branch",
+                            from: node.id,
+                            label,
+                          },
+                    )
+                  }
+                >
+                  <PlusIcon />
+                </button>
+
+                {isOpen ? (
+                  <AddStepMenu onPick={addStep} />
+                ) : null}
+              </div>
+            );
+          })}
+
           {leafNodes.map((node) => {
             const anchor = anchors(node).bottom;
             const isOpen =
@@ -3181,6 +3622,29 @@ export default function BanticoAutomationFlowPage() {
                         : 3,
                 }}
               >
+                {node.id !== "trigger" ? (
+                  <button
+                    type="button"
+                    className="bf-node-delete"
+                    data-flow-ui
+                    aria-label={`Delete ${node.title ?? node.kind?.label ?? "step"}`}
+                    title="Delete step"
+                    onPointerDown={(event) => {
+                      event.stopPropagation();
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      deleteStep(node.id);
+                    }}
+                  >
+                    <Trash2
+                      size={14}
+                      strokeWidth={1.7}
+                      aria-hidden="true"
+                    />
+                  </button>
+                ) : null}
+
                 {node.kind ? (
                   <span
                     className="bf-kind-pill"
@@ -3203,7 +3667,18 @@ export default function BanticoAutomationFlowPage() {
 
                 {node.condition ? (
                   <div className="bf-condition">
-                    <ConditionBody />
+                    <ConditionBody
+                      value={node.conditionValue ?? "has replied"}
+                      onChange={(conditionValue) => {
+                        setSteps((current) =>
+                          current.map((step) =>
+                            step.id === node.id
+                              ? { ...step, conditionValue }
+                              : step,
+                          ),
+                        );
+                      }}
+                    />
                   </div>
                 ) : (
                   <>
@@ -3232,6 +3707,113 @@ export default function BanticoAutomationFlowPage() {
                       }}
                     >
                       <StepBody node={node} />
+
+                      {node.icon === "wait" ? (
+                        <div className="bf-wait-config" data-flow-ui>
+                          <input
+                            className="bf-wait-input"
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={node.waitValue ?? 2}
+                            aria-label="Wait duration"
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => {
+                              const nextValue = Math.max(
+                                1,
+                                Number.parseInt(event.target.value || "1", 10) || 1,
+                              );
+
+                              setSteps((current) =>
+                                current.map((step) =>
+                                  step.id === node.id
+                                    ? {
+                                        ...step,
+                                        waitValue: nextValue,
+                                        waitUnit: step.waitUnit ?? "days",
+                                        title: formatWaitTitle(
+                                          nextValue,
+                                          step.waitUnit ?? "days",
+                                        ),
+                                      }
+                                    : step,
+                                ),
+                              );
+                            }}
+                          />
+
+                          <div className="bf-wait-unit-wrap">
+                            <button
+                              type="button"
+                              className="bf-wait-unit-button"
+                              aria-label="Wait unit"
+                              aria-expanded={openWaitUnitNodeId === node.id}
+                              onPointerDown={(event) => event.stopPropagation()}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setOpenWaitUnitNodeId((current) =>
+                                  current === node.id ? null : node.id,
+                                );
+                              }}
+                            >
+                              <span>
+                                {(node.waitUnit ?? "days") === "minutes"
+                                  ? "Minutes"
+                                  : (node.waitUnit ?? "days") === "hours"
+                                    ? "Hours"
+                                    : "Days"}
+                              </span>
+                              <Chevron />
+                            </button>
+
+                            {openWaitUnitNodeId === node.id ? (
+                              <div className="bf-wait-unit-menu" data-flow-ui>
+                                {(
+                                  [
+                                    ["minutes", "Minutes"],
+                                    ["hours", "Hours"],
+                                    ["days", "Days"],
+                                  ] as const
+                                ).map(([value, label]) => (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    className="bf-wait-unit-option"
+                                    onPointerDown={(event) => event.stopPropagation()}
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+
+                                      setSteps((current) =>
+                                        current.map((step) =>
+                                          step.id === node.id
+                                            ? {
+                                                ...step,
+                                                waitValue: step.waitValue ?? 2,
+                                                waitUnit: value,
+                                                title: formatWaitTitle(
+                                                  step.waitValue ?? 2,
+                                                  value,
+                                                ),
+                                              }
+                                            : step,
+                                        ),
+                                      );
+
+                                      setOpenWaitUnitNodeId(null);
+                                    }}
+                                  >
+                                    <span>{label}</span>
+                                    {(node.waitUnit ?? "days") === value ? (
+                                      <CheckIcon />
+                                    ) : null}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
 
                       {node.icon === "message" ? (
                         <div

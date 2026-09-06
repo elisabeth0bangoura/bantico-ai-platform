@@ -1798,6 +1798,31 @@ export default function CreateCampaignModal({
         campaignId
       );
 
+      /*
+       * Creating a campaign with a Flow means "start using this Flow".
+       * The automation backend only executes active Flows, so activate the
+       * selected Flow here before the campaign becomes runnable.
+       */
+      if (selectedCampaignFlow) {
+        await setDoc(
+          doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+            "AutomationFlows",
+            selectedCampaignFlow.id
+          ),
+          {
+            status: "active",
+            active: true,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
       await setDoc(
         campaignRef,
         {
@@ -1889,10 +1914,15 @@ export default function CreateCampaignModal({
           positiveReplies: 0,
           meetings: 0,
 
-          status: "paused",
-          active: false,
-          automationEnabled: false,
-          outreachEnabled: false,
+          /*
+           * A newly created campaign starts immediately. The existing Reddit
+           * outreach scheduler will pick it up, send the first DM, and the
+           * automation runtime will create a FlowExecution after that send.
+           */
+          status: "active",
+          active: true,
+          automationEnabled: true,
+          outreachEnabled: true,
           dailyOutreachLimit: 48,
 
           createdByUid: user.uid,

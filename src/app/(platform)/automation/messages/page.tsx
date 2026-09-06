@@ -21,13 +21,9 @@ import { auth, db } from "@/lib/firebaseClient";
 import {
   Braces,
   ChevronDown,
-  FileText,
-  MessageCircle,
   MessageSquareText,
   MoreHorizontal,
   Plus,
-  RefreshCw,
-  Reply,
   Search,
   Sparkles,
   UserRound,
@@ -1687,7 +1683,6 @@ export default function BanticoMessagesPage() {
   const [body, setBody] = useState("");
   const [messageType, setMessageType] = useState<MessageType>("outreach");
   const [messageContext, setMessageContext] = useState<MessageContext>("post");
-  const [openSelect, setOpenSelect] = useState<"type" | "context" | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [selectionRange, setSelectionRange] = useState<SelectionRange | null>(null);
   const [selectionPosition, setSelectionPosition] =
@@ -1845,7 +1840,6 @@ export default function BanticoMessagesPage() {
     setBody("");
     setMessageType("outreach");
     setMessageContext("post");
-    setOpenSelect(null);
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
@@ -1860,7 +1854,6 @@ export default function BanticoMessagesPage() {
     setBody(message.body);
     setMessageType(message.type);
     setMessageContext(message.context);
-    setOpenSelect(null);
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
@@ -1876,7 +1869,6 @@ export default function BanticoMessagesPage() {
     setBody("");
     setMessageType("outreach");
     setMessageContext("post");
-    setOpenSelect(null);
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
@@ -2198,141 +2190,6 @@ export default function BanticoMessagesPage() {
             </header>
 
             <div className="bm-editor-main">
-              <div
-                  className="bm-context-grid"
-                  data-has-context={messageType === "conversation"}
-                >
-                <div className="bm-field">
-                  <span className="bm-label">Message type</span>
-                  <div className="bm-select-wrap">
-                    <button
-                      type="button"
-                      className="bm-select-button"
-                      data-open={openSelect === "type"}
-                      onClick={() =>
-                        setOpenSelect((current) =>
-                          current === "type" ? null : "type",
-                        )
-                      }
-                    >
-                      <span className="bm-select-value">
-                        <MessageSquareText size={15} strokeWidth={1.6} />
-                        {typeLabel(messageType)}
-                      </span>
-                      <ChevronDown
-                        className="bm-select-chevron"
-                        size={15}
-                        strokeWidth={1.6}
-                      />
-                    </button>
-
-                    {openSelect === "type" && (
-                      <div className="bm-select-menu">
-                        <div className="bm-select-menu-label">Message type</div>
-                        <button
-                          type="button"
-                          className="bm-select-option"
-                          onClick={() => {
-                            setMessageType("outreach");
-                            setMessageContext("post");
-                            setOpenSelect(null);
-                            setVariableMenuOpen(false);
-                          }}
-                        >
-                          <MessageSquareText size={16} strokeWidth={1.7} />
-                          New outreach
-                        </button>
-                        <button
-                          type="button"
-                          className="bm-select-option"
-                          onClick={() => {
-                            setMessageType("conversation");
-                            setMessageContext("reply");
-                            setOpenSelect(null);
-                            setVariableMenuOpen(false);
-                          }}
-                        >
-                          <Reply size={16} strokeWidth={1.7} />
-                          Conversation
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {messageType === "conversation" && (
-                  <div className="bm-field">
-                    <span className="bm-label">Use for</span>
-                    <div className="bm-select-wrap">
-                    <button
-                      type="button"
-                      className="bm-select-button"
-                      data-open={openSelect === "context"}
-                      onClick={() =>
-                        setOpenSelect((current) =>
-                          current === "context" ? null : "context",
-                        )
-                      }
-                    >
-                      <span className="bm-select-value">
-                        {messageContext === "post" && (
-                          <FileText size={15} strokeWidth={1.6} />
-                        )}
-                        {messageContext === "comment" && (
-                          <MessageCircle size={15} strokeWidth={1.6} />
-                        )}
-                        {messageContext === "reply" && (
-                          <Reply size={15} strokeWidth={1.6} />
-                        )}
-                        {messageContext === "follow-up" && (
-                          <RefreshCw size={15} strokeWidth={1.6} />
-                        )}
-                        {contextLabel(messageContext)}
-                      </span>
-                      <ChevronDown
-                        className="bm-select-chevron"
-                        size={15}
-                        strokeWidth={1.6}
-                      />
-                    </button>
-
-                    {openSelect === "context" && (
-                      <div className="bm-select-menu">
-                        <div className="bm-select-menu-label">
-                          Conversation action
-                        </div>
-
-                        <button
-                          type="button"
-                          className="bm-select-option"
-                          onClick={() => {
-                            setMessageContext("reply");
-                            setOpenSelect(null);
-                            setVariableMenuOpen(false);
-                          }}
-                        >
-                          <Reply size={16} strokeWidth={1.7} />
-                          Reply
-                        </button>
-                        <button
-                          type="button"
-                          className="bm-select-option"
-                          onClick={() => {
-                            setMessageContext("follow-up");
-                            setOpenSelect(null);
-                            setVariableMenuOpen(false);
-                          }}
-                        >
-                          <RefreshCw size={16} strokeWidth={1.7} />
-                          Follow-up
-                        </button>
-                      </div>
-                    )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
               <label className="bm-field">
                 <span className="bm-label">Name</span>
                 <input

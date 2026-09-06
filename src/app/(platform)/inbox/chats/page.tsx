@@ -30,6 +30,8 @@ const INBOX_SYNC_INTERVAL_MS = 5_000;
 
 type Conversation = {
   id: string;
+  zernioConversationId: string;
+  zernioAccountId: string;
   username: string;
   name: string;
   avatar: string;
@@ -856,6 +858,19 @@ button {
   background: var(--background);
 }
 
+.composer-error {
+  margin: 0 8px 7px;
+  color: var(--red-4);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.send-button:disabled {
+  opacity: .45;
+  cursor: default;
+  transform: none;
+}
+
 .composer {
   min-height: 44px;
   width: 100%;
@@ -1299,6 +1314,10 @@ function normalizeConversation(
 
   return {
     id,
+    zernioConversationId:
+      cleanId(data.zernioConversationId || data.id),
+    zernioAccountId:
+      cleanId(data.zernioAccountId || data.accountId),
     username,
     name:
       username
@@ -1410,6 +1429,14 @@ type SyncRedditChatsResult = {
   messagesSynced?: number;
 };
 
+type SendRedditMessageResult = {
+  success?: boolean;
+  accountId?: string;
+  conversationId?: string;
+  messageId?: string;
+  sentAt?: string;
+};
+
 type CallableResponse<T> = {
   result?: T;
   error?: {
@@ -1451,6 +1478,52 @@ async function syncRedditChatsFromZernio(
       payload.error?.message ||
         `Reddit inbox sync failed with status ${response.status}.`
     );
+  }
+
+  return payload.result ?? {};
+}
+
+async function sendRedditMessageThroughZernio(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext,
+  conversationId: string,
+  message: string
+): Promise<SendRedditMessageResult> {
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(
+    SYNC_REDDIT_CHATS_URL,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: {
+          action: "send_message",
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          conversationId,
+          message,
+        },
+      }),
+    }
+  );
+
+  const payload = (await response
+    .json()
+    .catch(() => ({}))) as CallableResponse<SendRedditMessageResult>;
+
+  if (!response.ok || payload.error) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit message send failed with status ${response.status}.`
+    );
+  }
+
+  if (payload.result?.success === false) {
+    throw new Error("Reddit message could not be sent.");
   }
 
   return payload.result ?? {};
@@ -1834,6 +1907,8 @@ export default function BanticoInboxPage() {
     useState<Record<string, Message[]>>({});
   const [inboxLoading, setInboxLoading] = useState(true);
   const [inboxError, setInboxError] = useState("");
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [sendError, setSendError] = useState("");
 
   const emojis = [
     "😀", "😃", "😄", "😁", "😅", "😂", "🙂", "😊",
@@ -2108,31 +2183,71 @@ export default function BanticoInboxPage() {
           );
 
       /*
-       * The same Reddit message may be present in multiple Firestore chat
-       * documents. Deduplicate by message content + direction + timestamp,
-       * with message id as an additional fallback.
+       * The same Reddit message can be written once immediately after a
+       * successful send and then imported again by the Zernio sync with a
+       * slightly different timestamp/document id.
+       *
+       * Exact dedupe alone is therefore not enough. Keep exact-message
+       * dedupe for everything, and additionally collapse duplicate outgoing
+       * messages when the normalized text matches and the timestamps are
+       * within two minutes of each other.
        */
-      const seen =
+      const seenExact =
         new Set<string>();
+
+      const recentOutgoingByText =
+        new Map<string, number>();
+
+      const OUTGOING_DUPLICATE_WINDOW_MS =
+        2 * 60 * 1000;
 
       const deduped =
         merged.filter((message) => {
-          const contentKey =
+          const normalizedText =
+            message.text
+              .trim()
+              .replace(/\\s+/g, " ")
+              .toLowerCase();
+
+          const exactKey =
             [
               message.direction,
               message.createdAtMs,
-              message.text.trim(),
+              normalizedText,
             ].join("|");
 
-          const key =
-            contentKey ||
-            message.id;
-
-          if (seen.has(key)) {
+          if (seenExact.has(exactKey)) {
             return false;
           }
 
-          seen.add(key);
+          seenExact.add(exactKey);
+
+          if (
+            message.direction === "outgoing" &&
+            normalizedText
+          ) {
+            const previousTimestamp =
+              recentOutgoingByText.get(
+                normalizedText
+              );
+
+            if (
+              previousTimestamp !== undefined &&
+              Math.abs(
+                message.createdAtMs -
+                previousTimestamp
+              ) <=
+                OUTGOING_DUPLICATE_WINDOW_MS
+            ) {
+              return false;
+            }
+
+            recentOutgoingByText.set(
+              normalizedText,
+              message.createdAtMs
+            );
+          }
+
           return true;
         });
 
@@ -2460,6 +2575,64 @@ export default function BanticoInboxPage() {
     ]?.createdAtMs,
   ]);
 
+  const handleSendMessage = async () => {
+    const message = draft.trim();
+
+    if (
+      !message ||
+      sendingMessage ||
+      !workspaceContext ||
+      !selected
+    ) {
+      return;
+    }
+
+    const conversationId =
+      cleanId(selected.zernioConversationId);
+
+    if (!conversationId) {
+      setSendError(
+        "This Reddit conversation is missing its Zernio conversation ID. Refresh the inbox and try again."
+      );
+      return;
+    }
+
+    const user = auth.currentUser;
+
+    if (!user) {
+      setSendError("Please sign in again before sending a message.");
+      return;
+    }
+
+    setSendingMessage(true);
+    setSendError("");
+
+    try {
+      await sendRedditMessageThroughZernio(
+        user,
+        workspaceContext,
+        conversationId,
+        message
+      );
+
+      setDraft("");
+      setEmojiOpen(false);
+    } catch (error) {
+      console.error(
+        "[Bantico Inbox] Reddit message send failed:",
+        error
+      );
+
+      setSendError(
+        error instanceof Error
+          ? error.message
+          : "Could not send the Reddit message."
+      );
+    } finally {
+      setSendingMessage(false);
+    }
+  };
+
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
@@ -2629,7 +2802,18 @@ export default function BanticoInboxPage() {
                   </div>
 
                   <div className="chat-actions">
-                    <button className="soft-action" type="button">
+                    <button
+                      className="soft-action"
+                      type="button"
+                      onClick={() => {
+                        const username = selected.username.replace(/^u\//, "");
+                        window.open(
+                          `https://www.reddit.com/user/${encodeURIComponent(username)}`,
+                          "_blank",
+                          "noopener,noreferrer"
+                        );
+                      }}
+                    >
                       View lead
                     </button>
                     <button
@@ -2657,7 +2841,18 @@ export default function BanticoInboxPage() {
                       u/{selected.username.replace(/^u\//, "")} · Reddit
                     </div>
 
-                    <button className="chat-intro-action" type="button">
+                    <button
+                      className="chat-intro-action"
+                      type="button"
+                      onClick={() => {
+                        const username = selected.username.replace(/^u\//, "");
+                        window.open(
+                          `https://www.reddit.com/user/${encodeURIComponent(username)}`,
+                          "_blank",
+                          "noopener,noreferrer"
+                        );
+                      }}
+                    >
                       View lead
                     </button>
                   </div>
@@ -2693,6 +2888,12 @@ export default function BanticoInboxPage() {
                 </div>
 
                 <div className="composer-wrap">
+                  {sendError ? (
+                    <div className="composer-error" role="alert">
+                      {sendError}
+                    </div>
+                  ) : null}
+
                   {emojiOpen ? (
                     <div className="emoji-popover">
                       <div className="emoji-popover-title">Emojis</div>
@@ -2727,7 +2928,19 @@ export default function BanticoInboxPage() {
 
                     <textarea
                       value={draft}
-                      onChange={(event) => setDraft(event.target.value)}
+                      onChange={(event) => {
+                        setDraft(event.target.value);
+                        if (sendError) setSendError("");
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          !event.shiftKey
+                        ) {
+                          event.preventDefault();
+                          void handleSendMessage();
+                        }
+                      }}
                       placeholder={`Message ${selected.name}`}
                       rows={1}
                     />
@@ -2736,6 +2949,13 @@ export default function BanticoInboxPage() {
                       className="send-button"
                       type="button"
                       aria-label="Send message"
+                      onClick={() => {
+                        void handleSendMessage();
+                      }}
+                      disabled={
+                        sendingMessage ||
+                        !draft.trim()
+                      }
                     >
                       <SendIcon />
                     </button>

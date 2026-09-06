@@ -49,11 +49,12 @@ const literata = localFont({
   variable: "--font-literata",
 });
 
-const banticoToken =
-  process.env.NEXT_PUBLIC_BANTICO_TOKEN;
+const banticoToken = process.env.NEXT_PUBLIC_BANTICO_TOKEN;
+
+const siteUrl = "https://app.bantico.com";
 
 const siteDescription =
-  "Bantico helps founders and teams find people on Reddit already talking about problems their product solves, turn conversations into relationships, and follow up until they become customers.";
+  "Bantico finds people on Reddit already showing buying intent, reaches out automatically, and runs customizable sales flows that follow up, react to replies, and move interested prospects toward becoming customers.";
 
 const structuredData = {
   "@context": "https://schema.org",
@@ -61,108 +62,99 @@ const structuredData = {
 
   name: "Bantico",
 
-  applicationCategory:
-    "BusinessApplication",
+  applicationCategory: "BusinessApplication",
 
   applicationSubCategory:
-    "Reddit CRM and customer acquisition software",
+    "Automated customer acquisition and Reddit sales automation platform",
 
-  operatingSystem:
-    "Web",
+  operatingSystem: "Web",
 
-  url:
-    "https://app.bantico.com",
+  url: siteUrl,
 
-  description:
-    siteDescription,
+  description: siteDescription,
 
   offers: {
     "@type": "Offer",
-    price: "39",
+    price: "29",
     priceCurrency: "USD",
   },
 
   featureList: [
-    "Find high-intent Reddit conversations",
-    "Discover potential customers on Reddit",
-    "Track Reddit opportunities",
-    "Save Reddit users as relationships",
-    "Preserve conversation context",
-    "Track replies and interactions",
-    "Monitor relevant Reddit activity",
-    "Relationship watchlists",
-    "Saved Reddit searches",
-    "AI conversation summaries",
-    "AI opportunity relevance analysis",
-    "Tasks and follow-ups",
-    "Custom relationship lists",
-    "Shared team workspaces",
+    "Find customers already showing buying intent on Reddit",
+    "Discover people talking about problems your product solves",
+    "Find people searching for alternatives",
+    "Find people asking for recommendations",
+    "Identify high-intent Reddit conversations",
+    "Identify prospects behind relevant Reddit posts and comments",
+    "Qualify prospects based on buying intent",
+    "Automatically reach out to qualified prospects",
+    "Generate personalized Reddit outreach",
+    "Send first messages automatically",
+    "Create customizable sales flows",
+    "Add automated follow-up messages",
+    "Wait before continuing outreach",
+    "Branch flows based on prospect behavior",
+    "Use if/else logic in sales flows",
+    "Stop automation when a prospect replies",
+    "Move active conversations into the inbox",
+    "Track outreach and replies",
+    "Identify interested prospects",
+    "Move prospects through automated sales flows",
+    "Bring qualified conversations closer to a sale",
   ],
 
   audience: {
     "@type": "BusinessAudience",
 
     audienceType:
-      "Founders, startups, marketers, agencies, consultants, sales teams, and customer-facing teams",
+      "Founders, startups, agencies, consultants, marketers, and sales teams",
   },
 };
 
 export const metadata: Metadata = {
-  metadataBase: new URL(
-    "https://app.bantico.com",
-  ),
+  metadataBase: new URL(siteUrl),
 
   title: {
-    default:
-      "Bantico App — Reddit CRM for Customer Acquisition",
-
-    template:
-      "%s | Bantico",
+    default: "Bantico App — Find Customers & Automate Reddit Outreach",
+    template: "%s | Bantico",
   },
 
-  description:
-    siteDescription,
+  description: siteDescription,
 
   keywords: [
     "Bantico",
     "Bantico app",
-
-    "Reddit CRM",
-    "Reddit customer acquisition",
     "find customers on Reddit",
+    "Reddit customer acquisition",
+    "Reddit sales automation",
+    "Reddit outreach automation",
     "Reddit lead generation",
-    "Reddit leads",
     "Reddit prospecting",
-    "Reddit outreach",
-    "Reddit sales",
-    "Reddit marketing",
-
-    "Reddit monitoring",
-    "Reddit conversation monitoring",
-    "Reddit social listening",
-    "Reddit opportunity tracking",
-    "Reddit relationship management",
-
-    "find Reddit conversations",
-    "find potential customers on Reddit",
-    "high intent Reddit conversations",
     "Reddit buying intent",
-
+    "Reddit customer intent",
+    "find buyers on Reddit",
+    "find Reddit leads",
+    "Reddit DM automation",
+    "Reddit follow up automation",
+    "Reddit sales flows",
+    "Reddit sales funnel",
+    "automated customer acquisition",
+    "customer acquisition automation",
+    "AI sales outreach",
+    "AI sales automation",
+    "AI follow up",
+    "buyer intent software",
+    "intent based outreach",
+    "sales workflow automation",
+    "sales funnel automation",
+    "find people looking for alternatives",
+    "find people asking for recommendations",
+    "find people who need your product",
     "startup customer acquisition",
     "founder led sales",
-    "early stage customer acquisition",
-
-    "relationship CRM",
-    "social CRM",
-    "customer relationship software",
-
-    "Reddit follow up",
-    "Reddit relationship tracking",
-    "Reddit watchlists",
   ],
 
-  applicationName:
-    "Bantico",
+  applicationName: "Bantico",
 
   authors: [
     {
@@ -170,99 +162,54 @@ export const metadata: Metadata = {
     },
   ],
 
-  creator:
-    "Bantico",
-
-  publisher:
-    "Bantico",
+  creator: "Bantico",
+  publisher: "Bantico",
 
   alternates: {
-    canonical:
-      "https://app.bantico.com",
+    canonical: siteUrl,
   },
 
   openGraph: {
-    title:
-      "Bantico — Turn Reddit Conversations Into Customers",
-
-    description:
-      siteDescription,
-
-    url:
-      "https://app.bantico.com",
-
-    siteName:
-      "Bantico",
-
-    type:
-      "website",
+    title: "Bantico — Find Buyers, Reach Out, and Move Them Toward a Sale",
+    description: siteDescription,
+    url: siteUrl,
+    siteName: "Bantico",
+    type: "website",
 
     images: [
       {
-        url:
-          "/og-image.png",
-
-        width:
-          1200,
-
-        height:
-          630,
-
-        alt:
-          "Bantico — turn Reddit conversations into customers",
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "Bantico — automated customer acquisition and Reddit outreach",
       },
     ],
   },
 
   twitter: {
-    card:
-      "summary_large_image",
-
-    title:
-      "Bantico — Turn Reddit Conversations Into Customers",
-
-    description:
-      siteDescription,
-
-    images: [
-      "/og-image.png",
-    ],
+    card: "summary_large_image",
+    title: "Bantico — Find Buyers, Reach Out, and Move Them Toward a Sale",
+    description: siteDescription,
+    images: ["/og-image.png"],
   },
 
   robots: {
-    index:
-      false,
-
-    follow:
-      false,
+    index: false,
+    follow: false,
 
     googleBot: {
-      index:
-        false,
-
-      follow:
-        false,
-
-      "max-image-preview":
-        "large",
-
-      "max-snippet":
-        -1,
-
-      "max-video-preview":
-        -1,
+      index: false,
+      follow: false,
+      "max-image-preview": "large",
+      "max-snippet": -1,
+      "max-video-preview": -1,
     },
   },
 
   icons: {
-    icon:
-      "/favicon.ico?v=305",
-
-    shortcut:
-      "/favicon.ico?v=305",
-
-    apple:
-      "/apple-icon.png?v=305",
+    icon: "/favicon.ico?v=305",
+    shortcut: "/favicon.ico?v=305",
+    apple: "/apple-icon.png?v=305",
   },
 };
 
@@ -276,31 +223,24 @@ export default function RootLayout({
       lang="en"
       suppressHydrationWarning
       style={{
-        backgroundColor:
-          "#EFEFEB",
+        backgroundColor: "#EFEFEB",
       }}
-      className={cn(
-        "font-sans",
-        geist.variable,
-      )}
+      className={cn("font-sans", geist.variable)}
     >
       <head>
         <script
           src="https://cdn.visitors.now/v.js"
           data-token="3775883f-b888-42d0-aaf0-cdb6c8be2663"
           data-persist
-        ></script>
+        />
 
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{
-            __html:
-              JSON.stringify(
-                structuredData,
-              ).replace(
-                /</g,
-                "\\u003c",
-              ),
+            __html: JSON.stringify(structuredData).replace(
+              /</g,
+              "\\u003c",
+            ),
           }}
         />
       </head>
@@ -318,13 +258,10 @@ export default function RootLayout({
           type="application/ld+json"
           strategy="afterInteractive"
           dangerouslySetInnerHTML={{
-            __html:
-              JSON.stringify(
-                structuredData,
-              ).replace(
-                /</g,
-                "\\u003c",
-              ),
+            __html: JSON.stringify(structuredData).replace(
+              /</g,
+              "\\u003c",
+            ),
           }}
         />
       </body>

@@ -9,12 +9,28 @@ export type LeadDecisionPanelLead = {
   username: string;
   displayName?: string;
   avatarUrl?: string;
+  profileUrl?: string;
   platform?: string;
   stage?: string;
   outreachStatus?: string;
   matchScore?: number;
   signal?: string;
   whyTheyMatch?: string;
+  buyingSignal?: string;
+  sourceText?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  sourceSubreddit?: string;
+  evidence?: Array<{
+    sourceType?: string;
+    subreddit?: string;
+    text?: string;
+    title?: string;
+    url?: string;
+    whyTheyMatch?: string;
+    buyingSignal?: string;
+    matchScore?: number;
+  }>;
   outreachMessage?: string;
   sourceLeadId?: string;
   campaignId?: string;
@@ -106,6 +122,82 @@ function formatAge(timestamp?: number) {
   if (days < 30) return `${days}d`;
 
   return `${Math.floor(days / 30)}mo`;
+}
+
+function extractBuyingSignalSnippet(text?: string) {
+  const value = String(text || "").trim();
+
+  if (!value) return "";
+
+  const sentences = value
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+
+  const keywords = [
+    "customer",
+    "customers",
+    "client",
+    "clients",
+    "lead",
+    "leads",
+    "user",
+    "users",
+    "signup",
+    "sign up",
+    "sales",
+    "selling",
+    "market",
+    "marketing",
+    "outbound",
+    "prospect",
+    "prospects",
+    "acquisition",
+    "growth",
+    "grow",
+  ];
+
+  const ranked = sentences
+    .map((sentence, index) => {
+      const lower = sentence.toLowerCase();
+      const score = keywords.reduce(
+        (total, keyword) =>
+          total + (lower.includes(keyword) ? 1 : 0),
+        0,
+      );
+
+      return {
+        sentence,
+        score,
+        index,
+      };
+    })
+    .filter((item) => item.score > 0)
+    .sort(
+      (first, second) =>
+        second.score - first.score ||
+        first.index - second.index,
+    );
+
+  const best = ranked[0]?.sentence || value;
+
+  return best.length > 320
+    ? `${best.slice(0, 317).trimEnd()}...`
+    : best;
+}
+
+
+function isGenericMatchExplanation(value?: string) {
+  const text = String(value || "").trim().toLowerCase();
+
+  if (!text) return false;
+
+  return [
+    "matched the reddit search and contains direct help-seeking evidence",
+    "matched the reddit search",
+    "contains direct help-seeking evidence",
+    "matched search criteria",
+  ].some((generic) => text.includes(generic));
 }
 
 function SourceArrow() {
@@ -222,15 +314,72 @@ export default function LeadDecisionPanel({
       ),
     );
 
-  const whyTheyMatch =
-    lead.whyTheyMatch ||
-    lead.signal ||
-    "No AI explanation was stored for this lead.";
+  const bestEvidence =
+    [...(lead.evidence || [])].sort(
+      (first, second) =>
+        (second.matchScore || 0) -
+        (first.matchScore || 0),
+    )[0];
 
-  const signal =
-    lead.signal ||
+  const sourceText =
+    bestEvidence?.text ||
+    lead.sourceText ||
+    "";
+
+  const sourceTitle =
+    bestEvidence?.title ||
+    lead.sourceTitle ||
+    "";
+
+  const sourceUrl =
+    bestEvidence?.url ||
+    lead.sourceUrl ||
+    "";
+
+  const sourceSubreddit =
+    bestEvidence?.subreddit ||
+    lead.sourceSubreddit ||
+    "";
+
+  const explicitBuyingSignal =
+    bestEvidence?.buyingSignal ||
+    lead.buyingSignal ||
+    "";
+
+  const sourceBuyingSignal =
+    extractBuyingSignalSnippet(sourceText);
+
+  const storedWhy =
+    bestEvidence?.whyTheyMatch ||
     lead.whyTheyMatch ||
-    "No buying signal was stored for this lead.";
+    lead.signal ||
+    "";
+
+  /*
+   * Older discovery runs sometimes stored a generic sentence such as
+   * "Matched the Reddit search..." in both `signal` and `whyTheyMatch`.
+   * Never show that generic duplicate when we have the actual Reddit evidence.
+   */
+  const whyTheyMatch =
+    storedWhy && !isGenericMatchExplanation(storedWhy)
+      ? storedWhy
+      : sourceBuyingSignal
+        ? `Bantico selected this person because their Reddit post shows a relevant customer-acquisition need: “${sourceBuyingSignal}”`
+        : storedWhy ||
+          "No specific match explanation was stored for this lead.";
+
+  const nonDuplicateSignal =
+    lead.signal &&
+    !isGenericMatchExplanation(lead.signal) &&
+    lead.signal.trim() !== whyTheyMatch.trim()
+      ? lead.signal
+      : "";
+
+  const buyingSignal =
+    explicitBuyingSignal ||
+    sourceBuyingSignal ||
+    nonDuplicateSignal ||
+    "No specific Reddit buying signal was stored for this lead.";
 
   const outreachMessage =
     lead.outreachMessage ||
@@ -660,8 +809,37 @@ export default function LeadDecisionPanel({
                     </ContentSection>
 
                     <ContentSection title="Buying signal">
-                      {signal}
+                      {buyingSignal}
                     </ContentSection>
+
+                    {sourceTitle || sourceUrl ? (
+                      <div className="w-full flex flex-col gap-2">
+                        <h6 className="text-sm font-medium text-[#181925]">
+                          Source
+                        </h6>
+
+                        {sourceUrl ? (
+                          <a
+                            href={sourceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-sm leading-[1.625] text-[#999] transition-colors hover:text-[#181925]"
+                          >
+                            {sourceTitle || "View Reddit source"}
+                            {sourceSubreddit
+                              ? ` · r/${sourceSubreddit}`
+                              : ""}
+                          </a>
+                        ) : (
+                          <p className="text-sm leading-[1.625] text-[#999]">
+                            {sourceTitle}
+                            {sourceSubreddit
+                              ? ` · r/${sourceSubreddit}`
+                              : ""}
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
 
                     <ContentSection title="Outreach message">
                       {outreachMessage}

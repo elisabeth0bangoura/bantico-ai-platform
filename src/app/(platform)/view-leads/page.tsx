@@ -41,6 +41,17 @@ type LeadInteractionEvent = {
   label: string;
 };
 
+type LeadEvidence = {
+  sourceType?: string;
+  subreddit?: string;
+  text?: string;
+  title?: string;
+  url?: string;
+  whyTheyMatch?: string;
+  buyingSignal?: string;
+  matchScore?: number;
+};
+
 type RedditLead = {
   id: string;
   username: string;
@@ -58,6 +69,12 @@ type RedditLead = {
   matchScore: number;
   signal?: string;
   whyTheyMatch?: string;
+  buyingSignal?: string;
+  sourceText?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  sourceSubreddit?: string;
+  evidence?: LeadEvidence[];
   outreachMessage?: string;
   sourceLeadId?: string;
   interactionEvents?: LeadInteractionEvent[];
@@ -1289,6 +1306,49 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   return "Not sent";
 }
 
+function mapLeadEvidence(value: unknown): LeadEvidence[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") {
+      return [];
+    }
+
+    const data = item as Record<string, unknown>;
+
+    return [
+      {
+        sourceType:
+          readString(data.sourceType) ||
+          undefined,
+        subreddit:
+          readString(data.subreddit) ||
+          undefined,
+        text:
+          readString(data.text) ||
+          undefined,
+        title:
+          readString(data.title) ||
+          undefined,
+        url:
+          readString(data.url) ||
+          undefined,
+        whyTheyMatch:
+          readString(data.whyTheyMatch) ||
+          undefined,
+        buyingSignal:
+          readString(data.buyingSignal) ||
+          undefined,
+        matchScore:
+          readNumber(data.matchScore) ||
+          undefined,
+      },
+    ];
+  });
+}
+
 function mapRedditLeadDocument(
   snapshot: QueryDocumentSnapshot<DocumentData>,
 ): RedditLead {
@@ -1300,6 +1360,14 @@ function mapRedditLeadDocument(
       readString(data.displayName) ||
       "Unknown Reddit user",
   );
+
+  const evidence = mapLeadEvidence(data.evidence);
+  const bestEvidence =
+    [...evidence].sort(
+      (first, second) =>
+        (second.matchScore || 0) -
+        (first.matchScore || 0),
+    )[0];
 
   return {
     id: snapshot.id,
@@ -1346,8 +1414,31 @@ function mapRedditLeadDocument(
       readString(data.signal) ||
       undefined,
     whyTheyMatch:
+      bestEvidence?.whyTheyMatch ||
       readString(data.whyTheyMatch) ||
+      readString(data.signal) ||
       undefined,
+    buyingSignal:
+      bestEvidence?.buyingSignal ||
+      readString(data.buyingSignal) ||
+      undefined,
+    sourceText:
+      bestEvidence?.text ||
+      readString(data.sourceText) ||
+      undefined,
+    sourceTitle:
+      bestEvidence?.title ||
+      readString(data.sourceTitle) ||
+      undefined,
+    sourceUrl:
+      bestEvidence?.url ||
+      readString(data.sourceUrl) ||
+      undefined,
+    sourceSubreddit:
+      bestEvidence?.subreddit ||
+      readString(data.subreddit) ||
+      undefined,
+    evidence,
     outreachMessage:
       readString(data.outreachMessage) ||
       undefined,

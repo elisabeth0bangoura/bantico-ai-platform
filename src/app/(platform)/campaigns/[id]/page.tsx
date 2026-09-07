@@ -39,6 +39,17 @@ type LeadInteractionEvent = {
 };
 
 
+type LeadEvidence = {
+  sourceType?: string;
+  subreddit?: string;
+  text?: string;
+  title?: string;
+  url?: string;
+  whyTheyMatch?: string;
+  buyingSignal?: string;
+  matchScore?: number;
+};
+
 type RedditLead = {
   id: string;
   username: string;
@@ -57,6 +68,12 @@ type RedditLead = {
   matchScore: number;
   signal?: string;
   whyTheyMatch?: string;
+  buyingSignal?: string;
+  sourceText?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  sourceSubreddit?: string;
+  evidence?: LeadEvidence[];
   outreachMessage?: string;
   sourceLeadId?: string;
 };
@@ -1378,6 +1395,34 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   return "Not sent";
 }
 
+function mapLeadEvidence(value: unknown): LeadEvidence[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") {
+      return [];
+    }
+
+    const data = item as Record<string, unknown>;
+
+    return [{
+      sourceType: readString(data.sourceType) || undefined,
+      subreddit: readString(data.subreddit) || undefined,
+      text: readString(data.text) || undefined,
+      title: readString(data.title) || undefined,
+      url: readString(data.url) || undefined,
+      whyTheyMatch: readString(data.whyTheyMatch) || undefined,
+      buyingSignal:
+        readString(data.buyingSignal) ||
+        readString(data.signal) ||
+        undefined,
+      matchScore: readNumber(data.matchScore) || undefined,
+    }];
+  });
+}
+
 function mapRedditLeadDocument(
   snapshot: QueryDocumentSnapshot<DocumentData>,
 ): RedditLead {
@@ -1389,6 +1434,13 @@ function mapRedditLeadDocument(
       readString(data.displayName) ||
       "Unknown Reddit user",
   );
+
+  const evidence = mapLeadEvidence(data.evidence);
+  const bestEvidence = [...evidence].sort(
+    (first, second) =>
+      (second.matchScore || 0) -
+      (first.matchScore || 0),
+  )[0];
 
   return {
     id: snapshot.id,
@@ -1435,8 +1487,31 @@ function mapRedditLeadDocument(
       readString(data.signal) ||
       undefined,
     whyTheyMatch:
+      bestEvidence?.whyTheyMatch ||
       readString(data.whyTheyMatch) ||
       undefined,
+    buyingSignal:
+      bestEvidence?.buyingSignal ||
+      readString(data.buyingSignal) ||
+      undefined,
+    sourceText:
+      bestEvidence?.text ||
+      readString(data.sourceText) ||
+      undefined,
+    sourceTitle:
+      bestEvidence?.title ||
+      readString(data.sourceTitle) ||
+      undefined,
+    sourceUrl:
+      bestEvidence?.url ||
+      readString(data.sourceUrl) ||
+      undefined,
+    sourceSubreddit:
+      bestEvidence?.subreddit ||
+      readString(data.sourceSubreddit) ||
+      readString(data.subreddit) ||
+      undefined,
+    evidence,
     outreachMessage:
       readString(data.outreachMessage) ||
       undefined,
@@ -2095,6 +2170,9 @@ export default function CampaignLeadsPage() {
   const [campaignName, setCampaignName] = useState("Campaign");
   const [campaignExists, setCampaignExists] = useState<boolean | null>(null);
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
+  const [canonicalLeadDetails, setCanonicalLeadDetails] = useState<
+    Record<string, RedditLead>
+  >({});
   const [selectedLead, setSelectedLead] =
     useState<RedditLead | null>(null);
   const [relationshipStages, setRelationshipStages] = useState<
@@ -2133,6 +2211,7 @@ export default function CampaignLeadsPage() {
       setCampaignName("Campaign");
       setCampaignExists(null);
       setRedditLeads([]);
+      setCanonicalLeadDetails({});
       setSelectedLead(null);
       setRelationshipStages({});
       setLeadChatActivity({});
@@ -2251,6 +2330,57 @@ export default function CampaignLeadsPage() {
   }, [
     currentUserId,
     campaignId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) {
+      setCanonicalLeadDetails({});
+      return;
+    }
+
+    const workspaceLeadsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "Leads",
+    );
+
+    console.debug(
+      "[Bantico Campaign Leads] Loading canonical workspace Leads from:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/Leads`,
+    );
+
+    return onSnapshot(
+      workspaceLeadsReference,
+      (snapshot) => {
+        const details: Record<string, RedditLead> = {};
+
+        snapshot.docs
+          .map(mapRedditLeadDocument)
+          .forEach((lead) => {
+            details[`id:${lead.id}`] = lead;
+
+            if (lead.sourceLeadId) {
+              details[`id:${lead.sourceLeadId}`] = lead;
+            }
+
+            if (lead.username) {
+              details[`user:${lead.username.toLowerCase()}`] = lead;
+            }
+          });
+
+        setCanonicalLeadDetails(details);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaign Leads] Could not load canonical workspace Leads:",
+          error,
+        );
+        setCanonicalLeadDetails({});
+      },
+    );
+  }, [
+    currentUserId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -2649,13 +2779,51 @@ export default function CampaignLeadsPage() {
     };
   }, [stageMenuOpen]);
 
+  const evidenceMergedLeads = useMemo(() => {
+    return redditLeads.map((lead) => {
+      const canonical =
+        canonicalLeadDetails[`id:${lead.sourceLeadId || lead.id}`] ||
+        canonicalLeadDetails[`id:${lead.id}`] ||
+        canonicalLeadDetails[`user:${lead.username.toLowerCase()}`];
+
+      if (!canonical) {
+        return lead;
+      }
+
+      return {
+        ...lead,
+        displayName: lead.displayName || canonical.displayName,
+        avatarUrl: lead.avatarUrl || canonical.avatarUrl,
+        profileUrl: lead.profileUrl || canonical.profileUrl,
+        platform: lead.platform || canonical.platform,
+        matchScore: lead.matchScore || canonical.matchScore,
+        signal: canonical.signal || lead.signal,
+        whyTheyMatch: canonical.whyTheyMatch || lead.whyTheyMatch,
+        buyingSignal: canonical.buyingSignal || lead.buyingSignal,
+        sourceText: canonical.sourceText || lead.sourceText,
+        sourceTitle: canonical.sourceTitle || lead.sourceTitle,
+        sourceUrl: canonical.sourceUrl || lead.sourceUrl,
+        sourceSubreddit:
+          canonical.sourceSubreddit || lead.sourceSubreddit,
+        evidence:
+          canonical.evidence?.length
+            ? canonical.evidence
+            : lead.evidence,
+        outreachMessage:
+          lead.outreachMessage || canonical.outreachMessage,
+        sourceLeadId:
+          lead.sourceLeadId || canonical.sourceLeadId || canonical.id,
+      };
+    });
+  }, [redditLeads, canonicalLeadDetails]);
+
   const enrichedLeads = useMemo(() => {
     const chats =
       Object.values(
         leadChatActivity,
       );
 
-    return redditLeads.map((lead) => {
+    return evidenceMergedLeads.map((lead) => {
       const matchingChat =
         chats
           .filter(
@@ -2895,7 +3063,7 @@ export default function CampaignLeadsPage() {
       };
     });
   }, [
-    redditLeads,
+    evidenceMergedLeads,
     relationshipStages,
     leadChatActivity,
   ]);

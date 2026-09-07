@@ -158,7 +158,7 @@ type CallableHttpResponse<T> = {
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
 
-const DASHBOARD_SYNC_INTERVAL_MS = 30_000;
+const DASHBOARD_SYNC_INTERVAL_MS = 2 * 60_000;
 
 type FindLeadsAutomaticallyResponse = {
   success?: boolean;
@@ -4769,17 +4769,26 @@ export default function BanticoVisitorsFull() {
 
     let disposed = false;
     let syncInFlight = false;
+    let lastSyncStartedAtMs = 0;
 
     const runSync = async () => {
+      const nowMs = Date.now();
+
       if (
         disposed ||
         syncInFlight ||
         document.visibilityState ===
-          "hidden"
+          "hidden" ||
+        (
+          lastSyncStartedAtMs > 0 &&
+          nowMs - lastSyncStartedAtMs <
+            DASHBOARD_SYNC_INTERVAL_MS
+        )
       ) {
         return;
       }
 
+      lastSyncStartedAtMs = nowMs;
       syncInFlight = true;
 
       try {

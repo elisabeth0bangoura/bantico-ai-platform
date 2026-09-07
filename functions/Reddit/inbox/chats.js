@@ -42,7 +42,18 @@ const ZERNIO_API_BASE_URL =
 const PAGE_SIZE = 100;
 const MAX_ATTEMPTS = 4;
 const REQUEST_TIMEOUT_MS = 30000;
-const CONVERSATION_CONCURRENCY = 4;
+
+/*
+ * Zernio's API quota is shared by inbox reads and outbound messaging.
+ * Keep inbox synchronization deliberately conservative so background reads
+ * cannot starve campaign outreach.
+ */
+const CONVERSATION_CONCURRENCY = 2;
+const REDDIT_SYNC_MIN_INTERVAL_MS = 2 * 60 * 1000;
+const REDDIT_SYNC_LEASE_MS = 5 * 60 * 1000;
+const MAX_CONVERSATION_PAGES_PER_SYNC = 5;
+const MAX_MESSAGE_THREADS_PER_SYNC = 20;
+const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 15 * 60 * 1000;
 
 function sleep(milliseconds) {
   return new Promise((resolve) => {
@@ -62,6 +73,309 @@ function readString(value) {
   return typeof value === "string"
     ? value.trim()
     : "";
+}
+
+function toTimestampMillis(value) {
+  if (!value) return 0;
+
+  if (typeof value.toMillis === "function") {
+    try {
+      return value.toMillis();
+    } catch {
+      return 0;
+    }
+  }
+
+  if (typeof value.toDate === "function") {
+    try {
+      const date = value.toDate();
+      return date instanceof Date
+        ? date.getTime()
+        : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 10_000_000_000
+      ? value * 1000
+      : value;
+  }
+
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed)
+      ? parsed
+      : 0;
+  }
+
+  if (typeof value === "object") {
+    const seconds =
+      Number(value.seconds ?? value._seconds);
+
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function getConversationActivityMs(value) {
+  if (!value || typeof value !== "object") {
+    return 0;
+  }
+
+  return Math.max(
+    toTimestampMillis(value.updatedTime),
+    toTimestampMillis(value.updatedAt),
+    toTimestampMillis(value.lastMessageAt),
+    toTimestampMillis(value.lastMessageTimestamp),
+    toTimestampMillis(value.lastActivityAt),
+    toTimestampMillis(value.latestMessageAt)
+  );
+}
+
+function getConversationReportedMessageCount(value) {
+  if (!value || typeof value !== "object") {
+    return -1;
+  }
+
+  const candidates = [
+    value.messageCount,
+    value.messagesCount,
+    value.totalMessages,
+    value.totalMessageCount,
+  ];
+
+  for (const candidate of candidates) {
+    const count = Number(candidate);
+
+    if (Number.isFinite(count) && count >= 0) {
+      return count;
+    }
+  }
+
+  return -1;
+}
+
+function shouldRefreshConversationMessages(
+  conversation,
+  storedData,
+  nowMs = Date.now()
+) {
+  if (!storedData) {
+    return true;
+  }
+
+  const historySyncedAtMs =
+    toTimestampMillis(
+      storedData.messageHistorySyncedAt
+    );
+
+  /*
+   * Existing documents created before this optimization do not have the
+   * history marker. Backfill them gradually using the per-sync cap below.
+   */
+  if (!historySyncedAtMs) {
+    return true;
+  }
+
+  const remoteActivityMs =
+    getConversationActivityMs(
+      conversation
+    );
+
+  const syncedActivityMs =
+    Number(
+      storedData.messageHistorySyncedActivityMs
+    ) || 0;
+
+  if (
+    remoteActivityMs > 0 &&
+    remoteActivityMs > syncedActivityMs
+  ) {
+    return true;
+  }
+
+  const remoteMessageCount =
+    getConversationReportedMessageCount(
+      conversation
+    );
+
+  const syncedMessageCount =
+    Number(
+      storedData.messageHistorySyncedMessageCount
+    );
+
+  if (
+    remoteMessageCount >= 0 &&
+    Number.isFinite(syncedMessageCount) &&
+    syncedMessageCount >= 0 &&
+    remoteMessageCount !== syncedMessageCount
+  ) {
+    return true;
+  }
+
+  /*
+   * Some providers omit a reliable conversation-updated timestamp. In that
+   * case perform an occasional safety refresh rather than every UI poll.
+   */
+  if (
+    remoteActivityMs === 0 &&
+    nowMs - historySyncedAtMs >=
+      MESSAGE_HISTORY_FALLBACK_REFRESH_MS
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function claimRedditInboxSync({
+  syncRef,
+  organisationId,
+  workspaceId,
+  accountId,
+  connectedByUid,
+}) {
+  const nowMs = Date.now();
+
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot =
+        await transaction.get(
+          syncRef
+        );
+
+      const data =
+        snapshot.exists
+          ? snapshot.data() || {}
+          : {};
+
+      const leaseExpiresAtMs =
+        Number(
+          data.syncLeaseExpiresAtMs
+        ) || 0;
+
+      if (leaseExpiresAtMs > nowMs) {
+        return {
+          claimed: false,
+          reason: "sync_in_progress",
+          retryAfterMs:
+            leaseExpiresAtMs - nowMs,
+        };
+      }
+
+      const lastStartedAtMs =
+        Number(
+          data.lastStartedAtMs
+        ) || 0;
+
+      if (
+        lastStartedAtMs > 0 &&
+        nowMs - lastStartedAtMs <
+          REDDIT_SYNC_MIN_INTERVAL_MS
+      ) {
+        return {
+          claimed: false,
+          reason: "sync_throttled",
+          retryAfterMs:
+            REDDIT_SYNC_MIN_INTERVAL_MS -
+            (nowMs - lastStartedAtMs),
+        };
+      }
+
+      transaction.set(
+        syncRef,
+        {
+          provider: "zernio",
+          platform: "reddit",
+          organisationId,
+          workspaceId,
+          connectedByUid:
+            connectedByUid || null,
+          zernioAccountId:
+            accountId,
+          status: "running",
+          lastStartedAtMs: nowMs,
+          startedAt:
+            FieldValue.serverTimestamp(),
+          syncLeaseExpiresAtMs:
+            nowMs +
+            REDDIT_SYNC_LEASE_MS,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        {
+          merge: true,
+        }
+      );
+
+      return {
+        claimed: true,
+        retryAfterMs: 0,
+      };
+    }
+  );
+}
+
+async function loadStoredConversationData(
+  workspaceRef,
+  conversations
+) {
+  const stored = new Map();
+
+  for (
+    let index = 0;
+    index < conversations.length;
+    index += 100
+  ) {
+    const group =
+      conversations.slice(
+        index,
+        index + 100
+      );
+
+    const refs = group.map(
+      (conversation) =>
+        workspaceRef
+          .collection("redditChats")
+          .doc(
+            createDocumentId(
+              conversation.accountId,
+              conversation.id
+            )
+          )
+    );
+
+    if (!refs.length) {
+      continue;
+    }
+
+    const snapshots =
+      await db.getAll(...refs);
+
+    snapshots.forEach(
+      (snapshot, snapshotIndex) => {
+        const conversation =
+          group[snapshotIndex];
+
+        const key =
+          `${conversation.accountId}:${conversation.id}`;
+
+        stored.set(
+          key,
+          snapshot.exists
+            ? snapshot.data() || {}
+            : null
+        );
+      }
+    );
+  }
+
+  return stored;
 }
 
 
@@ -1563,7 +1877,28 @@ async function fetchAllRedditConversations(
           ),
       }
     );
-  } while (cursor);
+  } while (
+    cursor &&
+    pageNumber <
+      MAX_CONVERSATION_PAGES_PER_SYNC
+  );
+
+  if (
+    cursor &&
+    pageNumber >=
+      MAX_CONVERSATION_PAGES_PER_SYNC
+  ) {
+    logger.info(
+      "Stopped Zernio Reddit conversation pagination at sync safety cap",
+      {
+        pageNumber,
+        maxPages:
+          MAX_CONVERSATION_PAGES_PER_SYNC,
+        conversationsFound:
+          conversations.length,
+      }
+    );
+  }
 
   conversations.sort(
     (first, second) => {
@@ -1853,6 +2188,17 @@ function saveConversationAndMessages({
       messages.length
     ),
 
+    messageHistorySyncedAt:
+      FieldValue.serverTimestamp(),
+
+    messageHistorySyncedActivityMs:
+      getConversationActivityMs(
+        conversation
+      ),
+
+    messageHistorySyncedMessageCount:
+      messages.length,
+
     organisationId,
 
     workspaceId,
@@ -1939,10 +2285,9 @@ async function processConversation({
   conversation,
   apiKey,
   bulkWriter,
+  fetchMessages,
 }) {
-  // Store the conversation immediately from the list endpoint. If Zernio's
-  // per-thread message endpoint temporarily fails for a brand-new Reddit DM,
-  // the conversation still appears in Bantico and can be retried on next sync.
+  // Always refresh metadata from the cheap conversation-list response.
   saveConversationMetadata({
     workspaceRef,
     organisationId,
@@ -1951,6 +2296,15 @@ async function processConversation({
     conversation,
     bulkWriter,
   });
+
+  /*
+   * Do not re-download every thread on every sync. Only new/changed/stale
+   * conversations selected by this run are allowed to consume a per-thread
+   * Zernio request.
+   */
+  if (!fetchMessages) {
+    return 0;
+  }
 
   const messages =
     await fetchAllConversationMessages(
@@ -2164,6 +2518,38 @@ const syncRedditChatsFromZernio =
         }
       }
 
+      const syncRef =
+        workspaceRef
+          .collection(
+            "integrationSyncs"
+          )
+          .doc(
+            "zernioReddit"
+          );
+
+      const syncClaim =
+        await claimRedditInboxSync({
+          syncRef,
+          organisationId,
+          workspaceId,
+          accountId,
+          connectedByUid,
+        });
+
+      if (!syncClaim.claimed) {
+        return {
+          success: true,
+          skipped: true,
+          reason:
+            syncClaim.reason,
+          retryAfterMs:
+            syncClaim.retryAfterMs,
+          organisationId,
+          workspaceId,
+          accountId,
+        };
+      }
+
       const bulkWriter =
         db.bulkWriter();
 
@@ -2213,6 +2599,40 @@ const syncRedditChatsFromZernio =
         let messagesSynced =
           0;
 
+        const storedConversationData =
+          await loadStoredConversationData(
+            workspaceRef,
+            conversations
+          );
+
+        const messageThreadCandidates =
+          conversations
+            .filter(
+              (conversation) => {
+                const key =
+                  `${conversation.accountId}:${conversation.id}`;
+
+                return shouldRefreshConversationMessages(
+                  conversation,
+                  storedConversationData.get(
+                    key
+                  ) || null
+                );
+              }
+            )
+            .slice(
+              0,
+              MAX_MESSAGE_THREADS_PER_SYNC
+            );
+
+        const messageThreadCandidateKeys =
+          new Set(
+            messageThreadCandidates.map(
+              (conversation) =>
+                `${conversation.accountId}:${conversation.id}`
+            )
+          );
+
         const conversationsWithParticipantPicture =
           conversations.filter(
             (conversation) =>
@@ -2260,6 +2680,10 @@ const syncRedditChatsFromZernio =
                       conversation,
                       apiKey,
                       bulkWriter,
+                      fetchMessages:
+                        messageThreadCandidateKeys.has(
+                          `${conversation.accountId}:${conversation.id}`
+                        ),
                     }
                   )
               )
@@ -2315,15 +2739,6 @@ const syncRedditChatsFromZernio =
           );
         }
 
-        const syncRef =
-          workspaceRef
-            .collection(
-              "integrationSyncs"
-            )
-            .doc(
-              "zernioReddit"
-            );
-
         bulkWriter.set(
           syncRef,
           {
@@ -2362,6 +2777,16 @@ const syncRedditChatsFromZernio =
               failedConversations
                 .length,
 
+            messageThreadsEligible:
+              messageThreadCandidates.length,
+
+            messageThreadsFetched:
+              messageThreadCandidates.length -
+              failedConversations.length,
+
+            messageThreadFetchCap:
+              MAX_MESSAGE_THREADS_PER_SYNC,
+
             messagesSynced,
 
             conversationsWithParticipantPicture,
@@ -2385,6 +2810,16 @@ const syncRedditChatsFromZernio =
                 : "completed_with_errors",
 
             completedAt:
+              FieldValue
+                .serverTimestamp(),
+
+            lastCompletedAtMs:
+              Date.now(),
+
+            syncLeaseExpiresAtMs:
+              0,
+
+            updatedAt:
               FieldValue
                 .serverTimestamp(),
           },
@@ -2421,6 +2856,16 @@ const syncRedditChatsFromZernio =
           conversationsWithMessageSyncErrors:
             failedConversations
               .length,
+
+          messageThreadsEligible:
+            messageThreadCandidates.length,
+
+          messageThreadsFetched:
+            messageThreadCandidates.length -
+            failedConversations.length,
+
+          messageThreadFetchCap:
+            MAX_MESSAGE_THREADS_PER_SYNC,
 
           messagesSynced,
 
@@ -2468,6 +2913,36 @@ const syncRedditChatsFromZernio =
               }
             );
           }
+        }
+
+        try {
+          await syncRef.set(
+            {
+              status: "failed",
+              syncLeaseExpiresAtMs: 0,
+              lastFailedAtMs: Date.now(),
+              lastFailedAt:
+                FieldValue.serverTimestamp(),
+              lastError:
+                getErrorMessage(error)
+                  .slice(0, 2000),
+              updatedAt:
+                FieldValue.serverTimestamp(),
+            },
+            {
+              merge: true,
+            }
+          );
+        } catch (syncStateError) {
+          logger.error(
+            "Could not release Reddit sync lease after failure",
+            {
+              error:
+                getErrorMessage(
+                  syncStateError
+                ),
+            }
+          );
         }
 
         if (

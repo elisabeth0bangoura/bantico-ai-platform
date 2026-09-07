@@ -48,12 +48,13 @@ const REQUEST_TIMEOUT_MS = 30000;
  * Keep inbox synchronization deliberately conservative so background reads
  * cannot starve campaign outreach.
  */
-const CONVERSATION_CONCURRENCY = 2;
-const REDDIT_SYNC_MIN_INTERVAL_MS = 2 * 60 * 1000;
+const CONVERSATION_CONCURRENCY = 1;
+const REDDIT_SYNC_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const REDDIT_SYNC_LEASE_MS = 5 * 60 * 1000;
-const MAX_CONVERSATION_PAGES_PER_SYNC = 5;
-const MAX_MESSAGE_THREADS_PER_SYNC = 20;
-const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 15 * 60 * 1000;
+const MAX_CONVERSATION_PAGES_PER_SYNC = 2;
+const MAX_MESSAGE_THREADS_PER_SYNC = 3;
+const MAX_MESSAGE_PAGES_PER_THREAD_SYNC = 1;
+const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 60 * 60 * 1000;
 
 function sleep(milliseconds) {
   return new Promise((resolve) => {
@@ -1152,8 +1153,13 @@ async function zernioGet(
     }
 
     if (!response.ok) {
+      /*
+       * Never retry a 429 from background inbox reads. Zernio's quota is
+       * shared with outbound campaign messaging, so waiting and retrying here
+       * can steal the next available request from outreach. Let this sync fail
+       * fast and try again on a later UI/backend sync instead.
+       */
       const retryable =
-        response.status === 429 ||
         response.status >= 500;
 
       if (
@@ -2004,7 +2010,11 @@ async function fetchAllConversationMessages(
         limit:
           String(PAGE_SIZE),
 
-        sortOrder: "asc",
+        // We only need the newest page during background synchronization.
+        // Existing Firestore message documents are retained, so fetching the
+        // newest page is enough to discover new replies without re-downloading
+        // the entire Reddit thread history on every sync.
+        sortOrder: "desc",
       });
 
     if (cursor) {
@@ -2114,7 +2124,32 @@ async function fetchAllConversationMessages(
           null,
       }
     );
-  } while (cursor);
+  } while (
+    cursor &&
+    pageNumber <
+      MAX_MESSAGE_PAGES_PER_THREAD_SYNC
+  );
+
+  if (
+    cursor &&
+    pageNumber >=
+      MAX_MESSAGE_PAGES_PER_THREAD_SYNC
+  ) {
+    logger.info(
+      "Stopped Zernio Reddit message pagination at sync safety cap",
+      {
+        conversationId:
+          conversation.id,
+        accountId:
+          conversation.accountId,
+        pageNumber,
+        maxPages:
+          MAX_MESSAGE_PAGES_PER_THREAD_SYNC,
+        messagesFetched:
+          messages.length,
+      }
+    );
+  }
 
   return messages;
 }
@@ -2182,10 +2217,23 @@ function saveConversationAndMessages({
       )
       .doc(chatId);
 
+  const reportedMessageCount =
+    getConversationReportedMessageCount(
+      conversation
+    );
+
+  /*
+   * Background sync only downloads the newest message page. Never replace the
+   * canonical conversation count with that partial page length. If Zernio's
+   * conversation-list response reports a total count, use that authoritative
+   * total; otherwise preserve the existing Firestore count.
+   */
   const chatData = {
     ...buildZernioConversationData(
       conversation,
-      messages.length
+      reportedMessageCount >= 0
+        ? reportedMessageCount
+        : undefined
     ),
 
     messageHistorySyncedAt:
@@ -2196,9 +2244,6 @@ function saveConversationAndMessages({
         conversation
       ),
 
-    messageHistorySyncedMessageCount:
-      messages.length,
-
     organisationId,
 
     workspaceId,
@@ -2206,6 +2251,11 @@ function saveConversationAndMessages({
     connectedByUid:
       connectedByUid || null,
   };
+
+  if (reportedMessageCount >= 0) {
+    chatData.messageHistorySyncedMessageCount =
+      reportedMessageCount;
+  }
 
   bulkWriter.set(
     chatRef,
@@ -2787,6 +2837,9 @@ const syncRedditChatsFromZernio =
             messageThreadFetchCap:
               MAX_MESSAGE_THREADS_PER_SYNC,
 
+            messagePagesPerThreadCap:
+              MAX_MESSAGE_PAGES_PER_THREAD_SYNC,
+
             messagesSynced,
 
             conversationsWithParticipantPicture,
@@ -2866,6 +2919,9 @@ const syncRedditChatsFromZernio =
 
           messageThreadFetchCap:
             MAX_MESSAGE_THREADS_PER_SYNC,
+
+          messagePagesPerThreadCap:
+            MAX_MESSAGE_PAGES_PER_THREAD_SYNC,
 
           messagesSynced,
 

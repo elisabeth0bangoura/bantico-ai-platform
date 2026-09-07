@@ -68,10 +68,57 @@ const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
 const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
-const FREE_DAILY_CREDITS = 10;
 
-function getUtcDayKey(date = new Date()) {
-  return date.toISOString().slice(0, 10);
+type BillingPlanKey =
+  | "starter"
+  | "pro"
+  | "business"
+  | "advanced"
+  | "scale";
+
+const CREDIT_LIMIT_BY_PLAN: Record<BillingPlanKey, number> = {
+  starter: 100,
+  pro: 300,
+  business: 1000,
+  advanced: 2500,
+  scale: 5000,
+};
+
+function isBillingPlanKey(value: string): value is BillingPlanKey {
+  return (
+    value === "starter" ||
+    value === "pro" ||
+    value === "business" ||
+    value === "advanced" ||
+    value === "scale"
+  );
+}
+
+function getPlanCreditLimit(plan: string, interval: string) {
+  const normalizedPlan = normalizeStatusKey(plan);
+  const normalizedInterval = normalizeStatusKey(interval);
+
+  if (!isBillingPlanKey(normalizedPlan)) {
+    return 0;
+  }
+
+  const monthlyLimit = CREDIT_LIMIT_BY_PLAN[normalizedPlan];
+
+  return normalizedInterval === "year" || normalizedInterval === "yearly"
+    ? monthlyLimit * 12
+    : monthlyLimit;
+}
+
+function getBillingPlanDisplayName(plan: string) {
+  const normalizedPlan = normalizeStatusKey(plan);
+
+  if (!normalizedPlan) return "Plan";
+
+  return normalizedPlan
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
 
 
@@ -1267,12 +1314,10 @@ function DesktopSidebar() {
     useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
   const [openTaskCount, setOpenTaskCount] = useState(0);
-  const [creditDayKey, setCreditDayKey] =
-    useState(() => getUtcDayKey());
-  const [dailyCreditsUsed, setDailyCreditsUsed] =
-    useState(0);
-  const [dailyCreditsReserved, setDailyCreditsReserved] =
-    useState(0);
+  const [billingPlan, setBillingPlan] = useState("");
+  const [creditLimit, setCreditLimit] = useState(0);
+  const [creditsUsed, setCreditsUsed] = useState(0);
+  const [creditsReserved, setCreditsReserved] = useState(0);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
   const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
@@ -1305,127 +1350,95 @@ function DesktopSidebar() {
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
-    const refreshDayKey = () => {
-      const nextDayKey = getUtcDayKey();
-
-      setCreditDayKey((current) =>
-        current === nextDayKey
-          ? current
-          : nextDayKey,
-      );
-    };
-
-    refreshDayKey();
-
-    const intervalId = window.setInterval(
-      refreshDayKey,
-      60_000,
-    );
-
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, []);
-
-  useEffect(() => {
     if (!workspaceRef) {
-      setDailyCreditsUsed(0);
-      setDailyCreditsReserved(0);
+      setBillingPlan("");
+      setCreditLimit(0);
+      setCreditsUsed(0);
+      setCreditsReserved(0);
       return;
     }
 
     /*
-     * Source of truth:
-     * /Organisation/{organisationId}/WorkSpace/{workspaceId}/outreachUsage
+     * Source of truth for plan credits:
+     * /Organisation/{organisationId}/WorkSpace/{workspaceId}.billing
      *
-     * The backend writes one record per Reddit account/day.
-     * We query today's UTC dayKey and sum across connected Reddit accounts.
+     * Stripe writes the selected plan and the authoritative credit counters to
+     * the workspace. Prefer aiCreditsLimit exactly as stored by the backend so
+     * yearly subscriptions and future plan changes are reflected automatically.
      */
-    const usageQuery = firestoreQuery(
-      collection(
-        workspaceRef,
-        "outreachUsage",
-      ),
-      where(
-        "dayKey",
-        "==",
-        creditDayKey,
-      ),
-    );
-
     return onSnapshot(
-      usageQuery,
+      workspaceRef,
       (snapshot) => {
-        let sentCount = 0;
-        let reservedCount = 0;
+        if (!snapshot.exists()) {
+          setBillingPlan("");
+          setCreditLimit(0);
+          setCreditsUsed(0);
+          setCreditsReserved(0);
+          return;
+        }
 
-        snapshot.docs.forEach(
-          (usageDocument) => {
-            const data =
-              usageDocument.data() as Record<
-                string,
-                unknown
-              >;
+        const workspaceData = snapshot.data() as Record<string, unknown>;
+        const billing =
+          workspaceData.billing &&
+          typeof workspaceData.billing === "object"
+            ? (workspaceData.billing as Record<string, unknown>)
+            : {};
 
-            if (
-              safeString(
-                data.platform,
-              ).toLowerCase() !==
-              "reddit"
-            ) {
-              return;
-            }
+        const plan = safeString(billing.plan).toLowerCase();
+        const interval = safeString(billing.interval).toLowerCase();
 
-            sentCount += Math.max(
-              0,
-              Number(data.sentCount) || 0,
-            );
+        const storedLimit = Number(billing.aiCreditsLimit);
+        const fallbackLimit = getPlanCreditLimit(plan, interval);
+        const nextLimit =
+          Number.isFinite(storedLimit) && storedLimit >= 0
+            ? storedLimit
+            : fallbackLimit;
 
-            reservedCount += Math.max(
-              0,
-              Number(data.reservedCount) || 0,
-            );
-          },
+        const nextUsed = Math.max(
+          0,
+          Number(billing.aiCreditsUsed) || 0,
         );
 
-        setDailyCreditsUsed(sentCount);
-        setDailyCreditsReserved(
-          reservedCount,
+        const nextReserved = Math.max(
+          0,
+          Number(billing.aiCreditsReserved) || 0,
         );
+
+        setBillingPlan(plan);
+        setCreditLimit(nextLimit);
+        setCreditsUsed(nextUsed);
+        setCreditsReserved(nextReserved);
       },
       (error) => {
         console.error(
-          "Failed to load today's outreach credits:",
+          "Failed to load workspace plan credits:",
           error,
         );
 
-        setDailyCreditsUsed(0);
-        setDailyCreditsReserved(0);
+        setBillingPlan("");
+        setCreditLimit(0);
+        setCreditsUsed(0);
+        setCreditsReserved(0);
       },
     );
-  }, [workspaceRef, creditDayKey]);
+  }, [workspaceRef]);
 
-  const dailyCreditsLeft = Math.max(
+  const creditsLeft = Math.max(
     0,
-    FREE_DAILY_CREDITS -
-      dailyCreditsUsed -
-      dailyCreditsReserved,
+    creditLimit - creditsUsed - creditsReserved,
   );
 
-  const dailyCreditsProgress =
-    FREE_DAILY_CREDITS > 0
-      ? dailyCreditsLeft /
-        FREE_DAILY_CREDITS
+  const creditsProgress =
+    creditLimit > 0
+      ? creditsLeft / creditLimit
       : 0;
 
-  const dailyCreditsRingDegrees =
-    Math.max(
-      0,
-      Math.min(
-        360,
-        dailyCreditsProgress * 360,
-      ),
-    );
+  const creditsRingDegrees = Math.max(
+    0,
+    Math.min(360, creditsProgress * 360),
+  );
+
+  const billingPlanLabel = getBillingPlanDisplayName(billingPlan);
 
   const canAccessCustomerHealthAdmin = hasInternalAdminAccess;
 
@@ -3466,19 +3479,19 @@ function DesktopSidebar() {
           <div className="mt-[8px] flex min-h-[58px] items-center justify-between rounded-[12px] bg-[#f5f5f5] px-[12px] py-[9px]">
             <div className="min-w-0 pr-2">
               <div className="text-[12px] font-[600] leading-[16px] text-[#303030]">
-                {dailyCreditsLeft} credits left today
+                {creditsLeft.toLocaleString()} credits left
               </div>
               <div className="mt-[1px] text-[11px] leading-[15px] text-[#888888]">
-                Upgrade plan to refill
+                {billingPlanLabel} plan · {creditLimit.toLocaleString()} credits
               </div>
             </div>
 
             <div
-              aria-label={`${dailyCreditsLeft} of ${FREE_DAILY_CREDITS} credits remaining today`}
-              title={`${dailyCreditsLeft} of ${FREE_DAILY_CREDITS} credits remaining today`}
+              aria-label={`${creditsLeft.toLocaleString()} of ${creditLimit.toLocaleString()} credits remaining`}
+              title={`${creditsLeft.toLocaleString()} of ${creditLimit.toLocaleString()} credits remaining`}
               className="relative h-[28px] w-[28px] shrink-0 rounded-full"
               style={{
-                background: `conic-gradient(#33c758 0deg ${dailyCreditsRingDegrees}deg, #dedede ${dailyCreditsRingDegrees}deg 360deg)`,
+                background: `conic-gradient(#33c758 0deg ${creditsRingDegrees}deg, #dedede ${creditsRingDegrees}deg 360deg)`,
               }}
             >
               <div className="absolute inset-[4px] rounded-full bg-[#f5f5f5]" />

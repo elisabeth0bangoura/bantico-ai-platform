@@ -26,10 +26,6 @@ const {
   onCall,
 } = require("firebase-functions/v2/https");
 
-const {
-  onSchedule,
-} = require("firebase-functions/v2/scheduler");
-
 if (getApps().length === 0) {
   initializeApp();
 }
@@ -102,9 +98,45 @@ const AUTOMATIC_LEAD_MAX_RESULTS = 50;
 const AUTOMATIC_LEAD_MIN_SCORE = 70;
 const AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY = 4;
 
-const AI_CREDIT_FEATURE_AUTOMATIC_LEADS =
-  "automatic_lead_discovery";
-const AI_CREDITS_PER_AUTOMATIC_LEAD_RUN = 1;
+const SOURCING_CREDIT_FEATURE =
+  "lead_discovery_run";
+const SOURCING_CREDITS_PER_RUN = 1;
+
+// Customer-facing plan entitlements.
+// One successful buyer-sourcing Run consumes one sourcing credit.
+// Outreach and message personalization do not consume sourcing credits.
+const SOURCING_PLAN_CONFIG = Object.freeze({
+  starter: Object.freeze({
+    key: "starter",
+    name: "Starter",
+    priceUsd: 29,
+    credits: 100,
+  }),
+  pro: Object.freeze({
+    key: "pro",
+    name: "Pro",
+    priceUsd: 49,
+    credits: 300,
+  }),
+  business: Object.freeze({
+    key: "business",
+    name: "Business",
+    priceUsd: 99,
+    credits: 1000,
+  }),
+  advanced: Object.freeze({
+    key: "advanced",
+    name: "Advanced",
+    priceUsd: 199,
+    credits: 2500,
+  }),
+  scale: Object.freeze({
+    key: "scale",
+    name: "Scale",
+    priceUsd: 399,
+    credits: 5000,
+  }),
+});
 
 // Cost controls: Discover results are cached briefly, query expansion is reused,
 // and relevance decisions are cached per query + Reddit post content.
@@ -259,6 +291,442 @@ function buildNextOpenAiUsage({
   }
 
   return next;
+}
+
+
+function normalizeSourcingPlanKey(value) {
+  const normalized = cleanString(value)
+    .toLowerCase()
+    .trim();
+
+  return SOURCING_PLAN_CONFIG[normalized]
+    ? normalized
+    : "";
+}
+
+function getWorkspaceSourcingPlanKey(billing) {
+  const candidates = [
+    billing?.sourcingPlanKey,
+    billing?.sourcingPlan,
+    billing?.planKey,
+    billing?.plan,
+    billing?.tier,
+    billing?.subscriptionPlan,
+    billing?.subscription?.planKey,
+    billing?.subscription?.plan,
+  ];
+
+  for (const candidate of candidates) {
+    const planKey =
+      normalizeSourcingPlanKey(candidate);
+
+    if (planKey) {
+      return planKey;
+    }
+  }
+
+  return "";
+}
+
+function getUtcMonthPeriodKey(now = new Date()) {
+  return [
+    "month",
+    now.getUTCFullYear(),
+    String(
+      now.getUTCMonth() + 1,
+    ).padStart(2, "0"),
+  ].join(":");
+}
+
+function resolveSourcingEntitlement({
+  billing,
+  now = new Date(),
+}) {
+  const planKey =
+    getWorkspaceSourcingPlanKey(
+      billing,
+    );
+
+  if (!planKey) {
+    throw new AiCreditsUnavailableError(
+      "A paid Bantico sourcing plan is required to run buyer discovery.",
+      "sourcing_plan_not_configured",
+    );
+  }
+
+  const plan =
+    SOURCING_PLAN_CONFIG[planKey];
+
+  return {
+    plan,
+    planKey,
+    limit: plan.credits,
+
+    // Credits renew monthly even when Stripe billing is yearly.
+    // The annual option changes billing cadence/price, not monthly sourcing capacity.
+    periodKey:
+      getUtcMonthPeriodKey(now),
+  };
+}
+
+async function reserveSourcingCredits({
+  workspaceRef,
+  amount,
+  feature,
+}) {
+  const normalizedAmount = Math.max(
+    0,
+    Math.floor(
+      Number(amount) || 0,
+    ),
+  );
+
+  if (
+    !workspaceRef ||
+    normalizedAmount <= 0
+  ) {
+    return null;
+  }
+
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot =
+        await transaction.get(
+          workspaceRef,
+        );
+
+      if (!snapshot.exists) {
+        throw new AiCreditsUnavailableError(
+          "The Bantico workspace could not be found.",
+          "workspace_not_found",
+        );
+      }
+
+      const workspaceData =
+        snapshot.data() || {};
+
+      const billing =
+        workspaceData.billing &&
+        typeof workspaceData.billing === "object"
+          ? workspaceData.billing
+          : {};
+
+      if (
+        billing.accessAllowed === false
+      ) {
+        throw new AiCreditsUnavailableError(
+          "This workspace does not currently have billing access.",
+          "billing_access_blocked",
+        );
+      }
+
+      const entitlement =
+        resolveSourcingEntitlement({
+          billing,
+          now: new Date(),
+        });
+
+      const currentPeriodKey =
+        cleanString(
+          billing.sourcingCreditsPeriodKey,
+        );
+
+      const periodChanged =
+        currentPeriodKey !==
+        entitlement.periodKey;
+
+      const used =
+        periodChanged
+          ? 0
+          : normalizeNonNegativeNumber(
+              billing.sourcingCreditsUsed,
+            );
+
+      const reserved =
+        periodChanged
+          ? 0
+          : normalizeNonNegativeNumber(
+              billing.sourcingCreditsReserved,
+            );
+
+      const available =
+        Math.max(
+          0,
+          entitlement.limit -
+            used -
+            reserved,
+        );
+
+      if (
+        available <
+        normalizedAmount
+      ) {
+        throw new AiCreditsUnavailableError(
+          `Not enough sourcing credits. ${available} available, ${normalizedAmount} required.`,
+          "insufficient_sourcing_credits",
+        );
+      }
+
+      const update = {
+        "billing.sourcingCreditsResolvedPlanKey":
+          entitlement.planKey,
+        "billing.sourcingCreditsResolvedPlanName":
+          entitlement.plan.name,
+        "billing.sourcingCreditsResolvedPriceUsd":
+          entitlement.plan.priceUsd,
+        "billing.sourcingCreditsLimit":
+          entitlement.limit,
+        "billing.sourcingCreditsPeriodKey":
+          entitlement.periodKey,
+        "billing.sourcingCreditsUsed":
+          used,
+        "billing.sourcingCreditsReserved":
+          reserved +
+          normalizedAmount,
+        "billing.sourcingCreditsLastActivityAt":
+          Timestamp.now(),
+      };
+
+      if (periodChanged) {
+        update[
+          "billing.sourcingCreditUsageByFeature"
+        ] = {};
+      }
+
+      transaction.update(
+        workspaceRef,
+        update,
+      );
+
+      return {
+        workspaceRef,
+        amount:
+          normalizedAmount,
+        feature,
+        planKey:
+          entitlement.planKey,
+        planName:
+          entitlement.plan.name,
+        priceUsd:
+          entitlement.plan.priceUsd,
+        limit:
+          entitlement.limit,
+        periodKey:
+          entitlement.periodKey,
+        usedBefore:
+          used,
+        reservedBefore:
+          reserved,
+        remainingAfterReservation:
+          Math.max(
+            0,
+            available -
+              normalizedAmount,
+          ),
+      };
+    },
+  );
+}
+
+async function finalizeSourcingCredits({
+  reservation,
+  chargedAmount,
+  usage,
+  model,
+  description,
+}) {
+  if (
+    !reservation?.workspaceRef
+  ) {
+    return null;
+  }
+
+  const reservedAmount =
+    normalizeNonNegativeNumber(
+      reservation.amount,
+    );
+
+  const normalizedChargedAmount =
+    Math.min(
+      reservedAmount,
+      Math.max(
+        0,
+        Math.floor(
+          Number(chargedAmount) || 0,
+        ),
+      ),
+    );
+
+  const usageAddition =
+    usage &&
+    typeof usage === "object"
+      ? usage
+      : createUsageAccumulator();
+
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot =
+        await transaction.get(
+          reservation.workspaceRef,
+        );
+
+      if (!snapshot.exists) {
+        return null;
+      }
+
+      const workspaceData =
+        snapshot.data() || {};
+
+      const billing =
+        workspaceData.billing &&
+        typeof workspaceData.billing === "object"
+          ? workspaceData.billing
+          : {};
+
+      const currentPeriodKey =
+        cleanString(
+          billing.sourcingCreditsPeriodKey,
+        );
+
+      const samePeriod =
+        currentPeriodKey ===
+        cleanString(
+          reservation.periodKey,
+        );
+
+      const update = {
+        "billing.sourcingCreditsLastActivityAt":
+          Timestamp.now(),
+      };
+
+      let remaining = null;
+
+      if (samePeriod) {
+        const currentReserved =
+          normalizeNonNegativeNumber(
+            billing.sourcingCreditsReserved,
+          );
+
+        const currentUsed =
+          normalizeNonNegativeNumber(
+            billing.sourcingCreditsUsed,
+          );
+
+        const featureUsage =
+          billing.sourcingCreditUsageByFeature &&
+          typeof billing.sourcingCreditUsageByFeature === "object"
+            ? {
+                ...billing.sourcingCreditUsageByFeature,
+              }
+            : {};
+
+        const nextReserved =
+          Math.max(
+            0,
+            currentReserved -
+              reservedAmount,
+          );
+
+        const nextUsed =
+          currentUsed +
+          normalizedChargedAmount;
+
+        update[
+          "billing.sourcingCreditsReserved"
+        ] = nextReserved;
+
+        update[
+          "billing.sourcingCreditsUsed"
+        ] = nextUsed;
+
+        if (
+          normalizedChargedAmount > 0
+        ) {
+          featureUsage[
+            reservation.feature
+          ] =
+            normalizeNonNegativeNumber(
+              featureUsage[
+                reservation.feature
+              ],
+            ) +
+            normalizedChargedAmount;
+
+          update[
+            "billing.sourcingCreditUsageByFeature"
+          ] = featureUsage;
+        }
+
+        remaining =
+          Math.max(
+            0,
+            normalizeNonNegativeNumber(
+              billing.sourcingCreditsLimit ||
+                reservation.limit,
+            ) -
+              nextUsed -
+              nextReserved,
+          );
+      }
+
+      // OpenAI token/call usage is telemetry only. It is not another
+      // customer-facing entitlement and does not consume sourcing credits.
+      const openAiPeriodKey =
+        cleanString(
+          reservation.periodKey,
+        );
+
+      const periodUsage =
+        billing.openAiUsagePeriod &&
+        typeof billing.openAiUsagePeriod === "object" &&
+        cleanString(
+          billing.openAiUsagePeriod.periodKey,
+        ) === openAiPeriodKey
+          ? billing.openAiUsagePeriod
+          : {};
+
+      update[
+        "billing.openAiUsagePeriod"
+      ] =
+        buildNextOpenAiUsage({
+          current:
+            periodUsage,
+          addition:
+            usageAddition,
+          periodKey:
+            openAiPeriodKey,
+          model,
+          description,
+        });
+
+      update[
+        "billing.openAiUsageLifetime"
+      ] =
+        buildNextOpenAiUsage({
+          current:
+            billing.openAiUsageLifetime,
+          addition:
+            usageAddition,
+          model,
+          description,
+        });
+
+      transaction.update(
+        reservation.workspaceRef,
+        update,
+      );
+
+      return {
+        chargedAmount:
+          normalizedChargedAmount,
+        remaining,
+        planKey:
+          reservation.planKey,
+        limit:
+          reservation.limit,
+      };
+    },
+  );
 }
 
 async function reserveAiCredits({
@@ -3625,6 +4093,15 @@ async function runAutomaticLeadDiscovery({
     workspaceSnapshot.data() ||
     {};
 
+  const workspaceBilling =
+    workspaceData.billing &&
+    typeof workspaceData.billing === "object"
+      ? workspaceData.billing
+      : {};
+
+  const shouldBypassSourcingCredits =
+    workspaceBilling.internalAccess === true;
+
   const profile =
     normalizeWorkspaceBusinessProfile(
       workspaceData,
@@ -3708,6 +4185,79 @@ async function runAutomaticLeadDiscovery({
   const accountId =
     redditAccount.accountId;
 
+  let sourcingReservation = null;
+  let sourcingCreditsFinalized = false;
+  let openAiUsage =
+    createUsageAccumulator();
+
+  const ensureSourcingReservation =
+    async () => {
+      if (shouldBypassSourcingCredits) {
+        return null;
+      }
+
+      if (sourcingReservation) {
+        return sourcingReservation;
+      }
+
+      sourcingReservation =
+        await reserveSourcingCredits({
+          workspaceRef,
+          amount:
+            SOURCING_CREDITS_PER_RUN,
+          feature:
+            SOURCING_CREDIT_FEATURE,
+        });
+
+      return sourcingReservation;
+    };
+
+  const recordOpenAiUsage =
+    (usage) => {
+      openAiUsage =
+        addOpenAiUsage(
+          openAiUsage,
+          usage,
+        );
+    };
+
+  let lastCreditFinalization =
+    null;
+
+  const finalizeRunCredits =
+    async (
+      chargedAmount,
+      description,
+    ) => {
+      if (
+        shouldBypassSourcingCredits ||
+        !sourcingReservation ||
+        sourcingCreditsFinalized
+      ) {
+        return lastCreditFinalization;
+      }
+
+      lastCreditFinalization =
+        await finalizeSourcingCredits({
+          reservation:
+            sourcingReservation,
+          chargedAmount,
+          usage:
+            openAiUsage,
+          model:
+            "gpt-5-mini",
+          description,
+        });
+
+      sourcingCreditsFinalized = true;
+
+      return lastCreditFinalization;
+    };
+
+  // A normal customer explicitly spends one sourcing Run credit.
+  // Internal-access workspaces bypass customer-facing sourcing credits.
+  await ensureSourcingReservation();
+
   const fullIntent =
     buildBusinessLeadIntent(
       profile,
@@ -3728,6 +4278,12 @@ async function runAutomaticLeadDiscovery({
           fullIntent,
           openAiApiKey,
           "people",
+          {
+            beforeOpenAiCall:
+              ensureSourcingReservation,
+            onOpenAiUsage:
+              recordOpenAiUsage,
+          },
         );
 
       searchSignals =
@@ -3757,11 +4313,19 @@ async function runAutomaticLeadDiscovery({
   if (
     searchSignals.length === 0
   ) {
+    await finalizeRunCredits(
+      0,
+      "lead_discovery_run_no_search_signals",
+    );
+
     return {
       success: false,
       skipped: true,
       reason:
         "no_search_signals",
+      creditsCharged: 0,
+      sourcingCreditsBypassed:
+        shouldBypassSourcingCredits,
     };
   }
 
@@ -3794,6 +4358,8 @@ async function runAutomaticLeadDiscovery({
   const postMap =
     new Map();
 
+  let successfulRetrievalRequestCount = 0;
+
   searchResponses.forEach(
     (
       result,
@@ -3820,6 +4386,8 @@ async function runAutomaticLeadDiscovery({
         );
         return;
       }
+
+      successfulRetrievalRequestCount += 1;
 
       const signal =
         searchSignals[
@@ -3915,6 +4483,19 @@ async function runAutomaticLeadDiscovery({
         );
     },
   );
+
+  if (
+    successfulRetrievalRequestCount === 0
+  ) {
+    await finalizeRunCredits(
+      0,
+      "lead_discovery_run_reddit_failed",
+    );
+
+    throw new Error(
+      "All Reddit lead-discovery retrieval requests failed.",
+    );
+  }
 
   const allPosts =
     [...postMap.values()]
@@ -4019,6 +4600,12 @@ async function runAutomaticLeadDiscovery({
     candidateEvidence.length ===
     0
   ) {
+    const creditResult =
+      await finalizeRunCredits(
+        SOURCING_CREDITS_PER_RUN,
+        "lead_discovery_run",
+      );
+
     return {
       success: true,
       skipped: false,
@@ -4026,6 +4613,26 @@ async function runAutomaticLeadDiscovery({
       postCandidateCount: 0,
       commentCandidateCount: 0,
       searchSignals,
+      creditsCharged:
+        shouldBypassSourcingCredits
+          ? 0
+          : SOURCING_CREDITS_PER_RUN,
+      sourcingCreditsBypassed:
+        shouldBypassSourcingCredits,
+      sourcingPlanKey:
+        shouldBypassSourcingCredits
+          ? "internal"
+          : sourcingReservation?.planKey || null,
+      sourcingCreditsLimit:
+        shouldBypassSourcingCredits
+          ? null
+          : sourcingReservation?.limit || null,
+      sourcingCreditsRemaining:
+        shouldBypassSourcingCredits
+          ? null
+          : creditResult?.remaining ??
+            sourcingReservation?.remainingAfterReservation ??
+            null,
     };
   }
 
@@ -4043,30 +4650,6 @@ async function runAutomaticLeadDiscovery({
         candidateEvidence,
     });
 
-  let reservation = null;
-  let openAiUsage =
-    createUsageAccumulator();
-  let successfulOpenAiCalls =
-    0;
-
-  const ensureReservation =
-    async () => {
-      if (reservation) {
-        return reservation;
-      }
-
-      reservation =
-        await reserveAiCredits({
-          workspaceRef,
-          amount:
-            AI_CREDITS_PER_AUTOMATIC_LEAD_RUN,
-          feature:
-            AI_CREDIT_FEATURE_AUTOMATIC_LEADS,
-        });
-
-      return reservation;
-    };
-
   try {
     let newlyRankedEvidence =
       [];
@@ -4082,20 +4665,9 @@ async function runAutomaticLeadDiscovery({
           openAiApiKey,
           {
             beforeOpenAiCall:
-              ensureReservation,
+              ensureSourcingReservation,
             onOpenAiUsage:
-              (usage) => {
-                openAiUsage =
-                  addOpenAiUsage(
-                    openAiUsage,
-                    usage,
-                  );
-              },
-            onOpenAiSuccess:
-              () => {
-                successfulOpenAiCalls +=
-                  1;
-              },
+              recordOpenAiUsage,
           },
         );
 
@@ -4173,26 +4745,32 @@ async function runAutomaticLeadDiscovery({
         minimumMatchScore:
           AUTOMATIC_LEAD_MIN_SCORE,
 
+        sourcingCreditsBypassed:
+          shouldBypassSourcingCredits,
+        sourcingPlanKey:
+          shouldBypassSourcingCredits
+            ? "internal"
+            : sourcingReservation?.planKey || null,
+        sourcingCreditsLimit:
+          shouldBypassSourcingCredits
+            ? null
+            : sourcingReservation?.limit || null,
+        sourcingCreditsCharged:
+          shouldBypassSourcingCredits
+            ? 0
+            : SOURCING_CREDITS_PER_RUN,
+
         createdAt:
           FieldValue.serverTimestamp(),
         updatedAt:
           FieldValue.serverTimestamp(),
       });
 
-    if (reservation) {
-      await finalizeAiCredits({
-        reservation,
-        chargedAmount:
-          successfulOpenAiCalls > 0
-            ? AI_CREDITS_PER_AUTOMATIC_LEAD_RUN
-            : 0,
-        usage:
-          openAiUsage,
-        model: "gpt-5-mini",
-        description:
-          "automatic_reddit_lead_discovery",
-      });
-    }
+    const creditResult =
+      await finalizeRunCredits(
+        SOURCING_CREDITS_PER_RUN,
+        "lead_discovery_run",
+      );
 
     return {
       success: true,
@@ -4204,37 +4782,53 @@ async function runAutomaticLeadDiscovery({
         postCandidates.length,
       commentCandidateCount:
         commentCandidates.length,
+      creditsCharged:
+        shouldBypassSourcingCredits
+          ? 0
+          : SOURCING_CREDITS_PER_RUN,
+      sourcingCreditsBypassed:
+        shouldBypassSourcingCredits,
+      sourcingPlanKey:
+        shouldBypassSourcingCredits
+          ? "internal"
+          : sourcingReservation?.planKey || null,
+      sourcingPlanName:
+        shouldBypassSourcingCredits
+          ? "Internal"
+          : sourcingReservation?.planName || null,
+      sourcingCreditsLimit:
+        shouldBypassSourcingCredits
+          ? null
+          : sourcingReservation?.limit || null,
+      sourcingCreditsRemaining:
+        shouldBypassSourcingCredits
+          ? null
+          : creditResult?.remaining ??
+            sourcingReservation?.remainingAfterReservation ??
+            null,
       searchSignals,
       leads,
     };
   } catch (error) {
-    if (reservation) {
-      try {
-        await finalizeAiCredits({
-          reservation,
-          chargedAmount: 0,
-          usage:
-            openAiUsage,
-          model:
-            "gpt-5-mini",
-          description:
-            "automatic_reddit_lead_discovery_failed",
-        });
-      } catch (
-        finalizeError
-      ) {
-        logger.error(
-          "Could not release automatic Lead AI credits",
-          {
-            organisationId,
-            workspaceId,
-            error:
-              getErrorMessage(
-                finalizeError,
-              ),
-          },
-        );
-      }
+    try {
+      await finalizeRunCredits(
+        0,
+        "lead_discovery_run_failed",
+      );
+    } catch (
+      finalizeError
+    ) {
+      logger.error(
+        "Could not release sourcing Run credit",
+        {
+          organisationId,
+          workspaceId,
+          error:
+            getErrorMessage(
+              finalizeError,
+            ),
+        },
+      );
     }
 
     throw error;
@@ -4324,6 +4918,10 @@ const findLeadsAutomatically =
             {
               reason:
                 error.reason,
+              creditType:
+                "sourcing",
+              creditsPerRun:
+                SOURCING_CREDITS_PER_RUN,
             },
           );
         }
@@ -4349,97 +4947,6 @@ const findLeadsAutomatically =
     },
   );
 
-const findLeadsScheduled =
-  onSchedule(
-    {
-      region:
-        "europe-west1",
-      schedule:
-        "every 6 hours",
-      timeZone: "UTC",
-      timeoutSeconds: 540,
-      memory: "1GiB",
-      maxInstances: 1,
-      secrets: [
-        ZERNIO_API_KEY,
-        OPENAI_API_KEY,
-      ],
-    },
-    async () => {
-      const workspaces =
-        await db
-          .collectionGroup(
-            "WorkSpace",
-          )
-          .get();
-
-      let processed = 0;
-      let completed = 0;
-      let skipped = 0;
-      let failed = 0;
-
-      for (
-        const workspaceSnapshot of
-        workspaces.docs
-      ) {
-        const workspaceRef =
-          workspaceSnapshot.ref;
-
-        const organisationRef =
-          workspaceRef.parent
-            .parent;
-
-        if (!organisationRef) {
-          continue;
-        }
-
-        processed += 1;
-
-        try {
-          const result =
-            await runAutomaticLeadDiscovery({
-              organisationId:
-                organisationRef.id,
-              workspaceId:
-                workspaceSnapshot.id,
-              workspaceRef,
-            });
-
-          if (result.skipped) {
-            skipped += 1;
-          } else {
-            completed += 1;
-          }
-        } catch (error) {
-          failed += 1;
-
-          logger.error(
-            "Scheduled Reddit Lead discovery failed for workspace",
-            {
-              organisationId:
-                organisationRef.id,
-              workspaceId:
-                workspaceSnapshot.id,
-              error:
-                getErrorMessage(
-                  error,
-                ),
-            },
-          );
-        }
-      }
-
-      logger.info(
-        "Scheduled Reddit Lead discovery finished",
-        {
-          processed,
-          completed,
-          skipped,
-          failed,
-        },
-      );
-    },
-  );
 
 
 const searchRedditPostsFromZernio = onCall(
@@ -5315,7 +5822,6 @@ const enrichRedditProfiles = onCall(
 module.exports = {
   // New Bantico: business-profile-driven people discovery
   findLeadsAutomatically,
-  findLeadsScheduled,
 
   // Existing functions kept for compatibility while the new product is migrated
   searchRedditPostsFromZernio,

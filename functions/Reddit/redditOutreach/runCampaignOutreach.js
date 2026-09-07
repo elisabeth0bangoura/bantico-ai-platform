@@ -2047,6 +2047,297 @@ function readNestedString(value, keys) {
   return "";
 }
 
+function getCampaignSelectionMode(campaignData) {
+  const explicit =
+    readString(campaignData?.selectionMode).toLowerCase();
+
+  if (explicit === "flow" || explicit === "message") {
+    return explicit;
+  }
+
+  // Backward compatibility for older campaigns.
+  return readString(
+    campaignData?.automationFlowId ||
+    campaignData?.flowId
+  )
+    ? "flow"
+    : "message";
+}
+
+function automationNodeById(steps, nodeId) {
+  return (Array.isArray(steps) ? steps : []).find(
+    (step) => readString(step?.id) === readString(nodeId)
+  ) || null;
+}
+
+function automationOutgoingEdges(edges, nodeId) {
+  return (Array.isArray(edges) ? edges : []).filter(
+    (edge) => readString(edge?.from) === readString(nodeId)
+  );
+}
+
+function automationNextNodeId(edges, nodeId, branchLabel = "") {
+  const outgoing = automationOutgoingEdges(edges, nodeId);
+
+  if (branchLabel) {
+    const normalized = readString(branchLabel).toLowerCase();
+    const matching = outgoing.find(
+      (edge) =>
+        readString(edge?.label).toLowerCase() === normalized
+    );
+
+    if (matching) {
+      return readString(matching.to);
+    }
+  }
+
+  return readString(outgoing[0]?.to);
+}
+
+function automationFirstResumeNode(flowData) {
+  const steps = Array.isArray(flowData?.steps)
+    ? flowData.steps
+    : [];
+  const edges = Array.isArray(flowData?.edges)
+    ? flowData.edges
+    : [];
+
+  if (steps.length === 0) {
+    return "";
+  }
+
+  const trigger =
+    steps.find(
+      (step) => readString(step?.id) === "trigger"
+    ) ||
+    steps.find(
+      (step) => readString(step?.icon) === "trigger"
+    );
+
+  let firstNodeId = trigger
+    ? automationNextNodeId(edges, trigger.id)
+    : readString(steps[0]?.id);
+
+  if (!firstNodeId) {
+    return "";
+  }
+
+  /*
+   * The campaign sender already sends the Flow's first outreach message.
+   * Resume AFTER that first message node so the Flow never duplicates it.
+   */
+  const firstNode = automationNodeById(steps, firstNodeId);
+  if (
+    firstNode &&
+    (
+      readString(firstNode.kind).toLowerCase() === "message" ||
+      readString(firstNode.icon).toLowerCase() === "message"
+    )
+  ) {
+    const afterFirstMessage =
+      automationNextNodeId(edges, firstNodeId);
+
+    if (afterFirstMessage) {
+      return afterFirstMessage;
+    }
+  }
+
+  return firstNodeId;
+}
+
+async function resolveCampaignAutomationFlow({
+  workspaceRef,
+  campaignData,
+}) {
+  if (getCampaignSelectionMode(campaignData) !== "flow") {
+    return null;
+  }
+
+  const flowId = readString(
+    campaignData?.automationFlowId ||
+    campaignData?.flowId ||
+    campaignData?.automation?.flowId
+  );
+
+  if (!flowId) {
+    return null;
+  }
+
+  const snapshot =
+    await workspaceRef
+      .collection("AutomationFlows")
+      .doc(flowId)
+      .get();
+
+  if (!snapshot.exists) {
+    return null;
+  }
+
+  const data = snapshot.data() || {};
+  const status = readString(data.status).toLowerCase();
+
+  if (
+    data.active === false &&
+    ["disabled", "archived", "deleted"].includes(status)
+  ) {
+    return null;
+  }
+
+  return {
+    ref: snapshot.ref,
+    data,
+  };
+}
+
+async function validateCampaignAutomationSelection({
+  workspaceRef,
+  campaignData,
+}) {
+  const mode = getCampaignSelectionMode(campaignData);
+
+  if (mode === "message") {
+    return {
+      ok: Boolean(getCampaignMessageBody(campaignData)),
+      mode,
+      reason: getCampaignMessageBody(campaignData)
+        ? ""
+        : "missing_opener_message",
+    };
+  }
+
+  if (!getCampaignMessageBody(campaignData)) {
+    return {
+      ok: false,
+      mode,
+      reason: "missing_flow_opener_message",
+    };
+  }
+
+  const flow = await resolveCampaignAutomationFlow({
+    workspaceRef,
+    campaignData,
+  });
+
+  if (!flow) {
+    return {
+      ok: false,
+      mode,
+      reason: "missing_or_disabled_automation_flow",
+    };
+  }
+
+  const currentStepId =
+    automationFirstResumeNode(flow.data || {});
+
+  if (!currentStepId) {
+    return {
+      ok: false,
+      mode,
+      reason: "automation_flow_has_no_resume_step",
+    };
+  }
+
+  return {
+    ok: true,
+    mode,
+    flow,
+    currentStepId,
+  };
+}
+
+async function buildFlowExecutionForFirstOutreach({
+  workspaceRef,
+  campaignRef,
+  campaignData,
+  campaignLeadRef,
+  accountId,
+  redditUsername,
+  zernioResult,
+}) {
+  if (getCampaignSelectionMode(campaignData) !== "flow") {
+    // Standalone Message campaigns intentionally stop after the one DM.
+    return null;
+  }
+
+  const flow = await resolveCampaignAutomationFlow({
+    workspaceRef,
+    campaignData,
+  });
+
+  if (!flow) {
+    return null;
+  }
+
+  const flowData = flow.data || {};
+  const currentStepId =
+    automationFirstResumeNode(flowData);
+
+  if (!currentStepId) {
+    return null;
+  }
+
+  const executionId =
+    createDocumentId(
+      "automation",
+      flow.ref.id,
+      campaignRef.id,
+      campaignLeadRef.id,
+      zernioResult.conversationId
+    );
+
+  return {
+    ref:
+      workspaceRef
+        .collection("FlowExecutions")
+        .doc(executionId),
+    data: {
+      id: executionId,
+      flowId: flow.ref.id,
+      flowName:
+        readString(flowData.name) ||
+        readString(campaignData?.automationFlowName),
+      campaignId: campaignRef.id,
+      leadId: campaignLeadRef.id,
+      redditUsername,
+      provider: "zernio",
+      platform: "reddit",
+      zernioAccountId: accountId,
+      zernioConversationId:
+        zernioResult.conversationId,
+      firstZernioMessageId:
+        zernioResult.messageId || null,
+
+      // Snapshot the Flow at the moment this prospect enters it.
+      steps:
+        Array.isArray(flowData.steps)
+          ? flowData.steps
+          : [],
+      edges:
+        Array.isArray(flowData.edges)
+          ? flowData.edges
+          : [],
+      messageSelections:
+        flowData.messageSelections &&
+        typeof flowData.messageSelections === "object"
+          ? flowData.messageSelections
+          : {},
+
+      currentStepId,
+      status: "running",
+      nextRunAtMs: Date.now(),
+      lastOutboundAtMs:
+        getTimestampMillis(zernioResult.sentAt) ||
+        Date.now(),
+      lastIncomingMessageId: null,
+      lastIncomingText: null,
+      createdAt:
+        FieldValue.serverTimestamp(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+  };
+}
+
 function renderCampaignOutreachMessage({
   template,
   leadData,
@@ -2322,44 +2613,200 @@ function isLeadEligibleForFirstOutreach(data) {
   );
 }
 
+function getSelectedCampaignLeadIds(campaignData) {
+  const raw = Array.isArray(campaignData?.selectedLeadIds)
+    ? campaignData.selectedLeadIds
+    : [];
+
+  return Array.from(
+    new Set(
+      raw
+        .map((value) => readString(value))
+        .filter(Boolean)
+    )
+  );
+}
+
+function isSelectedCampaignLeadEligibleForFirstOutreach(data) {
+  /*
+   * For explicit selectedLeadIds campaigns, the campaign Lead's
+   * outreachStatus is the state for THIS campaign.
+   *
+   * Historical outreachSentAt / everContactedAt / Zernio IDs may have been
+   * copied from an older campaign and must not make a newly selected campaign
+   * audience look already completed.
+   */
+  const outreachStatus =
+    readString(data?.outreachStatus).toLowerCase();
+
+  return (
+    !outreachStatus ||
+    outreachStatus === "not_started"
+  );
+}
+
 async function loadCampaignLeadCandidates(
   workspaceRef,
   campaignRef
 ) {
-  const snapshot =
-    await workspaceRef
-      .collection("Leads")
-      .where(
-        "campaignId",
-        "==",
-        campaignRef.id
-      )
-      .limit(
-        OUTREACH_CANDIDATE_SCAN_LIMIT
-      )
-      .get();
+  /*
+   * Campaign creation stores the exact audience in selectedLeadIds.
+   * Use that list as the source of truth so the campaign does not
+   * accidentally conclude that it is finished after one send.
+   */
+  const campaignSnapshot = await campaignRef.get();
+  const campaignData = campaignSnapshot.exists
+    ? campaignSnapshot.data() || {}
+    : {};
 
-  return snapshot.docs
-    .filter((leadDocument) =>
+  const selectedLeadIds = getSelectedCampaignLeadIds(
+    campaignData
+  ).slice(0, OUTREACH_CANDIDATE_SCAN_LIMIT);
+
+  if (selectedLeadIds.length > 0) {
+    const candidates = [];
+
+    for (const leadId of selectedLeadIds) {
+      const [
+        mainLeadSnapshot,
+        campaignLeadSnapshot,
+      ] = await Promise.all([
+        workspaceRef
+          .collection("Leads")
+          .doc(leadId)
+          .get(),
+        campaignRef
+          .collection("Leads")
+          .doc(leadId)
+          .get(),
+      ]);
+
+      if (!mainLeadSnapshot.exists) {
+        continue;
+      }
+
+      const mainLeadData =
+        mainLeadSnapshot.data() || {};
+
+      const campaignLeadData =
+        campaignLeadSnapshot.exists
+          ? campaignLeadSnapshot.data() || {}
+          : {};
+
+      /*
+       * selectedLeadIds is an explicit campaign audience.
+       *
+       * For a selected campaign Lead, the CAMPAIGN copy is the source of
+       * truth for whether this campaign has already contacted that person.
+       * Do not let an older campaign's everContactedAt/outreachSentAt on the
+       * workspace Lead make the remaining selected campaign audience vanish.
+       *
+       * This is what allows a 5-person campaign to actually progress
+       * 1 -> 2 -> 3 -> 4 -> 5 instead of sending to the first currently
+       * eligible workspace Lead and then incorrectly completing.
+       */
+      if (
+        campaignLeadSnapshot.exists &&
+        !isSelectedCampaignLeadEligibleForFirstOutreach(
+          campaignLeadData
+        )
+      ) {
+        continue;
+      }
+
+      candidates.push({
+        ref: campaignRef
+          .collection("Leads")
+          .doc(leadId),
+        score: Math.max(
+          Number(mainLeadData.matchScore) || 0,
+          Number(campaignLeadData.matchScore) || 0
+        ),
+      });
+    }
+
+    return candidates
+      .sort(
+        (first, second) =>
+          second.score - first.score
+      )
+      .map((candidate) => candidate.ref);
+  }
+
+  /*
+   * Legacy fallback for older campaigns that do not have selectedLeadIds.
+   */
+  const [workspaceSnapshot, campaignSnapshotLeads] =
+    await Promise.all([
+      workspaceRef
+        .collection("Leads")
+        .where(
+          "campaignId",
+          "==",
+          campaignRef.id
+        )
+        .limit(
+          OUTREACH_CANDIDATE_SCAN_LIMIT
+        )
+        .get(),
+      campaignRef
+        .collection("Leads")
+        .limit(
+          OUTREACH_CANDIDATE_SCAN_LIMIT
+        )
+        .get(),
+    ]);
+
+  const candidateIds = new Set();
+
+  for (const leadDocument of workspaceSnapshot.docs) {
+    if (
       isLeadEligibleForFirstOutreach(
         leadDocument.data() || {}
       )
-    )
-    .sort((first, second) => {
-      const firstScore =
-        Number((first.data() || {}).matchScore) || 0;
-      const secondScore =
-        Number((second.data() || {}).matchScore) || 0;
+    ) {
+      candidateIds.add(leadDocument.id);
+    }
+  }
 
-      return secondScore - firstScore;
-    })
-    .map((leadDocument) =>
-      campaignRef
-        .collection("Leads")
-        .doc(leadDocument.id)
-    );
+  for (const leadDocument of campaignSnapshotLeads.docs) {
+    if (
+      isLeadEligibleForFirstOutreach(
+        leadDocument.data() || {}
+      )
+    ) {
+      candidateIds.add(leadDocument.id);
+    }
+  }
+
+  const candidates =
+    Array.from(candidateIds).map((leadId) => {
+      const workspaceLead =
+        workspaceSnapshot.docs.find(
+          (leadDocument) => leadDocument.id === leadId
+        );
+      const campaignLead =
+        campaignSnapshotLeads.docs.find(
+          (leadDocument) => leadDocument.id === leadId
+        );
+
+      const score = Math.max(
+        Number((workspaceLead?.data() || {}).matchScore) || 0,
+        Number((campaignLead?.data() || {}).matchScore) || 0
+      );
+
+      return {
+        ref: campaignRef
+          .collection("Leads")
+          .doc(leadId),
+        score,
+      };
+    });
+
+  return candidates
+    .sort((first, second) => second.score - first.score)
+    .map((candidate) => candidate.ref);
 }
-
 
 async function claimCampaignLeadForOutreach({
   workspaceRef,
@@ -2437,13 +2884,39 @@ async function claimCampaignLeadForOutreach({
         ? campaignLeadSnapshot.data() || {}
         : {};
 
+    const selectedLeadIds =
+      getSelectedCampaignLeadIds(
+        campaignSnapshot.data() || {}
+      );
+
+    const belongsToSelectedAudience =
+      selectedLeadIds.includes(
+        campaignLeadRef.id
+      );
+
+    /*
+     * Explicit selected campaign audiences are tracked per campaign.
+     * The campaign Lead decides whether THIS campaign already processed the
+     * prospect. Global workspace history still protects legacy/non-selected
+     * outreach paths.
+     */
+    const alreadyProcessedForThisCampaign =
+      campaignLeadSnapshot.exists
+        ? !isSelectedCampaignLeadEligibleForFirstOutreach(
+            campaignLeadData
+          )
+        : false;
+
+    const globallyAlreadyProcessed =
+      !isLeadEligibleForFirstOutreach(
+        mainLeadData
+      );
+
     if (
-      !isLeadEligibleForFirstOutreach(mainLeadData) ||
+      alreadyProcessedForThisCampaign ||
       (
-        campaignLeadSnapshot.exists &&
-        !isLeadEligibleForFirstOutreach(
-          campaignLeadData
-        )
+        !belongsToSelectedAudience &&
+        globallyAlreadyProcessed
       )
     ) {
       return {
@@ -2454,12 +2927,30 @@ async function claimCampaignLeadForOutreach({
 
     if (
       readString(mainLeadData.campaignId) !==
-      campaignRef.id
+        campaignRef.id &&
+      !belongsToSelectedAudience
     ) {
       return {
         claimed: false,
         reason: "lead_campaign_changed",
       };
+    }
+
+    if (
+      belongsToSelectedAudience &&
+      readString(mainLeadData.campaignId) !==
+        campaignRef.id
+    ) {
+      transaction.set(
+        mainLeadRef,
+        {
+          campaignId: campaignRef.id,
+          outreachStatus: "not_started",
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
 
     const usageData =
@@ -2616,6 +3107,7 @@ async function releaseOutreachReservation({
 async function markOutreachSuccess({
   workspaceRef,
   campaignRef,
+  campaignData,
   campaignLeadRef,
   mainLeadRef,
   usageRef,
@@ -2662,6 +3154,30 @@ async function markOutreachSuccess({
     FieldValue.serverTimestamp();
 
   const batch = db.batch();
+
+  /*
+   * FLOW vs MESSAGE:
+   * - Flow campaign: first DM starts a FlowExecution and automation continues.
+   * - Message campaign: only this standalone DM is sent; no FlowExecution.
+   */
+  const flowExecution =
+    await buildFlowExecutionForFirstOutreach({
+      workspaceRef,
+      campaignRef,
+      campaignData: campaignData || {},
+      campaignLeadRef,
+      accountId,
+      redditUsername,
+      zernioResult,
+    });
+
+  if (flowExecution) {
+    batch.set(
+      flowExecution.ref,
+      flowExecution.data,
+      { merge: true }
+    );
+  }
 
   const successPayload = {
     outreachStatus: "sent",
@@ -2713,6 +3229,14 @@ async function markOutreachSuccess({
       accountId,
       message,
       status: "sent",
+      selectionMode:
+        getCampaignSelectionMode(campaignData || {}),
+      automationFlowId:
+        getCampaignSelectionMode(campaignData || {}) === "flow"
+          ? readString(campaignData?.automationFlowId)
+          : "",
+      flowExecutionCreated:
+        Boolean(flowExecution),
       zernioConversationId:
         zernioResult.conversationId,
       zernioMessageId:
@@ -3155,6 +3679,7 @@ async function processCampaignOutreachCandidate({
     await markOutreachSuccess({
       workspaceRef,
       campaignRef,
+      campaignData,
       campaignLeadRef,
       mainLeadRef:
         claimed.mainLeadRef,
@@ -3306,25 +3831,31 @@ async function processWorkspaceRedditCampaignOutreach({
     const campaignData =
       campaignDocument.data() || {};
 
-    if (!getCampaignMessageBody(campaignData)) {
+    const automationSelection =
+      await validateCampaignAutomationSelection({
+        workspaceRef,
+        campaignData,
+      });
+
+    if (!automationSelection.ok) {
       await pauseCampaignForOutreach({
         campaignRef,
-        reason: "missing_opener_message",
+        reason:
+          automationSelection.reason ||
+          "invalid_campaign_automation_selection",
         details:
-          "The campaign does not contain an openerMessageBody.",
+          `Campaign selectionMode=${automationSelection.mode || "unknown"} could not be started: ${automationSelection.reason || "invalid selection"}.`,
       });
 
       results.push({
         sent: false,
         paused: true,
-        reason: "missing_opener_message",
+        reason:
+          automationSelection.reason ||
+          "invalid_campaign_automation_selection",
         campaignId: campaignRef.id,
       });
 
-      /*
-       * Missing copy is campaign-specific. A scheduled workspace run can
-       * continue to another active campaign.
-       */
       continue;
     }
 
@@ -3339,7 +3870,15 @@ async function processWorkspaceRedditCampaignOutreach({
       {
         workspacePath: workspaceRef.path,
         campaignId: campaignRef.id,
+        selectionMode:
+          getCampaignSelectionMode(campaignData),
+        automationFlowId:
+          readString(campaignData?.automationFlowId),
         candidateCount: candidates.length,
+        selectedLeadCount:
+          getSelectedCampaignLeadIds(
+            campaignData
+          ).length,
       }
     );
 
@@ -3380,27 +3919,18 @@ async function processWorkspaceRedditCampaignOutreach({
             campaignRef
           );
 
-        const campaignCompleted =
-          remainingCandidates.length === 0;
-
-        if (campaignCompleted) {
-          await completeCampaignForOutreach({
-            campaignRef,
-          });
-        }
-
         /*
-         * Stop this invocation after one successful DM.
+         * IMPORTANT:
+         * Never complete a campaign in the same invocation that just sent
+         * one DM. The sender is deliberately paced to one DM per run.
+         * Keeping the campaign active guarantees the next scheduled run
+         * gets a chance to process the next selected lead.
          *
-         * The next eligible Lead stays untouched until the next scheduled
-         * invocation (~30 minutes later). If this was the final sendable
-         * Lead, the campaign is completed immediately instead of becoming
-         * resumable/paused.
+         * A later invocation may complete the campaign only when it begins
+         * and genuinely finds no remaining eligible selected leads.
          */
         logger.info(
-          campaignCompleted
-            ? "Completed Reddit campaign after final send"
-            : "Reached Reddit outreach per-run pacing limit",
+          "Reached Reddit outreach per-run pacing limit",
           {
             workspacePath:
               workspaceRef.path,
@@ -3418,12 +3948,8 @@ async function processWorkspaceRedditCampaignOutreach({
           sent: true,
           sentCount,
           failedCount,
-          completed:
-            campaignCompleted,
-          reason:
-            campaignCompleted
-              ? "campaign_completed"
-              : "run_pacing_limit",
+          completed: false,
+          reason: "run_pacing_limit",
           campaignId:
             campaignId ||
             campaignRef.id,

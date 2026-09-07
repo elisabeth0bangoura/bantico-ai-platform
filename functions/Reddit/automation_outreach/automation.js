@@ -2232,6 +2232,89 @@ async function completeCampaignForOutreach({
   );
 }
 
+function getSelectedCampaignLeadIds(campaignData) {
+  const raw =
+    Array.isArray(campaignData?.selectedLeadIds)
+      ? campaignData.selectedLeadIds
+      : [];
+
+  return Array.from(
+    new Set(
+      raw
+        .map((value) => readString(value))
+        .filter(Boolean)
+    )
+  );
+}
+
+function campaignLooksPrematurelyCompleted(campaignData) {
+  const selectedLeadIds =
+    getSelectedCampaignLeadIds(campaignData);
+
+  if (selectedLeadIds.length === 0) {
+    return false;
+  }
+
+  const sentCount =
+    Math.max(
+      Number(campaignData?.dmsSent) || 0,
+      Number(campaignData?.sent) || 0
+    );
+
+  return sentCount < selectedLeadIds.length;
+}
+
+async function reactivateIncompleteCampaign(
+  campaignSnapshot
+) {
+  if (!campaignSnapshot?.exists) {
+    return campaignSnapshot;
+  }
+
+  const data =
+    campaignSnapshot.data() || {};
+
+  if (
+    readString(data.status).toLowerCase() === "completed" &&
+    campaignLooksPrematurelyCompleted(data)
+  ) {
+    await campaignSnapshot.ref.set(
+      {
+        status: "active",
+        active: true,
+        automationEnabled: true,
+        outreachEnabled: true,
+        completionReason:
+          FieldValue.delete(),
+        completedAt:
+          FieldValue.delete(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    logger.warn(
+      "Reactivated prematurely completed Reddit campaign",
+      {
+        campaignId:
+          campaignSnapshot.ref.id,
+        selectedLeadCount:
+          getSelectedCampaignLeadIds(data).length,
+        sentCount:
+          Math.max(
+            Number(data.dmsSent) || 0,
+            Number(data.sent) || 0
+          ),
+      }
+    );
+
+    return campaignSnapshot.ref.get();
+  }
+
+  return campaignSnapshot;
+}
+
 async function loadRunnableCampaigns(
   workspaceRef,
   requestedCampaignId = ""
@@ -2243,14 +2326,20 @@ async function loadRunnableCampaigns(
 
   /*
    * A manual "Run" action should target the exact campaign the user resumed.
-   * Scheduled runs omit campaignId and keep the normal fair workspace scan.
+   * If an older bug marked the campaign completed after only one selected
+   * lead, repair it before the runnable check.
    */
   if (campaignId) {
-    const campaignSnapshot =
+    let campaignSnapshot =
       await workspaceRef
         .collection("Campaigns")
         .doc(campaignId)
         .get();
+
+    campaignSnapshot =
+      await reactivateIncompleteCampaign(
+        campaignSnapshot
+      );
 
     if (
       !campaignSnapshot.exists ||
@@ -2266,14 +2355,66 @@ async function loadRunnableCampaigns(
     ];
   }
 
-  const snapshot =
-    await workspaceRef
+  /*
+   * Normal scheduled scan + self-healing scan for campaigns that were
+   * prematurely marked completed while selectedLeadIds still contain
+   * prospects that have not received outreach.
+   */
+  const [
+    activeSnapshot,
+    completedSnapshot,
+  ] = await Promise.all([
+    workspaceRef
       .collection("Campaigns")
       .where("status", "==", "active")
       .limit(25)
-      .get();
+      .get(),
+    workspaceRef
+      .collection("Campaigns")
+      .where("status", "==", "completed")
+      .limit(25)
+      .get(),
+  ]);
 
-  return snapshot.docs
+  const recovered = [];
+
+  for (const document of completedSnapshot.docs) {
+    if (
+      campaignLooksPrematurelyCompleted(
+        document.data() || {}
+      )
+    ) {
+      const repaired =
+        await reactivateIncompleteCampaign(
+          document
+        );
+
+      if (
+        repaired?.exists &&
+        isCampaignRunnable(
+          repaired.data() || {}
+        )
+      ) {
+        recovered.push(repaired);
+      }
+    }
+  }
+
+  const merged = new Map();
+
+  for (const document of [
+    ...activeSnapshot.docs,
+    ...recovered,
+  ]) {
+    merged.set(
+      document.id,
+      document
+    );
+  }
+
+  return Array.from(
+    merged.values()
+  )
     .filter((campaignDocument) =>
       isCampaignRunnable(
         campaignDocument.data() || {}
@@ -2326,8 +2467,109 @@ async function loadCampaignLeadCandidates(
   workspaceRef,
   campaignRef
 ) {
-  const snapshot =
-    await workspaceRef
+  /*
+   * selectedLeadIds is the authoritative campaign audience written by
+   * CreateCampaignModal. Use those exact IDs first instead of relying only
+   * on a campaignId query. This prevents a campaign from being marked
+   * completed after one DM when its remaining selected leads are still
+   * waiting.
+   */
+  const campaignSnapshot =
+    await campaignRef.get();
+
+  const campaignData =
+    campaignSnapshot.exists
+      ? campaignSnapshot.data() || {}
+      : {};
+
+  const selectedLeadIds =
+    getSelectedCampaignLeadIds(
+      campaignData
+    ).slice(
+      0,
+      OUTREACH_CANDIDATE_SCAN_LIMIT
+    );
+
+  if (selectedLeadIds.length > 0) {
+    const pairs =
+      await Promise.all(
+        selectedLeadIds.map(
+          async (leadId) => {
+            const [
+              mainLeadSnapshot,
+              campaignLeadSnapshot,
+            ] = await Promise.all([
+              workspaceRef
+                .collection("Leads")
+                .doc(leadId)
+                .get(),
+              campaignRef
+                .collection("Leads")
+                .doc(leadId)
+                .get(),
+            ]);
+
+            if (!mainLeadSnapshot.exists) {
+              return null;
+            }
+
+            const mainLeadData =
+              mainLeadSnapshot.data() || {};
+
+            const campaignLeadData =
+              campaignLeadSnapshot.exists
+                ? campaignLeadSnapshot.data() || {}
+                : {};
+
+            if (
+              !isLeadEligibleForFirstOutreach(
+                mainLeadData
+              ) ||
+              (
+                campaignLeadSnapshot.exists &&
+                !isLeadEligibleForFirstOutreach(
+                  campaignLeadData
+                )
+              )
+            ) {
+              return null;
+            }
+
+            return {
+              ref:
+                campaignRef
+                  .collection("Leads")
+                  .doc(leadId),
+              score:
+                Math.max(
+                  Number(mainLeadData.matchScore) || 0,
+                  Number(campaignLeadData.matchScore) || 0
+                ),
+            };
+          }
+        )
+      );
+
+    return pairs
+      .filter(Boolean)
+      .sort(
+        (first, second) =>
+          second.score - first.score
+      )
+      .map(
+        (candidate) =>
+          candidate.ref
+      );
+  }
+
+  /*
+   * Legacy fallback for campaigns created before selectedLeadIds existed.
+   */
+  const [
+    workspaceSnapshot,
+    campaignLeadsSnapshot,
+  ] = await Promise.all([
+    workspaceRef
       .collection("Leads")
       .where(
         "campaignId",
@@ -2337,26 +2579,78 @@ async function loadCampaignLeadCandidates(
       .limit(
         OUTREACH_CANDIDATE_SCAN_LIMIT
       )
-      .get();
-
-  return snapshot.docs
-    .filter((leadDocument) =>
-      isLeadEligibleForFirstOutreach(
-        leadDocument.data() || {}
+      .get(),
+    campaignRef
+      .collection("Leads")
+      .limit(
+        OUTREACH_CANDIDATE_SCAN_LIMIT
       )
-    )
-    .sort((first, second) => {
-      const firstScore =
-        Number((first.data() || {}).matchScore) || 0;
-      const secondScore =
-        Number((second.data() || {}).matchScore) || 0;
+      .get(),
+  ]);
 
-      return secondScore - firstScore;
-    })
-    .map((leadDocument) =>
-      campaignRef
-        .collection("Leads")
-        .doc(leadDocument.id)
+  const candidates =
+    new Map();
+
+  for (const document of workspaceSnapshot.docs) {
+    if (
+      isLeadEligibleForFirstOutreach(
+        document.data() || {}
+      )
+    ) {
+      candidates.set(
+        document.id,
+        {
+          ref:
+            campaignRef
+              .collection("Leads")
+              .doc(document.id),
+          score:
+            Number(
+              (document.data() || {}).matchScore
+            ) || 0,
+        }
+      );
+    }
+  }
+
+  for (const document of campaignLeadsSnapshot.docs) {
+    if (
+      isLeadEligibleForFirstOutreach(
+        document.data() || {}
+      )
+    ) {
+      const current =
+        candidates.get(document.id);
+
+      candidates.set(
+        document.id,
+        {
+          ref:
+            campaignRef
+              .collection("Leads")
+              .doc(document.id),
+          score:
+            Math.max(
+              current?.score || 0,
+              Number(
+                (document.data() || {}).matchScore
+              ) || 0
+            ),
+        }
+      );
+    }
+  }
+
+  return Array.from(
+    candidates.values()
+  )
+    .sort(
+      (first, second) =>
+        second.score - first.score
+    )
+    .map(
+      (candidate) =>
+        candidate.ref
     );
 }
 
@@ -2452,14 +2746,49 @@ async function claimCampaignLeadForOutreach({
       };
     }
 
+    const selectedLeadIds =
+      getSelectedCampaignLeadIds(
+        campaignSnapshot.data() || {}
+      );
+
+    const belongsToSelectedAudience =
+      selectedLeadIds.includes(
+        campaignLeadRef.id
+      );
+
     if (
       readString(mainLeadData.campaignId) !==
-      campaignRef.id
+      campaignRef.id &&
+      !belongsToSelectedAudience
     ) {
       return {
         claimed: false,
         reason: "lead_campaign_changed",
       };
+    }
+
+    /*
+     * Repair older/incomplete campaign assignment data. The campaign's
+     * selectedLeadIds is authoritative, so a selected prospect should not be
+     * skipped merely because campaignId was not copied onto its main Lead.
+     */
+    if (
+      belongsToSelectedAudience &&
+      readString(mainLeadData.campaignId) !==
+        campaignRef.id
+    ) {
+      transaction.set(
+        mainLeadRef,
+        {
+          campaignId:
+            campaignRef.id,
+          outreachStatus:
+            "not_started",
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
 
     const usageData =
@@ -3761,20 +4090,35 @@ async function automationOutreach_resolveFlowForCampaign({
 
     const data = snapshot.data() || {};
 
+    const flowStatus =
+      readString(
+        data.status
+      ).toLowerCase();
+
     if (
-      data.active === false ||
-      readString(data.status).toLowerCase() === "draft"
+      [
+        "disabled",
+        "archived",
+        "deleted",
+      ].includes(flowStatus)
     ) {
       logger.info(
-        "Campaign AutomationFlow is not active",
+        "Campaign AutomationFlow is disabled",
         {
           workspacePath: workspaceRef.path,
           flowId: explicitFlowId,
+          status: flowStatus,
         }
       );
 
       return null;
     }
+
+    /*
+     * Explicit campaign selection is authoritative. A user can build a Flow
+     * as a draft and then select it while starting a campaign; that campaign
+     * should still execute the selected Flow.
+     */
 
     return {
       ref: snapshot.ref,

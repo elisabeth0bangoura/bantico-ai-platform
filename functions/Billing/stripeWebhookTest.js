@@ -43,6 +43,20 @@ function getStripeId(value) {
   return "";
 }
 
+const BILLING_PLANS = new Set([
+  "starter",
+  "pro",
+  "business",
+  "advanced",
+  "scale",
+]);
+
+function isBillingPlan(value) {
+  return BILLING_PLANS.has(
+    clean(value).toLowerCase(),
+  );
+}
+
 function getBillingMetadata(metadata = {}) {
   const plan =
     clean(
@@ -71,8 +85,7 @@ function getBillingMetadata(metadata = {}) {
       ),
 
     plan:
-      plan === "individual" ||
-      plan === "team"
+      isBillingPlan(plan)
         ? plan
         : "",
 

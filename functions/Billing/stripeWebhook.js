@@ -20,7 +20,26 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
-const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
+/*
+ * Current paid Bantico plans.
+ * Customer-facing allowances for these plans are SOURCING credits,
+ * handled by the sourcing-credit engine — not by aiCreditsLimit here.
+ */
+const BILLING_PLANS = new Set([
+  "starter",
+  "pro",
+  "business",
+  "advanced",
+  "scale",
+]);
+
+/*
+ * Legacy billing support only.
+ * Keep this so an existing legacy Individual subscription is not
+ * unexpectedly changed by the pricing migration. New Bantico plans
+ * must never map their sourcing-credit allowances into aiCreditsLimit.
+ */
+const LEGACY_INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
 const AI_CREDIT_POLICY_VERSION = 1;
 
 /*
@@ -53,6 +72,12 @@ function getStripeId(value) {
   return "";
 }
 
+function isBillingPlan(value) {
+  return BILLING_PLANS.has(
+    clean(value).toLowerCase(),
+  );
+}
+
 function getBillingMetadata(metadata = {}) {
   const plan =
     clean(
@@ -81,8 +106,7 @@ function getBillingMetadata(metadata = {}) {
       ),
 
     plan:
-      plan === "individual" ||
-      plan === "team"
+      isBillingPlan(plan)
         ? plan
         : "",
 
@@ -153,11 +177,13 @@ function subscriptionAllowsAccess(
 
 
 /*
- * Bantico $39 Individual monthly plan:
- * 2,000 AI credits per successfully paid Stripe billing period.
+ * Legacy AI-credit support only.
  *
- * Other plan/interval combinations are intentionally left unchanged
- * until their allowances are defined.
+ * IMPORTANT:
+ * Starter / Pro / Business / Advanced / Scale use sourcing credits:
+ * 100 / 300 / 1,000 / 2,500 / 5,000 sourcing Runs.
+ * Those allowances are resolved and consumed by the sourcing-credit
+ * engine and must NOT be written into billing.aiCreditsLimit here.
  */
 function getAiCreditLimit(
   plan,
@@ -173,7 +199,7 @@ function getAiCreditLimit(
     normalizedPlan === "individual" &&
     normalizedInterval === "month"
   ) {
-    return INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT;
+    return LEGACY_INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT;
   }
 
   return null;
@@ -962,13 +988,14 @@ async function syncSubscriptionToWorkspace({
   }
 
   /*
-   * Allocate/reset AI credits only for the Individual monthly plan.
+   * Legacy AI-credit allocation only.
    *
-   * The period key prevents duplicate Stripe webhook deliveries from
-   * granting a second allowance for the same billing period.
+   * Current paid plans use sourcing credits and intentionally do not
+   * enter this block. Their sourcing allowance is derived from
+   * billing.plan by the sourcing-credit engine.
    *
-   * This webhook only allocates credits. AI endpoints still need to
-   * atomically consume/reserve credits before making a paid AI call.
+   * The period key below only protects the legacy AI-credit allowance
+   * from duplicate Stripe webhook deliveries.
    */
   if (aiCreditLimit !== null) {
     billingUpdate[

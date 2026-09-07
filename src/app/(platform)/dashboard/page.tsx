@@ -2874,10 +2874,30 @@ function ActiveCampaignsCard({
   error: string;
 }) {
   const activeCampaigns =
-    campaigns.filter(
-      (campaign) =>
-        campaign.active,
-    );
+    campaigns.filter((campaign) => {
+      if (campaign.active) return true;
+
+      // Keep a campaign visible as running while it still has leads that
+      // have not received their first outreach yet. The backend may update
+      // the campaign document status separately from the per-lead queue.
+      return leads.some((lead) => {
+        if (lead.campaignId !== campaign.id) return false;
+
+        const outreachStatus =
+          cleanDashboardString(lead.outreachStatus).toLowerCase();
+
+        return (
+          !lead.outreachSentAtMs &&
+          (
+            !outreachStatus ||
+            outreachStatus === "not_started" ||
+            outreachStatus === "pending" ||
+            outreachStatus === "queued" ||
+            outreachStatus === "sending"
+          )
+        );
+      });
+    });
 
   return (
     <Card>
@@ -5193,6 +5213,56 @@ export default function BanticoVisitorsFull() {
     },
   );
 
+  // Canonical first-outreach send events from redditChats/messages.
+  // The campaign sender writes source/campaignId/leadId on the outgoing
+  // message immediately, so this updates live even if a Lead snapshot or
+  // campaign aggregate is temporarily stale.
+  const campaignOutreachSendEvents =
+    Object.values(dashboardChatActivity)
+      .flatMap((chat) =>
+        chat.messages
+          .filter(
+            (message) =>
+              message.direction === "outgoing" &&
+              (
+                message.source === "campaign_outreach" ||
+                Boolean(message.campaignId) ||
+                Boolean(message.leadId)
+              ),
+          )
+          .map((message) => ({
+            key:
+              message.leadId
+                ? `lead:${message.leadId}`
+                : message.campaignId
+                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
+                  : `chat:${chat.chatId}:message:${message.id}`,
+            atMs: message.atMs,
+          })),
+      );
+
+  const canonicalSendByKey = new Map<string, number>();
+
+  campaignOutreachSendEvents.forEach((event) => {
+    const existing = canonicalSendByKey.get(event.key);
+    if (!existing || event.atMs < existing) {
+      canonicalSendByKey.set(event.key, event.atMs);
+    }
+  });
+
+  // Compatibility fallback for older sends that only exist on the Lead.
+  dashboardLeads.forEach((lead) => {
+    if (!lead.outreachSentAtMs) return;
+
+    const key = `lead:${lead.id}`;
+    if (!canonicalSendByKey.has(key)) {
+      canonicalSendByKey.set(key, lead.outreachSentAtMs);
+    }
+  });
+
+  const canonicalCampaignSendTimes =
+    Array.from(canonicalSendByKey.values());
+
   const earliestDashboardEventMs =
     [
       ...dashboardLeads.flatMap(
@@ -5202,6 +5272,7 @@ export default function BanticoVisitorsFull() {
           lead.lastReplyAtMs,
         ],
       ),
+      ...canonicalCampaignSendTimes,
       ...dashboardReplies.map(
         (reply) =>
           reply.atMs,
@@ -5239,15 +5310,6 @@ export default function BanticoVisitorsFull() {
       (lead) =>
         inDashboardPeriod(
           lead.foundAtMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodSentLeads =
-    dashboardLeads.filter(
-      (lead) =>
-        inDashboardPeriod(
-          lead.outreachSentAtMs,
           dashboardPeriodRange,
         ),
     );
@@ -5304,7 +5366,12 @@ export default function BanticoVisitorsFull() {
     "USD";
 
   const periodDmCount =
-    periodSentLeads.length;
+    canonicalCampaignSendTimes.filter((sentAtMs) =>
+      inDashboardPeriod(
+        sentAtMs,
+        dashboardPeriodRange,
+      ),
+    ).length;
 
   /*
    * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical

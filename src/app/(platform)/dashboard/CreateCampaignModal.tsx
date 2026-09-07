@@ -20,6 +20,11 @@ import {
   setDoc,
   writeBatch,
 } from "firebase/firestore";
+import { getApp } from "firebase/app";
+import {
+  getFunctions,
+  httpsCallable,
+} from "firebase/functions";
 
 import { db } from "@/lib/firebaseClient";
 
@@ -1798,31 +1803,6 @@ export default function CreateCampaignModal({
         campaignId
       );
 
-      /*
-       * Creating a campaign with a Flow means "start using this Flow".
-       * The automation backend only executes active Flows, so activate the
-       * selected Flow here before the campaign becomes runnable.
-       */
-      if (selectedCampaignFlow) {
-        await setDoc(
-          doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId,
-            "AutomationFlows",
-            selectedCampaignFlow.id
-          ),
-          {
-            status: "active",
-            active: true,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-
       await setDoc(
         campaignRef,
         {
@@ -1914,16 +1894,14 @@ export default function CreateCampaignModal({
           positiveReplies: 0,
           meetings: 0,
 
-          /*
-           * A newly created campaign starts immediately. The existing Reddit
-           * outreach scheduler will pick it up, send the first DM, and the
-           * automation runtime will create a FlowExecution after that send.
-           */
+          // Campaign starts immediately. The first prospect is contacted
+          // right after all campaign Lead documents have been written.
           status: "active",
           active: true,
           automationEnabled: true,
           outreachEnabled: true,
           dailyOutreachLimit: 48,
+          startedAt: serverTimestamp(),
 
           createdByUid: user.uid,
           createdByRole: role,
@@ -1972,7 +1950,22 @@ export default function CreateCampaignModal({
             {
               ...lead,
               campaignId,
+
+              /*
+               * New campaign = new campaign-specific outreach state.
+               * Clear fields that may have been copied from an older campaign.
+               */
               outreachStatus: "not_started",
+              outreachSentAt: null,
+              everContactedAt: null,
+              everContactedCampaignId: "",
+              zernioConversationId: "",
+              zernioMessageId: "",
+              outreachMessage: "",
+              outreachLeaseId: "",
+              outreachLeaseExpiresAtMs: 0,
+              outreachStartedAt: null,
+
               sourceLeadId: lead.id,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -1983,6 +1976,52 @@ export default function CreateCampaignModal({
 
         await batch.commit();
       }
+
+      /*
+       * Start outreach NOW for the first selected prospect.
+       *
+       * This uses the same backend path as the 30-minute scheduler, so the
+       * duplicate protection, 48/day account ceiling, Flow-vs-Message logic,
+       * FlowExecution creation, and one-new-prospect-per-run pacing all stay
+       * in one place.
+       *
+       * After this immediate first send, the scheduled function continues
+       * with prospect #2, #3, ... on its normal ~30 minute cadence.
+       */
+      const functions = getFunctions(
+        getApp(),
+        "europe-west1"
+      );
+
+      const runCampaignOutreachNow =
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+            campaignId: string;
+          },
+          {
+            sent?: boolean;
+            sentCount?: number;
+            reason?: string;
+            campaignId?: string;
+          }
+        >(
+          functions,
+          "runRedditCampaignOutreachNow"
+        );
+
+      const immediateResult =
+        await runCampaignOutreachNow({
+          organisationId,
+          workspaceId,
+          campaignId,
+        });
+
+      console.info(
+        "[Bantico Campaigns] Immediate first outreach result:",
+        immediateResult.data
+      );
 
       resetWizard();
       onCreated();

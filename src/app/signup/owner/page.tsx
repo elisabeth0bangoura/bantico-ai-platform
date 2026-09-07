@@ -307,6 +307,32 @@ function clearStaleSignupStateForUser(
       ? draft.uid.trim()
       : "";
 
+  const hasStoredOrganisationId =
+    Boolean(
+      window.sessionStorage.getItem(
+        ORGANISATION_ID_KEY,
+      ) ||
+      (
+        typeof draft.organisationId ===
+        "string"
+          ? draft.organisationId.trim()
+          : ""
+      ),
+    );
+
+  const hasStoredWorkspaceId =
+    Boolean(
+      window.sessionStorage.getItem(
+        WORKSPACE_ID_KEY,
+      ) ||
+      (
+        typeof draft.workspaceId ===
+        "string"
+          ? draft.workspaceId.trim()
+          : ""
+      ),
+    );
+
   const belongsToDifferentUser =
     Boolean(
       storedUid &&
@@ -317,7 +343,20 @@ function clearStaleSignupStateForUser(
         draftUid !== uid,
     );
 
-  if (!belongsToDifferentUser) {
+  // A previous signup attempt can leave organisation/workspace IDs behind
+  // without leaving the UID that created them. Reusing those IDs makes the
+  // following batch an UPDATE against documents this user may not own, which
+  // Firestore correctly rejects with permission-denied.
+  const hasUnboundWorkspaceState =
+    (hasStoredOrganisationId ||
+      hasStoredWorkspaceId) &&
+    !storedUid &&
+    !draftUid;
+
+  if (
+    !belongsToDifferentUser &&
+    !hasUnboundWorkspaceState
+  ) {
     return false;
   }
 

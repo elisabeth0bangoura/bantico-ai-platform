@@ -627,6 +627,37 @@ async function requestOfferingAnalysis(
     );
 
   try {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      throw new Error(
+        "Authentication is required. Please sign in again.",
+      );
+    }
+
+    const organisationId =
+      window.sessionStorage.getItem(
+        ORGANISATION_ID_KEY,
+      );
+
+    const workspaceId =
+      window.sessionStorage.getItem(
+        WORKSPACE_ID_KEY,
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      throw new Error(
+        "Your Organisation or Workspace could not be found. Please go back and complete the previous onboarding steps.",
+      );
+    }
+
+    const idToken =
+      await currentUser.getIdToken();
+
     const response =
       await fetch(
         ANALYZE_OFFERING_URL,
@@ -636,10 +667,14 @@ async function requestOfferingAnalysis(
           headers: {
             "Content-Type":
               "application/json",
+            Authorization:
+              `Bearer ${idToken}`,
           },
           body:
             JSON.stringify({
               websiteUrl,
+              organisationId,
+              workspaceId,
             }),
           signal:
             controller.signal,

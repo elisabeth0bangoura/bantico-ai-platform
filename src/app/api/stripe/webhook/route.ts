@@ -16,15 +16,28 @@ export const runtime = "nodejs";
  * `sendWelcomeEmail` function after billing becomes active.
  */
 
-const INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT = 2000;
-const AI_CREDIT_POLICY_VERSION = 1;
+type BillingPlan =
+  | "starter"
+  | "pro"
+  | "business"
+  | "advanced"
+  | "scale";
 
+const AI_CREDIT_LIMIT_BY_PLAN: Record<BillingPlan, number> = {
+  starter: 100,
+  pro: 300,
+  business: 1000,
+  advanced: 2500,
+  scale: 5000,
+};
+
+const AI_CREDIT_POLICY_VERSION = 2;
 
 type BillingMetadata = {
   organisationId: string;
   workspaceId: string;
   userId: string;
-  plan: "individual" | "team" | "";
+  plan: BillingPlan | "";
   interval: "month" | "year" | "";
 };
 
@@ -49,20 +62,27 @@ function getId(value: unknown): string {
   return "";
 }
 
+function isBillingPlan(value: string): value is BillingPlan {
+  return (
+    value === "starter" ||
+    value === "pro" ||
+    value === "business" ||
+    value === "advanced" ||
+    value === "scale"
+  );
+}
+
 function readMetadata(
   metadata: Record<string, string> | null | undefined,
 ): BillingMetadata {
-  const planValue = clean(metadata?.plan);
-  const intervalValue = clean(metadata?.interval);
+  const planValue = clean(metadata?.plan).toLowerCase();
+  const intervalValue = clean(metadata?.interval).toLowerCase();
 
   return {
     organisationId: clean(metadata?.organisationId),
     workspaceId: clean(metadata?.workspaceId),
     userId: clean(metadata?.userId),
-    plan:
-      planValue === "individual" || planValue === "team"
-        ? planValue
-        : "",
+    plan: isBillingPlan(planValue) ? planValue : "",
     interval:
       intervalValue === "month" || intervalValue === "year"
         ? intervalValue
@@ -79,14 +99,25 @@ function getAiCreditLimit(
   plan: string,
   interval: string,
 ): number | null {
+  const normalizedPlan = clean(plan).toLowerCase();
+  const normalizedInterval = clean(interval).toLowerCase();
+
   if (
-    clean(plan).toLowerCase() === "individual" &&
-    clean(interval).toLowerCase() === "month"
+    !isBillingPlan(normalizedPlan) ||
+    (normalizedInterval !== "month" &&
+      normalizedInterval !== "year")
   ) {
-    return INDIVIDUAL_MONTHLY_AI_CREDIT_LIMIT;
+    return null;
   }
 
-  return null;
+  const monthlyLimit = AI_CREDIT_LIMIT_BY_PLAN[normalizedPlan];
+
+  // Monthly plans receive one monthly allowance.
+  // Yearly plans are billed for 12 months at once, so they receive
+  // 12 monthly allowances for the annual Stripe billing period.
+  return normalizedInterval === "year"
+    ? monthlyLimit * 12
+    : monthlyLimit;
 }
 
 function getSubscriptionCreditPeriod(

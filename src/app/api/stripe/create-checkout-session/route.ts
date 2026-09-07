@@ -6,13 +6,61 @@ import {
   adminDb,
 } from "@/lib/firebaseAdmin";
 
-import {
-  getPriceConfig,
-  type BanticoInterval,
-  type BanticoPlan,
-} from "@/lib/billing";
-
 import { stripe } from "@/lib/stripeServer";
+
+type BanticoPlan =
+  | "starter"
+  | "pro"
+  | "business"
+  | "advanced"
+  | "scale";
+
+type BanticoInterval = "month" | "year";
+
+function getPriceConfig(
+  plan: BanticoPlan,
+  interval: BanticoInterval,
+) {
+  const prices: Record<
+    BanticoPlan,
+    Record<BanticoInterval, string | undefined>
+  > = {
+    starter: {
+      month: process.env.STRIPE_PRICE_STARTER_MONTHLY,
+      year: process.env.STRIPE_PRICE_STARTER_YEARLY,
+    },
+    pro: {
+      month: process.env.STRIPE_PRICE_PRO_MONTHLY,
+      year: process.env.STRIPE_PRICE_PRO_YEARLY,
+    },
+    business: {
+      month: process.env.STRIPE_PRICE_BUSINESS_MONTHLY,
+      year: process.env.STRIPE_PRICE_BUSINESS_YEARLY,
+    },
+    advanced: {
+      month: process.env.STRIPE_PRICE_ADVANCED_MONTHLY,
+      year: process.env.STRIPE_PRICE_ADVANCED_YEARLY,
+    },
+    scale: {
+      month: process.env.STRIPE_PRICE_SCALE_MONTHLY,
+      year: process.env.STRIPE_PRICE_SCALE_YEARLY,
+    },
+  };
+
+  const priceId = String(
+    prices[plan][interval] ?? "",
+  ).trim();
+
+  if (!priceId) {
+    throw new Error(
+      `Missing Stripe Price environment variable for ${plan}/${interval}.`,
+    );
+  }
+
+  return {
+    priceId,
+  };
+}
 
 export const runtime = "nodejs";
 
@@ -29,7 +77,13 @@ function getBearerToken(request: Request): string | null {
 }
 
 function isPlan(value: unknown): value is BanticoPlan {
-  return value === "individual" || value === "team";
+  return (
+    value === "starter" ||
+    value === "pro" ||
+    value === "business" ||
+    value === "advanced" ||
+    value === "scale"
+  );
 }
 
 function isInterval(value: unknown): value is BanticoInterval {
@@ -44,7 +98,7 @@ function isInterval(value: unknown): value is BanticoInterval {
  *
  * Localhost remains available for local testing.
  */
-function getAppUrl(): string {
+function getAppUrl(request: Request): string {
   const configured = String(
     process.env.NEXT_PUBLIC_APP_URL ?? "",
   )
@@ -53,24 +107,22 @@ function getAppUrl(): string {
 
   if (
     configured === "http://localhost:3000" ||
-    configured === "http://localhost:3001"
+    configured === "http://localhost:3001" ||
+    configured === PRODUCTION_APP_URL
   ) {
     return configured;
   }
 
-  if (configured === PRODUCTION_APP_URL) {
-    return configured;
+  const requestOrigin = new URL(request.url).origin;
+
+  if (
+    requestOrigin === "http://localhost:3000" ||
+    requestOrigin === "http://localhost:3001" ||
+    requestOrigin === PRODUCTION_APP_URL
+  ) {
+    return requestOrigin;
   }
 
-  /**
-   * Protect Stripe Checkout from accidentally receiving:
-   *
-   * https://bantico.com
-   * https://www.bantico.com
-   * https://www.app.bantico.com
-   *
-   * or another incorrect production hostname.
-   */
   return PRODUCTION_APP_URL;
 }
 
@@ -305,13 +357,12 @@ export async function POST(request: Request) {
     // ─────────────────────────────────────────
     // 6. Create Stripe Checkout
     //
-    // IMPORTANT:
-    // This route does NOT grant AI credits.
-    // The Stripe webhook grants/resets the 2,000 credits
-    // only after Stripe confirms the subscription/payment.
+    // Checkout only creates the Stripe subscription session.
+    // Subscription state and sourcing-credit entitlements are handled
+    // after Stripe confirms payment.
     // ─────────────────────────────────────────
 
-    const appUrl = getAppUrl();
+    const appUrl = getAppUrl(request);
 
     const metadata = {
       organisationId,

@@ -1240,7 +1240,7 @@ export default function ConnectRedditPage() {
     );
 
     router.push(
-      "/discover",
+      "/dashboard",
     );
   }
 

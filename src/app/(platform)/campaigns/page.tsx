@@ -1,5 +1,7 @@
 "use client";
 
+
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
@@ -4523,11 +4525,16 @@ export default function CampaignsPage() {
    * /Organisation/{OrganisationId}
    * /WorkSpace/{WorkSpaceId}
    * /Campaigns/{CampaignId}
-   * /Outreach/{OutreachId}
+   * /Leads/{LeadId}
    *
-   * Read EVERY document in the campaign's Outreach collection.
-   * If every Outreach document has status === "sent", the campaign
-   * is completed.
+   * IMPORTANT:
+   * Outreach contains only messages that have already been sent. After the
+   * first successful DM it therefore contains exactly one "sent" document,
+   * which must NOT make a multi-lead campaign complete.
+   *
+   * A campaign is complete only when EVERY campaign-local Lead has reached a
+   * terminal outreachStatus. Pending, sending, rate-limited, blocked, or
+   * unknown-send Leads keep the campaign active/paused for later processing.
    */
   useEffect(() => {
     if (!currentUserId || !workspaceContext || campaigns.length === 0) {
@@ -4535,34 +4542,42 @@ export default function CampaignsPage() {
       return;
     }
 
+    const terminalStatuses = new Set([
+      "sent",
+      "replied",
+      "interested",
+      "failed",
+      "skipped",
+    ]);
+
     const unsubscribers = campaigns.map((campaign) => {
-      const outreachReference = collection(
+      const campaignLeadsReference = collection(
         getWorkspaceRef(workspaceContext),
         "Campaigns",
         campaign.id,
-        "Outreach",
+        "Leads",
       );
 
       return onSnapshot(
-        outreachReference,
+        campaignLeadsReference,
         (snapshot) => {
           const statuses = snapshot.docs.map((document) => {
             const data = document.data() as DocumentData;
 
             return readString(
-              data.status,
-            ).toLowerCase();
+              data.outreachStatus,
+            ).toLowerCase() || "not_started";
           });
 
           const total = statuses.length;
-          const sent = statuses.filter(
-            (status) => status === "sent",
+          const finished = statuses.filter(
+            (status) => terminalStatuses.has(status),
           ).length;
 
           const complete =
             total > 0 &&
             statuses.every(
-              (status) => status === "sent",
+              (status) => terminalStatuses.has(status),
             );
 
           setCampaignCompletionByCampaign((current) => ({
@@ -4570,24 +4585,25 @@ export default function CampaignsPage() {
             [campaign.id]: {
               loaded: true,
               total,
-              sent,
+              sent: finished,
               complete,
             },
           }));
 
           console.debug(
-            "[Bantico Campaigns] Outreach completion check",
+            "[Bantico Campaigns] Lead completion check",
             {
               campaignId: campaign.id,
-              outreachDocuments: total,
-              sentOutreachDocuments: sent,
+              campaignLeadDocuments: total,
+              finishedCampaignLeads: finished,
+              statuses,
               complete,
             },
           );
         },
         (error) => {
           console.error(
-            `Could not load campaign Outreach for ${campaign.id}:`,
+            `Could not load campaign Leads for ${campaign.id}:`,
             error,
           );
         },
@@ -4891,7 +4907,7 @@ export default function CampaignsPage() {
                 automationEnabled: false,
                 outreachEnabled: false,
                 completionReason:
-                  "all_outreach_documents_sent",
+                  "all_campaign_leads_finished",
                 completedAt:
                   serverTimestamp(),
                 updatedAt:

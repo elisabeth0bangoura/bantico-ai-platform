@@ -1,5 +1,6 @@
 "use client";
 
+
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { onAuthStateChanged, type User } from "firebase/auth";
@@ -71,6 +72,22 @@ type DashboardCampaign = {
   interested: number;
   meetings: number;
   updatedAtMs: number;
+};
+
+type CampaignAudienceProfile = {
+  id: string;
+  username: string;
+  avatarUrl: string | null;
+  outreachStatus: string;
+  outreachSentAtMs: number;
+};
+
+type DashboardCampaignOutreach = {
+  id: string;
+  campaignId: string;
+  leadId: string;
+  status: string;
+  sentAtMs: number;
 };
 
 type DashboardStats = {
@@ -2865,11 +2882,13 @@ function CampaignAudienceStack({
 function ActiveCampaignsCard({
   campaigns,
   leads,
+  audienceByCampaign,
   loading,
   error,
 }: {
   campaigns: DashboardCampaign[];
   leads: DashboardLead[];
+  audienceByCampaign: Record<string, CampaignAudienceProfile[]>;
   loading: boolean;
   error: string;
 }) {
@@ -2924,18 +2943,33 @@ function ActiveCampaignsCard({
             .slice(0, 3)
             .map((campaign) => {
               const campaignLeads =
-                leads
-                  .filter(
-                    (lead) =>
-                      lead.campaignId ===
-                      campaign.id,
-                  )
-                  .map((lead) => ({
-                    username:
-                      lead.redditUsername,
-                    avatarUrl:
-                      lead.avatarUrl,
-                  }));
+                (
+                  audienceByCampaign[
+                    campaign.id
+                  ] ||
+                  leads
+                    .filter(
+                      (lead) =>
+                        lead.campaignId ===
+                        campaign.id,
+                    )
+                    .map((lead) => ({
+                      id: lead.id,
+                      username:
+                        lead.redditUsername,
+                      avatarUrl:
+                        lead.avatarUrl,
+                      outreachStatus:
+                        lead.outreachStatus,
+                      outreachSentAtMs:
+                        lead.outreachSentAtMs,
+                    }))
+                ).map((lead) => ({
+                  username:
+                    lead.username,
+                  avatarUrl:
+                    lead.avatarUrl,
+                }));
 
               const progress =
                 campaign.leadsFound > 0
@@ -3988,6 +4022,20 @@ export default function BanticoVisitorsFull() {
     useState("");
 
   const [
+    dashboardCampaignAudienceByCampaign,
+    setDashboardCampaignAudienceByCampaign,
+  ] = useState<
+    Record<string, CampaignAudienceProfile[]>
+  >({});
+
+  const [
+    dashboardCampaignOutreachByCampaign,
+    setDashboardCampaignOutreachByCampaign,
+  ] = useState<
+    Record<string, DashboardCampaignOutreach[]>
+  >({});
+
+  const [
     dashboardPayments,
     setDashboardPayments,
   ] = useState<
@@ -4403,6 +4451,242 @@ export default function BanticoVisitorsFull() {
     workspaceReady,
     organisationId,
     workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignAudienceByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Leads",
+            ),
+            (snapshot) => {
+              const audience =
+                snapshot.docs
+                  .map((leadDoc) => {
+                    const data =
+                      leadDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const username =
+                      normalizeDashboardRedditUsername(
+                        data.redditUsername ||
+                          data.username ||
+                          data.displayName,
+                      );
+
+                    if (!username) {
+                      return null;
+                    }
+
+                    return {
+                      id: leadDoc.id,
+                      username,
+                      avatarUrl:
+                        cleanDashboardString(
+                          data.avatarUrl ||
+                            data.participantPicture ||
+                            data.profilePicture ||
+                            data.iconImg ||
+                            data.snoovatarImg,
+                        ) || null,
+                      outreachStatus:
+                        cleanDashboardString(
+                          data.outreachStatus,
+                        ).toLowerCase() ||
+                        "not_started",
+                      outreachSentAtMs:
+                        dashboardToMillis(
+                          data.outreachSentAt ||
+                            data.sentAt ||
+                            data.lastOutreachAt,
+                        ),
+                    };
+                  })
+                  .filter(
+                    (
+                      person,
+                    ): person is CampaignAudienceProfile =>
+                      person !== null,
+                  );
+
+              setDashboardCampaignAudienceByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    audience,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignOutreachByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const liveCampaignIds =
+      new Set(
+        dashboardCampaigns.map(
+          (campaign) =>
+            campaign.id,
+        ),
+      );
+
+    setDashboardCampaignOutreachByCampaign(
+      (current) =>
+        Object.fromEntries(
+          Object.entries(
+            current,
+          ).filter(
+            ([campaignId]) =>
+              liveCampaignIds.has(
+                campaignId,
+              ),
+          ),
+        ),
+    );
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Outreach",
+            ),
+            (snapshot) => {
+              const outreach =
+                snapshot.docs
+                  .map((outreachDoc) => {
+                    const data =
+                      outreachDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const status =
+                      cleanDashboardString(
+                        data.status,
+                      ).toLowerCase();
+
+                    const sentAtMs =
+                      dashboardToMillis(
+                        data.sentAt ||
+                          data.outreachSentAt ||
+                          data.createdAt ||
+                          data.updatedAt,
+                      );
+
+                    return {
+                      id: outreachDoc.id,
+                      campaignId:
+                        cleanDashboardString(
+                          data.campaignId,
+                        ) ||
+                        campaign.id,
+                      leadId:
+                        cleanDashboardString(
+                          data.leadId,
+                        ) ||
+                        outreachDoc.id,
+                      status,
+                      sentAtMs,
+                    };
+                  })
+                  .filter(
+                    (item) =>
+                      item.status ===
+                        "sent" &&
+                      item.sentAtMs > 0,
+                  );
+
+              setDashboardCampaignOutreachByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    outreach,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
   ]);
 
   useEffect(() => {
@@ -5213,10 +5497,46 @@ export default function BanticoVisitorsFull() {
     },
   );
 
-  // Canonical first-outreach send events from redditChats/messages.
-  // The campaign sender writes source/campaignId/leadId on the outgoing
-  // message immediately, so this updates live even if a Lead snapshot or
-  // campaign aggregate is temporarily stale.
+  /*
+   * Canonical first-outreach source:
+   * Campaigns/{campaignId}/Outreach/{leadId}
+   *
+   * markOutreachSuccess writes one successful send record here immediately,
+   * so the Dashboard does not have to wait for redditChats to sync before the
+   * "Outreach sent" / "DMs sent" number updates.
+   */
+  const canonicalSendByKey = new Map<string, number>();
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        outreach.status !== "sent" ||
+        !outreach.sentAtMs
+      ) {
+        return;
+      }
+
+      const key =
+        outreach.leadId
+          ? `lead:${outreach.leadId}`
+          : `outreach:${outreach.campaignId}:${outreach.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          outreach.sentAtMs,
+        );
+      }
+    });
+
+  /*
+   * Compatibility fallback #1: canonical redditChats/messages.
+   * New campaign sends contain the same leadId, so this deduplicates against
+   * the Outreach document instead of counting the same DM twice.
+   */
   const campaignOutreachSendEvents =
     Object.values(dashboardChatActivity)
       .flatMap((chat) =>
@@ -5241,16 +5561,47 @@ export default function BanticoVisitorsFull() {
           })),
       );
 
-  const canonicalSendByKey = new Map<string, number>();
-
   campaignOutreachSendEvents.forEach((event) => {
-    const existing = canonicalSendByKey.get(event.key);
-    if (!existing || event.atMs < existing) {
-      canonicalSendByKey.set(event.key, event.atMs);
+    if (!canonicalSendByKey.has(event.key)) {
+      canonicalSendByKey.set(
+        event.key,
+        event.atMs,
+      );
     }
   });
 
-  // Compatibility fallback for older sends that only exist on the Lead.
+  /*
+   * Compatibility fallback #2: Campaign-local Leads.
+   * Keep this for older campaigns that predate Outreach audit documents.
+   */
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (
+        !lead.outreachSentAtMs &&
+        lead.outreachStatus !== "sent"
+      ) {
+        return;
+      }
+
+      if (!lead.outreachSentAtMs) {
+        return;
+      }
+
+      const key =
+        `lead:${lead.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          lead.outreachSentAtMs,
+        );
+      }
+    });
+
+  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
   dashboardLeads.forEach((lead) => {
     if (!lead.outreachSentAtMs) return;
 
@@ -5568,6 +5919,9 @@ export default function BanticoVisitorsFull() {
                 <ActiveCampaignsCard
                   campaigns={dashboardCampaigns}
                   leads={dashboardLeads}
+                  audienceByCampaign={
+                    dashboardCampaignAudienceByCampaign
+                  }
                   loading={dashboardCampaignsLoading}
                   error={dashboardCampaignsError}
                 />

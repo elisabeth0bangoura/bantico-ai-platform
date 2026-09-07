@@ -60,12 +60,13 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 /*
  * Pacing guardrails.
  *
- * Send at most ONE new Reddit DM per scheduled invocation.
- * The scheduler runs every 30 minutes, so successful outreach is naturally
- * spaced by roughly 30 minutes without keeping a Cloud Function asleep.
+ * Send at most ONE successful new Reddit DM per invocation.
  *
- * The 48/day value above remains only a hard account ceiling.
- * It is not a sending target.
+ * - Campaign creation calls runRedditCampaignOutreachNow immediately, so
+ *   prospect #1 is contacted right away.
+ * - The scheduler runs every 30 minutes, so prospect #2, #3, ... are contacted
+ *   one per scheduled run.
+ * - The 48/day value above remains the hard account-level ceiling.
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
 
@@ -2627,21 +2628,117 @@ function getSelectedCampaignLeadIds(campaignData) {
   );
 }
 
-function isSelectedCampaignLeadEligibleForFirstOutreach(data) {
-  /*
-   * For explicit selectedLeadIds campaigns, the campaign Lead's
-   * outreachStatus is the state for THIS campaign.
-   *
-   * Historical outreachSentAt / everContactedAt / Zernio IDs may have been
-   * copied from an older campaign and must not make a newly selected campaign
-   * audience look already completed.
-   */
+function getCampaignLeadOutreachState(
+  data,
+  nowMs = Date.now()
+) {
   const outreachStatus =
-    readString(data?.outreachStatus).toLowerCase();
+    readString(
+      data?.outreachStatus
+    ).toLowerCase();
 
-  return (
+  if (
     !outreachStatus ||
     outreachStatus === "not_started"
+  ) {
+    return "pending";
+  }
+
+  /*
+   * If a previous function invocation died after claiming a Lead, allow that
+   * campaign Lead back into the queue once its lease expires.
+   */
+  if (outreachStatus === "sending") {
+    const leaseExpiresAtMs =
+      Math.max(
+        0,
+        Number(
+          data?.outreachLeaseExpiresAtMs
+        ) || 0
+      );
+
+    return (
+      leaseExpiresAtMs > 0 &&
+      leaseExpiresAtMs <= nowMs
+    )
+      ? "pending"
+      : "in_progress";
+  }
+
+  if (
+    [
+      "sent",
+      "replied",
+      "interested",
+      "failed",
+      "skipped",
+    ].includes(outreachStatus)
+  ) {
+    return "terminal";
+  }
+
+  /*
+   * send_unknown / rate_limited / send_blocked and any future unknown state
+   * are deliberately non-terminal. Those states must not make the campaign
+   * look completed.
+   */
+  return "blocked";
+}
+
+function isCampaignLeadEligibleForOutreach(
+  data
+) {
+  return (
+    getCampaignLeadOutreachState(
+      data
+    ) === "pending"
+  );
+}
+
+async function loadCampaignLeadProgress(
+  campaignRef
+) {
+  const snapshot =
+    await campaignRef
+      .collection("Leads")
+      .get();
+
+  const progress = {
+    total: snapshot.size,
+    pending: 0,
+    inProgress: 0,
+    terminal: 0,
+    blocked: 0,
+  };
+
+  for (const document of snapshot.docs) {
+    const state =
+      getCampaignLeadOutreachState(
+        document.data() || {}
+      );
+
+    if (state === "pending") {
+      progress.pending += 1;
+    } else if (state === "in_progress") {
+      progress.inProgress += 1;
+    } else if (state === "terminal") {
+      progress.terminal += 1;
+    } else {
+      progress.blocked += 1;
+    }
+  }
+
+  return progress;
+}
+
+function isCampaignOutreachComplete(
+  progress
+) {
+  return (
+    progress.total > 0 &&
+    progress.pending === 0 &&
+    progress.inProgress === 0 &&
+    progress.blocked === 0
   );
 }
 
@@ -2650,162 +2747,87 @@ async function loadCampaignLeadCandidates(
   campaignRef
 ) {
   /*
-   * Campaign creation stores the exact audience in selectedLeadIds.
-   * Use that list as the source of truth so the campaign does not
-   * accidentally conclude that it is finished after one send.
+   * SOURCE OF TRUTH:
+   *
+   * /Organisation/{organisationId}
+   *   /WorkSpace/{workspaceId}
+   *     /Campaigns/{campaignId}
+   *       /Leads/{leadId}
+   *
+   * Every campaign-local Lead is inspected. We intentionally do NOT slice
+   * selectedLeadIds and do NOT limit this collection to the first 50 docs.
+   * A campaign therefore cannot be marked complete while later list members
+   * still have outreachStatus="not_started".
    */
-  const campaignSnapshot = await campaignRef.get();
-  const campaignData = campaignSnapshot.exists
-    ? campaignSnapshot.data() || {}
-    : {};
+  const campaignLeadsSnapshot =
+    await campaignRef
+      .collection("Leads")
+      .get();
 
-  const selectedLeadIds = getSelectedCampaignLeadIds(
-    campaignData
-  ).slice(0, OUTREACH_CANDIDATE_SCAN_LIMIT);
-
-  if (selectedLeadIds.length > 0) {
-    const candidates = [];
-
-    for (const leadId of selectedLeadIds) {
-      const [
-        mainLeadSnapshot,
-        campaignLeadSnapshot,
-      ] = await Promise.all([
-        workspaceRef
-          .collection("Leads")
-          .doc(leadId)
-          .get(),
-        campaignRef
-          .collection("Leads")
-          .doc(leadId)
-          .get(),
-      ]);
-
-      if (!mainLeadSnapshot.exists) {
-        continue;
-      }
-
-      const mainLeadData =
-        mainLeadSnapshot.data() || {};
-
-      const campaignLeadData =
-        campaignLeadSnapshot.exists
-          ? campaignLeadSnapshot.data() || {}
-          : {};
-
-      /*
-       * selectedLeadIds is an explicit campaign audience.
-       *
-       * For a selected campaign Lead, the CAMPAIGN copy is the source of
-       * truth for whether this campaign has already contacted that person.
-       * Do not let an older campaign's everContactedAt/outreachSentAt on the
-       * workspace Lead make the remaining selected campaign audience vanish.
-       *
-       * This is what allows a 5-person campaign to actually progress
-       * 1 -> 2 -> 3 -> 4 -> 5 instead of sending to the first currently
-       * eligible workspace Lead and then incorrectly completing.
-       */
-      if (
-        campaignLeadSnapshot.exists &&
-        !isSelectedCampaignLeadEligibleForFirstOutreach(
-          campaignLeadData
+  if (!campaignLeadsSnapshot.empty) {
+    return campaignLeadsSnapshot.docs
+      .filter((document) =>
+        isCampaignLeadEligibleForOutreach(
+          document.data() || {}
         )
-      ) {
-        continue;
-      }
-
-      candidates.push({
-        ref: campaignRef
-          .collection("Leads")
-          .doc(leadId),
-        score: Math.max(
-          Number(mainLeadData.matchScore) || 0,
-          Number(campaignLeadData.matchScore) || 0
-        ),
-      });
-    }
-
-    return candidates
+      )
+      .map((document) => ({
+        ref: document.ref,
+        score:
+          Number(
+            (document.data() || {})
+              .matchScore
+          ) || 0,
+      }))
       .sort(
         (first, second) =>
           second.score - first.score
       )
-      .map((candidate) => candidate.ref);
+      .map(
+        (candidate) =>
+          candidate.ref
+      );
   }
 
   /*
-   * Legacy fallback for older campaigns that do not have selectedLeadIds.
+   * Legacy fallback only for old campaigns that pre-date Campaigns/{id}/Leads.
+   * New campaigns never use this path.
    */
-  const [workspaceSnapshot, campaignSnapshotLeads] =
-    await Promise.all([
-      workspaceRef
-        .collection("Leads")
-        .where(
-          "campaignId",
-          "==",
-          campaignRef.id
-        )
-        .limit(
-          OUTREACH_CANDIDATE_SCAN_LIMIT
-        )
-        .get(),
-      campaignRef
-        .collection("Leads")
-        .limit(
-          OUTREACH_CANDIDATE_SCAN_LIMIT
-        )
-        .get(),
-    ]);
-
-  const candidateIds = new Set();
-
-  for (const leadDocument of workspaceSnapshot.docs) {
-    if (
-      isLeadEligibleForFirstOutreach(
-        leadDocument.data() || {}
+  const workspaceSnapshot =
+    await workspaceRef
+      .collection("Leads")
+      .where(
+        "campaignId",
+        "==",
+        campaignRef.id
       )
-    ) {
-      candidateIds.add(leadDocument.id);
-    }
-  }
+      .get();
 
-  for (const leadDocument of campaignSnapshotLeads.docs) {
-    if (
+  return workspaceSnapshot.docs
+    .filter((document) =>
       isLeadEligibleForFirstOutreach(
-        leadDocument.data() || {}
+        document.data() || {}
       )
-    ) {
-      candidateIds.add(leadDocument.id);
-    }
-  }
-
-  const candidates =
-    Array.from(candidateIds).map((leadId) => {
-      const workspaceLead =
-        workspaceSnapshot.docs.find(
-          (leadDocument) => leadDocument.id === leadId
-        );
-      const campaignLead =
-        campaignSnapshotLeads.docs.find(
-          (leadDocument) => leadDocument.id === leadId
-        );
-
-      const score = Math.max(
-        Number((workspaceLead?.data() || {}).matchScore) || 0,
-        Number((campaignLead?.data() || {}).matchScore) || 0
-      );
-
-      return {
-        ref: campaignRef
+    )
+    .map((document) => ({
+      ref:
+        campaignRef
           .collection("Leads")
-          .doc(leadId),
-        score,
-      };
-    });
-
-  return candidates
-    .sort((first, second) => second.score - first.score)
-    .map((candidate) => candidate.ref);
+          .doc(document.id),
+      score:
+        Number(
+          (document.data() || {})
+            .matchScore
+        ) || 0,
+    }))
+    .sort(
+      (first, second) =>
+        second.score - first.score
+    )
+    .map(
+      (candidate) =>
+        candidate.ref
+    );
 }
 
 async function claimCampaignLeadForOutreach({
@@ -2869,54 +2891,19 @@ async function claimCampaignLeadForOutreach({
       };
     }
 
-    if (!mainLeadSnapshot.exists) {
+    if (!campaignLeadSnapshot.exists) {
       return {
         claimed: false,
-        reason: "lead_not_found",
+        reason: "campaign_lead_not_found",
       };
     }
 
-    const mainLeadData =
-      mainLeadSnapshot.data() || {};
-
     const campaignLeadData =
-      campaignLeadSnapshot.exists
-        ? campaignLeadSnapshot.data() || {}
-        : {};
-
-    const selectedLeadIds =
-      getSelectedCampaignLeadIds(
-        campaignSnapshot.data() || {}
-      );
-
-    const belongsToSelectedAudience =
-      selectedLeadIds.includes(
-        campaignLeadRef.id
-      );
-
-    /*
-     * Explicit selected campaign audiences are tracked per campaign.
-     * The campaign Lead decides whether THIS campaign already processed the
-     * prospect. Global workspace history still protects legacy/non-selected
-     * outreach paths.
-     */
-    const alreadyProcessedForThisCampaign =
-      campaignLeadSnapshot.exists
-        ? !isSelectedCampaignLeadEligibleForFirstOutreach(
-            campaignLeadData
-          )
-        : false;
-
-    const globallyAlreadyProcessed =
-      !isLeadEligibleForFirstOutreach(
-        mainLeadData
-      );
+      campaignLeadSnapshot.data() || {};
 
     if (
-      alreadyProcessedForThisCampaign ||
-      (
-        !belongsToSelectedAudience &&
-        globallyAlreadyProcessed
+      !isCampaignLeadEligibleForOutreach(
+        campaignLeadData
       )
     ) {
       return {
@@ -2925,27 +2912,49 @@ async function claimCampaignLeadForOutreach({
       };
     }
 
-    if (
-      readString(mainLeadData.campaignId) !==
-        campaignRef.id &&
-      !belongsToSelectedAudience
-    ) {
-      return {
-        claimed: false,
-        reason: "lead_campaign_changed",
-      };
-    }
+    /*
+     * The campaign-local Lead is the queue item. The workspace Lead is only
+     * the canonical mirror. If it is missing, recreate the mirror from the
+     * campaign Lead instead of silently dropping this list member.
+     */
+    const mainLeadData =
+      mainLeadSnapshot.exists
+        ? mainLeadSnapshot.data() || {}
+        : {
+            ...campaignLeadData,
+            campaignId:
+              campaignRef.id,
+          };
 
-    if (
-      belongsToSelectedAudience &&
-      readString(mainLeadData.campaignId) !==
-        campaignRef.id
+    if (!mainLeadSnapshot.exists) {
+      transaction.set(
+        mainLeadRef,
+        {
+          ...campaignLeadData,
+          campaignId:
+            campaignRef.id,
+          outreachStatus:
+            "not_started",
+          sourceLeadId:
+            campaignLeadRef.id,
+          createdAt:
+            campaignLeadData.createdAt ||
+            FieldValue.serverTimestamp(),
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else if (
+      readString(
+        mainLeadData.campaignId
+      ) !== campaignRef.id
     ) {
       transaction.set(
         mainLeadRef,
         {
-          campaignId: campaignRef.id,
-          outreachStatus: "not_started",
+          campaignId:
+            campaignRef.id,
           updatedAt:
             FieldValue.serverTimestamp(),
         },
@@ -3814,15 +3823,10 @@ async function processWorkspaceRedditCampaignOutreach({
     };
   }
 
-  /*
-   * Keep processing eligible campaign Leads sequentially during this run.
-   * Each candidate is still individually claimed through the existing
-   * Firestore transaction, so duplicate outreach protection and the global
-   * account-level daily ceiling remain enforced.
-   */
   const results = [];
   let sentCount = 0;
   let failedCount = 0;
+  let completedCount = 0;
 
   for (const campaignDocument of campaigns) {
     const campaignRef =
@@ -3853,11 +3857,17 @@ async function processWorkspaceRedditCampaignOutreach({
         reason:
           automationSelection.reason ||
           "invalid_campaign_automation_selection",
-        campaignId: campaignRef.id,
+        campaignId:
+          campaignRef.id,
       });
 
       continue;
     }
+
+    let progress =
+      await loadCampaignLeadProgress(
+        campaignRef
+      );
 
     const candidates =
       await loadCampaignLeadCandidates(
@@ -3866,37 +3876,92 @@ async function processWorkspaceRedditCampaignOutreach({
       );
 
     logger.info(
-      "Loaded Reddit campaign outreach candidates",
+      "Loaded Reddit campaign outreach queue",
       {
-        workspacePath: workspaceRef.path,
-        campaignId: campaignRef.id,
-        selectionMode:
-          getCampaignSelectionMode(campaignData),
-        automationFlowId:
-          readString(campaignData?.automationFlowId),
-        candidateCount: candidates.length,
-        selectedLeadCount:
-          getSelectedCampaignLeadIds(
-            campaignData
-          ).length,
+        workspacePath:
+          workspaceRef.path,
+        campaignId:
+          campaignRef.id,
+        campaignLeadPath:
+          `${campaignRef.path}/Leads`,
+        candidateCount:
+          candidates.length,
+        totalLeadCount:
+          progress.total,
+        pendingLeadCount:
+          progress.pending,
+        inProgressLeadCount:
+          progress.inProgress,
+        terminalLeadCount:
+          progress.terminal,
+        blockedLeadCount:
+          progress.blocked,
       }
     );
 
+    /*
+     * Completion is decided from EVERY campaign-local Lead document:
+     *
+     * /Organisation/{organisationId}
+     *   /WorkSpace/{workspaceId}
+     *     /Campaigns/{campaignId}
+     *       /Leads/{leadId}
+     *
+     * Never mark the campaign completed merely because one query happened
+     * to return no next candidate.
+     */
     if (candidates.length === 0) {
-      await completeCampaignForOutreach({
-        campaignRef,
-      });
+      if (
+        isCampaignOutreachComplete(
+          progress
+        )
+      ) {
+        await completeCampaignForOutreach({
+          campaignRef,
+        });
 
-      results.push({
-        sent: false,
-        completed: true,
-        reason: "campaign_completed",
-        campaignId: campaignRef.id,
-      });
+        completedCount += 1;
+
+        results.push({
+          sent: false,
+          completed: true,
+          reason:
+            "campaign_completed",
+          campaignId:
+            campaignRef.id,
+          progress,
+        });
+      } else {
+        results.push({
+          sent: false,
+          completed: false,
+          reason:
+            progress.inProgress > 0
+              ? "campaign_leads_in_progress"
+              : progress.blocked > 0
+                ? "campaign_leads_blocked"
+                : "no_pending_campaign_leads",
+          campaignId:
+            campaignRef.id,
+          progress,
+        });
+      }
 
       continue;
     }
 
+    /*
+     * Walk candidates only until ONE successful DM is sent.
+     *
+     * Failed/skipped candidates may be inspected so a bad Lead cannot block
+     * the whole list, but once one DM succeeds this invocation stops. That is
+     * what gives us:
+     *
+     *   campaign created -> lead #1 immediately
+     *   +30 min          -> lead #2
+     *   +30 min          -> lead #3
+     *   ...
+     */
     for (const campaignLeadRef of candidates) {
       const result =
         await processCampaignOutreachCandidate({
@@ -3913,22 +3978,55 @@ async function processWorkspaceRedditCampaignOutreach({
       if (result.sent) {
         sentCount += 1;
 
-        const remainingCandidates =
-          await loadCampaignLeadCandidates(
-            workspaceRef,
+        progress =
+          await loadCampaignLeadProgress(
             campaignRef
           );
 
         /*
-         * IMPORTANT:
-         * Never complete a campaign in the same invocation that just sent
-         * one DM. The sender is deliberately paced to one DM per run.
-         * Keeping the campaign active guarantees the next scheduled run
-         * gets a chance to process the next selected lead.
-         *
-         * A later invocation may complete the campaign only when it begins
-         * and genuinely finds no remaining eligible selected leads.
+         * If that successful DM was the final unfinished Lead, complete the
+         * campaign immediately. Otherwise keep it ACTIVE for the next
+         * 30-minute scheduler invocation.
          */
+        if (
+          isCampaignOutreachComplete(
+            progress
+          )
+        ) {
+          await completeCampaignForOutreach({
+            campaignRef,
+          });
+
+          completedCount += 1;
+
+          results.push({
+            sent: false,
+            completed: true,
+            reason:
+              "campaign_completed",
+            campaignId:
+              campaignRef.id,
+            progress,
+          });
+
+          return {
+            sent: true,
+            sentCount,
+            failedCount,
+            completedCount,
+            completed: true,
+            reason:
+              "campaign_completed",
+            campaignId:
+              campaignId ||
+              campaignRef.id,
+            organisationId,
+            workspaceId,
+            accountId,
+            results,
+          };
+        }
+
         logger.info(
           "Reached Reddit outreach per-run pacing limit",
           {
@@ -3939,8 +4037,8 @@ async function processWorkspaceRedditCampaignOutreach({
             sentCount,
             maxSendsPerRun:
               REDDIT_OUTREACH_MAX_SENDS_PER_RUN,
-            remainingCandidateCount:
-              remainingCandidates.length,
+            remainingPendingCount:
+              progress.pending,
           }
         );
 
@@ -3948,8 +4046,10 @@ async function processWorkspaceRedditCampaignOutreach({
           sent: true,
           sentCount,
           failedCount,
+          completedCount,
           completed: false,
-          reason: "run_pacing_limit",
+          reason:
+            "run_pacing_limit",
           campaignId:
             campaignId ||
             campaignRef.id,
@@ -3973,10 +4073,13 @@ async function processWorkspaceRedditCampaignOutreach({
             sentCount > 0,
           sentCount,
           failedCount,
+          completedCount,
+          completed: false,
           reason:
             "daily_limit_reached",
           campaignId:
-            campaignId || undefined,
+            campaignId ||
+            campaignRef.id,
           organisationId,
           workspaceId,
           accountId,
@@ -3985,9 +4088,8 @@ async function processWorkspaceRedditCampaignOutreach({
       }
 
       /*
-       * Rate limiting / authorization / unknown-send conditions pause
-       * outreach specifically to prevent duplicate or unsafe retries.
-       * Stop processing this Reddit account for this invocation.
+       * Unknown-send, rate-limit and authorization conditions pause the
+       * campaign so we never continue after an unsafe/ambiguous send state.
        */
       if (result.paused) {
         return {
@@ -3995,6 +4097,8 @@ async function processWorkspaceRedditCampaignOutreach({
             sentCount > 0,
           sentCount,
           failedCount,
+          completedCount,
+          completed: false,
           paused: true,
           reason:
             result.status ||
@@ -4011,22 +4115,45 @@ async function processWorkspaceRedditCampaignOutreach({
       }
     }
 
-    const remainingCandidates =
-      await loadCampaignLeadCandidates(
-        workspaceRef,
+    /*
+     * No successful DM happened in this campaign during this invocation.
+     * Re-evaluate all campaign-local statuses. If every Lead is terminal,
+     * the campaign is genuinely finished; otherwise keep it active.
+     */
+    progress =
+      await loadCampaignLeadProgress(
         campaignRef
       );
 
-    if (remainingCandidates.length === 0) {
+    if (
+      isCampaignOutreachComplete(
+        progress
+      )
+    ) {
       await completeCampaignForOutreach({
         campaignRef,
       });
 
+      completedCount += 1;
+
       results.push({
         sent: false,
         completed: true,
-        reason: "campaign_completed",
-        campaignId: campaignRef.id,
+        reason:
+          "campaign_completed",
+        campaignId:
+          campaignRef.id,
+        progress,
+      });
+    } else {
+      results.push({
+        sent: false,
+        completed: false,
+        reason:
+          "campaign_has_remaining_leads",
+        campaignId:
+          campaignRef.id,
+        progress,
       });
     }
   }
@@ -4036,9 +4163,12 @@ async function processWorkspaceRedditCampaignOutreach({
       sentCount > 0,
     sentCount,
     failedCount,
+    completedCount,
+    completed:
+      completedCount > 0,
     reason:
-      sentCount > 0
-        ? "batch_complete"
+      completedCount > 0
+        ? "campaign_completed"
         : "no_sendable_lead",
     campaignId:
       campaignId || undefined,
@@ -4048,6 +4178,7 @@ async function processWorkspaceRedditCampaignOutreach({
     results,
   };
 }
+
 
 async function loadAllConnectedRedditWorkspaceContexts() {
   /*

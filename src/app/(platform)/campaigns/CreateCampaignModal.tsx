@@ -1894,8 +1894,9 @@ export default function CreateCampaignModal({
           positiveReplies: 0,
           meetings: 0,
 
-          // Campaign starts immediately. The first prospect is contacted
-          // right after all campaign Lead documents have been written.
+          // Campaign starts immediately. Lead #1 is contacted right after all
+          // campaign Lead documents have been written; the scheduler continues
+          // with one remaining Lead every 30 minutes.
           status: "active",
           active: true,
           automationEnabled: true,
@@ -1978,15 +1979,15 @@ export default function CreateCampaignModal({
       }
 
       /*
-       * Start outreach NOW for the first selected prospect.
+       * Start outreach NOW for the first pending campaign Lead.
        *
-       * This uses the same backend path as the 30-minute scheduler, so the
-       * duplicate protection, 48/day account ceiling, Flow-vs-Message logic,
-       * FlowExecution creation, and one-new-prospect-per-run pacing all stay
-       * in one place.
+       * The backend reads:
+       * /Organisation/{organisationId}/WorkSpace/{workspaceId}
+       *   /Campaigns/{campaignId}/Leads/{leadId}
        *
-       * After this immediate first send, the scheduled function continues
-       * with prospect #2, #3, ... on its normal ~30 minute cadence.
+       * Campaign creation sends Lead #1 immediately. The scheduled worker then
+       * continues with one remaining pending Lead every 30 minutes until all
+       * campaign-local Lead statuses are finished.
        */
       const functions = getFunctions(
         getApp(),

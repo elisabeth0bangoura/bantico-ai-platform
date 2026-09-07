@@ -1360,13 +1360,19 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Sending";
   }
 
+  /*
+   * Provider/transport failures are technical states, not customer-facing
+   * lifecycle stages. Keep the real outreachStatus on the Lead for backend
+   * retry/debugging, but show the prospect as Not sent until a DM is actually
+   * confirmed sent.
+   */
   if (
     outreachStatus === "failed" ||
     outreachStatus === "send_blocked" ||
     outreachStatus === "send_unknown" ||
     outreachStatus === "rate_limited"
   ) {
-    return "Failed";
+    return "Not sent";
   }
 
   return "Not sent";
@@ -1769,7 +1775,14 @@ function displayStage(stage: LeadStage) {
   if (normalized === "replied") return "Replied";
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
-  if (normalized === "failed") return "Failed";
+  if (
+    normalized === "failed" ||
+    normalized === "send_blocked" ||
+    normalized === "send_unknown" ||
+    normalized === "rate_limited"
+  ) {
+    return "Not sent";
+  }
   if (
     normalized === "new lead" ||
     normalized === "new" ||
@@ -1792,7 +1805,7 @@ function outreachLifecycleRank(stage: LeadStage) {
   if (normalized === "replied") return 4;
   if (normalized === "sent") return 3;
   if (normalized === "sending") return 2;
-  if (normalized === "failed") return 1;
+  /* Technical failure states never promote the visible sales lifecycle. */
   return 0;
 }
 

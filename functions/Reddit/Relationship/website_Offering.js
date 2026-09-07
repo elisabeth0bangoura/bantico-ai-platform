@@ -1121,10 +1121,15 @@ const analyzeOpportunityAlert = onCall(
 
 async function requireFirebaseUserFromHttpRequest(
   request,
+  body,
 ) {
   const authorization =
     readString(
-      request.headers?.authorization,
+      (typeof request.get === "function"
+        ? request.get("authorization")
+        : "") ||
+      request.headers?.authorization ||
+      request.headers?.Authorization,
     );
 
   const match =
@@ -1132,7 +1137,13 @@ async function requireFirebaseUserFromHttpRequest(
       /^Bearer\s+(.+)$/i,
     );
 
-  if (!match) {
+  const idToken =
+    match?.[1] ||
+    readString(
+      body?.idToken,
+    );
+
+  if (!idToken) {
     throw new Error(
       "Authentication is required.",
     );
@@ -1140,7 +1151,7 @@ async function requireFirebaseUserFromHttpRequest(
 
   try {
     return await getAuth().verifyIdToken(
-      match[1],
+      idToken,
     );
   } catch {
     throw new Error(
@@ -2183,6 +2194,7 @@ const analyzeOfferingWebsite =
         decodedToken =
           await requireFirebaseUserFromHttpRequest(
             request,
+            body,
           );
 
         organisationId =

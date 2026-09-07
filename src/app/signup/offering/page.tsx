@@ -675,6 +675,7 @@ async function requestOfferingAnalysis(
               websiteUrl,
               organisationId,
               workspaceId,
+              idToken,
             }),
           signal:
             controller.signal,

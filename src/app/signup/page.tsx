@@ -18,7 +18,6 @@ import {
 } from "firebase/auth";
 import {
   collection,
-  collectionGroup,
   doc,
   getDoc,
   getDocs,
@@ -131,7 +130,24 @@ function getErrorMessage(
   error: unknown,
 ) {
   if (error instanceof Error) {
-    return error.message;
+    const message = error.message.trim();
+    const lower = message.toLowerCase();
+
+    // Never expose raw Firestore/Firebase implementation details or console URLs
+    // in the customer-facing signup UI.
+    if (
+      lower.includes("collection_group") ||
+      lower.includes("collection group") ||
+      lower.includes("requires an index") ||
+      lower.includes("firebase.google.com") ||
+      lower.includes("console.firebase.google.com") ||
+      lower.includes("firestore")
+    ) {
+      return "Something went wrong while setting up your account. Please try again.";
+    }
+
+    return message ||
+      "Something went wrong. Please try again.";
   }
 
   return "Something went wrong. Please try again.";
@@ -400,79 +416,17 @@ async function resolveBanticoWorkspaceContext(
     }
   }
 
-  const people =
-    await getDocs(
-      firestoreQuery(
-        collectionGroup(
-          db,
-          "People",
-        ),
-        where(
-          "uid",
-          "==",
-          uid,
-        ),
-        limit(10),
-      ),
-    );
-
-  for (
-    const personDocument
-    of people.docs
-  ) {
-    const data =
-      personDocument.data() as
-        Record<string, unknown>;
-
-    const status =
-      cleanWorkspaceId(
-        data.status,
-      ).toLowerCase();
-
-    if (
-      status === "disabled" ||
-      status === "inactive"
-    ) {
-      continue;
-    }
-
-    const organisationId =
-      cleanWorkspaceId(
-        data.organisationId,
-      ) ||
-      cleanWorkspaceId(
-        data.organizationId,
-      );
-
-    const workspaceId =
-      cleanWorkspaceId(
-        data.workspaceId,
-      ) ||
-      cleanWorkspaceId(
-        data.workSpaceId,
-      );
-
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
-      continue;
-    }
-
-    const result = {
-      organisationId,
-      workspaceId,
-    };
-
-    persistWorkspaceIds(
-      result,
-    );
-
-    return result;
-  }
-
+  /*
+   * IMPORTANT:
+   * Do not run a global collectionGroup("People") lookup here.
+   * People documents live inside a known workspace at:
+   * Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{uid}
+   *
+   * A brand-new signup has no Organisation/WorkSpace yet, so reaching this
+   * point simply means onboarding still needs to create them.
+   */
   throw new Error(
-    "Your Bantico organisation or workspace could not be found.",
+    "BANTICO_WORKSPACE_NOT_FOUND",
   );
 }
 
@@ -583,6 +537,24 @@ export default function SignUpPage() {
                 } catch (
                   workspaceError
                 ) {
+                  const message =
+                    workspaceError instanceof Error
+                      ? workspaceError.message
+                      : "";
+
+                  if (
+                    message ===
+                    "BANTICO_WORKSPACE_NOT_FOUND"
+                  ) {
+                    // Auth exists, but this user has not created a workspace yet.
+                    // Continue the normal signup onboarding instead of querying
+                    // every nested People collection in Firestore.
+                    router.replace(
+                      "/signup/owner",
+                    );
+                    return;
+                  }
+
                   console.error(
                     "Failed to resolve workspace for authenticated signup redirect:",
                     workspaceError,

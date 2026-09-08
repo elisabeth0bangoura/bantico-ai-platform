@@ -603,7 +603,8 @@ function toDashboardLead(
       cleanDashboardString(raw.campaignId) || null,
     foundAtMs:
       dashboardToMillis(
-        raw.foundAt ||
+        raw.lastFoundAt ||
+          raw.foundAt ||
           raw.discoveredAt ||
           raw.createdAt ||
           raw.updatedAt,
@@ -3850,6 +3851,7 @@ function RedditProfileAvatar({
 function InterestedLeadsCard({
   leads,
   loading,
+  running,
   error,
   status,
   canRun,
@@ -3857,6 +3859,7 @@ function InterestedLeadsCard({
 }: {
   leads: DashboardLead[];
   loading: boolean;
+  running: boolean;
   error: string;
   status: string;
   canRun: boolean;
@@ -3873,11 +3876,11 @@ function InterestedLeadsCard({
           <button
             type="button"
             className="header-badge-button"
-            disabled={!canRun || loading}
+            disabled={!canRun || running}
             onClick={onRun}
             title="Run lead discovery"
           >
-            {loading ? "Running…" : "Run"}
+            {running ? "Running…" : "Run"}
           </button>
 
           <Link href="/view-leads" className="mini-action">
@@ -3891,21 +3894,21 @@ function InterestedLeadsCard({
       </div>
 
       <div className="reddit-profile-list">
-        {loading && priorityLeads.length === 0 ? (
+        {(loading || running) && priorityLeads.length === 0 ? (
           <div className="section-summary">
-            {status || "Running lead discovery…"}
+            {status || (running ? "Running lead discovery…" : "Loading leads…")}
           </div>
         ) : null}
 
-        {!loading && error && priorityLeads.length === 0 ? (
+        {!loading && !running && error && priorityLeads.length === 0 ? (
           <div className="section-summary">{error}</div>
         ) : null}
 
-        {!loading && !error && status && priorityLeads.length === 0 ? (
+        {!loading && !running && !error && status && priorityLeads.length === 0 ? (
           <div className="section-summary">{status}</div>
         ) : null}
 
-        {!loading && !error && !status && priorityLeads.length === 0 ? (
+        {!loading && !running && !error && !status && priorityLeads.length === 0 ? (
           <div className="section-summary">
             No qualified leads found yet.
           </div>
@@ -4013,6 +4016,8 @@ export default function BanticoVisitorsFull() {
   const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
   const [dashboardLeadsError, setDashboardLeadsError] = useState("");
   const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
+  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
+    useState(false);
 
   const [dashboardCampaigns, setDashboardCampaigns] =
     useState<DashboardCampaign[]>([]);
@@ -4309,7 +4314,7 @@ export default function BanticoVisitorsFull() {
           "Leads",
         ),
         orderBy(
-          "matchScore",
+          "lastFoundAt",
           "desc",
         ),
         limit(50),
@@ -5099,109 +5104,123 @@ export default function BanticoVisitorsFull() {
   const runLeadDiscovery = async () => {
     if (
       !leadDiscoveryReady ||
+      !user ||
       !organisationId ||
       !workspaceId ||
-      dashboardLeadsLoading
+      dashboardLeadDiscoveryRunning
     ) {
       return;
     }
 
-    setDashboardLeadsLoading(true);
+    setDashboardLeadDiscoveryRunning(true);
     setDashboardLeadsError("");
     setDashboardLeadsStatus(
       "Scanning Reddit posts and comments for 80%+ matches…",
     );
 
     try {
-      const functions =
-        getFunctions(
-          undefined,
-          "europe-west1",
-        );
+      // Use the exact Firebase app that owns the current Auth session.
+      // This avoids accidentally invoking Functions from a different/default app.
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
 
-      const findLeads =
-        httpsCallable<
-          {
-            organisationId: string;
-            workspaceId: string;
-          },
-          FindLeadsAutomaticallyResponse
-        >(
-          functions,
-          "findLeadsAutomatically",
-        );
+      const findLeads = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+        },
+        FindLeadsAutomaticallyResponse
+      >(
+        functions,
+        "findLeadsAutomatically",
+        {
+          // The backend lead-discovery function can run for up to 300 seconds.
+          // Firebase callable clients otherwise time out much earlier by default.
+          timeout: 330_000,
+        },
+      );
 
-      const response =
-        await findLeads({
-          organisationId,
-          workspaceId,
-        });
+      const response = await findLeads({
+        organisationId,
+        workspaceId,
+      });
 
-      const backendData =
-        response.data || {};
+      const backendData = response.data || {};
 
       if (backendData.skipped) {
-        const reason =
-          String(
-            backendData.reason ||
-              "",
-          );
+        const reason = String(
+          backendData.reason || "",
+        );
 
         const message =
-          reason ===
-          "reddit_not_connected"
+          reason === "reddit_not_connected"
             ? "Reddit is not connected. Connect Reddit before running lead discovery."
-            : reason ===
-                "business_profile_missing"
+            : reason === "business_profile_missing"
               ? "Complete your Business Profile in Settings before running."
-              : reason ===
-                  "no_search_signals"
+              : reason === "no_search_signals"
                 ? "Bantico could not create search signals from your Business Profile."
-                : reason ===
-                    "workspace_not_found"
+                : reason === "workspace_not_found"
                   ? "The Bantico workspace could not be found."
                   : "Lead discovery was skipped.";
 
-        setDashboardLeadsError(
-          message,
-        );
-        setDashboardLeadsStatus(
-          "",
-        );
+        setDashboardLeadsError(message);
+        setDashboardLeadsStatus("");
         return;
       }
 
-      const newLeadCount =
-        Number(
-          backendData.resultCount ||
-            0,
+      // Show returned leads immediately. The Firestore listener will keep this
+      // list authoritative as the backend finishes persisting the same leads.
+      const returnedLeads = Array.isArray(backendData.leads)
+        ? backendData.leads
+            .map((raw, index) => {
+              const username = normalizeDashboardRedditUsername(
+                raw.redditUsername ?? raw.username,
+              );
+
+              return toDashboardLead(
+                cleanDashboardString(raw.id ?? raw.leadId) ||
+                  username ||
+                  `backend-${index}`,
+                raw,
+              );
+            })
+            .filter(
+              (lead) =>
+                Boolean(lead.redditUsername) &&
+                lead.matchScore >= 80,
+            )
+        : [];
+
+      if (returnedLeads.length > 0) {
+        // Replace the visible list immediately with the leads returned by this run.
+        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
+        // so the newest qualified leads remain at the top instead of old high scores.
+        setDashboardLeads(
+          returnedLeads.slice(0, 50),
         );
+      }
+
+      const newLeadCount = Number(
+        backendData.resultCount ?? returnedLeads.length ?? 0,
+      );
 
       const scannedEvidence =
-        Number(
-          backendData.postCandidateCount ||
-            0,
-        ) +
-        Number(
-          backendData.commentCandidateCount ||
-            0,
-        );
+        Number(backendData.postCandidateCount || 0) +
+        Number(backendData.commentCandidateCount || 0);
 
-      const creditCopy =
-        backendData.aiCreditsBypassed
-          ? "Admin run — no credit used."
-          : `${Number(
-              backendData.creditsCharged ??
-                1,
-            )} credit used.`;
+      const creditCopy = backendData.aiCreditsBypassed
+        ? "Admin run — no credit used."
+        : `${Number(
+            backendData.creditsCharged ?? 1,
+          )} credit used.`;
 
       if (newLeadCount > 0) {
         setDashboardLeadsStatus(
           `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
         );
-      } else if (
-        scannedEvidence > 0
-      ) {
+      } else if (scannedEvidence > 0) {
         setDashboardLeadsStatus(
           `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
         );
@@ -5216,18 +5235,26 @@ export default function BanticoVisitorsFull() {
         error,
       );
 
-      setDashboardLeadsError(
+      const errorCode =
+        error &&
+        typeof error === "object" &&
+        "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+
+      const message =
         error instanceof Error
           ? error.message
-          : "Lead discovery failed. The Run credit was not charged.",
+          : "Lead discovery failed. The Run credit was not charged.";
+
+      setDashboardLeadsError(
+        errorCode
+          ? `${message} (${errorCode})`
+          : message,
       );
-      setDashboardLeadsStatus(
-        "",
-      );
+      setDashboardLeadsStatus("");
     } finally {
-      setDashboardLeadsLoading(
-        false,
-      );
+      setDashboardLeadDiscoveryRunning(false);
     }
   };
 
@@ -5972,6 +5999,7 @@ export default function BanticoVisitorsFull() {
                 <InterestedLeadsCard
                   leads={dashboardLeads}
                   loading={dashboardLeadsLoading}
+                  running={dashboardLeadDiscoveryRunning}
                   error={dashboardLeadsError}
                   status={dashboardLeadsStatus}
                   canRun={leadDiscoveryReady}

@@ -1516,11 +1516,7 @@ function DesktopSidebar() {
             href: "/insights",
             icon: Eye,
           },
-          {
-            label: "Settings",
-            href: "/settings/account",
-            icon: Settings,
-          },
+        
         ],
       },
     ];

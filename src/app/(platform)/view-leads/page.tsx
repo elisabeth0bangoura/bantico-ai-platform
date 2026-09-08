@@ -1,5 +1,7 @@
 "use client";
 
+
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { onAuthStateChanged, type User } from "firebase/auth";
@@ -60,6 +62,7 @@ type RedditLead = {
   profileUrl?: string;
   platform?: string;
   lastActivityAt: number;
+  foundAtMs: number;
   messageCount: number;
   stage: LeadStage;
   outreachStatus: string;
@@ -120,6 +123,7 @@ const SYNC_REDDIT_CHATS_URL =
 const LEADS_SYNC_INTERVAL_MS = 30_000;
 
 type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
+type LeadSort = "latest" | "oldest";
 
 const css = `
 :root {
@@ -513,6 +517,11 @@ img {
 
 .round-button:hover {
   box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.round-button.active {
+  color:var(--fg-4);
+  background:var(--bg-2);
 }
 
 .filter-menu {
@@ -1390,6 +1399,10 @@ function mapRedditLeadDocument(
       toMillis(data.lastFoundAt) ||
       toMillis(data.updatedAt) ||
       toMillis(data.createdAt),
+    foundAtMs:
+      toMillis(data.lastFoundAt) ||
+      toMillis(data.createdAt) ||
+      toMillis(data.updatedAt),
     messageCount:
       readNumber(data.evidenceCount) ||
       readNumber(data.messageCount) ||
@@ -2022,7 +2035,7 @@ function LeadRow({
         </span>
 
         <span className="time-column">
-          {formatAge(lead.lastActivityAt)}
+          {formatAge(lead.foundAtMs)}
         </span>
       </div>
     </button>
@@ -2074,6 +2087,7 @@ export default function LeadsPage() {
 
   const [query, setQuery] = useState("");
   const [view, setView] = useState<LeadView>(initialView);
+  const [leadSort, setLeadSort] = useState<LeadSort>("latest");
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [stageFilter, setStageFilter] = useState("All stages");
   const [selectedLeadId, setSelectedLeadId] =
@@ -2159,7 +2173,7 @@ export default function LeadsPage() {
           .filter((lead) => !isRedditSystemLead(lead))
           .sort(
             (first, second) =>
-              second.lastActivityAt - first.lastActivityAt ||
+              second.foundAtMs - first.foundAtMs ||
               second.matchScore - first.matchScore ||
               first.username.localeCompare(second.username),
           );
@@ -2576,9 +2590,11 @@ export default function LeadsPage() {
     if (!stageMenuOpen) return;
 
     const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+
       if (
         stageMenuRef.current &&
-        !stageMenuRef.current.contains(event.target as Node)
+        !stageMenuRef.current.contains(target)
       ) {
         setStageMenuOpen(false);
       }
@@ -2863,78 +2879,92 @@ export default function LeadsPage() {
 
   const filteredLeads = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return enrichedLeads.filter((lead) => {
-      if (q && !lead.username.toLowerCase().includes(q)) {
-        return false;
-      }
 
-      const stage = normalizeStage(lead.stage);
-      const outreachStatus = lead.outreachStatus.toLowerCase();
+    return enrichedLeads
+      .filter((lead) => {
+        if (q && !lead.username.toLowerCase().includes(q)) {
+          return false;
+        }
 
-      if (
-        view === "sent" &&
-        ![
-          "sent",
-          "replied",
-          "interested",
-          "qualified",
-          "meeting",
-        ].some(
-          (status) =>
-            outreachStatus.includes(
-              status,
-            ) ||
-            stage.includes(
-              status,
-            ),
-        )
-      ) {
-        return false;
-      }
+        const stage = normalizeStage(lead.stage);
+        const outreachStatus = lead.outreachStatus.toLowerCase();
 
-      if (
-        view === "replied" &&
-        stage !== "replied" &&
-        !outreachStatus.includes("replied")
-      ) {
-        return false;
-      }
+        if (
+          view === "sent" &&
+          ![
+            "sent",
+            "replied",
+            "interested",
+            "qualified",
+            "meeting",
+          ].some(
+            (status) =>
+              outreachStatus.includes(
+                status,
+              ) ||
+              stage.includes(
+                status,
+              ),
+          )
+        ) {
+          return false;
+        }
 
-      if (
-        view === "interested" &&
-        stage !== "qualified" &&
-        !outreachStatus.includes("interested") &&
-        !outreachStatus.includes("qualified") &&
-        !outreachStatus.includes("positive")
-      ) {
-        return false;
-      }
+        if (
+          view === "replied" &&
+          stage !== "replied" &&
+          !outreachStatus.includes("replied")
+        ) {
+          return false;
+        }
 
-      if (
-        view === "meeting" &&
-        stage !== "meeting" &&
-        !outreachStatus.includes("meeting") &&
-        !outreachStatus.includes("booked")
-      ) {
-        return false;
-      }
+        if (
+          view === "interested" &&
+          stage !== "qualified" &&
+          !outreachStatus.includes("interested") &&
+          !outreachStatus.includes("qualified") &&
+          !outreachStatus.includes("positive")
+        ) {
+          return false;
+        }
 
-      if (
-        stageFilter !== "All stages" &&
-        displayStage(lead.stage) !== stageFilter
-      ) {
-        return false;
-      }
+        if (
+          view === "meeting" &&
+          stage !== "meeting" &&
+          !outreachStatus.includes("meeting") &&
+          !outreachStatus.includes("booked")
+        ) {
+          return false;
+        }
 
-      return true;
-    });
-  }, [enrichedLeads, query, view, stageFilter]);
+        if (
+          stageFilter !== "All stages" &&
+          displayStage(lead.stage) !== stageFilter
+        ) {
+          return false;
+        }
+
+        return true;
+      })
+      .sort((first, second) => {
+        const foundDifference =
+          leadSort === "latest"
+            ? second.foundAtMs - first.foundAtMs
+            : first.foundAtMs - second.foundAtMs;
+
+        return (
+          foundDifference ||
+          second.matchScore - first.matchScore ||
+          first.username.localeCompare(second.username)
+        );
+      });
+  }, [enrichedLeads, query, view, stageFilter, leadSort]);
 
   const recentlyActive = useMemo(() => {
     const threshold = Date.now() - 60 * 60 * 1000;
 
     return filteredLeads.filter(
-      (lead) => lead.lastActivityAt >= threshold,
+      (lead) => lead.foundAtMs >= threshold,
     );
   }, [filteredLeads]);
 
@@ -2942,7 +2972,7 @@ export default function LeadsPage() {
     const threshold = Date.now() - 60 * 60 * 1000;
 
     return filteredLeads.filter(
-      (lead) => !lead.lastActivityAt || lead.lastActivityAt < threshold,
+      (lead) => !lead.foundAtMs || lead.foundAtMs < threshold,
     );
   }, [filteredLeads]);
 
@@ -3073,7 +3103,9 @@ export default function LeadsPage() {
                       aria-label="Filter leads"
                       aria-haspopup="menu"
                       aria-expanded={stageMenuOpen}
-                      onClick={() => setStageMenuOpen((open) => !open)}
+                      onClick={() =>
+                        setStageMenuOpen((open) => !open)
+                      }
                     >
                       <FilterIcon />
                     </button>
@@ -3084,6 +3116,33 @@ export default function LeadsPage() {
                         role="menu"
                         aria-label="Filter leads by stage"
                       >
+                        <div className="filter-menu-group">
+                          <div className="filter-menu-label">
+                            Sort by
+                          </div>
+
+                          {[
+                            { value: "latest" as const, label: "Latest first" },
+                            { value: "oldest" as const, label: "Oldest first" },
+                          ].map((option) => (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              key={option.value}
+                              className="filter-menu-item"
+                              onClick={() => {
+                                setLeadSort(option.value);
+                                setStageMenuOpen(false);
+                              }}
+                            >
+                              <span>{option.label}</span>
+                              {leadSort === option.value ? (
+                                <span className="filter-dot" />
+                              ) : null}
+                            </button>
+                          ))}
+                        </div>
+
                         <div className="filter-menu-group">
                           <div className="filter-menu-label">
                             Filter leads by
@@ -3126,7 +3185,7 @@ export default function LeadsPage() {
 
             <div className="list-root">
               <LeadSection
-                title="Recently active"
+                title="Recently found"
                 leads={recentlyActive}
                 onOpen={(lead) =>
                   setSelectedLeadId(lead.id)

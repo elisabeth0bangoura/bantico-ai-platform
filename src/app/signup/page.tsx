@@ -1528,8 +1528,7 @@ export default function SignUpPage() {
           rel="noopener noreferrer"
           target="_blank"
         >
-          Privacy
-        </a>
+          Privacy </a>
 
         <a
           className="text-black/45 transition hover:text-black/65"

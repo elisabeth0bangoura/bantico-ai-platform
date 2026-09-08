@@ -387,11 +387,13 @@ function FieldCard({
   title,
   description,
   footer,
+  footerAction,
   children,
 }: {
   title: string;
   description: string;
   footer: string;
+  footerAction?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
@@ -410,12 +412,56 @@ function FieldCard({
         {children}
       </div>
 
-      <div className="flex min-h-12 items-center border-t border-black/[0.06] px-4 py-2">
-        <p className="text-xs text-black/40">
+      <div className="flex min-h-12 items-center justify-between gap-3 border-t border-black/[0.06] px-4 py-2">
+        <p className="min-w-0 flex-1 text-xs text-black/40">
           {footer}
         </p>
+
+        {footerAction ? (
+          <div className="shrink-0">
+            {footerAction}
+          </div>
+        ) : null}
       </div>
     </section>
+  );
+}
+
+function ClearAllKeywordsButton({
+  disabled,
+  onClick,
+}: {
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label="Delete all keywords"
+      title={
+        disabled
+          ? "No keywords to delete"
+          : "Delete all keywords"
+      }
+      disabled={disabled}
+      onClick={onClick}
+      className="flex h-8 w-8 items-center justify-center rounded-lg text-black/35 transition hover:bg-black/[0.05] hover:text-black/65 active:scale-[0.98] disabled:cursor-not-allowed disabled:text-black/15"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className="h-4 w-4"
+      >
+        <path
+          d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5M14 11v5"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
   );
 }
 
@@ -526,12 +572,6 @@ function TargetingTagsInput({
     );
   }
 
-  function clearAllTags() {
-    if (value.length === 0) return;
-
-    onChange([]);
-    setInputValue("");
-  }
 
   function handleKeyDown(
     event: React.KeyboardEvent<HTMLInputElement>,
@@ -561,16 +601,15 @@ function TargetingTagsInput({
 
   return (
     <div className="w-full">
-      <div className="flex w-full items-start gap-2">
-        <div
-          className="
-            flex min-h-10 min-w-0 flex-1 flex-wrap items-center gap-2
-            rounded-lg bg-[#f5f5f5] px-3 py-2
-            outline-2 outline-transparent transition
-            focus-within:outline-[#7A74FF]/45
-            focus-within:ring-2 focus-within:ring-[#7A74FF]/10
-          "
-        >
+      <div
+        className="
+          flex min-h-10 w-full flex-wrap items-center gap-2
+          rounded-lg bg-[#f5f5f5] px-3 py-2
+          outline-2 outline-transparent transition
+          focus-within:outline-[#7A74FF]/45
+          focus-within:ring-2 focus-within:ring-[#7A74FF]/10
+        "
+      >
           {value.map((tag) => (
           <span
             key={tag}
@@ -678,41 +717,6 @@ function TargetingTagsInput({
               outline-none placeholder:text-black/30
             "
           />
-        </div>
-
-        <button
-          type="button"
-          aria-label="Delete all keywords"
-          title={
-            value.length > 0
-              ? "Delete all keywords"
-              : "No keywords to delete"
-          }
-          disabled={value.length === 0}
-          onClick={clearAllTags}
-          className="
-            flex h-10 w-10 shrink-0 items-center justify-center
-            rounded-lg bg-[#f5f5f5] text-black/40 transition
-            hover:bg-[#eeeeee] hover:text-black/70
-            active:scale-[0.98]
-            disabled:cursor-not-allowed disabled:text-black/15
-          "
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-            className="h-4 w-4"
-          >
-            <path
-              d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5M14 11v5"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
       </div>
 
       <p className="mt-2 text-xs leading-[1.4] text-black/35">
@@ -1065,6 +1069,17 @@ export default function BusinessSettingsPage() {
                 title="Ideal customers"
                 description="Add keywords that describe the people or companies you want Bantico to find."
                 footer="These keywords help Bantico understand who is most likely to buy."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.targetCustomers.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "targetCustomers",
+                        [],
+                      )
+                    }
+                  />
+                }
               >
                 <div className="flex flex-col gap-2">
                   <label className="text-sm font-medium text-black/75">
@@ -1087,6 +1102,17 @@ export default function BusinessSettingsPage() {
                 title="Customer problems"
                 description="Add the problems your ideal customers are already trying to solve."
                 footer="Bantico uses these problems to identify relevant Reddit conversations."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.customerProblems.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "customerProblems",
+                        [],
+                      )
+                    }
+                  />
+                }
               >
                 <div className="flex flex-col gap-2">
                   <label className="text-sm font-medium text-black/75">
@@ -1109,6 +1135,17 @@ export default function BusinessSettingsPage() {
                 title="Buying signals"
                 description="Add phrases or signals that suggest someone may need what you sell."
                 footer="Bantico uses these signals when searching and scoring Reddit conversations."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.buyingSignals.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "buyingSignals",
+                        [],
+                      )
+                    }
+                  />
+                }
               >
                 <div className="flex flex-col gap-2">
                   <label className="text-sm font-medium text-black/75">
@@ -1131,6 +1168,17 @@ export default function BusinessSettingsPage() {
                 title="Targeting"
                 description="Add keywords that describe the customers, industries, markets, or traits Bantico should focus on."
                 footer="These keywords become reusable targeting context for every new flow."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.targetDetails.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "targetDetails",
+                        [],
+                      )
+                    }
+                  />
+                }
               >
                 <TargetingTagsInput
                   value={form.targetDetails}

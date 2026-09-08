@@ -1126,6 +1126,26 @@ function normalizeRedditUsername(value: string) {
   return value.replace(/^\/?u\//i, "").trim();
 }
 
+function normalizeRedditUrl(value: string) {
+  const cleaned = String(value || "").trim();
+
+  if (!cleaned) return "";
+
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  if (cleaned.startsWith("/")) {
+    return `https://www.reddit.com${cleaned}`;
+  }
+
+  if (/^(?:www\.)?reddit\.com\//i.test(cleaned)) {
+    return `https://${cleaned.replace(/^www\./i, "www.")}`;
+  }
+
+  return cleaned;
+}
+
 function normalizeAvatarUrl(value: string) {
   const cleaned = value
     .replaceAll("&amp;", "&")
@@ -1342,8 +1362,14 @@ function mapLeadEvidence(value: unknown): LeadEvidence[] {
           readString(data.title) ||
           undefined,
         url:
-          readString(data.url) ||
-          undefined,
+          normalizeRedditUrl(
+            readString(data.url) ||
+              readString(data.sourceUrl) ||
+              readString(data.postUrl) ||
+              readString(data.redditUrl) ||
+              readString(data.permalink) ||
+              readString(data.link),
+          ) || undefined,
         whyTheyMatch:
           readString(data.whyTheyMatch) ||
           undefined,
@@ -1383,12 +1409,26 @@ function mapRedditLeadDocument(
     username,
     displayName:
       readString(data.displayName) ||
+      readString(data.redditDisplayName) ||
+      readString(data.authorDisplayName) ||
+      readString(data.profileDisplayName) ||
+      readString(data.participantDisplayName) ||
+      readNestedString(data, [
+        ["author", "displayName"],
+        ["profile", "displayName"],
+        ["participant", "displayName"],
+        ["user", "displayName"],
+      ]) ||
       username,
     avatarUrl:
       normalizeAvatarUrl(readString(data.avatarUrl)) ||
       extractStoredAvatarUrl(data),
     profileUrl:
-      readString(data.profileUrl) ||
+      normalizeRedditUrl(
+        readString(data.profileUrl) ||
+          readString(data.redditProfileUrl) ||
+          readString(data.authorProfileUrl),
+      ) ||
       (username
         ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
         : undefined),
@@ -1445,7 +1485,13 @@ function mapRedditLeadDocument(
       undefined,
     sourceUrl:
       bestEvidence?.url ||
-      readString(data.sourceUrl) ||
+      normalizeRedditUrl(
+        readString(data.sourceUrl) ||
+          readString(data.postUrl) ||
+          readString(data.redditUrl) ||
+          readString(data.permalink) ||
+          readString(data.url),
+      ) ||
       undefined,
     sourceSubreddit:
       bestEvidence?.subreddit ||

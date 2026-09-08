@@ -293,6 +293,19 @@ export default function LeadDecisionPanel({
     lead.displayName ||
     "Reddit user";
 
+  const displayName =
+    lead.displayName &&
+    lead.displayName.trim() &&
+    lead.displayName.trim().toLowerCase() !== username.trim().toLowerCase()
+      ? lead.displayName.trim()
+      : "";
+
+  const profileUrl =
+    lead.profileUrl ||
+    (username && username !== "Reddit user"
+      ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+      : "");
+
   const avatarUrl =
     lead.avatarUrl ||
     getFallbackAvatar(username);
@@ -662,7 +675,13 @@ export default function LeadDecisionPanel({
                       />
                     </div>
 
-                    <div className="flex flex-col gap-0.5">
+                    <div className="flex flex-col gap-1">
+                      {displayName ? (
+                        <p className="text-sm font-medium text-[#575757]">
+                          {displayName}
+                        </p>
+                      ) : null}
+
                       <div className="flex items-center gap-1.5">
                         <h1 className="font-medium text-[#181925]">
                           u/{username}
@@ -681,17 +700,31 @@ export default function LeadDecisionPanel({
                     </div>
                   </div>
 
-                  {/* SOURCE PILL */}
-                  <div className="w-full flex items-center gap-2">
-                    <span className="max-w-full text-xs inline-flex h-6 pl-1.5 pr-2.5 gap-1 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#999]">
-                      <div className="shrink-0">
+                  {/* QUICK REDDIT LINKS */}
+                  <div className="w-full flex flex-wrap items-center gap-2">
+                    {profileUrl ? (
+                      <a
+                        href={profileUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="max-w-full text-xs inline-flex h-7 px-2.5 gap-1.5 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#666] hover:text-[#181925] hover:bg-[#fafafa]"
+                      >
                         <SourceArrow />
-                      </div>
+                        <span className="truncate">Open profile</span>
+                      </a>
+                    ) : null}
 
-                      <div className="truncate text-[#999]">
-                        Reddit
-                      </div>
-                    </span>
+                    {sourceUrl ? (
+                      <a
+                        href={sourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="max-w-full text-xs inline-flex h-7 px-2.5 gap-1.5 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#666] hover:text-[#181925] hover:bg-[#fafafa]"
+                      >
+                        <SourceArrow />
+                        <span className="truncate">Open post</span>
+                      </a>
+                    ) : null}
                   </div>
 
                   {/* VISITORS 3-COLUMN STATS ROW */}
@@ -823,12 +856,17 @@ export default function LeadDecisionPanel({
                             href={sourceUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-sm leading-[1.625] text-[#999] transition-colors hover:text-[#181925]"
+                            className="group flex items-start gap-2 text-sm leading-[1.625] text-[#999] transition-colors hover:text-[#181925]"
                           >
-                            {sourceTitle || "View Reddit source"}
-                            {sourceSubreddit
-                              ? ` · r/${sourceSubreddit}`
-                              : ""}
+                            <span className="min-w-0 flex-1">
+                              {sourceTitle || "View Reddit source"}
+                              {sourceSubreddit
+                                ? ` · r/${sourceSubreddit}`
+                                : ""}
+                            </span>
+                            <span className="mt-1 shrink-0 transition-transform group-hover:translate-x-0.5">
+                              <SourceArrow />
+                            </span>
                           </a>
                         ) : (
                           <p className="text-sm leading-[1.625] text-[#999]">

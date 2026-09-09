@@ -97,21 +97,25 @@ const MAX_RANKING_CANDIDATES = 120;
 const MAX_GENERATED_SEARCH_QUERIES = 10;
 const RANKING_BATCH_SIZE = 20;
 
-const AUTOMATIC_LEAD_LOOKBACK_DAYS = 30;
-const AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS = 12;
-const AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT = 60;
-const AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT = 20;
-const AUTOMATIC_LEAD_COMMENTS_PER_POST = 25;
-const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 80;
-const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 40;
+const AUTOMATIC_LEAD_LOOKBACK_DAYS = 365;
+// Retrieval is deliberately broader than final qualification.
+// We pull broad market/category conversations first, then the strict ranker decides.
+const AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS = 30;
+const AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT = 75;
+const AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT = 25;
+const AUTOMATIC_LEAD_COMMENTS_PER_POST = 30;
+const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 100;
+const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 50;
 // One Run should return a useful shortlist, not an unbounded feed.
 const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 5;
 const AUTOMATIC_LEAD_MAX_RESULTS = 10;
 
-// Business/topic/problem/intent validation is the hard safety gate.
-// Once those gates pass, 60+ is useful enough to include in the Run shortlist.
+// Customer-facing automatic Leads must score at least 60.
+// Lower-scoring evidence may still be retrieved/ranked internally, but it is
+// never persisted as a Lead. Problems and buying intent affect ranking quality.
 const AUTOMATIC_LEAD_MIN_SCORE = 60;
-const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 55;
+const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 50;
+const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = 60;
 
 const AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY = 4;
 
@@ -180,7 +184,9 @@ const QUERY_EXPANSION_CACHE_VERSION = 1;
 
 // Bumped because the ranking contract now includes strict business-lead
 // validation fields for automatic buyer discovery.
-const RANKING_CACHE_VERSION = 4;
+// v9 uses simple literal topic searches for automatic discovery and keeps a
+// 60+ customer-facing qualification threshold.
+const RANKING_CACHE_VERSION = 9;
 
 const SECONDS_PER_DAY =
   24 * 60 * 60;
@@ -1543,7 +1549,13 @@ async function loadCachedRedditRankings({
           "string" &&
         typeof data
           .businessLeadValidated ===
-          "boolean";
+          "boolean" &&
+        typeof data
+          .realWorldBusinessContext ===
+        "boolean" &&
+        typeof data
+          .contextExclusionReason ===
+        "string";
 
       if (
         hasBaseRanking &&
@@ -1630,6 +1642,17 @@ async function loadCachedRedditRankings({
             data
               .businessLeadValidated ===
             true,
+
+          realWorldBusinessContext:
+            data
+              .realWorldBusinessContext ===
+            true,
+
+          contextExclusionReason:
+            cleanString(
+              data
+                .contextExclusionReason,
+            ),
 
           __rankingSource:
             "cache",
@@ -1828,6 +1851,17 @@ async function saveRedditRankingCache({
           post
             .businessLeadValidated ===
           true,
+
+        realWorldBusinessContext:
+          post
+            .realWorldBusinessContext ===
+          true,
+
+        contextExclusionReason:
+          cleanString(
+            post
+              .contextExclusionReason,
+          ),
 
         updatedAt:
           FieldValue
@@ -3712,7 +3746,8 @@ async function createRedditSearchQueries(
                       "Return 5 to 10 concise keyword or phrase queries, ordered from most useful to least useful.",
                       "Preserve the original relationship or action exactly: asking, hiring, offering, selling, buying, recommending, struggling, and so on must not be changed into one another.",
                       "Use synonyms and natural wording that Reddit authors are likely to use instead of repeating the same phrase.",
-                      "For people discovery, include queries that can reveal evidence about the requested person, professional, agency, company, role, or service provider.",
+                      "For people discovery, include queries that can reveal evidence about the requested person, professional, agency, company, role, market, business category, pain point, or service provider.",
+                      "When the request says this is RETRIEVAL or asks for high recall, include broad category/market nouns and natural pain phrases even when they do not contain explicit buying words. Final ranking will handle qualification.",
                       "When the user is looking for someone offering a service, include provider language such as service, agency, consultant, freelancer, for hire, or available only when it fits the request.",
                       "When the user is looking for someone asking for help, include help-seeking and recommendation language instead of provider language.",
                       "Do not add subreddit names unless the user explicitly names one.",
@@ -4502,6 +4537,414 @@ function candidateContainsBusinessEvidence(
   );
 }
 
+function getBusinessProfileContextText(
+  businessProfile,
+) {
+  const profile =
+    businessProfile &&
+    typeof businessProfile ===
+      "object"
+      ? businessProfile
+      : {};
+
+  return [
+    cleanString(
+      profile.offering,
+    ),
+    cleanString(
+      profile.description,
+    ),
+    ...(
+      Array.isArray(
+        profile.targetCustomers,
+      )
+        ? profile.targetCustomers
+        : []
+    ),
+    ...(
+      Array.isArray(
+        profile.customerProblems,
+      )
+        ? profile.customerProblems
+        : []
+    ),
+    ...(
+      Array.isArray(
+        profile.buyingSignals,
+      )
+        ? profile.buyingSignals
+        : []
+    ),
+    ...(
+      Array.isArray(
+        profile.targetDetails,
+      )
+        ? profile.targetDetails
+        : []
+    ),
+  ]
+    .map(
+      normalizeBusinessEvidenceText,
+    )
+    .filter(
+      Boolean,
+    )
+    .join(
+      " ",
+    );
+}
+
+function businessProfileTargetsGamingContext(
+  businessProfile,
+) {
+  const profileText =
+    getBusinessProfileContextText(
+      businessProfile,
+    );
+
+  if (!profileText) {
+    return false;
+  }
+
+  return /\b(?:gaming|video games?|game developers?|game studios?|game industry|esports|e-sports|players?|gamers?|virtual worlds?|metaverse|in-game|game economy|game economies|runescape|osrs|world of warcraft|minecraft|roblox)\b/i
+    .test(
+      profileText,
+    );
+}
+
+function businessProfileTargetsAutomotiveOperations(
+  businessProfile,
+) {
+  const profileText =
+    getBusinessProfileContextText(
+      businessProfile,
+    );
+
+  if (!profileText) {
+    return false;
+  }
+
+  return /\b(?:auto repair|automotive repair|automotive service|car repair|mechanic shop|mechanic garage|repair shop owners?|auto shop|garage owners?|service advisors?|automotive workshop|body shop|collision repair|tire shop)\b/i
+    .test(
+      profileText,
+    );
+}
+
+function businessProfileTargetsRecruitingOrStaffing(
+  businessProfile,
+) {
+  const profileText =
+    getBusinessProfileContextText(
+      businessProfile,
+    );
+
+  if (!profileText) {
+    return false;
+  }
+
+  return /\b(?:recruit(?:er|ing|ment)?|staffing|talent acquisition|hiring platform|job board|employment agency|hr software|human resources|applicant tracking|ats software)\b/i
+    .test(
+      profileText,
+    );
+}
+
+function detectAutomaticLeadHardExclusion(
+  post,
+  businessProfile,
+) {
+  const simulationContext =
+    detectNonCommercialSimulationContext(
+      post,
+      businessProfile,
+    );
+
+  if (simulationContext.excluded) {
+    return simulationContext;
+  }
+
+  const ownText =
+    normalizeBusinessEvidenceText(
+      getCandidateOwnBusinessEvidenceText(
+        post,
+      ),
+    );
+
+  const title =
+    normalizeBusinessEvidenceText(
+      post?.parentTitle ||
+      post?.title,
+    );
+
+  const subreddit =
+    cleanString(
+      post?.subreddit,
+    )
+      .replace(
+        /^r\//i,
+        "",
+      )
+      .toLowerCase();
+
+  const contextText = [
+    title,
+    ownText,
+    subreddit,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  if (!contextText) {
+    return {
+      excluded:
+        false,
+      reason:
+        "",
+    };
+  }
+
+  // Community/meta threads are not prospect evidence even when the subreddit
+  // itself is perfectly on-market.
+  const communityMetaThread =
+    /\b(?:welcome to r\/|introduce yourself|read first|subreddit rules|community rules|posting rules|weekly thread|monthly thread|daily thread|megathread|general discussion thread|self[- ]?promotion thread|no self[- ]?promotion)\b/i
+      .test(
+        title,
+      );
+
+  if (communityMetaThread) {
+    return {
+      excluded:
+        true,
+      reason:
+        "The source is a community/meta/rules thread rather than evidence that this person is a prospect.",
+    };
+  }
+
+  // A recruiting-only post should not become a sales lead simply because the
+  // employer happens to fit the ICP. Preserve it only when the saved business
+  // actually sells recruiting/staffing OR the same post also contains a real
+  // operational problem / solution-seeking signal.
+  if (
+    !businessProfileTargetsRecruitingOrStaffing(
+      businessProfile,
+    )
+  ) {
+    const recruitingPrimaryPurpose =
+      /\b(?:\[hiring\]|now hiring|we(?:'re| are) hiring|job opening|job vacancy|position available|mechanic needed|technician needed|looking for (?:an? )?(?:automotive )?(?:mechanic|technician|employee|staff member)|seeking (?:an? )?(?:automotive )?(?:mechanic|technician|employee))\b/i
+        .test(
+          title,
+        );
+
+    const recruitingDetails =
+      /\b(?:apply|resume|résumé|salary|hourly|per hour|\/hr|full[- ]?time|part[- ]?time|benefits|job description|job requirements|candidate|position)\b/i
+        .test(
+          ownText,
+        );
+
+    const separateOperationalNeed =
+      /\b(?:shop management software|management software|crm|scheduling (?:problem|issue|mess)|appointment (?:problem|issue|mess)|missed calls?|online booking|customer updates?|follow[- ]?up|too much (?:admin|paperwork|manual work)|manual process(?:es)?|workflow (?:problem|issue)|no[- ]?shows?|losing leads?|need (?:a )?better system|looking for (?:a )?(?:tool|software|system)|automate|automation)\b/i
+        .test(
+          ownText,
+        );
+
+    if (
+      recruitingPrimaryPurpose &&
+      recruitingDetails &&
+      !separateOperationalNeed
+    ) {
+      return {
+        excluded:
+          true,
+        reason:
+          "The source is primarily a recruiting/job listing and does not show a separate problem or solution need relevant to this business.",
+      };
+    }
+  }
+
+  if (
+    businessProfileTargetsAutomotiveOperations(
+      businessProfile,
+    )
+  ) {
+    const automotiveContext =
+      /\b(?:auto(?:motive)?|car|cars|vehicle|vehicles|mechanic|mechanics|garage|repair shop|auto shop|service advisor|body shop|collision|tire shop|dealership)\b/i
+        .test(
+          contextText,
+        );
+
+    const clearlyDifferentRepairVertical =
+      /\b(?:shoe repair|shoe store|cobbler|leather repair|appliance repair|computer repair|laptop repair|phone repair|iphone repair|electronics repair|bicycle repair|bike repair|watch repair|jewelry repair|home repair|roof repair|hvac repair|plumbing repair)\b/i
+        .test(
+          contextText,
+        );
+
+    if (
+      clearlyDifferentRepairVertical &&
+      !automotiveContext
+    ) {
+      return {
+        excluded:
+          true,
+        reason:
+          "The candidate is discussing a different repair vertical, not an automotive repair/service business.",
+      };
+    }
+
+    const automotiveOperatorEvidence =
+      /\b(?:my shop|our shop|shop owner|own(?:er|ing)? (?:an? )?(?:auto|automotive|repair|mechanic)|run(?:ning)? (?:an? )?(?:auto|automotive|repair|mechanic)|auto repair business|automotive business|repair business|service advisor|shop manager|our customers?|my customers?|employees?|our staff|front desk|appointments?|bookings?|estimates?|work orders?|shop management|labor rate|bays?\b)\b/i
+        .test(
+          contextText,
+        );
+
+    const consumerOrDiyAutomotive =
+      /\b(?:\bdiy\b|do it yourself|my car|my vehicle|my truck|check engine|diagnostic code|dtc\b|brake pads?|oil change|engine light|fix(?:ing)? my (?:car|vehicle|truck)|repair(?:ing)? my (?:car|vehicle|truck)|what(?:'s| is) wrong with my (?:car|vehicle|truck)|mechanic advice|diagnos(?:e|ing) my)\b/i
+        .test(
+          contextText,
+        );
+
+    if (
+      consumerOrDiyAutomotive &&
+      !automotiveOperatorEvidence
+    ) {
+      return {
+        excluded:
+          true,
+        reason:
+          "The candidate is discussing consumer/DIY automotive repair rather than operating or managing an automotive business.",
+      };
+    }
+  }
+
+  return {
+    excluded:
+      false,
+    reason:
+      "",
+  };
+}
+
+function detectNonCommercialSimulationContext(
+  post,
+  businessProfile,
+) {
+  if (
+    businessProfileTargetsGamingContext(
+      businessProfile,
+    )
+  ) {
+    return {
+      excluded:
+        false,
+      reason:
+        "",
+    };
+  }
+
+  const subreddit =
+    cleanString(
+      post?.subreddit,
+    )
+      .replace(
+        /^r\//i,
+        "",
+      )
+      .toLowerCase();
+
+  const ownText =
+    normalizeBusinessEvidenceText(
+      getCandidateOwnBusinessEvidenceText(
+        post,
+      ),
+    );
+
+  if (!ownText) {
+    return {
+      excluded:
+        false,
+      reason:
+        "",
+    };
+  }
+
+  const knownGameSubreddit =
+    /^(?:2007scape|runescape|osrs|oldschoolrs|oldschoolrunescape|worldofwarcraft|wow|minecraft|roblox|fortnite|leagueoflegends|dota2|destinythegame|eve|eveonline|guildwars2|ffxiv|pathofexile|diablo|diablo4|hearthstone|pokemon|pokemongo|gaming|games)$/
+      .test(
+        subreddit,
+      );
+
+  const gameContextPatterns = [
+    /\bin[- ]?game\b/i,
+    /\bgameplay\b/i,
+    /\bplayers?\b/i,
+    /\bgamers?\b/i,
+    /\bclan\b/i,
+    /\bguild\b/i,
+    /\bquest\b/i,
+    /\bvirtual currency\b/i,
+    /\bgame economy\b/i,
+    /\bgrand exchange\b/i,
+    /\bgp\b/i,
+    /\bvarrock\b/i,
+    /\bzaff\b/i,
+    /\bh'?ween\b/i,
+    /\bsmelly socks?\b/i,
+    /\brunescape\b/i,
+    /\bosrs\b/i,
+    /\bworld of warcraft\b/i,
+    /\bminecraft\b/i,
+    /\broblox\b/i,
+  ];
+
+  const gameContextHitCount =
+    gameContextPatterns.reduce(
+      (
+        count,
+        pattern,
+      ) =>
+        count +
+        (
+          pattern.test(
+            ownText,
+          )
+            ? 1
+            : 0
+        ),
+      0,
+    );
+
+  const explicitNonCommercialFraming =
+    /\b(?:fictional|role[- ]?play|roleplaying|parody|satire|joke company|fake company|made[- ]?up company|virtual company|in[- ]?game company|in[- ]?game business|clan business|guild business)\b/i
+      .test(
+        ownText,
+      );
+
+  const gameEconomyEvidence =
+    /\b(?:gp|grand exchange|virtual currency|game economy|in[- ]?game|players?|clan|guild|quest|varrock|zaff|runescape|osrs)\b/i
+      .test(
+        ownText,
+      );
+
+  const excluded =
+    explicitNonCommercialFraming ||
+    (
+      knownGameSubreddit &&
+      gameContextHitCount >=
+        2
+    ) ||
+    (
+      gameContextHitCount >=
+        4 &&
+      gameEconomyEvidence
+    );
+
+  return {
+    excluded,
+    reason:
+      excluded
+        ? "The candidate is describing a fictional, simulated, hobby, role-play, or in-game context rather than a real-world commercial business need."
+        : "",
+  };
+}
+
 function validateBusinessRankingAgainstSettings({
   ranking,
   post,
@@ -4562,10 +5005,28 @@ function validateBusinessRankingAgainstSettings({
       buyingIntentEvidence,
     );
 
-  // When Settings contain explicit customer problems / buying signals, the
-  // model must map the candidate to one of those exact configured values.
-  // This prevents "they are a founder so they probably need acquisition"
-  // reasoning from becoming a lead.
+  const hardExclusion =
+    detectAutomaticLeadHardExclusion(
+      post,
+      businessProfile,
+    );
+
+  const realWorldBusinessContext =
+    ranking
+      ?.realWorldBusinessContext ===
+      true &&
+    !hardExclusion.excluded;
+
+  const contextExclusionReason =
+    hardExclusion.reason ||
+    cleanString(
+      ranking
+        ?.contextExclusionReason,
+    );
+
+  // Exact configured problem / buying-signal values are still verified when
+  // the model claims those stronger signals. They are no longer mandatory for
+  // lower-intent topic/ICP prospects.
   const configuredProblemValidated =
     configuredCustomerProblems.length ===
       0
@@ -4596,6 +5057,12 @@ function validateBusinessRankingAgainstSettings({
     configuredBuyingSignalValidated &&
     buyingIntentEvidenceVerified;
 
+  const topicAndIcpMatch =
+    ranking?.topicMatch ===
+      true &&
+    ranking?.idealCustomerMatch ===
+      true;
+
   return {
     matchedCustomerProblem,
     matchedBuyingSignal,
@@ -4603,11 +5070,18 @@ function validateBusinessRankingAgainstSettings({
     buyingIntentEvidence,
     problemEvidenceVerified,
     buyingIntentEvidenceVerified,
+    realWorldBusinessContext,
+    contextExclusionReason,
     problemMatch,
     buyingIntentMatch,
+
+    // "settingsMatchValidated" now means that the candidate is grounded in the
+    // saved Business Settings through either a verified problem/buying signal
+    // OR a clear topic + ICP match.
     settingsMatchValidated:
-      problemMatch &&
-      buyingIntentMatch,
+      problemMatch ||
+      buyingIntentMatch ||
+      topicAndIcpMatch,
   };
 }
 
@@ -4685,6 +5159,17 @@ function applyStrictBusinessLeadGate({
           ?.buyingIntentEvidence,
       ),
 
+    realWorldBusinessContext:
+      ranking
+        ?.realWorldBusinessContext ===
+      true,
+
+    contextExclusionReason:
+      cleanString(
+        ranking
+          ?.contextExclusionReason,
+      ),
+
     businessLeadValidated:
       false,
   };
@@ -4716,92 +5201,120 @@ function applyStrictBusinessLeadGate({
     };
   }
 
-  // Automatic buyer discovery is SETTINGS-GROUNDED.
-  // Target-customer fit is supportive context only. The person's own Reddit
-  // words must contain concrete evidence of a configured customer problem AND
-  // a configured buying/need signal. "Likely to need" is never enough.
-  const passedCoreBusinessGates =
-    base.topicMatch &&
-    base.problemMatch &&
-    base.buyingIntentMatch &&
-    base.settingsMatchValidated;
-
+  // The only hard gates for automatic lead discovery are:
+  // 1) this is real-world target-market/prospect context, and
+  // 2) the underlying topic is genuinely related to the customer's market,
+  // product, use case, or business problem.
+  //
+  // Explicit problem and buying intent now determine LEAD QUALITY, not whether
+  // the person is allowed to appear at all.
   if (
-    passedCoreBusinessGates
+    !base.realWorldBusinessContext ||
+    !base.topicMatch
   ) {
-    const adjustedScore =
-      base.idealCustomerMatch
-        ? base.score
-        : Math.max(
-            0,
-            base.score - 4,
-          );
+    const missing = [];
+
+    if (
+      !base.realWorldBusinessContext
+    ) {
+      missing.push(
+        base.contextExclusionReason ||
+        "real-world business context",
+      );
+    }
+
+    if (!base.topicMatch) {
+      missing.push(
+        "business/topic relevance",
+      );
+    }
 
     return {
       ...base,
 
       score:
-        adjustedScore,
+        Math.min(
+          base.score,
+          29,
+        ),
 
       matchesIntent:
-        true,
+        false,
 
       businessLeadValidated:
-        true,
+        false,
+
+      reason:
+        `Rejected because the candidate failed: ${[
+          ...new Set(
+            missing,
+          ),
+        ].join(", ")}.`,
     };
   }
 
-  const missing = [];
+  const directBuyer =
+    base.problemMatch &&
+    base.buyingIntentMatch;
 
-  if (!base.topicMatch) {
-    missing.push(
-      "business/topic relevance",
-    );
-  }
+  const problemFirst =
+    base.problemMatch &&
+    !base.buyingIntentMatch;
 
-  if (!base.problemMatch) {
-    missing.push(
-      "explicit configured customer-problem evidence",
-    );
-  }
+  const targetMarketProspect =
+    !base.problemMatch &&
+    base.idealCustomerMatch;
 
-  if (
-    !base.buyingIntentMatch
+  let adjustedScore =
+    base.score;
+
+  if (directBuyer) {
+    adjustedScore =
+      Math.max(
+        70,
+        adjustedScore,
+      );
+  } else if (problemFirst) {
+    adjustedScore =
+      Math.max(
+        AUTOMATIC_LEAD_TOP_UP_MIN_SCORE,
+        Math.min(
+          84,
+          adjustedScore,
+        ),
+      );
+  } else if (
+    targetMarketProspect
   ) {
-    missing.push(
-      "explicit configured buying/need evidence",
-    );
-  }
-
-  if (
-    !base.settingsMatchValidated
-  ) {
-    missing.push(
-      "Settings-grounded evidence",
-    );
+    adjustedScore =
+      Math.max(
+        40,
+        Math.min(
+          69,
+          adjustedScore,
+        ),
+      );
+  } else {
+    // Topic-only overlap can still be useful retrieval evidence, but it is not
+    // strong enough to become a customer-facing Lead by itself.
+    adjustedScore =
+      Math.min(
+        54,
+        adjustedScore,
+      );
   }
 
   return {
     ...base,
 
     score:
-      Math.min(
-        base.score,
-        29,
-      ),
+      adjustedScore,
 
     matchesIntent:
-      false,
+      true,
 
     businessLeadValidated:
-      false,
-
-    reason:
-      `Rejected because the candidate failed: ${[
-        ...new Set(
-          missing,
-        ),
-      ].join(", ")}.`,
+      true,
   };
 }
 
@@ -4957,7 +5470,9 @@ async function rankRedditPostsByIntent(
 
     "Do not give two candidates the same high score when one has clearly stronger or more direct evidence than the other.",
 
-    "Set matchesIntent to true only when the requested target and required relationship or action match and the score is at least 60.",
+    strictBusinessLeadValidation
+      ? "For automatic business lead discovery, set matchesIntent=true only for useful business prospects scoring 60 or higher. Explicit buying intent is not required, but the evidence must be strong enough to justify a customer-facing Lead."
+      : "Set matchesIntent to true only when the requested target and required relationship or action match and the score is at least 60.",
 
     "Keep reasons short, factual, and based only on evidence contained in the candidate.",
 
@@ -4974,71 +5489,42 @@ async function rankRedditPostsByIntent(
     strictBusinessLeadValidation
   ) {
     baseInstructions.push(
-      "This request is automatic BUSINESS LEAD discovery. Keep unrelated candidates out, but preserve useful recall so a Run can return a practical shortlist.",
-
-      "Before evaluating buying intent, verify whether the underlying subject matter is actually relevant to the business, product, service, customer problem, use case, or market described by the original request.",
-
-      "Never treat abstract semantic similarity as business relevance.",
-
-      "Generic words such as help, advice, struggle, problem, solution, recommendations, service, tool, current solution, frustration, difficulty, need, improve, or looking for do NOT establish business relevance by themselves.",
-
-      "A buying signal only counts when that signal is about the business's actual product category, customer problem, use case, market, or a closely related outcome.",
-
-      "If a person is discussing an unrelated personal, social, medical, mental-health, relationship, entertainment, hobby, political, educational, spiritual, or general-life issue, reject them unless that subject is explicitly what the business sells or solves.",
-
-      "For example, a person discussing social anxiety, trauma, relationships, personal wellbeing, or general life advice is not a lead for a customer-acquisition platform merely because the post includes words such as problem, help, advice, solution, struggle, or recommendations.",
-
-      "Do not invent a commercial connection that the candidate does not actually show.",
-
-      "Do NOT require the author to explicitly state a job title, company type, or words such as founder, SaaS, agency, or business when their own post clearly shows that they are operating, building, selling, marketing, or growing something in the target market.",
-
-      "Treat ideal-customer fit as plausible when the author's problem and surrounding business context reasonably imply the target customer. Lack of an explicit identity label is not an ICP mismatch.",
-
-      "Set idealCustomerMatch to false only when the evidence actually points away from the defined customer type or there is no credible business context at all.",
-
-      "The candidate's actual problem, need, search, frustration, comparison, or desired outcome must plausibly be something the business solves.",
-
-      "The candidate must show actual buying, help-seeking, solution-seeking, switching, comparison, recommendation-seeking, frustration with the current approach, or otherwise commercially useful intent related to that relevant problem.",
-
+      "This request is automatic BUSINESS LEAD discovery. Optimize for a useful ranked prospect list, not an ultra-strict ready-to-buy filter.",
+      "Use a tiered model: direct buyers first, problem-fit prospects second, target-market/topic prospects third.",
+      "A candidate does NOT need explicit buying intent to be returned.",
+      "A candidate does NOT need to quote one of the configured customer problems to be returned when they clearly fit the target market and are discussing the relevant business topic.",
+      "The hard exclusion boundary is relevance: unrelated personal/social/medical/mental-health/relationship/entertainment/general-life content, clearly wrong-market people, and fictional/simulated/in-game business contexts must stay out.",
+      "Also hard-reject obvious wrong-vertical false positives. Example: if the business targets automotive repair shops, shoe repair, appliance repair, phone/computer repair, home repair, and similar unrelated repair businesses are not valid prospects.",
+      "For B2B automotive/shop-operations settings, reject consumer or DIY vehicle-repair discussions when the author is only asking how to fix/diagnose their own car and there is no credible shop/operator context.",
+      "Reject posts whose primary purpose is recruiting or advertising a job opening when the saved business does not sell recruiting/staffing and the post contains no separate operational problem or solution need.",
+      "Reject subreddit rules, welcome/introductions, recurring community/meta threads, and similar posts that do not provide actual prospect evidence.",
+      "Generic words such as help, advice, struggle, problem, solution, recommendations, service, tool, frustration, difficulty, need, improve, or looking for do NOT establish business relevance by themselves.",
+      "A candidate must represent a REAL-WORLD person, company, team, buyer, operator, or plausible target-market participant. If the saved Business Settings target consumers, a real individual can qualify; if they target businesses, require credible business/operator context.",
+      "Fictional companies, role-play businesses, in-game organizations, game clans or guilds, simulated economies, parody businesses, and joke companies are NOT business leads unless the Business Settings explicitly target that market.",
+      "For every candidate return realWorldBusinessContext. Treat this field as real-world relevant prospect context: set it true for genuine non-fiction target-market activity, including business/operator discussions for B2B settings or real consumer need/discussion for B2C settings. It does NOT require an explicit purchase request.",
+      "Do not invent a commercial connection the candidate does not show.",
+      "The subreddit name and parent-post topic are valid SUPPORTING context for topicMatch and idealCustomerMatch. A narrowly relevant subreddit such as a repair-shop-owner, SaaS-founder, agency-owner, realtor, or other industry/operator community can materially support target-market fit.",
+      "Subreddit or parent-post context must NEVER be used as verbatim problemEvidence or buyingIntentEvidence, and must not invent a problem the author did not express.",
+      "Do NOT require the author to explicitly state a job title, company type, or words such as founder, owner, SaaS, agency, or business when their own post/comment plus surrounding Reddit context make the target-market role reasonably clear.",
       "For each candidate return topicMatch, idealCustomerMatch, problemMatch, and buyingIntentMatch.",
-
-      "topicMatch is true only when the candidate's underlying subject is materially related to the business, product category, use case, market, or outcome.",
-
-      "idealCustomerMatch is true when the author explicitly fits the target OR when their business context and problem make that fit reasonably plausible. Do not demand an explicit role label.",
-
-      "problemMatch is true only when the actual problem, use case, need, or desired outcome expressed by the author is something the business plausibly solves.",
-
-      "buyingIntentMatch is true when the author's own words show a relevant need, active search, frustration, recommendation request, comparison, switch consideration, desire for help, inability to achieve the outcome, or another credible signal that could make them a potential customer.",
-
-      "A candidate may receive matchesIntent=true when topicMatch, problemMatch, and buyingIntentMatch are true. idealCustomerMatch increases confidence but is not a mandatory identity gate when the business context is otherwise clear.",
-
-      "If topicMatch or problemMatch is false, the score must be below 30.",
-
-      "If topic and problem are relevant but buyingIntentMatch is false, the score must be below 60.",
-
-      "If only idealCustomerMatch is uncertain, do not force the score below 60. Score the candidate according to the strength of the relevant business problem and intent.",
-
-      "Do not allow keyword overlap, semantic similarity, or generic help-seeking to override these rules.",
-
-      "The structured businessSettings object supplied with the batch is the AUTHORITATIVE source of truth. Do not invent a customer problem, buying signal, target customer, use case, or desired outcome that is not represented there.",
-
-      "Target-customer fit by itself can NEVER make someone a lead. A founder, SaaS company, agency, freelancer, or other configured ICP is not a lead merely because they might eventually need the product.",
-
-      "Never use reasoning such as likely to need, probably needs, may need, could benefit from, likely wants, or similar inferred future need as the basis for problemMatch or buyingIntentMatch.",
-
-      "For problemMatch=true, choose exactly one value from businessSettings.customerProblems that is genuinely expressed or clearly paraphrased by the author's own words. Return that exact configured value in matchedCustomerProblem. If none applies, return an empty string and set problemMatch=false.",
-
-      "For buyingIntentMatch=true, choose exactly one value from businessSettings.buyingSignals that genuinely describes the intent shown by the author's own words AND is about the same relevant business problem. Return that exact configured value in matchedBuyingSignal. If none applies, return an empty string and set buyingIntentMatch=false.",
-
-      "Return problemEvidence and buyingIntentEvidence as short VERBATIM excerpts copied from the candidate author's own words. Do not paraphrase the evidence. The two evidence strings may be the same excerpt when one sentence proves both the problem and intent.",
-
+      "topicMatch=true when the candidate is meaningfully about the configured market, product category, workflow, use case, customer problem, or a closely related business outcome.",
+      "idealCustomerMatch=true when the author explicitly fits the target OR when their own business context plus a narrowly relevant subreddit/topic makes that fit reasonably plausible.",
+      "problemMatch=true only when the author's own words express a configured customer problem or a clear paraphrase of one.",
+      "buyingIntentMatch=true only when the author's own words show relevant solution-seeking, recommendation-seeking, switching/comparison, frustration, active need, or another credible buying/need signal.",
+      "For problemMatch=true, choose exactly one value from businessSettings.customerProblems and return that exact configured value in matchedCustomerProblem. If none applies, return an empty string and set problemMatch=false.",
+      "For buyingIntentMatch=true, choose exactly one value from businessSettings.buyingSignals and return that exact configured value in matchedBuyingSignal. If none applies, return an empty string and set buyingIntentMatch=false.",
+      "Return problemEvidence and buyingIntentEvidence as short VERBATIM excerpts from the candidate author's own words. If a signal is absent, return an empty evidence string instead of rejecting the candidate.",
       "For Reddit comments, problemEvidence and buyingIntentEvidence must come from the comment text, never from parentTitle. For Reddit posts, evidence may come from the post title or body.",
-
-      "If you cannot quote the author's own words that prove the configured problem and configured buying/need signal, reject the candidate even if they fit the ideal customer profile.",
-
-      "Example rejection: a B2B SaaS founder looking for a finance cofounder is NOT a customer-acquisition lead unless their own post also explicitly expresses a configured acquisition/customer/lead problem. Being a SaaS founder is not enough.",
-
-      "The reason must describe what the person explicitly said. Do not justify a match with assumptions about what people like them are likely to need.",
+      "Score 85-100 for strong direct buyers with clear problem + intent.",
+      "Score 65-84 for strong problem-fit prospects, including people clearly struggling with a relevant business issue even if they are not explicitly shopping yet.",
+      "Score 45-64 for clear target-market/ICP prospects discussing a relevant business topic without an explicit problem or buying signal.",
+      "Score 35-44 for weaker but still legitimate real-world business-topic prospects that may be useful as fallback leads.",
+      "Score 0-29 for unrelated, wrong-market, fictional/non-commercial, or unsupported matches.",
+      "Set matchesIntent=true for valid customer-facing business prospects in the 60-100 range. Buying intent affects score and priority; it is not a mandatory inclusion gate.",
+      "Target-customer fit by itself is not enough if the candidate is discussing an unrelated topic. Topic relevance must still be real.",
+      "A founder, shop owner, agency, freelancer, or other configured ICP is not automatically a high-intent buyer merely because they may eventually need the product.",
+      "Keep reasons short and factual. State whether the person is a direct buyer, problem-fit prospect, or broader target-market/topic prospect based on the available evidence.",
+      "For every ACCEPTED candidate, write the reason positively: explain the concrete market, operator, problem, or intent evidence that makes the person worth showing. Do not use a negative reason such as 'the post does not show the author asking for help' for a candidate you still accept.",
     );
   }
 
@@ -5100,6 +5586,16 @@ async function rankRedditPostsByIntent(
         "boolean",
     };
 
+    resultProperties.realWorldBusinessContext = {
+      type:
+        "boolean",
+    };
+
+    resultProperties.contextExclusionReason = {
+      type:
+        "string",
+    };
+
     resultProperties.matchedCustomerProblem = {
       type:
         "string",
@@ -5125,6 +5621,8 @@ async function rankRedditPostsByIntent(
       "idealCustomerMatch",
       "problemMatch",
       "buyingIntentMatch",
+      "realWorldBusinessContext",
+      "contextExclusionReason",
       "matchedCustomerProblem",
       "matchedBuyingSignal",
       "problemEvidence",
@@ -5536,6 +6034,17 @@ async function rankRedditPostsByIntent(
                   .buyingIntentMatch ===
                 true,
 
+              realWorldBusinessContext:
+                result
+                  .realWorldBusinessContext ===
+                true,
+
+              contextExclusionReason:
+                cleanString(
+                  result
+                    .contextExclusionReason,
+                ),
+
               matchedCustomerProblem:
                 cleanString(
                   result
@@ -5602,6 +6111,12 @@ async function rankRedditPostsByIntent(
               buyingIntentEvidence:
                 "",
 
+              realWorldBusinessContext:
+                false,
+
+              contextExclusionReason:
+                "",
+
               problemMatch:
                 false,
 
@@ -5661,6 +6176,23 @@ async function rankRedditPostsByIntent(
               settingsValidation
                 .settingsMatchValidated,
 
+            realWorldBusinessContext:
+              strictBusinessLeadValidation
+                ? settingsValidation
+                    .realWorldBusinessContext
+                : openAiRanking
+                    ?.realWorldBusinessContext ===
+                  true,
+
+            contextExclusionReason:
+              strictBusinessLeadValidation
+                ? settingsValidation
+                    .contextExclusionReason
+                : cleanString(
+                    openAiRanking
+                      ?.contextExclusionReason,
+                  ),
+
             matchedCustomerProblem:
               settingsValidation
                 .matchedCustomerProblem,
@@ -5696,10 +6228,13 @@ async function rankRedditPostsByIntent(
           strictGate.reason,
 
         matchesOriginalIntent:
-          strictGate
-            .matchesIntent &&
-          strictGate.score >=
-            60,
+          strictBusinessLeadValidation
+            ? strictGate
+                .matchesIntent
+            : strictGate
+                .matchesIntent &&
+              strictGate.score >=
+                60,
 
         topicMatch:
           strictGate
@@ -5720,6 +6255,14 @@ async function rankRedditPostsByIntent(
         settingsMatchValidated:
           strictGate
             .settingsMatchValidated,
+
+        realWorldBusinessContext:
+          strictGate
+            .realWorldBusinessContext,
+
+        contextExclusionReason:
+          strictGate
+            .contextExclusionReason,
 
         matchedCustomerProblem:
           strictGate
@@ -6341,11 +6884,11 @@ function buildBusinessLeadIntent(
   profile,
 ) {
   const context = [
-    "Find people on Reddit who are plausible potential customers for this business.",
-
-    "Evidence may come from something the person wrote as a Reddit post or as a Reddit comment.",
-
-    "The person's own words must explicitly show a business problem and buying/need intent that map back to the Business Settings below. Never qualify someone because they merely fit the ideal-customer profile or because they are likely to need the product later.",
+    "Find useful Reddit prospects for this business.",
+    "Return a practical shortlist, not only people who are already ready to buy.",
+    "Rank direct buyers highest, then people clearly experiencing a problem the business solves, then people who clearly fit the target market and are meaningfully discussing the relevant business topic.",
+    "A person does NOT need to use an exact configured problem phrase or buying-signal phrase to be a useful prospect.",
+    "Evidence may come from a Reddit post or comment. The subreddit and parent-post topic may support market/topic context, but they must never be quoted as if the author said them.",
   ];
 
   if (profile.offering) {
@@ -6413,47 +6956,25 @@ function buildBusinessLeadIntent(
   context.push(
     [
       "BUSINESS RELEVANCE REQUIREMENTS:",
-
-      "The Business Settings are authoritative. A candidate is a potential customer only when the person's own words are meaningfully related to the configured product/service AND explicitly express one of the configured customer problems (or a clear paraphrase) together with a configured buying/need signal (or a clear paraphrase).",
-
-      "Ideal-customer and targeting fields are filters/context only. They can increase confidence but can never create a lead without explicit problem + intent evidence from the person's own words.",
-
-      "The candidate must show a relevant configured business problem plus explicit need, buying, help-seeking, recommendation-seeking, comparison, switching, frustration, or search intent about that same problem.",
-
-      "Never infer a need from identity. Do not accept reasoning such as 'they are a SaaS founder, so they likely need customer acquisition' or 'this company probably needs more leads'.",
-
-      "A buying-signal phrase is never sufficient by itself.",
-
-      "Generic language such as needing help, asking for advice, looking for recommendations, looking for a tool, looking for a service, being frustrated, having a problem, comparing options, wanting improvement, or saying a current solution is not working must be rejected when the underlying subject is unrelated to what this business sells.",
-
-      "Do not reinterpret an unrelated personal, social, medical, mental-health, relationship, entertainment, hobby, political, educational, spiritual, or general-life discussion as commercial buying intent merely because its wording resembles one of the configured buying signals.",
-
-      "The problem being discussed must actually be a problem this business plausibly solves.",
-
-      "The solution being sought must plausibly belong to the category this business sells or a directly related category.",
-
-      "Do not require an explicit job title or company label when the author's post itself clearly shows the relevant business context. Someone saying they launched a product and cannot get customers can be a strong lead even if they never literally say 'I am a SaaS founder'.",
-
-      "Ideal-customer identity is supporting evidence, not a reason to discard an otherwise clear buyer merely because their role is implicit.",
-
-      "If the candidate requires an unsupported leap to connect the subject matter to the business, reject it.",
-
-      "Keyword overlap, semantic similarity, or generic help-seeking without business-context alignment is a false positive.",
-
-      "When the underlying topic or problem is unrelated to the business, the candidate is not a lead regardless of how strongly the text sounds like someone needs help.",
-
-      "Example: a post about trauma, social anxiety, relationships, personal wellbeing, or general life advice is not relevant to a customer-acquisition platform unless the post itself also contains genuine business/customer-acquisition context.",
+      "Use tiered relevance instead of an all-or-nothing buyer gate.",
+      "Tier 1: direct buyer intent — the person is actively asking for a tool, service, recommendation, alternative, help, or solution related to what this business sells.",
+      "Tier 2: problem fit — the person clearly has a real business problem, frustration, workflow issue, or desired outcome this business plausibly solves, even if they are not actively shopping yet.",
+      "Tier 3: target-market/topic fit — the person clearly operates in or plausibly belongs to the configured target market and is discussing a business topic closely related to the product, use case, workflow, or market. This can still be a useful prospect even without an explicit problem or buying signal.",
+      "The subreddit name is valid supporting context for topic and ideal-customer fit when it is narrowly relevant to the target market. For example, participation in a repair-shop-owner community can support an auto-repair-business fit. Subreddit context alone must not invent a problem or buying intent.",
+      "Do not require an explicit job title or exact company label when the person's post, comment, parent topic, and subreddit together make their target-market role reasonably clear.",
+      "Configured customer problems and buying signals are ranking signals, not mandatory gates for every returned prospect.",
+      "Never manufacture a problem or buying intent. If it is not present, simply classify the person as a lower-intent topic/market prospect instead of rejecting them.",
+      "Hard-reject content only when it is materially unrelated to the configured business/market, clearly the wrong audience, fictional/simulated/in-game when the business targets real companies, or obviously personal/social/medical/mental-health/relationship/entertainment/general-life content with no real business connection.",
+      "Also hard-reject obvious wrong-vertical matches, consumer/DIY activity when the saved target is a B2B operator, recruiting-only job listings when recruiting is not what the business sells, and community/rules/welcome/meta threads that contain no prospect evidence.",
+      "Do not reinterpret unrelated personal language as commercial intent merely because words such as help, problem, struggle, solution, advice, or recommendations overlap.",
+      "Keep providers primarily promoting a directly competing service, obvious job seekers, bots, and irrelevant commenters out of the lead list.",
     ].join(
       " ",
     ),
   );
 
   context.push(
-    "Reject providers promoting their own competing service, generic discussion with no relevant need, job seekers, irrelevant commenters, and keyword-only matches.",
-  );
-
-  context.push(
-    "For comments, use the commenter's own text as the main evidence. The parent post only provides topic context and must not be treated as something the commenter said.",
+    "For comments, the commenter's own text is the main evidence for their problem and buying intent. The parent post and subreddit may support topic/market context, but must not be treated as words the commenter wrote.",
   );
 
   return context.join(
@@ -6461,185 +6982,284 @@ function buildBusinessLeadIntent(
   );
 }
 
+function buildBusinessLeadRetrievalIntent(
+  profile,
+) {
+  const parts = [
+    "Find Reddit conversations likely to contain useful prospects for this business.",
+    "This is RETRIEVAL, not final qualification.",
+    "Favor high recall: search broad market/category terms and natural problem language people actually use.",
+    "Do not require the Reddit search query itself to contain explicit buying intent, a product name, or the full solution category.",
+    "The later relevance ranker will prioritize direct buyers and problem-fit prospects, then use relevant target-market/topic prospects as fallback.",
+  ];
+
+  if (
+    profile
+      .targetCustomers
+      .length >
+    0
+  ) {
+    parts.push(
+      `Target customers / markets: ${profile.targetCustomers.join(", ")}`,
+    );
+  }
+
+  if (
+    profile
+      .targetDetails
+      .length >
+    0
+  ) {
+    parts.push(
+      `Targeting context: ${profile.targetDetails.join(", ")}`,
+    );
+  }
+
+  if (
+    profile
+      .customerProblems
+      .length >
+    0
+  ) {
+    parts.push(
+      `Problems to retrieve conversations around: ${profile.customerProblems.join(", ")}`,
+    );
+  }
+
+  if (
+    profile
+      .buyingSignals
+      .length >
+    0
+  ) {
+    parts.push(
+      `Possible intent language: ${profile.buyingSignals.join(", ")}`,
+    );
+  }
+
+  if (profile.industry) {
+    parts.push(
+      `Industry: ${profile.industry}`,
+    );
+  }
+
+  parts.push(
+    "Generate short Reddit searches such as a market noun, role noun, pain phrase, or market + pain combination. Avoid overly specific full-sentence searches.",
+  );
+
+  return parts.join(
+    "\n",
+  );
+}
+
 function buildBusinessLeadSearchSignals(
   profile,
 ) {
-  // Search from the problem + buying-signal fields the customer explicitly
-  // configured. ICP/targeting terms are context, not standalone lead signals.
-  // This avoids retrieving "any SaaS founder" and then inventing a need.
-  const directBuyingSignals =
-    Array.isArray(
-      profile.buyingSignals,
-    )
-      ? [
-          ...profile.buyingSignals,
-        ]
-      : [];
+  // SIMPLE POST-FIRST RETRIEVAL:
+  // Search Reddit the way a person would: use the saved market/topic phrases
+  // directly (for example "car repair", "repair shop", "shop management").
+  // Do NOT build exact buyer-title queries or market + pain combinations here.
+  // Problems, buying signals, and ICP details belong mainly in the AI ranker.
 
-  const directProblems =
-    Array.isArray(
-      profile.customerProblems,
-    )
-      ? [
-          ...profile.customerProblems,
-        ]
-      : [];
+  const normalizeList =
+    (values) =>
+      (
+        Array.isArray(
+          values,
+        )
+          ? values
+          : []
+      )
+        .map(
+          (value) =>
+            cleanString(
+              value,
+            )
+              .replace(
+                /\s+/g,
+                " ",
+              )
+              .trim(),
+        )
+        .filter(
+          (value) =>
+            value &&
+            value.length >=
+              3,
+        );
 
-  const targetContext = [
-    ...(
-      Array.isArray(
-        profile.targetCustomers,
+  const unique =
+    (values) => [
+      ...new Map(
+        values
+          .filter(Boolean)
+          .map((value) => [
+            value.toLowerCase(),
+            value,
+          ]),
+      ).values(),
+    ];
+
+  const compactBuyerPhrase =
+    (value) =>
+      cleanString(
+        value,
       )
-        ? profile.targetCustomers
-        : []
-    ),
-    ...(
-      Array.isArray(
-        profile.targetDetails,
-      )
-        ? profile.targetDetails
-        : []
-    ),
-  ]
-    .map(
-      (value) =>
+        .replace(
+          /\b(?:owners?|managers?|founders?|operators?|directors?|executives?|teams?|companies|company|businesses)\b/gi,
+          " ",
+        )
+        .replace(
+          /\s+/g,
+          " ",
+        )
+        .trim();
+
+  const isUsefulTopic =
+    (value) => {
+      const normalized =
         cleanString(
           value,
-        ),
-    )
-    .filter(
-      Boolean,
-    )
-    .slice(
-      0,
-      8,
-    );
+        )
+          .toLowerCase()
+          .trim();
 
-  // Contextual searches are always anchored to a configured problem/signal.
-  // We never generate queries such as "SaaS founder looking for help" by
-  // itself, because that retrieves unrelated founder activity.
-  const contextualSignals = [];
+      if (
+        !normalized ||
+        normalized.length < 3
+      ) {
+        return false;
+      }
 
-  for (
-    const context
-    of targetContext
-  ) {
-    for (
-      const problem
-      of directProblems.slice(
-        0,
-        4,
-      )
-    ) {
-      contextualSignals.push(
-        `${context} ${problem}`,
+      return !new Set([
+        "business",
+        "businesses",
+        "company",
+        "companies",
+        "owner",
+        "owners",
+        "manager",
+        "managers",
+        "founder",
+        "founders",
+        "software",
+        "service",
+        "services",
+        "customer",
+        "customers",
+      ]).has(
+        normalized,
       );
-    }
+    };
 
-    for (
-      const signal
-      of directBuyingSignals.slice(
-        0,
-        4,
-      )
-    ) {
-      contextualSignals.push(
-        `${context} ${signal}`,
+  // 1) Primary retrieval = literal topic/market searches.
+  // Targeting is intentionally first because these are the words the user wants
+  // Bantico to search Reddit for.
+  const topicSignals =
+    unique([
+      ...normalizeList(
+        profile.targetDetails,
+      ),
+      ...normalizeList(
+        profile.targetCustomers,
+      ).map(
+        compactBuyerPhrase,
+      ),
+      ...normalizeList([
+        profile.industry,
+        profile.offeringType,
+      ]).map(
+        compactBuyerPhrase,
+      ),
+    ])
+      .filter(
+        isUsefulTopic,
       );
-    }
-  }
 
-  const groups = [
-    directBuyingSignals,
-    directProblems,
-    contextualSignals,
-  ];
+  // 2) Problems and buying signals are only fallback searches. They are not
+  // combined with buyer titles or market phrases.
+  const problemSignals =
+    unique(
+      normalizeList(
+        profile.customerProblems,
+      ),
+    )
+      .filter(
+        isUsefulTopic,
+      );
+
+  const buyingSignals =
+    unique(
+      normalizeList(
+        profile.buyingSignals,
+      ),
+    )
+      .filter(
+        isUsefulTopic,
+      );
 
   const signals = [];
   const seen =
     new Set();
 
-  let groupIndex = 0;
-  let madeProgress = true;
-
-  while (
-    signals.length <
-      AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS &&
-    madeProgress
-  ) {
-    madeProgress = false;
-
-    for (
-      let index = 0;
-      index < groups.length &&
-      signals.length <
-        AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS;
-      index += 1
-    ) {
-      const group =
-        groups[
-          (
-            groupIndex +
-            index
-          ) %
-            groups.length
-        ];
-
-      while (
-        group.length >
-        0
-      ) {
-        const raw =
-          group.shift();
-
-        const value =
-          cleanString(
-            raw,
-          )
-            .replace(
-              /\s+/g,
-              " ",
-            );
-
-        const key =
-          value
-            .toLowerCase();
-
-        if (
-          !value ||
-          value.length < 3 ||
-          seen.has(
-            key,
-          )
-        ) {
-          continue;
-        }
-
-        seen.add(
-          key,
-        );
-
-        signals.push(
+  const pushSignal =
+    (value) => {
+      const normalized =
+        cleanString(
           value,
-        );
+        )
+          .replace(
+            /\s+/g,
+            " ",
+          )
+          .trim();
 
-        madeProgress = true;
-        break;
+      const key =
+        normalized
+          .toLowerCase();
+
+      if (
+        !isUsefulTopic(
+          normalized,
+        ) ||
+        seen.has(
+          key,
+        ) ||
+        signals.length >=
+          AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS
+      ) {
+        return;
       }
-    }
 
-    groupIndex =
-      (
-        groupIndex +
-        1
-      ) %
-      Math.max(
-        groups.length,
-        1,
+      seen.add(
+        key,
       );
-  }
 
-  return signals;
+      signals.push(
+        normalized,
+      );
+    };
+
+  // Search the literal topics first. Example:
+  // "auto repair", "car repair", "repair shop", "garage", "shop management".
+  topicSignals.forEach(
+    pushSignal,
+  );
+
+  // If there is still query capacity, add standalone problem / intent phrases.
+  // Never synthesize combinations such as "garage owner switching software".
+  problemSignals.forEach(
+    pushSignal,
+  );
+
+  buyingSignals.forEach(
+    pushSignal,
+  );
+
+  return signals.slice(
+    0,
+    AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS,
+  );
 }
 
 function normalizeCommentCreatedUtc(
@@ -7185,9 +7805,9 @@ function aggregateRankedEvidenceIntoLeads({
     of rankedItems
   ) {
     // HARD AUTOMATIC LEAD GATE:
-    // Keep unrelated content out by requiring the actual business topic,
-    // explicit Settings-grounded problem evidence, and explicit buying/need
-    // evidence from the author's own words. ICP identity remains soft.
+    // Retrieval is broad and post-first, but only 60+ validated business
+    // prospects are allowed onto the customer-facing Leads page. Explicit
+    // buying intent is optional; strong problem/ICP evidence can still qualify.
     if (
       !item ||
       item
@@ -7196,21 +7816,16 @@ function aggregateRankedEvidenceIntoLeads({
       item
         .businessLeadValidated !==
         true ||
+      item
+        .realWorldBusinessContext !==
+        true ||
       item.topicMatch !==
-        true ||
-      item.problemMatch !==
-        true ||
-      item
-        .buyingIntentMatch !==
-        true ||
-      item
-        .settingsMatchValidated !==
         true ||
       Number(
         item
           .relevanceScore,
       ) <
-        AUTOMATIC_LEAD_TOP_UP_MIN_SCORE
+        AUTOMATIC_LEAD_FALLBACK_MIN_SCORE
     ) {
       continue;
     }
@@ -7236,8 +7851,8 @@ function aggregateRankedEvidenceIntoLeads({
       continue;
     }
 
-    // A Run is meant to surface new people. Existing Lead records stay in the
-    // workspace, but they should not consume one of the 5-10 slots in a new Run.
+    // A Run should surface new people. Existing Lead records remain available
+    // in the workspace but do not consume fresh discovery slots.
     if (
       excludedUsernameKeys.has(
         usernameKey,
@@ -7250,6 +7865,21 @@ function aggregateRankedEvidenceIntoLeads({
       buildLeadEvidenceItem(
         item,
       );
+
+    const leadTier =
+      item.problemMatch ===
+        true &&
+      item.buyingIntentMatch ===
+        true
+        ? "high_intent"
+        : item.problemMatch ===
+            true
+          ? "problem_fit"
+          : item
+                .idealCustomerMatch ===
+              true
+            ? "target_market"
+            : "topic_fit";
 
     const existing =
       leadMap.get(
@@ -7283,6 +7913,8 @@ function aggregateRankedEvidenceIntoLeads({
                 .relevanceScore,
             ) ||
             0,
+
+          leadTier,
 
           whyTheyMatch:
             cleanString(
@@ -7322,7 +7954,7 @@ function aggregateRankedEvidenceIntoLeads({
       .sourceTypes
       .add(
         item.sourceType ||
-          "reddit_post",
+        "reddit_post",
       );
 
     if (
@@ -7339,6 +7971,9 @@ function aggregateRankedEvidenceIntoLeads({
             .relevanceScore,
         ) ||
         0;
+
+      existing.leadTier =
+        leadTier;
 
       existing.whyTheyMatch =
         cleanString(
@@ -7393,69 +8028,18 @@ function aggregateRankedEvidenceIntoLeads({
         first.matchScore,
     );
 
-  const strongLeads =
-    rankedLeads.filter(
+  // Return only customer-facing 60+ prospects, ordered by evidence strength.
+  // Lower-scoring retrieved posts remain useful internally but are not Leads.
+  return rankedLeads
+    .filter(
       (lead) =>
         lead.matchScore >=
-        AUTOMATIC_LEAD_MIN_SCORE,
-    );
-
-  if (
-    strongLeads.length >=
-    AUTOMATIC_LEAD_TARGET_MIN_RESULTS
-  ) {
-    return strongLeads.slice(
+        AUTOMATIC_LEAD_FALLBACK_MIN_SCORE,
+    )
+    .slice(
       0,
       AUTOMATIC_LEAD_MAX_RESULTS,
     );
-  }
-
-  // If fewer than five 60+ leads survived, top up only with candidates that
-  // still passed the same hard topic/problem/buying-intent gates. The only
-  // relaxation is the numeric confidence score (55-59), which gives each Run
-  // a useful list without reintroducing unrelated keyword matches.
-  const selected = [
-    ...strongLeads,
-  ];
-
-  const selectedUsernames =
-    new Set(
-      selected.map((lead) =>
-        lead.redditUsername.toLowerCase(),
-      ),
-    );
-
-  for (const lead of rankedLeads) {
-    if (
-      selected.length >=
-      AUTOMATIC_LEAD_TARGET_MIN_RESULTS
-    ) {
-      break;
-    }
-
-    const usernameKey =
-      lead.redditUsername.toLowerCase();
-
-    if (
-      selectedUsernames.has(
-        usernameKey,
-      ) ||
-      lead.matchScore <
-        AUTOMATIC_LEAD_TOP_UP_MIN_SCORE
-    ) {
-      continue;
-    }
-
-    selected.push(lead);
-    selectedUsernames.add(
-      usernameKey,
-    );
-  }
-
-  return selected.slice(
-    0,
-    AUTOMATIC_LEAD_MAX_RESULTS,
-  );
 }
 
 function getRedditLeadRef(
@@ -7657,6 +8241,11 @@ async function saveDiscoveredRedditLeads({
           lead
             .matchScore,
 
+        leadTier:
+          lead
+            .leadTier ||
+          "topic_fit",
+
         whyTheyMatch:
           lead
             .whyTheyMatch,
@@ -7712,7 +8301,8 @@ async function saveDiscoveredRedditLeads({
           lead
             .evidence,
 
-        // The lead exists only after passing strict validation.
+        // The lead passed the real-world business + topic relevance gate.
+        // Problem/buying signals determine quality and priority, not inclusion.
         businessLeadValidated:
           true,
 
@@ -8023,48 +8613,9 @@ async function runAutomaticLeadDiscovery({
       profile,
     );
 
-  // If Settings/website research did not produce enough explicit buying
-  // signals, derive additional Reddit-style searches from the complete
-  // business context.
-  if (
-    searchSignals.length <
-    5
-  ) {
-    try {
-      const generated =
-        await createRedditSearchQueries(
-          fullIntent,
-          openAiApiKey,
-          "people",
-          {
-            beforeOpenAiCall:
-              ensureSourcingReservation,
-
-            onOpenAiUsage:
-              recordOpenAiUsage,
-          },
-        );
-
-      searchSignals =
-        mergeSearchQueries(
-          searchSignals,
-          generated,
-        );
-    } catch (error) {
-      logger.warn(
-        "Automatic Lead query expansion failed",
-        {
-          organisationId,
-          workspaceId,
-
-          error:
-            getErrorMessage(
-              error,
-            ),
-        },
-      );
-    }
-  }
+  // Retrieval queries are generated deterministically from the saved
+  // market, targeting, problem, and buying-signal settings. We intentionally
+  // avoid an extra OpenAI query-expansion call on every Run to keep costs down.
 
   searchSignals =
     searchSignals.slice(
@@ -8300,105 +8851,23 @@ async function runAutomaticLeadDiscovery({
     sortRawLeadEvidence,
   );
 
-  // People can be discovered directly from authors of matching posts.
+  // Automatic Lead discovery is intentionally POST-FIRST and POSTS-ONLY.
+  // Search broad topic posts, then let the AI qualify the author. This keeps the
+  // retrieval path simple and avoids unrelated commenters becoming prospects.
   const postCandidates =
     allPosts.slice(
       0,
       AUTOMATIC_LEAD_MAX_POST_CANDIDATES,
     );
 
-  // Zernio's Reddit search endpoint searches posts.
-  // To discover commenters, fetch comments from the strongest matching posts
-  // and treat each comment as separate evidence about that comment author.
-  const commentParents =
-    allPosts
-      .filter(
-        (post) =>
-          Number(
-            post.numComments,
-          ) >
-          0,
-      )
-      .slice(
-        0,
-        AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT,
-      );
+  const commentParents = [];
+  const commentCandidates = [];
 
-  const commentsByParent =
-    await mapWithConcurrency(
-      commentParents,
-      AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY,
-      async (post) => {
-        try {
-          const comments =
-            await searchZernioPostComments({
-              apiKey,
-              accountId,
-              post,
-            });
-
-          return comments.map(
-            (comment) => ({
-              ...comment,
-
-              matchedQueries:
-                post
-                  .matchedQueries ||
-                [],
-            }),
-          );
-        } catch (error) {
-          logger.warn(
-            "Could not fetch comments for automatic Lead discovery",
-            {
-              organisationId,
-              workspaceId,
-
-              postId:
-                getRedditPostIdentity(
-                  post,
-                ),
-
-              error:
-                getErrorMessage(
-                  error,
-                ),
-            },
-          );
-
-          return [];
-        }
-      },
+  const candidateEvidence =
+    postCandidates.slice(
+      0,
+      MAX_RANKING_CANDIDATES,
     );
-
-  const commentCandidates =
-    commentsByParent
-      .flat()
-      .filter(
-        Boolean,
-      )
-      .filter(
-        (comment) =>
-          postIsInsideLookback(
-            comment,
-            cutoffCreatedUtc,
-          ),
-      )
-      .sort(
-        sortRawLeadEvidence,
-      )
-      .slice(
-        0,
-        AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES,
-      );
-
-  const candidateEvidence = [
-    ...postCandidates,
-    ...commentCandidates,
-  ].slice(
-    0,
-    MAX_RANKING_CANDIDATES,
-  );
 
   if (
     candidateEvidence.length ===
@@ -8505,8 +8974,8 @@ async function runAutomaticLeadDiscovery({
           },
           {
             // Critical difference from normal Discover search:
-            // automatic leads must pass the strict business-context gate and
-            // be grounded in the customer's saved Business Settings.
+            // automatic leads use tiered business relevance. Real-world topic
+            // fit is the hard gate; problem and buying intent affect priority.
             strictBusinessLeadValidation:
               true,
 
@@ -8533,11 +9002,6 @@ async function runAutomaticLeadDiscovery({
         ...newlyRankedEvidence,
       ]);
 
-    const existingLeadUsernames =
-      await loadExistingRedditLeadUsernames(
-        workspaceRef,
-      );
-
     const leads =
       aggregateRankedEvidenceIntoLeads({
         rankedItems:
@@ -8546,8 +9010,10 @@ async function runAutomaticLeadDiscovery({
         connectedRedditUsername:
           redditAccount.username,
 
+        // Re-evaluate previously seen people on every Run. Lead documents are
+        // merged by username, so this does not create duplicate records.
         excludedRedditUsernames:
-          existingLeadUsernames,
+          [],
       });
 
     const runId =
@@ -8585,6 +9051,9 @@ async function runAutomaticLeadDiscovery({
         source:
           "businessProfile",
 
+        retrievalMode:
+          "literal_topic_posts_only",
+
         status:
           "completed",
 
@@ -8614,6 +9083,9 @@ async function runAutomaticLeadDiscovery({
         minimumMatchScore:
           AUTOMATIC_LEAD_MIN_SCORE,
 
+        fallbackMinimumMatchScore:
+          AUTOMATIC_LEAD_FALLBACK_MIN_SCORE,
+
         targetMinimumResults:
           AUTOMATIC_LEAD_TARGET_MIN_RESULTS,
 
@@ -8621,6 +9093,9 @@ async function runAutomaticLeadDiscovery({
           AUTOMATIC_LEAD_MAX_RESULTS,
 
         strictBusinessLeadValidation:
+          true,
+
+        tieredBusinessLeadValidation:
           true,
 
         sourcingCreditsBypassed:
@@ -8678,8 +9153,14 @@ async function runAutomaticLeadDiscovery({
       maximumResults:
         AUTOMATIC_LEAD_MAX_RESULTS,
 
+      rawPostCount:
+        allPosts.length,
+
       postCandidateCount:
         postCandidates.length,
+
+      rankedEvidenceCount:
+        rankedEvidence.length,
 
       commentCandidateCount:
         commentCandidates.length,

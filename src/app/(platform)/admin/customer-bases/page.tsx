@@ -18,7 +18,7 @@ type CustomerInviteStatus =
   | "not_sent"
   | "sent"
   | "claimed"
-  | "send_failed";
+  | "send_failed" ;
 
 type CustomerBaseWithInvite =
   CustomerBase & {

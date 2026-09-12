@@ -10,7 +10,6 @@ import {
   useSearchParams,
 } from "next/navigation";
 import {
-  CheckCircle2,
   Loader2,
 } from "lucide-react";
 import {
@@ -426,221 +425,173 @@ function CustomerActivationContent() {
   }
 
   return (
-    <main className="activation-page">
-      <section className="activation-card">
-        <div className="brand">
-          Bantico
-        </div>
-
-        {activated ? (
-          <>
-            <div className="success-icon">
-              <CheckCircle2
-                size={24}
-                strokeWidth={1.7}
+    <div className="relative h-screen overflow-hidden bg-white text-[#414141]">
+      <div className="flex min-h-screen bg-white">
+        <div className="flex min-w-0 flex-grow flex-col">
+          <div className="sticky top-0 z-40 shrink-0 border-b border-black/[0.03] bg-white/95 px-8 pb-0 pt-8 backdrop-blur-sm">
+            <button
+              type="button"
+              aria-label="Bantico home"
+              className="inline-flex items-center gap-2.5"
+            >
+              <img
+                src="/Bantico_logo.svg"
+                alt=""
+                className="h-7 w-7 object-contain"
+                draggable={false}
               />
-            </div>
-
-            <h1>
-              Continue to Reddit
-            </h1>
-
-            <p>
-              {isTest
-                ? "The invitation step is working. Continue to the real Connect Reddit onboarding step."
-                : "Your workspace is activated. Continue to connect your Reddit account."}
-            </p>
-
-            <button
-              type="button"
-              onClick={
-                continueToRedditSetup
-              }
-            >
-              Continue
             </button>
+          </div>
 
-            {isTest ? (
-              <div className="fine-print">
-                Test mode still does not claim or change customer ownership.
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <h1>
-              {isTest
-                ? "Bantico invitation test"
-                : "Your Bantico workspace is ready"}
-            </h1>
+          <div className="activation-scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
+            <div className="mx-auto flex min-h-full w-full max-w-sm flex-col justify-center py-8">
+              {activated ? (
+                <div className="w-full">
+                  <div className="mb-10">
+                    <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
+                      Continue to Reddit
+                    </h1>
 
-            <p>
-              {isTest
-                ? "This is the safe internal test page. Clicking below will not claim a workspace or change any customer data."
-                : "Activate your account to take ownership of the workspace. Next, you&apos;ll connect your Reddit account from this browser."}
-            </p>
+                    <p className="mt-4 text-sm leading-6 text-[#69707d]">
+                      {isTest
+                        ? "The invitation step is working. Continue to the same Reddit connection step your customers will use."
+                        : "Your workspace is activated. Continue to connect your Reddit account."}
+                    </p>
+                  </div>
 
-            {!linkValid ? (
-              <div className="error">
-                This invitation link is incomplete. Ask Bantico to send a new invitation.
-              </div>
-            ) : null}
+                  <button
+                    type="button"
+                    onClick={
+                      continueToRedditSetup
+                    }
+                    className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white transition hover:bg-[#6B64F5]"
+                  >
+                    Continue
+                  </button>
 
-            {error ? (
-              <div className="error">
-                {error}
-              </div>
-            ) : null}
-
-            <button
-              type="button"
-              onClick={
-                activateWorkspace
-              }
-              disabled={
-                busy ||
-                !linkValid
-              }
-            >
-              {busy ? (
-                <>
-                  <Loader2
-                    size={15}
-                    className="spinner"
-                  />
-                  Activating…
-                </>
+                  {isTest ? (
+                    <p className="mt-4 text-[12px] leading-5 text-[#9CA3AF]">
+                      Test mode does not claim or change customer ownership.
+                    </p>
+                  ) : null}
+                </div>
               ) : (
-                isTest
-                  ? "Confirm test"
-                  : "Activate workspace"
+                <div className="w-full">
+                  <div className="mb-10">
+                    <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
+                      {isTest
+                        ? "Bantico invitation test"
+                        : "Your Bantico workspace is ready"}
+                    </h1>
+
+                    <p className="mt-4 text-sm leading-6 text-[#69707d]">
+                      {isTest
+                        ? "Confirm the invitation flow, then continue to the same Reddit setup your customers will see."
+                        : "Activate your account to take ownership of the workspace. Next, you'll connect Reddit from this browser."}
+                    </p>
+                  </div>
+
+                  {!linkValid ? (
+                    <p className="mb-4 text-[12px] leading-5 text-red-600">
+                      This invitation link is incomplete. Ask Bantico to send a new invitation.
+                    </p>
+                  ) : null}
+
+                  {error ? (
+                    <p className="mb-4 text-[12px] leading-5 text-red-600">
+                      {error}
+                    </p>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={
+                      activateWorkspace
+                    }
+                    disabled={
+                      busy ||
+                      !linkValid
+                    }
+                    className="inline-flex h-9 items-center gap-2 rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white transition hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {busy ? (
+                      <>
+                        <Loader2
+                          size={14}
+                          className="animate-spin"
+                        />
+                        Activating...
+                      </>
+                    ) : (
+                      isTest
+                        ? "Confirm test"
+                        : "Activate workspace"
+                    )}
+                  </button>
+
+                  <p className="mt-4 text-[12px] leading-5 text-[#9CA3AF]">
+                    {isTest
+                      ? "Test mode does not create or claim a customer invitation."
+                      : "This invitation is single-use and expires after 7 days."}
+                  </p>
+                </div>
               )}
-            </button>
-
-            <div className="fine-print">
-              {isTest
-                ? "Test mode does not create or claim a customer invitation."
-                : "This invitation is single-use and expires after 7 days."}
             </div>
-          </>
-        )}
-      </section>
+          </div>
 
-      <style jsx>{`
-        .activation-page {
-          width: 100%;
-          min-height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          box-sizing: border-box;
-          padding: 24px;
-          background: #f7f7f8;
-          color: #181925;
-          font-family: "OpenRunde", "Open Runde", "Inter", sans-serif;
+          <footer className="flex w-full shrink-0 flex-col items-center justify-between gap-5 px-8 pb-8 pt-4 text-[12px] text-[#777b79] lg:flex-row">
+            <div>
+              Already have an account?{" "}
+              <button
+                type="button"
+                onClick={() =>
+                  router.push("/login")
+                }
+                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
+              >
+                Log In
+              </button>
+            </div>
+
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Privacy
+              </button>
+
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Terms
+              </button>
+
+              <button
+                type="button"
+                className="transition hover:text-[#414141]"
+              >
+                Learn
+              </button>
+            </div>
+          </footer>
+        </div>
+      </div>
+
+      <style jsx global>{`
+        .activation-scroll-area {
+          scrollbar-width: none !important;
+          -ms-overflow-style: none !important;
         }
 
-        .activation-card {
-          width: 100%;
-          max-width: 460px;
-          box-sizing: border-box;
-          padding: 30px;
-          border-radius: 14px;
-          background: #fff;
-          box-shadow:
-            0 1px 2px rgba(0,0,0,.05),
-            0 0 0 1px rgba(0,0,0,.08);
-        }
-
-        .brand {
-          margin-bottom: 34px;
-          color: #181925;
-          font-size: 18px;
-          line-height: 24px;
-          font-weight: 700;
-          letter-spacing: -.03em;
-        }
-
-        h1 {
-          margin: 0;
-          color: #181925;
-          font-size: 27px;
-          line-height: 34px;
-          font-weight: 600;
-          letter-spacing: -.045em;
-        }
-
-        p {
-          margin: 10px 0 0;
-          color: #747b86;
-          font-size: 14px;
-          line-height: 22px;
-        }
-
-        button {
-          width: 100%;
-          height: 42px;
-          margin-top: 26px;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 8px;
-          border: 0;
-          border-radius: 8px;
-          background: #181925;
-          color: #fff;
-          font: inherit;
-          font-size: 14px;
-          font-weight: 600;
-          cursor: pointer;
-        }
-
-        button:disabled {
-          opacity: .5;
-          cursor: not-allowed;
-        }
-
-        .error {
-          margin-top: 18px;
-          padding: 10px 12px;
-          border-radius: 8px;
-          background: #fff3f0;
-          color: #b42318;
-          font-size: 13px;
-          line-height: 19px;
-        }
-
-        .fine-print {
-          margin-top: 13px;
-          color: #a0a5ae;
-          font-size: 11px;
-          line-height: 17px;
-          text-align: center;
-        }
-
-        .success-icon {
-          width: 42px;
-          height: 42px;
-          margin-bottom: 18px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          border-radius: 999px;
-          background: #effbf2;
-          color: #33a852;
-        }
-
-        .spinner {
-          animation: spin .8s linear infinite;
-        }
-
-        @keyframes spin {
-          to {
-            transform: rotate(360deg);
-          }
+        .activation-scroll-area::-webkit-scrollbar {
+          display: none !important;
+          width: 0 !important;
+          height: 0 !important;
         }
       `}</style>
-    </main>
+    </div>
   );
 }
 

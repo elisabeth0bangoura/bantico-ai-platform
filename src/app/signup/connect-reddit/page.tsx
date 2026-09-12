@@ -892,6 +892,50 @@ export default function ConnectRedditPage() {
     return connected;
   }
 
+  function completeRedditOnboarding() {
+    if (
+      !verifiedRedditConnected
+    ) {
+      return;
+    }
+
+    const {
+      organisationId,
+      workspaceId,
+    } =
+      getWorkspaceIds();
+
+    trackMixpanel(
+      "Onboarding Step Completed",
+      {
+        step:
+          "connect_reddit",
+        stepNumber:
+          10,
+        totalSteps:
+          10,
+        connected:
+          true,
+        skipped:
+          false,
+        redditUsername,
+        redditAccountId,
+        organisationId,
+        workspaceId,
+        funnel:
+          "signup_paid_activation",
+      },
+    );
+
+    /*
+     * Reddit is verified by the backend at this point, so onboarding is
+     * finished and the customer should land directly in their dashboard.
+     */
+    router.replace(
+      "/dashboard",
+    );
+  }
+
   useEffect(() => {
     /*
      * Hydrate the rest of signup data, but explicitly throw away
@@ -972,7 +1016,53 @@ export default function ConnectRedditPage() {
               typeof window !== "undefined" &&
               window.location.search.length > 1;
 
-            await refreshRedditConnection();
+            const connected =
+              await refreshRedditConnection();
+
+            /*
+             * A successful OAuth return should finish onboarding immediately.
+             * We do not auto-redirect merely because an already-connected user
+             * revisits this page; this only happens after the external Reddit
+             * connection flow returned to Bantico.
+             */
+            if (
+              connected &&
+              returnedFromRedditConnectRef.current
+            ) {
+              const {
+                organisationId,
+                workspaceId,
+              } =
+                getWorkspaceIds();
+
+              trackMixpanel(
+                "Onboarding Step Completed",
+                {
+                  step:
+                    "connect_reddit",
+                  stepNumber:
+                    10,
+                  totalSteps:
+                    10,
+                  connected:
+                    true,
+                  skipped:
+                    false,
+                  organisationId,
+                  workspaceId,
+                  funnel:
+                    "signup_paid_activation",
+                  completionSource:
+                    "reddit_oauth_return",
+                },
+              );
+
+              router.replace(
+                "/dashboard",
+              );
+
+              return;
+            }
 
             /*
              * Clean any provider/return query parameters after
@@ -1205,43 +1295,7 @@ export default function ConnectRedditPage() {
   }
 
   function handleContinue() {
-    if (
-      !verifiedRedditConnected
-    ) {
-      return;
-    }
-
-    const {
-      organisationId,
-      workspaceId,
-    } =
-      getWorkspaceIds();
-
-    trackMixpanel(
-      "Onboarding Step Completed",
-      {
-        step:
-          "connect_reddit",
-        stepNumber:
-          10,
-        totalSteps:
-          10,
-        connected:
-          true,
-        skipped:
-          false,
-        redditUsername,
-        redditAccountId,
-        organisationId,
-        workspaceId,
-        funnel:
-          "signup_paid_activation",
-      },
-    );
-
-    router.push(
-      "/dashboard",
-    );
+    completeRedditOnboarding();
   }
 
 

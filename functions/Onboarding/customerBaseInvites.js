@@ -392,41 +392,138 @@ function buildInviteEmailHtml({
   const safeName =
     escapeHtml(ownerName);
 
+  const safeInviteUrl =
+    escapeHtml(inviteUrl);
+
   const greeting =
     safeName
       ? `Hi ${safeName},`
       : "Hi,";
 
-  return `<!doctype html>
-<html>
-  <body style="margin:0;padding:0;background:#f6f7f8;font-family:Arial,Helvetica,sans-serif;color:#181925;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f6f7f8;padding:32px 16px;">
-      <tr>
-        <td align="center">
-          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#ffffff;border-radius:14px;border:1px solid #e8eaed;">
-            <tr>
-              <td style="padding:30px;">
-                <div style="font-size:18px;font-weight:700;margin-bottom:28px;">Bantico</div>
-                <div style="font-size:15px;line-height:24px;margin-bottom:14px;">${greeting}</div>
-                <h1 style="font-size:24px;line-height:31px;margin:0 0 14px;font-weight:650;letter-spacing:-0.02em;">
-                  Your ${safeCompany} workspace is ready
-                </h1>
-                <p style="font-size:15px;line-height:24px;color:#5f6672;margin:0 0 24px;">
-                  Your Bantico workspace has been prepared for you. Activate your account to take ownership of the workspace and connect your Reddit account.
-                </p>
-                <a href="${escapeHtml(inviteUrl)}" style="display:inline-block;background:#181925;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 18px;border-radius:8px;">
-                  ${isTest ? "Open test page" : "Activate workspace"}
-                </a>
-                <p style="font-size:12px;line-height:19px;color:#9298a2;margin:26px 0 0;">
-                  ${isTest
-                    ? "This is an internal Bantico test email. No customer workspace will be claimed or changed."
-                    : "This invitation expires in 7 days and can only be claimed once."}
-                </p>
-              </td>
-            </tr>
-          </table>
-        </td>
-      </tr>
+  const preheader =
+    isTest
+      ? "This is a Bantico customer invitation test."
+      : `Your ${safeCompany} workspace is ready on Bantico.`;
+
+  const actionLabel =
+    isTest
+      ? "Open the test activation page"
+      : "Activate your Bantico workspace";
+
+  const introCopy =
+    isTest
+      ? `I wanted to send myself the exact invitation experience before using it with customers. This is the same email layout a customer will receive for their ${safeCompany} workspace.`
+      : `I’m Elisabeth, the founder of <span style="color:#4966CE">Bantico</span>. I’ve set up your ${safeCompany} workspace and wanted to make sure you can get into it properly.`;
+
+  const secondCopy =
+    isTest
+      ? `The activation link below is running in safe test mode. It will let me verify the invitation and Reddit onboarding flow without changing workspace ownership.`
+      : `Use the link below to activate your account. Once you’re in, the next step is to connect Reddit so <span style="color:#4966CE">Bantico</span> can start bringing your conversations and opportunities into your workspace.`;
+
+  const footerCopy =
+    isTest
+      ? "This is an internal Bantico test email. No customer workspace ownership will be changed."
+      : "You are receiving this email because a Bantico workspace was created for you.";
+
+  return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html dir="ltr" lang="en">
+  <head>
+    <meta content="width=device-width" name="viewport" />
+    <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
+    <meta name="x-apple-disable-message-reformatting" />
+    <meta content="IE=edge" http-equiv="X-UA-Compatible" />
+    <meta content="telephone=no,address=no,email=no,date=no,url=no" name="format-detection" />
+    <title>${preheader}</title>
+  </head>
+
+  <body
+    dir="ltr"
+    lang="en"
+    style="margin:0;padding:0;background:#ffffff;color:#2b2b2d;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif"
+  >
+    <div
+      style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0"
+      data-skip-in-text="true"
+    >
+      ${preheader}
+    </div>
+
+    <table
+      border="0"
+      width="100%"
+      cellpadding="0"
+      cellspacing="0"
+      role="presentation"
+      align="center"
+      style="width:100%;border-collapse:collapse"
+    >
+      <tbody>
+        <tr>
+          <td
+            align="center"
+            style="margin:0;padding:44px 28px 36px"
+          >
+            <table
+              align="left"
+              width="100%"
+              border="0"
+              cellpadding="0"
+              cellspacing="0"
+              role="presentation"
+              style="max-width:600px;width:100%;border-collapse:collapse;color:#2b2b2d"
+            >
+              <tbody>
+                <tr>
+                  <td
+                    style="margin:0;padding:0;font-size:15px;line-height:24px;font-weight:400"
+                  >
+                    <p style="margin:0;padding:0">
+                      ${greeting}
+                    </p>
+
+                    <p style="margin:21px 0 0;padding:0">
+                      ${introCopy}
+                    </p>
+
+                    <p style="margin:21px 0 0;padding:0">
+                      ${secondCopy}
+                    </p>
+
+                    <p style="margin:24px 0 0;padding:0">
+                      <a
+                        href="${safeInviteUrl}"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        style="color:#4966CE;text-decoration:none;font-weight:600"
+                      >
+                        ${actionLabel} →
+                      </a>
+                    </p>
+
+                    <p style="margin:21px 0 0;padding:0">
+                      ${isTest
+                        ? "If this opens correctly, the email invitation and activation route are working."
+                        : "The invitation is valid for 7 days and can only be claimed once."}
+                    </p>
+
+                    <p style="margin:21px 0 0;padding:0">
+                      Elisabeth
+                    </p>
+
+                    <p
+                      style="margin:42px 0 0;padding:0;font-size:12px;line-height:18px;color:#9CA3AF;text-align:left"
+                    >
+                      ${footerCopy}
+                      <br />
+                      <span style="color:#4966CE">Bantico</span>, 20 Wenlock Road, London N1 7GU, England
+                    </p>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      </tbody>
     </table>
   </body>
 </html>`;

@@ -185,14 +185,6 @@ function CustomerActivationContent() {
   const [error, setError] =
     useState("");
 
-  const [activated, setActivated] =
-    useState(false);
-
-  const [nextPath, setNextPath] =
-    useState(
-      "/signup/connect-reddit",
-    );
-
   const linkValid =
     isTest ||
     Boolean(
@@ -209,10 +201,7 @@ function CustomerActivationContent() {
     }
 
     if (isTest) {
-      setNextPath(
-        "/signup/connect-reddit",
-      );
-      setActivated(true);
+      continueToRedditSetup();
       return;
     }
 
@@ -354,12 +343,10 @@ function CustomerActivationContent() {
           "bantico.demoMode",
         );
 
-      setNextPath(
+      router.replace(
         result.next ||
         "/signup/connect-reddit",
       );
-
-      setActivated(true);
     } catch (cause) {
       console.error(
         "Customer workspace activation failed:",
@@ -418,8 +405,7 @@ function CustomerActivationContent() {
         );
     }
 
-    router.push(
-      nextPath ||
+    router.replace(
       "/signup/connect-reddit",
     );
   }
@@ -445,97 +431,53 @@ function CustomerActivationContent() {
 
           <div className="activation-scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
             <div className="mx-auto flex min-h-full w-full max-w-sm flex-col justify-center py-8">
-              {activated ? (
-                <div className="w-full">
-                  <div className="mb-10">
-                    <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
-                      Continue to Reddit
-                    </h1>
+              <div className="w-full">
+                <div className="mb-10">
+                  <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
+                    Your Bantico workspace is ready
+                  </h1>
 
-                    <p className="mt-4 text-sm leading-6 text-[#69707d]">
-                      {isTest
-                        ? "The invitation step is working. Continue to the same Reddit connection step your customers will use."
-                        : "Your workspace is activated. Continue to connect your Reddit account."}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={
-                      continueToRedditSetup
-                    }
-                    className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white transition hover:bg-[#6B64F5]"
-                  >
-                    Continue
-                  </button>
-
-                  {isTest ? (
-                    <p className="mt-4 text-[12px] leading-5 text-[#9CA3AF]">
-                      Test mode does not claim or change customer ownership.
-                    </p>
-                  ) : null}
-                </div>
-              ) : (
-                <div className="w-full">
-                  <div className="mb-10">
-                    <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
-                      {isTest
-                        ? "Bantico invitation test"
-                        : "Your Bantico workspace is ready"}
-                    </h1>
-
-                    <p className="mt-4 text-sm leading-6 text-[#69707d]">
-                      {isTest
-                        ? "Confirm the invitation flow, then continue to the same Reddit setup your customers will see."
-                        : "Activate your account to take ownership of the workspace. Next, you'll connect Reddit from this browser."}
-                    </p>
-                  </div>
-
-                  {!linkValid ? (
-                    <p className="mb-4 text-[12px] leading-5 text-red-600">
-                      This invitation link is incomplete. Ask Bantico to send a new invitation.
-                    </p>
-                  ) : null}
-
-                  {error ? (
-                    <p className="mb-4 text-[12px] leading-5 text-red-600">
-                      {error}
-                    </p>
-                  ) : null}
-
-                  <button
-                    type="button"
-                    onClick={
-                      activateWorkspace
-                    }
-                    disabled={
-                      busy ||
-                      !linkValid
-                    }
-                    className="inline-flex h-9 items-center gap-2 rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white transition hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:opacity-55"
-                  >
-                    {busy ? (
-                      <>
-                        <Loader2
-                          size={14}
-                          className="animate-spin"
-                        />
-                        Activating...
-                      </>
-                    ) : (
-                      isTest
-                        ? "Confirm test"
-                        : "Activate workspace"
-                    )}
-                  </button>
-
-                  <p className="mt-4 text-[12px] leading-5 text-[#9CA3AF]">
-                    {isTest
-                      ? "Test mode does not create or claim a customer invitation."
-                      : "This invitation is single-use and expires after 7 days."}
+                  <p className="mt-4 text-sm leading-6 text-[#69707d]">
+                    Continue to connect your Reddit account and finish setting up your workspace.
                   </p>
                 </div>
-              )}
+
+                {!linkValid ? (
+                  <p className="mb-4 text-[12px] leading-5 text-red-600">
+                    This invitation link is incomplete. Ask Bantico to send a new invitation.
+                  </p>
+                ) : null}
+
+                {error ? (
+                  <p className="mb-4 text-[12px] leading-5 text-red-600">
+                    {error}
+                  </p>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={
+                    activateWorkspace
+                  }
+                  disabled={
+                    busy ||
+                    !linkValid
+                  }
+                  className="inline-flex h-9 items-center gap-2 rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white transition hover:bg-[#6B64F5] disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  {busy ? (
+                    <>
+                      <Loader2
+                        size={14}
+                        className="animate-spin"
+                      />
+                      Continuing...
+                    </>
+                  ) : (
+                    "Continue"
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 

@@ -56,6 +56,12 @@ const WORKSPACE_ID_KEY =
 const SIGNUP_EMAIL_KEY =
   "bantico.signup.email";
 
+const INTERNAL_TEST_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+
+const INTERNAL_TEST_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
+
 function errorMessage(
   error: unknown,
 ) {
@@ -183,6 +189,11 @@ function CustomerActivationContent() {
   const [activated, setActivated] =
     useState(false);
 
+  const [nextPath, setNextPath] =
+    useState(
+      "/signup/connect-reddit",
+    );
+
   const linkValid =
     isTest ||
     Boolean(
@@ -199,6 +210,9 @@ function CustomerActivationContent() {
     }
 
     if (isTest) {
+      setNextPath(
+        "/signup/connect-reddit",
+      );
       setActivated(true);
       return;
     }
@@ -341,17 +355,12 @@ function CustomerActivationContent() {
           "bantico.demoMode",
         );
 
-      setActivated(true);
-
-      window.setTimeout(
-        () => {
-          router.replace(
-            result.next ||
-            "/signup/connect-reddit",
-          );
-        },
-        350,
+      setNextPath(
+        result.next ||
+        "/signup/connect-reddit",
       );
+
+      setActivated(true);
     } catch (cause) {
       console.error(
         "Customer workspace activation failed:",
@@ -366,6 +375,54 @@ function CustomerActivationContent() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function continueToRedditSetup() {
+    if (
+      typeof window ===
+      "undefined"
+    ) {
+      return;
+    }
+
+    if (isTest) {
+      /*
+       * Test mode intentionally does not claim or modify any workspace.
+       * It only gives the existing Connect Reddit onboarding page the
+       * internal Bantico workspace context through sessionStorage.
+       */
+      window.sessionStorage
+        .setItem(
+          ORGANISATION_ID_KEY,
+          INTERNAL_TEST_ORGANISATION_ID,
+        );
+
+      window.sessionStorage
+        .setItem(
+          WORKSPACE_ID_KEY,
+          INTERNAL_TEST_WORKSPACE_ID,
+        );
+
+      const currentDraft =
+        readStoredDraft();
+
+      window.sessionStorage
+        .setItem(
+          SIGNUP_DRAFT_KEY,
+          JSON.stringify({
+            ...currentDraft,
+            organisationId:
+              INTERNAL_TEST_ORGANISATION_ID,
+            workspaceId:
+              INTERNAL_TEST_WORKSPACE_ID,
+          }),
+        );
+    }
+
+    router.push(
+      nextPath ||
+      "/signup/connect-reddit",
+    );
   }
 
   return (
@@ -385,16 +442,29 @@ function CustomerActivationContent() {
             </div>
 
             <h1>
-              {isTest
-                ? "Test invitation works"
-                : "Workspace activated"}
+              Continue to Reddit
             </h1>
 
             <p>
               {isTest
-                ? "The email and activation link are working. No workspace data was changed."
-                : "Taking you to Reddit setup…"}
+                ? "The invitation step is working. Continue to the real Connect Reddit onboarding step."
+                : "Your workspace is activated. Continue to connect your Reddit account."}
             </p>
+
+            <button
+              type="button"
+              onClick={
+                continueToRedditSetup
+              }
+            >
+              Continue
+            </button>
+
+            {isTest ? (
+              <div className="fine-print">
+                Test mode still does not claim or change customer ownership.
+              </div>
+            ) : null}
           </>
         ) : (
           <>

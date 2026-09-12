@@ -96,13 +96,13 @@ type DashboardCampaignOutreach = {
 
 type DashboardStats = {
   leadsFound: number;
+  prospectsContacted: number;
   dmsSent: number;
   postsPublished: number;
   commentsPosted: number;
   replies: number;
   interested: number;
-  revenue: number;
-  revenueCurrency: string;
+  responseRate: number;
   replyRate: number;
 };
 
@@ -117,16 +117,92 @@ type CompanySpaceProfile = {
   logoUrl: string;
 };
 
-type DashboardPayment = {
+type DashboardPostOutreachPost = {
   id: string;
-  provider: string;
   status: string;
-  amount: number;
-  currency: string;
-  paidAtMs: number;
-  campaignId: string;
-  redditUsername: string;
+  publishedAtMs: number;
+  scheduledForMs: number;
+  updatedAtMs: number;
+  upvotes: number | null;
+  comments: number | null;
 };
+
+type DashboardSectionId =
+  | "overview"
+  | "acquisition"
+  | "channels"
+  | "pipeline";
+
+const DEFAULT_DASHBOARD_SECTION_ORDER: DashboardSectionId[] = [
+  "overview",
+  "acquisition",
+  "channels",
+  "pipeline",
+];
+
+function normalizeDashboardSectionOrder(
+  value: unknown,
+): DashboardSectionId[] {
+  if (!Array.isArray(value)) {
+    return [
+      ...DEFAULT_DASHBOARD_SECTION_ORDER,
+    ];
+  }
+
+  const allowed =
+    new Set<DashboardSectionId>(
+      DEFAULT_DASHBOARD_SECTION_ORDER,
+    );
+
+  const normalized =
+    value.filter(
+      (
+        item,
+      ): item is DashboardSectionId =>
+        typeof item ===
+          "string" &&
+        allowed.has(
+          item as DashboardSectionId,
+        ),
+    );
+
+  const unique =
+    Array.from(
+      new Set(
+        normalized,
+      ),
+    );
+
+  for (
+    const sectionId of
+      DEFAULT_DASHBOARD_SECTION_ORDER
+  ) {
+    if (
+      !unique.includes(
+        sectionId,
+      )
+    ) {
+      unique.push(
+        sectionId,
+      );
+    }
+  }
+
+  return unique;
+}
+
+function dashboardSectionOrderStorageKey(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return [
+    "bantico",
+    "dashboard",
+    "section-order",
+    organisationId,
+    workspaceId,
+  ].join(":");
+}
 
 type DashboardReply = {
   id: string;
@@ -253,192 +329,116 @@ function dashboardNumber(value: unknown) {
   return Number.isFinite(number) && number >= 0 ? number : 0;
 }
 
-function formatDashboardRevenue(
-  amount: number,
-  currency = "USD",
-) {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency || "USD",
-      maximumFractionDigits: Number.isInteger(amount) ? 0 : 2,
-    }).format(amount);
-  } catch {
-    return `$${amount.toFixed(Number.isInteger(amount) ? 0 : 2)}`;
+function dashboardOptionalNumber(
+  ...values: unknown[]
+): number | null {
+  for (const value of values) {
+    if (
+      value === null ||
+      value === undefined ||
+      value === ""
+    ) {
+      continue;
+    }
+
+    const number = Number(value);
+
+    if (
+      Number.isFinite(number) &&
+      number >= 0
+    ) {
+      return number;
+    }
   }
+
+  return null;
 }
 
-function dashboardMoneyNumber(value: unknown) {
-  if (
-    typeof value === "number" &&
-    Number.isFinite(value)
-  ) {
-    return value;
-  }
-
-  if (
-    typeof value === "string" &&
-    value.trim()
-  ) {
-    const parsed = Number(
-      value.replace(
-        /[,$€£\s]/g,
-        "",
-      ),
-    );
-
-    return Number.isFinite(parsed)
-      ? parsed
-      : 0;
-  }
-
-  return 0;
-}
-
-function isSuccessfulDashboardPaymentStatus(value: unknown) {
-  const status =
-    cleanDashboardString(
-      value,
-    ).toLowerCase();
-
-  return [
-    "paid",
-    "succeeded",
-    "success",
-    "completed",
-    "complete",
-    "captured",
-    "settled",
-  ].some(
-    (candidate) =>
-      status === candidate ||
-      status.includes(candidate),
-  );
-}
-
-function normalizeDashboardPaymentAmount(
-  raw: Record<string, unknown>,
-) {
-  const major =
-    dashboardMoneyNumber(
-      raw.amountMajor ??
-      raw.amount_major ??
-      raw.revenue ??
-      raw.value,
-    );
-
-  if (major > 0) {
-    return major;
-  }
-
-  const minor =
-    dashboardMoneyNumber(
-      raw.amountTotal ??
-      raw.amount_total ??
-      raw.amountReceived ??
-      raw.amount_received ??
-      raw.amountPaid ??
-      raw.amount_paid ??
-      raw.totalAmount ??
-      raw.total_amount,
-    );
-
-  if (minor > 0) {
-    return minor / 100;
-  }
-
-  const rawAmount =
-    dashboardMoneyNumber(
-      raw.amount,
-    );
-
-  if (
-    rawAmount > 0 &&
-    (
-      raw.amountInCents === true ||
-      raw.amount_in_cents === true ||
-      raw.minorUnits === true ||
-      raw.minor_units === true
-    )
-  ) {
-    return rawAmount / 100;
-  }
-
-  return rawAmount;
-}
-
-function toDashboardPayment(
+function toDashboardPostOutreachPost(
   id: string,
   raw: Record<string, unknown>,
-): DashboardPayment | null {
+): DashboardPostOutreachPost {
+  const analytics =
+    raw.analytics &&
+    typeof raw.analytics === "object" &&
+    !Array.isArray(raw.analytics)
+      ? raw.analytics as Record<string, unknown>
+      : {};
+
+  const metrics =
+    raw.metrics &&
+    typeof raw.metrics === "object" &&
+    !Array.isArray(raw.metrics)
+      ? raw.metrics as Record<string, unknown>
+      : {};
+
+  const redditMetrics =
+    raw.redditMetrics &&
+    typeof raw.redditMetrics === "object" &&
+    !Array.isArray(raw.redditMetrics)
+      ? raw.redditMetrics as Record<string, unknown>
+      : {};
+
   const status =
     cleanDashboardString(
-      raw.status ??
-      raw.paymentStatus ??
-      raw.payment_status,
+      raw.status,
     ).toLowerCase();
 
-  if (
-    !isSuccessfulDashboardPaymentStatus(
-      status,
-    )
-  ) {
-    return null;
-  }
-
-  const amount =
-    normalizeDashboardPaymentAmount(
-      raw,
-    );
-
-  const paidAtMs =
+  const publishedAtMs =
     dashboardToMillis(
-      raw.paidAt ??
-      raw.paid_at ??
-      raw.succeededAt ??
-      raw.succeeded_at ??
-      raw.completedAt ??
-      raw.completed_at ??
-      raw.createdAt ??
-      raw.created_at ??
-      raw.timestamp ??
-      raw.updatedAt,
+      raw.publishedAt ||
+      raw.published_at ||
+      raw.publishRequestedAt ||
+      (
+        status === "published"
+          ? raw.updatedAt ||
+            raw.createdAt
+          : null
+      ),
     );
-
-  if (
-    amount <= 0 ||
-    paidAtMs <= 0
-  ) {
-    return null;
-  }
 
   return {
     id,
-    provider:
-      cleanDashboardString(
-        raw.provider ??
-        raw.paymentProvider ??
-        raw.payment_provider,
-      ).toLowerCase() ||
-      "payment",
     status,
-    amount,
-    currency:
-      cleanDashboardString(
-        raw.currency,
-      ).toUpperCase() ||
-      "USD",
-    paidAtMs,
-    campaignId:
-      cleanDashboardString(
-        raw.campaignId ??
-        raw.campaign_id,
+    publishedAtMs,
+    scheduledForMs:
+      dashboardToMillis(
+        raw.scheduledFor ||
+        raw.scheduled_for,
       ),
-    redditUsername:
-      normalizeDashboardRedditUsername(
-        raw.redditUsername ??
-        raw.reddit_username ??
-        raw.username,
+    updatedAtMs:
+      dashboardToMillis(
+        raw.updatedAt ||
+        raw.createdAt,
+      ),
+    upvotes:
+      dashboardOptionalNumber(
+        raw.upvotes,
+        raw.score,
+        raw.likes,
+        analytics.upvotes,
+        analytics.score,
+        analytics.likes,
+        metrics.upvotes,
+        metrics.score,
+        metrics.likes,
+        redditMetrics.upvotes,
+        redditMetrics.score,
+        redditMetrics.likes,
+      ),
+    comments:
+      dashboardOptionalNumber(
+        raw.comments,
+        raw.commentCount,
+        raw.comment_count,
+        raw.numComments,
+        raw.num_comments,
+        analytics.comments,
+        analytics.commentCount,
+        metrics.comments,
+        metrics.commentCount,
+        redditMetrics.comments,
+        redditMetrics.commentCount,
       ),
   };
 }
@@ -3123,6 +3123,42 @@ svg {
   opacity: .55;
   background-image: radial-gradient(circle, #8f8f8f 1px, transparent 1.2px);
   background-size: 4px 4px;
+  cursor: grab;
+  touch-action: none;
+  transition: opacity .12s ease;
+}
+
+.sb-drag-handle:hover {
+  opacity: .9;
+}
+
+.sb-drag-handle:active {
+  cursor: grabbing;
+}
+
+.sb-draggable-section {
+  position: relative;
+  transition:
+    opacity .14s ease,
+    transform .14s ease,
+    box-shadow .14s ease;
+}
+
+.sb-draggable-section.sb-section-dragging {
+  opacity: .46;
+}
+
+.sb-draggable-section.sb-section-drop-target::before {
+  content: "";
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  top: -8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--purple-4);
+  pointer-events: none;
 }
 
 .sb-overview-stat {
@@ -3158,25 +3194,19 @@ svg {
 
 .sb-metric-strip {
   width: 100%;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: stretch;
   gap: 12px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding: 0 0 4px;
-  scroll-snap-type: x proximity;
-  overscroll-behavior-x: contain;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
+  padding: 0;
 }
 
 .sb-metric-strip::-webkit-scrollbar { display: none; }
 
 .sb-metric-card {
-  flex: 0 0 clamp(290px, 23vw, 340px);
-  min-width: 290px;
-  scroll-snap-align: start;
-  height: 228px;
+  min-width: 0;
+  width: 100%;
+  height: 196px;
   display: flex;
   flex-direction: column;
   padding: 16px;
@@ -3304,25 +3334,119 @@ svg {
   margin-inline: 0 !important;
 }
 
+.sb-channel-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sb-channel-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sb-channel-card-header {
+  min-height: 72px;
+  padding: 14px 16px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  border-bottom: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-channel-card-title {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.sb-channel-card-description {
+  max-width: 420px;
+  margin-top: 3px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.sb-channel-card-action {
+  height: 26px;
+  flex: 0 0 auto;
+  padding: 0 5px 0 9px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  transition: background .12s ease;
+}
+
+.sb-channel-card-action:hover {
+  background: var(--bg-a2);
+}
+
+.sb-channel-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.sb-channel-metric {
+  min-width: 0;
+  min-height: 108px;
+  padding: 14px 16px;
+  border-right: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-channel-metric:last-child {
+  border-right: 0;
+}
+
+.sb-channel-metric-label {
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+
+.sb-channel-metric-value {
+  margin-top: 7px;
+  color: var(--fg-4);
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: -.025em;
+}
+
+.sb-channel-metric-detail {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+}
+
 .sb-reports {
   overflow: hidden;
 }
 
 .sb-reports .cards {
   display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(340px, 380px);
-  grid-template-columns: none;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding-bottom: 4px;
-  scroll-snap-type: x proximity;
-  overscroll-behavior-x: contain;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
 }
 
 .sb-reports .cards::-webkit-scrollbar {
@@ -3358,9 +3482,25 @@ svg {
   font-size: 12px;
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1280px) {
+  .sb-metric-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .sb-channel-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sb-channel-metric:nth-child(2) {
+    border-right: 0;
+  }
+
+  .sb-channel-metric:nth-child(-n + 2) {
+    border-bottom: 1px solid rgba(24,25,37,.08);
+  }
+
   .sb-reports .cards {
-    grid-auto-columns: minmax(320px, 360px);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -3382,12 +3522,19 @@ svg {
     gap: 8px 16px;
   }
 
-  .sb-metric-strip {
-    grid-auto-columns: minmax(225px, 82vw);
+  .sb-metric-strip,
+  .sb-channel-grid,
+  .sb-reports .cards {
+    grid-template-columns: 1fr;
   }
 
-  .sb-reports .cards {
-    grid-auto-columns: minmax(280px, 86vw);
+  .sb-channel-card-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-channel-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -3861,6 +4008,71 @@ function PostActivityCard({
         </div>
       </div>
     </Card>
+  );
+}
+
+function ChannelPerformanceCard({
+  title,
+  description,
+  href,
+  actionLabel,
+  metrics,
+}: {
+  title: string;
+  description: string;
+  href: string;
+  actionLabel: string;
+  metrics: Array<{
+    label: string;
+    value: string;
+    detail?: string;
+  }>;
+}) {
+  return (
+    <div className="sb-channel-card">
+      <div className="sb-channel-card-header">
+        <div>
+          <div className="sb-channel-card-title">
+            {title}
+          </div>
+
+          <div className="sb-channel-card-description">
+            {description}
+          </div>
+        </div>
+
+        <Link
+          href={href}
+          className="sb-channel-card-action"
+        >
+          {actionLabel}
+          <ArrowRight />
+        </Link>
+      </div>
+
+      <div className="sb-channel-metrics">
+        {metrics.map((metric) => (
+          <div
+            className="sb-channel-metric"
+            key={`${title}-${metric.label}`}
+          >
+            <div className="sb-channel-metric-label">
+              {metric.label}
+            </div>
+
+            <div className="sb-channel-metric-value">
+              {metric.value}
+            </div>
+
+            {metric.detail ? (
+              <div className="sb-channel-metric-detail">
+                {metric.detail}
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -4907,6 +5119,29 @@ export default function BanticoVisitorsFull() {
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
 
+  const [
+    dashboardSectionOrder,
+    setDashboardSectionOrder,
+  ] = useState<
+    DashboardSectionId[]
+  >([
+    ...DEFAULT_DASHBOARD_SECTION_ORDER,
+  ]);
+
+  const [
+    draggedDashboardSection,
+    setDraggedDashboardSection,
+  ] = useState<
+    DashboardSectionId | null
+  >(null);
+
+  const [
+    dashboardDropTarget,
+    setDashboardDropTarget,
+  ] = useState<
+    DashboardSectionId | null
+  >(null);
+
   const {
     user,
     organisationId: activeOrganisationId,
@@ -4945,10 +5180,10 @@ export default function BanticoVisitorsFull() {
   >({});
 
   const [
-    dashboardPayments,
-    setDashboardPayments,
+    dashboardPostOutreachPosts,
+    setDashboardPostOutreachPosts,
   ] = useState<
-    DashboardPayment[]
+    DashboardPostOutreachPost[]
   >([]);
 
   const [
@@ -5005,6 +5240,284 @@ export default function BanticoVisitorsFull() {
       organisationId &&
       workspaceId
   );
+
+  useEffect(() => {
+    if (
+      typeof window ===
+        "undefined"
+    ) {
+      return;
+    }
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardSectionOrder([
+        ...DEFAULT_DASHBOARD_SECTION_ORDER,
+      ]);
+      return;
+    }
+
+    const storageKey =
+      dashboardSectionOrderStorageKey(
+        organisationId,
+        workspaceId,
+      );
+
+    try {
+      const stored =
+        window.localStorage
+          .getItem(
+            storageKey,
+          );
+
+      if (!stored) {
+        setDashboardSectionOrder([
+          ...DEFAULT_DASHBOARD_SECTION_ORDER,
+        ]);
+        return;
+      }
+
+      setDashboardSectionOrder(
+        normalizeDashboardSectionOrder(
+          JSON.parse(
+            stored,
+          ),
+        ),
+      );
+    } catch {
+      setDashboardSectionOrder([
+        ...DEFAULT_DASHBOARD_SECTION_ORDER,
+      ]);
+    }
+  }, [
+    organisationId,
+    workspaceId,
+  ]);
+
+  function persistDashboardSectionOrder(
+    nextOrder:
+      DashboardSectionId[],
+  ) {
+    const normalized =
+      normalizeDashboardSectionOrder(
+        nextOrder,
+      );
+
+    setDashboardSectionOrder(
+      normalized,
+    );
+
+    if (
+      typeof window ===
+        "undefined" ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      window.localStorage
+        .setItem(
+          dashboardSectionOrderStorageKey(
+            organisationId,
+            workspaceId,
+          ),
+          JSON.stringify(
+            normalized,
+          ),
+        );
+    } catch {
+      // Reordering still works for this session even if localStorage is unavailable.
+    }
+  }
+
+  function dashboardSectionVisualOrder(
+    sectionId:
+      DashboardSectionId,
+  ) {
+    const index =
+      dashboardSectionOrder
+        .indexOf(
+          sectionId,
+        );
+
+    return (
+      index >= 0
+        ? index
+        : DEFAULT_DASHBOARD_SECTION_ORDER
+            .indexOf(
+              sectionId,
+            )
+    ) + 10;
+  }
+
+  function startDashboardSectionDrag(
+    event:
+      React.DragEvent<HTMLElement>,
+    sectionId:
+      DashboardSectionId,
+  ) {
+    setDraggedDashboardSection(
+      sectionId,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+
+    event.dataTransfer
+      .setData(
+        "text/plain",
+        sectionId,
+      );
+
+    event.dataTransfer
+      .setData(
+        "application/x-bantico-dashboard-section",
+        sectionId,
+      );
+
+    event.dataTransfer.effectAllowed =
+      "move";
+  }
+
+  function dragOverDashboardSection(
+    event:
+      React.DragEvent<HTMLElement>,
+    sectionId:
+      DashboardSectionId,
+  ) {
+    if (
+      !draggedDashboardSection ||
+      draggedDashboardSection ===
+        sectionId
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+
+    event.dataTransfer.dropEffect =
+      "move";
+
+    if (
+      dashboardDropTarget !==
+        sectionId
+    ) {
+      setDashboardDropTarget(
+        sectionId,
+      );
+    }
+  }
+
+  function dropDashboardSection(
+    event:
+      React.DragEvent<HTMLElement>,
+    targetSectionId:
+      DashboardSectionId,
+  ) {
+    event.preventDefault();
+
+    const transferredSection =
+      event.dataTransfer
+        .getData(
+          "application/x-bantico-dashboard-section",
+        ) ||
+      event.dataTransfer
+        .getData(
+          "text/plain",
+        );
+
+    const sourceSectionId =
+      (
+        draggedDashboardSection ||
+        transferredSection
+      ) as DashboardSectionId;
+
+    if (
+      !DEFAULT_DASHBOARD_SECTION_ORDER
+        .includes(
+          sourceSectionId,
+        ) ||
+      sourceSectionId ===
+        targetSectionId
+    ) {
+      setDraggedDashboardSection(
+        null,
+      );
+
+      setDashboardDropTarget(
+        null,
+      );
+
+      return;
+    }
+
+    const nextOrder = [
+      ...dashboardSectionOrder,
+    ];
+
+    const sourceIndex =
+      nextOrder.indexOf(
+        sourceSectionId,
+      );
+
+    const targetIndex =
+      nextOrder.indexOf(
+        targetSectionId,
+      );
+
+    if (
+      sourceIndex < 0 ||
+      targetIndex < 0
+    ) {
+      setDraggedDashboardSection(
+        null,
+      );
+
+      setDashboardDropTarget(
+        null,
+      );
+
+      return;
+    }
+
+    nextOrder.splice(
+      sourceIndex,
+      1,
+    );
+
+    nextOrder.splice(
+      targetIndex,
+      0,
+      sourceSectionId,
+    );
+
+    persistDashboardSectionOrder(
+      nextOrder,
+    );
+
+    setDraggedDashboardSection(
+      null,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+  }
+
+  function endDashboardSectionDrag() {
+    setDraggedDashboardSection(
+      null,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -5972,74 +6485,6 @@ export default function BanticoVisitorsFull() {
   useEffect(() => {
     if (
       !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardPayments([]);
-      return;
-    }
-
-    const paymentsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Payments",
-      );
-
-    return onSnapshot(
-      paymentsRef,
-      (snapshot) => {
-        const payments =
-          snapshot.docs
-            .map(
-              (paymentDoc) =>
-                toDashboardPayment(
-                  paymentDoc.id,
-                  paymentDoc.data() as Record<
-                    string,
-                    unknown
-                  >,
-                ),
-            )
-            .filter(
-              (
-                payment,
-              ): payment is DashboardPayment =>
-                payment !== null,
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                first.paidAtMs -
-                second.paidAtMs,
-            );
-
-        setDashboardPayments(
-          payments,
-        );
-      },
-      (error) => {
-        console.debug(
-          "[Bantico Dashboard] Payments are not available yet:",
-          error,
-        );
-        setDashboardPayments([]);
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
       !user ||
       !organisationId ||
       !workspaceId
@@ -6146,6 +6591,76 @@ export default function BanticoVisitorsFull() {
   }, [
     workspaceReady,
     user,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardPostOutreachPosts([]);
+      return;
+    }
+
+    const postsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "PostOutreachPosts",
+      );
+
+    return onSnapshot(
+      postsRef,
+      (snapshot) => {
+        const posts =
+          snapshot.docs
+            .map(
+              (postDoc) =>
+                toDashboardPostOutreachPost(
+                  postDoc.id,
+                  postDoc.data() as Record<
+                    string,
+                    unknown
+                  >,
+                ),
+            )
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.publishedAtMs,
+                  second.scheduledForMs,
+                  second.updatedAtMs,
+                ) -
+                Math.max(
+                  first.publishedAtMs,
+                  first.scheduledForMs,
+                  first.updatedAtMs,
+                ),
+            );
+
+        setDashboardPostOutreachPosts(
+          posts,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load Post Outreach posts:",
+          error,
+        );
+
+        setDashboardPostOutreachPosts(
+          [],
+        );
+      },
+    );
+  }, [
+    workspaceReady,
     organisationId,
     workspaceId,
   ]);
@@ -6939,10 +7454,6 @@ export default function BanticoVisitorsFull() {
         (reply) =>
           reply.atMs,
       ),
-      ...dashboardPayments.map(
-        (payment) =>
-          payment.paidAtMs,
-      ),
     ]
       .filter(
         (value) =>
@@ -7002,30 +7513,225 @@ export default function BanticoVisitorsFull() {
         ),
     );
 
-  const periodPayments =
-    dashboardPayments.filter(
-      (payment) =>
-        inDashboardPeriod(
-          payment.paidAtMs,
+  const leadUsernameById =
+    new Map<string, string>();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.redditUsername,
+        ).toLowerCase();
+
+      if (
+        lead.id &&
+        username
+      ) {
+        leadUsernameById.set(
+          lead.id,
+          username,
+        );
+      }
+    },
+  );
+
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.username,
+        ).toLowerCase();
+
+      if (
+        lead.id &&
+        username &&
+        !leadUsernameById.has(
+          lead.id,
+        )
+      ) {
+        leadUsernameById.set(
+          lead.id,
+          username,
+        );
+      }
+    });
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      ).toLowerCase();
+
+    if (
+      chat.leadId &&
+      username &&
+      !leadUsernameById.has(
+        chat.leadId,
+      )
+    ) {
+      leadUsernameById.set(
+        chat.leadId,
+        username,
+      );
+    }
+  });
+
+  const periodContactedProspectByKey =
+    new Map<string, number>();
+
+  canonicalSendByKey.forEach(
+    (
+      sentAtMs,
+      canonicalKey,
+    ) => {
+      if (
+        !inDashboardPeriod(
+          sentAtMs,
           dashboardPeriodRange,
+        )
+      ) {
+        return;
+      }
+
+      const leadId =
+        canonicalKey.startsWith(
+          "lead:",
+        )
+          ? canonicalKey.slice(
+              "lead:".length,
+            )
+          : "";
+
+      const username =
+        leadId
+          ? leadUsernameById.get(
+              leadId,
+            ) || ""
+          : "";
+
+      const prospectKey =
+        username
+          ? `user:${username}`
+          : canonicalKey;
+
+      const existingAtMs =
+        periodContactedProspectByKey.get(
+          prospectKey,
+        );
+
+      if (
+        !existingAtMs ||
+        sentAtMs <
+          existingAtMs
+      ) {
+        periodContactedProspectByKey.set(
+          prospectKey,
+          sentAtMs,
+        );
+      }
+    },
+  );
+
+  const periodContactedUsernames =
+    new Set(
+      Array.from(
+        periodContactedProspectByKey.keys(),
+      )
+        .filter((key) =>
+          key.startsWith(
+            "user:",
+          ),
+        )
+        .map((key) =>
+          key.slice(
+            "user:".length,
+          ),
         ),
     );
 
-  const periodRevenue =
-    periodPayments.reduce(
-      (
-        total,
-        payment,
-      ) =>
-        total +
-        payment.amount,
-      0,
-    );
+  const periodContactedProspectEvents =
+    Array.from(
+      periodContactedProspectByKey.values(),
+    ).map((atMs) => ({
+      atMs,
+    }));
 
-  const revenueCurrency =
-    periodPayments[0]
-      ?.currency ||
-    "USD";
+  const periodResponseByUser =
+    new Map<string, number>();
+
+  periodReplies.forEach(
+    (reply) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          reply.username,
+        ).toLowerCase();
+
+      if (!username) return;
+
+      const existingAtMs =
+        periodResponseByUser.get(
+          username,
+        );
+
+      if (
+        !existingAtMs ||
+        reply.atMs <
+          existingAtMs
+      ) {
+        periodResponseByUser.set(
+          username,
+          reply.atMs,
+        );
+      }
+    },
+  );
+
+  const periodRespondedContactedByUser =
+    new Map<string, number>();
+
+  periodResponseByUser.forEach(
+    (
+      atMs,
+      username,
+    ) => {
+      if (
+        periodContactedUsernames.has(
+          username,
+        )
+      ) {
+        periodRespondedContactedByUser.set(
+          username,
+          atMs,
+        );
+      }
+    },
+  );
+
+  const periodResponseEvents =
+    Array.from(
+      periodRespondedContactedByUser.values(),
+    ).map((atMs) => ({
+      atMs,
+    }));
+
+  const periodProspectsContacted =
+    periodContactedProspectByKey.size;
+
+  const periodUniqueResponses =
+    periodRespondedContactedByUser.size;
+
+  const periodResponseRate =
+    periodProspectsContacted > 0
+      ? (
+          periodUniqueResponses /
+          periodProspectsContacted
+        ) * 100
+      : 0;
 
   const periodDmCount =
     canonicalCampaignSendTimes.filter((sentAtMs) =>
@@ -7067,25 +7773,96 @@ export default function BanticoVisitorsFull() {
         reply.atMs,
     );
 
+  const periodPublishedPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        (
+          post.status ===
+            "published" ||
+          post.publishedAtMs >
+            0
+        ) &&
+        inDashboardPeriod(
+          post.publishedAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodScheduledPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.status ===
+          "scheduled" &&
+        post.scheduledForMs >
+          0 &&
+        inDashboardPeriod(
+          post.scheduledForMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const postUpvoteMetricsAvailable =
+    periodPublishedPosts.some(
+      (post) =>
+        post.upvotes !== null,
+    );
+
+  const postCommentMetricsAvailable =
+    periodPublishedPosts.some(
+      (post) =>
+        post.comments !== null,
+    );
+
+  const periodPostUpvotes =
+    periodPublishedPosts.reduce(
+      (
+        total,
+        post,
+      ) =>
+        total +
+        (
+          post.upvotes ||
+          0
+        ),
+      0,
+    );
+
+  const periodPostComments =
+    periodPublishedPosts.reduce(
+      (
+        total,
+        post,
+      ) =>
+        total +
+        (
+          post.comments ||
+          0
+        ),
+      0,
+    );
+
   const dashboardStats: DashboardStats = {
     leadsFound:
       periodLeads.length,
+    prospectsContacted:
+      periodProspectsContacted,
     dmsSent:
       periodDmCount,
-    postsPublished: 0,
-    commentsPosted: 0,
+    postsPublished:
+      periodPublishedPosts.length,
+    commentsPosted:
+      periodPostComments,
     replies:
-      periodReplies.length,
+      periodUniqueResponses,
     interested:
       periodInterestedUsers.size,
-    revenue:
-      periodRevenue,
-    revenueCurrency,
+    responseRate:
+      periodResponseRate,
     replyRate:
-      periodDmCount > 0
+      periodProspectsContacted > 0
         ? (
-            periodReplies.length /
-            periodDmCount
+            periodUniqueResponses /
+            periodProspectsContacted
           ) * 100
         : 0,
   };
@@ -7296,24 +8073,55 @@ export default function BanticoVisitorsFull() {
               </div>
             </section>
 
-            <section className="sb-overview">
+            <section
+              className={`sb-overview sb-draggable-section ${
+                draggedDashboardSection === "overview"
+                  ? "sb-section-dragging"
+                  : ""
+              } ${
+                dashboardDropTarget === "overview"
+                  ? "sb-section-drop-target"
+                  : ""
+              }`}
+              style={{
+                order:
+                  dashboardSectionVisualOrder(
+                    "overview",
+                  ),
+              }}
+              onDragOver={(event) =>
+                dragOverDashboardSection(
+                  event,
+                  "overview",
+                )
+              }
+              onDrop={(event) =>
+                dropDashboardSection(
+                  event,
+                  "overview",
+                )
+              }
+            >
               <div className="sb-overview-heading">
                 <div className="sb-overview-heading-left">
-                  <span className="sb-drag-handle" aria-hidden="true" />
-
-                  <div className="sb-overview-stat">
-                    <strong>{dashboardStats.dmsSent}</strong>
-                    <span>Outreach sent</span>
-                  </div>
-
-                  <div className="sb-overview-stat">
-                    <strong>
-                      {dashboardStats.replyRate.toFixed(
-                        dashboardStats.replyRate % 1 === 0 ? 0 : 1,
-                      )}%
-                    </strong>
-                    <span>Reply rate</span>
-                  </div>
+                  <span
+                    className="sb-drag-handle"
+                    draggable
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drag Overview section"
+                    title="Drag to reorder"
+                    onDragStart={(event) =>
+                      startDashboardSectionDrag(
+                        event,
+                        "overview",
+                      )
+                    }
+                    onDragEnd={
+                      endDashboardSectionDrag
+                    }
+                  />
+                  <div className="sb-section-title">Overview</div>
                 </div>
 
                 <div className="sb-dashboard-controls">
@@ -7473,59 +8281,116 @@ export default function BanticoVisitorsFull() {
 
               <div className="sb-metric-strip">
                 <SupabaseMetricCard
-                  label="Leads found"
-                  value={String(dashboardStats.leadsFound)}
-                  events={periodLeads.map((lead) => ({ atMs: lead.foundAtMs }))}
+                  label="Opportunities found"
+                  value={String(
+                    dashboardStats.leadsFound,
+                  )}
+                  events={periodLeads.map((lead) => ({
+                    atMs: lead.foundAtMs,
+                  }))}
                   range={dashboardPeriodRange}
                 />
 
                 <SupabaseMetricCard
-                  label="DMs sent"
-                  value={String(dashboardStats.dmsSent)}
-                  events={canonicalCampaignSendTimes.map((atMs) => ({ atMs }))}
+                  label="Prospects contacted"
+                  value={String(
+                    dashboardStats.prospectsContacted,
+                  )}
+                  meta="Unique prospects"
+                  events={periodContactedProspectEvents}
                   range={dashboardPeriodRange}
                 />
 
                 <SupabaseMetricCard
-                  label="Replies"
-                  value={String(dashboardStats.replies)}
-                  events={periodReplies.map((reply) => ({ atMs: reply.atMs }))}
+                  label="Responses"
+                  value={String(
+                    dashboardStats.replies,
+                  )}
+                  meta="Unique prospects"
+                  events={periodResponseEvents}
                   range={dashboardPeriodRange}
                 />
 
                 <SupabaseMetricCard
                   label="Interested"
-                  value={String(dashboardStats.interested)}
+                  value={String(
+                    dashboardStats.interested,
+                  )}
                   events={periodReplies
                     .filter(
                       (reply) =>
                         reply.status === "Interested" ||
                         reply.status === "Meeting",
                     )
-                    .map((reply) => ({ atMs: reply.atMs }))}
+                    .map((reply) => ({
+                      atMs: reply.atMs,
+                    }))}
                   range={dashboardPeriodRange}
                 />
 
                 <SupabaseMetricCard
-                  label="Revenue"
-                  value={formatDashboardRevenue(
-                    dashboardStats.revenue,
-                    dashboardStats.revenueCurrency,
-                  )}
-                  events={periodPayments.map((payment) => ({
-                    atMs: payment.paidAtMs,
-                    value: payment.amount,
-                  }))}
+                  label="Response rate"
+                  value={`${dashboardStats.responseRate.toFixed(
+                    dashboardStats.responseRate % 1 === 0
+                      ? 0
+                      : 1,
+                  )}%`}
+                  meta={`${dashboardStats.replies}/${dashboardStats.prospectsContacted} responded`}
+                  events={periodResponseEvents}
                   range={dashboardPeriodRange}
                 />
               </div>
             </section>
 
-            <section className="sb-section">
+            <section
+              className={`sb-section sb-draggable-section ${
+                draggedDashboardSection === "acquisition"
+                  ? "sb-section-dragging"
+                  : ""
+              } ${
+                dashboardDropTarget === "acquisition"
+                  ? "sb-section-drop-target"
+                  : ""
+              }`}
+              style={{
+                order:
+                  dashboardSectionVisualOrder(
+                    "acquisition",
+                  ),
+              }}
+              onDragOver={(event) =>
+                dragOverDashboardSection(
+                  event,
+                  "acquisition",
+                )
+              }
+              onDrop={(event) =>
+                dropDashboardSection(
+                  event,
+                  "acquisition",
+                )
+              }
+            >
               <div className="sb-section-heading">
                 <div className="sb-section-heading-left">
-                  <span className="sb-drag-handle" aria-hidden="true" />
-                  <div className="sb-section-title">Performance</div>
+                  <span
+                    className="sb-drag-handle"
+                    draggable
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drag Acquisition over time section"
+                    title="Drag to reorder"
+                    onDragStart={(event) =>
+                      startDashboardSectionDrag(
+                        event,
+                        "acquisition",
+                      )
+                    }
+                    onDragEnd={
+                      endDashboardSectionDrag
+                    }
+                  />
+                  <div className="sb-section-title">Acquisition over time</div>
                 </div>
                 <div className="sb-section-action">{period}</div>
               </div>
@@ -7543,29 +8408,199 @@ export default function BanticoVisitorsFull() {
               </div>
             </section>
 
-            <section className="sb-section sb-reports">
+            <section
+              className={`sb-section sb-draggable-section ${
+                draggedDashboardSection === "channels"
+                  ? "sb-section-dragging"
+                  : ""
+              } ${
+                dashboardDropTarget === "channels"
+                  ? "sb-section-drop-target"
+                  : ""
+              }`}
+              style={{
+                order:
+                  dashboardSectionVisualOrder(
+                    "channels",
+                  ),
+              }}
+              onDragOver={(event) =>
+                dragOverDashboardSection(
+                  event,
+                  "channels",
+                )
+              }
+              onDrop={(event) =>
+                dropDashboardSection(
+                  event,
+                  "channels",
+                )
+              }
+            >
               <div className="sb-section-heading">
                 <div className="sb-section-heading-left">
-                  <span className="sb-drag-handle" aria-hidden="true" />
-                  <div className="sb-section-title">Reports</div>
+                  <span
+                    className="sb-drag-handle"
+                    draggable
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drag Channel performance section"
+                    title="Drag to reorder"
+                    onDragStart={(event) =>
+                      startDashboardSectionDrag(
+                        event,
+                        "channels",
+                      )
+                    }
+                    onDragEnd={
+                      endDashboardSectionDrag
+                    }
+                  />
+                  <div className="sb-section-title">Channel performance</div>
+                </div>
+                <div className="sb-section-action">{period}</div>
+              </div>
+
+              <div className="sb-channel-grid">
+                <ChannelPerformanceCard
+                  title="Direct outreach"
+                  description="Performance from one-to-one Reddit outreach."
+                  href="/campaigns"
+                  actionLabel="View campaigns"
+                  metrics={[
+                    {
+                      label: "DMs sent",
+                      value: String(
+                        dashboardStats.dmsSent,
+                      ),
+                    },
+                    {
+                      label: "Replies",
+                      value: String(
+                        dashboardStats.replies,
+                      ),
+                    },
+                    {
+                      label: "Reply rate",
+                      value: `${
+                        dashboardStats.replyRate.toFixed(
+                          dashboardStats.replyRate % 1 === 0
+                            ? 0
+                            : 1,
+                        )
+                      }%`,
+                    },
+                    {
+                      label: "Interested",
+                      value: String(
+                        dashboardStats.interested,
+                      ),
+                    },
+                  ]}
+                />
+
+                <ChannelPerformanceCard
+                  title="Post outreach"
+                  description="Performance from Reddit posts published through Bantico."
+                  href="/post-outreach"
+                  actionLabel="View posts"
+                  metrics={[
+                    {
+                      label: "Published",
+                      value: String(
+                        dashboardStats.postsPublished,
+                      ),
+                    },
+                    {
+                      label: "Scheduled",
+                      value: String(
+                        periodScheduledPosts.length,
+                      ),
+                    },
+                    {
+                      label: "Upvotes",
+                      value:
+                        postUpvoteMetricsAvailable
+                          ? String(
+                              periodPostUpvotes,
+                            )
+                          : "—",
+                      detail:
+                        postUpvoteMetricsAvailable
+                          ? undefined
+                          : "Not synced yet",
+                    },
+                    {
+                      label: "Comments",
+                      value:
+                        postCommentMetricsAvailable
+                          ? String(
+                              periodPostComments,
+                            )
+                          : "—",
+                      detail:
+                        postCommentMetricsAvailable
+                          ? undefined
+                          : "Not synced yet",
+                    },
+                  ]}
+                />
+              </div>
+            </section>
+
+            <section
+              className={`sb-section sb-reports sb-draggable-section ${
+                draggedDashboardSection === "pipeline"
+                  ? "sb-section-dragging"
+                  : ""
+              } ${
+                dashboardDropTarget === "pipeline"
+                  ? "sb-section-drop-target"
+                  : ""
+              }`}
+              style={{
+                order:
+                  dashboardSectionVisualOrder(
+                    "pipeline",
+                  ),
+              }}
+              onDragOver={(event) =>
+                dragOverDashboardSection(
+                  event,
+                  "pipeline",
+                )
+              }
+              onDrop={(event) =>
+                dropDashboardSection(
+                  event,
+                  "pipeline",
+                )
+              }
+            >
+              <div className="sb-section-heading">
+                <div className="sb-section-heading-left">
+                  <span
+                    className="sb-drag-handle"
+                    draggable
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drag Pipeline and conversations section"
+                    title="Drag to reorder"
+                    onDragStart={(event) =>
+                      startDashboardSectionDrag(
+                        event,
+                        "pipeline",
+                      )
+                    }
+                    onDragEnd={
+                      endDashboardSectionDrag
+                    }
+                  />
+                  <div className="sb-section-title">Pipeline & conversations</div>
                 </div>
               </div>
 
               <div className="cards">
-                <AcquisitionStatusCard
-                  activeCampaigns={
-                    dashboardCampaigns.filter((campaign) => campaign.active).length
-                  }
-                  leadDiscoveryRunning={dashboardLeadDiscoveryRunning}
-                />
-
-                <PostActivityCard
-                  postsPublished={dashboardStats.postsPublished}
-                  commentsPosted={dashboardStats.commentsPosted}
-                />
-
-                <OutreachSentCard value={dashboardStats.dmsSent} />
-
                 <ActiveConversationsCard
                   replies={dashboardStats.replies}
                   outreachSent={dashboardStats.dmsSent}
@@ -7573,7 +8608,9 @@ export default function BanticoVisitorsFull() {
 
                 <PerformanceStatCard
                   title="High-intent prospects"
-                  value={String(dashboardLeads.length)}
+                  value={String(
+                    periodLeads.length,
+                  )}
                   detail="People Bantico found with strong buying signals"
                   period={period}
                 />
@@ -7588,7 +8625,9 @@ export default function BanticoVisitorsFull() {
                   onRun={runLeadDiscovery}
                 />
 
-                <LatestRepliesCard replies={dashboardReplies} />
+                <LatestRepliesCard
+                  replies={periodReplies}
+                />
               </div>
             </section>
           </div>

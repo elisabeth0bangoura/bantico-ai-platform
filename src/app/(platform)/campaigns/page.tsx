@@ -5,7 +5,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
-import { EllipsisVertical, Loader2 } from "lucide-react";
+import {
+  CircleCheck,
+  EllipsisVertical,
+  Layers3,
+  Loader2,
+  Pause,
+  Play,
+} from "lucide-react";
 import { type User } from "firebase/auth";
 import {
   collection,
@@ -1223,6 +1230,7 @@ svg {
   align-items:center;
   justify-content:space-between;
   gap:16px;
+  width:100%;
 }
 
 .search-slot {
@@ -1249,6 +1257,7 @@ svg {
   width:100%;
   height:32px;
   padding:0 12px 0 32px;
+  border:0;
   border-radius:8px;
   background:var(--bg-2);
   color:var(--fg-4);
@@ -1275,10 +1284,10 @@ svg {
   gap:16px;
 }
 
-.segment {
-  height:32px;
+.campaign-status-segment {
   position:relative;
   display:inline-flex;
+  height:32px;
   align-items:stretch;
   justify-content:center;
   gap:2px;
@@ -1288,38 +1297,54 @@ svg {
   width:max-content;
 }
 
-.segment button {
+.campaign-status-button {
   position:relative;
-  z-index:10;
-  height:30px;
-  min-width:32px;
-  padding:0 8px;
-  border-radius:999px;
-  background:transparent;
-  color:var(--fg-2);
-  font-size:14px;
-  font-weight:500;
-  white-space:nowrap;
-  cursor:pointer;
-  transition:color .15s,background .15s,box-shadow .15s;
-}
-
-.segment button:hover {
-  color:var(--fg-4);
-}
-
-.segment button.active {
-  color:var(--fg-4);
-  background:var(--background);
-  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
-}
-
-.icon-segment button {
+  z-index:2;
   width:32px;
+  height:30px;
   padding:0;
+  border-radius:999px;
   display:flex;
   align-items:center;
   justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.campaign-status-button:hover,
+.campaign-status-button.active {
+  color:var(--fg-4);
+}
+
+.campaign-status-button svg {
+  width:15px;
+  height:15px;
+  stroke-width:1.55;
+}
+
+.campaign-status-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:
+    0px 1px 1px rgba(0,0,0,.08),
+    0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.campaign-status-four .campaign-status-pill.pos-0 { left:1px; }
+.campaign-status-four .campaign-status-pill.pos-1 { left:35px; }
+.campaign-status-four .campaign-status-pill.pos-2 { left:69px; }
+.campaign-status-four .campaign-status-pill.pos-3 { left:103px; }
+
+.campaign-filter-wrap {
+  position:relative;
 }
 
 .round-button {
@@ -1331,16 +1356,75 @@ svg {
   justify-content:center;
   background:var(--background);
   color:var(--fg-2);
-  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  box-shadow:
+    0px 1px 1px rgba(0,0,0,.08),
+    0px 0px 0px 1px rgba(0,0,0,.05);
   cursor:pointer;
   transition:all .15s;
 }
 
-.round-button:hover {
-  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+.round-button:hover,
+.round-button.active {
+  color:var(--fg-4);
+  box-shadow:
+    0px 1px 1px rgba(0,0,0,.12),
+    0px 0px 0px 1px rgba(0,0,0,.10);
 }
 
+.campaign-filter-menu {
+  position:absolute;
+  z-index:100;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  animation:periodMenuIn .15s ease both;
+}
 
+.campaign-filter-menu-group {
+  padding:5px;
+}
+
+.campaign-filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.campaign-filter-menu-item {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+
+.campaign-filter-menu-item:hover {
+  background:var(--bg-a1);
+}
+
+.campaign-filter-selected-dot {
+  width:8px;
+  height:8px;
+  flex:0 0 auto;
+  border-radius:999px;
+  background:var(--purple-4);
+}
 
 /* Visitors performance-page top */
 .performance-controls-wrap {
@@ -2321,116 +2405,91 @@ svg {
 
 .sb-campaign-metrics-scroll {
   width:100%;
-  overflow-x:auto;
-  overscroll-behavior-x:contain;
-  scrollbar-width:none;
-  -ms-overflow-style:none;
-}
-
-.sb-campaign-metrics-scroll::-webkit-scrollbar {
-  display:none;
+  overflow:visible;
 }
 
 .sb-campaign-metrics-row {
-  min-width:max-content;
   width:100%;
-  display:flex;
+  display:grid;
+  grid-template-columns:repeat(5,minmax(0,1fr));
+  gap:8px;
   align-items:stretch;
 }
 
 .sb-campaign-metric-card {
-  width:max(260px,20vw);
-  min-width:260px;
-  height:228px;
-  flex:1 0 260px;
+  min-width:0;
+  min-height:112px;
+  overflow:hidden;
   display:flex;
   flex-direction:column;
-  padding:16px 14px 12px;
-  border:1px solid rgba(24,25,37,.105);
-  border-right:0;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:8px;
   background:#fff;
+  color:var(--fg-4);
+  box-shadow:0 1px 2px rgba(0,0,0,.035);
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
 }
 
-.sb-campaign-metric-card:first-child {
-  border-radius:8px 0 0 8px;
+.sb-campaign-metric-card:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.16);
 }
 
-.sb-campaign-metric-card:last-child {
-  border-right:1px solid rgba(24,25,37,.105);
-  border-radius:0 8px 8px 0;
+.sb-campaign-metric-card-header {
+  min-height:42px;
+  padding:14px 16px 0;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px;
 }
 
 .sb-campaign-metric-label {
-  color:var(--fg-3);
+  min-width:0;
+  color:var(--fg-2);
   font-family:var(--font-mono);
   font-size:10px;
   line-height:14px;
-  font-weight:600;
-  letter-spacing:.11em;
+  font-weight:500;
+  letter-spacing:.07em;
   text-transform:uppercase;
 }
 
+.sb-campaign-metric-card-body {
+  flex:1;
+  padding:7px 16px 16px;
+  display:flex;
+  align-items:flex-start;
+}
+
 .sb-campaign-metric-value {
-  margin-top:4px;
   color:var(--fg-4);
   font-size:20px;
   line-height:28px;
-  font-weight:500;
+  font-weight:400;
+  font-variant-numeric:tabular-nums;
+  letter-spacing:-.015em;
 }
 
-.sb-campaign-mini-chart {
-  min-height:0;
-  flex:1;
-  margin-top:12px;
-  display:flex;
-  align-items:flex-end;
-  justify-content:center;
-  border:1px dashed rgba(24,25,37,.10);
-  border-bottom:0;
+@media (max-width:1280px) {
+  .sb-campaign-metrics-row {
+    grid-template-columns:repeat(3,minmax(0,1fr));
+  }
 }
 
-.sb-campaign-mini-bars {
-  width:100%;
-  height:100%;
-  display:flex;
-  align-items:flex-end;
-  gap:8px;
-  padding:20px 14px 0;
+@media (max-width:820px) {
+  .sb-campaign-metrics-row {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
 }
 
-.sb-campaign-mini-bar {
-  width:12px;
-  min-height:8px;
-  flex:0 0 12px;
-  background:#45cf93;
-  border-radius:1px 1px 0 0;
-}
-
-.sb-campaign-no-data {
-  align-self:center;
-  margin:auto;
-  color:var(--fg-1);
-  font-size:11px;
-  line-height:16px;
-}
-
-.sb-campaign-card-axis {
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:16px;
-  padding-top:8px;
-  color:var(--fg-1);
-  font-family:var(--font-mono);
-  font-size:9px;
-  line-height:13px;
-}
-
-.sb-campaign-card-axis span {
-  max-width:45%;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
+@media (max-width:640px) {
+  .sb-campaign-metrics-row {
+    grid-template-columns:1fr;
+  }
 }
 
 .sb-campaign-performance-section {
@@ -2474,13 +2533,28 @@ svg {
   margin:0;
 }
 
-.sb-campaign-list-title {
+.sb-campaign-list-heading {
   width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
   margin:0 0 -24px;
+}
+
+.sb-campaign-list-title {
+  margin:0;
   color:var(--fg-4);
   font-size:16px;
   line-height:22px;
   font-weight:500;
+}
+
+.sb-campaign-list-count {
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
 }
 
 .performance-controls-wrap,
@@ -2517,11 +2591,6 @@ svg {
     margin-bottom:38px;
   }
 
-  .sb-campaign-metric-card {
-    width:280px;
-    min-width:280px;
-    flex-basis:280px;
-  }
 }
 
 @media (max-width:640px) {
@@ -2886,54 +2955,56 @@ function CampaignPerformanceTop({
     0,
   );
 
-  const paymentRange = getCampaignPeriodRange(period);
-  const paymentsInPeriod = payments.filter(
-    (payment) =>
-      payment.paidAtMs >= paymentRange.start &&
-      payment.paidAtMs < paymentRange.end,
-  );
-
-  const totalRevenue = paymentsInPeriod.reduce(
-    (sum, payment) => sum + payment.amount,
+  const totalMeetings = campaigns.reduce(
+    (sum, campaign) => sum + campaign.meetings,
     0,
   );
-  const revenueCurrency = paymentsInPeriod[0]?.currency || "USD";
-  const replyRate = totalSent > 0 ? (totalReplies / totalSent) * 100 : 0;
 
-  const revenueByCampaign = new Map<string, number>();
-  paymentsInPeriod.forEach((payment) => {
-    revenueByCampaign.set(
-      payment.campaignId,
-      (revenueByCampaign.get(payment.campaignId) || 0) + payment.amount,
-    );
-  });
+  /*
+   * Revenue still belongs to the overall Bantico dashboard.
+   * Campaigns stays focused on the direct-outreach conversion funnel.
+   */
+  void payments;
+
+  const replyRate =
+    totalSent > 0
+      ? (totalReplies / totalSent) * 100
+      : 0;
 
   const metrics = [
     {
       label: "Leads found",
       value: String(totalLeads),
-      values: campaigns.map((campaign) => campaign.leads),
+      values: campaigns.map(
+        (campaign) => campaign.leads,
+      ),
     },
     {
       label: "DMs sent",
       value: String(totalSent),
-      values: campaigns.map((campaign) => campaign.sent),
+      values: campaigns.map(
+        (campaign) => campaign.sent,
+      ),
     },
     {
       label: "Replies",
       value: String(totalReplies),
-      values: campaigns.map((campaign) => campaign.replies),
+      values: campaigns.map(
+        (campaign) => campaign.replies,
+      ),
     },
     {
       label: "Interested",
       value: String(totalInterested),
-      values: campaigns.map((campaign) => campaign.interested),
+      values: campaigns.map(
+        (campaign) => campaign.interested,
+      ),
     },
     {
-      label: "Revenue",
-      value: formatCampaignRevenue(totalRevenue, revenueCurrency),
+      label: "Meetings booked",
+      value: String(totalMeetings),
       values: campaigns.map(
-        (campaign) => revenueByCampaign.get(campaign.id) || 0,
+        (campaign) => campaign.meetings,
       ),
     },
   ];
@@ -3029,56 +3100,24 @@ function CampaignPerformanceTop({
 
       <div className="sb-campaign-metrics-scroll">
         <div className="sb-campaign-metrics-row">
-          {metrics.map((metric) => {
-            const maxValue = Math.max(...metric.values, 0);
-            const hasData = maxValue > 0;
-
-            return (
-              <div className="sb-campaign-metric-card" key={metric.label}>
-                <div className="sb-campaign-metric-label">{metric.label}</div>
-                <div className="sb-campaign-metric-value">{metric.value}</div>
-
-                <div className="sb-campaign-mini-chart">
-                  {hasData ? (
-                    <div className="sb-campaign-mini-bars">
-                      {metric.values.slice(0, 18).map((value, index) => {
-                        const height =
-                          maxValue > 0
-                            ? Math.max(8, Math.round((value / maxValue) * 100))
-                            : 0;
-
-                        return (
-                          <span
-                            key={`${metric.label}-${campaigns[index]?.id ?? index}`}
-                            className="sb-campaign-mini-bar"
-                            style={{ height: `${height}%` }}
-                            title={
-                              campaigns[index]
-                                ? `${campaigns[index].name}: ${value}`
-                                : String(value)
-                            }
-                          />
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="sb-campaign-no-data">
-                      No data for selected period
-                    </div>
-                  )}
-                </div>
-
-                <div className="sb-campaign-card-axis">
-                  <span>{campaigns[0]?.name || "Campaigns"}</span>
-                  <span>
-                    {campaigns.length > 1
-                      ? campaigns[campaigns.length - 1]?.name
-                      : period}
-                  </span>
+          {metrics.map((metric) => (
+            <div
+              className="sb-campaign-metric-card"
+              key={metric.label}
+            >
+              <div className="sb-campaign-metric-card-header">
+                <div className="sb-campaign-metric-label">
+                  {metric.label}
                 </div>
               </div>
-            );
-          })}
+
+              <div className="sb-campaign-metric-card-body">
+                <div className="sb-campaign-metric-value">
+                  {metric.value}
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
       </div>
     </section>
@@ -3778,6 +3817,12 @@ export default function CampaignsPage() {
   const [query, setQuery] = useState("");
   const [period, setPeriod] = useState<CampaignPeriod>("24 hours");
   const [filter, setFilter] = useState<"all" | CampaignStatus>("all");
+  const [campaignSort, setCampaignSort] =
+    useState<"latest" | "oldest">("latest");
+  const [campaignFilterMenuOpen, setCampaignFilterMenuOpen] =
+    useState(false);
+  const campaignFilterMenuRef =
+    useRef<HTMLDivElement | null>(null);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
@@ -3803,6 +3848,34 @@ export default function CampaignsPage() {
   ] = useState<
     Record<string, CampaignChatActivity>
   >({});
+
+  useEffect(() => {
+    if (!campaignFilterMenuOpen) return;
+
+    const closeCampaignFilterMenu = (
+      event: MouseEvent,
+    ) => {
+      if (
+        !campaignFilterMenuRef.current?.contains(
+          event.target as Node,
+        )
+      ) {
+        setCampaignFilterMenuOpen(false);
+      }
+    };
+
+    document.addEventListener(
+      "mousedown",
+      closeCampaignFilterMenu,
+    );
+
+    return () => {
+      document.removeEventListener(
+        "mousedown",
+        closeCampaignFilterMenu,
+      );
+    };
+  }, [campaignFilterMenuOpen]);
 
   useEffect(() => {
     /*
@@ -4748,18 +4821,45 @@ export default function CampaignsPage() {
   const visibleCampaigns = useMemo<Campaign[]>(() => {
     const q = query.trim().toLowerCase();
 
-    return campaignsWithRealOutcomes.filter((campaign) => {
-      const matchesFilter =
-        filter === "all" || campaign.status === filter;
+    return campaignsWithRealOutcomes
+      .filter((campaign) => {
+        const matchesFilter =
+          filter === "all" ||
+          campaign.status === filter;
 
-      const matchesQuery =
-        !q ||
-        campaign.name.toLowerCase().includes(q) ||
-        campaign.description.toLowerCase().includes(q);
+        const matchesQuery =
+          !q ||
+          campaign.name
+            .toLowerCase()
+            .includes(q) ||
+          campaign.description
+            .toLowerCase()
+            .includes(q);
 
-      return matchesFilter && matchesQuery;
-    });
-  }, [campaignsWithRealOutcomes, query, filter]);
+        return matchesFilter && matchesQuery;
+      })
+      .sort((first, second) =>
+        campaignSort === "oldest"
+          ? first.updatedAtMs -
+            second.updatedAtMs
+          : second.updatedAtMs -
+            first.updatedAtMs,
+      );
+  }, [
+    campaignsWithRealOutcomes,
+    query,
+    filter,
+    campaignSort,
+  ]);
+
+  const campaignStatusPosition =
+    filter === "active"
+      ? 1
+      : filter === "paused"
+        ? 2
+        : filter === "completed"
+          ? 3
+          : 0;
 
   const active = visibleCampaigns.filter((campaign) => campaign.status === "active");
   const paused = visibleCampaigns.filter((campaign) => campaign.status === "paused");
@@ -4800,7 +4900,18 @@ export default function CampaignsPage() {
               </div>
             </section>
 
-            <h2 className="sb-campaign-list-title">Campaigns</h2>
+            <div className="sb-campaign-list-heading">
+              <h2 className="sb-campaign-list-title">
+                Campaigns
+              </h2>
+
+              <span className="sb-campaign-list-count">
+                {visibleCampaigns.length}{" "}
+                {visibleCampaigns.length === 1
+                  ? "campaign"
+                  : "campaigns"}
+              </span>
+            </div>
 
             <div className="list-controls-wrap">
               <div className="controls-row">
@@ -4813,40 +4924,183 @@ export default function CampaignsPage() {
                     <input
                       className="search-input"
                       value={query}
-                      onChange={(event) => setQuery(event.target.value)}
-                      placeholder="Search campaigns"
+                      onChange={(event) =>
+                        setQuery(
+                          event.target.value,
+                        )
+                      }
+                      placeholder=""
                       aria-label="Search campaigns"
                     />
                   </div>
                 </div>
 
                 <div className="controls-right">
-                  <div className="segment">
+                  <div className="campaign-status-segment campaign-status-four">
+                    <span
+                      className={`campaign-status-pill pos-${campaignStatusPosition}`}
+                      aria-hidden="true"
+                    />
+
                     <button
-                      className={filter === "all" ? "active" : ""}
-                      onClick={() => setFilter("all")}
+                      type="button"
+                      title="All campaigns"
+                      aria-label="All campaigns"
+                      className={`campaign-status-button ${
+                        filter === "all"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "all",
+                        )
+                      }
                     >
-                      All
+                      <Layers3 />
                     </button>
 
                     <button
-                      className={filter === "active" ? "active" : ""}
-                      onClick={() => setFilter("active")}
+                      type="button"
+                      title="Active campaigns"
+                      aria-label="Active campaigns"
+                      className={`campaign-status-button ${
+                        filter === "active"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "active",
+                        )
+                      }
                     >
-                      Active
+                      <Play />
                     </button>
 
                     <button
-                      className={filter === "paused" ? "active" : ""}
-                      onClick={() => setFilter("paused")}
+                      type="button"
+                      title="Paused campaigns"
+                      aria-label="Paused campaigns"
+                      className={`campaign-status-button ${
+                        filter === "paused"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "paused",
+                        )
+                      }
                     >
-                      Paused
+                      <Pause />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Completed campaigns"
+                      aria-label="Completed campaigns"
+                      className={`campaign-status-button ${
+                        filter === "completed"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "completed",
+                        )
+                      }
+                    >
+                      <CircleCheck />
                     </button>
                   </div>
 
-                  <button className="round-button" aria-label="Filter campaigns">
-                    <FilterIcon />
-                  </button>
+                  <div
+                    className="campaign-filter-wrap"
+                    ref={campaignFilterMenuRef}
+                  >
+                    <button
+                      type="button"
+                      className={`round-button ${
+                        campaignFilterMenuOpen
+                          ? "active"
+                          : ""
+                      }`}
+                      aria-label="Sort campaigns"
+                      aria-haspopup="menu"
+                      aria-expanded={
+                        campaignFilterMenuOpen
+                      }
+                      title="Sort campaigns"
+                      onClick={() =>
+                        setCampaignFilterMenuOpen(
+                          (open) =>
+                            !open,
+                        )
+                      }
+                    >
+                      <FilterIcon />
+                    </button>
+
+                    {campaignFilterMenuOpen ? (
+                      <div
+                        className="campaign-filter-menu"
+                        role="menu"
+                        aria-label="Sort campaigns"
+                      >
+                        <div className="campaign-filter-menu-group">
+                          <div className="campaign-filter-menu-label">
+                            Sort by
+                          </div>
+
+                          {(
+                            [
+                              [
+                                "latest",
+                                "Latest first",
+                              ],
+                              [
+                                "oldest",
+                                "Oldest first",
+                              ],
+                            ] as const
+                          ).map(
+                            ([
+                              value,
+                              label,
+                            ]) => (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                key={value}
+                                className="campaign-filter-menu-item"
+                                onClick={() => {
+                                  setCampaignSort(
+                                    value,
+                                  );
+                                  setCampaignFilterMenuOpen(
+                                    false,
+                                  );
+                                }}
+                              >
+                                <span>
+                                  {label}
+                                </span>
+
+                                {campaignSort ===
+                                value ? (
+                                  <span
+                                    className="campaign-filter-selected-dot"
+                                    aria-hidden="true"
+                                  />
+                                ) : null}
+                              </button>
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </div>

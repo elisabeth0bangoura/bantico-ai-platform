@@ -584,12 +584,42 @@ img {
   }
 }
 
-/* Exact People list proportions */
+/* Unified Supabase-style leads list */
 .list-root {
+  width:100%;
   display:flex;
   flex-direction:column;
-  gap:32px;
-  overflow-x:clip;
+  gap:0;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.leads-table-head {
+  min-height:38px;
+  padding:0 14px;
+  display:grid;
+  grid-template-columns:
+    minmax(220px,1.5fr)
+    minmax(150px,1fr)
+    110px
+    64px;
+  align-items:center;
+  gap:16px;
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.leads-table-head > :last-child {
+  text-align:right;
 }
 
 .list-section {
@@ -598,36 +628,36 @@ img {
 }
 
 .section-header {
-  display:flex;
-  flex-direction:column;
-  align-items:center;
-  margin-bottom:-1px;
+  display:block;
+  margin:0;
 }
 
 .section-header-inner {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:8px 20px;
-  border-bottom:1px solid var(--bg-a1);
+  max-width:none;
+  margin:0;
+  padding:8px 14px;
+  border:0;
+  background:#fff;
   color:var(--fg-2);
-  font-size:14px;
+  font-size:11px;
+  line-height:16px;
   font-weight:500;
 }
 
 .lead-row {
   position:relative;
   width:100%;
-  height:40px;
+  min-height:46px;
+  height:auto;
   padding:0;
   border:0;
-  background:transparent;
+  background:#fff;
   color:inherit;
   font:inherit;
-  text-align:inherit;
+  text-align:left;
   display:flex;
   align-items:center;
-  justify-content:center;
   cursor:pointer;
   outline:none;
   transition:background-color .12s ease;
@@ -636,44 +666,41 @@ img {
 .lead-row:hover,
 .lead-row:focus-visible,
 .lead-row:focus-within {
-  background:transparent;
+  background:#fafafa;
   outline:none;
-}
-
-.lead-row:hover .lead-row-inner,
-.lead-row:focus-visible .lead-row-inner,
-.lead-row:focus-within .lead-row-inner {
-  background:#f5f5f5;
 }
 
 .lead-row-inner {
   position:relative;
-  z-index:10;
+  z-index:1;
   width:100%;
-  height:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
-  display:flex;
+  min-height:46px;
+  max-width:none;
+  margin:0;
+  padding:0 14px;
+  display:grid;
+  grid-template-columns:
+    minmax(220px,1.5fr)
+    minmax(150px,1fr)
+    110px
+    64px;
   align-items:center;
-  justify-content:center;
   gap:16px;
   overflow:hidden;
-  border-radius:6px;
-  transition:background-color .12s ease;
+  border-radius:0;
 }
 
 .lead-primary {
+  min-width:0;
   display:flex;
-  flex:1;
   align-items:center;
-  gap:8px;
+  gap:9px;
   overflow:hidden;
 }
 
 .lead-avatar-wrap {
-  width:16px;
-  height:16px;
+  width:22px;
+  height:22px;
   display:flex;
   align-items:center;
   justify-content:center;
@@ -681,11 +708,12 @@ img {
   overflow:hidden;
   border-radius:999px;
   background:var(--bg-3);
+  box-shadow:0 0 0 1px rgba(24,25,37,.07);
 }
 
 .lead-avatar {
-  width:16.5px;
-  height:16.5px;
+  width:22px;
+  height:22px;
   border-radius:999px;
   object-fit:cover;
 }
@@ -702,7 +730,8 @@ img {
 .lead-name {
   margin:0;
   color:var(--fg-4);
-  font-size:14px;
+  font-size:13px;
+  line-height:18px;
   font-weight:500;
   white-space:nowrap;
   overflow:hidden;
@@ -712,13 +741,12 @@ img {
 .lead-row:hover .lead-name,
 .lead-row:focus-visible .lead-name,
 .lead-row:focus-within .lead-name {
-  text-decoration:underline;
-  text-underline-offset:2px;
+  text-decoration:none;
 }
 
 .source-column {
+  min-width:0;
   display:flex;
-  flex:1;
   align-items:center;
   position:relative;
 }
@@ -728,20 +756,20 @@ img {
   height:24px;
   display:inline-flex;
   align-items:center;
-  gap:4px;
-  padding:0 10px 0 6px;
-  border-radius:999px;
-  background:var(--background);
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  background:#fff;
   border:1px solid rgba(24,25,37,.10);
-  background-clip:padding-box;
-  color:var(--fg-4);
-  font-size:12px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
   white-space:nowrap;
 }
 
 .reddit-mark {
-  width:16px;
-  height:16px;
+  width:15px;
+  height:15px;
   border-radius:999px;
   display:flex;
   align-items:center;
@@ -752,10 +780,12 @@ img {
 }
 
 .stage-column {
-  width:80px;
-  flex-shrink:0;
+  width:auto;
+  min-width:0;
+  flex-shrink:1;
   color:var(--fg-2);
-  font-size:13px;
+  font-size:12px;
+  line-height:18px;
   font-weight:500;
   white-space:nowrap;
   overflow:hidden;
@@ -768,21 +798,43 @@ img {
 }
 
 .time-column {
-  width:32px;
-  flex-shrink:0;
+  width:auto;
+  min-width:0;
+  flex-shrink:1;
   text-align:right;
   color:var(--fg-2);
-  font-size:13px;
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
 }
 
 .empty-state {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:48px 20px;
+  max-width:none;
+  margin:0;
+  padding:44px 20px;
   color:var(--fg-2);
-  font-size:14px;
+  font-size:13px;
+  line-height:20px;
   text-align:center;
+}
+
+@media (max-width:767px) {
+  .leads-table-head {
+    grid-template-columns:minmax(180px,1fr) 90px 52px;
+  }
+
+  .leads-table-head .source-head {
+    display:none;
+  }
+
+  .lead-row-inner {
+    grid-template-columns:minmax(180px,1fr) 90px 52px;
+  }
+
+  .source-column {
+    display:none;
+  }
 }
 
 /* Bottom nav copied from Visitors */
@@ -1193,33 +1245,6 @@ img {
   max-width:none;
   padding:0;
   margin:0 0 18px;
-}
-
-.leads-list-panel .list-root {
-  gap:34px;
-}
-
-.leads-list-panel .section-header-inner,
-.leads-list-panel .lead-row-inner,
-.leads-list-panel .empty-state {
-  max-width:none;
-}
-
-.leads-list-panel .section-header-inner,
-.leads-list-panel .lead-row-inner {
-  padding-left:0;
-  padding-right:0;
-}
-
-.leads-list-panel .lead-row-inner {
-  border-radius:6px;
-  padding-left:12px;
-  padding-right:12px;
-}
-
-.leads-list-panel .section-header-inner {
-  padding-left:12px;
-  padding-right:12px;
 }
 
 @media (max-width:900px) {
@@ -4060,6 +4085,13 @@ export default function LeadsPage() {
               </div>
 
               <div className="list-root">
+                <div className="leads-table-head">
+                  <span>Prospect</span>
+                  <span className="source-head">Source</span>
+                  <span>Stage</span>
+                  <span>Activity</span>
+                </div>
+
                 <LeadSection
                   title="Recently found"
                   leads={

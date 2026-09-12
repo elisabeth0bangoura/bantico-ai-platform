@@ -1,22 +1,36 @@
-
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
-import Link from "next/link";
-import { Play, Square } from "lucide-react";
-import Avatar from "boring-avatars";
+
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { createPortal } from "react-dom";
+import {
+  CalendarDays,
+  CircleCheck,
+  CircleX,
+  EllipsisVertical,
+  FileText,
+  Layers3,
+  Loader2,
+  Play,
+  Square,
+} from "lucide-react";
 import { type User } from "firebase/auth";
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
-  limit,
+  getDocs,
   onSnapshot,
-  orderBy,
-  query,
+  query as firestoreQuery,
   serverTimestamp,
-  setDoc,
   updateDoc,
+  where,
+  writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import {
   getFunctions,
@@ -25,87 +39,25 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../WorkspaceContext";
-import CreateCampaignModal from "./CreateCampaignModal";
-import Charts from "./Charts";
+import DraftPostPanel, { type DraftPost } from "./drafts/panel";
 
-/**
- * Visitors-style Bantico Post Outreach page.
- *
- * The chart is NOT hardcoded here anymore.
- * It renders ./Charts, which renders ./VisitorsChartView and uses
- * ./ChartDashboardTooltips for the interactive tooltips.
- *
- * Keep Charts.tsx, VisitorsChartView.tsx, and ChartDashboardTooltips.tsx
- * next to this page.tsx, or update the import paths to match your project.
- */
+type CampaignStatus = "active" | "paused" | "completed";
 
-
-type DashboardLead = {
-  id: string;
-  redditUsername: string;
-  displayName: string;
-  avatarUrl: string | null;
-  matchScore: number;
-  whyTheyMatch: string;
-  sourceTitle: string;
-  sourceText: string;
-  sourceUrl: string | null;
-  subreddit: string | null;
-  status: string;
-  outreachStatus: string;
-  campaignId: string | null;
-  foundAtMs: number;
-  outreachSentAtMs: number;
-  lastReplyText: string;
-  lastReplyAtMs: number;
-  lastReplyStatus: string;
-  foundFromPosts: boolean;
-  foundFromComments: boolean;
-};
-
-type DashboardCampaign = {
+type Campaign = {
   id: string;
   name: string;
-  status: string;
-  active: boolean;
-  leadsFound: number;
-  dmsSent: number;
+  description: string;
+  status: CampaignStatus;
+  leads: number;
+  sent: number;
   replies: number;
-  positiveReplies: number;
   interested: number;
   meetings: number;
+  lastActive: string;
   updatedAtMs: number;
 };
 
-type CampaignAudienceProfile = {
-  id: string;
-  username: string;
-  avatarUrl: string | null;
-  outreachStatus: string;
-  outreachSentAtMs: number;
-};
-
-type DashboardCampaignOutreach = {
-  id: string;
-  campaignId: string;
-  leadId: string;
-  status: string;
-  sentAtMs: number;
-};
-
-type DashboardStats = {
-  leadsFound: number;
-  dmsSent: number;
-  postsPublished: number;
-  commentsPosted: number;
-  replies: number;
-  interested: number;
-  revenue: number;
-  revenueCurrency: string;
-  replyRate: number;
-};
-
-type DashboardPayment = {
+type CampaignPayment = {
   id: string;
   provider: string;
   status: string;
@@ -113,116 +65,88 @@ type DashboardPayment = {
   currency: string;
   paidAtMs: number;
   campaignId: string;
-  redditUsername: string;
+  campaignName: string;
 };
 
-type DashboardReply = {
+type PostOutreachListStatus =
+  | "draft"
+  | "scheduled"
+  | "published"
+  | "failed";
+
+type PostOutreachListItem = DraftPost & {
+  listStatus: PostOutreachListStatus;
+  rawStatus: string;
+  scheduledForMs: number;
+  publishedAtMs: number;
+  timezone?: string;
+  redditUrl?: string;
+  lastError?: string;
+  zernioPostId?: string;
+  upvotes: number;
+  comments: number;
+  replies: number;
+};
+
+
+const SYNC_REDDIT_CHATS_URL =
+  "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL =
+  "https://runredditcampaignoutreachnow-d75swaux4a-ew.a.run.app";
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+type RedditProfile = {
   id: string;
   username: string;
-  copy: string;
-  status: string;
-  tone: "" | "purple" | "neutral";
-  avatarUrl: string | null;
-  atMs: number;
+  avatarUrl?: string;
+  lastActivityAt: number;
 };
 
-type DashboardChatMessage = {
-  id: string;
-  text: string;
-  atMs: number;
-  direction: "incoming" | "outgoing";
-  source: string;
-  campaignId: string;
-  leadId: string;
-};
-
-type DashboardChatActivity = {
-  chatId: string;
-  username: string;
-  avatarUrl: string | null;
-  campaignId: string;
-  leadId: string;
-  intent: string;
-  messages: DashboardChatMessage[];
-};
-
-type SyncRedditChatsResponse = {
+type SyncResult = {
   success?: boolean;
   conversationsFound?: number;
   conversationsSynced?: number;
   messagesSynced?: number;
 };
 
-type CallableHttpResponse<T> = {
+type RunRedditCampaignOutreachNowResult = {
+  sent?: boolean;
+  failed?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  campaignId?: string;
+  leadId?: string;
+  redditUsername?: string;
+  conversationId?: string;
+  messageId?: string;
+  status?: string;
+  paused?: boolean;
+  error?: string;
+};
+
+type CallableResponse<T> = {
   result?: T;
   error?: {
     message?: string;
+    status?: string;
+    details?: unknown;
   };
 };
 
-const SYNC_REDDIT_CHATS_URL =
-  "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
-
-const DASHBOARD_SYNC_INTERVAL_MS = 2 * 60_000;
-
-type FindLeadsAutomaticallyResponse = {
+type CancelPostOutreachPostResult = {
   success?: boolean;
-  skipped?: boolean;
-  reason?: string;
-  resultCount?: number;
-  postCandidateCount?: number;
-  commentCandidateCount?: number;
-  searchSignals?: string[];
-  runId?: string;
-  aiCreditsBypassed?: boolean;
-  creditsCharged?: number;
-  leads?: Array<Record<string, unknown>>;
-};
-
-
-const COMMUNITY_AVATAR_PALETTES = [
-  ["#7c7adc", "#ed0b65", "#5191c2", "#fcae11", "#b58dbf"],
-  ["#ff4746", "#e8da5e", "#92b55f", "#487d76", "#4b4452"],
-  ["#ffc52c", "#fb0c06", "#fb0c06", "#fcae11", "#77477e"],
-  ["#fa3419", "#f3e1b6", "#7cbc9a", "#23998e", "#1d5e69"],
-  ["#fb6f24", "#8ca315", "#5191c1", "#1e6495", "#0a4b75"],
-  ["#fb6f24", "#1552a2", "#5191c1", "#1e6495", "#0a4b75"],
-] as const;
-
-function communityAvatarPalette(name: string) {
-  const hash = Array.from(name).reduce(
-    (total, character) => (total * 31 + character.charCodeAt(0)) >>> 0,
-    0,
-  );
-
-  return [
-    ...COMMUNITY_AVATAR_PALETTES[
-      hash % COMMUNITY_AVATAR_PALETTES.length
-    ],
-  ];
-}
-
-type PostOutreachCommunity = {
-  name: string;
-  title: string;
-  description: string;
-  subscribers: number;
-  rules: unknown[];
-  submissionType: string;
-  fitScore: number;
-  audienceFit: string;
-  reason: string;
-  suggestedPostAngles: string[];
-  riskNotes: string;
-  matchedQueries: string[];
-  samplePosts: Array<Record<string, unknown>>;
-  redditUrl: string;
-};
-
-type FindPostOutreachCommunitiesResponse = {
-  success?: boolean;
-  queries?: string[];
-  communities?: PostOutreachCommunity[];
+  postId?: string;
+  action?: string;
+  cancelledRemoteSchedule?: boolean;
+  deleted?: boolean;
+  errorCode?: string;
+  error?: string;
+  providerStatus?: number | null;
 };
 
 type FirebaseCallableErrorLike = {
@@ -231,46 +155,540 @@ type FirebaseCallableErrorLike = {
   details?: unknown;
 };
 
-function getCallableErrorMessage(error: unknown) {
+function postActionErrorMessage(error: unknown) {
   const callable =
     error && typeof error === "object"
       ? (error as FirebaseCallableErrorLike)
       : null;
 
   const details =
-    callable?.details && typeof callable.details === "object"
+    callable?.details &&
+    typeof callable.details === "object"
       ? (callable.details as Record<string, unknown>)
       : {};
 
-  const originalError = cleanDashboardString(
-    details.originalError ??
-      details.message ??
-      details.reason,
-  );
+  const detailedMessage =
+    readString(details.originalError) ||
+    readString(details.message) ||
+    readString(details.reason);
 
-  if (originalError) {
-    return originalError;
+  if (detailedMessage) {
+    return detailedMessage;
   }
 
-  const message = cleanDashboardString(callable?.message);
-  if (message) {
-    // Firebase callable errors can prefix the useful message with "internal".
-    return message.replace(/^internal\s*:\s*/i, "").trim();
+  const message = readString(callable?.message);
+
+  if (
+    message &&
+    !/^internal$/i.test(message) &&
+    !/^functions\/internal$/i.test(message)
+  ) {
+    return message.replace(
+      /^Firebase:\s*/i,
+      "",
+    );
   }
 
-  return "Could not find communities for Post Outreach.";
+  return "Could not cancel this scheduled post. Please try again.";
 }
 
-function cleanDashboardString(value: unknown) {
+function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function dashboardNumber(value: unknown) {
-  const number = Number(value);
-  return Number.isFinite(number) && number >= 0 ? number : 0;
+function cleanWorkspaceId(value: unknown) {
+  const raw = String(value ?? "").trim();
+
+  if (
+    !raw ||
+    raw === "." ||
+    raw === ".." ||
+    raw === "/" ||
+    raw === "null" ||
+    raw === "undefined" ||
+    raw === "false" ||
+    raw === "[object Object]"
+  ) {
+    return "";
+  }
+
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
-function dashboardMoneyNumber(value: unknown) {
+
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
+
+
+function normalizeRedditUsername(value: string) {
+  return value.replace(/^\/?u\//i, "").trim();
+}
+
+function normalizeAvatarUrl(value: string) {
+  const cleaned = value
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!cleaned) return "";
+
+  if (cleaned.startsWith("//")) {
+    return `https:${cleaned}`;
+  }
+
+  if (/^http:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  return cleaned;
+}
+
+function readNestedString(
+  value: unknown,
+  paths: ReadonlyArray<ReadonlyArray<string>>,
+) {
+  if (!value || typeof value !== "object") {
+    return "";
+  }
+
+  for (const path of paths) {
+    let current: unknown = value;
+
+    for (const key of path) {
+      if (!current || typeof current !== "object") {
+        current = undefined;
+        break;
+      }
+
+      current = (current as Record<string, unknown>)[key];
+    }
+
+    const result = readString(current);
+
+    if (result) {
+      return result;
+    }
+  }
+
+  return "";
+}
+
+function extractStoredAvatarUrl(data: DocumentData) {
+  const avatar = readNestedString(data, [
+    ["participantPicture"],
+    ["participantAvatar"],
+    ["participantAvatarUrl"],
+    ["participantImage"],
+    ["participantImageUrl"],
+    ["participantPhoto"],
+    ["participantPhotoUrl"],
+    ["participantProfilePicture"],
+    ["participant_picture"],
+    ["participant_avatar"],
+    ["participant_avatar_url"],
+    ["avatar"],
+    ["avatarUrl"],
+    ["avatar_url"],
+    ["profilePicture"],
+    ["profilePictureUrl"],
+    ["iconImg"],
+    ["icon_img"],
+    ["snoovatarImg"],
+    ["snoovatar_img"],
+    ["participant", "picture"],
+    ["participant", "avatar"],
+    ["participant", "avatarUrl"],
+    ["participant", "imageUrl"],
+    ["participant", "profilePicture"],
+    ["user", "avatar"],
+    ["user", "avatarUrl"],
+    ["profile", "avatar"],
+    ["profile", "avatarUrl"],
+  ]);
+
+  return normalizeAvatarUrl(avatar) || undefined;
+}
+
+function toMillis(value: unknown): number {
+  if (!value) return 0;
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+
+  if (typeof value === "string") {
+    const numeric = Number(value);
+
+    if (Number.isFinite(numeric) && value.trim()) {
+      return numeric < 10_000_000_000 ? numeric * 1000 : numeric;
+    }
+
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "object") {
+    const timestamp = value as {
+      seconds?: number;
+      _seconds?: number;
+      toMillis?: () => number;
+      toDate?: () => Date;
+    };
+
+    if (typeof timestamp.toMillis === "function") {
+      return timestamp.toMillis();
+    }
+
+    if (typeof timestamp.toDate === "function") {
+      return timestamp.toDate().getTime();
+    }
+
+    const seconds = timestamp.seconds ?? timestamp._seconds;
+
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function normalizePostOutreachListStatus(
+  value: unknown,
+): PostOutreachListStatus {
+  const status = readString(value).toLowerCase();
+
+  if (
+    status === "published" ||
+    status === "complete" ||
+    status === "completed" ||
+    status === "success" ||
+    status === "succeeded"
+  ) {
+    return "published";
+  }
+
+  if (
+    status === "failed" ||
+    status === "error" ||
+    status === "rejected"
+  ) {
+    return "failed";
+  }
+
+  if (
+    status === "scheduled" ||
+    status === "queued" ||
+    status === "pending" ||
+    status === "publishing"
+  ) {
+    return "scheduled";
+  }
+
+  return "draft";
+}
+
+function readPostMetric(
+  data: DocumentData,
+  keys: string[],
+) {
+  const metrics =
+    data.metrics && typeof data.metrics === "object"
+      ? (data.metrics as Record<string, unknown>)
+      : {};
+
+  for (const key of keys) {
+    const direct = Number(data[key]);
+    if (Number.isFinite(direct) && direct >= 0) return direct;
+
+    const nested = Number(metrics[key]);
+    if (Number.isFinite(nested) && nested >= 0) return nested;
+  }
+
+  return 0;
+}
+
+function mapPostOutreachDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): PostOutreachListItem {
+  const data = snapshot.data();
+  const rawStatus = readString(data.status).toLowerCase() || "draft";
+  const createdAtMs = toMillis(data.createdAt);
+  const updatedAtMs =
+    toMillis(data.updatedAt) ||
+    toMillis(data.scheduledFor) ||
+    toMillis(data.publishedAt) ||
+    createdAtMs ||
+    Date.now();
+
+  return {
+    id: snapshot.id,
+    subreddit: readString(data.subreddit).replace(/^r\//i, ""),
+    postType: readString(data.postType) || "draft",
+    postTypeLabel:
+      readString(data.postTypeLabel) ||
+      readString(data.postType) ||
+      "Draft",
+    title: readString(data.title),
+    body: typeof data.body === "string" ? data.body : "",
+    angle: readString(data.angle),
+    topic: readString(data.topic),
+    cta: readString(data.cta),
+    disclosure: readString(data.disclosure),
+    ruleWarnings: Array.isArray(data.ruleWarnings)
+      ? data.ruleWarnings.map(readString).filter(Boolean)
+      : [],
+    communityRules: Array.isArray(data.communityRules)
+      ? data.communityRules
+      : [],
+    communityRulesAvailable:
+      data.communityRulesAvailable === true ||
+      (Array.isArray(data.communityRules) && data.communityRules.length > 0),
+    communityRulesSource: readString(data.communityRulesSource),
+    status: rawStatus,
+    createdAtMs: createdAtMs || updatedAtMs,
+    updatedAtMs,
+    listStatus: normalizePostOutreachListStatus(rawStatus),
+    rawStatus,
+    scheduledForMs: toMillis(data.scheduledFor),
+    publishedAtMs: toMillis(data.publishedAt),
+    timezone: readString(data.timezone) || undefined,
+    redditUrl: readString(data.redditUrl) || undefined,
+    lastError: readString(data.lastError) || undefined,
+    zernioPostId: readString(data.zernioPostId) || undefined,
+    upvotes: readPostMetric(data, ["upvotes", "score", "redditScore", "reddit_score"]),
+    comments: readPostMetric(data, ["comments", "commentCount", "commentsCount", "numComments", "num_comments"]),
+    replies: readPostMetric(data, ["replies", "replyCount", "repliesCount"]),
+  };
+}
+
+function postOutreachStatusLabel(status: PostOutreachListStatus) {
+  switch (status) {
+    case "draft":
+      return "Draft";
+    case "scheduled":
+      return "Scheduled";
+    case "published":
+      return "Published";
+    case "failed":
+      return "Failed";
+  }
+}
+
+function getPostOutreachActivityMs(post: PostOutreachListItem) {
+  if (post.listStatus === "published") {
+    return post.publishedAtMs || post.updatedAtMs || post.createdAtMs;
+  }
+
+  if (post.listStatus === "scheduled") {
+    return post.scheduledForMs || post.updatedAtMs || post.createdAtMs;
+  }
+
+  return post.updatedAtMs || post.createdAtMs;
+}
+
+function getPostOutreachTimeLabel(post: PostOutreachListItem) {
+  const value = getPostOutreachActivityMs(post);
+  if (!value) return "—";
+
+  if (post.listStatus === "scheduled" && post.scheduledForMs > Date.now()) {
+    try {
+      return new Intl.DateTimeFormat("en", {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZone: post.timezone || undefined,
+      }).format(new Date(post.scheduledForMs));
+    } catch {
+      return new Date(post.scheduledForMs).toLocaleString();
+    }
+  }
+
+  return formatCampaignRelativeTime(value);
+}
+
+function getRedditFallbackAvatar(username: string) {
+  let hash = 0;
+
+  for (const character of username) {
+    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  }
+
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function mapRedditProfileDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): RedditProfile {
+  const data = snapshot.data();
+
+  const username = normalizeRedditUsername(
+    readString(data.participantUsername) ||
+      readString(data.participantName) ||
+      readString(data.participantId) ||
+      readString(data.redditUsername) ||
+      readString(data.username) ||
+      "reddit",
+  );
+
+  const lastMessage =
+    data.lastMessage && typeof data.lastMessage === "object"
+      ? (data.lastMessage as Record<string, unknown>)
+      : undefined;
+
+  const lastActivityAt =
+    toMillis(data.lastMessageAt) ||
+    toMillis(data.lastMessageTimestamp) ||
+    toMillis(lastMessage?.createdAt) ||
+    toMillis(lastMessage?.sentAt) ||
+    toMillis(lastMessage?.timestamp) ||
+    toMillis(data.createdAt);
+
+  return {
+    id: snapshot.id,
+    username,
+    avatarUrl: extractStoredAvatarUrl(data),
+    lastActivityAt,
+  };
+}
+
+function isRedditSystemProfile(profile: RedditProfile) {
+  const username = profile.username.toLowerCase();
+
+  return (
+    username.startsWith("#") ||
+    username === "reddit" ||
+    username === "redditadmin" ||
+    username === "automoderator" ||
+    username === "[deleted]"
+  );
+}
+
+async function callRedditChatSync(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<SyncResult> {
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(SYNC_REDDIT_CHATS_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      data: {
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      },
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
+    SyncResult
+  >;
+
+  if (!response.ok || payload.error) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit chat sync failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+async function callRunRedditCampaignOutreachNow(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext,
+  campaignId: string,
+): Promise<RunRedditCampaignOutreachNowResult> {
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      data: {
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        campaignId,
+      },
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
+    RunRedditCampaignOutreachNowResult
+  >;
+
+  if (!response.ok || payload.error) {
+    throw new Error(
+      payload.error?.message ||
+        `Could not start Reddit campaign outreach (${response.status}).`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+async function callCancelPostOutreachPost(
+  workspaceContext: BanticoWorkspaceContext,
+  postId: string,
+): Promise<CancelPostOutreachPostResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const cancelPost = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      postId: string;
+      action: "cancel";
+    },
+    CancelPostOutreachPostResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await cancelPost({
+    organisationId: workspaceContext.organisationId,
+    workspaceId: workspaceContext.workspaceId,
+    postId,
+    action: "cancel",
+  });
+
+  return response.data ?? {};
+}
+
+function readCampaignNumber(value: unknown) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function readCampaignMoney(value: unknown) {
   if (
     typeof value === "number" &&
     Number.isFinite(value)
@@ -282,12 +700,13 @@ function dashboardMoneyNumber(value: unknown) {
     typeof value === "string" &&
     value.trim()
   ) {
-    const parsed = Number(
-      value.replace(
-        /[,$€£\s]/g,
-        "",
-      ),
-    );
+    const parsed =
+      Number(
+        value.replace(
+          /[,$€£\s]/g,
+          "",
+        ),
+      );
 
     return Number.isFinite(parsed)
       ? parsed
@@ -297,11 +716,12 @@ function dashboardMoneyNumber(value: unknown) {
   return 0;
 }
 
-function isSuccessfulDashboardPaymentStatus(value: unknown) {
+function isSuccessfulCampaignPaymentStatus(
+  value: unknown,
+) {
   const status =
-    cleanDashboardString(
-      value,
-    ).toLowerCase();
+    readString(value)
+      .toLowerCase();
 
   return [
     "paid",
@@ -318,15 +738,15 @@ function isSuccessfulDashboardPaymentStatus(value: unknown) {
   );
 }
 
-function normalizeDashboardPaymentAmount(
-  raw: Record<string, unknown>,
+function normalizeCampaignPaymentAmount(
+  data: Record<string, unknown>,
 ) {
   const major =
-    dashboardMoneyNumber(
-      raw.amountMajor ??
-      raw.amount_major ??
-      raw.revenue ??
-      raw.value,
+    readCampaignMoney(
+      data.amountMajor ??
+      data.amount_major ??
+      data.revenue ??
+      data.value,
     );
 
   if (major > 0) {
@@ -334,54 +754,54 @@ function normalizeDashboardPaymentAmount(
   }
 
   const minor =
-    dashboardMoneyNumber(
-      raw.amountTotal ??
-      raw.amount_total ??
-      raw.amountReceived ??
-      raw.amount_received ??
-      raw.amountPaid ??
-      raw.amount_paid ??
-      raw.totalAmount ??
-      raw.total_amount,
+    readCampaignMoney(
+      data.amountTotal ??
+      data.amount_total ??
+      data.amountReceived ??
+      data.amount_received ??
+      data.amountPaid ??
+      data.amount_paid ??
+      data.totalAmount ??
+      data.total_amount,
     );
 
   if (minor > 0) {
     return minor / 100;
   }
 
-  const rawAmount =
-    dashboardMoneyNumber(
-      raw.amount,
+  const raw =
+    readCampaignMoney(
+      data.amount,
     );
 
   if (
-    rawAmount > 0 &&
+    raw > 0 &&
     (
-      raw.amountInCents === true ||
-      raw.amount_in_cents === true ||
-      raw.minorUnits === true ||
-      raw.minor_units === true
+      data.amountInCents === true ||
+      data.amount_in_cents === true ||
+      data.minorUnits === true ||
+      data.minor_units === true
     )
   ) {
-    return rawAmount / 100;
+    return raw / 100;
   }
 
-  return rawAmount;
+  return raw;
 }
 
-function toDashboardPayment(
+function mapCampaignPayment(
   id: string,
-  raw: Record<string, unknown>,
-): DashboardPayment | null {
+  data: Record<string, unknown>,
+): CampaignPayment | null {
   const status =
-    cleanDashboardString(
-      raw.status ??
-      raw.paymentStatus ??
-      raw.payment_status,
+    readString(
+      data.status ??
+      data.paymentStatus ??
+      data.payment_status,
     ).toLowerCase();
 
   if (
-    !isSuccessfulDashboardPaymentStatus(
+    !isSuccessfulCampaignPaymentStatus(
       status,
     )
   ) {
@@ -389,22 +809,22 @@ function toDashboardPayment(
   }
 
   const amount =
-    normalizeDashboardPaymentAmount(
-      raw,
+    normalizeCampaignPaymentAmount(
+      data,
     );
 
   const paidAtMs =
-    dashboardToMillis(
-      raw.paidAt ??
-      raw.paid_at ??
-      raw.succeededAt ??
-      raw.succeeded_at ??
-      raw.completedAt ??
-      raw.completed_at ??
-      raw.createdAt ??
-      raw.created_at ??
-      raw.timestamp ??
-      raw.updatedAt,
+    toMillis(
+      data.paidAt ??
+      data.paid_at ??
+      data.succeededAt ??
+      data.succeeded_at ??
+      data.completedAt ??
+      data.completed_at ??
+      data.createdAt ??
+      data.created_at ??
+      data.timestamp ??
+      data.updatedAt,
     );
 
   if (
@@ -417,433 +837,311 @@ function toDashboardPayment(
   return {
     id,
     provider:
-      cleanDashboardString(
-        raw.provider ??
-        raw.paymentProvider ??
-        raw.payment_provider,
+      readString(
+        data.provider ??
+        data.paymentProvider ??
+        data.payment_provider,
       ).toLowerCase() ||
       "payment",
     status,
     amount,
     currency:
-      cleanDashboardString(
-        raw.currency,
+      readString(
+        data.currency,
       ).toUpperCase() ||
       "USD",
     paidAtMs,
     campaignId:
-      cleanDashboardString(
-        raw.campaignId ??
-        raw.campaign_id,
+      readString(
+        data.campaignId ??
+        data.campaign_id,
       ),
-    redditUsername:
-      normalizeDashboardRedditUsername(
-        raw.redditUsername ??
-        raw.reddit_username ??
-        raw.username,
+    campaignName:
+      readString(
+        data.campaignName ??
+        data.campaign_name ??
+        data.utmCampaign ??
+        data.utm_campaign,
       ),
   };
 }
 
-function getDashboardPeriodRange(
-  period: string,
-  allTimeStartMs = 0,
+function formatCampaignRevenue(
+  amount: number,
+  currency = "USD",
 ) {
-  const now = new Date();
-  const end = now.getTime();
-  const start = new Date(now);
-
-  switch (period) {
-    case "Today":
-      start.setHours(0, 0, 0, 0);
-      break;
-
-    case "Yesterday": {
-      start.setDate(
-        start.getDate() - 1,
-      );
-      start.setHours(0, 0, 0, 0);
-
-      const yesterdayEnd =
-        new Date(start);
-
-      yesterdayEnd.setDate(
-        yesterdayEnd.getDate() + 1,
-      );
-
-      return {
-        start:
-          start.getTime(),
-        end:
-          yesterdayEnd.getTime(),
-      };
-    }
-
-    case "This week": {
-      const day = start.getDay();
-      const diff =
-        day === 0
-          ? 6
-          : day - 1;
-
-      start.setDate(
-        start.getDate() - diff,
-      );
-      start.setHours(0, 0, 0, 0);
-      break;
-    }
-
-    case "This month":
-      start.setDate(1);
-      start.setHours(0, 0, 0, 0);
-      break;
-
-    case "This year":
-      start.setMonth(0, 1);
-      start.setHours(0, 0, 0, 0);
-      break;
-
-    case "7 days":
-      start.setTime(
-        end -
-          7 *
-            24 *
-            60 *
-            60 *
-            1000,
-      );
-      break;
-
-    case "30 days":
-      start.setTime(
-        end -
-          30 *
-            24 *
-            60 *
-            60 *
-            1000,
-      );
-      break;
-
-    case "6 months":
-      start.setMonth(
-        start.getMonth() - 6,
-      );
-      break;
-
-    case "12 months":
-      start.setMonth(
-        start.getMonth() - 12,
-      );
-      break;
-
-    case "All time":
-      return {
-        start:
-          allTimeStartMs > 0
-            ? allTimeStartMs
-            : 0,
-        end,
-      };
-
-    default:
-      start.setHours(0, 0, 0, 0);
+  try {
+    return new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency:
+          (currency || "USD")
+            .toUpperCase(),
+        maximumFractionDigits:
+          Number.isInteger(amount)
+            ? 0
+            : 2,
+      },
+    ).format(amount);
+  } catch {
+    return `$${amount.toFixed(
+      Number.isInteger(amount)
+        ? 0
+        : 2,
+    )}`;
   }
+}
+
+function formatCampaignRelativeTime(value: unknown) {
+  const ms = toMillis(value);
+
+  if (!ms) return "—";
+
+  const diff = Math.max(0, Date.now() - ms);
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+
+  if (diff < minute) return "now";
+  if (diff < hour) return `${Math.max(1, Math.floor(diff / minute))}m`;
+  if (diff < day) return `${Math.max(1, Math.floor(diff / hour))}h`;
+
+  return `${Math.max(1, Math.floor(diff / day))}d`;
+}
+
+function mapCampaignDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): Campaign {
+  const data = snapshot.data();
+  const rawStatus = readString(data.status).toLowerCase();
+
+  const status: CampaignStatus =
+    rawStatus === "completed" ||
+    rawStatus === "complete" ||
+    rawStatus === "finished" ||
+    rawStatus === "done" ||
+    Boolean(data.completedAt)
+      ? "completed"
+      : data.active === true ||
+          rawStatus === "active" ||
+          rawStatus === "running" ||
+          rawStatus === "live"
+        ? "active"
+        : "paused";
+
+  const activityTimestamp =
+    data.lastActivityAt ||
+    data.updatedAt ||
+    data.createdAt;
 
   return {
-    start:
-      start.getTime(),
-    end,
-  };
-}
-
-function inDashboardPeriod(
-  timestampMs: number,
-  range: {
-    start: number;
-    end: number;
-  },
-) {
-  return (
-    timestampMs > 0 &&
-    timestampMs >=
-      range.start &&
-    timestampMs <
-      range.end
-  );
-}
-
-function dashboardToMillis(value: unknown): number {
-  if (!value) return 0;
-
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-
-  if (typeof value === "number") {
-    return value < 10_000_000_000 ? value * 1000 : value;
-  }
-
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-
-  if (typeof value === "object") {
-    const record = value as {
-      toMillis?: () => number;
-      toDate?: () => Date;
-      seconds?: number;
-      _seconds?: number;
-    };
-
-    if (typeof record.toMillis === "function") {
-      return record.toMillis();
-    }
-
-    if (typeof record.toDate === "function") {
-      const date = record.toDate();
-      return date instanceof Date ? date.getTime() : 0;
-    }
-
-    const seconds = record.seconds ?? record._seconds;
-    if (typeof seconds === "number") {
-      return seconds * 1000;
-    }
-  }
-
-  return 0;
-}
-
-function toDashboardLead(
-  id: string,
-  raw: Record<string, unknown>,
-): DashboardLead {
-  const username = String(
-    raw.redditUsername ||
-      raw.username ||
-      "",
-  )
-    .trim()
-    .replace(/^u\//i, "");
-
-  const lastReplyText = cleanDashboardString(
-    raw.lastReplyText ||
-      raw.latestReplyText ||
-      raw.replyText ||
-      raw.lastInboundMessage ||
-      raw.lastReply,
-  );
-
-  return {
-    id,
-    redditUsername: username,
-    displayName:
-      String(raw.displayName || username).trim() || username,
-    avatarUrl:
-      typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
-        ? raw.avatarUrl.trim()
-        : null,
-    matchScore: dashboardNumber(raw.matchScore),
-    whyTheyMatch: cleanDashboardString(raw.whyTheyMatch),
-    sourceTitle: cleanDashboardString(raw.sourceTitle),
-    sourceText: cleanDashboardString(raw.sourceText),
-    sourceUrl:
-      typeof raw.sourceUrl === "string" && raw.sourceUrl.trim()
-        ? raw.sourceUrl.trim()
-        : null,
-    subreddit:
-      typeof raw.subreddit === "string" && raw.subreddit.trim()
-        ? raw.subreddit.trim()
-        : null,
-    status: cleanDashboardString(raw.status) || "found",
-    outreachStatus:
-      cleanDashboardString(raw.outreachStatus) || "not_started",
-    campaignId:
-      cleanDashboardString(raw.campaignId) || null,
-    foundAtMs:
-      dashboardToMillis(
-        raw.lastFoundAt ||
-          raw.foundAt ||
-          raw.discoveredAt ||
-          raw.createdAt ||
-          raw.updatedAt,
-      ),
-    outreachSentAtMs:
-      dashboardToMillis(
-        raw.outreachSentAt ||
-          raw.sentAt ||
-          raw.lastOutreachAt,
-      ),
-    lastReplyText,
-    lastReplyAtMs: dashboardToMillis(
-      raw.lastReplyAt ||
-        raw.latestReplyAt ||
-        raw.repliedAt ||
-        raw.lastInboundAt ||
-        raw.updatedAt,
-    ),
-    lastReplyStatus:
-      cleanDashboardString(
-        raw.lastReplyStatus ||
-          raw.replyStatus ||
-          raw.status,
-      ) || "Replied",
-    foundFromPosts: raw.foundFromPosts === true,
-    foundFromComments: raw.foundFromComments === true,
-  };
-}
-
-function toDashboardCampaign(
-  id: string,
-  raw: Record<string, unknown>,
-): DashboardCampaign {
-  const status =
-    (
-      cleanDashboardString(raw.status) ||
-      "draft"
-    ).toLowerCase();
-
-  const active =
-    raw.active === true ||
-    status === "active" ||
-    status === "running" ||
-    status === "live";
-
-  return {
-    id,
+    id: snapshot.id,
     name:
-      cleanDashboardString(
-        raw.name ||
-          raw.campaignName ||
-          raw.title,
-      ) || "Untitled campaign",
+      readString(data.name) ||
+      readString(data.campaignName) ||
+      readString(data.title) ||
+      "Untitled campaign",
+    description:
+      readString(data.description) ||
+      readString(data.objective) ||
+      readString(data.goal) ||
+      "Reddit customer acquisition campaign",
     status,
-    active,
-    leadsFound:
-      dashboardNumber(
-        raw.leadsFound ??
-          raw.leads,
-      ),
-    dmsSent:
-      dashboardNumber(
-        raw.dmsSent ??
-          raw.sent,
-      ),
-    replies:
-      dashboardNumber(
-        raw.replies,
-      ),
-    positiveReplies:
-      dashboardNumber(
-        raw.positiveReplies,
-      ),
-    interested:
-      dashboardNumber(
-        raw.interested ??
-          raw.positiveReplies,
-      ),
-    meetings:
-      dashboardNumber(
-        raw.meetings,
-      ),
-    updatedAtMs:
-      dashboardToMillis(
-        raw.lastActivityAt ||
-          raw.updatedAt ||
-          raw.createdAt,
-      ),
+    leads: readCampaignNumber(
+      data.leadsFound ??
+      data.leads ??
+      data.targetsCount,
+    ),
+    sent: readCampaignNumber(
+      data.dmsSent ??
+      data.sent,
+    ),
+    replies: readCampaignNumber(data.replies),
+    interested: readCampaignNumber(
+      data.interested ??
+      data.positiveReplies,
+    ),
+    meetings: readCampaignNumber(data.meetings),
+    lastActive: formatCampaignRelativeTime(activityTimestamp),
+    updatedAtMs: toMillis(activityTimestamp),
   };
 }
 
-function leadMeta(lead: DashboardLead) {
-  if (lead.whyTheyMatch) return lead.whyTheyMatch;
-  if (lead.sourceTitle) return lead.sourceTitle;
-  if (lead.subreddit) return `Found in r/${lead.subreddit}`;
-  return "Matched your business profile";
-}
+type CampaignLeadProfile = RedditProfile & {
+  campaignId: string;
+  outreachStatus: string;
+  status: string;
+  lastReplyStatus: string;
+  outreachSentAtMs: number;
+  everContactedAtMs: number;
+  zernioConversationId: string;
+  zernioMessageId: string;
+};
 
-function normalizeDashboardRedditUsername(
-  value: unknown,
-) {
-  return cleanDashboardString(value)
-    .replace(
-      /^https?:\/\/(?:www\.)?reddit\.com\/user\//i,
-      "",
-    )
-    .replace(/^\/?u\//i, "")
-    .replace(/^@/, "")
-    .replace(/\/+$/, "")
-    .trim();
-}
 
-function dashboardMessageDirection(
-  raw: Record<string, unknown>,
-): "incoming" | "outgoing" {
-  const direction =
-    cleanDashboardString(
-      raw.direction,
-    ).toLowerCase();
+type CampaignChatMessage = {
+  id: string;
+  text: string;
+  atMs: number;
+  direction: "incoming" | "outgoing";
+  source: string;
+  campaignId: string;
+  leadId: string;
+};
 
-  const outgoing =
-    direction === "outgoing" ||
-    direction === "sent" ||
-    raw.isIncoming === false ||
-    raw.incoming === false ||
-    raw.isMine === true ||
-    raw.fromMe === true;
+type CampaignChatActivity = {
+  chatId: string;
+  username: string;
+  avatarUrl?: string;
+  campaignId: string;
+  leadId: string;
+  intent: string;
+  messages: CampaignChatMessage[];
+};
 
-  return outgoing
-    ? "outgoing"
-    : "incoming";
-}
+type CampaignOutreachCompletion = {
+  loaded: boolean;
+  total: number;
+  sent: number;
+  complete: boolean;
+};
 
-function toDashboardChatMessage(
+const CAMPAIGNS_SYNC_INTERVAL_MS = 30_000;
+
+function mapCampaignChatMessage(
   id: string,
-  raw: Record<string, unknown>,
-): DashboardChatMessage | null {
+  data: DocumentData,
+): CampaignChatMessage | null {
   const text =
-    cleanDashboardString(
-      raw.message ||
-        raw.text ||
-        raw.body ||
-        raw.content,
+    readString(
+      data.message ||
+        data.text ||
+        data.body ||
+        data.content,
     );
 
   const atMs =
-    dashboardToMillis(
-      raw.sentAt ||
-        raw.createdAt ||
-        raw.timestamp ||
-        raw.createdTime ||
-        raw.updatedAt,
+    toMillis(
+      data.sentAt ||
+        data.createdAt ||
+        data.timestamp ||
+        data.createdTime ||
+        data.updatedAt,
     );
 
   if (!text || !atMs) {
     return null;
   }
 
+  const direction =
+    readString(
+      data.direction,
+    ).toLowerCase();
+
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true;
+
   return {
     id,
     text,
     atMs,
     direction:
-      dashboardMessageDirection(raw),
+      outgoing
+        ? "outgoing"
+        : "incoming",
     source:
-      cleanDashboardString(raw.source),
+      readString(data.source),
     campaignId:
-      cleanDashboardString(
-        raw.campaignId,
-      ),
+      readString(data.campaignId),
     leadId:
-      cleanDashboardString(raw.leadId),
+      readString(data.leadId),
   };
 }
 
-function dashboardReplyStatus(
-  lead: DashboardLead,
-  chat: DashboardChatActivity,
-  replyText = "",
+function incomingReplyLooksInterested(
+  messages: CampaignChatMessage[],
+) {
+  const replyText = messages
+    .filter((message) => message.direction === "incoming")
+    .map((message) => message.text)
+    .join("\n")
+    .toLowerCase()
+    .replace(/[’‘]/g, "'");
+
+  if (!replyText) return false;
+
+  // Explicit disqualification / rejection always wins over soft-positive text.
+  const disqualifiedOrNegative = [
+    /\bno thanks\b/,
+    /\bnot interested\b/,
+    /\bdon't need\b/,
+    /\bdo not need\b/,
+    /\bnot looking\b/,
+    /\bstop messaging\b/,
+    /\bleave me alone\b/,
+    /\b(stopped|closed|shut down|ended)\b.{0,40}\b(business|store|company|brand)\b/,
+    /\b(business|store|company|brand)\b.{0,40}\b(stopped|closed|shut down|ended)\b/,
+    /\b(looking|trying)\b.{0,24}\b(job|work)\b/,
+    /\b(debt|debts|bankrupt|bankruptcy)\b/,
+  ].some((pattern) => pattern.test(replyText));
+
+  if (disqualifiedOrNegative) return false;
+
+  return [
+    /\b(interested|sounds good|sure|definitely)\b/,
+    /\b(yes|yeah|yep)\b/,
+    /\bdepends\b/,
+    /\btell me more\b/,
+    /\bwhat kind of help\b/,
+    /\bwhat are you proposing\b/,
+    /\bwhat do you offer\b/,
+    /\bhow (does|would) (it|this) work\b/,
+    /\bhow can you help\b/,
+    /\b(price|pricing|how much|cost|demo|meeting|book a call)\b/,
+    /\b(i'd|i would) (like|try|be interested)\b/,
+  ].some((pattern) => pattern.test(replyText));
+}
+
+function isCampaignLeadFinished(lead: CampaignLeadProfile) {
+  /*
+   * A campaign-local Lead is finished once first-contact outreach has
+   * already happened or a lifecycle field is terminal.
+   */
+  if (
+    lead.outreachSentAtMs > 0 ||
+    lead.everContactedAtMs > 0 ||
+    Boolean(lead.zernioConversationId) ||
+    Boolean(lead.zernioMessageId)
+  ) {
+    return true;
+  }
+
+  const terminalStatuses = new Set([
+    "sent",
+    "replied",
+    "interested",
+    "meeting",
+    "booked",
+    "failed",
+  ]);
+
+  return [
+    lead.outreachStatus,
+    lead.status,
+    lead.lastReplyStatus,
+  ].some((status) => terminalStatuses.has(status));
+}
+
+function realCampaignOutcomeStatus(
+  lead: CampaignLeadProfile,
+  chat: CampaignChatActivity,
+  replyMessages: CampaignChatMessage[],
 ) {
   const combined =
     [
@@ -860,7 +1158,19 @@ function dashboardReplyStatus(
     combined.includes("meeting") ||
     combined.includes("booked")
   ) {
-    return "Meeting";
+    return "meeting";
+  }
+
+  // Check negative states before `interested` so `not_interested` cannot
+  // accidentally count as a positive outcome.
+  if (
+    combined.includes("not_interested") ||
+    combined.includes("not interested") ||
+    combined.includes("disqualified") ||
+    combined.includes("closed_business") ||
+    combined.includes("business_closed")
+  ) {
+    return "replied";
   }
 
   if (
@@ -868,663 +1178,1542 @@ function dashboardReplyStatus(
     combined.includes("positive") ||
     combined.includes("qualified") ||
     combined.includes("pricing") ||
-    combined.includes("demo")
+    combined.includes("demo") ||
+    incomingReplyLooksInterested(replyMessages)
   ) {
-    return "Interested";
+    return "interested";
   }
 
-  const normalizedReply =
-    replyText
-      .trim()
-      .toLowerCase()
-      .replace(/[’‘]/g, "'");
-
-  /*
-   * Explicit rejection/disqualification wins before any positive phrase.
-   * Avoid a generic /\bno\b/ check because phrases like "no problem"
-   * should not incorrectly become a rejection.
-   */
-  const explicitNegative =
-    [
-      /\bnot interested\b/,
-      /\bno thanks\b/,
-      /\bno thank you\b/,
-      /\bdon't contact\b/,
-      /\bdo not contact\b/,
-      /\bstop messaging\b/,
-      /\bleave me alone\b/,
-      /\b(stopped|closed|shut down|ended)\b.{0,40}\b(business|store|company|brand)\b/,
-      /\b(business|store|company|brand)\b.{0,40}\b(stopped|closed|shut down|ended)\b/,
-      /\b(debt|debts|bankrupt|bankruptcy)\b/,
-    ].some(
-      (pattern) =>
-        pattern.test(
-          normalizedReply,
-        ),
-    );
-
-  if (explicitNegative) {
-    return "Replied";
-  }
-
-  /*
-   * Positive buying intent includes direct yes/interest, willingness to
-   * try the service, pricing questions, and trust/legitimacy objections
-   * that happen after the prospect says they would be willing to buy.
-   */
-  const explicitInterest =
-    [
-      /\byes sure\b/,
-      /\byes\b/,
-      /\byeah\b/,
-      /\byep\b/,
-      /\bsure\b/,
-      /\binterested\b/,
-      /\bsounds good\b/,
-      /\btell me more\b/,
-      /\bwhat kind of help\b/,
-      /\bwhat are you proposing\b/,
-      /\bwhat do you offer\b/,
-      /\bhow does it work\b/,
-      /\bhow would it work\b/,
-      /\bhow can you help\b/,
-      /\bi would be willing\b/,
-      /\bi'd be willing\b/,
-      /\bi am willing\b/,
-      /\bi'm willing\b/,
-      /\bwould be willing to\b/,
-      /\bi would try\b/,
-      /\bi'd try\b/,
-      /\bcan we try\b/,
-      /\blet'?s try\b/,
-      /\bpricing\b/,
-      /\bprice\b/,
-      /\bhow much\b/,
-      /\bcost\b/,
-      /\btest month\b/,
-      /\bstart today\b/,
-      /\bcan start\b/,
-      /\bhow can you guarantee\b/,
-      /\bguarantee\b.{0,40}\b(legit|service|work|results)\b/,
-      /\blegit service\b/,
-    ].some(
-      (pattern) =>
-        pattern.test(
-          normalizedReply,
-        ),
-    );
-
-  if (explicitInterest) {
-    return "Interested";
-  }
-
-  return "Replied";
+  return "replied";
 }
 
-async function syncDashboardRedditChats(
-  user: User,
-  organisationId: string,
-  workspaceId: string,
-): Promise<SyncRedditChatsResponse> {
-  const idToken =
-    await user.getIdToken();
+function mapCampaignLeadDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+  campaignIdOverride = "",
+): CampaignLeadProfile | null {
+  const data = snapshot.data();
 
-  const response =
-    await fetch(
-      SYNC_REDDIT_CHATS_URL,
-      {
-        method: "POST",
-        headers: {
-          Authorization:
-            `Bearer ${idToken}`,
-          "Content-Type":
-            "application/json",
-        },
-        body: JSON.stringify({
-          data: {
-            organisationId,
-            workspaceId,
-          },
-        }),
-      },
-    );
+  const username = normalizeRedditUsername(
+    readString(data.redditUsername) ||
+    readString(data.username),
+  );
 
-  const payload =
-    (await response
-      .json()
-      .catch(
-        () => ({}),
-      )) as CallableHttpResponse<
-        SyncRedditChatsResponse
-      >;
+  const campaignId =
+    readString(campaignIdOverride) ||
+    readString(data.campaignId);
 
-  if (
-    !response.ok ||
-    payload.error
-  ) {
-    throw new Error(
-      payload.error?.message ||
-        `Reddit sync failed with status ${response.status}.`,
-    );
+  if (!username || !campaignId) {
+    return null;
   }
 
-  return payload.result ?? {};
+  return {
+    id: snapshot.id,
+    username,
+    avatarUrl:
+      normalizeAvatarUrl(readString(data.avatarUrl)) ||
+      extractStoredAvatarUrl(data),
+    lastActivityAt:
+      toMillis(data.lastFoundAt) ||
+      toMillis(data.updatedAt) ||
+      toMillis(data.createdAt),
+    campaignId,
+    outreachStatus:
+      readString(data.outreachStatus).toLowerCase(),
+    status:
+      readString(data.status).toLowerCase(),
+    lastReplyStatus:
+      readString(
+        data.lastReplyStatus ||
+        data.replyStatus,
+      ).toLowerCase(),
+    outreachSentAtMs:
+      toMillis(
+        data.outreachSentAt ||
+        data.sentAt ||
+        data.lastOutreachAt,
+      ),
+    everContactedAtMs:
+      toMillis(data.everContactedAt),
+    zernioConversationId:
+      readString(
+        data.zernioConversationId ||
+        data.conversationId,
+      ),
+    zernioMessageId:
+      readString(
+        data.zernioMessageId ||
+        data.messageId,
+      ),
+  };
 }
 
-function replyTone(
-  status: string,
-): DashboardReply["tone"] {
-  const normalized =
-    status.toLowerCase();
-
-  if (
-    normalized.includes("interested") ||
-    normalized.includes("positive") ||
-    normalized.includes("demo") ||
-    normalized.includes("talk")
-  ) {
-    return "";
-  }
-
-  if (
-    normalized.includes("reply") ||
-    normalized.includes("respond")
-  ) {
-    return "purple";
-  }
-
-  return "neutral";
-}
-
-const visitorsCss = `
+const css = `
 :root {
   --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
-  --color-blue-500: oklch(62.3% .214 259.815);
-  --color-gray-600: oklch(44.6% .03 256.802);
-  --color-gray-700: oklch(37.3% .034 259.733);
-  --color-black: #000;
-  --color-white: #fff;
-  --spacing: .25rem;
-  --container-xs: 20rem;
-  --container-sm: 24rem;
-  --container-md: 28rem;
-  --container-lg: 32rem;
-  --container-xl: 36rem;
-  --container-3xl: 48rem;
-  --container-5xl: 64rem;
+  --color-black:#000;
+  --color-white:#fff;
+  --spacing:.25rem;
+  --container-3xl:48rem;
+  --text-xs:.75rem;
+  --text-sm:.875rem;
+  --text-base:1rem;
+  --text-lg:1.125rem;
+  --text-xl:1.25rem;
+  --text-2xl:1.5rem;
+  --font-weight-normal:400;
+  --font-weight-medium:500;
+  --font-weight-semibold:600;
+  --ease-out:cubic-bezier(0,0,.2,1);
+  --ease-in-out:cubic-bezier(.4,0,.2,1);
+  --default-font-family:"OpenRunde","Open Runde","Inter",sans-serif;
+  --default-mono-font-family:SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
 
-  --text-xs: .75rem;
-  --text-sm: .875rem;
-  --text-base: 1rem;
-  --text-lg: 1.125rem;
-  --text-xl: 1.25rem;
-  --text-2xl: 1.5rem;
-  --text-3xl: 1.875rem;
-  --text-4xl: 2.25rem;
-  --text-5xl: 3rem;
-  --text-6xl: 3.75rem;
-  --text-9xl: 8rem;
+  --background:#fff;
+  --background-subtle:#fafafa;
+  --bg-1:#fff;
+  --bg-2:#f5f5f5;
+  --bg-3:#f0f0f0;
+  --bg-4:#e8e8e8;
+  --fg-1:#b3b3b3;
+  --fg-2:#999;
+  --fg-3:#666;
+  --fg-4:#181925;
+  --bg-a1:#00000008;
+  --bg-a2:#0000000d;
+  --bg-a3:#00000014;
+  --bg-a4:#0000001f;
+  --fg-a1:#0000004d;
+  --fg-a2:#0006;
+  --fg-a3:#0009;
+  --fg-a4:#181925e0;
 
-  --font-weight-normal: 400;
-  --font-weight-medium: 500;
-  --font-weight-semibold: 600;
-  --font-weight-extrabold: 800;
+  --gray-1:#f7f7f7;
+  --gray-2:#e0e0e0;
+  --gray-3:#ccc;
+  --gray-4:#b3b3b3;
 
-  --tracking-tighter: -.05em;
-  --tracking-normal: 0em;
-  --tracking-widest: .1em;
+  --green-1:#effbf2;
+  --green-2:#c2efcd;
+  --green-3:#71da8b;
+  --green-4:#33c758;
+  --amber-1:#fff8eb;
+  --amber-4:#ffa600;
+  --purple-1:#f1f1fe;
+  --purple-2:#dad9fc;
+  --purple-3:#b5b3f9;
+  --purple-4:#918df6;
+  --sky-1:#ebf2ff;
+  --sky-2:#bed5fe;
+  --sky-4:#2c78fc;
 
-  --leading-snug: 1.375;
-  --leading-relaxed: 1.625;
-
-  --radius-1: .125rem;
-  --radius-2: .25rem;
-  --radius-3: .375rem;
-  --radius-4: .5rem;
-  --radius-5: .75rem;
-  --radius-6: 1rem;
-  --radius-2xl: 1rem;
-  --radius-3xl: 1.5rem;
-  --radius-4xl: 2rem;
-
-  --ease-out: cubic-bezier(0,0,.2,1);
-  --ease-in-out: cubic-bezier(.4,0,.2,1);
-
-  --blur-sm: 8px;
-  --blur-md: 12px;
-  --blur-lg: 16px;
-  --blur-xl: 24px;
-  --blur-2xl: 40px;
-
-  --default-transition-duration: .15s;
-  --default-transition-timing-function: cubic-bezier(.4,0,.2,1);
-
-  --default-font-family: "OpenRunde","Open Runde","Inter",sans-serif;
-  --default-mono-font-family: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
-
-  --background: #fff;
-  --background-subtle: #fafafa;
-
-  --bg-1: #fff;
-  --bg-2: #f5f5f5;
-  --bg-3: #f0f0f0;
-  --bg-4: #e8e8e8;
-
-  --fg-1: #b3b3b3;
-  --fg-2: #999;
-  --fg-3: #666;
-  --fg-4: #181925;
-
-  --bg-a1: #00000008;
-  --bg-a2: #0000000d;
-  --bg-a3: #00000014;
-  --bg-a4: #0000001f;
-
-  --fg-a1: #0000004d;
-  --fg-a2: #0006;
-  --fg-a3: #0009;
-  --fg-a4: #181925e0;
-
-  --gray-1: #f7f7f7;
-  --gray-2: #e0e0e0;
-  --gray-3: #ccc;
-  --gray-4: #b3b3b3;
-  --gray-a1: #00000008;
-  --gray-a2: #0000001a;
-  --gray-a3: #0003;
-  --gray-a4: #0000004d;
-
-  --blue-1: #f0fbff;
-  --blue-2: #c2f1ff;
-  --blue-3: #4cd5ff;
-  --blue-4: #00c4ff;
-
-  --red-1: #fff3f0;
-  --red-2: #ffe2db;
-  --red-3: #ffd5cc;
-  --red-4: #ff2f00;
-
-  --green-1: #effbf2;
-  --green-2: #c2efcd;
-  --green-3: #71da8b;
-  --green-4: #33c758;
-
-  --amber-1: #fff8eb;
-  --amber-2: #ffeac2;
-  --amber-3: #ffc65c;
-  --amber-4: #ffa600;
-
-  --purple-1: #f1f1fe;
-  --purple-2: #dad9fc;
-  --purple-3: #b5b3f9;
-  --purple-4: #918df6;
-
-  --sky-1: #ebf2ff;
-  --sky-2: #bed5fe;
-  --sky-3: #689ffd;
-  --sky-4: #2c78fc;
-
-  --yellow-1: #fffdeb;
-  --yellow-2: #fff6b3;
-  --yellow-3: #ffec5c;
-  --yellow-4: #f5d90a;
-
-  --pink-1: #fff0f9;
-  --pink-2: #ffc2e9;
-  --pink-3: #f075c3;
-  --pink-4: #d6409f;
-
-  --orange-1: #fff6f0;
-  --orange-2: #ffdac2;
-  --orange-3: #ffa366;
-  --orange-4: #f76808;
-
-  --blue-a1: #00c4ff14;
-  --blue-a2: #00c4ff29;
-  --blue-a3: #00c4ff66;
-  --blue-a4: #00c4ff;
-
-  --red-a1: #ff2f0014;
-  --red-a2: #ff2f0029;
-  --red-a3: #ff2f0066;
-  --red-a4: #ff2f00;
-
-  --green-a1: #33c75814;
-  --green-a2: #33c75829;
-  --green-a3: #33c75866;
-  --green-a4: #33c758;
-
-  --amber-a1: #ffa60014;
-  --amber-a2: #ffa60029;
-  --amber-a3: #ffa60066;
-  --amber-a4: #ffa600;
-
-  --purple-a1: #918df614;
-  --purple-a2: #918df629;
-  --purple-a3: #918df666;
-  --purple-a4: #918df6;
-
-  --sky-a1: #2c78fc14;
-  --sky-a2: #2c78fc29;
-  --sky-a3: #2c78fc66;
-  --sky-a4: #2c78fc;
-
-  --yellow-a1: #f5d90a14;
-  --yellow-a2: #f5d90a29;
-  --yellow-a3: #f5d90a66;
-  --yellow-a4: #f5d90a;
-
-  --pink-a1: #d6409f14;
-  --pink-a2: #d6409f29;
-  --pink-a3: #d6409f66;
-  --pink-a4: #d6409f;
-
-  --orange-a1: #f7680814;
-  --orange-a2: #f7680829;
-  --orange-a3: #f7680866;
-  --orange-a4: #f76808;
-
-  --shadow-1: 0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
-  --shadow-2: 0px 1px 3px #00000014,0px 0px 0px 1px #00000005;
-  --shadow-3: 0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
-  --shadow-4: 0px 3px 12px #0000000f,0px 4px 16px #0000000f,0px 0px 0px 1px #00000008;
+  --shadow-1:0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
+  --shadow-2:0px 1px 3px #00000014,0px 0px 0px 1px #00000005;
+  --shadow-3:0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
 }
 
 *,
 *::before,
 *::after {
-  box-sizing: border-box;
+  box-sizing:border-box;
 }
 
 html,
 body {
-  margin: 0;
-  min-height: 100%;
-  background: var(--background);
-  color: var(--fg-3);
-  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  margin:0;
+  min-height:100%;
+  background:var(--background);
+  color:var(--fg-3);
+  font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif);
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
 }
 
-button,
-input,
-select,
-textarea {
-  font: inherit;
+button,input {
+  font:inherit;
 }
 
 button {
-  border: 0;
+  border:0;
 }
 
 a {
-  color: inherit;
-  text-decoration: none;
+  color:inherit;
+  text-decoration:none;
 }
 
-img,
 svg {
-  display: block;
+  display:block;
 }
 
 .v-page {
-  min-height: 100dvh;
-  width: 100%;
-  overflow-x: hidden;
-  background: var(--background);
-  color: var(--fg-3);
-  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
-  letter-spacing: -.02em;
-  cursor: default;
+  min-height:100dvh;
+  width:100%;
+  background:var(--background);
+  color:var(--fg-3);
+  font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif);
+  letter-spacing:-.02em;
 }
 
 .v-root {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-height: 100dvh;
-  flex-direction: column;
-}
-
-.v-header {
-  position: fixed;
-  z-index: 50;
-  top: 0;
-  left: 0;
-  right: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.v-header-blur {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  bottom: -16px;
-  pointer-events: none;
-  background: color-mix(in srgb, var(--background) 1%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
-  -webkit-mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
-}
-
-.v-header-gradient {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 32px;
-  pointer-events: none;
-  background: linear-gradient(to bottom, var(--background), transparent);
+  position:relative;
+  display:flex;
+  min-height:100dvh;
+  flex-direction:column;
 }
 
 .v-container {
-  width: 100%;
-  max-width: var(--container-3xl);
-  margin-inline: auto;
-  padding-inline: 20px;
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding-inline:28px;
+}
+
+/* Visitors header */
+.v-header {
+  position:fixed;
+  z-index:50;
+  top:0;
+  left:0;
+  right:0;
+  display:flex;
+  flex-direction:column;
+}
+
+.v-header-blur {
+  position:absolute;
+  left:0;
+  right:0;
+  top:0;
+  bottom:-16px;
+  pointer-events:none;
+  background:color-mix(in srgb,var(--background) 1%,transparent);
+  backdrop-filter:blur(16px);
+  -webkit-backdrop-filter:blur(16px);
+  mask:linear-gradient(to top,rgba(0,0,0,0) 0%,rgba(0,0,0,1) 50%);
+  -webkit-mask:linear-gradient(to top,rgba(0,0,0,0) 0%,rgba(0,0,0,1) 50%);
 }
 
 .v-header-inner {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 6px;
-  padding-bottom: 6px;
+  position:relative;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding-top:4px;
+  padding-bottom:4px;
 }
 
 .v-header-left,
 .v-header-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  display:flex;
+  align-items:center;
+  gap:12px;
 }
 
 .logo {
-  width: 32px;
-  height: 32px;
-  color: var(--fg-4);
-  flex-shrink: 0;
-}
-
-.logo:hover {
-  opacity: .8;
+  width:32px;
+  height:32px;
+  color:var(--fg-4);
+  flex-shrink:0;
 }
 
 .workspace-button {
-  display: flex;
-  height: 32px;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 0 10px 0 4px;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--fg-4);
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all .15s var(--ease-out);
+  display:flex;
+  height:32px;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  padding:0 10px 0 4px;
+  border-radius:999px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  font-weight:500;
+  cursor:pointer;
+  transition:all .15s var(--ease-out);
 }
 
 .workspace-button:hover {
-  background: color-mix(in srgb, var(--bg-a2) 70%, transparent);
+  background:color-mix(in srgb,var(--bg-a2) 70%,transparent);
 }
 
 .workspace-favicon {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  background: var(--bg-2);
-  box-shadow: 0 0 0 1px rgba(0,0,0,.10);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width:24px;
+  height:24px;
+  border-radius:999px;
+  background:var(--bg-2);
+  box-shadow:0 0 0 1px rgba(0,0,0,.10);
+  display:flex;
+  align-items:center;
+  justify-content:center;
 }
 
 .workspace-favicon-inner {
-  width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  background: #181925;
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 8px;
-  font-weight: 600;
+  width:16px;
+  height:16px;
+  border-radius:999px;
+  background:#181925;
+  color:#fff;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-size:8px;
+  font-weight:600;
 }
 
 .avatar {
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-4);
-  color: var(--fg-2);
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
+  width:30px;
+  height:30px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--bg-4);
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:500;
+  cursor:pointer;
 }
 
-.v-main {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 24px;
-  width: 100%;
-  padding-top: 58px;
-  padding-bottom: 48px;
+/* exact People-page spacing */
+.page-body {
+  display:flex;
+  flex:1;
+  flex-direction:column;
+  gap:32px;
+  width:100%;
+  padding-top:54px;
+  padding-bottom:120px;
 }
 
-.top-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.controls-wrap {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
+  display:flex;
+  flex-direction:column;
+  gap:24px;
 }
 
-.period-filter-wrap {
-  position: relative;
+.controls-row {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.search-slot {
+  width:100%;
+}
+
+.search-wrap {
+  position:relative;
+  width:100%;
+  max-width:360px;
+}
+
+.search-icon {
+  position:absolute;
+  left:10px;
+  top:50%;
+  transform:translateY(-50%);
+  color:var(--fg-2);
+  pointer-events:none;
+  z-index:5;
+}
+
+.search-input {
+  width:100%;
+  height:32px;
+  padding:0 12px 0 32px;
+  border-radius:8px;
+  background:var(--bg-2);
+  color:var(--fg-4);
+  outline:2px solid transparent;
+  font-size:14px;
+  font-weight:500;
+  transition:all .15s;
+}
+
+.search-input::placeholder {
+  color:var(--fg-1);
+}
+
+.search-input:focus {
+  outline-color:var(--purple-4);
+  box-shadow:0 0 0 2px var(--purple-2);
+}
+
+.controls-right {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:16px;
+}
+
+.segment {
+  height:32px;
+  position:relative;
+  display:inline-flex;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.segment button {
+  position:relative;
+  z-index:10;
+  height:30px;
+  min-width:32px;
+  padding:0 8px;
+  border-radius:999px;
+  background:transparent;
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:500;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:color .15s,background .15s,box-shadow .15s;
+}
+
+.segment button:hover {
+  color:var(--fg-4);
+}
+
+.segment button.active {
+  color:var(--fg-4);
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+}
+
+.icon-segment button {
+  width:32px;
+  padding:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+
+.round-button {
+  width:30px;
+  height:30px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  cursor:pointer;
+  transition:all .15s;
+}
+
+.round-button:hover {
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+
+
+/* Visitors performance-page top */
+.performance-controls-wrap {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
+}
+
+.performance-controls-row {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+}
+
+.performance-controls-right {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.performance-period-dropdown {
+  position:relative;
 }
 
 .period-menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 80;
-  width: 220px;
-  min-width: 128px;
-  overflow: hidden;
-  border-radius: 12px;
-  background: var(--background);
-  color: var(--fg-2);
-  box-shadow: var(--shadow-3);
-  transform-origin: top right;
-  animation: periodMenuIn .15s var(--ease-out);
+  position:absolute;
+  z-index:80;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  min-width:128px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  transform-origin:top right;
+  animation:periodMenuIn .15s ease both;
+}
+
+.period-menu-group {
+  padding:5px;
+}
+
+.period-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.period-menu-item {
+  position:relative;
+  display:flex;
+  width:100%;
+  align-items:center;
+  gap:8px;
+  border-radius:6px;
+  padding:6px 8px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:default;
+  user-select:none;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.period-menu-item:hover,
+.period-menu-item:focus-visible {
+  background:var(--bg-a1);
+}
+
+.period-menu-item-inner {
+  position:relative;
+  z-index:1;
+  display:flex;
+  width:100%;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+}
+
+.period-selected-dot {
+  width:8px;
+  height:8px;
+  flex-shrink:0;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+
+.performance-filter-dropdown {
+  position:relative;
+}
+
+.filter-menu {
+  position:absolute;
+  z-index:80;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  min-width:128px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  transform-origin:top right;
+  animation:periodMenuIn .15s ease both;
+}
+
+.filter-menu-group {
+  padding:5px;
+}
+
+.filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.filter-menu-item {
+  position:relative;
+  display:flex;
+  width:100%;
+  align-items:center;
+  gap:8px;
+  border-radius:6px;
+  padding:6px 8px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:default;
+  user-select:none;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.filter-menu-item:hover,
+.filter-menu-item:focus-visible {
+  background:var(--bg-a1);
+}
+
+.filter-menu-item-inner {
+  position:relative;
+  z-index:1;
+  display:flex;
+  width:100%;
+  align-items:center;
+  gap:8px;
+}
+
+.filter-menu-item-label {
+  flex:1;
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+
+.filter-menu-icon {
+  width:16px;
+  height:16px;
+  flex-shrink:0;
+  color:var(--fg-2);
+}
+
+.filter-submenu {
+  position:absolute;
+  z-index:90;
+  top:0;
+  right:calc(100% + 8px);
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  box-shadow:var(--shadow-3);
+  animation:periodMenuIn .15s ease both;
+}
+
+.filter-submenu-group {
+  padding:5px;
+}
+
+.filter-submenu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.filter-selected-dot {
+  width:8px;
+  height:8px;
+  flex-shrink:0;
+  border-radius:999px;
+  background:var(--purple-4);
 }
 
 @keyframes periodMenuIn {
   from {
-    opacity: 0;
-    transform: translateY(-8px) scale(.95);
+    opacity:0;
+    transform:translateY(-8px) scale(.95);
   }
   to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
+    opacity:1;
+    transform:translateY(0) scale(1);
   }
 }
 
-.period-menu-group {
-  padding: 5px;
+.pill-button {
+  height:32px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  padding:0 10px;
+  border-radius:999px;
+  background:var(--background);
+  color:var(--fg-4);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  font-size:14px;
+  font-weight:500;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:all .15s var(--ease-out);
 }
 
-.period-menu-label {
-  padding: 6px 8px 4px;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
+.pill-button:hover {
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
 }
 
-.period-menu-item {
-  width: 100%;
-  min-height: 32px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: transparent;
-  color: var(--fg-4);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  text-align: left;
-  cursor: default;
-  transition: background .12s var(--ease-out);
+.performance-summary-wrap {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
+  display:flex;
+  flex-direction:column;
+  gap:24px;
 }
 
-.period-menu-item:hover {
-  background: var(--bg-a1);
+.performance-summary {
+  width:100%;
+  display:flex;
+  flex-direction:row;
+  gap:24px;
+  padding:32px 0;
 }
 
-.period-menu-item-inner {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.performance-summary-left,
+.performance-summary-right {
+  flex:1;
+  min-width:0;
 }
 
-.period-menu-selected-dot {
-  width: 8px;
-  height: 8px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background: var(--purple-4);
+.performance-summary-left {
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:16px;
 }
 
-.period-menu-separator {
-  height: 1px;
-  background: var(--bg-3);
+.performance-score-ring {
+  position:relative;
+  width:80px;
+  height:80px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
 }
 
-.pill-button,
-.round-button {
-  background: var(--background);
-  color: var(--fg-4);
-  box-shadow: 0px 1px 1px rgba(0,0,0,.08), 0px 0px 0px 1px rgba(0,0,0,.05);
-  transition: all .15s;
-  cursor: pointer;
+.performance-score-ring svg {
+  width:80px;
+  height:80px;
+}
+
+.performance-score-number {
+  position:absolute;
+  inset:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  pointer-events:none;
+  color:var(--fg-4);
+  font-size:24px;
+  line-height:32px;
+  font-weight:500;
+}
+
+.performance-copy-group {
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+
+.performance-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.performance-copy {
+  max-width:288px;
+  margin:0;
+  color:var(--fg-3);
+  font-size:14px;
+  line-height:20px;
+}
+
+.performance-legend {
+  display:flex;
+  align-items:center;
+  gap:16px;
+  color:var(--fg-4);
+  font-size:14px;
+}
+
+.performance-legend-item {
+  display:flex;
+  align-items:center;
+  gap:6px;
+  font-weight:500;
+}
+
+.performance-legend-dot {
+  width:8px;
+  height:8px;
+  border-radius:999px;
+}
+
+.performance-summary-right {
+  display:flex;
+  flex-direction:column;
+  gap:24px;
+}
+
+.performance-summary-right > p {
+  margin:0;
+  color:var(--fg-3);
+  font-size:14px;
+  line-height:20px;
+}
+
+.performance-markers {
+  flex:1;
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  align-content:start;
+  row-gap:16px;
+  column-gap:32px;
+  flex-shrink:0;
+}
+
+.performance-marker {
+  display:flex;
+  flex-shrink:0;
+  flex-direction:column;
+  gap:2px;
+}
+
+.performance-marker-label {
+  width:max-content;
+  color:var(--fg-3);
+  font-size:14px;
+  font-weight:500;
+  text-decoration:underline dotted;
+  text-underline-offset:2px;
+}
+
+.performance-marker-value {
+  display:flex;
+  align-items:center;
+  gap:4px;
+  color:var(--fg-4);
+  font-size:14px;
+  font-weight:500;
+}
+
+.performance-marker-dot {
+  width:8px;
+  height:8px;
+  border-radius:999px;
+  background:var(--green-4);
+}
+
+/* List controls live below the chart, like a separate People-style section */
+.list-controls-wrap {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
+  display:flex;
+  flex-direction:column;
+  gap:24px;
+}
+
+/* Visitors performance-style full-width chart */
+.chart-shell {
+  width:calc(100% - 24px);
+  height:400px;
+  position:relative;
+  margin-top:8px;
+  margin-right:0;
+  margin-bottom:8px;
+  margin-left:24px;
+  overflow:hidden;
+}
+
+.chart-shell svg {
+  width:100%;
+  height:100%;
+  display:block;
+  overflow:visible;
+}
+
+.chart-fade-left,
+.chart-fade-right {
+  width:32px;
+  position:absolute;
+  top:0;
+  bottom:0;
+  pointer-events:none;
+  background:color-mix(in srgb,var(--background) 1%,transparent);
+  backdrop-filter:blur(24px);
+  -webkit-backdrop-filter:blur(24px);
+}
+
+.chart-fade-left {
+  left:0;
+  mask:linear-gradient(to right,#000 0%,transparent 100%);
+  -webkit-mask:linear-gradient(to right,#000 0%,transparent 100%);
+}
+
+.chart-fade-right {
+  right:0;
+  mask:linear-gradient(to left,#000 0%,transparent 100%);
+  -webkit-mask:linear-gradient(to left,#000 0%,transparent 100%);
+}
+
+/* exact Visitors full-width list pattern */
+.list-stack {
+  display:flex;
+  flex-direction:column;
+  gap:32px;
+}
+
+.list-section {
+  display:flex;
+  flex-direction:column;
+}
+
+.section-heading {
+  border:0;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  margin-bottom:0;
+}
+
+.section-heading-inner {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:8px 28px;
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:500;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  box-shadow:inset 0 -1px 0 var(--bg-a1);
+}
+
+.campaign-row {
+  position:relative;
+  width:100%;
+  height:40px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+  outline:none;
+}
+
+.campaign-row:hover {
+  background:transparent;
+}
+
+.campaign-row:hover .campaign-row-inner,
+.campaign-row:focus-visible .campaign-row-inner {
+  background:var(--bg-a1);
+}
+
+.campaign-row-inner {
+  position:relative;
+  z-index:10;
+  width:100%;
+  height:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:16px;
+  overflow:hidden;
+}
+
+.campaign-menu-wrap {
+  position:relative;
+  flex-shrink:0;
+}
+
+.campaign-menu-button {
+  width:24px;
+  height:24px;
+  padding:0;
+  border-radius:6px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:background .12s var(--ease-out),color .12s var(--ease-out);
+}
+
+.campaign-menu-button:hover,
+.campaign-menu-button[aria-expanded="true"] {
+  background:var(--bg-a1);
+  color:var(--fg-4);
+}
+
+.campaign-action-menu {
+  position:fixed;
+  z-index:9999;
+  width:256px;
+  min-width:128px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  transform-origin:top right;
+  animation:campaignMenuIn .15s var(--ease-out);
+}
+
+@keyframes campaignMenuIn {
+  from {
+    opacity:0;
+    transform:translateY(-8px) scale(.95);
+  }
+  to {
+    opacity:1;
+    transform:translateY(0) scale(1);
+  }
+}
+
+.campaign-action-menu.open-above {
+  transform-origin:bottom right;
+  animation-name:campaignMenuInAbove;
+}
+
+@keyframes campaignMenuInAbove {
+  from {
+    opacity:0;
+    transform:translateY(8px) scale(.95);
+  }
+  to {
+    opacity:1;
+    transform:translateY(0) scale(1);
+  }
+}
+
+.campaign-action-menu-group {
+  padding:5px;
+}
+
+.campaign-action-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.campaign-action-menu-item {
+  position:relative;
+  width:100%;
+  min-height:32px;
+  padding:6px 8px;
+  border-radius:6px;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:default;
+  user-select:none;
+  outline:none;
+  transition:background-color .12s var(--ease-out);
+}
+
+.campaign-action-menu-item:hover,
+.campaign-action-menu-item:focus-visible {
+  background:var(--bg-a1);
+}
+
+.campaign-action-menu-item.danger {
+  color:#d92d20;
+}
+
+.campaign-action-menu-item:disabled {
+  opacity:.5;
+  cursor:not-allowed;
+}
+
+.campaign-action-menu-separator {
+  height:1px;
+  margin:4px 0;
+  background:var(--bg-a1);
+}
+
+.campaign-primary {
+  display:flex;
+  flex:1;
+  align-items:center;
+  gap:8px;
+  overflow:hidden;
+}
+
+.campaign-icon-wrap {
+  width:42px;
+  height:22px;
+  display:flex;
+  align-items:center;
+  flex-shrink:0;
+  position:relative;
+}
+
+.reddit-profile-avatar {
+  width:22px;
+  height:22px;
+  border-radius:999px;
+  position:absolute;
+  top:0;
+  object-fit:cover;
+  background:var(--bg-3);
+  border:2px solid var(--background);
+  box-shadow:0 0 0 1px rgba(24,25,37,.06);
+}
+
+.reddit-profile-avatar:nth-child(1) { left:0; z-index:3; }
+.reddit-profile-avatar:nth-child(2) { left:10px; z-index:2; }
+.reddit-profile-avatar:nth-child(3) { left:20px; z-index:1; }
+
+.campaign-name-wrap {
+  flex:1;
+  display:flex;
+  align-items:center;
+  gap:4px;
+  overflow:hidden;
+  flex-shrink:0;
+}
+
+.campaign-name {
+  color:var(--fg-4);
+  font-size:14px;
+  font-weight:500;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.campaign-row:hover .campaign-name {
+  text-decoration:none;
+}
+
+.campaign-status-col {
+  display:flex;
+  flex:1;
+  align-items:center;
+  position:relative;
+}
+
+.status-pill {
+  max-width:100%;
+  height:24px;
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  padding:0 10px 0 6px;
+  border-radius:999px;
+  background:var(--background);
+  border:1px solid rgba(24,25,37,.10);
+  background-clip:padding-box;
+  color:var(--fg-2);
+  font-size:12px;
+  white-space:nowrap;
+}
+
+.status-pill.active,
+.status-pill.completed {
+  color:var(--fg-4);
+}
+
+.status-dot {
+  width:8px;
+  height:8px;
+  border-radius:999px;
+}
+
+.status-dot.active {
+  background:var(--green-4);
+}
+
+.status-dot.paused {
+  background:var(--amber-4);
+}
+
+.status-dot.completed {
+  background:var(--green-4);
+}
+
+.status-pill.draft {
+  color:var(--fg-3);
+}
+
+.status-pill.scheduled,
+.status-pill.published {
+  color:var(--fg-4);
+}
+
+.status-pill.failed {
+  color:#d92d20;
+  border-color:rgba(217,45,32,.16);
+}
+
+.status-dot.draft {
+  background:var(--fg-1);
+}
+
+.status-dot.scheduled {
+  background:var(--purple-4);
+}
+
+.status-dot.published {
+  background:var(--green-4);
+}
+
+.status-dot.failed {
+  background:#d92d20;
+}
+
+.post-platform-icon {
+  width:22px;
+  height:22px;
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:var(--fg-2);
+}
+
+.post-platform-icon svg {
+  width:15px;
+  height:15px;
+  stroke-width:1.5;
+}
+
+.post-community {
+  width:112px;
+  flex-shrink:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  color:var(--fg-2);
+  font-size:13px;
+  font-weight:500;
+}
+
+.post-type {
+  width:92px;
+  flex-shrink:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  color:var(--fg-2);
+  font-size:13px;
+  font-weight:500;
+}
+
+.post-time {
+  width:126px;
+  flex-shrink:0;
+  text-align:right;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  color:var(--fg-2);
+  font-size:13px;
+}
+
+.campaign-leads {
+  width:80px;
+  flex-shrink:0;
+  color:var(--fg-2);
+  font-size:13px;
+  font-weight:500;
+}
+
+.campaign-time {
+  width:32px;
+  flex-shrink:0;
+  text-align:right;
+  color:var(--fg-2);
+  font-size:13px;
+}
+
+.empty-state {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:40px 28px;
+  color:var(--fg-2);
+  font-size:14px;
+  text-align:center;
+}
+
+/* bottom nav */
+.bottom-wrap {
+  position:fixed;
+  z-index:50;
+  bottom:0;
+  left:50%;
+  transform:translateX(-50%);
+  padding:0 20px 16px;
+  max-width:100%;
+}
+
+.bottom-shell {
+  width:254px;
+  height:42px;
+  min-height:42px;
+  overflow:hidden;
+  border-radius:20px;
+  background:#14141f;
+  box-shadow:var(--shadow-3);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+}
+
+.bottom-nav {
+  height:42px;
+  padding:4px;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  gap:4px;
+}
+
+.nav-item {
+  position:relative;
+  min-width:36px;
+  min-height:36px;
+  padding:0 8px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:#9192a1;
+}
+
+.nav-item.active {
+  color:#eaeaeb;
+}
+
+.nav-item.live {
+  color:#9580ff;
+}
+
+.nav-pill {
+  position:absolute;
+  inset:0;
+  border-radius:999px;
+  background:#333447;
+}
+
+.nav-content {
+  position:relative;
+  z-index:1;
+  display:flex;
+  align-items:center;
+  gap:4px;
+}
+
+@media (max-width:767px) {
+  .v-container,
+  .controls-wrap,
+  .performance-controls-wrap,
+  .performance-summary-wrap,
+  .list-controls-wrap {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .section-heading-inner,
+  .campaign-row-inner,
+  .empty-state {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .performance-summary {
+    flex-direction:column;
+  }
+
+  .performance-markers {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+
+  .chart-shell {
+    height:320px;
+  }
+
+  .controls-row {
+    flex-direction:column;
+    align-items:stretch;
+  }
+
+  .search-wrap {
+    max-width:none;
+  }
+
+  .controls-right {
+    justify-content:space-between;
+  }
+
+  .campaign-status-col {
+    display:none;
+  }
+
+  .campaign-leads {
+    width:64px;
+  }
+}
+
+/* Post Outreach dashboard: full-width Supabase-style layout */
+.post-dashboard {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:34px 28px 0;
+  display:flex;
+  flex-direction:column;
+  gap:34px;
+}
+
+.post-dashboard-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+  padding:0;
+}
+
+.post-dashboard-header h1 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.post-dashboard-header p {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.post-create-button {
+  height:32px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  flex:0 0 auto;
+  padding:0 11px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-4);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  cursor:pointer;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
+}
+
+.post-create-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.18);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+
+.post-create-button span {
+  margin-top:-1px;
+  font-size:17px;
+  line-height:1;
+  font-weight:400;
+}
+
+.post-dashboard-section {
+  width:100%;
+}
+
+.post-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.post-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.post-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.post-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.post-live-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
 }
 
 
+.post-live-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--gray-3);
+}
+
+.post-live-dot.live {
+  background:var(--green-4);
+}
+
+/* Visitors.now-style run / stop switch */
 .acquisition-switch {
   position:relative;
   display:inline-flex;
@@ -1537,7 +2726,6 @@ svg {
   background:var(--bg-a1);
   width:max-content;
 }
-
 
 .acquisition-switch-button {
   position:relative;
@@ -1560,6 +2748,11 @@ svg {
   color:var(--fg-4);
 }
 
+.acquisition-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
 .acquisition-switch-pill {
   position:absolute;
   z-index:1;
@@ -1569,1293 +2762,13 @@ svg {
   border-radius:999px;
   background:var(--background);
   box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
-  transition:left .2s ease;
+  transition:right .2s ease;
 }
 
 .acquisition-switch-pill.run { right:35px; }
 .acquisition-switch-pill.stop { right:1px; }
 
-.pill-button:hover,
-.round-button:hover {
-  box-shadow: 0px 1px 1px rgba(0,0,0,.12), 0px 0px 0px 1px rgba(0,0,0,.10);
-}
-
-.pill-button {
-  height: 32px;
-  border-radius: 999px;
-  padding: 0 10px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.round-button {
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--fg-2);
-}
-
-.metrics {
-  display: flex;
-  width: 100%;
-  align-items: flex-start;
-  gap: 32px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.metrics::-webkit-scrollbar { display: none; }
-
-.metric {
-  min-width: 64px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.metric-label-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.metric-label {
-  margin: 0;
-  color: var(--fg-2);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 20px;
-}
-
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-}
-
-.dot-purple { background: var(--purple-4); }
-.dot-green { background: var(--green-4); }
-.dot-gray { background: var(--gray-2); }
-
-.metric-value {
-  color: var(--fg-4);
-  font-size: 14px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.delta {
-  width: fit-content;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.delta-positive {
-  background: var(--green-1);
-  color: var(--green-4);
-}
-
-.delta-neutral {
-  background: var(--bg-a1);
-  color: var(--fg-2);
-}
-
-.delta-negative {
-  background: var(--red-1);
-  color: var(--red-4);
-}
-
-.cards {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0,1fr));
-  gap: 24px;
-}
-
-.card {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-radius: 16px;
-  background: var(--background);
-  box-shadow: var(--shadow-2);
-}
-
-
-.card-header {
-  padding: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.card-title {
-  width: 100%;
-  color: var(--fg-4);
-  font-size: 16px;
-  line-height: 1;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.card-title-muted {
-  color: var(--fg-2);
-}
-
-.mini-action {
-  height: 24px;
-  padding: 0 4px 0 8px;
-  border-radius: 999px;
-  background: var(--bg-a1);
-  color: var(--fg-3);
-  font-size: 12px;
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.mini-action:hover {
-  background: var(--bg-a2);
-}
-
-.realtime-content {
-  min-height: 80px;
-  height: 80px;
-  display: flex;
-  align-items: flex-end;
-  padding: 0 16px 0;
-}
-
-.realtime-bar-slot {
-  height: 100%;
-  flex: 1;
-  padding: 0 1px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-}
-
-.realtime-bar {
-  width: 100%;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-
-.realtime-bar.hot {
-  height: 72px;
-  background: color-mix(in srgb, var(--purple-4) 100%, transparent);
-}
-
-.realtime-bar.cold {
-  height: 9.66667px;
-  background: color-mix(in srgb, var(--sky-2) 30%, transparent);
-}
-
-.score-content {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 16px 16px;
-}
-
-.score-ring {
-  position: relative;
-  width: 64px;
-  height: 64px;
-  flex-shrink: 0;
-}
-
-.score-ring svg {
-  width: 64px;
-  height: 64px;
-}
-
-.score-number {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--fg-4);
-  font-size: 18px;
-  font-weight: 500;
-}
-
-.score-copy h5 {
-  margin: 0;
-  color: var(--fg-4);
-  font-size: 16px;
-  font-weight: 500;
-}
-
-.score-copy p {
-  margin: 2px 0 0;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 18px;
-  max-width: 256px;
-}
-
-.stat-card-content {
-  padding: 0 16px 16px;
-  display: flex;
-  align-items: flex-end;
-  position: relative;
-  min-height: 46px;
-}
-
-.visitors-stat-header-badge {
-  height: 20px;
-  min-width: 20px;
-  width: fit-content;
-  flex-shrink: 0;
-  padding: 0 6px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  white-space: nowrap;
-  background: var(--green-1);
-  color: var(--green-4);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.visitors-revenue-content {
-  padding: 0 16px 16px;
-  display: flex;
-  align-items: flex-end;
-  gap: 16px;
-  position: relative;
-  min-height: 58px;
-}
-
-.visitors-revenue-value {
-  width: 50%;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  color: var(--fg-4);
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-}
-
-.visitors-sparkline {
-  width: 50%;
-  height: 40px;
-  position: absolute;
-  right: 16px;
-  bottom: 16px;
-}
-
-.visitors-sales-content {
-  padding: 0 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.visitors-sales-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-}
-
-.visitors-sales-value {
-  display: inline-flex;
-  align-items: center;
-  color: var(--fg-4);
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-}
-
-.visitors-sales-copy {
-  width: 50%;
-  margin-top: -8px;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 18px;
-  text-align: right;
-  text-wrap: balance;
-}
-
-.big-stat {
-  color: var(--fg-4);
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-}
-
-.badge {
-  height: 20px;
-  min-width: 20px;
-  width: fit-content;
-  flex-shrink: 0;
-  padding: 0 8px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  white-space: nowrap;
-  background: var(--bg-a1);
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.header-badge-button {
-  height: 20px;
-  min-width: 20px;
-  width: fit-content;
-  flex-shrink: 0;
-  padding: 0 8px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  white-space: nowrap;
-  background: var(--bg-a1);
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background .15s var(--ease-out), color .15s var(--ease-out);
-}
-
-.header-badge-button:hover {
-  background: var(--bg-a2);
-  color: var(--fg-3);
-}
-
-.stat-side-copy {
-  margin-left: auto;
-  width: 50%;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 18px;
-  text-align: right;
-  text-wrap: balance;
-}
-
-.latest-replies-badge {
-  height: 20px;
-  min-width: 20px;
-  width: fit-content;
-  padding: 0 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  border-radius: 5px;
-  background: var(--green-1);
-  color: var(--green-4);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.latest-replies-content {
-  padding: 0 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.latest-replies-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-}
-
-.latest-replies-value {
-  display: inline-flex;
-  align-items: center;
-  color: var(--fg-4);
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-}
-
-.latest-replies-copy {
-  width: 50%;
-  margin-top: -8px;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 18px;
-  text-align: right;
-  text-wrap: balance;
-}
-
-.action-content {
-  padding: 0 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.action-row,
-.reply-preview {
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--bg-a1);
-}
-
-.campaign-list {
-  padding: 0 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.campaign-progress-row {
-  position: relative;
-  height: 36px;
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-  border-radius: 8px;
-}
-
-.campaign-progress-bg {
-  position: absolute;
-  inset: 0 auto 0 0;
-  height: 36px;
-  border-radius: 8px;
-  background: var(--bg-a2);
-}
-
-.campaign-progress-inner {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 14px;
-}
-
-.campaign-audience-stack {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.campaign-audience-avatar {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  object-fit: cover;
-  background: var(--bg-3);
-  box-shadow: 0 0 0 1px var(--background);
-}
-
-.campaign-audience-avatar + .campaign-audience-avatar {
-  margin-left: -6px;
-}
-
-.action-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--green-4);
-  flex-shrink: 0;
-}
-
-.action-copy,
-.reply-preview-copy {
-  min-width: 0;
-  flex: 1;
-  color: var(--fg-4);
-  font-size: 13px;
-  line-height: 17px;
-}
-
-.action-count {
-  color: var(--fg-2);
-  font-size: 12px;
-  flex-shrink: 0;
-}
-
-.reply-preview {
-  align-items: flex-start;
-}
-
-.reply-avatar {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-3);
-  color: var(--fg-3);
-  font-size: 10px;
-  font-weight: 600;
-  flex-shrink: 0;
-}
-
-.reply-preview-copy strong {
-  display: block;
-  font-weight: 500;
-  margin-bottom: 2px;
-}
-
-.reply-preview-copy span {
-  color: var(--fg-2);
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lead-list,
-.reply-list {
-  padding: 0 8px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.reddit-profile-list {
-  padding: 0 8px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.reddit-profile-row {
-  min-height: 40px;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  transition: background .15s var(--ease-out);
-}
-
-.reddit-profile-row:hover {
-  background: var(--bg-a1);
-}
-
-.reddit-profile-avatar {
-  width: 20px;
-  height: 20px;
-  margin-top: .25px;
-  border-radius: 999px;
-  object-fit: cover;
-  flex-shrink: 0;
-  background: var(--bg-3);
-}
-
-.reddit-profile-main {
-  min-width: 0;
-  flex: 1;
-}
-
-.reddit-profile-name {
-  color: var(--fg-4);
-  font-size: 13px;
-  line-height: 17px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.reddit-profile-meta {
-  margin-top: 2px;
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.reddit-profile-side {
-  display: flex;
-  align-items: center;
-  align-self: flex-start;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.lead-item,
-.reply-item {
-  min-height: 54px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  transition: background .15s var(--ease-out);
-}
-
-.lead-item:hover,
-.reply-item:hover {
-  background: var(--bg-a1);
-}
-
-.lead-avatar,
-.reply-item-avatar {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-3);
-  color: var(--fg-3);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.lead-main,
-.reply-item-main {
-  min-width: 0;
-  flex: 1;
-}
-
-.lead-name,
-.reply-item-name {
-  color: var(--fg-4);
-  font-size: 13px;
-  line-height: 17px;
-  font-weight: 500;
-}
-
-.lead-meta,
-.reply-item-copy {
-  margin-top: 2px;
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.intent-pill {
-  flex-shrink: 0;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  background: var(--green-1);
-  color: var(--green-4);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.intent-pill.neutral {
-  background: var(--bg-a1);
-  color: var(--fg-2);
-}
-
-.intent-pill.purple {
-  background: var(--purple-a1);
-  color: var(--purple-4);
-}
-
-.section-summary {
-  padding: 0 16px 12px;
-  color: var(--fg-2);
-  font-size: 13px;
-  line-height: 17px;
-}
-
-.spark {
-  position: absolute;
-  right: 16px;
-  bottom: 16px;
-  width: 50%;
-  height: 40px;
-}
-
-.list-card {
-  height: 320px;
-}
-
-.tabs {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.tabs button {
-  padding: 0;
-  background: transparent;
-  color: var(--fg-2);
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.tabs button.active,
-.tabs button:hover {
-  color: var(--fg-4);
-}
-
-.list-content {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  padding: 0 8px 4px;
-  mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
-  -webkit-mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
-}
-
-.row {
-  position: relative;
-  height: 40px;
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-  cursor: pointer;
-}
-
-.row-bg {
-  position: absolute;
-  inset: 2px auto 2px 0;
-  border-radius: 8px;
-  background: var(--bg-a2);
-}
-
-.row-inner {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 14px;
-}
-
-.row-icon {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--fg-2);
-  font-size: 12px;
-}
-
-.row-name {
-  min-width: 0;
-  flex: 1;
-  color: var(--fg-4);
-  font-size: 14px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row:hover .row-name {
-  text-decoration: underline;
-}
-
-.row-count {
-  color: var(--fg-3);
-  font-size: 14px;
-  flex-shrink: 0;
-}
-
-.empty-card-content {
-  height: 100%;
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
-}
-
-.empty-icon {
-  width: 40px;
-  height: 32px;
-  border-radius: 999px;
-  border: 1px solid var(--bg-3);
-  color: var(--fg-1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.empty-text {
-  color: var(--fg-1);
-  font-size: 14px;
-  font-weight: 500;
-}
-
-
-
-.pipeline-card-content {
-  position: relative;
-  min-height: 190px;
-  padding: 0 16px 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.pipeline-card-copy {
-  position: relative;
-  z-index: 2;
-}
-
-.pipeline-card-chart {
-  width: 100%;
-  min-height: 64px;
-  height: 64px;
-  margin-top: auto;
-  display: flex;
-  align-items: flex-end;
-}
-
-.pipeline-bars {
-  width: 100%;
-  height: 100%;
-  min-height: 64px;
-  display: flex;
-  align-items: flex-end;
-}
-
-.pipeline-bar-slot {
-  position: relative;
-  flex: 1;
-  height: 100%;
-  overflow: hidden;
-  padding: 0 1px;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  cursor: pointer;
-}
-
-.pipeline-bar-hover {
-  position: absolute;
-  inset: 0;
-  z-index: 5;
-  background: var(--bg-3);
-  border-radius: 2px;
-  pointer-events: none;
-}
-
-.pipeline-bar {
-  position: relative;
-  z-index: 10;
-  width: 100%;
-  flex-shrink: 0;
-  border-radius: 999px;
-  transition:
-    height .3s var(--ease-out),
-    background .15s var(--ease-out);
-}
-
-/* Visitors-style "empty / no value" baseline */
-.pipeline-bar.empty {
-  height: 9.66667px;
-  background: color-mix(in srgb, var(--green-2) 30%, transparent);
-}
-
-/* Real pipeline activity */
-.pipeline-bar.active {
-  background: var(--green-4);
-}
-
-.pipeline-bar-slot:hover .pipeline-bar.active {
-  background: color-mix(in srgb, var(--green-4) 82%, black 0%);
-}
-
-.pipeline-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: rgba(24,25,37,.18);
-}
-
-.pipeline-modal {
-  position: relative;
-  width: 100%;
-  max-width: 320px;
-  overflow: hidden;
-  border-radius: 20px;
-  background: var(--background);
-  box-shadow: var(--shadow-4);
-}
-
-.pipeline-modal-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 2;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-a1);
-  color: var(--fg-2);
-  cursor: pointer;
-  transition: background .15s var(--ease-out), color .15s var(--ease-out);
-}
-
-.pipeline-modal-close:hover {
-  background: var(--bg-a2);
-  color: var(--fg-4);
-}
-
-.pipeline-modal-header {
-  padding: 24px 24px 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  text-align: center;
-}
-
-.pipeline-modal-subtitle {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-a1);
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-}
-
-.pipeline-modal-title {
-  margin: 0;
-  color: var(--fg-4);
-  font-size: 20px;
-  line-height: 24px;
-  font-weight: 500;
-  text-align: center;
-  text-wrap: balance;
-}
-
-.pipeline-modal-copy {
-  max-width: 288px;
-  margin: 0;
-  color: var(--fg-3);
-  font-size: 14px;
-  line-height: 20px;
-  text-align: center;
-  text-wrap: balance;
-}
-
-.pipeline-modal-main {
-  width: 100%;
-  padding: 20px 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.pipeline-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pipeline-field-label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.pipeline-field-label {
-  color: var(--fg-4);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-}
-
-.pipeline-field-hint {
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.pipeline-input-wrap {
-  height: 44px;
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-  border-radius: 12px;
-  background: var(--bg-a1);
-  box-shadow: inset 0 0 0 1px var(--bg-a1);
-}
-
-.pipeline-currency {
-  padding-left: 14px;
-  color: var(--fg-4);
-  font-size: 18px;
-  line-height: 24px;
-  font-weight: 500;
-}
-
-.pipeline-input {
-  width: 100%;
-  height: 44px;
-  padding: 0 14px 0 5px;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--fg-4);
-  font-size: 18px;
-  line-height: 24px;
-  font-weight: 500;
-}
-
-.pipeline-input::placeholder {
-  color: var(--fg-1);
-}
-
-.pipeline-formula {
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--bg-a1);
-  color: var(--fg-3);
-  font-size: 12px;
-  line-height: 17px;
-  text-align: center;
-  text-wrap: balance;
-}
-
-.pipeline-formula strong {
-  color: var(--fg-4);
-  font-weight: 500;
-}
-
-.pipeline-example {
-  margin: 0;
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 17px;
-  text-align: center;
-  text-wrap: balance;
-}
-
-.pipeline-modal-actions {
-  padding: 0 24px 24px;
-}
-
-.pipeline-primary-button {
-  width: 100%;
-  height: 44px;
-  padding: 0 20px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--purple-4);
-  color: #fff;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: opacity .15s var(--ease-out), transform .15s var(--ease-out);
-}
-
-.pipeline-primary-button:hover:not(:disabled) {
-  opacity: .9;
-}
-
-.pipeline-primary-button:active:not(:disabled) {
-  transform: scale(.99);
-}
-
-.pipeline-primary-button:disabled {
-  background: var(--purple-2);
-  color: #fff;
-  cursor: not-allowed;
-}
-
-.bottom-wrap {
-  position: fixed;
-  z-index: 50;
-  bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 0 20px 16px;
-  max-width: 100%;
-}
-
-.bottom-shell {
-  width: 254.305px;
-  height: 42px;
-  min-height: 42px;
-  overflow: hidden;
-  border-radius: 20px;
-  background: #14141f;
-  box-shadow: var(--shadow-3);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-
-.bottom-nav {
-  height: 42px;
-  padding: 4px;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 4px;
-}
-
-.nav-item {
-  position: relative;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #9192a1;
-}
-
-.nav-item.active {
-  color: #eaeaeb;
-}
-
-.nav-item.live {
-  color: #9580ff;
-}
-
-.nav-pill {
-  position: absolute;
-  inset: 0;
-  border-radius: 999px;
-  background: #333447;
-}
-
-.nav-content {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-@media (min-width: 768px) {
-  .v-header-gradient {
-    display: none;
-  }
-}
-
-@media (max-width: 767px) {
-  .cards {
-    grid-template-columns: 1fr;
-  }
-}
-
-/* Supabase-style Post Outreach layout */
-.dm-page-shell {
-  width:100%;
-  max-width:none;
-  padding:58px 28px 120px;
-  display:flex;
-  flex-direction:column;
-  gap:42px;
-}
-
-.dm-page-header {
-  width:100%;
-  display:flex;
-  align-items:flex-start;
-  justify-content:space-between;
-  gap:24px;
-}
-
-.dm-page-title {
-  margin:0;
-  color:var(--fg-4);
-  font-size:30px;
-  line-height:38px;
-  font-weight:500;
-  letter-spacing:-.04em;
-}
-
-.dm-page-subtitle {
-  margin:4px 0 0;
-  color:var(--fg-2);
-  font-size:14px;
-  line-height:20px;
-}
-
-.dm-create-button {
-  height:34px;
-  display:inline-flex;
-  align-items:center;
-  justify-content:center;
-  gap:7px;
-  flex:0 0 auto;
-  padding:0 13px;
-  border:1px solid rgba(24,25,37,.12);
-  border-radius:7px;
-  background:#fff;
-  color:var(--fg-4);
-  font-size:13px;
-  line-height:20px;
-  font-weight:500;
-  cursor:pointer;
-  box-shadow:0 1px 2px rgba(0,0,0,.025);
-  transition:background .15s ease,border-color .15s ease;
-}
-
-.dm-create-button:hover {
-  background:#fafafa;
-  border-color:rgba(24,25,37,.18);
-}
-
-.dm-summary-row {
-  width:100%;
+.post-section-heading-row {
   min-height:38px;
   display:flex;
   align-items:center;
@@ -2864,48 +2777,80 @@ svg {
   margin-bottom:14px;
 }
 
-.dm-summary-copy {
-  display:flex;
-  align-items:center;
-  gap:26px;
-  color:var(--fg-3);
-  font-size:16px;
-  line-height:22px;
-}
-
-.dm-summary-copy strong {
+.post-section-heading-row h2 {
+  margin:0;
   color:var(--fg-4);
+  font-size:19px;
+  line-height:28px;
   font-weight:500;
+  letter-spacing:-.025em;
 }
 
-.dm-summary-actions {
+.post-period-select {
+  position:relative;
+  flex:0 0 auto;
+}
+
+.post-period-select > button {
+  height:32px;
   display:flex;
-  align-items:center;
-  gap:10px;
-}
-
-.dm-running-status {
-  display:inline-flex;
   align-items:center;
   gap:7px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
   color:var(--fg-3);
   font-size:12px;
   line-height:18px;
-  white-space:nowrap;
+  font-weight:500;
+  cursor:pointer;
 }
 
-.dm-running-dot {
+.post-period-select > button:hover {
+  background:#fafafa;
+}
+
+.post-period-menu {
+  position:absolute;
+  z-index:500;
+  top:calc(100% + 6px);
+  right:0;
+  width:170px;
+  padding:5px;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:10px;
+  background:#fff;
+  box-shadow:0 10px 28px rgba(0,0,0,.10);
+}
+
+.post-period-menu button {
+  width:100%;
+  min-height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-period-menu button:hover {
+  background:var(--bg-a1);
+}
+
+.post-period-dot {
   width:7px;
   height:7px;
   border-radius:999px;
-  background:var(--gray-3);
+  background:var(--purple-4);
 }
 
-.dm-running-dot.live {
-  background:var(--green-4);
-}
-
-.dm-metrics-scroll {
+.post-metric-scroll {
   width:100%;
   overflow-x:auto;
   overscroll-behavior-x:contain;
@@ -2913,19 +2858,20 @@ svg {
   -ms-overflow-style:none;
 }
 
-.dm-metrics-scroll::-webkit-scrollbar {
+.post-metric-scroll::-webkit-scrollbar {
   display:none;
 }
 
-.dm-metrics-row {
+.post-metric-grid {
   min-width:max-content;
   width:100%;
   display:flex;
   align-items:stretch;
+  gap:0;
 }
 
-.dm-metric-card {
-  width:max(260px,18vw);
+.post-metric-card {
+  width:max(260px,20vw);
   min-width:260px;
   height:228px;
   flex:1 0 260px;
@@ -2934,19 +2880,25 @@ svg {
   padding:16px 14px 12px;
   border:1px solid rgba(24,25,37,.105);
   border-right:0;
+  border-radius:0;
   background:#fff;
+  box-shadow:none;
 }
 
-.dm-metric-card:first-child {
+.post-metric-card:first-child {
   border-radius:8px 0 0 8px;
 }
 
-.dm-metric-card:last-child {
+.post-metric-card:last-child {
   border-right:1px solid rgba(24,25,37,.105);
   border-radius:0 8px 8px 0;
 }
 
-.dm-metric-label {
+.post-metric-card-header {
+  display:block;
+}
+
+.post-metric-label {
   color:var(--fg-3);
   font-family:var(--font-mono);
   font-size:10px;
@@ -2956,7 +2908,7 @@ svg {
   text-transform:uppercase;
 }
 
-.dm-metric-value {
+.post-metric-value {
   margin-top:4px;
   color:var(--fg-4);
   font-size:20px;
@@ -2964,36 +2916,34 @@ svg {
   font-weight:500;
 }
 
-.dm-mini-chart {
+.post-metric-meta {
+  display:none;
+}
+
+.post-metric-chart {
+  position:relative;
   min-height:0;
   flex:1;
   margin-top:12px;
-  display:flex;
-  align-items:flex-end;
-  justify-content:center;
-  position:relative;
-  overflow:visible;
-}
-
-.dm-interactive-chart {
-  position:relative;
-  width:100%;
-  height:100%;
-  min-height:112px;
+  overflow:hidden;
   display:flex;
   align-items:flex-end;
 }
 
-.dm-mini-bars {
-  width:100%;
-  height:100%;
+.post-metric-chart-grid {
+  display:none;
+}
+
+.post-metric-bars {
+  position:absolute;
+  inset:0 0 21px;
   display:flex;
   align-items:flex-end;
   gap:4px;
   padding:22px 12px 0;
 }
 
-.dm-mini-bar-hit {
+.post-metric-bar-hitbox {
   position:relative;
   height:100%;
   min-width:10px;
@@ -3010,7 +2960,7 @@ svg {
   outline:none;
 }
 
-.dm-mini-bar-hit::before {
+.post-metric-bar-hitbox::before {
   content:"";
   position:absolute;
   inset:0 -2px 0;
@@ -3019,97 +2969,103 @@ svg {
   transition:background .12s ease;
 }
 
-.dm-mini-bar-hit:hover::before,
-.dm-mini-bar-hit.active::before,
-.dm-mini-bar-hit:focus-visible::before {
+.post-metric-bar-hitbox:hover::before,
+.post-metric-bar-hitbox:focus-visible::before {
   background:rgba(24,25,37,.035);
 }
 
-.dm-mini-bar-hit:focus-visible {
-  box-shadow:0 0 0 2px rgba(108,99,232,.22);
-}
-
-.dm-mini-bar {
+.post-metric-bar {
   position:relative;
   z-index:1;
   width:100%;
   min-height:2px;
-  background:#45cf93;
   border-radius:1px 1px 0 0;
+  background:#45cf93;
+  opacity:1;
   transition:
     height .16s ease,
-    opacity .12s ease,
     filter .12s ease;
   pointer-events:none;
 }
 
-.dm-mini-bar-hit:hover .dm-mini-bar,
-.dm-mini-bar-hit.active .dm-mini-bar,
-.dm-mini-bar-hit:focus-visible .dm-mini-bar {
+.post-metric-bar-hitbox:hover .post-metric-bar,
+.post-metric-bar-hitbox:focus-visible .post-metric-bar,
+.post-metric-bar.active {
   filter:saturate(1.18) brightness(.93);
+  transform:none;
 }
 
-.dm-chart-tooltip {
+.post-metric-bar.empty {
+  height:2px !important;
+  min-height:2px;
+  background:#dff7ec;
+  opacity:1;
+}
+
+.post-metric-tooltip {
   position:absolute;
   z-index:25;
   top:4px;
   transform:translateX(-50%);
-  min-width:116px;
+  min-width:118px;
   max-width:176px;
   padding:8px 9px;
   border:1px solid rgba(24,25,37,.10);
   border-radius:7px;
-  background:rgba(255,255,255,.98);
-  box-shadow:0 8px 24px rgba(0,0,0,.10);
-  color:var(--fg-4);
+  background:rgba(255,255,255,.97);
+  box-shadow:0 8px 24px rgba(0,0,0,.08);
   pointer-events:none;
+}
+
+.post-metric-tooltip-time {
+  color:var(--fg-2);
+  font-size:10px;
+  line-height:14px;
   white-space:nowrap;
 }
 
-.dm-chart-tooltip-time {
-  margin-bottom:5px;
-  color:var(--fg-3);
-  font-size:10px;
-  line-height:14px;
-}
-
-.dm-chart-tooltip-row {
-  display:grid;
-  grid-template-columns:auto minmax(0,1fr) auto;
+.post-metric-tooltip-row {
+  margin-top:5px;
+  display:flex;
   align-items:center;
-  gap:6px;
+  justify-content:space-between;
+  gap:12px;
+  color:var(--fg-4);
   font-size:11px;
   line-height:15px;
+  font-weight:500;
 }
 
-.dm-chart-tooltip-row strong {
-  color:var(--fg-4);
-  font-weight:600;
+.post-metric-tooltip-key {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
 }
 
-.dm-chart-tooltip-swatch {
+.post-metric-tooltip-dot {
   width:8px;
   height:8px;
   border-radius:2px;
   background:#45cf93;
 }
 
-.dm-chart-tooltip-label {
-  min-width:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  color:var(--fg-3);
-}
-
-.dm-no-data {
-  align-self:center;
-  margin:auto;
+.post-metric-empty {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
   color:var(--fg-1);
   font-size:11px;
   line-height:16px;
+  pointer-events:none;
 }
 
-.dm-card-axis {
+.post-metric-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
   display:flex;
   align-items:center;
   justify-content:space-between;
@@ -3121,12 +3077,148 @@ svg {
   line-height:13px;
 }
 
-.dm-performance-section,
-.dm-reports-section {
+@media (max-width:720px) {
+  .post-dashboard {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard-header {
+    flex-direction:column;
+  }
+
+  .post-summary-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+
+  .post-summary-actions {
+    width:100%;
+    justify-content:space-between;
+  }
+}
+
+.post-best-card {
+  min-height:260px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:9px;
+  background:#fff;
+}
+
+.post-best-empty {
+  min-height:260px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  color:var(--fg-2);
+  text-align:center;
+}
+
+.post-best-empty-icon {
+  width:32px;
+  height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  margin-bottom:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  color:var(--fg-2);
+}
+
+.post-best-empty strong {
+  color:var(--fg-4);
+  font-size:13px;
+  font-weight:500;
+}
+
+.post-best-empty span {
+  max-width:390px;
+  font-size:12px;
+  line-height:1.5;
+}
+
+.post-best-list {
   width:100%;
 }
 
-.dm-section-heading {
+.post-best-head,
+.post-best-row {
+  display:grid;
+  grid-template-columns:minmax(0,2fr) minmax(130px,.75fr) 84px 88px 98px;
+  align-items:center;
+  column-gap:18px;
+  min-height:48px;
+  padding:0 18px;
+}
+
+.post-best-head {
+  color:var(--fg-2);
+  font-size:11px;
+  font-weight:500;
+  border-bottom:1px solid var(--bg-a1);
+}
+
+.post-best-row {
+  width:100%;
+  border-bottom:1px solid var(--bg-a1);
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-best-row:last-child {
+  border-bottom:0;
+}
+
+.post-best-row:hover {
+  background:#fafafa;
+}
+
+.post-best-title {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  overflow:hidden;
+  color:var(--fg-4);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-best-title b {
+  width:20px;
+  height:20px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 0 20px;
+  border-radius:5px;
+  background:var(--bg-2);
+  color:var(--fg-2);
+  font-size:10px;
+  font-weight:500;
+}
+
+.post-posts-section {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px 100px;
+}
+
+.post-posts-toolbar {
   width:100%;
   display:flex;
   align-items:center;
@@ -3135,2607 +3227,3062 @@ svg {
   margin-bottom:12px;
 }
 
-.dm-section-heading h2 {
+.post-posts-title {
   margin:0;
   color:var(--fg-4);
   font-size:16px;
   line-height:22px;
   font-weight:500;
+  letter-spacing:-.02em;
 }
 
-.dm-section-heading span {
+.post-posts-count {
   color:var(--fg-2);
   font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
 }
 
-.dm-chart-frame {
+.post-posts-tools {
   width:100%;
-  min-height:390px;
-  overflow:hidden;
-  border:1px solid rgba(24,25,37,.105);
-  border-radius:8px;
-  background:#fff;
-}
-
-.dm-chart-frame .chart-shell {
-  width:100%;
-  height:390px;
-  margin:0;
-}
-
-.dm-reports-scroll {
-  width:100%;
-  overflow-x:auto;
-  overscroll-behavior-x:contain;
-  scrollbar-width:none;
-  -ms-overflow-style:none;
-}
-
-.dm-reports-scroll::-webkit-scrollbar {
-  display:none;
-}
-
-.dm-reports-row {
   display:flex;
-  align-items:stretch;
-  gap:12px;
-  width:max-content;
-  min-width:100%;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  margin-bottom:18px;
 }
 
-.dm-reports-row > .card {
-  width:360px;
-  min-width:360px;
-  min-height:180px;
-  flex:0 0 360px;
-  border:1px solid rgba(24,25,37,.105);
-  border-radius:8px;
-  box-shadow:none;
+.post-posts-tools .search-wrap {
+  width:100%;
+  max-width:288px;
 }
 
-.dm-reports-row > .card .card-header {
-  padding:14px;
-}
-
-.dm-reports-row > .card .section-summary,
-.dm-reports-row > .card .action-content,
-.dm-reports-row > .card .visitors-sales-content,
-.dm-reports-row > .card .stat-card-content,
-.dm-reports-row > .card .latest-replies-content,
-.dm-reports-row > .card .reddit-profile-list,
-.dm-reports-row > .card .campaign-list {
-  padding-left:14px;
-  padding-right:14px;
-}
-
-.dm-reports-row > .card .card-title {
-  font-size:14px;
-}
-
-.dm-period-wrap {
-  position:relative;
-  z-index:40;
-}
-
-.dm-period-button {
+.post-posts-tools .search-input {
+  width:100%;
   height:32px;
+  max-width:none;
+  padding:0 12px 0 32px;
+  border:0;
+  border-radius:8px;
+  outline:2px solid transparent;
+  background:var(--bg-2);
+  color:var(--fg-4);
+  box-shadow:none;
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  transition:all .15s ease;
+}
+
+.post-posts-tools .search-input::placeholder {
+  color:var(--fg-1);
+}
+
+.post-posts-tools .search-input:focus {
+  outline-color:var(--purple-4);
+  box-shadow:0 0 0 2px var(--purple-2);
+}
+
+.post-posts-controls {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:16px;
+}
+
+.post-status-segment {
+  position:relative;
   display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.post-status-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
   align-items:center;
   justify-content:center;
-  gap:7px;
-  padding:0 10px;
-  border:1px solid rgba(24,25,37,.12);
-  border-radius:7px;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s ease;
+}
+
+.post-status-button:hover,
+.post-status-button.active {
+  color:var(--fg-4);
+}
+
+.post-status-button svg {
+  width:15px;
+  height:15px;
+  stroke-width:1.55;
+}
+
+.post-status-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.post-status-three .post-status-pill.pos-0 { left:1px; }
+.post-status-three .post-status-pill.pos-1 { left:35px; }
+.post-status-three .post-status-pill.pos-2 { left:69px; }
+
+.post-status-two .post-status-pill.pos-0 { left:1px; }
+.post-status-two .post-status-pill.pos-1 { left:35px; }
+
+.post-filter-wrap {
+  position:relative;
+}
+
+.post-filter-button {
+  width:30px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  cursor:pointer;
+  transition:all .15s ease;
+}
+
+.post-filter-button:hover,
+.post-filter-button.active {
+  color:var(--fg-4);
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.post-filter-menu {
+  position:absolute;
+  z-index:100;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  animation:periodMenuIn .15s ease both;
+}
+
+.post-filter-menu-group {
+  padding:5px;
+}
+
+.post-filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.post-filter-menu-item {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-filter-menu-item:hover {
+  background:var(--bg-a1);
+}
+
+.post-filter-selected-dot {
+  width:8px;
+  height:8px;
+  flex:0 0 auto;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+@media (max-width:720px) {
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .post-posts-tools .search-wrap {
+    max-width:none;
+  }
+
+  .post-posts-controls {
+    width:100%;
+    justify-content:flex-start;
+    gap:10px;
+    overflow-x:auto;
+    padding-bottom:2px;
+  }
+}
+
+.post-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.post-table-head,
+.post-table-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:minmax(0,2.25fr) minmax(115px,.72fr) minmax(110px,.68fr) 78px 84px 128px 32px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 14px;
+}
+
+.post-table-head {
+  min-height:38px;
+  border-bottom:0;
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.post-table-head > :nth-last-child(2),
+.post-table-head > :last-child {
+  text-align:right;
+}
+
+.post-table-row {
+  min-height:46px;
+  border-bottom:0;
   background:#fff;
   color:var(--fg-3);
   font-size:12px;
   line-height:18px;
+  text-align:left;
   cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
 }
 
-@media (max-width:900px) {
-  .dm-page-shell {
-    padding-left:18px;
-    padding-right:18px;
+.post-table-row:hover,
+.post-table-row:focus-visible {
+  background:#fafafa;
+  outline:none;
+}
+
+.post-table-primary {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:9px;
+}
+
+.post-platform-icon {
+  width:22px;
+  height:22px;
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:var(--bg-a1);
+  color:var(--fg-2);
+}
+
+.post-platform-icon svg {
+  width:14px;
+  height:14px;
+  stroke-width:1.5;
+}
+
+.post-table-title {
+  overflow:hidden;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community,
+.post-table-time {
+  overflow:hidden;
+  color:var(--fg-2);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community {
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-number {
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-time {
+  text-align:right;
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+}
+
+.post-table .status-pill {
+  height:24px;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+}
+
+.post-table .status-dot {
+  width:7px;
+  height:7px;
+}
+
+.post-table-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  min-width:0;
+}
+
+.post-table-menu-button {
+  width:26px;
+  height:26px;
+  padding:0;
+  border-radius:6px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:
+    background-color .12s ease,
+    color .12s ease;
+}
+
+.post-table-menu-button:hover,
+.post-table-menu-button[aria-expanded="true"] {
+  background:var(--bg-a1);
+  color:var(--fg-4);
+}
+
+.post-table-empty {
+  padding:44px 20px;
+  color:var(--fg-2);
+  text-align:center;
+  font-size:13px;
+  line-height:20px;
+}
+
+@media (max-width:1120px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:22px;
+    padding-right:22px;
   }
 
-  .dm-metric-card {
-    width:280px;
-    min-width:280px;
-    flex-basis:280px;
+  .post-posts-tools {
+    align-items:flex-start;
+    flex-wrap:wrap;
   }
 
-  .dm-reports-row > .card {
-    width:320px;
-    min-width:320px;
-    flex-basis:320px;
+  .post-table-head,
+  .post-table-row {
+    grid-template-columns:minmax(0,1.8fr) 120px 110px 96px 32px;
+  }
+
+  .post-table-head > :nth-child(4),
+  .post-table-row > :nth-child(4),
+  .post-table-head > :nth-child(5),
+  .post-table-row > :nth-child(5) {
+    display:none;
   }
 }
 
-@media (max-width:640px) {
-  .dm-page-header {
+@media (max-width:720px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard {
+    gap:34px;
+  }
+
+  .post-dashboard-header {
     flex-direction:column;
+  }
+
+  .post-section-heading-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-posts-tools {
     align-items:stretch;
-  }
-
-  .dm-create-button {
-    align-self:flex-start;
-  }
-
-  .dm-summary-row {
-    align-items:flex-start;
     flex-direction:column;
   }
 
-  .dm-summary-copy {
-    flex-direction:column;
-    align-items:flex-start;
-    gap:4px;
-  }
-
-  .dm-summary-actions {
+  .post-posts-tools,
+  .post-posts-tools .search-wrap {
     width:100%;
-    justify-content:space-between;
+    max-width:none;
+  }
+
+  .post-posts-tools .segment {
+    max-width:100%;
+    overflow-x:auto;
   }
 }
 
 `;
 
 const Chevron = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ color: "var(--fg-2)", marginLeft: -2 }}>
-    <path d="M4 9.5L8 13.5L12 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-    <path d="M4 6.5L8 2.5L12 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-  </svg>
-);
-
-const ArrowRight = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <path d="M6 12L10 8L6 4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round"/>
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ color:"var(--fg-2)", marginLeft:-2 }}>
+    <path d="M4 9.5L8 13.5L12 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M4 6.5L8 2.5L12 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const Logo = () => (
   <svg className="logo" viewBox="0 0 32 32" fill="none">
-    <path d="M16 3C27 3 31 10 31 16C31 22 27 29 16 29C5 29 1 22 1 16C1 10 5 3 16 3ZM15 9C11.134 9 8 12.134 8 16C8 19.866 11.134 23 15 23H17C20.866 23 24 19.866 24 16C24 12.134 20.866 9 17 9H15Z" fill="currentColor"/>
+    <path d="M16 3C27 3 31 10 31 16C31 22 27 29 16 29C5 29 1 22 1 16C1 10 5 3 16 3ZM15 9C11.134 9 8 12.134 8 16C8 19.866 11.134 23 15 23H17C20.866 23 24 19.866 24 16C24 12.134 20.866 9 17 9H15Z" fill="currentColor" />
   </svg>
 );
 
-function Header() {
-  return (
-    <header className="v-header">
-      <div className="v-header-blur"/>
-      <div className="v-header-gradient"/>
-      <div className="v-container v-header-inner">
-        <div className="v-header-left">
-          <a href="/dashboard"><Logo /></a>
-          <button className="workspace-button">
-            <span className="workspace-favicon">
-           
-            </span>
-            <span>Bantico</span>
-            <Chevron />
-          </button>
-        </div>
 
-      </div>
-    </header>
+
+const SearchIcon = () => (
+  <svg width="14" height="14" fill="none" viewBox="0 0 16 16">
+    <path d="M15 15L11.5013 11.5013M11.5013 11.5013C12.6145 10.3881 13.303 8.85018 13.303 7.15152C13.303 3.75413 10.5489 1 7.15152 1C3.75413 1 1 3.75413 1 7.15152C1 10.5489 3.75413 13.303 7.15152 13.303C8.85018 13.303 10.3881 12.6145 11.5013 11.5013Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const FilterIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M1 3H15M3 8H13M5 13H11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+
+
+
+
+function RedditProfileImage({
+  profile,
+  className,
+}: {
+  profile: RedditProfile;
+  className: string;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [profile.avatarUrl]);
+
+  const src =
+    profile.avatarUrl && !imageFailed
+      ? profile.avatarUrl
+      : getRedditFallbackAvatar(profile.username || "reddit");
+
+  return (
+    <img
+      src={src}
+      alt={`u/${profile.username} avatar`}
+      title={`u/${profile.username}`}
+      className={className}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+      onError={() => setImageFailed(true)}
+    />
   );
 }
 
+function CampaignRedditProfiles({
+  profiles,
+}: {
+  profiles: RedditProfile[];
+}) {
+  const visible = profiles.slice(0, 3);
+
+  return (
+    <div
+      className="campaign-icon-wrap"
+      aria-label={`${visible.length} Reddit profiles`}
+    >
+      {visible.map((profile) => (
+        <RedditProfileImage
+          key={profile.id}
+          profile={profile}
+          className="reddit-profile-avatar"
+        />
+      ))}
+    </div>
+  );
+}
+
+
+
 const DashboardIcon = () => (
   <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
-    <path d="M15 14H1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-    <path d="M15 10C10.5 10 12.5313 2 8 2C3.5 2 5.5 10 1 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M15 14H1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M15 10C10.5 10 12.5313 2 8 2C3.5 2 5.5 10 1 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const PeopleIcon = () => (
   <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
-    <path d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z" stroke="currentColor" strokeWidth="1.5"/>
-    <path d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor"/>
-    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor"/>
+    <path d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z" stroke="currentColor" strokeWidth="1.5" />
+    <path d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor" />
+    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor" />
   </svg>
 );
 
 const PerformanceIcon = () => (
   <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
-    <path d="M10.2703 6.48649L8.19668 10.4609M14.0541 10.8378H1.94595M12.9497 3.05026C10.2161.316581 5.78393.316581 3.05026 3.05026.316581 5.78391.316581 10.2161 3.05026 12.9497 5.78391 15.6834 10.2161 15.6834 12.9497 12.9497 15.6834 10.2161 15.6834 5.78393 12.9497 3.05026Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M10.2703 6.48649L8.19668 10.4609M14.0541 10.8378H1.94595M12.9497 3.05026C10.2161.316581 5.78393.316581 3.05026 3.05026.316581 5.78391.316581 10.2161 3.05026 12.9497 5.78391 15.6834 10.2161 15.6834 12.9497 12.9497 15.6834 10.2161 15.6834 5.78393 12.9497 3.05026Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const FunnelIcon = () => (
   <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
-    <path d="M1 15s1.5-2 3-2h4s2.5-2.5 4-2.5H15M4 13V3H8V13M4 3C2.5 3 1 1 1 1M8 3s2.5 2.5 4 2.5H15M12 5.5v5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M1 15s1.5-2 3-2h4s2.5-2.5 4-2.5H15M4 13V3H8V13M4 3C2.5 3 1 1 1 1M8 3s2.5 2.5 4 2.5H15M12 5.5v5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const SettingsIcon = () => (
   <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
-    <path d="M8 1c.437 0 .846.219 1.088.582l.432.648c.349.524.986.777 1.599.635l.533-.123c.45-.104.921.031 1.248.358.327.327.462.798.358 1.248l-.123.533c-.142.613.111 1.25.635 1.599l.648.432C14.781 7.154 15 7.563 15 8c0 .437-.219.846-.582 1.088l-.648.432c-.524.349-.777.986-.635 1.599l.123.533c.104.45-.031.921-.358 1.248-.327.327-.798.462-1.248.358l-.533-.123c-.613-.142-1.25.111-1.599.635l-.432.648C8.846 14.781 8.437 15 8 15c-.437 0-.846-.219-1.088-.582l-.432-.648c-.349-.524-.986-.777-1.599-.635l-.533.123c-.45.104-.921-.031-1.248-.358-.327-.327-.462-.798-.358-1.248l.123-.533c.142-.613-.111-1.25-.635-1.599l-.648-.432C1.219 8.846 1 8.437 1 8c0-.437.219-.846.582-1.088l.648-.432c.524-.349.777-.986.635-1.599l-.123-.533c-.104-.45.031-.921.358-1.248.327-.327.798-.462 1.248-.358l.533.123c.613.142 1.25-.111 1.599-.635l.432-.648C7.154 1.219 7.563 1 8 1Z" stroke="currentColor" strokeWidth="1.5"/>
-    <circle cx="8" cy="8" r="2.081" stroke="currentColor" strokeWidth="1.5"/>
+    <path d="M8 1c.437 0 .846.219 1.088.582l.432.648c.349.524.986.777 1.599.635l.533-.123c.45-.104.921.031 1.248.358.327.327.462.798.358 1.248l-.123.533c-.142.613.111 1.25.635 1.599l.648.432C14.781 7.154 15 7.563 15 8c0 .437-.219.846-.582 1.088l-.648.432c-.524.349-.777.986-.635 1.599l.123.533c.104.45-.031.921-.358 1.248-.327.327-.798.462-1.248.358l-.533-.123c-.613-.142-1.25.111-1.599.635l-.432.648C8.846 14.781 8.437 15 8 15c-.437 0-.846-.219-1.088-.582l-.432-.648c-.349-.524-.986-.777-1.599-.635l-.533.123c-.45.104-.921-.031-1.248-.358-.327-.327-.462-.798-.358-1.248l.123-.533c.142-.613-.111-1.25-.635-1.599l-.648-.432C1.219 8.846 1 8.437 1 8c0-.437.219-.846.582-1.088l.648-.432c.524-.349.777-.986.635-1.599l-.123-.533c-.104-.45.031-.921.358-1.248.327-.327.798-.462 1.248-.358l.533.123c.613.142 1.25-.111 1.599-.635l.432-.648C7.154 1.219 7.563 1 8 1Z" stroke="currentColor" strokeWidth="1.5" />
+    <circle cx="8" cy="8" r="2.081" stroke="currentColor" strokeWidth="1.5" />
   </svg>
 );
 
 const GlobeIcon = () => (
   <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
-    <path d="M8 15c3.866 0 7-3.134 7-7s-3.134-7-7-7M8 15c-3.866 0-7-3.134-7-7s3.134-7 7-7M8 15c-1.776 0-3.216-3.134-3.216-7S6.224 1 8 1M8 15c1.776 0 3.216-3.134 3.216-7S9.776 1 8 1M14.811 8H1.189" stroke="currentColor" strokeWidth="1.5"/>
+    <path d="M8 15c3.866 0 7-3.134 7-7s-3.134-7-7-7M8 15c-3.866 0-7-3.134-7-7s3.134-7 7-7M8 15c-1.776 0-3.216-3.134-3.216-7S6.224 1 8 1M8 15c1.776 0 3.216-3.134 3.216-7S9.776 1 8 1M14.811 8H1.189" stroke="currentColor" strokeWidth="1.5" />
   </svg>
 );
 
-function BottomNav() {
-  const nav = [
-    { icon: <DashboardIcon/>, active: true },
-    { icon: <PeopleIcon/> },
-    { icon: <PerformanceIcon/> },
-    { icon: <FunnelIcon/> },
-    { icon: <SettingsIcon/> },
-    { icon: <GlobeIcon/>, live: true, count: "0" },
-  ];
-
-  return (
-    <div className="bottom-wrap">
-      <div className="bottom-shell">
-        <nav className="bottom-nav">
-          {nav.map((item, i) => (
-            <a className={`nav-item ${item.active ? "active" : ""} ${item.live ? "live" : ""}`} href="#" key={i}>
-              {item.active && <span className="nav-pill"/>}
-              <span className="nav-content">
-                {item.icon}
-                {item.count && <span>{item.count}</span>}
-              </span>
-            </a>
-          ))}
-        </nav>
-      </div>
-    </div>
-  );
-}
-
-function Metrics({
-  stats,
-}: {
-  stats: DashboardStats;
-}) {
-  const metrics = [
-    ["Posts published", String(stats.postsPublished), "", "purple", "neutral"],
-    ["Comments posted", String(stats.commentsPosted), "", "green", "positive"],
-    ["Scheduled", "0", "", "gray", "neutral"],
-    ["Engagement", "0", "", "gray", "positive"],
-    ["Interested", String(stats.interested), "", "green", "positive"],
-  ];
-
-  return (
-    <div className="metrics">
-      {metrics.map(([label,value,delta,dot,tone]) => (
-        <div className="metric" key={label}>
-          <div>
-            <div className="metric-label-row">
-              <h6 className="metric-label">{label}</h6>
-              {dot && <span className={`dot dot-${dot}`}/>}
-            </div>
-            <div className="metric-value">{value}</div>
-          </div>
-          {delta ? <span className={`delta delta-${tone}`}>{delta}</span> : null}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function Card({children, className=""}:{children:React.ReactNode;className?:string}) {
-  return <div className={`card ${className}`}>{children}</div>;
-}
 
 
-function CampaignAudienceStack({
-  people,
-}:{
-  people:{ username:string; avatarUrl:string | null }[];
-}) {
-  const visible = people
-    .filter((person) => person.username)
-    .slice(0, 3);
+type CampaignPeriod =
+  | "24 hours"
+  | "7 days"
+  | "30 days"
+  | "6 months"
+  | "12 months";
 
-  return (
-    <span
-      className="campaign-audience-stack"
-      aria-label={`${people.length} target profiles`}
-    >
-      {visible.map((person, index) => (
-        <img
-          key={person.username}
-          className="campaign-audience-avatar"
-          src={
-            person.avatarUrl ||
-            `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${index % 8}.png`
-          }
-          alt={`u/${person.username}`}
-          title={`u/${person.username}`}
-          referrerPolicy="no-referrer"
-          loading="lazy"
-          decoding="async"
-        />
-      ))}
-    </span>
-  );
-}
+const CAMPAIGN_PERIODS: CampaignPeriod[] = [
+  "24 hours",
+  "7 days",
+  "30 days",
+  "6 months",
+  "12 months",
+];
 
-function ActiveCampaignsCard({
-  campaigns,
-  leads,
-  audienceByCampaign,
-  loading,
-  error,
-}: {
-  campaigns: DashboardCampaign[];
-  leads: DashboardLead[];
-  audienceByCampaign: Record<string, CampaignAudienceProfile[]>;
-  loading: boolean;
-  error: string;
-}) {
-  const activeCampaigns =
-    campaigns.filter((campaign) => {
-      if (campaign.active) return true;
+function getCampaignPeriodRange(
+  period: CampaignPeriod,
+) {
+  const end = new Date();
+  const start = new Date(end);
 
-      // Keep a campaign visible as running while it still has leads that
-      // have not received their first outreach yet. The backend may update
-      // the campaign document status separately from the per-lead queue.
-      return leads.some((lead) => {
-        if (lead.campaignId !== campaign.id) return false;
+  switch (period) {
+    case "24 hours":
+      start.setTime(
+        end.getTime() -
+          24 * 60 * 60 * 1000,
+      );
+      break;
 
-        const outreachStatus =
-          cleanDashboardString(lead.outreachStatus).toLowerCase();
+    case "7 days":
+      start.setDate(
+        start.getDate() - 7,
+      );
+      break;
 
-        return (
-          !lead.outreachSentAtMs &&
-          (
-            !outreachStatus ||
-            outreachStatus === "not_started" ||
-            outreachStatus === "pending" ||
-            outreachStatus === "queued" ||
-            outreachStatus === "sending"
-          )
-        );
-      });
-    });
+    case "30 days":
+      start.setDate(
+        start.getDate() - 30,
+      );
+      break;
 
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">
-          <span>
-            <span>{activeCampaigns.length}</span>{" "}
-            {activeCampaigns.length === 1 ? "campaign" : "campaigns"}
-          </span>
-          <span className="card-title-muted">running now</span>
-        </div>
-        <Link href="/campaigns" className="mini-action">View campaigns <ArrowRight/></Link>
-      </div>
+    case "6 months":
+      start.setMonth(
+        start.getMonth() - 6,
+      );
+      break;
 
-      <div className="campaign-list">
-        {loading ? (
-          <div className="section-summary">Loading campaigns…</div>
-        ) : error ? (
-          <div className="section-summary">{error}</div>
-        ) : activeCampaigns.length === 0 ? (
-          <div className="section-summary">No campaigns are running.</div>
-        ) : (
-          activeCampaigns
-            .slice(0, 3)
-            .map((campaign) => {
-              const campaignLeads =
-                (
-                  audienceByCampaign[
-                    campaign.id
-                  ] ||
-                  leads
-                    .filter(
-                      (lead) =>
-                        lead.campaignId ===
-                        campaign.id,
-                    )
-                    .map((lead) => ({
-                      id: lead.id,
-                      username:
-                        lead.redditUsername,
-                      avatarUrl:
-                        lead.avatarUrl,
-                      outreachStatus:
-                        lead.outreachStatus,
-                      outreachSentAtMs:
-                        lead.outreachSentAtMs,
-                    }))
-                ).map((lead) => ({
-                  username:
-                    lead.username,
-                  avatarUrl:
-                    lead.avatarUrl,
-                }));
+    case "12 months":
+      start.setMonth(
+        start.getMonth() - 12,
+      );
+      break;
+  }
 
-              const progress =
-                campaign.leadsFound > 0
-                  ? Math.max(
-                      1,
-                      Math.min(
-                        100,
-                        (
-                          campaign.dmsSent /
-                          campaign.leadsFound
-                        ) * 100,
-                      ),
-                    )
-                  : 1;
-
-              return (
-                <Link
-                  href="/campaigns"
-                  className="campaign-progress-row"
-                  key={campaign.id}
-                >
-                  <span
-                    className="campaign-progress-bg"
-                    style={{
-                      width: `${progress}%`,
-                    }}
-                    aria-hidden="true"
-                  />
-                  <span className="campaign-progress-inner">
-                    <CampaignAudienceStack people={campaignLeads}/>
-                    <span className="action-copy">{campaign.name}</span>
-                    <span className="intent-pill">Running</span>
-                  </span>
-                </Link>
-              );
-            })
-        )}
-      </div>
-    </Card>
-  );
-}
-
-
-
-function OutreachSentCard({ value }: { value: number }) {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Published posts</div>
-
-        <Link href="/post-outreach/published" className="mini-action">
-          View posts <ArrowRight/>
-        </Link>
-      </div>
-
-      <div className="visitors-revenue-content">
-        <div className="visitors-revenue-value">{value}</div>
-
-        <div className="visitors-sparkline" aria-hidden="true" />
-      </div>
-    </Card>
-  );
-}
-
-
-function ScheduledPostsCard() {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Scheduled posts</div>
-        <Link href="/post-outreach" className="mini-action">
-          View schedule <ArrowRight/>
-        </Link>
-      </div>
-
-      <div className="visitors-sales-content">
-        <div className="visitors-sales-row">
-          <span className="visitors-sales-value">0</span>
-          <span className="visitors-sales-copy">posts scheduled</span>
-        </div>
-
-        <div className="section-summary">
-          No post scheduled next
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function DraftPostsCard() {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Draft posts</div>
-
-        <Link href="/post-outreach/drafts" className="mini-action">
-          View drafts <ArrowRight/>
-        </Link>
-      </div>
-
-      <div className="visitors-sales-content">
-        <div className="visitors-sales-row">
-          <span className="visitors-sales-value">0</span>
-          <span className="visitors-sales-copy">ready for review</span>
-        </div>
-
-        <div className="section-summary">
-          Generated posts will appear here before scheduling.
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function AcquisitionStatusCard({
-  activeCampaigns,
-  leadDiscoveryRunning,
-}: {
-  activeCampaigns: number;
-  leadDiscoveryRunning: boolean;
-}) {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">
-          Post outreach
-          <span className="card-title-muted">running</span>
-        </div>
-        <span className="visitors-stat-header-badge">Live</span>
-      </div>
-
-      <div
-        className="action-content"
-        style={{
-          gap: 10,
-          paddingTop: 2,
-        }}
-      >
-        <div
-          className="action-row"
-          style={{
-            background: "transparent",
-            padding: 0,
-            minHeight: 24,
-            borderRadius: 0,
-          }}
-        >
-          <span className="action-dot" />
-          <span className="action-copy">
-            {leadDiscoveryRunning
-              ? "Finding new prospects now"
-              : "Monitoring approved communities and post opportunities"}
-          </span>
-        </div>
-
-        <div
-          className="action-row"
-          style={{
-            background: "transparent",
-            padding: 0,
-            minHeight: 24,
-            borderRadius: 0,
-          }}
-        >
-          <span className="action-dot" />
-          <span className="action-copy">
-            Communities · monitoring approved subreddits
-          </span>
-        </div>
-
-        <div
-          className="action-row"
-          style={{
-            background: "transparent",
-            padding: 0,
-            minHeight: 24,
-            borderRadius: 0,
-          }}
-        >
-          <span className="action-dot" />
-          <span className="action-copy">
-            Post outreach · Ready for scheduled publishing
-          </span>
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function ActiveConversationsCard({
-  replies,
-  outreachSent,
-}: {
-  replies: number;
-  outreachSent: number;
-}) {
-  const replyRate =
-    outreachSent > 0
-      ? (replies / outreachSent) * 100
-      : 0;
-
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Post engagement</div>
-        <span className="visitors-stat-header-badge">
-          {replyRate.toFixed(replyRate % 1 === 0 ? 0 : 1)}% RR
-        </span>
-      </div>
-
-      <div className="visitors-sales-content">
-        <div className="visitors-sales-row">
-          <span className="visitors-sales-value">{replies}</span>
-          <span className="visitors-sales-copy">
-            Comments, replies, and reactions from published posts
-          </span>
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function PerformanceStatCard({
-  title,
-  value,
-  detail,
-  period = "Last 7 days",
-}:{
-  title:string;
-  value:string;
-  detail:string;
-  period?:string;
-}) {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">{title}</div>
-        <span className="badge">{period}</span>
-      </div>
-      <div className="stat-card-content">
-        <div>
-          <div className="big-stat">{value}</div>
-          <div style={{
-            marginTop: "4px",
-            color: "var(--fg-2)",
-            fontSize: "13px",
-            lineHeight: "17px"
-          }}>
-            {detail}
-          </div>
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function CommunitiesMonitoredCard({
-  communities,
-  loading,
-  error,
-}: {
-  communities: PostOutreachCommunity[];
-  loading: boolean;
-  error: string;
-}) {
-  const previewCommunities = communities.slice(0, 3);
-
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Communities monitored</div>
-
-        <Link href="/communities" className="mini-action">
-          View <ArrowRight />
-        </Link>
-      </div>
-
-      <div style={{ padding: "0 16px 16px" }}>
-        {loading ? (
-          <div className="section-summary">
-            Finding the best subreddits from your Business Settings…
-          </div>
-        ) : error ? (
-          <div>
-            <div
-              className="section-summary"
-              style={{ color: "var(--red-4)" }}
-            >
-              {error}
-            </div>
-            <div
-              className="section-summary"
-              style={{ marginTop: 6 }}
-            >
-              Fix the issue above, then press Run again.
-            </div>
-          </div>
-        ) : communities.length === 0 ? (
-          <div className="section-summary">
-            Run Post Outreach to find communities that match your business and ideal customers.
-          </div>
-        ) : (
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
-            {previewCommunities.map((community) => (
-              <a
-                key={community.name}
-                href={community.redditUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  minWidth: 0,
-                }}
-              >
-                <div
-                  style={{
-                    width: 20,
-                    height: 20,
-                    borderRadius: 999,
-                    flexShrink: 0,
-                    overflow: "hidden",
-                    background: "var(--bg-2)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    boxShadow: "0 0 0 1px var(--bg-a2)",
-                  }}
-                >
-                  <Avatar
-                    size={20}
-                    name={`subreddit-${community.name.toLowerCase()}`}
-                    colors={communityAvatarPalette(community.name)}
-                    variant="marble"
-                  />
-                </div>
-
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div
-                    style={{
-                      color: "var(--fg-4)",
-                      fontSize: 14,
-                      fontWeight: 500,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    r/{community.name}
-                  </div>
-
-                  <div
-                    style={{
-                      marginTop: 2,
-                      color: "var(--fg-2)",
-                      fontSize: 12,
-                      lineHeight: "16px",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                    title={community.reason || community.audienceFit}
-                  >
-                    {community.reason ||
-                      community.audienceFit ||
-                      "Matches your business profile"}
-                  </div>
-                </div>
-
-                <span
-                  className="badge"
-                  style={{ flexShrink: 0 }}
-                >
-                  {Math.round(community.fitScore)}% fit
-                </span>
-              </a>
-            ))}
-          </div>
-        )}
-      </div>
-    </Card>
-  );
-}
-
-function PipelineValueCard({
-  interestedProspects,
-  interestedAtMs,
-  periodRange,
-  organisationId,
-  workspaceId,
-}: {
-  interestedProspects: number;
-  interestedAtMs: number[];
-  periodRange: {
-    start: number;
-    end: number;
+  return {
+    start: start.getTime(),
+    end: end.getTime(),
   };
-  organisationId: string;
-  workspaceId: string;
+}
+
+
+type PerformanceFilterKey =
+  | "Campaign"
+  | "DM status"
+  | "Reply status"
+  | "Lead intent"
+  | "Outcome";
+
+const STATIC_PERFORMANCE_FILTERS: Array<{
+  key: Exclude<PerformanceFilterKey, "Campaign">;
+  options: string[];
+}> = [
+  {
+    key: "DM status",
+    options: ["All DMs", "Sent", "Queued", "Failed"],
+  },
+  {
+    key: "Reply status",
+    options: ["All replies", "Replied", "No reply"],
+  },
+  {
+    key: "Lead intent",
+    options: ["All intent", "High intent", "Medium intent", "Low intent"],
+  },
+  {
+    key: "Outcome",
+    options: ["All outcomes", "Interested", "Not interested", "Meeting booked"],
+  },
+];
+
+function getPerformanceFilters(campaigns: Campaign[]): Array<{
+  key: PerformanceFilterKey;
+  options: string[];
+}> {
+  return [
+    {
+      key: "Campaign",
+      options: [
+        "All campaigns",
+        ...campaigns.map((campaign) => campaign.name),
+      ],
+    },
+    ...STATIC_PERFORMANCE_FILTERS,
+  ];
+}
+
+const CampaignFilterIcon = () => (
+  <svg className="filter-menu-icon" width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M2 3.5H14M2 8H10M2 12.5H7" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+  </svg>
+);
+
+const StatusFilterIcon = () => (
+  <svg className="filter-menu-icon" width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeWidth="1.25" />
+    <path d="M5 8L7 10L11 6" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const SubredditFilterIcon = () => (
+  <svg className="filter-menu-icon" width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M8 15C11.866 15 15 11.866 15 8C15 4.13401 11.866 1 8 1M8 15C4.13401 15 1 11.866 1 8C1 4.13401 4.13401 1 8 1M8 15C6.22373 15 4.78378 11.866 4.78378 8C4.78378 4.13401 6.22373 1 8 1M8 15C9.77626 15 11.2162 11.866 11.2162 8C11.2162 4.13401 9.77626 1 8 1M14.8108 8H1.18919" stroke="currentColor" strokeWidth="1.25" />
+  </svg>
+);
+
+const IntentFilterIcon = () => (
+  <svg className="filter-menu-icon" width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M8 2.5V1M11.5 4L12.6 2.9M12.5 8H14M4.5 4L3.4 2.9M3.5 8H2M8 14.5V11.5M5.4 9.8C4.8 9.2 4.5 8.4 4.5 7.5C4.5 5.57 6.07 4 8 4C9.93 4 11.5 5.57 11.5 7.5C11.5 8.4 11.2 9.2 10.6 9.8C10.15 10.25 9.85 10.75 9.7 11.5H6.3C6.15 10.75 5.85 10.25 5.4 9.8Z" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const OutcomeFilterIcon = () => (
+  <svg className="filter-menu-icon" width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M2 13.5L5.5 10L8 11.5L13.5 5.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M10.5 5.5H13.5V8.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const SmallChevronRight = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ color: "var(--fg-2)" }}>
+    <path d="M6 12L10 8L6 4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+function getPerformanceFilterIcon(key: PerformanceFilterKey) {
+  switch (key) {
+    case "Campaign":
+      return <CampaignFilterIcon />;
+    case "DM status":
+      return <StatusFilterIcon />;
+    case "Reply status":
+      return <SubredditFilterIcon />;
+    case "Lead intent":
+      return <IntentFilterIcon />;
+    case "Outcome":
+      return <OutcomeFilterIcon />;
+  }
+}
+
+function CampaignPerformanceTop({
+  campaigns,
+  payments,
+  period,
+  setPeriod,
+  onStartCampaign,
+}: {
+  campaigns: Campaign[];
+  payments: CampaignPayment[];
+  period: CampaignPeriod;
+  setPeriod: React.Dispatch<React.SetStateAction<CampaignPeriod>>;
+  onStartCampaign: () => void;
 }) {
-  const DEFAULT_DEAL_SIZE = 29;
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const periodDropdownRef = useRef<HTMLDivElement | null>(null);
 
-  const [dealSize, setDealSize] =
-    useState<number>(
-      DEFAULT_DEAL_SIZE,
-    );
-  const [draftDealSize, setDraftDealSize] =
-    useState("");
-  const [isOpen, setIsOpen] =
-    useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [activeFilterMenu, setActiveFilterMenu] =
+    useState<PerformanceFilterKey | null>(null);
+  const [selectedPerformanceFilters, setSelectedPerformanceFilters] =
+    useState<Partial<Record<PerformanceFilterKey, string>>>({});
+  const filterDropdownRef = useRef<HTMLDivElement | null>(null);
 
-  const [
-    hoveredPipelineBucket,
-    setHoveredPipelineBucket,
-  ] = useState<number | null>(
-    null,
+  const performanceFilters = useMemo(
+    () => getPerformanceFilters(campaigns),
+    [campaigns],
   );
 
-  const dealSizeStorageKey =
-    useMemo(
-      () =>
-        organisationId &&
-        workspaceId
-          ? `bantico:dashboard:averageDealValue:${organisationId}:${workspaceId}`
-          : "",
-      [
-        organisationId,
-        workspaceId,
-      ],
-    );
-
-  /*
-   * Average deal value is persistent workspace data.
-   *
-   * Primary source:
-   * Organisation/{org}/WorkSpace/{workspace}
-   *   dashboardSettings.averageDealValue
-   *
-   * Behavior:
-   * - The UI always starts with $29 instead of `—`.
-   * - A saved browser value is restored immediately.
-   * - Firestore is the persistent source of truth.
-   * - If an older workspace has no saved value yet, Bantico automatically
-   *   initializes it to $29 once. The user does NOT need to enter it again.
-   */
   useEffect(() => {
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
+    if (!periodOpen) return;
 
-    const workspaceRef =
-      doc(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-      );
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
 
-    const cached =
-      dealSizeStorageKey
-        ? Number(
-            window.localStorage.getItem(
-              dealSizeStorageKey,
-            ),
-          )
-        : 0;
+      if (
+        periodDropdownRef.current &&
+        !periodDropdownRef.current.contains(target)
+      ) {
+        setPeriodOpen(false);
+      }
 
-    if (
-      Number.isFinite(cached) &&
-      cached > 0
-    ) {
-      setDealSize(cached);
-    }
+      if (
+        filterDropdownRef.current &&
+        !filterDropdownRef.current.contains(target)
+      ) {
+        setFilterOpen(false);
+        setActiveFilterMenu(null);
+      }
+    };
 
-    let initializedMissingValue =
-      false;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPeriodOpen(false);
+        setFilterOpen(false);
+        setActiveFilterMenu(null);
+      }
+    };
 
-    const unsubscribe =
-      onSnapshot(
-        workspaceRef,
-        (workspaceSnapshot) => {
-          const workspaceData =
-            workspaceSnapshot.data() as
-              | Record<
-                  string,
-                  unknown
-                >
-              | undefined;
-
-          const dashboardSettings =
-            (
-              workspaceData
-                ?.dashboardSettings &&
-              typeof workspaceData
-                .dashboardSettings ===
-                "object"
-                ? workspaceData
-                    .dashboardSettings
-                : {}
-            ) as Record<
-              string,
-              unknown
-            >;
-
-          const stored =
-            Number(
-              dashboardSettings
-                .averageDealValue,
-            );
-
-          if (
-            Number.isFinite(
-              stored,
-            ) &&
-            stored > 0
-          ) {
-            setDealSize(stored);
-
-            if (
-              dealSizeStorageKey
-            ) {
-              window.localStorage.setItem(
-                dealSizeStorageKey,
-                String(stored),
-              );
-            }
-
-            return;
-          }
-
-          /*
-           * One-time migration/default for workspaces created before
-           * averageDealValue existed.
-           */
-          if (
-            !initializedMissingValue
-          ) {
-            initializedMissingValue =
-              true;
-
-            const initialValue =
-              Number.isFinite(
-                cached,
-              ) &&
-              cached > 0
-                ? cached
-                : DEFAULT_DEAL_SIZE;
-
-            setDealSize(
-              initialValue,
-            );
-
-            if (
-              dealSizeStorageKey
-            ) {
-              window.localStorage.setItem(
-                dealSizeStorageKey,
-                String(
-                  initialValue,
-                ),
-              );
-            }
-
-            void setDoc(
-              workspaceRef,
-              {
-                dashboardSettings: {
-                  averageDealValue:
-                    initialValue,
-                  currency:
-                    "USD",
-                  updatedAt:
-                    serverTimestamp(),
-                },
-              },
-              {
-                merge: true,
-              },
-            ).catch(
-              (error) => {
-                console.error(
-                  "[Bantico Dashboard] Could not initialize average deal value:",
-                  error,
-                );
-              },
-            );
-          }
-        },
-        (error) => {
-          /*
-           * Even if Firestore is temporarily unavailable, keep the cached
-           * value/default so the dashboard never falls back to `—`.
-           */
-          console.debug(
-            "[Bantico Dashboard] Could not subscribe to average deal value:",
-            error,
-          );
-        },
-      );
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
 
     return () => {
-      unsubscribe();
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [
-    organisationId,
-    workspaceId,
-    dealSizeStorageKey,
-  ]);
+  }, [periodOpen, filterOpen]);
 
-  const pipelineValue =
-    dealSize *
-    interestedProspects;
-
-  const formattedPipeline =
-    new Intl.NumberFormat(
-      "en-US",
-      {
-        style: "currency",
-        currency: "USD",
-        maximumFractionDigits: 0,
-      },
-    ).format(
-      pipelineValue,
+  const totalLeads = campaigns.reduce((sum, campaign) => sum + campaign.leads, 0);
+  const totalSent = campaigns.reduce((sum, campaign) => sum + campaign.sent, 0);
+  const totalReplies = campaigns.reduce((sum, campaign) => sum + campaign.replies, 0);
+  const totalInterested = campaigns.reduce(
+    (sum, campaign) => sum + campaign.interested,
+    0,
+  );
+  const paymentRange =
+    getCampaignPeriodRange(
+      period,
     );
 
-  const pipelineBuckets =
-    useMemo(() => {
-      /*
-       * Visitors-style mini history:
-       * exactly 30 calendar-day buckets, ending with today.
-       *
-       * Each bar = one day.
-       */
-      const bucketCount = 30;
-
-      const todayStart =
-        new Date();
-
-      todayStart.setHours(
-        0,
-        0,
-        0,
-        0,
-      );
-
-      const firstDay =
-        new Date(
-          todayStart,
-        );
-
-      firstDay.setDate(
-        firstDay.getDate() -
-          (
-            bucketCount -
-            1
-          ),
-      );
-
-      const buckets =
-        Array.from(
-          {
-            length:
-              bucketCount,
-          },
-          (
-            _,
-            index,
-          ) => {
-            const start =
-              new Date(
-                firstDay,
-              );
-
-            start.setDate(
-              firstDay.getDate() +
-                index,
-            );
-
-            const end =
-              new Date(
-                start,
-              );
-
-            end.setDate(
-              end.getDate() +
-                1,
-            );
-
-            return {
-              count: 0,
-              startMs:
-                start.getTime(),
-              endMs:
-                end.getTime(),
-              label:
-                start.toLocaleDateString(
-                  "en-US",
-                  {
-                    month:
-                      "short",
-                    day:
-                      "numeric",
-                  },
-                ),
-            };
-          },
-        );
-
-      interestedAtMs.forEach(
-        (timestamp) => {
-          if (
-            !Number.isFinite(
-              timestamp,
-            )
-          ) {
-            return;
-          }
-
-          const index =
-            buckets.findIndex(
-              (bucket) =>
-                timestamp >=
-                  bucket.startMs &&
-                timestamp <
-                  bucket.endMs,
-            );
-
-          if (index >= 0) {
-            buckets[index].count +=
-              1;
-          }
-        },
-      );
-
-      return buckets;
-    }, [
-      interestedAtMs,
-    ]);
-
-  function openEditor() {
-    setDraftDealSize(
-      String(dealSize),
-    );
-    setIsOpen(true);
-  }
-
-  async function saveDealSize() {
-    const parsed =
-      Number(
-        draftDealSize,
-      );
-
-    if (
-      !Number.isFinite(
-        parsed,
-      ) ||
-      parsed <= 0
-    ) {
-      return;
-    }
-
-    /*
-     * Update the UI immediately, then persist.
-     */
-    setDealSize(parsed);
-    setIsOpen(false);
-
-    if (
-      dealSizeStorageKey
-    ) {
-      window.localStorage.setItem(
-        dealSizeStorageKey,
-        String(parsed),
-      );
-    }
-
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
-
-    try {
-      await setDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-        ),
-        {
-          dashboardSettings: {
-            averageDealValue:
-              parsed,
-            currency:
-              "USD",
-            updatedAt:
-              serverTimestamp(),
-          },
-        },
-        {
-          merge: true,
-        },
-      );
-    } catch (error) {
-      console.error(
-        "[Bantico Dashboard] Could not save average deal value:",
-        error,
-      );
-    }
-  }
-
-  const displayedInterestedProspects =
-    hoveredPipelineBucket !== null
-      ? pipelineBuckets[
-          hoveredPipelineBucket
-        ]?.count ?? 0
-      : interestedProspects;
-
-  const displayedPipelineDate =
-    hoveredPipelineBucket !== null
-      ? pipelineBuckets[
-          hoveredPipelineBucket
-        ]?.label || ""
-      : "";
-
-  const displayedPipelineValue =
-    displayedInterestedProspects *
-    dealSize;
-
-  const displayedFormattedPipeline =
-    new Intl.NumberFormat(
-      "en-US",
-      {
-        style: "currency",
-        currency: "USD",
-        maximumFractionDigits: 0,
-      },
-    ).format(
-      displayedPipelineValue,
+  const paymentsInPeriod =
+    payments.filter(
+      (payment) =>
+        payment.paidAtMs >=
+          paymentRange.start &&
+        payment.paidAtMs <
+          paymentRange.end,
     );
 
-  const displayedProspectLabel =
-    `${displayedPipelineDate
-      ? `${displayedPipelineDate} · `
-      : ""
-    }${displayedInterestedProspects} interested prospect${
-      displayedInterestedProspects === 1
-        ? ""
-        : "s"
-    } × ${new Intl.NumberFormat(
-      "en-US",
-      {
-        style: "currency",
-        currency: "USD",
-        maximumFractionDigits: 0,
-      },
-    ).format(
-      dealSize,
-    )} average deal value.`;
+  const totalRevenue =
+    paymentsInPeriod.reduce(
+      (
+        total,
+        payment,
+      ) =>
+        total +
+        payment.amount,
+      0,
+    );
+
+  const revenueCurrency =
+    paymentsInPeriod[0]
+      ?.currency ||
+    "USD";
+
+  const replyRate = totalSent > 0 ? (totalReplies / totalSent) * 100 : 0;
+  const interestedRate =
+    totalReplies > 0 ? (totalInterested / totalReplies) * 100 : 0;
+
+  const score = Math.round(replyRate);
+  const ringRadius = 36;
+  const circumference = 2 * Math.PI * ringRadius;
+  const progress = Math.max(0, Math.min(score / 100, 1));
+  const dashOffset = circumference * (1 - progress);
 
   return (
     <>
-      <Card>
-        <div className="card-header">
-          <div className="card-title">Estimated pipeline</div>
+      <div className="performance-controls-wrap">
+        <div className="performance-controls-row">
           <button
-            className="header-badge-button"
             type="button"
-            onClick={openEditor}
+            className="pill-button"
+            onClick={onStartCampaign}
+            aria-haspopup="dialog"
           >
-            Edit deal size
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 14 14"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M7 2.5V11.5M2.5 7H11.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+            Create draft
           </button>
-        </div>
 
-        <div className="pipeline-card-content">
-          <div className="pipeline-card-copy">
-            <div className="big-stat">{displayedFormattedPipeline}</div>
+          <div className="performance-controls-right">
+            <div
+              className="performance-period-dropdown"
+              ref={periodDropdownRef}
+            >
+              <button
+                type="button"
+                className="pill-button"
+                aria-haspopup="menu"
+                aria-expanded={periodOpen}
+                onClick={() => setPeriodOpen((open) => !open)}
+              >
+                {period}
+                <Chevron />
+              </button>
+
+              {periodOpen ? (
+                <div
+                  className="period-menu"
+                  role="menu"
+                  aria-label="Period"
+                >
+                  <div className="period-menu-group" role="group">
+                    <div className="period-menu-label">
+                      Period
+                    </div>
+
+                    {CAMPAIGN_PERIODS.map((option) => {
+                      const selected = option === period;
+
+                      return (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          key={option}
+                          className="period-menu-item"
+                          onClick={() => {
+                            setPeriod(option);
+                            setPeriodOpen(false);
+                          }}
+                        >
+                          <span className="period-menu-item-inner">
+                            <span>{option}</span>
+
+                            {selected ? (
+                              <span className="period-selected-dot" />
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             <div
-              style={{
-                marginTop: "4px",
-                color: "var(--fg-2)",
-                fontSize: "13px",
-                lineHeight: "17px",
-                maxWidth: "290px",
-              }}
+              className="performance-filter-dropdown"
+              ref={filterDropdownRef}
             >
-              {displayedProspectLabel}
-            </div>
-          </div>
+              <button
+                type="button"
+                className="round-button"
+                aria-label="Filter performance"
+                aria-haspopup="menu"
+                aria-expanded={filterOpen}
+                onClick={() => {
+                  setFilterOpen((open) => !open);
+                  setActiveFilterMenu(null);
+                }}
+              >
+                <FilterIcon />
+              </button>
 
-          <div
-            className="pipeline-card-chart"
-            aria-label="Estimated pipeline activity by day for the last 30 days"
-          >
-            <div className="pipeline-bars">
-              {pipelineBuckets.map(
-                (
-                  bucket,
-                  index,
-                ) => {
-                  const count =
-                    bucket.count;
-
-                  const active =
-                    count > 0;
-
-                  /*
-                   * Visitors-style compact activity bars.
-                   *
-                   * A single interested event should NOT become the tallest
-                   * possible bar just because it is the max bucket.
-                   */
-                  const activeHeight =
-                    active
-                      ? Math.min(
-                          30,
-                          10 +
-                            count *
-                              8,
-                        )
-                      : 9.66667;
-
-                  return (
-                    <div
-                      className="pipeline-bar-slot"
-                      key={index}
-                      title={`${bucket.label} · ${
-                        active
-                          ? `${count} interested prospect${
-                              count === 1
-                                ? ""
-                                : "s"
-                            }`
-                          : "0 interested prospects"
-                      }`}
-                      onMouseEnter={() =>
-                        setHoveredPipelineBucket(
-                          index,
-                        )
-                      }
-                      onMouseLeave={() =>
-                        setHoveredPipelineBucket(
-                          null,
-                        )
-                      }
-                      onFocus={() =>
-                        setHoveredPipelineBucket(
-                          index,
-                        )
-                      }
-                      onBlur={() =>
-                        setHoveredPipelineBucket(
-                          null,
-                        )
-                      }
-                      tabIndex={0}
-                    >
-                      {hoveredPipelineBucket ===
-                      index ? (
-                        <div
-                          className="pipeline-bar-hover"
-                          aria-hidden="true"
-                        />
-                      ) : null}
-
-                      <div
-                        className={`pipeline-bar ${
-                          active
-                            ? "active"
-                            : "empty"
-                        }`}
-                        style={{
-                          height:
-                            `${activeHeight}px`,
-                        }}
-                      />
+              {filterOpen ? (
+                <div
+                  className="filter-menu"
+                  role="menu"
+                  aria-label="Filter DMs by"
+                >
+                  <div className="filter-menu-group" role="group">
+                    <div className="filter-menu-label">
+                      Filter DMs by
                     </div>
-                  );
-                },
-              )}
+
+                    {performanceFilters.map((item) => (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        key={item.key}
+                        className="filter-menu-item"
+                        onMouseEnter={() => setActiveFilterMenu(item.key)}
+                        onClick={() =>
+                          setActiveFilterMenu((current) =>
+                            current === item.key ? null : item.key,
+                          )
+                        }
+                      >
+                        <span className="filter-menu-item-inner">
+                          <span className="filter-menu-item-label">
+                            {getPerformanceFilterIcon(item.key)}
+                            {item.key}
+                          </span>
+
+                          <SmallChevronRight />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {activeFilterMenu ? (
+                    <div
+                      className="filter-submenu"
+                      role="menu"
+                      aria-label={activeFilterMenu}
+                    >
+                      <div className="filter-submenu-group">
+                        <div className="filter-submenu-label">
+                          {activeFilterMenu}
+                        </div>
+
+                        {performanceFilters.find(
+                          (item) => item.key === activeFilterMenu,
+                        )?.options.map((option) => {
+                          const selected =
+                            selectedPerformanceFilters[activeFilterMenu] ===
+                            option;
+
+                          return (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              key={option}
+                              className="filter-menu-item"
+                              onClick={() => {
+                                setSelectedPerformanceFilters((current) => ({
+                                  ...current,
+                                  [activeFilterMenu]: option,
+                                }));
+                                setFilterOpen(false);
+                                setActiveFilterMenu(null);
+                              }}
+                            >
+                              <span className="filter-menu-item-inner">
+                                <span>{option}</span>
+
+                                {selected ? (
+                                  <span className="filter-selected-dot" />
+                                ) : null}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
-      </Card>
+      </div>
 
-      {isOpen ? (
-        <div
-          className="pipeline-modal-backdrop"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) {
-              setIsOpen(false);
-            }
-          }}
-        >
-          <div
-            className="pipeline-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="pipeline-modal-title"
-          >
-            <button
-              className="pipeline-modal-close"
-              type="button"
-              aria-label="Close"
-              onClick={() => setIsOpen(false)}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <path
-                  d="M4 4L12 12M12 4L4 12"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
+      <div className="performance-summary-wrap">
+        <div className="performance-summary">
+          <div className="performance-summary-left">
+            <div className="performance-score-ring">
+              <svg viewBox="0 0 80 80" aria-hidden="true">
+                <circle
+                  cx="40"
+                  cy="40"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="var(--bg-3)"
+                  strokeWidth="8"
+                />
+                <circle
+                  cx="40"
+                  cy="40"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="var(--green-4)"
+                  strokeWidth="8"
                   strokeLinecap="round"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={dashOffset}
+                  transform="rotate(-90 40 40)"
+                  style={{ transition: "stroke-dashoffset 300ms ease-out" }}
                 />
               </svg>
-            </button>
 
-            <div className="pipeline-modal-header">
-              <span className="pipeline-modal-subtitle">Pipeline</span>
+              <div className="performance-score-number">{score}%</div>
+            </div>
 
-              <h2 id="pipeline-modal-title" className="pipeline-modal-title">
-                Set your average deal value
-              </h2>
-
-              <p className="pipeline-modal-copy">
-                Enter how much a typical new customer is worth to your business.
-                Bantico uses it to estimate the value of your interested prospects.
+            <div className="performance-copy-group">
+              <h1 className="performance-title">Draft posts</h1>
+              <p className="performance-copy">
+                Review, edit, and schedule generated Reddit posts before they go live.
               </p>
             </div>
 
-            <div className="pipeline-modal-main">
-              <div className="pipeline-field">
-                <div className="pipeline-field-label-row">
-                  <label
-                    className="pipeline-field-label"
-                    htmlFor="average-deal-value"
-                  >
-                    Average deal value
-                  </label>
-                  <span className="pipeline-field-hint">Per customer</span>
-                </div>
-
-                <div className="pipeline-input-wrap">
-                  <span className="pipeline-currency">$</span>
-                  <input
-                    id="average-deal-value"
-                    className="pipeline-input"
-                    type="number"
-                    min="1"
-                    step="1"
-                    placeholder="3,000"
-                    value={draftDealSize}
-                    onChange={(event) => setDraftDealSize(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        saveDealSize();
-                      }
-
-                      if (event.key === "Escape") {
-                        setIsOpen(false);
-                      }
-                    }}
-                    autoFocus
-                  />
-                </div>
+            <div className="performance-legend">
+              <div className="performance-legend-item">
+                <span
+                  className="performance-legend-dot"
+                  style={{ background: "var(--green-4)" }}
+                />
+                Replies
               </div>
 
-              <div className="pipeline-formula">
-                <strong>Average deal value × Interested prospects</strong>
-                <br />
-                = Estimated pipeline
+              <div className="performance-legend-item">
+                <span
+                  className="performance-legend-dot"
+                  style={{ background: "var(--purple-4)" }}
+                />
+                Interested
               </div>
-
-              <p className="pipeline-example">
-                Example: your average deal value × the real number of interested prospects.
-              </p>
             </div>
+          </div>
 
-            <div className="pipeline-modal-actions">
-              <button
-                className="pipeline-primary-button"
-                type="button"
-                disabled={
-                  !draftDealSize ||
-                  !Number.isFinite(Number(draftDealSize)) ||
-                  Number(draftDealSize) <= 0
-                }
-                onClick={saveDealSize}
-              >
-                Save deal value
-              </button>
+          <div className="performance-summary-right">
+            <p>
+              Draft activity shows the posts Bantico has generated, reviewed, and prepared for publishing.
+            </p>
+
+            <div className="performance-markers">
+              <div className="performance-marker">
+                <span className="performance-marker-label">Generated</span>
+                <span className="performance-marker-value">
+                  {totalLeads}
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
+
+              <div className="performance-marker">
+                <span className="performance-marker-label">Drafts</span>
+                <span className="performance-marker-value">
+                  {totalSent}
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
+
+              <div className="performance-marker">
+                <span className="performance-marker-label">Scheduled</span>
+                <span className="performance-marker-value">
+                  {totalReplies}
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
+
+              <div className="performance-marker">
+                <span className="performance-marker-label">Published</span>
+                <span className="performance-marker-value">
+                  {totalInterested}
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
+
+              <div className="performance-marker">
+                <span className="performance-marker-label">Communities</span>
+                <span className="performance-marker-value">
+                  {formatCampaignRevenue(
+                    totalRevenue,
+                    revenueCurrency,
+                  )}
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
+
+              <div className="performance-marker">
+                <span className="performance-marker-label">Publish rate</span>
+                <span className="performance-marker-value">
+                  {Math.round(interestedRate)}%
+                  <span className="performance-marker-dot" />
+                </span>
+              </div>
             </div>
           </div>
         </div>
-      ) : null}
+      </div>
     </>
   );
 }
 
-function RedditProfileAvatar({
-  username,
-  avatarIndex,
-  avatarUrl,
-}:{
-  username:string;
-  avatarIndex:number;
-  avatarUrl?:string | null;
-}) {
+
+function PauseIcon() {
   return (
-    <img
-      className="reddit-profile-avatar"
-      src={
-        avatarUrl ||
-        `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${avatarIndex % 8}.png`
-      }
-      alt={`u/${username}`}
-      title={`u/${username}`}
-      referrerPolicy="no-referrer"
-      loading="lazy"
-      decoding="async"
-    />
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M5 3.25V12.75M11 3.25V12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+    </svg>
+  );
+}
+
+function PlayIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M5.25 3.5L12.25 8L5.25 12.5V3.5Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"/>
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M3.5 4.5H12.5M6 4.5V2.75H10V4.5M5 6.5V12M8 6.5V12M11 6.5V12M4.25 4.5L4.75 13.25H11.25L11.75 4.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round"/>
+    </svg>
   );
 }
 
 
-function InterestedLeadsCard({
-  leads,
-  loading,
-  running,
-  error,
-  status,
-  canRun,
-  onRun,
-}: {
-  leads: DashboardLead[];
-  loading: boolean;
-  running: boolean;
-  error: string;
-  status: string;
-  canRun: boolean;
-  onRun: () => void;
-}) {
-  const priorityLeads = leads.slice(0, 3);
-
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Best performing post</div>
-
-        <Link href="/view-leads" className="mini-action">
-          View posts <ArrowRight/>
-        </Link>
-      </div>
-
-      <div className="section-summary">
-        The post generating the strongest engagement and qualified conversations.
-      </div>
-
-      <div className="reddit-profile-list">
-        {(loading || running) && priorityLeads.length === 0 ? (
-          <div className="section-summary">
-            {status || (running ? "Running lead discovery…" : "Loading leads…")}
-          </div>
-        ) : null}
-
-        {!loading && !running && error && priorityLeads.length === 0 ? (
-          <div className="section-summary">{error}</div>
-        ) : null}
-
-        {!loading && !running && !error && status && priorityLeads.length === 0 ? (
-          <div className="section-summary">{status}</div>
-        ) : null}
-
-        {!loading && !running && !error && !status && priorityLeads.length === 0 ? (
-          <div className="section-summary">
-            No qualified leads found yet.
-          </div>
-        ) : null}
-
-        {priorityLeads.map((lead, index) => (
-          <Link
-            href="/view-leads"
-            className="reddit-profile-row"
-            key={lead.id || lead.redditUsername}
-          >
-            <RedditProfileAvatar
-              username={lead.redditUsername}
-              avatarIndex={index + 1}
-              avatarUrl={lead.avatarUrl}
-            />
-
-            <div className="reddit-profile-main">
-              <div className="reddit-profile-name">
-                u/{lead.redditUsername}
-              </div>
-              <div className="reddit-profile-meta">
-                {leadMeta(lead)}
-              </div>
-            </div>
-
-            <div className="reddit-profile-side">
-              <span className="intent-pill">
-                {Math.round(lead.matchScore)}% match
-              </span>
-            </div>
-          </Link>
-        ))}
-      </div>
-    </Card>
-  );
-}
-
-function LatestRepliesCard({
-  replies,
-}: {
-  replies: DashboardReply[];
-}) {
-  return (
-    <Card>
-      <div className="card-header">
-        <div className="card-title">Recent responses</div>
-        <Link href="/inbox" className="mini-action">
-          Open inbox <ArrowRight/>
-        </Link>
-      </div>
-
-      <div className="section-summary">
-        Latest comments and responses from published Reddit posts.
-      </div>
-
-      <div className="reddit-profile-list">
-        {replies.length === 0 ? (
-          <div className="section-summary">
-            No prospect replies yet.
-          </div>
-        ) : (
-          replies.slice(0, 3).map((reply, index) => (
-            <Link
-              href="/inbox"
-              className="reddit-profile-row"
-              key={reply.id}
-            >
-              <RedditProfileAvatar
-                username={reply.username}
-                avatarIndex={index + 1}
-                avatarUrl={reply.avatarUrl}
-              />
-
-              <div className="reddit-profile-main">
-                <div className="reddit-profile-name">
-                  u/{reply.username}
-                </div>
-                <div className="reddit-profile-meta">
-                  “{reply.copy}”
-                </div>
-              </div>
-
-              <div className="reddit-profile-side">
-                <span className={`intent-pill ${reply.tone}`}>
-                  {reply.status}
-                </span>
-              </div>
-            </Link>
-          ))
-        )}
-      </div>
-    </Card>
-  );
-}
-
-
-type InteractiveMiniBarChartProps = {
-  values: number[];
-  labels: string[];
-  seriesLabel: string;
-  currency?: string;
+type DeleteCampaignModalProps = {
+  open: boolean;
+  campaignName?: string | null;
+  loading?: boolean;
+  onClose: () => void;
+  onDelete: () => void | Promise<void>;
 };
 
-function InteractiveMiniBarChart({
-  values,
-  labels,
-  seriesLabel,
-  currency = "USD",
-}: InteractiveMiniBarChartProps) {
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+const BRAND_RED = "#FF3B30";
 
-  const maxValue = Math.max(...values, 0);
-  const hasData = maxValue > 0;
+function SoftButton({
+  children,
+  onClick,
+  disabled = false,
+}: {
+  children: React.ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="select-none flex h-11 w-full items-center justify-center gap-2 rounded-full bg-black/[0.04] px-5 text-sm font-medium text-[#666666] transition-all hover:bg-black/[0.07] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      {children}
+    </button>
+  );
+}
 
-  if (!hasData) {
-    return (
-      <div className="dm-no-data">
-        No data for selected period
-      </div>
-    );
-  }
+function TapAgainDeleteButton({
+  onComplete,
+  disabled = false,
+  loading = false,
+}: {
+  onComplete: () => void;
+  disabled?: boolean;
+  loading?: boolean;
+}) {
+  const RESET_MS = 1800;
+  const REQUIRED_TAPS = 3;
 
-  const formatValue = (value: number) => {
-    if (seriesLabel === "Revenue") {
-      return new Intl.NumberFormat("en-US", {
-        style: "currency",
-        currency,
-        maximumFractionDigits: 2,
-      }).format(value);
+  const resetTimerRef = React.useRef<number | null>(null);
+  const [tapCount, setTapCount] = React.useState(1);
+
+  const progress = Math.min((tapCount / REQUIRED_TAPS) * 100, 100);
+  const rightClip = `${100 - progress}%`;
+
+  const clearTimers = React.useCallback(() => {
+    if (resetTimerRef.current) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
     }
 
-    return new Intl.NumberFormat("en-US", {
-      maximumFractionDigits: 1,
-    }).format(value);
-  };
+  }, []);
 
-  const resolvedIndex =
-    activeIndex !== null &&
-    activeIndex >= 0 &&
-    activeIndex < values.length
-      ? activeIndex
-      : null;
+  const scheduleReset = React.useCallback(() => {
+    if (resetTimerRef.current) {
+      window.clearTimeout(resetTimerRef.current);
+    }
 
-  const tooltipLeft =
-    resolvedIndex === null
-      ? 50
-      : Math.max(
-          16,
-          Math.min(
-            84,
-            ((resolvedIndex + 0.5) / Math.max(values.length, 1)) * 100,
-          ),
-        );
+    resetTimerRef.current = window.setTimeout(() => {
+      setTapCount(1);
+      resetTimerRef.current = null;
+    }, RESET_MS);
+  }, []);
+
+  React.useEffect(() => {
+    return () => clearTimers();
+  }, [clearTimers]);
+
+  React.useEffect(() => {
+    if (!loading) return;
+    clearTimers();
+  }, [clearTimers, loading]);
+
+  React.useEffect(() => {
+    if (!loading) {
+      setTapCount(1);
+    }
+  }, [loading]);
+
+  function handleClick() {
+    if (disabled || loading) return;
+
+    const nextCount = Math.min(tapCount + 1, REQUIRED_TAPS);
+    setTapCount(nextCount);
+
+    if (nextCount >= REQUIRED_TAPS) {
+      clearTimers();
+      onComplete();
+      return;
+    }
+
+    scheduleReset();
+  }
+
+  const label = loading
+    ? "Deleting..."
+    : tapCount >= REQUIRED_TAPS - 1
+      ? "Delete campaign"
+      : "Tap again";
 
   return (
-    <div
-      className="dm-interactive-chart"
-      onMouseLeave={() => setActiveIndex(null)}
+    <button
+      type="button"
+      disabled={disabled || loading}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        handleClick();
+      }}
+      className="relative flex h-11 w-full cursor-pointer select-none items-center justify-center overflow-hidden rounded-full bg-[#FFE9E7] px-5 text-sm font-medium text-[#D93025] transition-all active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
     >
-      <div className="dm-mini-bars" role="group" aria-label={`${seriesLabel} chart`}>
-        {values.map((value, index) => {
-          const height =
-            maxValue > 0
-              ? Math.max(
-                  value > 0 ? 8 : 2,
-                  Math.round((value / maxValue) * 100),
-                )
-              : 0;
+      <div
+        className="absolute bottom-0 left-0 top-0 rounded-full transition-[width] duration-200 ease-out"
+        style={{
+          width: `${progress}%`,
+          background: BRAND_RED,
+        }}
+      />
 
-          const label =
-            labels[index] ||
-            `Bucket ${index + 1}`;
+      <span
+        className="absolute inset-0 z-20 flex items-center justify-center text-white transition-[clip-path] duration-200 ease-out"
+        style={{
+          clipPath: `inset(0px ${rightClip} 0px 0px)`,
+          WebkitClipPath: `inset(0px ${rightClip} 0px 0px)`,
+        }}
+      >
+        {loading ? (
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        ) : null}
+        {label}
+      </span>
 
-          return (
-            <button
-              key={`${seriesLabel}-${index}`}
-              type="button"
-              className={`dm-mini-bar-hit ${
-                resolvedIndex === index ? "active" : ""
-              }`}
-              onMouseEnter={() => setActiveIndex(index)}
-              onFocus={() => setActiveIndex(index)}
-              onBlur={() => setActiveIndex(null)}
-              onClick={() =>
-                setActiveIndex((current) =>
-                  current === index ? null : index,
-                )
-              }
-              aria-label={`${label}, ${seriesLabel}: ${formatValue(value)}`}
-              aria-pressed={resolvedIndex === index}
-            >
-              <span
-                className="dm-mini-bar"
-                style={{
-                  height: `${height}%`,
-                  opacity: value > 0 ? 1 : 0.16,
-                }}
-                aria-hidden="true"
+      <span className="relative z-10 flex items-center justify-center">
+        {loading ? (
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        ) : null}
+        {label}
+      </span>
+    </button>
+  );
+}
+
+function DeleteCampaignModal({
+  open,
+  campaignName,
+  loading = false,
+  onClose,
+  onDelete,
+}: DeleteCampaignModalProps) {
+  const [mounted, setMounted] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) return;
+
+    const previousOverflow = document.body.style.overflow;
+    const previousPaddingRight = document.body.style.paddingRight;
+    const scrollbarWidth =
+      window.innerWidth - document.documentElement.clientWidth;
+
+    setMounted(true);
+    document.body.style.overflow = "hidden";
+
+    if (scrollbarWidth > 0) {
+      document.body.style.paddingRight = `${scrollbarWidth}px`;
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !loading) {
+        onClose();
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      setMounted(false);
+      document.body.style.overflow = previousOverflow;
+      document.body.style.paddingRight = previousPaddingRight;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [loading, onClose, open]);
+
+  if (!open || !mounted) return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[9999999]"
+      onMouseDown={() => {
+        if (!loading) {
+          onClose();
+        }
+      }}
+    >
+      <div className="absolute inset-0 bg-black/15 backdrop-blur-[2px]" />
+
+      <div className="absolute inset-0 overflow-y-auto">
+        <div className="flex min-h-[100dvh] w-full items-center justify-center px-4 py-8">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-campaign-title"
+            className="grid w-full max-w-[360px] gap-4 rounded-3xl bg-white shadow-[0_16px_45px_rgba(0,0,0,0.12),0_1px_3px_rgba(0,0,0,0.06)] outline-none"
+            onMouseDown={(event) => {
+              event.stopPropagation();
+            }}
+          >
+            <div className="flex flex-col items-center gap-2.5 px-6 pb-0 pt-6 text-center">
+              <span className="flex h-6 items-center justify-center rounded-full bg-black/[0.04] px-2 text-sm font-medium text-[#999999]">
+                Delete campaign
+              </span>
+
+              <h2
+                id="delete-campaign-title"
+                className="text-center text-xl font-medium leading-tight text-[#181925]"
+              >
+                You are about to delete this campaign
+              </h2>
+
+              <p className="max-w-xs text-center text-[15px] leading-snug text-[#666666]">
+                <strong className="font-medium text-[#181925]">
+                  This action cannot be undone.
+                </strong>{" "}
+                The campaign will be permanently removed.
+              </p>
+
+              {campaignName ? (
+                <div className="mt-1 max-w-[280px] truncate rounded-full bg-black/[0.04] px-3 py-1 text-sm font-medium text-[#666666]">
+                  {campaignName}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 px-6 pb-6 sm:grid-cols-2">
+              <SoftButton onClick={onClose} disabled={loading}>
+                Cancel
+              </SoftButton>
+
+              <TapAgainDeleteButton
+                onComplete={() => void onDelete()}
+                disabled={loading}
+                loading={loading}
               />
-            </button>
-          );
-        })}
-      </div>
-
-      {resolvedIndex !== null ? (
-        <div
-          className="dm-chart-tooltip"
-          style={{ left: `${tooltipLeft}%` }}
-          role="status"
-        >
-          <div className="dm-chart-tooltip-time">
-            {labels[resolvedIndex] || `Bucket ${resolvedIndex + 1}`}
-          </div>
-
-          <div className="dm-chart-tooltip-row">
-            <span className="dm-chart-tooltip-swatch" aria-hidden="true" />
-            <span className="dm-chart-tooltip-label">
-              {seriesLabel}
-            </span>
-            <strong>
-              {formatValue(values[resolvedIndex] || 0)}
-            </strong>
+            </div>
           </div>
         </div>
-      ) : null}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+type DeletePostModalProps = {
+  open: boolean;
+  title?: string | null;
+  scheduled?: boolean;
+  loading?: boolean;
+  onClose: () => void;
+  onDelete: () => void | Promise<void>;
+};
+
+function DeletePostModal({
+  open,
+  title,
+  scheduled = false,
+  loading = false,
+  onClose,
+  onDelete,
+}: DeletePostModalProps) {
+  const [mounted, setMounted] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) return;
+
+    const previousOverflow = document.body.style.overflow;
+    const previousPaddingRight = document.body.style.paddingRight;
+    const scrollbarWidth =
+      window.innerWidth - document.documentElement.clientWidth;
+
+    setMounted(true);
+    document.body.style.overflow = "hidden";
+
+    if (scrollbarWidth > 0) {
+      document.body.style.paddingRight = `${scrollbarWidth}px`;
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !loading) {
+        onClose();
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      setMounted(false);
+      document.body.style.overflow = previousOverflow;
+      document.body.style.paddingRight = previousPaddingRight;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [loading, onClose, open]);
+
+  if (!open || !mounted) return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[9999999]"
+      onMouseDown={() => {
+        if (!loading) onClose();
+      }}
+    >
+      <div className="absolute inset-0 bg-black/15 backdrop-blur-[2px]" />
+
+      <div className="absolute inset-0 overflow-y-auto">
+        <div className="flex min-h-[100dvh] w-full items-center justify-center px-4 py-8">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-post-title"
+            className="grid w-full max-w-[380px] gap-4 rounded-3xl bg-white shadow-[0_16px_45px_rgba(0,0,0,0.12),0_1px_3px_rgba(0,0,0,0.06)] outline-none"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="flex flex-col items-center gap-2.5 px-6 pb-0 pt-6 text-center">
+              <span className="flex h-6 items-center justify-center rounded-full bg-black/[0.04] px-2 text-sm font-medium text-[#999999]">
+                {scheduled ? "Cancel scheduled post" : "Delete post"}
+              </span>
+
+              <h2
+                id="delete-post-title"
+                className="text-center text-xl font-medium leading-tight text-[#181925]"
+              >
+                {scheduled
+                  ? "Cancel this scheduled Reddit post?"
+                  : "Delete this post?"}
+              </h2>
+
+              <p className="max-w-xs text-center text-[15px] leading-snug text-[#666666]">
+                {scheduled ? (
+                  <>
+                    Bantico will cancel the scheduled post first, then remove it from this workspace. It will not publish at the scheduled time.
+                  </>
+                ) : (
+                  <>
+                    <strong className="font-medium text-[#181925]">
+                      This action cannot be undone.
+                    </strong>{" "}
+                    The post will be permanently removed.
+                  </>
+                )}
+              </p>
+
+              {title ? (
+                <div className="mt-1 max-w-[300px] truncate rounded-full bg-black/[0.04] px-3 py-1 text-sm font-medium text-[#666666]">
+                  {title}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 px-6 pb-6 sm:grid-cols-2">
+              <SoftButton onClick={onClose} disabled={loading}>
+                Keep post
+              </SoftButton>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void onDelete()}
+                className="flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#FFE9E7] px-5 text-sm font-medium text-[#D93025] transition hover:bg-[#ffdedb] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {loading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <TrashIcon />
+                )}
+                {loading
+                  ? scheduled
+                    ? "Cancelling..."
+                    : "Deleting..."
+                  : scheduled
+                    ? "Cancel & delete"
+                    : "Delete post"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function postPeriodLabel(period: CampaignPeriod) {
+  return period === "24 hours" ? "Last 24 hours" : `Last ${period}`;
+}
+
+function getPostEngagement(post: PostOutreachListItem) {
+  return post.upvotes + post.comments + post.replies;
+}
+
+function formatDashboardDate(value: number) {
+  if (!value) return "—";
+  try {
+    return new Intl.DateTimeFormat("en", {
+      month: "short",
+      day: "numeric",
+    }).format(new Date(value));
+  } catch {
+    return "—";
+  }
+}
+
+function formatPostMetricTime(
+  timestamp: number,
+  period: CampaignPeriod,
+) {
+  if (!timestamp) return "";
+
+  try {
+    return new Intl.DateTimeFormat(
+      "en-US",
+      period === "24 hours"
+        ? {
+            hour: "numeric",
+            minute: "2-digit",
+          }
+        : {
+            month: "short",
+            day: "numeric",
+          },
+    ).format(new Date(timestamp));
+  } catch {
+    return "";
+  }
+}
+
+function buildPostMetricBuckets(
+  posts: PostOutreachListItem[],
+  period: CampaignPeriod,
+  kind:
+    | "generated"
+    | "scheduled"
+    | "published"
+    | "engagement"
+    | "upvotes"
+    | "comments",
+) {
+  const range = getCampaignPeriodRange(period);
+  const bucketCount = period === "24 hours" ? 12 : period === "7 days" ? 7 : period === "30 days" ? 10 : 12;
+  const span = Math.max(1, range.end - range.start);
+  const values = Array.from({ length: bucketCount }, () => 0);
+
+  for (const post of posts) {
+    let timestamp = post.createdAtMs;
+    let value = 1;
+
+    if (kind === "scheduled") {
+      if (post.listStatus !== "scheduled") continue;
+      timestamp = post.scheduledForMs || post.updatedAtMs;
+    } else if (kind === "published") {
+      if (post.listStatus !== "published") continue;
+      timestamp = post.publishedAtMs || post.updatedAtMs;
+    } else if (kind === "engagement") {
+      if (post.listStatus !== "published") continue;
+      timestamp = post.publishedAtMs || post.updatedAtMs;
+      value = getPostEngagement(post);
+    } else if (kind === "upvotes") {
+      if (post.listStatus !== "published") continue;
+      timestamp = post.publishedAtMs || post.updatedAtMs;
+      value = post.upvotes;
+    } else if (kind === "comments") {
+      if (post.listStatus !== "published") continue;
+      timestamp = post.publishedAtMs || post.updatedAtMs;
+      value = post.comments;
+    }
+
+    if (!timestamp || timestamp < range.start || timestamp > range.end) continue;
+    const ratio = Math.min(0.999999, Math.max(0, (timestamp - range.start) / span));
+    const index = Math.floor(ratio * bucketCount);
+    values[index] += value;
+  }
+
+  return values;
+}
+
+function PostMetricCard({
+  label,
+  value,
+  values,
+  range,
+  period,
+}: {
+  label: string;
+  value: number;
+  values: number[];
+  range: { start: number; end: number };
+  period: CampaignPeriod;
+}) {
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const maxValue = Math.max(...values, 0);
+  const hasData = maxValue > 0;
+  const bucketCount = Math.max(values.length, 1);
+  const duration = Math.max(1, range.end - range.start);
+  const bucketDuration = duration / bucketCount;
+
+  const fallbackIndex = values.findIndex((item) => item > 0);
+  const activeIndex =
+    hoveredIndex !== null
+      ? hoveredIndex
+      : fallbackIndex >= 0
+        ? fallbackIndex
+        : null;
+
+  const activeValue =
+    activeIndex !== null
+      ? values[activeIndex] ?? 0
+      : 0;
+
+  const activeBucketStart =
+    activeIndex !== null
+      ? range.start + activeIndex * bucketDuration
+      : 0;
+
+  return (
+    <div className="post-metric-card">
+      <div className="post-metric-card-header">
+        <div>
+          <div className="post-metric-label">
+            {label}
+          </div>
+
+          <div className="post-metric-value">
+            {value}
+          </div>
+        </div>
+
+        <div className="post-metric-meta">
+          {postPeriodLabel(period)}
+        </div>
+      </div>
+
+      <div className="post-metric-chart">
+        <div
+          className="post-metric-chart-grid"
+          aria-hidden="true"
+        >
+          <span />
+          <span />
+          <span />
+        </div>
+
+        {activeIndex !== null && hasData ? (
+          <div
+            className="post-metric-tooltip"
+            style={{
+              left: `${Math.min(
+                88,
+                Math.max(
+                  12,
+                  ((activeIndex + 0.5) /
+                    bucketCount) *
+                    100,
+                ),
+              )}%`,
+            }}
+          >
+            <div className="post-metric-tooltip-time">
+              {formatPostMetricTime(
+                activeBucketStart,
+                period,
+              )}
+            </div>
+
+            <div className="post-metric-tooltip-row">
+              <span className="post-metric-tooltip-key">
+                <span
+                  className="post-metric-tooltip-dot"
+                  aria-hidden="true"
+                />
+                {label}
+              </span>
+
+              <span>{activeValue}</span>
+            </div>
+          </div>
+        ) : null}
+
+        {hasData ? (
+          <div className="post-metric-bars">
+            {values.map((barValue, index) => {
+              const height = Math.max(
+                8,
+                Math.round(
+                  (barValue / maxValue) * 100,
+                ),
+              );
+
+              return (
+                <button
+                  key={`${label}-${index}`}
+                  type="button"
+                  className="post-metric-bar-hitbox"
+                  onMouseEnter={() =>
+                    setHoveredIndex(index)
+                  }
+                  onMouseLeave={() =>
+                    setHoveredIndex(null)
+                  }
+                  onFocus={() =>
+                    setHoveredIndex(index)
+                  }
+                  onBlur={() =>
+                    setHoveredIndex(null)
+                  }
+                  aria-label={`${label}: ${barValue}`}
+                >
+                  <span
+                    className={`post-metric-bar ${
+                      barValue <= 0
+                        ? "empty"
+                        : ""
+                    } ${
+                      activeIndex === index
+                        ? "active"
+                        : ""
+                    }`}
+                    style={{
+                      height: `${
+                        barValue > 0 ? height : 4
+                      }%`,
+                    }}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="post-metric-empty">
+            No activity yet
+          </div>
+        )}
+
+        <div className="post-metric-axis">
+          <span>
+            {formatPostMetricTime(
+              range.start,
+              period,
+            )}
+          </span>
+
+          <span>
+            {formatPostMetricTime(
+              range.end,
+              period,
+            )}
+          </span>
+        </div>
+      </div>
     </div>
   );
 }
 
-export default function BanticoVisitorsFull() {
-  const {
-    user,
-    loading: workspaceContextLoading,
-    organisationId,
-    workspaceId,
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  const [period, setPeriod] = useState("Today");
-  const [acquisitionRunning, setAcquisitionRunning] = useState(false);
+function PostOutreachDashboard({
+  posts,
+  period,
+  setPeriod,
+  onCreateDraft,
+  onOpenPost,
+  acquisitionRunning,
+  acquisitionLoading,
+  workspaceReady,
+  onRunAcquisition,
+  onStopAcquisition,
+}: {
+  posts: PostOutreachListItem[];
+  period: CampaignPeriod;
+  setPeriod: React.Dispatch<React.SetStateAction<CampaignPeriod>>;
+  onCreateDraft: () => void;
+  onOpenPost: (post: PostOutreachListItem) => void;
+  acquisitionRunning: boolean;
+  acquisitionLoading: boolean;
+  workspaceReady: boolean;
+  onRunAcquisition: () => void;
+  onStopAcquisition: () => void;
+}) {
   const [periodOpen, setPeriodOpen] = useState(false);
-  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
-  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
-
-  const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
-  const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
-  const [dashboardLeadsError, setDashboardLeadsError] = useState("");
-  const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
-  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
-    useState(false);
-
-  const [postOutreachCommunities, setPostOutreachCommunities] =
-    useState<PostOutreachCommunity[]>([]);
-  const [postOutreachCommunitiesLoading, setPostOutreachCommunitiesLoading] =
-    useState(false);
-  const [postOutreachCommunitiesError, setPostOutreachCommunitiesError] =
-    useState("");
-
-  const [dashboardCampaigns, setDashboardCampaigns] =
-    useState<DashboardCampaign[]>([]);
-  const [dashboardCampaignsLoading, setDashboardCampaignsLoading] =
-    useState(false);
-  const [dashboardCampaignsError, setDashboardCampaignsError] =
-    useState("");
-
-  const [
-    dashboardCampaignAudienceByCampaign,
-    setDashboardCampaignAudienceByCampaign,
-  ] = useState<
-    Record<string, CampaignAudienceProfile[]>
-  >({});
-
-  const [
-    dashboardCampaignOutreachByCampaign,
-    setDashboardCampaignOutreachByCampaign,
-  ] = useState<
-    Record<string, DashboardCampaignOutreach[]>
-  >({});
-
-  const [
-    dashboardPayments,
-    setDashboardPayments,
-  ] = useState<
-    DashboardPayment[]
-  >([]);
-
-  const [
-    dashboardChatActivity,
-    setDashboardChatActivity,
-  ] = useState<
-    Record<string, DashboardChatActivity>
-  >({});
-
-  const [role, setRole] = useState("");
+  const periodRef = useRef<HTMLDivElement | null>(null);
+  const range = useMemo(() => getCampaignPeriodRange(period), [period]);
 
   useEffect(() => {
-    let cancelled = false;
+    if (!periodOpen) return;
+    const close = (event: MouseEvent) => {
+      if (!periodRef.current?.contains(event.target as Node)) setPeriodOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [periodOpen]);
 
-    if (
-      workspaceContextLoading ||
-      !user ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setRole("");
+  const postsInPeriod = useMemo(
+    () =>
+      posts.filter((post) => {
+        const timestamp = getPostOutreachActivityMs(post);
+        return timestamp >= range.start && timestamp <= range.end;
+      }),
+    [posts, range],
+  );
 
-      return () => {
-        cancelled = true;
-      };
-    }
+  const generated = posts.filter(
+    (post) => post.createdAtMs >= range.start && post.createdAtMs <= range.end,
+  ).length;
+  const scheduled = posts.filter(
+    (post) =>
+      post.listStatus === "scheduled" &&
+      (post.scheduledForMs || post.updatedAtMs) >= range.start &&
+      (post.scheduledForMs || post.updatedAtMs) <= range.end,
+  ).length;
+  const published = posts.filter(
+    (post) =>
+      post.listStatus === "published" &&
+      (post.publishedAtMs || post.updatedAtMs) >= range.start &&
+      (post.publishedAtMs || post.updatedAtMs) <= range.end,
+  ).length;
+  const publishedPostsInPeriod =
+    postsInPeriod.filter(
+      (post) =>
+        post.listStatus ===
+          "published",
+    );
 
-    /*
-     * The selected Organisation/WorkSpace comes ONLY from WorkspaceContext.
-     * In internal-admin customer mode, the admin can operate the selected
-     * customer base without being written into that customer's owner/member data.
-     */
-    if (
-      isInternalAdmin &&
-      isAdminCustomerMode
-    ) {
-      setRole("admin");
+  const upvotes =
+    publishedPostsInPeriod.reduce(
+      (total, post) =>
+        total + post.upvotes,
+      0,
+    );
 
-      return () => {
-        cancelled = true;
-      };
-    }
+  const comments =
+    publishedPostsInPeriod.reduce(
+      (total, post) =>
+        total + post.comments,
+      0,
+    );
 
-    const resolveSelectedWorkspaceRole = async () => {
-      try {
-        const workspaceRef = doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
+  const publishRate =
+    generated > 0
+      ? Math.round(
+          (published /
+            generated) *
+            100,
+        )
+      : 0;
+
+  const bestPerforming = [...posts]
+    .filter((post) => post.listStatus === "published" && getPostEngagement(post) > 0)
+    .sort((a, b) => getPostEngagement(b) - getPostEngagement(a))
+    .slice(0, 5);
+
+  return (
+    <div className="post-dashboard">
+      <div className="post-dashboard-header">
+        <div>
+          <h1>Post Outreach</h1>
+          <p>Schedule Reddit posts and see what is performing.</p>
+        </div>
+        <button type="button" className="post-create-button" onClick={onCreateDraft}>
+          <span aria-hidden="true">+</span>
+          Create draft
+        </button>
+      </div>
+
+      <section className="post-dashboard-section">
+        <div className="post-summary-row">
+          <div className="post-summary-copy">
+            <span>
+              <strong>
+                {postsInPeriod.length}
+              </strong>{" "}
+              Total posts
+            </span>
+
+            <span>
+              <strong>
+                {publishRate}%
+              </strong>{" "}
+              Publish rate
+            </span>
+          </div>
+
+          <div className="post-summary-actions">
+            <div className="post-live-status">
+              <span
+                className={`post-live-dot ${
+                  acquisitionRunning
+                    ? "live"
+                    : ""
+                }`}
+                aria-hidden="true"
+              />
+              {acquisitionLoading
+                ? "Finding communities"
+                : acquisitionRunning
+                  ? "Running"
+                  : "Stopped"}
+            </div>
+
+            <div
+              className="acquisition-switch"
+              role="group"
+              aria-label="Post outreach control"
+            >
+              <span
+                className={`acquisition-switch-pill ${
+                  acquisitionRunning
+                    ? "run"
+                    : "stop"
+                }`}
+                aria-hidden="true"
+              />
+
+              <button
+                type="button"
+                className={`acquisition-switch-button ${
+                  acquisitionRunning
+                    ? "active"
+                    : ""
+                }`}
+                onClick={onRunAcquisition}
+                aria-pressed={acquisitionRunning}
+                aria-label="Run post outreach"
+                title={
+                  acquisitionLoading
+                    ? "Finding communities"
+                    : "Run post outreach"
+                }
+                disabled={
+                  acquisitionLoading ||
+                  !workspaceReady
+                }
+              >
+                <Play
+                  className="h-[14px] w-[14px]"
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                type="button"
+                className={`acquisition-switch-button ${
+                  !acquisitionRunning
+                    ? "active"
+                    : ""
+                }`}
+                onClick={onStopAcquisition}
+                aria-pressed={!acquisitionRunning}
+                aria-label="Stop post outreach"
+                title="Stop post outreach"
+              >
+                <Square
+                  className="h-[13px] w-[13px]"
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+
+            <div
+              className="post-period-select"
+              ref={periodRef}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setPeriodOpen(
+                    (current) =>
+                      !current,
+                  )
+                }
+              >
+                {postPeriodLabel(period)}
+                <Chevron />
+              </button>
+
+              {periodOpen ? (
+                <div className="post-period-menu">
+                  {CAMPAIGN_PERIODS.map(
+                    (option) => (
+                      <button
+                        type="button"
+                        key={option}
+                        className={
+                          period ===
+                          option
+                            ? "selected"
+                            : ""
+                        }
+                        onClick={() => {
+                          setPeriod(
+                            option,
+                          );
+                          setPeriodOpen(
+                            false,
+                          );
+                        }}
+                      >
+                        <span>
+                          {postPeriodLabel(
+                            option,
+                          )}
+                        </span>
+
+                        {period ===
+                        option ? (
+                          <span className="post-period-dot" />
+                        ) : null}
+                      </button>
+                    ),
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <div className="post-metric-scroll">
+          <div className="post-metric-grid">
+            <PostMetricCard
+              label="GENERATED POSTS"
+              value={generated}
+              values={buildPostMetricBuckets(
+                posts,
+                period,
+                "generated",
+              )}
+              range={range}
+              period={period}
+            />
+
+            <PostMetricCard
+              label="SCHEDULED"
+              value={scheduled}
+              values={buildPostMetricBuckets(
+                posts,
+                period,
+                "scheduled",
+              )}
+              range={range}
+              period={period}
+            />
+
+            <PostMetricCard
+              label="PUBLISHED"
+              value={published}
+              values={buildPostMetricBuckets(
+                posts,
+                period,
+                "published",
+              )}
+              range={range}
+              period={period}
+            />
+
+            <PostMetricCard
+              label="UPVOTES"
+              value={upvotes}
+              values={buildPostMetricBuckets(
+                posts,
+                period,
+                "upvotes",
+              )}
+              range={range}
+              period={period}
+            />
+
+            <PostMetricCard
+              label="COMMENTS"
+              value={comments}
+              values={buildPostMetricBuckets(
+                posts,
+                period,
+                "comments",
+              )}
+              range={range}
+              period={period}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="post-dashboard-section">
+        <div className="post-section-heading-row">
+          <h2>Best performing</h2>
+        </div>
+        <div className="post-best-card">
+          {bestPerforming.length === 0 ? (
+            <div className="post-best-empty">
+              <div className="post-best-empty-icon">↗</div>
+              <strong>No performance data yet</strong>
+              <span>Published posts will appear here once engagement data is available.</span>
+            </div>
+          ) : (
+            <div className="post-best-list">
+              <div className="post-best-head">
+                <span>Post</span><span>Community</span><span>Upvotes</span><span>Comments</span><span>Engagement</span>
+              </div>
+              {bestPerforming.map((post, index) => (
+                <button type="button" key={post.id} className="post-best-row" onClick={() => onOpenPost(post)}>
+                  <span className="post-best-title"><b>{index + 1}</b>{post.title || "Untitled Reddit post"}</span>
+                  <span>{post.subreddit ? `r/${post.subreddit}` : "Reddit"}</span>
+                  <span>{post.upvotes}</span>
+                  <span>{post.comments}</span>
+                  <span>{getPostEngagement(post)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function PostOutreachRow({
+  post,
+  onOpen,
+  workspaceContext,
+}: {
+  post: PostOutreachListItem;
+  onOpen: (post: PostOutreachListItem) => void;
+  workspaceContext: BanticoWorkspaceContext | null;
+}) {
+  const title = post.title || "Untitled Reddit post";
+  const statusLabel = postOutreachStatusLabel(post.listStatus);
+  const timeLabel = getPostOutreachTimeLabel(post);
+  const canDelete =
+    post.listStatus === "draft" ||
+    post.listStatus === "scheduled" ||
+    post.listStatus === "failed";
+  const isScheduled = post.listStatus === "scheduled";
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+
+    const closeMenu = (event: MouseEvent) => {
+      const target = event.target as Node;
+
+      if (
+        menuButtonRef.current?.contains(target) ||
+        menuRef.current?.contains(target)
+      ) {
+        return;
+      }
+
+      setMenuOpen(false);
+    };
+
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeOnEscape);
+
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [menuOpen]);
+
+  const toggleMenu = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (!canDelete) return;
+
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menuHeight = 92;
+    const openAbove = rect.bottom + menuHeight + 12 > window.innerHeight;
+
+    setMenuPosition({
+      top: openAbove
+        ? Math.max(8, rect.top - menuHeight - 8)
+        : rect.bottom + 8,
+      left: Math.max(
+        8,
+        Math.min(rect.right - 224, window.innerWidth - 232),
+      ),
+    });
+
+    setMenuOpen((current) => !current);
+  };
+
+  const openDeleteModal = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setDeleteError("");
+    setMenuOpen(false);
+    setDeleteModalOpen(true);
+  };
+
+  const deletePost = async () => {
+    if (deleting || !workspaceContext) return;
+
+    setDeleting(true);
+    setDeleteError("");
+
+    try {
+      const result = await callCancelPostOutreachPost(
+        workspaceContext,
+        post.id,
+      );
+
+      if (result.success !== true) {
+        throw new Error(
+          readString(result.error) ||
+            "Could not cancel this scheduled post. It was not deleted.",
         );
+      }
 
-        const workspaceSnap =
-          await getDoc(workspaceRef);
+      setDeleteModalOpen(false);
+    } catch (error) {
+      console.error(
+        "Could not cancel or delete Post Outreach post:",
+        error,
+      );
 
-        if (!workspaceSnap.exists()) {
-          throw new Error(
-            "WorkSpace does not exist.",
-          );
-        }
+      setDeleteError(
+        postActionErrorMessage(error),
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
 
-        const workspaceData =
-          workspaceSnap.data() as Record<
-            string,
-            unknown
-          >;
+  const openPost = () => onOpen(post);
 
-        let resolvedRole = "";
+  return (
+    <>
+      <div
+        className="post-table-row"
+        role="button"
+        tabIndex={0}
+        aria-label={`Open ${title}`}
+        onClick={openPost}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          if ((event.target as HTMLElement).closest("button")) return;
+          event.preventDefault();
+          openPost();
+        }}
+      >
+        <span className="post-table-primary">
+          <span className="post-platform-icon" aria-hidden="true"><FileText /></span>
+          <span className="post-table-title">{title}</span>
+        </span>
+        <span className="post-table-community">{post.subreddit ? `r/${post.subreddit}` : "Reddit"}</span>
+        <span>
+          <span className={`status-pill ${post.listStatus}`}>
+            <span className={`status-dot ${post.listStatus}`} />
+            <span>{statusLabel}</span>
+          </span>
+        </span>
+        <span className="post-table-number">{post.upvotes || "—"}</span>
+        <span className="post-table-number">{post.comments || "—"}</span>
+        <span className="post-table-time" title={timeLabel}>{timeLabel}</span>
+        <span className="post-table-actions">
+          {canDelete ? (
+            <button
+              ref={menuButtonRef}
+              type="button"
+              className="post-table-menu-button"
+              aria-label={`Actions for ${title}`}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={toggleMenu}
+            >
+              <EllipsisVertical size={16} strokeWidth={1.5} />
+            </button>
+          ) : null}
+        </span>
+      </div>
 
-        if (
-          String(
-            workspaceData.ownerUid || "",
-          ) === user.uid
-        ) {
-          resolvedRole = "owner";
-        } else {
-          const personRef = doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId,
-            "People",
-            user.uid,
-          );
+      {menuOpen && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={menuRef}
+              role="menu"
+              className="campaign-action-menu"
+              style={{
+                top: menuPosition.top,
+                left: menuPosition.left,
+                width: 224,
+              }}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              <div className="campaign-action-menu-group">
+                <div className="campaign-action-menu-label">
+                  Post actions
+                </div>
 
-          const personSnap =
-            await getDoc(personRef);
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="campaign-action-menu-item danger"
+                  disabled={deleting || !workspaceContext}
+                  onClick={openDeleteModal}
+                >
+                  <TrashIcon />
+                  <span>
+                    {isScheduled
+                      ? "Cancel scheduled post"
+                      : post.listStatus === "draft"
+                        ? "Delete draft"
+                        : "Delete post"}
+                  </span>
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
 
-          if (personSnap.exists()) {
-            const personData =
-              personSnap.data() as Record<
-                string,
-                unknown
-              >;
-
-            const active =
-              personData.active !== false &&
-              String(
-                personData.status || "",
-              ) !== "disabled";
-
-            if (active) {
-              resolvedRole =
-                String(
-                  personData.role ||
-                    "member",
-                );
-            }
+      <DeletePostModal
+        open={deleteModalOpen}
+        title={title}
+        scheduled={isScheduled}
+        loading={deleting}
+        onClose={() => {
+          if (!deleting) {
+            setDeleteModalOpen(false);
+            setDeleteError("");
           }
-        }
+        }}
+        onDelete={deletePost}
+      />
 
-        if (!cancelled) {
-          setRole(resolvedRole);
-        }
-      } catch (error) {
-        console.error(
-          "Failed to resolve selected Bantico workspace role:",
-          {
-            error,
-            organisationId,
-            workspaceId,
-            userUid: user.uid,
-          },
-        );
+      {deleteError && deleteModalOpen && typeof document !== "undefined"
+        ? createPortal(
+            <div className="fixed bottom-5 left-1/2 z-[10000000] -translate-x-1/2 rounded-lg border border-red-200 bg-white px-4 py-2 text-sm text-red-600 shadow-lg">
+              {deleteError}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
 
-        if (!cancelled) {
-          setRole("");
-        }
+function CampaignRow({
+  campaign,
+  profiles,
+  workspaceContext,
+  openMenuAbove = false,
+}: {
+  campaign: Campaign;
+  profiles: RedditProfile[];
+  workspaceContext: BanticoWorkspaceContext;
+  openMenuAbove?: boolean;
+}) {
+  const router = useRouter();
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
+  const [saving, setSaving] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+
+    const closeMenu = (event: MouseEvent) => {
+      const target = event.target as Node;
+
+      if (
+        menuButtonRef.current?.contains(target) ||
+        menuRef.current?.contains(target)
+      ) {
+        return;
+      }
+
+      setMenuOpen(false);
+    };
+
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
       }
     };
 
-    void resolveSelectedWorkspaceRole();
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeOnEscape);
 
     return () => {
-      cancelled = true;
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeOnEscape);
     };
-  }, [
-    user?.uid,
-    workspaceContextLoading,
-    organisationId,
-    workspaceId,
-    isInternalAdmin,
-    isAdminCustomerMode,
-  ]);
+  }, [menuOpen]);
 
-  const canEdit =
-    role === "owner" ||
-    role === "admin" ||
-    role === "member";
+  const toggleMenu = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
 
-  const workspaceReady = Boolean(
-    !workspaceContextLoading &&
-      user &&
-      organisationId &&
-      workspaceId &&
-      canEdit
-  );
+    const rect = event.currentTarget.getBoundingClientRect();
 
-  const leadDiscoveryReady = Boolean(
-    !workspaceContextLoading &&
-      user &&
-      organisationId &&
-      workspaceId
-  );
+    const menuHeight = 118;
 
-  /*
-   * Clear previous customer data immediately when WorkspaceContext changes.
-   * This prevents Kevin/Omar/etc. from ever seeing stale data from another base.
-   */
-  useEffect(() => {
-    setDashboardLeads([]);
-    setDashboardLeadsError("");
-    setDashboardLeadsStatus("");
-    setDashboardCampaigns([]);
-    setDashboardCampaignsError("");
-    setDashboardCampaignAudienceByCampaign({});
-    setDashboardCampaignOutreachByCampaign({});
-    setDashboardPayments([]);
-    setDashboardChatActivity({});
-    setPostOutreachCommunities([]);
-    setPostOutreachCommunitiesError("");
-  }, [
-    organisationId,
-    workspaceId,
-  ]);
+    setMenuPosition({
+      top: openMenuAbove
+        ? Math.max(8, rect.top - menuHeight - 8)
+        : rect.bottom + 8,
+      left: Math.max(
+        8,
+        Math.min(rect.right - 256, window.innerWidth - 264),
+      ),
+    });
 
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardLeads([]);
-      setDashboardLeadsLoading(false);
+    setMenuOpen((current) => !current);
+  };
+
+  const campaignRef = () =>
+    doc(
+      db,
+      "Organisation",
+      workspaceContext.organisationId,
+      "WorkSpace",
+      workspaceContext.workspaceId,
+      "Campaigns",
+      campaign.id,
+    );
+
+  const toggleCampaignStatus = async (
+    event: React.MouseEvent<HTMLButtonElement>,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (saving) return;
+
+    if (campaign.status === "completed") {
+      setMenuOpen(false);
       return;
     }
 
-    setDashboardLeadsLoading(true);
-    setDashboardLeadsError("");
+    setSaving(true);
 
-    const leadsQuery =
-      query(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-          "Leads",
-        ),
-        orderBy(
-          "lastFoundAt",
-          "desc",
-        ),
-        limit(50),
-      );
+    try {
+      const nextActive = campaign.status !== "active";
 
-    return onSnapshot(
-      leadsQuery,
-      (snapshot) => {
-        const leads =
-          snapshot.docs
-            .map((leadDoc) =>
-              toDashboardLead(
-                leadDoc.id,
-                leadDoc.data() as Record<
-                  string,
-                  unknown
-                >,
-              ),
-            )
-            .filter(
-              (lead) =>
-                Boolean(
-                  lead.redditUsername,
-                ) &&
-                lead.matchScore >= 80,
-            );
+      await updateDoc(campaignRef(), {
+        status: nextActive ? "active" : "paused",
+        active: nextActive,
+        automationEnabled: nextActive,
+        outreachEnabled: nextActive,
+        updatedAt: serverTimestamp(),
+      });
 
-        setDashboardLeads(
-          leads,
-        );
-        setDashboardLeadsLoading(
-          false,
-        );
-        setDashboardLeadsError(
-          "",
-        );
-      },
-      (error) => {
-        console.error(
-          "Could not listen to Bantico Leads:",
-          error,
-        );
+      setMenuOpen(false);
 
-        setDashboardLeads([]);
-        setDashboardLeadsLoading(
-          false,
-        );
-        setDashboardLeadsError(
-          error instanceof Error
-            ? error.message
-            : "Could not load Bantico leads.",
-        );
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
+      if (nextActive) {
+        const currentUser = auth.currentUser;
 
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardCampaigns([]);
-      setDashboardCampaignsLoading(
-        false,
-      );
-      return;
-    }
+        if (!currentUser) {
+          throw new Error(
+            "Campaign was resumed, but Bantico could not start outreach because you are signed out.",
+          );
+        }
 
-    setDashboardCampaignsLoading(
-      true,
-    );
-    setDashboardCampaignsError(
-      "",
-    );
-
-    const campaignsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Campaigns",
-      );
-
-    return onSnapshot(
-      campaignsRef,
-      (snapshot) => {
-        const campaigns =
-          snapshot.docs
-            .map((campaignDoc) =>
-              toDashboardCampaign(
-                campaignDoc.id,
-                campaignDoc.data() as Record<
-                  string,
-                  unknown
-                >,
-              ),
-            )
-            .sort(
-              (first, second) =>
-                second.updatedAtMs -
-                first.updatedAtMs,
-            );
-
-        setDashboardCampaigns(
-          campaigns,
-        );
-        setDashboardCampaignsLoading(
-          false,
-        );
-        setDashboardCampaignsError(
-          "",
-        );
-      },
-      (error) => {
-        console.error(
-          "Could not listen to Bantico Campaigns:",
-          error,
-        );
-
-        setDashboardCampaigns([]);
-        setDashboardCampaignsLoading(
-          false,
-        );
-        setDashboardCampaignsError(
-          error instanceof Error
-            ? error.message
-            : "Could not load campaigns.",
-        );
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardCampaigns.length === 0
-    ) {
-      setDashboardCampaignAudienceByCampaign(
-        {},
-      );
-      return;
-    }
-
-    const unsubscribers =
-      dashboardCampaigns.map(
-        (campaign) =>
-          onSnapshot(
-            collection(
-              db,
-              "Organisation",
-              organisationId,
-              "WorkSpace",
-              workspaceId,
-              "Campaigns",
-              campaign.id,
-              "Leads",
-            ),
-            (snapshot) => {
-              const audience =
-                snapshot.docs
-                  .map((leadDoc) => {
-                    const data =
-                      leadDoc.data() as
-                        Record<
-                          string,
-                          unknown
-                        >;
-
-                    const username =
-                      normalizeDashboardRedditUsername(
-                        data.redditUsername ||
-                          data.username ||
-                          data.displayName,
-                      );
-
-                    if (!username) {
-                      return null;
-                    }
-
-                    return {
-                      id: leadDoc.id,
-                      username,
-                      avatarUrl:
-                        cleanDashboardString(
-                          data.avatarUrl ||
-                            data.participantPicture ||
-                            data.profilePicture ||
-                            data.iconImg ||
-                            data.snoovatarImg,
-                        ) || null,
-                      outreachStatus:
-                        cleanDashboardString(
-                          data.outreachStatus,
-                        ).toLowerCase() ||
-                        "not_started",
-                      outreachSentAtMs:
-                        dashboardToMillis(
-                          data.outreachSentAt ||
-                            data.sentAt ||
-                            data.lastOutreachAt,
-                        ),
-                    };
-                  })
-                  .filter(
-                    (
-                      person,
-                    ): person is CampaignAudienceProfile =>
-                      person !== null,
-                  );
-
-              setDashboardCampaignAudienceByCampaign(
-                (current) => ({
-                  ...current,
-                  [campaign.id]:
-                    audience,
-                }),
-              );
-            },
-            (error) => {
-              console.error(
-                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
-                error,
-              );
-            },
-          ),
-      );
-
-    return () => {
-      unsubscribers.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-    };
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-    dashboardCampaigns,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardCampaigns.length === 0
-    ) {
-      setDashboardCampaignOutreachByCampaign(
-        {},
-      );
-      return;
-    }
-
-    const liveCampaignIds =
-      new Set(
-        dashboardCampaigns.map(
-          (campaign) =>
+        try {
+          const result = await callRunRedditCampaignOutreachNow(
+            currentUser,
+            workspaceContext,
             campaign.id,
+          );
+
+          console.debug(
+            "[Bantico Campaigns] Immediate Reddit outreach result:",
+            result,
+          );
+        } catch (outreachError) {
+          /*
+           * Keep the campaign active if the immediate trigger fails.
+           * The scheduled worker can still pick it up on the next run.
+           */
+          console.error(
+            "Campaign resumed, but immediate Reddit outreach could not be started:",
+            outreachError,
+          );
+        }
+      }
+    } catch (error) {
+      console.error("Could not update campaign status:", error);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openDeleteCampaignModal = (
+    event: React.MouseEvent<HTMLButtonElement>,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (saving || deleting) return;
+
+    setMenuOpen(false);
+    setDeleteModalOpen(true);
+  };
+
+  const deleteCampaign = async () => {
+    if (deleting) return;
+
+    setDeleting(true);
+
+    try {
+      const assignedLeads = await getDocs(
+        firestoreQuery(
+          collection(
+            getWorkspaceRef(workspaceContext),
+            "Leads",
+          ),
+          where("campaignId", "==", campaign.id),
         ),
       );
 
-    setDashboardCampaignOutreachByCampaign(
-      (current) =>
-        Object.fromEntries(
-          Object.entries(
-            current,
-          ).filter(
-            ([campaignId]) =>
-              liveCampaignIds.has(
-                campaignId,
-              ),
-          ),
-        ),
-    );
+      if (!assignedLeads.empty) {
+        const batch = writeBatch(db);
 
-    const unsubscribers =
-      dashboardCampaigns.map(
-        (campaign) =>
-          onSnapshot(
-            collection(
-              db,
-              "Organisation",
-              organisationId,
-              "WorkSpace",
-              workspaceId,
-              "Campaigns",
-              campaign.id,
-              "Outreach",
-            ),
-            (snapshot) => {
-              const outreach =
-                snapshot.docs
-                  .map((outreachDoc) => {
-                    const data =
-                      outreachDoc.data() as
-                        Record<
-                          string,
-                          unknown
-                        >;
+        assignedLeads.docs.forEach((leadDocument) => {
+          batch.update(leadDocument.ref, {
+            campaignId: null,
+            outreachStatus: "not_started",
+            updatedAt: serverTimestamp(),
+          });
+        });
 
-                    const status =
-                      cleanDashboardString(
-                        data.status,
-                      ).toLowerCase();
+        await batch.commit();
+      }
 
-                    const sentAtMs =
-                      dashboardToMillis(
-                        data.sentAt ||
-                          data.outreachSentAt ||
-                          data.createdAt ||
-                          data.updatedAt,
-                      );
+      await deleteDoc(campaignRef());
+      setDeleteModalOpen(false);
+    } catch (error) {
+      console.error("Could not delete campaign:", error);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
-                    return {
-                      id: outreachDoc.id,
-                      campaignId:
-                        cleanDashboardString(
-                          data.campaignId,
-                        ) ||
-                        campaign.id,
-                      leadId:
-                        cleanDashboardString(
-                          data.leadId,
-                        ) ||
-                        outreachDoc.id,
-                      status,
-                      sentAtMs,
-                    };
-                  })
-                  .filter(
-                    (item) =>
-                      item.status ===
-                        "sent" &&
-                      item.sentAtMs > 0,
-                  );
+  const openCampaign = () => {
+    router.push(`/campaigns/${encodeURIComponent(campaign.id)}`);
+  };
 
-              setDashboardCampaignOutreachByCampaign(
-                (current) => ({
-                  ...current,
-                  [campaign.id]:
-                    outreach,
-                }),
-              );
-            },
-            (error) => {
-              console.error(
-                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
-                error,
-              );
-            },
-          ),
-      );
+  const handleCampaignRowClick = (
+    event: React.MouseEvent<HTMLDivElement>,
+  ) => {
+    const target = event.target as HTMLElement;
 
-    return () => {
-      unsubscribers.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-    };
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-    dashboardCampaigns,
-  ]);
-
-  useEffect(() => {
     if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
+      target.closest("button") ||
+      target.closest('[role="menu"]')
     ) {
-      setDashboardPayments([]);
       return;
     }
 
-    const paymentsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Payments",
-      );
+    openCampaign();
+  };
 
-    return onSnapshot(
-      paymentsRef,
-      (snapshot) => {
-        const payments =
-          snapshot.docs
-            .map(
-              (paymentDoc) =>
-                toDashboardPayment(
-                  paymentDoc.id,
-                  paymentDoc.data() as Record<
-                    string,
-                    unknown
-                  >,
-                ),
-            )
-            .filter(
-              (
-                payment,
-              ): payment is DashboardPayment =>
-                payment !== null,
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                first.paidAtMs -
-                second.paidAtMs,
-            );
+  const handleCampaignRowKeyDown = (
+    event: React.KeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (event.key !== "Enter" && event.key !== " ") {
+      return;
+    }
 
-        setDashboardPayments(
-          payments,
-        );
-      },
-      (error) => {
-        console.debug(
-          "[Bantico Dashboard] Payments are not available yet:",
-          error,
-        );
-        setDashboardPayments([]);
-      },
-    );
-  }, [
-    workspaceReady,
+    const target = event.target as HTMLElement;
+
+    if (
+      target.closest("button") ||
+      target.closest('[role="menu"]')
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    openCampaign();
+  };
+
+  return (
+    <div
+      className="campaign-row"
+      role="link"
+      tabIndex={0}
+      aria-label={`Open ${campaign.name}`}
+      onClick={handleCampaignRowClick}
+      onKeyDown={handleCampaignRowKeyDown}
+    >
+      <div className="campaign-row-inner">
+        <div className="campaign-primary">
+          <CampaignRedditProfiles profiles={profiles} />
+
+          <div className="campaign-name-wrap">
+            <h2 className="campaign-name">{campaign.name}</h2>
+          </div>
+        </div>
+
+        <div className="campaign-status-col">
+          <span className={`status-pill ${campaign.status}`}>
+            <span className={`status-dot ${campaign.status}`} />
+            <span>
+              {campaign.status === "active"
+                ? "Active"
+                : campaign.status === "completed"
+                  ? "Completed"
+                  : "Paused"}
+            </span>
+          </span>
+        </div>
+
+        <span className="campaign-leads">
+          {campaign.leads} leads
+        </span>
+
+        <span className="campaign-time">
+          {campaign.lastActive}
+        </span>
+
+        <div className="campaign-menu-wrap">
+          <button
+            ref={menuButtonRef}
+            type="button"
+            className="campaign-menu-button"
+            aria-label={`Actions for ${campaign.name}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={toggleMenu}
+          >
+            <EllipsisVertical size={16} strokeWidth={1.5} />
+          </button>
+
+          {menuOpen && typeof document !== "undefined"
+            ? createPortal(
+                <div
+                  ref={menuRef}
+                  role="menu"
+                  className={`campaign-action-menu ${openMenuAbove ? "open-above" : ""}`}
+                  style={{
+                    top: menuPosition.top,
+                    left: menuPosition.left,
+                  }}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }}
+                >
+                  <div className="campaign-action-menu-group">
+                    <div className="campaign-action-menu-label">
+                      Campaign actions
+                    </div>
+
+                    {campaign.status !== "completed" && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="campaign-action-menu-item"
+                          disabled={saving}
+                          onClick={toggleCampaignStatus}
+                        >
+                          {campaign.status === "active" ? <PauseIcon /> : <PlayIcon />}
+                          <span>
+                            {campaign.status === "active"
+                              ? "Pause campaign"
+                              : "Resume campaign"}
+                          </span>
+                        </button>
+
+                        <div className="campaign-action-menu-separator" />
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="campaign-action-menu-item danger"
+                      disabled={saving || deleting}
+                      onClick={openDeleteCampaignModal}
+                    >
+                      <TrashIcon />
+                      <span>Delete campaign</span>
+                    </button>
+                  </div>
+                </div>,
+                document.body,
+              )
+            : null}
+        </div>
+      </div>
+
+      <DeleteCampaignModal
+        open={deleteModalOpen}
+        campaignName={campaign.name}
+        loading={deleting}
+        onClose={() => {
+          if (!deleting) {
+            setDeleteModalOpen(false);
+          }
+        }}
+        onDelete={deleteCampaign}
+      />
+    </div>
+  );
+}
+
+function campaignPeriodToTimeline(
+  period: CampaignPeriod,
+): "today" | "7 days" | "30 days" | "90 days" | "12 months" {
+  switch (period) {
+    case "24 hours":
+      return "today";
+    case "7 days":
+      return "7 days";
+    case "30 days":
+      return "30 days";
+    case "6 months":
+      return "90 days";
+    case "12 months":
+      return "12 months";
+  }
+}
+
+export default function DraftsPage() {
+  const {
+    user: currentUser,
+    loading: workspaceLoading,
     organisationId,
     workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext =
+    useMemo<BanticoWorkspaceContext | null>(() => {
+      const resolvedOrganisationId =
+        cleanWorkspaceId(organisationId);
+
+      const resolvedWorkspaceId =
+        cleanWorkspaceId(workspaceId);
+
+      if (
+        !resolvedOrganisationId ||
+        !resolvedWorkspaceId
+      ) {
+        return null;
+      }
+
+      return {
+        organisationId:
+          resolvedOrganisationId,
+        workspaceId:
+          resolvedWorkspaceId,
+      };
+    }, [
+      organisationId,
+      workspaceId,
+    ]);
+
+  useEffect(() => {
+    setAcquisitionRunning(false);
+    setPostOutreachCommunitiesLoading(false);
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  const currentUserId =
+    currentUser?.uid ?? null;
+
+  const [query, setQuery] = useState("");
+  const [period, setPeriod] = useState<CampaignPeriod>("24 hours");
+  const [acquisitionRunning, setAcquisitionRunning] = useState(false);
+  const [postOutreachCommunitiesLoading, setPostOutreachCommunitiesLoading] =
+    useState(false);
+  const [filter, setFilter] = useState<"all" | PostOutreachListStatus>("all");
+  const [postSort, setPostSort] = useState<"latest" | "oldest">("latest");
+  const [postFilterMenuOpen, setPostFilterMenuOpen] = useState(false);
+  const postFilterMenuRef = useRef<HTMLDivElement | null>(null);
+  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
+  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+  const [selectedDraft, setSelectedDraft] = useState<DraftPost | null>(null);
+  const [postOutreachPosts, setPostOutreachPosts] = useState<PostOutreachListItem[]>([]);
+  const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [payments, setPayments] =
+    useState<CampaignPayment[]>([]);
+  const [campaignLeadProfiles, setCampaignLeadProfiles] =
+    useState<CampaignLeadProfile[]>([]);
+
+  const [
+    campaignLocalLeadsByCampaign,
+    setCampaignLocalLeadsByCampaign,
+  ] = useState<Record<string, CampaignLeadProfile[]>>({});
+
+  const [
+    campaignCompletionByCampaign,
+    setCampaignCompletionByCampaign,
+  ] = useState<Record<string, CampaignOutreachCompletion>>({});
+
+  const [
+    campaignChatActivity,
+    setCampaignChatActivity,
+  ] = useState<
+    Record<string, CampaignChatActivity>
+  >({});
+
+  useEffect(() => {
+    if (!postFilterMenuOpen) return;
+
+    const closePostFilterMenu = (
+      event: MouseEvent,
+    ) => {
+      if (
+        !postFilterMenuRef.current?.contains(
+          event.target as Node,
+        )
+      ) {
+        setPostFilterMenuOpen(false);
+      }
+    };
+
+    document.addEventListener(
+      "mousedown",
+      closePostFilterMenu,
+    );
+
+    return () => {
+      document.removeEventListener(
+        "mousedown",
+        closePostFilterMenu,
+      );
+    };
+  }, [postFilterMenuOpen]);
+
+  useEffect(() => {
+    /*
+     * WorkspaceContext is the single source of truth.
+     * Switching customer bases clears the previous customer's live state
+     * before the existing workspace-scoped listeners attach again.
+     */
+    setPostOutreachPosts([]);
+    setRedditProfiles([]);
+    setCampaigns([]);
+    setPayments([]);
+    setCampaignLeadProfiles([]);
+    setCampaignLocalLeadsByCampaign({});
+    setCampaignCompletionByCampaign({});
+    setCampaignChatActivity({});
+    setSelectedDraft(null);
+
+    if (
+      workspaceLoading ||
+      !currentUser ||
+      !workspaceContext
+    ) {
+      return;
+    }
+  }, [
+    currentUserId,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   useEffect(() => {
     if (
-      !workspaceReady ||
-      !user ||
-      !organisationId ||
-      !workspaceId
+      !workspaceContext?.organisationId ||
+      !workspaceContext?.workspaceId
+    ) {
+      setPostOutreachPosts([]);
+      return;
+    }
+
+    const postsRef = collection(
+      db,
+      "Organisation",
+      workspaceContext.organisationId,
+      "WorkSpace",
+      workspaceContext.workspaceId,
+      "PostOutreachPosts",
+    );
+
+    return onSnapshot(
+      postsRef,
+      (snapshot) => {
+        const nextPosts = snapshot.docs
+          .map(mapPostOutreachDocument)
+          .sort((a, b) => {
+            const aTime = getPostOutreachActivityMs(a);
+            const bTime = getPostOutreachActivityMs(b);
+            return bTime - aTime;
+          });
+
+        setPostOutreachPosts(nextPosts);
+      },
+      (error) => {
+        console.error(
+          "Could not load Post Outreach posts:",
+          error,
+        );
+      },
+    );
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUser ||
+      !workspaceContext
     ) {
       return;
     }
 
     let disposed = false;
     let syncInFlight = false;
-    let lastSyncStartedAtMs = 0;
 
     const runSync = async () => {
-      const nowMs = Date.now();
-
       if (
         disposed ||
         syncInFlight ||
         document.visibilityState ===
-          "hidden" ||
-        (
-          lastSyncStartedAtMs > 0 &&
-          nowMs - lastSyncStartedAtMs <
-            DASHBOARD_SYNC_INTERVAL_MS
-        )
+          "hidden"
       ) {
         return;
       }
 
-      lastSyncStartedAtMs = nowMs;
       syncInFlight = true;
 
       try {
-        await syncDashboardRedditChats(
-          user,
-          organisationId,
-          workspaceId,
+        await callRedditChatSync(
+          currentUser,
+          workspaceContext,
         );
       } catch (error) {
-        /*
-         * Do not blank the Dashboard if a background Zernio refresh fails.
-         * Existing Firestore data remains visible; the next interval/focus
-         * will retry.
-         */
         console.error(
-          "[Bantico Dashboard] Reddit chat sync failed:",
+          "Could not sync Reddit chats from Zernio:",
           error,
         );
       } finally {
@@ -5764,7 +6311,7 @@ export default function BanticoVisitorsFull() {
         () => {
           void runSync();
         },
-        DASHBOARD_SYNC_INTERVAL_MS,
+        CAMPAIGNS_SYNC_INTERVAL_MS,
       );
 
     window.addEventListener(
@@ -5795,31 +6342,22 @@ export default function BanticoVisitorsFull() {
       );
     };
   }, [
-    workspaceReady,
-    user,
-    organisationId,
-    workspaceId,
+    currentUser,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardChatActivity({});
+    if (!currentUserId || !workspaceContext) {
+      setRedditProfiles([]);
+      setCampaignChatActivity({});
       return;
     }
 
-    const chatsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "redditChats",
-      );
+    const chatsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "redditChats",
+    );
 
     const messageUnsubscribes =
       new Map<
@@ -5839,34 +6377,61 @@ export default function BanticoVisitorsFull() {
 
     const unsubscribeChats =
       onSnapshot(
-        chatsRef,
+        chatsReference,
         (snapshot) => {
           clearMessageListeners();
 
-          const chatMeta =
-            new Map<
-              string,
-              Omit<
-                DashboardChatActivity,
-                "messages"
-              >
-            >();
+          const profiles = snapshot.docs
+            .map(mapRedditProfileDocument)
+            .filter(
+              (profile) =>
+                !isRedditSystemProfile(
+                  profile,
+                ),
+            )
+            .sort(
+              (first, second) =>
+                second.lastActivityAt -
+                  first.lastActivityAt ||
+                first.id.localeCompare(
+                  second.id,
+                ),
+            );
+
+          setRedditProfiles(
+            profiles,
+          );
+
+          const liveChatIds =
+            new Set(
+              snapshot.docs.map(
+                (document) =>
+                  document.id,
+              ),
+            );
 
           snapshot.docs.forEach(
-            (chatDoc) => {
+            (chatDocument) => {
               const data =
-                chatDoc.data() as
-                  Record<
-                    string,
-                    unknown
-                  >;
+                chatDocument.data();
 
               const username =
-                normalizeDashboardRedditUsername(
-                  data.participantUsername ||
-                    data.redditUsername ||
-                    data.username ||
+                normalizeRedditUsername(
+                  readString(
+                    data.participantUsername,
+                  ) ||
+                  readString(
                     data.participantName,
+                  ) ||
+                  readString(
+                    data.participantId,
+                  ) ||
+                  readString(
+                    data.redditUsername,
+                  ) ||
+                  readString(
+                    data.username,
+                  ),
                 );
 
               if (!username) {
@@ -5875,47 +6440,38 @@ export default function BanticoVisitorsFull() {
 
               const meta = {
                 chatId:
-                  chatDoc.id,
+                  chatDocument.id,
                 username,
                 avatarUrl:
-                  cleanDashboardString(
-                    data.participantPicture ||
-                      data.avatarUrl ||
-                      data.profilePicture ||
-                      data.iconImg ||
-                      data.snoovatarImg,
-                  ) || null,
+                  extractStoredAvatarUrl(
+                    data,
+                  ),
                 campaignId:
-                  cleanDashboardString(
+                  readString(
                     data.campaignId,
                   ),
                 leadId:
-                  cleanDashboardString(
+                  readString(
                     data.leadId,
                   ),
                 intent:
-                  cleanDashboardString(
+                  readString(
                     data.intent ||
-                      data.intentLabel ||
-                      data.replyIntent ||
-                      data.classification ||
-                      data.status,
+                    data.intentLabel ||
+                    data.replyIntent ||
+                    data.classification ||
+                    data.status,
                   ),
               };
 
-              chatMeta.set(
-                chatDoc.id,
-                meta,
-              );
-
-              setDashboardChatActivity(
+              setCampaignChatActivity(
                 (current) => ({
                   ...current,
-                  [chatDoc.id]: {
+                  [chatDocument.id]: {
                     ...meta,
                     messages:
                       current[
-                        chatDoc.id
+                        chatDocument.id
                       ]?.messages ||
                       [],
                   },
@@ -5925,7 +6481,7 @@ export default function BanticoVisitorsFull() {
               const unsubscribeMessages =
                 onSnapshot(
                   collection(
-                    chatDoc.ref,
+                    chatDocument.ref,
                     "messages",
                   ),
                   (
@@ -5935,21 +6491,17 @@ export default function BanticoVisitorsFull() {
                       messagesSnapshot.docs
                         .map(
                           (
-                            messageDoc,
+                            messageDocument,
                           ) =>
-                            toDashboardChatMessage(
-                              messageDoc.id,
-                              messageDoc.data() as
-                                Record<
-                                  string,
-                                  unknown
-                                >,
+                            mapCampaignChatMessage(
+                              messageDocument.id,
+                              messageDocument.data(),
                             ),
                         )
                         .filter(
                           (
                             message,
-                          ): message is DashboardChatMessage =>
+                          ): message is CampaignChatMessage =>
                             message !==
                             null,
                         )
@@ -5962,10 +6514,10 @@ export default function BanticoVisitorsFull() {
                             second.atMs,
                         );
 
-                    setDashboardChatActivity(
+                    setCampaignChatActivity(
                       (current) => ({
                         ...current,
-                        [chatDoc.id]: {
+                        [chatDocument.id]: {
                           ...meta,
                           messages,
                         },
@@ -5974,28 +6526,20 @@ export default function BanticoVisitorsFull() {
                   },
                   (error) => {
                     console.error(
-                      `[Bantico Dashboard] Could not load Reddit messages for u/${username}:`,
+                      `Could not load Reddit messages for u/${username}:`,
                       error,
                     );
                   },
                 );
 
               messageUnsubscribes.set(
-                chatDoc.id,
+                chatDocument.id,
                 unsubscribeMessages,
               );
             },
           );
 
-          const liveChatIds =
-            new Set(
-              snapshot.docs.map(
-                (document) =>
-                  document.id,
-              ),
-            );
-
-          setDashboardChatActivity(
+          setCampaignChatActivity(
             (current) =>
               Object.fromEntries(
                 Object.entries(
@@ -6011,9 +6555,12 @@ export default function BanticoVisitorsFull() {
         },
         (error) => {
           console.error(
-            "[Bantico Dashboard] Could not listen to redditChats:",
+            "Could not load Reddit profiles:",
             error,
           );
+
+          setRedditProfiles([]);
+          setCampaignChatActivity({});
         },
       );
 
@@ -6022,270 +6569,647 @@ export default function BanticoVisitorsFull() {
       clearMessageListeners();
     };
   }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   useEffect(() => {
-    if (!workspaceReady || !organisationId || !workspaceId) {
-      setPostOutreachCommunities([]);
+    if (!currentUserId || !workspaceContext) {
+      setCampaigns([]);
       return;
     }
 
-    const communityDiscoveryRef = doc(
-      db,
-      "Organisation",
-      organisationId,
-      "WorkSpace",
-      workspaceId,
-      "PostOutreach",
-      "communityDiscovery",
+    const campaignsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "Campaigns",
     );
 
     return onSnapshot(
-      communityDiscoveryRef,
+      campaignsReference,
       (snapshot) => {
-        if (!snapshot.exists()) {
-          setPostOutreachCommunities([]);
-          return;
-        }
+        const nextCampaigns = snapshot.docs
+          .map(mapCampaignDocument)
+          .sort(
+            (first, second) =>
+              second.updatedAtMs - first.updatedAtMs ||
+              first.name.localeCompare(second.name),
+          );
 
-        const raw = snapshot.data() as Record<string, unknown>;
-        const communities = Array.isArray(raw.communities)
-          ? raw.communities
-              .map((item) => {
-                const value =
-                  item && typeof item === "object"
-                    ? (item as Record<string, unknown>)
-                    : {};
-
-                const name = cleanDashboardString(value.name).replace(/^r\//i, "");
-                if (!name) return null;
-
-                return {
-                  name,
-                  title: cleanDashboardString(value.title),
-                  description: cleanDashboardString(value.description),
-                  subscribers: dashboardNumber(value.subscribers),
-                  rules: Array.isArray(value.rules) ? value.rules : [],
-                  submissionType: cleanDashboardString(value.submissionType),
-                  fitScore: dashboardNumber(value.fitScore),
-                  audienceFit: cleanDashboardString(value.audienceFit),
-                  reason: cleanDashboardString(value.reason),
-                  suggestedPostAngles: Array.isArray(value.suggestedPostAngles)
-                    ? value.suggestedPostAngles.map(cleanDashboardString).filter(Boolean)
-                    : [],
-                  riskNotes: cleanDashboardString(value.riskNotes),
-                  matchedQueries: Array.isArray(value.matchedQueries)
-                    ? value.matchedQueries.map(cleanDashboardString).filter(Boolean)
-                    : [],
-                  samplePosts: Array.isArray(value.samplePosts)
-                    ? (value.samplePosts as Array<Record<string, unknown>>)
-                    : [],
-                  redditUrl:
-                    cleanDashboardString(value.redditUrl) ||
-                    `https://www.reddit.com/r/${name}/`,
-                } satisfies PostOutreachCommunity;
-              })
-              .filter((item): item is PostOutreachCommunity => Boolean(item))
-              .sort((a, b) => b.fitScore - a.fitScore)
-          : [];
-
-        setPostOutreachCommunities(communities);
+        setCampaigns(nextCampaigns);
       },
       (error) => {
-        console.error(
-          "[Bantico Post Outreach] Could not load community discovery:",
-          error,
-        );
-        setPostOutreachCommunitiesError(
-          "Could not load Post Outreach communities.",
-        );
+        console.error("Could not load real Bantico campaigns:", error);
+        setCampaigns([]);
       },
     );
-  }, [workspaceReady, organisationId, workspaceId]);
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext
+    ) {
+      setPayments([]);
+      return;
+    }
+
+    const paymentsReference =
+      collection(
+        getWorkspaceRef(
+          workspaceContext,
+        ),
+        "Payments",
+      );
+
+    return onSnapshot(
+      paymentsReference,
+      (snapshot) => {
+        const nextPayments =
+          snapshot.docs
+            .map(
+              (document) =>
+                mapCampaignPayment(
+                  document.id,
+                  document.data() as Record<
+                    string,
+                    unknown
+                  >,
+                ),
+            )
+            .filter(
+              (
+                payment,
+              ): payment is CampaignPayment =>
+                payment !== null,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first.paidAtMs -
+                second.paidAtMs,
+            );
+
+        setPayments(
+          nextPayments,
+        );
+      },
+      (error) => {
+        console.debug(
+          "Could not load campaign revenue Payments yet:",
+          error,
+        );
+
+        setPayments([]);
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) {
+      setCampaignLeadProfiles([]);
+      return;
+    }
+
+    const leadsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "Leads",
+    );
+
+    return onSnapshot(
+      leadsReference,
+      (snapshot) => {
+        const profiles = snapshot.docs
+          .map((document) => mapCampaignLeadDocument(document))
+          .filter(Boolean) as CampaignLeadProfile[];
+
+        setCampaignLeadProfiles(profiles);
+      },
+      (error) => {
+        console.error("Could not load campaign lead profiles:", error);
+        setCampaignLeadProfiles([]);
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  /*
+   * Campaign completion source of truth:
+   *
+   * /Organisation/{OrganisationId}
+   * /WorkSpace/{WorkSpaceId}
+   * /Campaigns/{CampaignId}
+   * /Leads/{LeadId}
+   *
+   * IMPORTANT:
+   * Outreach contains only messages that have already been sent. After the
+   * first successful DM it therefore contains exactly one "sent" document,
+   * which must NOT make a multi-lead campaign complete.
+   *
+   * A campaign is complete only when EVERY campaign-local Lead has reached a
+   * terminal outreachStatus. Pending, sending, rate-limited, blocked, or
+   * unknown-send Leads keep the campaign active/paused for later processing.
+   */
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext || campaigns.length === 0) {
+      setCampaignCompletionByCampaign({});
+      return;
+    }
+
+    const terminalStatuses = new Set([
+      "sent",
+      "replied",
+      "interested",
+      "failed",
+      "skipped",
+    ]);
+
+    const unsubscribers = campaigns.map((campaign) => {
+      const campaignLeadsReference = collection(
+        getWorkspaceRef(workspaceContext),
+        "Campaigns",
+        campaign.id,
+        "Leads",
+      );
+
+      return onSnapshot(
+        campaignLeadsReference,
+        (snapshot) => {
+          const statuses = snapshot.docs.map((document) => {
+            const data = document.data() as DocumentData;
+
+            return readString(
+              data.outreachStatus,
+            ).toLowerCase() || "not_started";
+          });
+
+          const total = statuses.length;
+          const finished = statuses.filter(
+            (status) => terminalStatuses.has(status),
+          ).length;
+
+          const complete =
+            total > 0 &&
+            statuses.every(
+              (status) => terminalStatuses.has(status),
+            );
+
+          setCampaignCompletionByCampaign((current) => ({
+            ...current,
+            [campaign.id]: {
+              loaded: true,
+              total,
+              sent: finished,
+              complete,
+            },
+          }));
+
+          console.debug(
+            "[Bantico Campaigns] Lead completion check",
+            {
+              campaignId: campaign.id,
+              campaignLeadDocuments: total,
+              finishedCampaignLeads: finished,
+              statuses,
+              complete,
+            },
+          );
+        },
+        (error) => {
+          console.error(
+            `Could not load campaign Leads for ${campaign.id}:`,
+            error,
+          );
+        },
+      );
+    });
+
+    return () => {
+      unsubscribers.forEach((unsubscribe) => unsubscribe());
+    };
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    campaigns,
+  ]);
+
+  const campaignsWithRealOutcomes =
+    useMemo<Campaign[]>(
+      () => {
+        const leadsById =
+          new Map(
+            campaignLeadProfiles.map(
+              (lead) => [
+                lead.id,
+                lead,
+              ],
+            ),
+          );
+
+        const leadsByUsername =
+          new Map(
+            campaignLeadProfiles.map(
+              (lead) => [
+                lead.username.toLowerCase(),
+                lead,
+              ],
+            ),
+          );
+
+        const repliedByCampaign =
+          new Map<
+            string,
+            Set<string>
+          >();
+
+        const interestedByCampaign =
+          new Map<
+            string,
+            Set<string>
+          >();
+
+        const meetingsByCampaign =
+          new Map<
+            string,
+            Set<string>
+          >();
+
+        Object.values(
+          campaignChatActivity,
+        ).forEach(
+          (chat) => {
+            const lead =
+              (
+                chat.leadId
+                  ? leadsById.get(
+                      chat.leadId,
+                    )
+                  : undefined
+              ) ||
+              leadsByUsername.get(
+                chat.username.toLowerCase(),
+              );
+
+            if (
+              !lead ||
+              !lead.campaignId
+            ) {
+              return;
+            }
+
+            if (
+              chat.leadId &&
+              chat.leadId !==
+                lead.id
+            ) {
+              return;
+            }
+
+            if (
+              chat.campaignId &&
+              chat.campaignId !==
+                lead.campaignId
+            ) {
+              return;
+            }
+
+            const campaignSendAtMs =
+              chat.messages
+                .filter(
+                  (message) =>
+                    message.direction ===
+                      "outgoing" &&
+                    (
+                      message.source ===
+                        "campaign_outreach" ||
+                      message.campaignId ===
+                        lead.campaignId ||
+                      message.leadId ===
+                        lead.id
+                    ),
+                )
+                .map(
+                  (message) =>
+                    message.atMs,
+                )
+                .sort(
+                  (
+                    first,
+                    second,
+                  ) =>
+                    first -
+                    second,
+                )[0] ||
+              lead.outreachSentAtMs ||
+              0;
+
+            const replyMessages =
+              chat.messages.filter(
+                (message) =>
+                  message.direction ===
+                    "incoming" &&
+                  (
+                    !campaignSendAtMs ||
+                    message.atMs >=
+                      campaignSendAtMs
+                  ),
+              );
+
+            const hasReply =
+              replyMessages.length > 0;
+
+            if (!hasReply) {
+              return;
+            }
+
+            const campaignId =
+              lead.campaignId;
+
+            const repliedSet =
+              repliedByCampaign.get(
+                campaignId,
+              ) ||
+              new Set<string>();
+
+            repliedSet.add(
+              lead.id,
+            );
+
+            repliedByCampaign.set(
+              campaignId,
+              repliedSet,
+            );
+
+            const outcome =
+              realCampaignOutcomeStatus(
+                lead,
+                chat,
+                replyMessages,
+              );
+
+            if (
+              outcome ===
+                "interested" ||
+              outcome ===
+                "meeting"
+            ) {
+              const interestedSet =
+                interestedByCampaign.get(
+                  campaignId,
+                ) ||
+                new Set<string>();
+
+              interestedSet.add(
+                lead.id,
+              );
+
+              interestedByCampaign.set(
+                campaignId,
+                interestedSet,
+              );
+            }
+
+            if (
+              outcome ===
+              "meeting"
+            ) {
+              const meetingSet =
+                meetingsByCampaign.get(
+                  campaignId,
+                ) ||
+                new Set<string>();
+
+              meetingSet.add(
+                lead.id,
+              );
+
+              meetingsByCampaign.set(
+                campaignId,
+                meetingSet,
+              );
+            }
+          },
+        );
+
+        return campaigns.map(
+          (campaign): Campaign => {
+            const completionCheck =
+              campaignCompletionByCampaign[
+                campaign.id
+              ];
+
+            const finishedByLeadState =
+              completionCheck?.complete ===
+              true;
+
+            const resolvedStatus: CampaignStatus =
+              campaign.status === "completed" ||
+              finishedByLeadState
+                ? "completed"
+                : campaign.status;
+
+            return {
+              ...campaign,
+              status: resolvedStatus,
+              replies:
+                repliedByCampaign.get(
+                  campaign.id,
+                )?.size || 0,
+              interested:
+                interestedByCampaign.get(
+                  campaign.id,
+                )?.size || 0,
+              meetings:
+                meetingsByCampaign.get(
+                  campaign.id,
+                )?.size || 0,
+            };
+          },
+        );
+      },
+      [
+        campaigns,
+        campaignLeadProfiles,
+        campaignCompletionByCampaign,
+        campaignChatActivity,
+      ],
+    );
+
+  useEffect(() => {
+    if (!workspaceContext) return;
+
+    const rawStatusByCampaignId =
+      new Map(
+        campaigns.map((campaign) => [
+          campaign.id,
+          campaign.status,
+        ]),
+      );
+
+    const newlyCompleted =
+      campaignsWithRealOutcomes.filter(
+        (campaign) =>
+          campaign.status ===
+            "completed" &&
+          rawStatusByCampaignId.get(
+            campaign.id,
+          ) !== "completed",
+      );
+
+    if (newlyCompleted.length === 0) {
+      return;
+    }
+
+    void Promise.all(
+      newlyCompleted.map(
+        async (campaign) => {
+          try {
+            await updateDoc(
+              doc(
+                db,
+                "Organisation",
+                workspaceContext.organisationId,
+                "WorkSpace",
+                workspaceContext.workspaceId,
+                "Campaigns",
+                campaign.id,
+              ),
+              {
+                status: "completed",
+                active: false,
+                automationEnabled: false,
+                outreachEnabled: false,
+                completionReason:
+                  "all_campaign_leads_finished",
+                completedAt:
+                  serverTimestamp(),
+                updatedAt:
+                  serverTimestamp(),
+              },
+            );
+          } catch (error) {
+            console.error(
+              `Could not mark campaign ${campaign.id} completed:`,
+              error,
+            );
+          }
+        },
+      ),
+    );
+  }, [
+    campaigns,
+    campaignsWithRealOutcomes,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  const profilesForCampaign = (campaignId: string) => {
+    return campaignLeadProfiles
+      .filter((profile) => profile.campaignId === campaignId)
+      .sort(
+        (first, second) =>
+          second.lastActivityAt - first.lastActivityAt,
+      )
+      .slice(0, 3)
+      .map((leadProfile) => {
+        const chatProfile = redditProfiles.find(
+          (profile) =>
+            profile.username.toLowerCase() ===
+            leadProfile.username.toLowerCase(),
+        );
+
+        return {
+          ...leadProfile,
+          avatarUrl:
+            leadProfile.avatarUrl ||
+            chatProfile?.avatarUrl,
+        };
+      });
+  };
+
+  const openCampaignModal = () => {
+    setCampaignModalResetKey((current) => current + 1);
+    setCampaignModalOpen(true);
+  };
+
+  const closeCampaignModal = () => {
+    setCampaignModalOpen(false);
+  };
+
+  const workspaceReady = Boolean(
+    !workspaceLoading &&
+      currentUser &&
+      workspaceContext?.organisationId &&
+      workspaceContext?.workspaceId
+  );
 
   const runPostOutreachCommunityDiscovery = async () => {
     if (
       !workspaceReady ||
-      !user ||
-      !organisationId ||
-      !workspaceId ||
+      !currentUser ||
+      !workspaceContext ||
       postOutreachCommunitiesLoading
     ) {
       return;
     }
 
-    setPostOutreachCommunitiesError("");
-
-    /*
-     * IMPORTANT:
-     * Community discovery costs provider/OpenAI credits, so always check
-     * Firestore first. If this workspace already has discovered communities,
-     * use the saved result and DO NOT call the Firebase Function again.
-     *
-     * The onSnapshot listener also keeps this cache loaded automatically
-     * whenever the page opens or refreshes.
-     */
     const communityDiscoveryRef = doc(
       db,
       "Organisation",
-      organisationId,
+      workspaceContext.organisationId,
       "WorkSpace",
-      workspaceId,
+      workspaceContext.workspaceId,
       "PostOutreach",
       "communityDiscovery",
     );
 
     try {
-      const cachedSnapshot = await getDoc(
-        communityDiscoveryRef,
-      );
+      /*
+       * Reuse the workspace's saved discovery result first.
+       * This preserves the previous behavior and prevents a switch click from
+       * spending provider/OpenAI credits again when communities already exist.
+       */
+      const cachedSnapshot =
+        await getDoc(
+          communityDiscoveryRef,
+        );
 
       if (cachedSnapshot.exists()) {
-        const raw =
+        const cached =
           cachedSnapshot.data() as Record<
             string,
             unknown
           >;
 
-        const cachedCommunities =
-          Array.isArray(raw.communities)
-            ? raw.communities
-                .map((item) => {
-                  const value =
-                    item &&
-                    typeof item === "object"
-                      ? (item as Record<
-                          string,
-                          unknown
-                        >)
-                      : {};
-
-                  const name =
-                    cleanDashboardString(
-                      value.name,
-                    ).replace(
-                      /^r\//i,
-                      "",
-                    );
-
-                  if (!name) return null;
-
-                  return {
-                    name,
-                    title:
-                      cleanDashboardString(
-                        value.title,
-                      ),
-                    description:
-                      cleanDashboardString(
-                        value.description,
-                      ),
-                    subscribers:
-                      dashboardNumber(
-                        value.subscribers,
-                      ),
-                    rules:
-                      Array.isArray(
-                        value.rules,
-                      )
-                        ? value.rules
-                        : [],
-                    submissionType:
-                      cleanDashboardString(
-                        value.submissionType,
-                      ),
-                    fitScore:
-                      dashboardNumber(
-                        value.fitScore,
-                      ),
-                    audienceFit:
-                      cleanDashboardString(
-                        value.audienceFit,
-                      ),
-                    reason:
-                      cleanDashboardString(
-                        value.reason,
-                      ),
-                    suggestedPostAngles:
-                      Array.isArray(
-                        value.suggestedPostAngles,
-                      )
-                        ? value.suggestedPostAngles
-                            .map(
-                              cleanDashboardString,
-                            )
-                            .filter(Boolean)
-                        : [],
-                    riskNotes:
-                      cleanDashboardString(
-                        value.riskNotes,
-                      ),
-                    matchedQueries:
-                      Array.isArray(
-                        value.matchedQueries,
-                      )
-                        ? value.matchedQueries
-                            .map(
-                              cleanDashboardString,
-                            )
-                            .filter(Boolean)
-                        : [],
-                    samplePosts:
-                      Array.isArray(
-                        value.samplePosts,
-                      )
-                        ? (value.samplePosts as Array<
-                            Record<
-                              string,
-                              unknown
-                            >
-                          >)
-                        : [],
-                    redditUrl:
-                      cleanDashboardString(
-                        value.redditUrl,
-                      ) ||
-                      `https://www.reddit.com/r/${name}/`,
-                  } satisfies PostOutreachCommunity;
-                })
-                .filter(
-                  (
-                    item,
-                  ): item is PostOutreachCommunity =>
-                    Boolean(item),
-                )
-                .sort(
-                  (a, b) =>
-                    b.fitScore -
-                    a.fitScore,
-                )
-            : [];
-
-        if (cachedCommunities.length > 0) {
-          setPostOutreachCommunities(
-            cachedCommunities,
-          );
+        if (
+          Array.isArray(
+            cached.communities,
+          ) &&
+          cached.communities.length > 0
+        ) {
           setAcquisitionRunning(true);
-
-          console.info(
-            "[Bantico Post Outreach] Using cached communities from Firestore. No discovery credits used.",
-          );
-
           return;
         }
       }
 
-      /*
-       * No saved communities exist yet, so this is the one case where we
-       * actually run paid discovery.
-       */
-      setAcquisitionRunning(true);
       setPostOutreachCommunitiesLoading(
         true,
       );
+      setAcquisitionRunning(true);
 
       const functions = getFunctions(
         auth.app,
@@ -6298,44 +7222,28 @@ export default function BanticoVisitorsFull() {
             organisationId: string;
             workspaceId: string;
           },
-          FindPostOutreachCommunitiesResponse
+          {
+            success?: boolean;
+            communities?: unknown[];
+          }
         >(
           functions,
           "findPostOutreachCommunities",
-          { timeout: 330_000 },
+          {
+            timeout: 330_000,
+          },
         );
 
-      const response =
-        await findCommunities({
-          organisationId,
-          workspaceId,
-        });
-
-      const returned =
-        Array.isArray(
-          response.data?.communities,
-        )
-          ? response.data.communities
-          : [];
-
-      setPostOutreachCommunities(
-        [...returned].sort(
-          (a, b) =>
-            b.fitScore -
-            a.fitScore,
-        ),
-      );
+      await findCommunities({
+        organisationId:
+          workspaceContext.organisationId,
+        workspaceId:
+          workspaceContext.workspaceId,
+      });
     } catch (error) {
       console.error(
         "[Bantico Post Outreach] Community discovery failed:",
         error,
-      );
-
-      const message =
-        getCallableErrorMessage(error);
-
-      setPostOutreachCommunitiesError(
-        message,
       );
       setAcquisitionRunning(false);
     } finally {
@@ -6345,1404 +7253,375 @@ export default function BanticoVisitorsFull() {
     }
   };
 
-  const runLeadDiscovery = async () => {
-    if (
-      !leadDiscoveryReady ||
-      !user ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardLeadDiscoveryRunning
-    ) {
-      return;
-    }
-
-    setDashboardLeadDiscoveryRunning(true);
-    setDashboardLeadsError("");
-    setDashboardLeadsStatus(
-      "Scanning Reddit posts and comments for 80%+ matches…",
+  const campaignChartRange =
+    useMemo(
+      () =>
+        getCampaignPeriodRange(
+          period,
+        ),
+      [period],
     );
 
-    try {
-      // Use the exact Firebase app that owns the current Auth session.
-      // This avoids accidentally invoking Functions from a different/default app.
-      const functions = getFunctions(
-        auth.app,
-        "europe-west1",
-      );
+  const visiblePosts = useMemo<PostOutreachListItem[]>(() => {
+    const q = query.trim().toLowerCase();
 
-      const findLeads = httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-        },
-        FindLeadsAutomaticallyResponse
-      >(
-        functions,
-        "findLeadsAutomatically",
-        {
-          // The backend lead-discovery function can run for up to 300 seconds.
-          // Firebase callable clients otherwise time out much earlier by default.
-          timeout: 330_000,
-        },
-      );
+    return postOutreachPosts
+      .filter((post) => {
+        const matchesFilter =
+          filter === "all" ||
+          post.listStatus === filter;
 
-      const response = await findLeads({
-        organisationId,
-        workspaceId,
-      });
+        const matchesQuery =
+          !q ||
+          post.title.toLowerCase().includes(q) ||
+          post.body.toLowerCase().includes(q) ||
+          post.subreddit.toLowerCase().includes(q) ||
+          post.postTypeLabel.toLowerCase().includes(q) ||
+          post.postType.toLowerCase().includes(q);
 
-      const backendData = response.data || {};
-
-      if (backendData.skipped) {
-        const reason = String(
-          backendData.reason || "",
-        );
-
-        const message =
-          reason === "reddit_not_connected"
-            ? "Reddit is not connected. Connect Reddit before running lead discovery."
-            : reason === "business_profile_missing"
-              ? "Complete your Business Profile in Settings before running."
-              : reason === "no_search_signals"
-                ? "Bantico could not create search signals from your Business Profile."
-                : reason === "workspace_not_found"
-                  ? "The Bantico workspace could not be found."
-                  : "Lead discovery was skipped.";
-
-        setDashboardLeadsError(message);
-        setDashboardLeadsStatus("");
-        return;
-      }
-
-      // Show returned leads immediately. The Firestore listener will keep this
-      // list authoritative as the backend finishes persisting the same leads.
-      const returnedLeads = Array.isArray(backendData.leads)
-        ? backendData.leads
-            .map((raw, index) => {
-              const username = normalizeDashboardRedditUsername(
-                raw.redditUsername ?? raw.username,
-              );
-
-              return toDashboardLead(
-                cleanDashboardString(raw.id ?? raw.leadId) ||
-                  username ||
-                  `backend-${index}`,
-                raw,
-              );
-            })
-            .filter(
-              (lead) =>
-                Boolean(lead.redditUsername) &&
-                lead.matchScore >= 80,
-            )
-        : [];
-
-      if (returnedLeads.length > 0) {
-        // Replace the visible list immediately with the leads returned by this run.
-        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
-        // so the newest qualified leads remain at the top instead of old high scores.
-        setDashboardLeads(
-          returnedLeads.slice(0, 50),
-        );
-      }
-
-      const newLeadCount = Number(
-        backendData.resultCount ?? returnedLeads.length ?? 0,
-      );
-
-      const scannedEvidence =
-        Number(backendData.postCandidateCount || 0) +
-        Number(backendData.commentCandidateCount || 0);
-
-      const creditCopy = backendData.aiCreditsBypassed
-        ? "Admin run — no credit used."
-        : `${Number(
-            backendData.creditsCharged ?? 1,
-          )} credit used.`;
-
-      if (newLeadCount > 0) {
-        setDashboardLeadsStatus(
-          `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
-        );
-      } else if (scannedEvidence > 0) {
-        setDashboardLeadsStatus(
-          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
-        );
-      } else {
-        setDashboardLeadsStatus(
-          `Run finished. No qualifying Reddit candidates were found. ${creditCopy}`,
-        );
-      }
-    } catch (error) {
-      console.error(
-        "Lead discovery Run failed:",
-        error,
-      );
-
-      const errorCode =
-        error &&
-        typeof error === "object" &&
-        "code" in error
-          ? String((error as { code?: unknown }).code || "")
-          : "";
-
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Lead discovery failed. The Run credit was not charged.";
-
-      setDashboardLeadsError(
-        errorCode
-          ? `${message} (${errorCode})`
-          : message,
-      );
-      setDashboardLeadsStatus("");
-    } finally {
-      setDashboardLeadDiscoveryRunning(false);
-    }
-  };
-
-  const campaignDmCount =
-    dashboardCampaigns.reduce(
-      (total, campaign) =>
-        total +
-        campaign.dmsSent,
-      0,
-    );
-
-  const leadByUsername =
-    new Map(
-      dashboardLeads.map(
-        (lead) => [
-          lead.redditUsername.toLowerCase(),
-          lead,
-        ],
-      ),
-    );
-
-  const realCampaignReplies =
-    Object.values(
-      dashboardChatActivity,
-    )
-      .map((chat) => {
-        const usernameKey =
-          chat.username.toLowerCase();
-
-        const lead =
-          (
-            chat.leadId
-              ? dashboardLeads.find(
-                  (candidate) =>
-                    candidate.id ===
-                    chat.leadId,
-                )
-              : undefined
-          ) ||
-          leadByUsername.get(
-            usernameKey,
-          );
-
-        if (
-          !lead ||
-          !lead.campaignId
-        ) {
-          return null;
-        }
-
-        /*
-         * The campaign sender writes campaignId/leadId onto redditChats.
-         * Prefer those exact links; username is only a compatibility
-         * fallback for chats created before those fields existed.
-         */
-        if (
-          chat.leadId &&
-          chat.leadId !==
-            lead.id
-        ) {
-          return null;
-        }
-
-        if (
-          chat.campaignId &&
-          chat.campaignId !==
-            lead.campaignId
-        ) {
-          return null;
-        }
-
-        const campaignSendAtMs =
-          chat.messages
-            .filter(
-              (message) =>
-                message.direction ===
-                  "outgoing" &&
-                (
-                  message.source ===
-                    "campaign_outreach" ||
-                  message.campaignId ===
-                    lead.campaignId ||
-                  message.leadId ===
-                    lead.id
-                ),
-            )
-            .map(
-              (message) =>
-                message.atMs,
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                first -
-                second,
-            )[0] ||
-          lead.outreachSentAtMs ||
-          0;
-
-        const incomingAfterSend =
-          chat.messages
-            .filter(
-              (message) =>
-                message.direction ===
-                  "incoming" &&
-                (
-                  !campaignSendAtMs ||
-                  message.atMs >=
-                    campaignSendAtMs
-                ),
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                second.atMs -
-                first.atMs,
-            )[0];
-
-        if (!incomingAfterSend) {
-          return null;
-        }
-
-        const status =
-          dashboardReplyStatus(
-            lead,
-            chat,
-            incomingAfterSend.text,
-          );
-
-        return {
-          id:
-            `${chat.chatId}:${incomingAfterSend.id}`,
-          leadId:
-            lead.id,
-          username:
-            lead.redditUsername,
-          copy:
-            incomingAfterSend.text,
-          status,
-          tone:
-            replyTone(status),
-          avatarUrl:
-            chat.avatarUrl ||
-            lead.avatarUrl,
-          atMs:
-            incomingAfterSend.atMs,
-        };
+        return matchesFilter && matchesQuery;
       })
-      .filter(
-        (
-          reply,
-        ): reply is DashboardReply & {
-          leadId: string;
-        } =>
-          reply !== null,
-      );
+      .sort((first, second) => {
+        const firstActivity =
+          getPostOutreachActivityMs(first);
+        const secondActivity =
+          getPostOutreachActivityMs(second);
 
-  /*
-   * One prospect counts once in Dashboard reply metrics even if they send
-   * several inbound messages. Recent responses still shows the latest
-   * inbound message from that person.
-   */
-  const latestReplyByLead =
-    new Map<
-      string,
-      DashboardReply
-    >();
+        return postSort === "oldest"
+          ? firstActivity - secondActivity
+          : secondActivity - firstActivity;
+      });
+  }, [
+    postOutreachPosts,
+    query,
+    filter,
+    postSort,
+  ]);
 
-  realCampaignReplies.forEach(
-    (reply) => {
-      const current =
-        latestReplyByLead.get(
-          reply.leadId,
-        );
+  const firstPostStatusPosition =
+    filter === "draft"
+      ? 1
+      : filter === "scheduled"
+        ? 2
+        : 0;
 
-      if (
-        !current ||
-        reply.atMs >
-          current.atMs
-      ) {
-        latestReplyByLead.set(
-          reply.leadId,
-          reply,
-        );
-      }
-    },
+  const secondPostStatusPosition =
+    filter === "failed"
+      ? 1
+      : 0;
+
+  const draftPosts = visiblePosts.filter(
+    (post) => post.listStatus === "draft",
   );
-
-  const dashboardReplies: DashboardReply[] =
-    Array.from(
-      latestReplyByLead.values(),
-    ).sort(
-      (first, second) =>
-        second.atMs -
-        first.atMs,
-    );
-
-  const interestedLeadIds =
-    new Set<string>();
-
-  const meetingLeadIds =
-    new Set<string>();
-
-  dashboardLeads.forEach(
-    (lead) => {
-      const matchingChats =
-        Object.values(
-          dashboardChatActivity,
-        ).filter(
-          (chat) =>
-            (
-              chat.leadId &&
-              chat.leadId ===
-                lead.id
-            ) ||
-            chat.username.toLowerCase() ===
-              lead.redditUsername.toLowerCase(),
-        );
-
-      const combined =
-        [
-          lead.outreachStatus,
-          lead.status,
-          lead.lastReplyStatus,
-          ...matchingChats.map(
-            (chat) =>
-              chat.intent,
-          ),
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-
-      if (
-        combined.includes(
-          "meeting",
-        ) ||
-        combined.includes(
-          "booked",
-        )
-      ) {
-        meetingLeadIds.add(
-          lead.id,
-        );
-        interestedLeadIds.add(
-          lead.id,
-        );
-        return;
-      }
-
-      if (
-        combined.includes(
-          "interested",
-        ) ||
-        combined.includes(
-          "positive",
-        ) ||
-        combined.includes(
-          "qualified",
-        ) ||
-        combined.includes(
-          "pricing",
-        ) ||
-        combined.includes(
-          "demo",
-        )
-      ) {
-        interestedLeadIds.add(
-          lead.id,
-        );
-      }
-    },
+  const scheduledPosts = visiblePosts.filter(
+    (post) => post.listStatus === "scheduled",
   );
-
-  /*
-   * Canonical first-outreach source:
-   * Campaigns/{campaignId}/Outreach/{leadId}
-   *
-   * markOutreachSuccess writes one successful send record here immediately,
-   * so the Dashboard does not have to wait for redditChats to sync before the
-   * "Outreach sent" / "DMs sent" number updates.
-   */
-  const canonicalSendByKey = new Map<string, number>();
-
-  Object.values(
-    dashboardCampaignOutreachByCampaign,
-  )
-    .flat()
-    .forEach((outreach) => {
-      if (
-        outreach.status !== "sent" ||
-        !outreach.sentAtMs
-      ) {
-        return;
-      }
-
-      const key =
-        outreach.leadId
-          ? `lead:${outreach.leadId}`
-          : `outreach:${outreach.campaignId}:${outreach.id}`;
-
-      if (!canonicalSendByKey.has(key)) {
-        canonicalSendByKey.set(
-          key,
-          outreach.sentAtMs,
-        );
-      }
-    });
-
-  /*
-   * Compatibility fallback #1: canonical redditChats/messages.
-   * New campaign sends contain the same leadId, so this deduplicates against
-   * the Outreach document instead of counting the same DM twice.
-   */
-  const campaignOutreachSendEvents =
-    Object.values(dashboardChatActivity)
-      .flatMap((chat) =>
-        chat.messages
-          .filter(
-            (message) =>
-              message.direction === "outgoing" &&
-              (
-                message.source === "campaign_outreach" ||
-                Boolean(message.campaignId) ||
-                Boolean(message.leadId)
-              ),
-          )
-          .map((message) => ({
-            key:
-              message.leadId
-                ? `lead:${message.leadId}`
-                : message.campaignId
-                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
-                  : `chat:${chat.chatId}:message:${message.id}`,
-            atMs: message.atMs,
-          })),
-      );
-
-  campaignOutreachSendEvents.forEach((event) => {
-    if (!canonicalSendByKey.has(event.key)) {
-      canonicalSendByKey.set(
-        event.key,
-        event.atMs,
-      );
-    }
-  });
-
-  /*
-   * Compatibility fallback #2: Campaign-local Leads.
-   * Keep this for older campaigns that predate Outreach audit documents.
-   */
-  Object.values(
-    dashboardCampaignAudienceByCampaign,
-  )
-    .flat()
-    .forEach((lead) => {
-      if (
-        !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
-      ) {
-        return;
-      }
-
-      if (!lead.outreachSentAtMs) {
-        return;
-      }
-
-      const key =
-        `lead:${lead.id}`;
-
-      if (!canonicalSendByKey.has(key)) {
-        canonicalSendByKey.set(
-          key,
-          lead.outreachSentAtMs,
-        );
-      }
-    });
-
-  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
-  dashboardLeads.forEach((lead) => {
-    if (!lead.outreachSentAtMs) return;
-
-    const key = `lead:${lead.id}`;
-    if (!canonicalSendByKey.has(key)) {
-      canonicalSendByKey.set(key, lead.outreachSentAtMs);
-    }
-  });
-
-  const canonicalCampaignSendTimes =
-    Array.from(canonicalSendByKey.values());
-
-  const earliestDashboardEventMs =
-    [
-      ...dashboardLeads.flatMap(
-        (lead) => [
-          lead.foundAtMs,
-          lead.outreachSentAtMs,
-          lead.lastReplyAtMs,
-        ],
-      ),
-      ...canonicalCampaignSendTimes,
-      ...dashboardReplies.map(
-        (reply) =>
-          reply.atMs,
-      ),
-      ...dashboardPayments.map(
-        (payment) =>
-          payment.paidAtMs,
-      ),
-    ]
-      .filter(
-        (value) =>
-          Number.isFinite(
-            value,
-          ) &&
-          value > 0,
-      )
-      .sort(
-        (
-          first,
-          second,
-        ) =>
-          first -
-          second,
-      )[0] ||
-    Date.now();
-
-  const dashboardPeriodRange =
-    getDashboardPeriodRange(
-      period,
-      earliestDashboardEventMs,
-    );
-
-  const periodLeads =
-    dashboardLeads.filter(
-      (lead) =>
-        inDashboardPeriod(
-          lead.foundAtMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodReplies =
-    dashboardReplies.filter(
-      (reply) =>
-        inDashboardPeriod(
-          reply.atMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodInterestedUsers =
-    new Set(
-      periodReplies
-        .filter(
-          (reply) =>
-            reply.status ===
-              "Interested" ||
-            reply.status ===
-              "Meeting",
-        )
-        .map(
-          (reply) =>
-            reply.username
-              .toLowerCase(),
-        ),
-    );
-
-  const periodPayments =
-    dashboardPayments.filter(
-      (payment) =>
-        inDashboardPeriod(
-          payment.paidAtMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodRevenue =
-    periodPayments.reduce(
-      (
-        total,
-        payment,
-      ) =>
-        total +
-        payment.amount,
-      0,
-    );
-
-  const revenueCurrency =
-    periodPayments[0]
-      ?.currency ||
-    "USD";
-
-  const periodDmCount =
-    canonicalCampaignSendTimes.filter((sentAtMs) =>
-      inDashboardPeriod(
-        sentAtMs,
-        dashboardPeriodRange,
-      ),
-    ).length;
-
-  /*
-   * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
-   * period metric. A prospect who became interested yesterday is still
-   * part of today's pipeline until they are closed/disqualified.
-   *
-   * Keep the top KPI row period-filtered, but the pipeline card uses the
-   * full current Interested/Meeting set.
-   */
-  const currentPipelineReplies =
-    dashboardReplies.filter(
-      (reply) =>
-        reply.status ===
-          "Interested" ||
-        reply.status ===
-          "Meeting",
-    );
-
-  const currentPipelineUsers =
-    new Set(
-      currentPipelineReplies.map(
-        (reply) =>
-          reply.username
-            .toLowerCase(),
-      ),
-    );
-
-  const currentPipelineInterestedAtMs =
-    currentPipelineReplies.map(
-      (reply) =>
-        reply.atMs,
-    );
-
-  const dashboardStats: DashboardStats = {
-    leadsFound:
-      periodLeads.length,
-    dmsSent:
-      periodDmCount,
-    postsPublished: 0,
-    commentsPosted: 0,
-    replies:
-      periodReplies.length,
-    interested:
-      periodInterestedUsers.size,
-    revenue:
-      periodRevenue,
-    revenueCurrency,
-    replyRate:
-      periodDmCount > 0
-        ? (
-            periodReplies.length /
-            periodDmCount
-          ) * 100
-        : 0,
-  };
-
-  const openCampaignModal = () => {
-    setCampaignModalResetKey((current) => current + 1);
-    setCampaignModalOpen(true);
-  };
-
-  const closeCampaignModal = () => {
-    setCampaignModalOpen(false);
-  };
-
-  const periodGroups = [
-    ["Today", "Yesterday", "This week", "This month", "This year"],
-    ["7 days", "30 days", "6 months", "12 months"],
-    ["All time"],
-  ];
-
-  const periodInterestedReplies =
-    periodReplies.filter(
-      (reply) =>
-        reply.status === "Interested" ||
-        reply.status === "Meeting",
-    );
-
-  const bucketStart =
-    dashboardPeriodRange.start > 0
-      ? dashboardPeriodRange.start
-      : earliestDashboardEventMs;
-
-  const bucketEnd =
-    Math.max(
-      dashboardPeriodRange.end,
-      bucketStart + 1,
-    );
-
-  const buildPostOutreachBuckets = (
-    events: Array<{ atMs: number; value?: number }>,
-    bucketCount = 12,
-  ) => {
-    const buckets = Array.from(
-      { length: bucketCount },
-      () => 0,
-    );
-
-    const duration = Math.max(
-      1,
-      bucketEnd - bucketStart,
-    );
-
-    events.forEach((event) => {
-      if (
-        !event.atMs ||
-        event.atMs < bucketStart ||
-        event.atMs >= bucketEnd
-      ) {
-        return;
-      }
-
-      const position =
-        (event.atMs - bucketStart) /
-        duration;
-
-      const bucketIndex = Math.min(
-        bucketCount - 1,
-        Math.max(
-          0,
-          Math.floor(
-            position * bucketCount,
-          ),
-        ),
-      );
-
-      buckets[bucketIndex] +=
-        Number.isFinite(event.value)
-          ? Number(event.value)
-          : 1;
-    });
-
-    return buckets;
-  };
-
-  const opportunityBuckets =
-    buildPostOutreachBuckets(
-      periodLeads.map((lead) => ({
-        atMs: lead.foundAtMs,
-      })),
-    );
-
-  const replyBuckets =
-    buildPostOutreachBuckets(
-      periodReplies.map((reply) => ({
-        atMs: reply.atMs,
-      })),
-    );
-
-  const interestedBuckets =
-    buildPostOutreachBuckets(
-      periodInterestedReplies.map(
-        (reply) => ({
-          atMs: reply.atMs,
-        }),
-      ),
-    );
-
-  const revenueBuckets =
-    buildPostOutreachBuckets(
-      periodPayments.map((payment) => ({
-        atMs: payment.paidAtMs,
-        value: payment.amount,
-      })),
-    );
-
-  const communityFitBars =
-    postOutreachCommunities
-      .slice(0, 12)
-      .map((community) =>
-        Math.max(
-          1,
-          dashboardNumber(
-            community.fitScore,
-          ),
-        ),
-      );
-
-  const publishedBuckets =
-    Array.from(
-      { length: 12 },
-      () => 0,
-    );
-
-  const postOutreachBucketLabels =
-    Array.from(
-      { length: 12 },
-      (_, index) => {
-        const bucketDuration =
-          Math.max(
-            1,
-            bucketEnd - bucketStart,
-          ) / 12;
-
-        const timestamp =
-          bucketStart +
-          bucketDuration *
-            (index + 0.5);
-
-        return new Date(
-          timestamp,
-        ).toLocaleString(
-          "en-US",
-          period === "Today" ||
-          period === "Yesterday"
-            ? {
-                month: "short",
-                day: "numeric",
-                hour: "numeric",
-                minute: "2-digit",
-              }
-            : {
-                month: "short",
-                day: "numeric",
-              },
-        );
-      },
-    );
-
-  const communityFitLabels =
-    postOutreachCommunities
-      .slice(0, 12)
-      .map(
-        (community) =>
-          `r/${community.name}`,
-      );
-
-  const postOutreachMetricCards = [
-    {
-      label: "Opportunities",
-      seriesLabel: "Opportunities",
-      value: String(periodLeads.length),
-      values: opportunityBuckets,
-      labels: postOutreachBucketLabels,
-    },
-    {
-      label: "Communities",
-      seriesLabel: "Fit score",
-      value: String(postOutreachCommunities.length),
-      values: communityFitBars,
-      labels: communityFitLabels,
-    },
-    {
-      label: "Posts published",
-      seriesLabel: "Posts",
-      value: String(dashboardStats.postsPublished),
-      values: publishedBuckets,
-      labels: postOutreachBucketLabels,
-    },
-    {
-      label: "Replies",
-      seriesLabel: "Replies",
-      value: String(dashboardStats.replies),
-      values: replyBuckets,
-      labels: postOutreachBucketLabels,
-    },
-    {
-      label: "Interested",
-      seriesLabel: "Interested",
-      value: String(dashboardStats.interested),
-      values: interestedBuckets,
-      labels: postOutreachBucketLabels,
-    },
-    {
-      label: "Revenue",
-      seriesLabel: "Revenue",
-      value: new Intl.NumberFormat(
-        "en-US",
-        {
-          style: "currency",
-          currency:
-            dashboardStats.revenueCurrency ||
-            "USD",
-          maximumFractionDigits: 0,
-        },
-      ).format(
-        dashboardStats.revenue,
-      ),
-      values: revenueBuckets,
-      labels: postOutreachBucketLabels,
-      currency:
-        dashboardStats.revenueCurrency ||
-        "USD",
-    },
-  ];
-
-  const formatPostOutreachAxis = (
-    timestamp: number,
-  ) => {
-    if (!timestamp) return "";
-
-    return new Date(
-      timestamp,
-    ).toLocaleString(
-      "en-US",
-      period === "Today" ||
-      period === "Yesterday"
-        ? {
-            hour: "numeric",
-            minute: "2-digit",
-          }
-        : {
-            month: "short",
-            day: "numeric",
-          },
-    );
-  };
+  const publishedPosts = visiblePosts.filter(
+    (post) => post.listStatus === "published",
+  );
+  const failedPosts = visiblePosts.filter(
+    (post) => post.listStatus === "failed",
+  );
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+      <style dangerouslySetInnerHTML={{ __html: css }} />
 
       <div className="v-page">
         <div className="v-root">
-          <main className="dm-page-shell">
-            <header className="dm-page-header">
-              <div>
-                <h1 className="dm-page-title">
-                  Post Outreach
-                </h1>
 
-                <p className="dm-page-subtitle">
-                  Find the right Reddit communities, prepare posts, and track what performs.
-                </p>
+          <main className="page-body">
+            <PostOutreachDashboard
+              posts={postOutreachPosts}
+              period={period}
+              setPeriod={setPeriod}
+              onCreateDraft={openCampaignModal}
+              onOpenPost={setSelectedDraft}
+              acquisitionRunning={acquisitionRunning}
+              acquisitionLoading={postOutreachCommunitiesLoading}
+              workspaceReady={workspaceReady}
+              onRunAcquisition={() => {
+                void runPostOutreachCommunityDiscovery();
+              }}
+              onStopAcquisition={() => {
+                setAcquisitionRunning(false);
+              }}
+            />
+
+            <section className="post-posts-section">
+              <div className="post-posts-toolbar">
+                <h2 className="post-posts-title">
+                  Posts
+                </h2>
+
+                <span className="post-posts-count">
+                  {visiblePosts.length}{" "}
+                  {visiblePosts.length === 1
+                    ? "post"
+                    : "posts"}
+                </span>
               </div>
 
-              <Link
-                href="/post-outreach/drafts"
-                className="dm-create-button"
-              >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 14 14"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M7 2.5V11.5M2.5 7H11.5"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
+              <div className="post-posts-tools">
+                <div className="search-wrap">
+                  <span className="search-icon">
+                    <SearchIcon />
+                  </span>
+
+                  <input
+                    className="search-input"
+                    value={query}
+                    onChange={(event) =>
+                      setQuery(
+                        event.target.value,
+                      )
+                    }
+                    placeholder=""
+                    aria-label="Search posts"
                   />
-                </svg>
-                Create draft
-              </Link>
-            </header>
-
-            <section>
-              <div className="dm-summary-row">
-                <div className="dm-summary-copy">
-                  <span>
-                    <strong>
-                      {dashboardStats.postsPublished}
-                    </strong>{" "}
-                    Published posts
-                  </span>
-
-                  <span>
-                    <strong>
-                      {postOutreachCommunities.length}
-                    </strong>{" "}
-                    Communities
-                  </span>
                 </div>
 
-                <div className="dm-summary-actions">
-                  <div className="dm-running-status">
+                <div className="post-posts-controls">
+                  <div className="post-status-segment post-status-three">
                     <span
-                      className={`dm-running-dot ${
-                        acquisitionRunning
-                          ? "live"
-                          : ""
-                      }`}
-                    />
-
-                    {postOutreachCommunitiesLoading
-                      ? "Finding communities"
-                      : acquisitionRunning
-                        ? "Running"
-                        : "Stopped"}
-                  </div>
-
-                  <div
-                    className="acquisition-switch"
-                    role="group"
-                    aria-label="Post outreach control"
-                  >
-                    <span
-                      className={`acquisition-switch-pill ${
-                        acquisitionRunning
-                          ? "run"
-                          : "stop"
-                      }`}
+                      className={`post-status-pill pos-${firstPostStatusPosition}`}
                       aria-hidden="true"
                     />
 
                     <button
                       type="button"
-                      className={`acquisition-switch-button ${
-                        acquisitionRunning
+                      title="All posts"
+                      aria-label="All posts"
+                      className={`post-status-button ${
+                        filter === "all" ||
+                        filter === "published" ||
+                        filter === "failed"
                           ? "active"
                           : ""
                       }`}
-                      onClick={() => {
-                        void runPostOutreachCommunityDiscovery();
-                      }}
-                      aria-pressed={
-                        acquisitionRunning
-                      }
-                      aria-label="Run post outreach"
-                      title={
-                        postOutreachCommunitiesLoading
-                          ? "Finding communities"
-                          : "Run post outreach"
-                      }
-                      disabled={
-                        postOutreachCommunitiesLoading ||
-                        !workspaceReady
+                      onClick={() =>
+                        setFilter(
+                          "all",
+                        )
                       }
                     >
-                      <Play
-                        className="h-[14px] w-[14px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
+                      <Layers3 />
                     </button>
 
                     <button
                       type="button"
-                      className={`acquisition-switch-button ${
-                        !acquisitionRunning
+                      title="Drafts"
+                      aria-label="Draft posts"
+                      className={`post-status-button ${
+                        filter === "draft"
                           ? "active"
                           : ""
                       }`}
-                      onClick={() => {
-                        setAcquisitionRunning(false);
-                      }}
-                      aria-pressed={
-                        !acquisitionRunning
+                      onClick={() =>
+                        setFilter(
+                          "draft",
+                        )
                       }
-                      aria-label="Stop post outreach"
-                      title="Stop post outreach"
                     >
-                      <Square
-                        className="h-[13px] w-[13px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
+                      <FileText />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Scheduled"
+                      aria-label="Scheduled posts"
+                      className={`post-status-button ${
+                        filter === "scheduled"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "scheduled",
+                        )
+                      }
+                    >
+                      <CalendarDays />
+                    </button>
+                  </div>
+
+                  <div className="post-status-segment post-status-two">
+                    <span
+                      className={`post-status-pill pos-${secondPostStatusPosition}`}
+                      aria-hidden="true"
+                    />
+
+                    <button
+                      type="button"
+                      title="Published"
+                      aria-label="Published posts"
+                      className={`post-status-button ${
+                        filter === "published"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "published",
+                        )
+                      }
+                    >
+                      <CircleCheck />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Failed"
+                      aria-label="Failed posts"
+                      className={`post-status-button ${
+                        filter === "failed"
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setFilter(
+                          "failed",
+                        )
+                      }
+                    >
+                      <CircleX />
                     </button>
                   </div>
 
                   <div
-                    className="dm-period-wrap"
-                    onBlur={(event) => {
-                      if (
-                        !event.currentTarget.contains(
-                          event.relatedTarget as
-                            | Node
-                            | null,
-                        )
-                      ) {
-                        setPeriodOpen(false);
-                      }
-                    }}
+                    className="post-filter-wrap"
+                    ref={postFilterMenuRef}
                   >
                     <button
-                      className="dm-period-button"
                       type="button"
+                      className={`post-filter-button ${
+                        postFilterMenuOpen
+                          ? "active"
+                          : ""
+                      }`}
+                      aria-label="Sort posts"
                       aria-haspopup="menu"
-                      aria-expanded={periodOpen}
+                      aria-expanded={
+                        postFilterMenuOpen
+                      }
+                      title="Sort posts"
                       onClick={() =>
-                        setPeriodOpen(
-                          (open) => !open,
+                        setPostFilterMenuOpen(
+                          (open) =>
+                            !open,
                         )
                       }
                     >
-                      {period} <Chevron />
+                      <FilterIcon />
                     </button>
 
-                    {periodOpen ? (
+                    {postFilterMenuOpen ? (
                       <div
-                        className="period-menu"
+                        className="post-filter-menu"
                         role="menu"
-                        aria-label="Period"
+                        aria-label="Sort posts"
                       >
-                        {periodGroups.map(
-                          (
-                            group,
-                            groupIndex,
-                          ) => (
-                            <React.Fragment
-                              key={groupIndex}
-                            >
-                              <div
-                                className="period-menu-group"
-                                role="group"
+                        <div className="post-filter-menu-group">
+                          <div className="post-filter-menu-label">
+                            Sort by
+                          </div>
+
+                          {(
+                            [
+                              [
+                                "latest",
+                                "Latest first",
+                              ],
+                              [
+                                "oldest",
+                                "Oldest first",
+                              ],
+                            ] as const
+                          ).map(
+                            ([
+                              value,
+                              label,
+                            ]) => (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                key={value}
+                                className="post-filter-menu-item"
+                                onClick={() => {
+                                  setPostSort(
+                                    value,
+                                  );
+                                  setPostFilterMenuOpen(
+                                    false,
+                                  );
+                                }}
                               >
-                                {groupIndex === 0 ? (
-                                  <div className="period-menu-label">
-                                    Period
-                                  </div>
+                                <span>
+                                  {label}
+                                </span>
+
+                                {postSort ===
+                                value ? (
+                                  <span
+                                    className="post-filter-selected-dot"
+                                    aria-hidden="true"
+                                  />
                                 ) : null}
-
-                                {group.map(
-                                  (option) => (
-                                    <button
-                                      key={option}
-                                      type="button"
-                                      className="period-menu-item"
-                                      role="menuitem"
-                                      onClick={() => {
-                                        setPeriod(
-                                          option,
-                                        );
-                                        setPeriodOpen(
-                                          false,
-                                        );
-                                      }}
-                                    >
-                                      <span className="period-menu-item-inner">
-                                        <span>
-                                          {option}
-                                        </span>
-
-                                        {period ===
-                                        option ? (
-                                          <span
-                                            className="period-menu-selected-dot"
-                                            aria-hidden="true"
-                                          />
-                                        ) : null}
-                                      </span>
-                                    </button>
-                                  ),
-                                )}
-                              </div>
-
-                              {groupIndex <
-                              periodGroups.length -
-                                1 ? (
-                                <div
-                                  className="period-menu-separator"
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                            </React.Fragment>
-                          ),
-                        )}
+                              </button>
+                            ),
+                          )}
+                        </div>
                       </div>
                     ) : null}
                   </div>
                 </div>
               </div>
 
-              <div className="dm-metrics-scroll">
-                <div className="dm-metrics-row">
-                  {postOutreachMetricCards.map(
-                    (metric) => {
-                      return (
-                        <div
-                          className="dm-metric-card"
-                          key={metric.label}
-                        >
-                          <div className="dm-metric-label">
-                            {metric.label}
-                          </div>
-
-                          <div className="dm-metric-value">
-                            {metric.value}
-                          </div>
-
-                          <div className="dm-mini-chart">
-                            <InteractiveMiniBarChart
-                              values={metric.values}
-                              labels={metric.labels}
-                              seriesLabel={metric.seriesLabel}
-                              currency={
-                                "currency" in metric
-                                  ? metric.currency
-                                  : undefined
-                              }
-                            />
-                          </div>
-
-                          <div className="dm-card-axis">
-                            <span>
-                              {formatPostOutreachAxis(
-                                bucketStart,
-                              )}
-                            </span>
-                            <span>
-                              {formatPostOutreachAxis(
-                                bucketEnd,
-                              )}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    },
-                  )}
+              <div className="post-table">
+                <div className="post-table-head">
+                  <span>Post</span>
+                  <span>Community</span>
+                  <span>Status</span>
+                  <span>Upvotes</span>
+                  <span>Comments</span>
+                  <span>When</span>
+                  <span />
                 </div>
-              </div>
-            </section>
 
-            <section className="dm-performance-section">
-              <div className="dm-section-heading">
-                <h2>Performance</h2>
-                <span>{period}</span>
-              </div>
-
-              <div className="dm-chart-frame">
-                <Charts
-                  key={period}
-                  timeline="today"
-                  rangeStartMs={
-                    dashboardPeriodRange.start
-                  }
-                  rangeEndMs={
-                    dashboardPeriodRange.end
-                  }
-                  rangeLabel={period}
-                  organisationId={
-                    organisationId
-                  }
-                  workspaceId={
-                    workspaceId
-                  }
-                />
-              </div>
-            </section>
-
-            <section className="dm-reports-section">
-              <div className="dm-section-heading">
-                <h2>Reports</h2>
-                <span>
-                  {postOutreachCommunities.length}{" "}
-                  {postOutreachCommunities.length ===
-                  1
-                    ? "community"
-                    : "communities"}
-                </span>
-              </div>
-
-              <div className="dm-reports-scroll">
-                <div className="dm-reports-row">
-                  <AcquisitionStatusCard
-                    activeCampaigns={
-                      dashboardCampaigns.filter(
-                        (campaign) =>
-                          campaign.active,
-                      ).length
-                    }
-                    leadDiscoveryRunning={
-                      dashboardLeadDiscoveryRunning
-                    }
+                {visiblePosts.map((post) => (
+                  <PostOutreachRow
+                    key={post.id}
+                    post={post}
+                    onOpen={setSelectedDraft}
+                    workspaceContext={workspaceContext}
                   />
+                ))}
 
-                  <ScheduledPostsCard />
-
-                  <DraftPostsCard />
-
-                  <OutreachSentCard
-                    value={
-                      dashboardStats.postsPublished
-                    }
-                  />
-
-                  <ActiveConversationsCard
-                    replies={
-                      dashboardStats.replies
-                    }
-                    outreachSent={
-                      dashboardStats.dmsSent
-                    }
-                  />
-
-                  <CommunitiesMonitoredCard
-                    communities={
-                      postOutreachCommunities
-                    }
-                    loading={
-                      postOutreachCommunitiesLoading
-                    }
-                    error={
-                      postOutreachCommunitiesError
-                    }
-                  />
-
-                  <InterestedLeadsCard
-                    leads={dashboardLeads}
-                    loading={
-                      dashboardLeadsLoading
-                    }
-                    running={
-                      dashboardLeadDiscoveryRunning
-                    }
-                    error={
-                      dashboardLeadsError
-                    }
-                    status={
-                      dashboardLeadsStatus
-                    }
-                    canRun={
-                      leadDiscoveryReady
-                    }
-                    onRun={
-                      runLeadDiscovery
-                    }
-                  />
-
-                  <LatestRepliesCard
-                    replies={dashboardReplies}
-                  />
-                </div>
+                {visiblePosts.length === 0 ? (
+                  <div className="post-table-empty">
+                    {workspaceReady ? "No posts found" : "Loading posts…"}
+                  </div>
+                ) : null}
               </div>
             </section>
           </main>
         </div>
       </div>
 
-      <CreateCampaignModal
-        key={`dashboard-create-campaign-${campaignModalResetKey}`}
-        open={campaignModalOpen}
-        hasCampaigns={
-          dashboardCampaigns.length > 0
-        }
-        canEdit={canEdit}
-        user={user}
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        role={role}
-        workspaceReady={workspaceReady}
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
-        onCreated={() => {
+      <DraftPostPanel
+        key={`draft-post-panel-${campaignModalResetKey}-${selectedDraft?.id ?? "new"}`}
+        open={campaignModalOpen || Boolean(selectedDraft)}
+        createMode={campaignModalOpen && !selectedDraft}
+        draft={selectedDraft}
+        workspaceContext={workspaceContext}
+        onClose={() => {
           setCampaignModalOpen(false);
-          setCampaignModalResetKey(
-            (current) => current + 1,
-          );
+          setSelectedDraft(null);
+        }}
+        onCreated={(draft) => {
+          setCampaignModalOpen(false);
+          setSelectedDraft(draft);
+          setCampaignModalResetKey((current) => current + 1);
         }}
       />
     </>

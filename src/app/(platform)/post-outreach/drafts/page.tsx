@@ -1352,9 +1352,9 @@ svg {
 
 .v-container {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding-inline:20px;
+  max-width:none;
+  margin:0;
+  padding-inline:28px;
 }
 
 /* Visitors header */
@@ -1476,9 +1476,9 @@ svg {
 
 .controls-wrap {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
   display:flex;
   flex-direction:column;
   gap:24px;
@@ -1498,7 +1498,7 @@ svg {
 .search-wrap {
   position:relative;
   width:100%;
-  max-width:288px;
+  max-width:360px;
 }
 
 .search-icon {
@@ -1611,9 +1611,9 @@ svg {
 /* Visitors performance-page top */
 .performance-controls-wrap {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
 }
 
 .performance-controls-row {
@@ -1854,9 +1854,9 @@ svg {
 
 .performance-summary-wrap {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
   display:flex;
   flex-direction:column;
   gap:24px;
@@ -2011,9 +2011,9 @@ svg {
 /* List controls live below the chart, like a separate People-style section */
 .list-controls-wrap {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
   display:flex;
   flex-direction:column;
   gap:24px;
@@ -2084,9 +2084,9 @@ svg {
 
 .section-heading-inner {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:8px 20px;
+  max-width:none;
+  margin:0;
+  padding:8px 28px;
   color:var(--fg-2);
   font-size:14px;
   font-weight:500;
@@ -2122,9 +2122,9 @@ svg {
   z-index:10;
   width:100%;
   height:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:0 20px;
+  max-width:none;
+  margin:0;
+  padding:0 28px;
   display:flex;
   align-items:center;
   justify-content:center;
@@ -2449,9 +2449,9 @@ svg {
 
 .empty-state {
   width:100%;
-  max-width:var(--container-3xl);
-  margin-inline:auto;
-  padding:40px 20px;
+  max-width:none;
+  margin:0;
+  padding:40px 28px;
   color:var(--fg-2);
   font-size:14px;
   text-align:center;
@@ -2524,6 +2524,22 @@ svg {
 }
 
 @media (max-width:767px) {
+  .v-container,
+  .controls-wrap,
+  .performance-controls-wrap,
+  .performance-summary-wrap,
+  .list-controls-wrap {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .section-heading-inner,
+  .campaign-row-inner,
+  .empty-state {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
   .performance-summary {
     flex-direction:column;
   }
@@ -3046,84 +3062,145 @@ svg {
   align-items:center;
   justify-content:space-between;
   gap:18px;
-  margin-bottom:14px;
+  margin-bottom:12px;
 }
 
 .post-posts-title {
   margin:0;
   color:var(--fg-4);
   font-size:19px;
+  line-height:28px;
   font-weight:500;
   letter-spacing:-.025em;
 }
 
 .post-posts-tools {
+  width:100%;
   display:flex;
   align-items:center;
-  gap:10px;
+  justify-content:space-between;
+  gap:16px;
+  margin-bottom:12px;
 }
 
 .post-posts-tools .search-wrap {
-  width:250px;
-  max-width:none;
+  width:100%;
+  max-width:360px;
 }
 
 .post-posts-tools .search-input {
+  width:100%;
+  height:32px;
   max-width:none;
-  background:#f7f7f7;
+  padding:0 12px 0 32px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:6px;
+  outline:none;
+  background:#fff;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+  color:var(--fg-4);
+  font-size:13px;
+  font-weight:400;
+  transition:
+    border-color .12s ease,
+    box-shadow .12s ease;
+}
+
+.post-posts-tools .search-input:focus {
+  outline:none;
+  border-color:rgba(24,25,37,.28);
+  box-shadow:0 0 0 2px rgba(24,25,37,.05);
 }
 
 .post-posts-tools .segment {
   height:32px;
+  padding:2px;
+  gap:1px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:#fff;
 }
 
 .post-posts-tools .segment button {
-  height:30px;
-  padding:0 10px;
+  height:26px;
+  padding:0 9px;
+  border-radius:5px;
+  color:var(--fg-2);
+  background:transparent;
+  box-shadow:none;
   font-size:12px;
+  font-weight:500;
+}
+
+.post-posts-tools .segment button:hover {
+  color:var(--fg-4);
+  background:var(--bg-a1);
+}
+
+.post-posts-tools .segment button.active {
+  color:var(--fg-4);
+  background:var(--bg-a2);
+  box-shadow:none;
 }
 
 .post-table {
+  width:100%;
   overflow:hidden;
   border:1px solid rgba(24,25,37,.11);
-  border-radius:9px;
+  border-radius:8px;
   background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
 }
 
 .post-table-head,
 .post-table-row {
+  width:100%;
   display:grid;
   grid-template-columns:minmax(0,2.25fr) minmax(115px,.72fr) minmax(110px,.68fr) 78px 84px 128px 32px;
   align-items:center;
   column-gap:16px;
-  width:100%;
-  padding:0 16px;
+  padding:0 14px;
 }
 
 .post-table-head {
-  min-height:42px;
+  min-height:38px;
+  border-bottom:1px solid rgba(24,25,37,.08);
+  background:#fafafa;
   color:var(--fg-2);
-  font-size:11px;
-  font-weight:500;
-  border-bottom:1px solid var(--bg-a1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.post-table-head > :nth-last-child(2),
+.post-table-head > :last-child {
+  text-align:right;
 }
 
 .post-table-row {
-  min-height:50px;
-  border-bottom:1px solid var(--bg-a1);
+  min-height:46px;
+  border-bottom:1px solid rgba(24,25,37,.06);
   background:#fff;
   color:var(--fg-3);
   font-size:12px;
+  line-height:18px;
   text-align:left;
   cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
 }
 
 .post-table-row:last-child {
   border-bottom:0;
 }
 
-.post-table-row:hover {
+.post-table-row:hover,
+.post-table-row:focus-visible {
   background:#fafafa;
+  outline:none;
 }
 
 .post-table-primary {
@@ -3133,9 +3210,29 @@ svg {
   gap:9px;
 }
 
+.post-platform-icon {
+  width:22px;
+  height:22px;
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:var(--bg-a1);
+  color:var(--fg-2);
+}
+
+.post-platform-icon svg {
+  width:14px;
+  height:14px;
+  stroke-width:1.5;
+}
+
 .post-table-title {
   overflow:hidden;
   color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
   font-weight:500;
   text-overflow:ellipsis;
   white-space:nowrap;
@@ -3149,8 +3246,37 @@ svg {
   white-space:nowrap;
 }
 
+.post-table-community {
+  font-size:12px;
+  line-height:18px;
+}
+
 .post-table-number {
   color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-time {
+  text-align:right;
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+}
+
+.post-table .status-pill {
+  height:24px;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+}
+
+.post-table .status-dot {
+  width:7px;
+  height:7px;
 }
 
 .post-table-actions {
@@ -3171,7 +3297,9 @@ svg {
   background:transparent;
   color:var(--fg-2);
   cursor:pointer;
-  transition:background .12s var(--ease-out),color .12s var(--ease-out);
+  transition:
+    background-color .12s ease,
+    color .12s ease;
 }
 
 .post-table-menu-button:hover,
@@ -3181,26 +3309,22 @@ svg {
 }
 
 .post-table-empty {
-  padding:70px 20px;
+  padding:44px 20px;
   color:var(--fg-2);
   text-align:center;
   font-size:13px;
+  line-height:20px;
 }
 
-@media (max-width: 1120px) {
+@media (max-width:1120px) {
   .post-dashboard,
   .post-posts-section {
     padding-left:22px;
     padding-right:22px;
   }
 
-  .post-posts-toolbar {
-    align-items:flex-start;
-    flex-direction:column;
-  }
-
   .post-posts-tools {
-    width:100%;
+    align-items:flex-start;
     flex-wrap:wrap;
   }
 
@@ -3217,7 +3341,7 @@ svg {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width:720px) {
   .post-dashboard,
   .post-posts-section {
     padding-left:16px;
@@ -3237,9 +3361,20 @@ svg {
     flex-direction:column;
   }
 
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
   .post-posts-tools,
   .post-posts-tools .search-wrap {
     width:100%;
+    max-width:none;
+  }
+
+  .post-posts-tools .segment {
+    max-width:100%;
+    overflow-x:auto;
   }
 }
 
@@ -6553,26 +6688,102 @@ export default function DraftsPage() {
             <section className="post-posts-section">
               <div className="post-posts-toolbar">
                 <h2 className="post-posts-title">Posts</h2>
+              </div>
 
-                <div className="post-posts-tools">
-                  <div className="search-wrap">
-                    <span className="search-icon"><SearchIcon /></span>
-                    <input
-                      className="search-input"
-                      value={query}
-                      onChange={(event) => setQuery(event.target.value)}
-                      placeholder="Search posts"
-                      aria-label="Search posts"
-                    />
-                  </div>
+              <div className="post-posts-tools">
+                <div className="search-wrap">
+                  <span className="search-icon">
+                    <SearchIcon />
+                  </span>
 
-                  <div className="segment">
-                    <button className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>All</button>
-                    <button className={filter === "draft" ? "active" : ""} onClick={() => setFilter("draft")}>Drafts</button>
-                    <button className={filter === "scheduled" ? "active" : ""} onClick={() => setFilter("scheduled")}>Scheduled</button>
-                    <button className={filter === "published" ? "active" : ""} onClick={() => setFilter("published")}>Published</button>
-                    <button className={filter === "failed" ? "active" : ""} onClick={() => setFilter("failed")}>Failed</button>
-                  </div>
+                  <input
+                    className="search-input"
+                    value={query}
+                    onChange={(event) =>
+                      setQuery(
+                        event.target.value,
+                      )
+                    }
+                    placeholder="Search posts"
+                    aria-label="Search posts"
+                  />
+                </div>
+
+                <div className="segment">
+                  <button
+                    className={
+                      filter === "all"
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setFilter(
+                        "all",
+                      )
+                    }
+                  >
+                    All
+                  </button>
+
+                  <button
+                    className={
+                      filter === "draft"
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setFilter(
+                        "draft",
+                      )
+                    }
+                  >
+                    Drafts
+                  </button>
+
+                  <button
+                    className={
+                      filter === "scheduled"
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setFilter(
+                        "scheduled",
+                      )
+                    }
+                  >
+                    Scheduled
+                  </button>
+
+                  <button
+                    className={
+                      filter === "published"
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setFilter(
+                        "published",
+                      )
+                    }
+                  >
+                    Published
+                  </button>
+
+                  <button
+                    className={
+                      filter === "failed"
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setFilter(
+                        "failed",
+                      )
+                    }
+                  >
+                    Failed
+                  </button>
                 </div>
               </div>
 

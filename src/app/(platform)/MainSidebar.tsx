@@ -1,4 +1,4 @@
-// src/app/(platform)/MainSidebar.tsx
+// src/app/(platform)/BanticoSidebarShell.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -36,11 +36,13 @@ import {
   Trash2,
   Store,
 } from "lucide-react";
-import { signOut } from "firebase/auth";
+import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
+  collectionGroup,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query as firestoreQuery,
@@ -59,11 +61,13 @@ import {
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
-import { useWorkspace } from "./WorkspaceContext";
 import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
+
 
 type SidebarSubItem = {
   label: string;
@@ -308,6 +312,263 @@ function normalizeStatusKey(value: unknown) {
     .replace(/^_+|_+$/g, "");
 }
 
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+  mode?: "normal" | "admin_customer";
+};
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+
+const ADMIN_MODE_KEY = "bantico:adminMode";
+const ADMIN_ORGANISATION_ID_KEY = "bantico:adminOrganisationId";
+const ADMIN_WORKSPACE_ID_KEY = "bantico:adminWorkspaceId";
+const ADMIN_WORKSPACE_CHANGE_EVENT = "bantico:workspace-context-changed";
+
+function readWorkspaceContextFromBrowser(): BanticoWorkspaceContext {
+  if (typeof window === "undefined") {
+    return {
+      organisationId: "",
+      workspaceId: "",
+      mode: "normal",
+    };
+  }
+
+  try {
+    /*
+     * Internal admin customer mode always wins while it is active.
+     *
+     * These IDs live in separate sessionStorage keys so opening a customer
+     * workspace never overwrites the admin's own Bantico workspace.
+     */
+    const adminMode =
+      window.sessionStorage.getItem(ADMIN_MODE_KEY) === "true";
+
+    const adminOrganisationId = cleanId(
+      window.sessionStorage.getItem(ADMIN_ORGANISATION_ID_KEY),
+    );
+
+    const adminWorkspaceId = cleanId(
+      window.sessionStorage.getItem(ADMIN_WORKSPACE_ID_KEY),
+    );
+
+    if (adminMode && adminOrganisationId && adminWorkspaceId) {
+      return {
+        organisationId: adminOrganisationId,
+        workspaceId: adminWorkspaceId,
+        mode: "admin_customer",
+      };
+    }
+
+    const params = new URLSearchParams(window.location.search);
+
+    let organisationId =
+      cleanId(params.get("organisationId")) ||
+      cleanId(params.get("organizationId")) ||
+      cleanId(window.sessionStorage.getItem(ORGANISATION_ID_KEY)) ||
+      cleanId(window.localStorage.getItem("banticoOrganisationId")) ||
+      cleanId(window.localStorage.getItem("organisationId"));
+
+    let workspaceId =
+      cleanId(params.get("workspaceId")) ||
+      cleanId(params.get("workSpaceId")) ||
+      cleanId(window.sessionStorage.getItem(WORKSPACE_ID_KEY)) ||
+      cleanId(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
+      cleanId(window.localStorage.getItem("workspaceId"));
+
+    if (!organisationId || !workspaceId) {
+      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
+
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft) as {
+          organisationId?: unknown;
+          organizationId?: unknown;
+          workspaceId?: unknown;
+          workSpaceId?: unknown;
+        };
+
+        organisationId =
+          organisationId ||
+          cleanId(draft.organisationId) ||
+          cleanId(draft.organizationId);
+
+        workspaceId =
+          workspaceId ||
+          cleanId(draft.workspaceId) ||
+          cleanId(draft.workSpaceId);
+      }
+    }
+
+    return {
+      organisationId,
+      workspaceId,
+      mode: "normal",
+    };
+  } catch {
+    // Browser storage should never prevent the sidebar from loading.
+    return {
+      organisationId: "",
+      workspaceId: "",
+      mode: "normal",
+    };
+  }
+}
+
+function persistWorkspaceContext(context: BanticoWorkspaceContext) {
+  if (typeof window === "undefined") return;
+
+  /*
+   * Never write an admin customer override into the normal Bantico workspace
+   * keys. Those normal keys are what let us return to the admin's own base.
+   */
+  if (context.mode === "admin_customer") return;
+
+  try {
+    window.sessionStorage.setItem(
+      ORGANISATION_ID_KEY,
+      context.organisationId,
+    );
+    window.sessionStorage.setItem(
+      WORKSPACE_ID_KEY,
+      context.workspaceId,
+    );
+
+    window.localStorage.setItem(
+      "banticoOrganisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "organisationId",
+      context.organisationId,
+    );
+    window.localStorage.setItem(
+      "bantico:selectedWorkspaceId",
+      context.workspaceId,
+    );
+    window.localStorage.setItem(
+      "workspaceId",
+      context.workspaceId,
+    );
+  } catch {
+    // Browser storage should never prevent the sidebar from loading.
+  }
+}
+
+async function resolveBanticoWorkspaceContext(
+  currentUser: User,
+): Promise<BanticoWorkspaceContext> {
+  const stored = readWorkspaceContextFromBrowser();
+
+  // Prefer the workspace selected by the app/router when both IDs are known.
+  if (stored.organisationId && stored.workspaceId) {
+    if (stored.mode !== "admin_customer") {
+      persistWorkspaceContext(stored);
+    }
+
+    return stored;
+  }
+
+  // Team/member resolution stays entirely inside the canonical Organisation tree:
+  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{personId}
+  try {
+    const peopleSnapshot = await getDocs(
+      firestoreQuery(
+        collectionGroup(db, "People"),
+        where("uid", "==", currentUser.uid),
+        limit(20),
+      ),
+    );
+
+    for (const personDocument of peopleSnapshot.docs) {
+      const person = personDocument.data() as Record<string, unknown>;
+      const status = normalizeStatusKey(person.status);
+
+      if (
+        person.active === false ||
+        status === "disabled" ||
+        status === "inactive" ||
+        status === "deleted"
+      ) {
+        continue;
+      }
+
+      const workspaceDocument = personDocument.ref.parent.parent;
+      const organisationDocument = workspaceDocument?.parent.parent;
+
+      if (
+        workspaceDocument &&
+        organisationDocument &&
+        workspaceDocument.parent.id === "WorkSpace" &&
+        organisationDocument.parent.id === "Organisation"
+      ) {
+        const context: BanticoWorkspaceContext = {
+          organisationId: organisationDocument.id,
+          workspaceId: workspaceDocument.id,
+          mode: "normal",
+        };
+
+        persistWorkspaceContext(context);
+        return context;
+      }
+    }
+  } catch (error) {
+    console.warn(
+      "Could not resolve workspace membership from Organisation/WorkSpace/People:",
+      error,
+    );
+  }
+
+  // Owner fallback also stays inside Organisation.
+  const organisationsSnapshot = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", currentUser.uid),
+      limit(10),
+    ),
+  );
+
+  for (const organisationDocument of organisationsSnapshot.docs) {
+    const workspacesSnapshot = await getDocs(
+      firestoreQuery(
+        collection(
+          db,
+          "Organisation",
+          organisationDocument.id,
+          "WorkSpace",
+        ),
+        limit(20),
+      ),
+    );
+
+    if (workspacesSnapshot.empty) continue;
+
+    const preferredWorkspace = stored.workspaceId
+      ? workspacesSnapshot.docs.find(
+          (workspaceDocument) =>
+            workspaceDocument.id === stored.workspaceId,
+        )
+      : null;
+
+    const workspaceDocument =
+      preferredWorkspace || workspacesSnapshot.docs[0];
+
+    const context: BanticoWorkspaceContext = {
+      organisationId: organisationDocument.id,
+      workspaceId: workspaceDocument.id,
+      mode: "normal",
+    };
+
+    persistWorkspaceContext(context);
+    return context;
+  }
+
+  throw new Error(
+    "Your Bantico Organisation or WorkSpace could not be found.",
+  );
+}
 
 function normalizeDomain(domain: string) {
   return domain
@@ -971,16 +1232,6 @@ function DesktopSidebar() {
     cleanId(searchParams.get("pipelineId"));
   const shellTopPx = useShellTopPx();
 
-  const {
-    user: currentUser,
-    organisationId: activeOrganisationId,
-    workspaceId: activeWorkspaceId,
-    workspaceName: adminWorkspaceName,
-    isInternalAdmin,
-    isAdminCustomerMode,
-    exitCustomerBase,
-  } = useWorkspace();
-
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -1011,8 +1262,10 @@ function DesktopSidebar() {
       return new Set();
     }
   });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [currentMemberProfile, setCurrentMemberProfile] =
     useState<DocumentData | null>(null);
+  const [hasInternalAdminAccess, setHasInternalAdminAccess] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1063,8 +1316,13 @@ function DesktopSidebar() {
   const [renameDiscoverValue, setRenameDiscoverValue] = useState("");
   const [renameDiscoverError, setRenameDiscoverError] = useState<string | null>(null);
 
-  const organisationId = cleanId(activeOrganisationId);
-  const workspaceId = cleanId(activeWorkspaceId);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+
+  const organisationId = cleanId(workspaceContext?.organisationId);
+  const workspaceId = cleanId(workspaceContext?.workspaceId);
+  const isAdminCustomerMode =
+    workspaceContext?.mode === "admin_customer";
   const effectiveProjectId = cleanId(selectedProjectId);
   const effectiveWorkspaceId = workspaceId;
 
@@ -1079,6 +1337,19 @@ function DesktopSidebar() {
       workspaceId,
     );
   }, [organisationId, workspaceId]);
+
+  const isInternalBanticoWorkspace =
+    organisationId ===
+      INTERNAL_ADMIN_ORGANISATION_ID &&
+    workspaceId ===
+      INTERNAL_ADMIN_WORKSPACE_ID;
+
+  const showInternalAdminNavigation =
+    hasInternalAdminAccess &&
+    isInternalBanticoWorkspace;
+
+  const canAccessCustomerHealthAdmin =
+    showInternalAdminNavigation;
 
   function trackSidebarEvent(
     eventName: string,
@@ -1147,7 +1418,7 @@ function DesktopSidebar() {
       },
     ];
 
-    if (isInternalAdmin) {
+    if (showInternalAdminNavigation) {
       baseItems.push({
         label: "Customer Bases",
         href: "/admin/customer-bases",
@@ -1161,21 +1432,152 @@ function DesktopSidebar() {
         items: baseItems,
       },
     ];
-  }, [isInternalAdmin]);
+  }, [showInternalAdminNavigation]);
 
   useEffect(() => {
-    if (!currentUser || typeof window === "undefined") {
-      setSelectedProjectId("");
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+
+      if (!user || typeof window === "undefined") {
+        setSelectedProjectId("");
+        return;
+      }
+
+      const storedProjectId =
+        window.localStorage.getItem(
+          "bantico:selectedProjectId",
+        ) ||
+        window.localStorage.getItem(
+          "selectedProjectId",
+        ) ||
+        "";
+
+      setSelectedProjectId(cleanId(storedProjectId));
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setHasInternalAdminAccess(false);
       return;
     }
 
-    const storedProjectId =
-      window.localStorage.getItem("bantico:selectedProjectId") ||
-      window.localStorage.getItem("selectedProjectId") ||
-      "";
+    const internalTeamMemberRef = doc(
+      db,
+      "Organisation",
+      INTERNAL_ADMIN_ORGANISATION_ID,
+      "WorkSpace",
+      INTERNAL_ADMIN_WORKSPACE_ID,
+      "People",
+      currentUser.uid,
+    );
 
-    setSelectedProjectId(cleanId(storedProjectId));
-  }, [currentUser?.uid, organisationId, workspaceId]);
+    const unsubscribe = onSnapshot(
+      internalTeamMemberRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setHasInternalAdminAccess(false);
+          return;
+        }
+
+        const member = snapshot.data() as DocumentData;
+        const status = normalizeStatusKey(member.status);
+
+        setHasInternalAdminAccess(
+          member.active !== false &&
+            status !== "disabled" &&
+            status !== "inactive" &&
+            status !== "deleted",
+        );
+      },
+      (error) => {
+        console.error("Failed to verify internal admin access:", error);
+        setHasInternalAdminAccess(false);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!currentUser) {
+      setWorkspaceContext(null);
+      return;
+    }
+
+    const clearWorkspaceScopedState = () => {
+      setWorkspaceContext(null);
+      setBusiness(null);
+      setProjects([]);
+      setLists([]);
+      setWorkspacePipelines([]);
+      setTrackedSearches([]);
+      setPipelinePostings([]);
+      setHiddenTrackedPipelineIds(new Set());
+      setDiscoverHistory([]);
+      setOpenTaskCount(0);
+      setCurrentMemberProfile(null);
+    };
+
+    const resolveWorkspace = async () => {
+      try {
+        const context = await resolveBanticoWorkspaceContext(currentUser);
+
+        if (!cancelled) {
+          setWorkspaceContext(context);
+        }
+      } catch (error) {
+        console.error(
+          "Failed to resolve Organisation WorkSpace for sidebar:",
+          error,
+        );
+
+        if (!cancelled) {
+          clearWorkspaceScopedState();
+        }
+      }
+    };
+
+    clearWorkspaceScopedState();
+    void resolveWorkspace();
+
+    const handleWorkspaceContextChanged = () => {
+      if (cancelled) return;
+
+      /*
+       * Project IDs belong to one workspace. Never carry a project selected in
+       * Bantico into OddsRabbit or another customer workspace.
+       */
+      setSelectedProjectId("");
+
+      try {
+        window.localStorage.removeItem("bantico:selectedProjectId");
+        window.localStorage.removeItem("selectedProjectId");
+      } catch {
+        // Storage cleanup should never prevent a workspace switch.
+      }
+
+      clearWorkspaceScopedState();
+      void resolveWorkspace();
+    };
+
+    window.addEventListener(
+      ADMIN_WORKSPACE_CHANGE_EVENT,
+      handleWorkspaceContextChanged,
+    );
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(
+        ADMIN_WORKSPACE_CHANGE_EVENT,
+        handleWorkspaceContextChanged,
+      );
+    };
+  }, [currentUser?.uid, pathname]);
 
   useEffect(() => {
     if (!workspaceRef || !currentUser?.uid) {
@@ -1942,7 +2344,6 @@ function DesktopSidebar() {
     business?.name ||
     business?.businessName ||
     business?.companyName ||
-    adminWorkspaceName ||
     "Workspace";
 
   const selectedProjectName = selectedProject
@@ -1992,14 +2393,42 @@ function DesktopSidebar() {
         .filter(Boolean)
     : [];
 
+  const workspaceLogo =
+    business?.logo?.url ||
+    business?.logoUrl ||
+    null;
+
   const selectedProjectLogo =
     selectedProject?.logo?.url ||
     selectedProject?.logoUrl ||
     selectedProject?.profileImageUrl ||
     selectedProject?.imageUrl ||
-    business?.logo?.url ||
-    business?.logoUrl ||
+    workspaceLogo ||
     null;
+
+  function exitAdminCustomerBase() {
+    if (typeof window === "undefined") return;
+
+    try {
+      window.sessionStorage.removeItem(ADMIN_MODE_KEY);
+      window.sessionStorage.removeItem(ADMIN_ORGANISATION_ID_KEY);
+      window.sessionStorage.removeItem(ADMIN_WORKSPACE_ID_KEY);
+
+      window.localStorage.removeItem("bantico:selectedProjectId");
+      window.localStorage.removeItem("selectedProjectId");
+    } catch {
+      // Storage cleanup should never prevent leaving a customer base.
+    }
+
+    setSelectedProjectId("");
+    setAccountMenuOpen(false);
+
+    window.dispatchEvent(
+      new CustomEvent(ADMIN_WORKSPACE_CHANGE_EVENT),
+    );
+
+    router.push("/admin/customer-bases");
+  }
 
   function renderAvatar(sizeClass = "h-[20px] w-[20px]") {
     const avatarSize = sizeClass.includes("30px") ? 30 : 20;
@@ -2768,19 +3197,35 @@ function DesktopSidebar() {
       />
 
       {isAdminCustomerMode ? (
-        <div className="mx-[8px] mb-[4px] mt-[5px] rounded-[8px] bg-[#f6f6f6] p-[7px]">
+        <div className="mx-[8px] mb-[8px] mt-[4px] rounded-[8px] bg-[#f7f7f7] px-[9px] py-[8px]">
           <div className="flex items-center gap-[7px]">
-            {business?.logo?.url || business?.logoUrl ? (
+            {workspaceLogo ? (
               <img
-                src={business?.logo?.url || business?.logoUrl}
-                alt=""
+                src={workspaceLogo}
+                alt={workspaceName}
                 width={22}
                 height={22}
+                draggable={false}
                 className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover"
+                style={{
+                  display: "block",
+                  width: "22px",
+                  height: "22px",
+                  minWidth: "22px",
+                  minHeight: "22px",
+                  maxWidth: "22px",
+                  maxHeight: "22px",
+                  objectFit: "cover",
+                  borderRadius: "5px",
+                  flex: "0 0 auto",
+                }}
               />
             ) : (
-              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
-                <Building className="h-[13px] w-[13px]" strokeWidth={1.7} />
+              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
+                <Building
+                  className="h-[13px] w-[13px]"
+                  strokeWidth={1.7}
+                />
               </span>
             )}
 
@@ -2788,6 +3233,7 @@ function DesktopSidebar() {
               <div className="truncate text-[12px] font-[550] leading-[16px] text-[#303236]">
                 {workspaceName}
               </div>
+
               <div className="text-[10.5px] leading-[14px] text-[#8a8a8a]">
                 Admin mode
               </div>
@@ -2795,15 +3241,15 @@ function DesktopSidebar() {
 
             <button
               type="button"
-              aria-label="Exit customer base"
+              onClick={exitAdminCustomerBase}
+              aria-label={`Exit ${workspaceName} customer base`}
               title="Exit customer base"
-              onClick={() => {
-                exitCustomerBase();
-                router.push("/admin/customer-bases");
-              }}
-              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777] transition-colors hover:bg-black/[0.055] hover:text-[#333]"
+              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777777] transition-colors hover:bg-black/[0.055] hover:text-[#333333]"
             >
-              <X className="h-[13px] w-[13px]" strokeWidth={1.8} />
+              <X
+                className="h-[13px] w-[13px]"
+                strokeWidth={1.8}
+              />
             </button>
           </div>
         </div>
@@ -3416,7 +3862,7 @@ function MobileTopShell() {
   );
 }
 
-export default function MainSidebar() {
+export default function BanticoSidebarShell() {
   return (
     <>
       <style>{`

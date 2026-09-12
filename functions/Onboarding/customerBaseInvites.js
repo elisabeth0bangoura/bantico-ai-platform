@@ -745,6 +745,347 @@ const sendCustomerBaseInviteEmail =
           organisationData
         );
 
+      let invitedUserRecord =
+        null;
+
+      if (!testOnly) {
+        try {
+          invitedUserRecord =
+            await adminAuth
+              .getUserByEmail(
+                ownerEmail
+              );
+        } catch (error) {
+          if (
+            error?.code !==
+            "auth/user-not-found"
+          ) {
+            throw new HttpsError(
+              "internal",
+              "Could not verify the customer Firebase account.",
+              {
+                stage:
+                  "firebase_user_lookup",
+                originalError:
+                  error?.message ||
+                  String(error),
+              }
+            );
+          }
+
+          try {
+            invitedUserRecord =
+              await adminAuth
+                .createUser({
+                  email:
+                    ownerEmail,
+                  emailVerified:
+                    false,
+                  displayName:
+                    ownerProfile.fullName ||
+                    undefined,
+                });
+          } catch (createError) {
+            throw new HttpsError(
+              "internal",
+              "Could not create the customer Firebase account.",
+              {
+                stage:
+                  "firebase_user_create",
+                originalError:
+                  createError?.message ||
+                  String(
+                    createError
+                  ),
+              }
+            );
+          }
+        }
+
+        if (
+          ownerProfile.fullName &&
+          !invitedUserRecord
+            ?.displayName
+        ) {
+          try {
+            invitedUserRecord =
+              await adminAuth
+                .updateUser(
+                  invitedUserRecord.uid,
+                  {
+                    displayName:
+                      ownerProfile.fullName,
+                  }
+                );
+          } catch (updateError) {
+            console.error(
+              "[sendCustomerBaseInviteEmail] Could not add display name to customer Auth user:",
+              updateError
+            );
+          }
+        }
+
+        const invitedUid =
+          cleanString(
+            invitedUserRecord?.uid
+          );
+
+        if (!invitedUid) {
+          throw new HttpsError(
+            "internal",
+            "Firebase did not return a customer user ID."
+          );
+        }
+
+        const personRef =
+          workspaceRef
+            .collection("People")
+            .doc(invitedUid);
+
+        try {
+          await db.runTransaction(
+            async (
+              transaction
+            ) => {
+              const [
+                freshOrganisationSnapshot,
+                freshWorkspaceSnapshot,
+                personSnapshot,
+              ] =
+                await Promise.all([
+                  transaction.get(
+                    organisationRef
+                  ),
+                  transaction.get(
+                    workspaceRef
+                  ),
+                  transaction.get(
+                    personRef
+                  ),
+                ]);
+
+              if (
+                !freshOrganisationSnapshot.exists ||
+                !freshWorkspaceSnapshot.exists
+              ) {
+                throw new HttpsError(
+                  "not-found",
+                  "The existing customer workspace no longer exists."
+                );
+              }
+
+              const freshOrganisation =
+                freshOrganisationSnapshot
+                  .data() || {};
+
+              const freshWorkspace =
+                freshWorkspaceSnapshot
+                  .data() || {};
+
+              const freshExpectedEmail =
+                normalizeEmail(
+                  freshWorkspace
+                    .pendingOwnerEmail ||
+                  freshOrganisation
+                    .pendingOwnerEmail ||
+                  freshWorkspace
+                    .ownerEmail ||
+                  freshOrganisation
+                    .ownerEmail
+                );
+
+              if (
+                freshExpectedEmail !==
+                ownerEmail
+              ) {
+                throw new HttpsError(
+                  "failed-precondition",
+                  "The customer owner email changed before the invitation was sent."
+                );
+              }
+
+              const freshOwnerUid =
+                cleanString(
+                  freshWorkspace
+                    .ownerUid ||
+                  freshOrganisation
+                    .ownerUid
+                );
+
+              const freshWorkspaceOnboarding =
+                freshWorkspace
+                  .customerOnboarding &&
+                typeof freshWorkspace
+                  .customerOnboarding ===
+                    "object"
+                  ? freshWorkspace
+                      .customerOnboarding
+                  : {};
+
+              const freshOrganisationOnboarding =
+                freshOrganisation
+                  .customerOnboarding &&
+                typeof freshOrganisation
+                  .customerOnboarding ===
+                    "object"
+                  ? freshOrganisation
+                      .customerOnboarding
+                  : {};
+
+              const freshAwaitingOwnerClaim =
+                freshWorkspaceOnboarding
+                  .awaitingOwnerClaim !==
+                    false &&
+                freshOrganisationOnboarding
+                  .awaitingOwnerClaim !==
+                    false;
+
+              if (
+                freshOwnerUid &&
+                (
+                  freshOwnerUid !==
+                    invitedUid ||
+                  !freshAwaitingOwnerClaim
+                )
+              ) {
+                throw new HttpsError(
+                  "failed-precondition",
+                  "This customer base already has an active owner."
+                );
+              }
+
+              const freshPendingOwnerUid =
+                cleanString(
+                  freshWorkspace
+                    .pendingOwnerUid ||
+                  freshOrganisation
+                    .pendingOwnerUid
+                );
+
+              if (
+                freshPendingOwnerUid &&
+                freshPendingOwnerUid !==
+                  invitedUid
+              ) {
+                throw new HttpsError(
+                  "failed-precondition",
+                  "This customer workspace is already assigned to a different pending owner."
+                );
+              }
+
+              const invitedPerson = {
+                id:
+                  invitedUid,
+                personId:
+                  invitedUid,
+                uid:
+                  invitedUid,
+                organisationId,
+                workspaceId,
+                firstName:
+                  ownerProfile
+                    .firstName,
+                lastName:
+                  ownerProfile
+                    .lastName,
+                fullName:
+                  ownerProfile
+                    .fullName,
+                email:
+                  ownerEmail,
+                role:
+                  "owner",
+                isOwner:
+                  true,
+                active:
+                  false,
+                status:
+                  "invited",
+                inviteStatus:
+                  "pending",
+                customerAccessStatus:
+                  "pending",
+                professionalRole:
+                  ownerProfile
+                    .professionalRole,
+                professionalRoleLabel:
+                  ownerProfile
+                    .professionalRoleLabel,
+                profileType:
+                  "none",
+                updatedAt:
+                  FieldValue
+                    .serverTimestamp(),
+              };
+
+              if (
+                !personSnapshot.exists
+              ) {
+                invitedPerson.createdAt =
+                  FieldValue
+                    .serverTimestamp();
+              }
+
+              transaction.set(
+                personRef,
+                invitedPerson,
+                {
+                  merge:
+                    true,
+                }
+              );
+
+              const pendingOwnerUpdate = {
+                pendingOwnerUid:
+                  invitedUid,
+                pendingOwnerEmail:
+                  ownerEmail,
+                "customerOnboarding.pendingOwnerUid":
+                  invitedUid,
+                "customerOnboarding.invitedUserUid":
+                  invitedUid,
+                "customerOnboarding.awaitingOwnerClaim":
+                  true,
+                "customerOnboarding.customerAccessStatus":
+                  "pending",
+                updatedAt:
+                  FieldValue
+                    .serverTimestamp(),
+              };
+
+              transaction.update(
+                organisationRef,
+                pendingOwnerUpdate
+              );
+
+              transaction.update(
+                workspaceRef,
+                pendingOwnerUpdate
+              );
+            }
+          );
+        } catch (error) {
+          if (
+            error instanceof
+              HttpsError
+          ) {
+            throw error;
+          }
+
+          throw new HttpsError(
+            "internal",
+            "Could not assign the Firebase customer user to the existing workspace.",
+            {
+              stage:
+                "pending_workspace_assignment",
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+      }
+
       if (testOnly) {
         /*
          * Internal email-preview mode.
@@ -933,6 +1274,10 @@ No workspace ownership, customer access, or invitation state will be changed by 
             ownerEmail,
           companyName,
           ownerProfile,
+          invitedUserUid:
+            cleanString(
+              invitedUserRecord?.uid
+            ),
           tokenHash,
           status:
             "sending",
@@ -1113,6 +1458,10 @@ This invitation expires in 7 days and can only be claimed once.`,
         workspaceId,
         email:
           ownerEmail,
+        uid:
+          cleanString(
+            invitedUserRecord?.uid
+          ),
         inviteStatus:
           "sent",
         expiresAtMs,
@@ -1316,10 +1665,44 @@ const claimCustomerBaseInvite =
           organisationData.ownerUid
         );
 
-      if (existingOwnerUid) {
+      const pendingOwnerUid =
+        cleanString(
+          workspaceData.pendingOwnerUid ||
+          organisationData.pendingOwnerUid ||
+          invite.invitedUserUid
+        );
+
+      const workspaceOnboarding =
+        workspaceData.customerOnboarding &&
+        typeof workspaceData.customerOnboarding ===
+          "object"
+          ? workspaceData.customerOnboarding
+          : {};
+
+      const organisationOnboarding =
+        organisationData.customerOnboarding &&
+        typeof organisationData.customerOnboarding ===
+          "object"
+          ? organisationData.customerOnboarding
+          : {};
+
+      const awaitingOwnerClaim =
+        workspaceOnboarding
+          .awaitingOwnerClaim !== false &&
+        organisationOnboarding
+          .awaitingOwnerClaim !== false;
+
+      if (
+        existingOwnerUid &&
+        (
+          existingOwnerUid !==
+            pendingOwnerUid ||
+          !awaitingOwnerClaim
+        )
+      ) {
         throw new HttpsError(
           "failed-precondition",
-          "This customer workspace already has an owner."
+          "This customer workspace already has an active owner."
         );
       }
 
@@ -1384,40 +1767,92 @@ const claimCustomerBaseInvite =
       let userRecord;
       let createdAuthUser = false;
 
-      try {
-        userRecord =
-          await adminAuth
-            .getUserByEmail(
-              email
+      const stagedUid =
+        cleanString(
+          invite.invitedUserUid ||
+          pendingOwnerUid
+        );
+
+      if (stagedUid) {
+        try {
+          userRecord =
+            await adminAuth
+              .getUser(
+                stagedUid
+              );
+        } catch (error) {
+          if (
+            error?.code !==
+            "auth/user-not-found"
+          ) {
+            throw new HttpsError(
+              "internal",
+              "Could not verify the invited Firebase account.",
+              {
+                originalError:
+                  error?.message ||
+                  String(error),
+              }
             );
-      } catch (error) {
-        if (
-          error?.code !==
-          "auth/user-not-found"
-        ) {
-          throw new HttpsError(
-            "internal",
-            "Could not verify the customer account.",
-            {
-              originalError:
-                error?.message ||
-                String(error),
-            }
-          );
+          }
+
+          userRecord =
+            null;
         }
 
-        userRecord =
-          await adminAuth
-            .createUser({
-              email,
-              emailVerified:
-                true,
-              displayName:
-                ownerProfile.fullName ||
-                undefined,
-            });
+        if (
+          userRecord &&
+          normalizeEmail(
+            userRecord.email
+          ) !== email
+        ) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The invited Firebase account no longer matches this customer email."
+          );
+        }
+      }
 
-        createdAuthUser = true;
+      if (!userRecord) {
+        try {
+          userRecord =
+            await adminAuth
+              .getUserByEmail(
+                email
+              );
+        } catch (error) {
+          if (
+            error?.code !==
+            "auth/user-not-found"
+          ) {
+            throw new HttpsError(
+              "internal",
+              "Could not verify the customer account.",
+              {
+                originalError:
+                  error?.message ||
+                  String(error),
+              }
+            );
+          }
+
+          /*
+           * Backwards compatibility for invitations sent before the
+           * send-time Firebase provisioning change.
+           */
+          userRecord =
+            await adminAuth
+              .createUser({
+                email,
+                emailVerified:
+                  false,
+                displayName:
+                  ownerProfile.fullName ||
+                  undefined,
+              });
+
+          createdAuthUser = true;
+        }
       }
 
       if (!userRecord.emailVerified) {
@@ -1452,6 +1887,16 @@ const claimCustomerBaseInvite =
 
       const uid =
         userRecord.uid;
+
+      if (
+        stagedUid &&
+        uid !== stagedUid
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This invitation is assigned to a different Firebase user."
+        );
+      }
 
       const personRef =
         workspaceRef
@@ -1571,10 +2016,63 @@ const claimCustomerBaseInvite =
                 freshOrganisation.ownerUid
               );
 
-            if (freshOwnerUid) {
+            const freshPendingOwnerUid =
+              cleanString(
+                freshWorkspace.pendingOwnerUid ||
+                freshOrganisation.pendingOwnerUid ||
+                freshInvite.invitedUserUid
+              );
+
+            const freshWorkspaceOnboarding =
+              freshWorkspace
+                .customerOnboarding &&
+              typeof freshWorkspace
+                .customerOnboarding ===
+                  "object"
+                ? freshWorkspace
+                    .customerOnboarding
+                : {};
+
+            const freshOrganisationOnboarding =
+              freshOrganisation
+                .customerOnboarding &&
+              typeof freshOrganisation
+                .customerOnboarding ===
+                  "object"
+                ? freshOrganisation
+                    .customerOnboarding
+                : {};
+
+            const freshAwaitingOwnerClaim =
+              freshWorkspaceOnboarding
+                .awaitingOwnerClaim !==
+                  false &&
+              freshOrganisationOnboarding
+                .awaitingOwnerClaim !==
+                  false;
+
+            if (
+              freshOwnerUid &&
+              (
+                freshOwnerUid !==
+                  uid ||
+                !freshAwaitingOwnerClaim
+              )
+            ) {
               throw new HttpsError(
                 "failed-precondition",
                 "This customer workspace has already been claimed."
+              );
+            }
+
+            if (
+              freshPendingOwnerUid &&
+              freshPendingOwnerUid !==
+                uid
+            ) {
+              throw new HttpsError(
+                "failed-precondition",
+                "This invitation is assigned to a different pending workspace owner."
               );
             }
 
@@ -1600,6 +2098,10 @@ const claimCustomerBaseInvite =
               active:
                 true,
               status:
+                "active",
+              inviteStatus:
+                "claimed",
+              customerAccessStatus:
                 "active",
               professionalRole:
                 ownerProfile
@@ -1649,6 +2151,14 @@ const claimCustomerBaseInvite =
                 uid,
               ownerEmail:
                 email,
+              pendingOwnerUid:
+                FieldValue
+                  .delete(),
+              "customerOnboarding.pendingOwnerUid":
+                FieldValue
+                  .delete(),
+              "customerOnboarding.invitedUserUid":
+                uid,
               pendingOwnerEmail:
                 FieldValue
                   .delete(),
@@ -1675,6 +2185,8 @@ const claimCustomerBaseInvite =
               {
                 status:
                   "claimed",
+                invitedUserUid:
+                  uid,
                 claimedByUid:
                   uid,
                 claimedAt:

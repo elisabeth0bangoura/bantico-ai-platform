@@ -225,9 +225,8 @@ const {
 module.exports = {
 
   // Invite customer to their bases
-    sendCustomerBaseInviteEmail,
+  sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,
-
 
   // post-outreach
   findPostOutreachCommunities,

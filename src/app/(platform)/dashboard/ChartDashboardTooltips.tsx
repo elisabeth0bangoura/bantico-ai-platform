@@ -2259,14 +2259,7 @@ export function BuyerHoverTooltip({
         </div>
 
         <div className="space-y-1.5">
-          <TooltipMetricRow
-            label="Revenue"
-            value={formatMoney(
-              totalRevenue,
-              currency,
-            )}
-            dotColor="#33c758"
-          />
+      
 
           <TooltipMetricRow
             label="Sales"

@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EllipsisVertical, Loader2 } from "lucide-react";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { type User } from "firebase/auth";
 import {
   collection,
   deleteDoc,
@@ -21,7 +21,8 @@ import {
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../WorkspaceContext";
 import Charts from "./Charts";
 
 type CampaignStatus = "active" | "paused";
@@ -43,10 +44,6 @@ type Campaign = {
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
-
-const ORGANISATION_ID_SESSION_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_SESSION_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -101,198 +98,6 @@ function cleanWorkspaceId(value: unknown) {
   } catch {
     return raw;
   }
-}
-
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Storage should never block the campaign page.
-  }
-}
-
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanWorkspaceId(params.get("organisationId")) ||
-      cleanWorkspaceId(params.get("organizationId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("banticoOrganisationId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("organisationId"),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(params.get("workspaceId")) ||
-      cleanWorkspaceId(params.get("workSpaceId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("workspaceId"),
-      );
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft =
-        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanWorkspaceId(draft.organisationId) ||
-          cleanWorkspaceId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanWorkspaceId(draft.workspaceId) ||
-          cleanWorkspaceId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Ignore malformed browser storage.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readStoredWorkspaceContext();
-
-  if (stored.organisationId && stored.workspaceId) {
-    const storedWorkspaceSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        stored.organisationId,
-        "WorkSpace",
-        stored.workspaceId,
-      ),
-    );
-
-    if (storedWorkspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const organisations = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(5),
-    ),
-  );
-
-  for (const organisationDocument of organisations.docs) {
-    const organisationId = organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId =
-      cleanWorkspaceId(organisationData.currentWorkspaceId);
-
-    if (currentWorkspaceId) {
-      const currentWorkspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          currentWorkspaceId,
-        ),
-      );
-
-      if (currentWorkspaceSnapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId: currentWorkspaceId,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const workspaces = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-        ),
-        where("ownerUid", "==", user.uid),
-        limit(5),
-      ),
-    );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId: workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation/WorkSpace could not be resolved.",
-  );
 }
 
 function getWorkspaceRef(context: BanticoWorkspaceContext) {
@@ -3093,43 +2898,66 @@ function campaignPeriodToTimeline(
 }
 
 export default function CampaignsPage() {
+  const {
+    user: currentUser,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const cleanOrganisationId = cleanWorkspaceId(organisationId);
+    const cleanWorkspaceIdValue = cleanWorkspaceId(workspaceId);
+
+    if (!cleanOrganisationId || !cleanWorkspaceIdValue) {
+      return null;
+    }
+
+    return {
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceIdValue,
+    };
+  }, [organisationId, workspaceId]);
+
+  const currentUserId = currentUser?.uid ?? null;
+
   const [query, setQuery] = useState("");
   const [period, setPeriod] = useState<CampaignPeriod>("24 hours");
   const [filter, setFilter] = useState<"all" | CampaignStatus>("all");
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [campaignLeadProfiles, setCampaignLeadProfiles] =
     useState<CampaignLeadProfile[]>([]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUserId(user?.uid ?? null);
-      setWorkspaceContext(null);
-      setRedditProfiles([]);
-      setCampaigns([]);
-      setCampaignLeadProfiles([]);
+    setRedditProfiles([]);
+    setCampaigns([]);
+    setCampaignLeadProfiles([]);
 
-      if (!user) return;
+    if (
+      workspaceLoading ||
+      !currentUser ||
+      !workspaceContext
+    ) {
+      return;
+    }
 
-      void resolveWorkspaceContext(user)
-        .then((context) => {
-          setWorkspaceContext(context);
-
-          // Use the same Zernio sync used by Bantico's Reddit Chats page.
-          void callRedditChatSync(user, context).catch((error) => {
-            console.error("Could not sync Reddit profiles from Zernio:", error);
-          });
-        })
-        .catch((error) => {
-          console.error("Could not resolve Bantico workspace:", error);
-        });
+    // Sync the Reddit profile data for the selected customer workspace only.
+    void callRedditChatSync(
+      currentUser,
+      workspaceContext,
+    ).catch((error) => {
+      console.error(
+        "Could not sync Reddit profiles from Zernio:",
+        error,
+      );
     });
-
-    return unsubscribe;
-  }, []);
+  }, [
+    currentUserId,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!currentUserId || !workspaceContext) {

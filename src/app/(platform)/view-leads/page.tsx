@@ -4,26 +4,19 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { type User } from "firebase/auth";
 import {
   collection,
   doc,
-  getDoc,
-  getDocs,
-  limit,
   onSnapshot,
   query as firestoreQuery,
-  where,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
 import LeadDecisionPanel from "./panel";
-
-const ORGANISATION_ID_SESSION_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_SESSION_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+import { useWorkspace } from "../WorkspaceContext";
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -883,6 +876,381 @@ img {
     width:68px;
   }
 }
+
+/* Supabase-style Leads overview */
+.leads-supabase-shell {
+  width:100%;
+  min-width:0;
+  padding:58px 28px 120px;
+  display:flex;
+  flex-direction:column;
+  gap:42px;
+}
+
+.leads-supabase-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+}
+
+.leads-supabase-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.leads-supabase-subtitle {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.leads-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.leads-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.leads-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.leads-sync-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:var(--fg-3);
+  font-size:12px;
+  white-space:nowrap;
+}
+
+.leads-sync-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--green-4);
+}
+
+.leads-metrics-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.leads-metrics-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.leads-metrics-row {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+}
+
+.leads-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  background:#fff;
+}
+
+.leads-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.leads-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.leads-metric-label {
+  color:var(--fg-3);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.leads-metric-value {
+  margin-top:4px;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.leads-mini-chart {
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  position:relative;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+}
+
+.leads-interactive-chart {
+  position:relative;
+  width:100%;
+  height:100%;
+  min-height:112px;
+  display:flex;
+  align-items:flex-end;
+}
+
+.leads-mini-bars {
+  width:100%;
+  height:100%;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.leads-mini-bar-hit {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.leads-mini-bar-hit::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px 0;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.leads-mini-bar-hit:hover::before,
+.leads-mini-bar-hit.active::before,
+.leads-mini-bar-hit:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.leads-mini-bar-hit:focus-visible {
+  box-shadow:0 0 0 2px rgba(145,141,246,.24);
+}
+
+.leads-mini-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  background:#45cf93;
+  border-radius:1px 1px 0 0;
+  transition:height .16s ease,opacity .12s ease,filter .12s ease;
+  pointer-events:none;
+}
+
+.leads-mini-bar-hit:hover .leads-mini-bar,
+.leads-mini-bar-hit.active .leads-mini-bar,
+.leads-mini-bar-hit:focus-visible .leads-mini-bar {
+  filter:saturate(1.18) brightness(.93);
+}
+
+.leads-chart-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.98);
+  box-shadow:0 8px 24px rgba(0,0,0,.10);
+  color:var(--fg-4);
+  pointer-events:none;
+  white-space:nowrap;
+}
+
+.leads-chart-tooltip-time {
+  margin-bottom:5px;
+  color:var(--fg-3);
+  font-size:10px;
+  line-height:14px;
+}
+
+.leads-chart-tooltip-row {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr) auto;
+  align-items:center;
+  gap:6px;
+  font-size:11px;
+  line-height:15px;
+}
+
+.leads-chart-tooltip-row strong {
+  color:var(--fg-4);
+  font-weight:600;
+}
+
+.leads-chart-tooltip-swatch {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.leads-chart-tooltip-label {
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  color:var(--fg-3);
+}
+
+.leads-no-data {
+  margin:auto;
+  color:var(--fg-1);
+  font-size:11px;
+  line-height:16px;
+}
+
+.leads-card-axis {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
+}
+
+.leads-list-panel {
+  width:100%;
+  min-width:0;
+}
+
+.leads-section-heading {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:12px;
+}
+
+.leads-section-heading h2 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.leads-section-heading span {
+  color:var(--fg-2);
+  font-size:12px;
+}
+
+.leads-list-panel .controls-shell {
+  max-width:none;
+  padding:0;
+  margin:0 0 18px;
+}
+
+.leads-list-panel .list-root {
+  gap:34px;
+}
+
+.leads-list-panel .section-header-inner,
+.leads-list-panel .lead-row-inner,
+.leads-list-panel .empty-state {
+  max-width:none;
+}
+
+.leads-list-panel .section-header-inner,
+.leads-list-panel .lead-row-inner {
+  padding-left:0;
+  padding-right:0;
+}
+
+.leads-list-panel .lead-row-inner {
+  border-radius:6px;
+  padding-left:12px;
+  padding-right:12px;
+}
+
+.leads-list-panel .section-header-inner {
+  padding-left:12px;
+  padding-right:12px;
+}
+
+@media (max-width:900px) {
+  .leads-supabase-shell {
+    padding-left:18px;
+    padding-right:18px;
+  }
+
+  .leads-metric-card {
+    width:280px;
+    min-width:280px;
+    flex-basis:280px;
+  }
+}
+
+@media (max-width:640px) {
+  .leads-supabase-header {
+    flex-direction:column;
+  }
+
+  .leads-summary-row {
+    align-items:flex-start;
+  }
+
+  .leads-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+}
+
 `;
 
 function readString(value: unknown) {
@@ -900,216 +1268,6 @@ function readNumber(value: unknown) {
   }
 
   return 0;
-}
-
-function cleanWorkspaceId(value: unknown) {
-  const raw = String(value ?? "").trim();
-
-  if (
-    !raw ||
-    raw === "." ||
-    raw === ".." ||
-    raw === "/" ||
-    raw === "null" ||
-    raw === "undefined" ||
-    raw === "false" ||
-    raw === "[object Object]"
-  ) {
-    return "";
-  }
-
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage should never block the page.
-  }
-}
-
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanWorkspaceId(params.get("organisationId")) ||
-      cleanWorkspaceId(params.get("organizationId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("banticoOrganisationId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("organisationId"),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(params.get("workspaceId")) ||
-      cleanWorkspaceId(params.get("workSpaceId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("workspaceId"),
-      );
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanWorkspaceId(draft.organisationId) ||
-          cleanWorkspaceId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanWorkspaceId(draft.workspaceId) ||
-          cleanWorkspaceId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Ignore malformed browser storage.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readStoredWorkspaceContext();
-
-  if (stored.organisationId && stored.workspaceId) {
-    const storedWorkspaceSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        stored.organisationId,
-        "WorkSpace",
-        stored.workspaceId,
-      ),
-    );
-
-    if (storedWorkspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const organisations = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(5),
-    ),
-  );
-
-  for (const organisationDocument of organisations.docs) {
-    const organisationId = organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId = cleanWorkspaceId(
-      organisationData.currentWorkspaceId,
-    );
-
-    if (currentWorkspaceId) {
-      const currentWorkspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          currentWorkspaceId,
-        ),
-      );
-
-      if (currentWorkspaceSnapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId: currentWorkspaceId,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const workspaces = await getDocs(
-      firestoreQuery(
-        collection(db, "Organisation", organisationId, "WorkSpace"),
-        where("ownerUid", "==", user.uid),
-        limit(5),
-      ),
-    );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId: workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation/WorkSpace could not be resolved.",
-  );
 }
 
 function getWorkspaceRef(context: BanticoWorkspaceContext) {
@@ -2116,9 +2274,208 @@ function LeadSection({
   );
 }
 
+
+type LeadMetricChartProps = {
+  values: number[];
+  labels: string[];
+  seriesLabel: string;
+};
+
+function LeadMetricChart({
+  values,
+  labels,
+  seriesLabel,
+}: LeadMetricChartProps) {
+  const [activeIndex, setActiveIndex] =
+    useState<number | null>(null);
+
+  const maxValue = Math.max(
+    ...values,
+    0,
+  );
+
+  if (maxValue <= 0) {
+    return (
+      <div className="leads-no-data">
+        No activity yet
+      </div>
+    );
+  }
+
+  const resolvedIndex =
+    activeIndex !== null &&
+    activeIndex >= 0 &&
+    activeIndex < values.length
+      ? activeIndex
+      : null;
+
+  const tooltipLeft =
+    resolvedIndex === null
+      ? 50
+      : Math.max(
+          16,
+          Math.min(
+            84,
+            ((resolvedIndex + 0.5) /
+              Math.max(
+                values.length,
+                1,
+              )) *
+              100,
+          ),
+        );
+
+  return (
+    <div
+      className="leads-interactive-chart"
+      onMouseLeave={() =>
+        setActiveIndex(null)
+      }
+    >
+      <div
+        className="leads-mini-bars"
+        role="group"
+        aria-label={`${seriesLabel} chart`}
+      >
+        {values.map(
+          (
+            value,
+            index,
+          ) => {
+            const height =
+              maxValue > 0
+                ? Math.max(
+                    value > 0
+                      ? 8
+                      : 2,
+                    Math.round(
+                      (value /
+                        maxValue) *
+                        100,
+                    ),
+                  )
+                : 0;
+
+            const label =
+              labels[index] ||
+              `Bucket ${index + 1}`;
+
+            return (
+              <button
+                key={`${seriesLabel}-${index}`}
+                type="button"
+                className={`leads-mini-bar-hit ${
+                  resolvedIndex === index
+                    ? "active"
+                    : ""
+                }`}
+                onMouseEnter={() =>
+                  setActiveIndex(
+                    index,
+                  )
+                }
+                onFocus={() =>
+                  setActiveIndex(
+                    index,
+                  )
+                }
+                onBlur={() =>
+                  setActiveIndex(
+                    null,
+                  )
+                }
+                onClick={() =>
+                  setActiveIndex(
+                    (current) =>
+                      current ===
+                      index
+                        ? null
+                        : index,
+                  )
+                }
+                aria-label={`${label}, ${seriesLabel}: ${value}`}
+                aria-pressed={
+                  resolvedIndex ===
+                  index
+                }
+              >
+                <span
+                  className="leads-mini-bar"
+                  style={{
+                    height: `${height}%`,
+                    opacity:
+                      value > 0
+                        ? 1
+                        : 0.16,
+                  }}
+                  aria-hidden="true"
+                />
+              </button>
+            );
+          },
+        )}
+      </div>
+
+      {resolvedIndex !== null ? (
+        <div
+          className="leads-chart-tooltip"
+          style={{
+            left: `${tooltipLeft}%`,
+          }}
+          role="status"
+        >
+          <div className="leads-chart-tooltip-time">
+            {labels[
+              resolvedIndex
+            ] ||
+              `Bucket ${
+                resolvedIndex +
+                1
+              }`}
+          </div>
+
+          <div className="leads-chart-tooltip-row">
+            <span
+              className="leads-chart-tooltip-swatch"
+              aria-hidden="true"
+            />
+            <span className="leads-chart-tooltip-label">
+              {seriesLabel}
+            </span>
+            <strong>
+              {values[
+                resolvedIndex
+              ] || 0}
+            </strong>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export default function LeadsPage() {
   const searchParams = useSearchParams();
   const requestedFilter = searchParams.get("filter");
+  const {
+    user: workspaceUser,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    if (workspaceLoading || !organisationId || !workspaceId) {
+      return null;
+    }
+
+    return {
+      organisationId,
+      workspaceId,
+    };
+  }, [workspaceLoading, organisationId, workspaceId]);
+
+  const currentUserId = workspaceUser?.uid ?? null;
 
   const initialView: LeadView =
     requestedFilter === "interested"
@@ -2141,9 +2498,6 @@ export default function LeadsPage() {
   const [campaignNames, setCampaignNames] =
     useState<Record<string, string>>({});
 
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
@@ -2175,28 +2529,15 @@ export default function LeadsPage() {
 
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUserId(user?.uid ?? null);
-      setWorkspaceContext(null);
-      setRedditLeads([]);
-      setRelationshipStages({});
-      setLeadChatActivity({});
-      setCampaignNames({});
-      setSelectedLeadId(null);
-
-      if (!user) return;
-
-      void resolveWorkspaceContext(user)
-        .then((context) => {
-          setWorkspaceContext(context);
-        })
-        .catch((error) => {
-          console.error("Could not resolve Bantico workspace:", error);
-        });
-    });
-
-    return unsubscribe;
-  }, []);
+    // When the active Bantico workspace changes (for example when an internal
+    // admin enters Kevin's or Omar's customer base), clear the previous
+    // workspace data immediately so nothing from another customer flashes here.
+    setRedditLeads([]);
+    setRelationshipStages({});
+    setLeadChatActivity({});
+    setCampaignNames({});
+    setSelectedLeadId(null);
+  }, [organisationId, workspaceId]);
 
   useEffect(() => {
     if (!currentUserId || !workspaceContext) return;
@@ -2257,10 +2598,7 @@ export default function LeadsPage() {
         return;
       }
 
-      const user =
-        auth.currentUser;
-
-      if (!user) {
+      if (!workspaceUser) {
         return;
       }
 
@@ -2268,7 +2606,7 @@ export default function LeadsPage() {
 
       try {
         await syncLeadsRedditChats(
-          user,
+          workspaceUser,
           workspaceContext,
         );
       } catch (error) {
@@ -2338,6 +2676,7 @@ export default function LeadsPage() {
     };
   }, [
     currentUserId,
+    workspaceUser,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -3032,6 +3371,308 @@ export default function LeadsPage() {
   const secondSegmentPosition =
     view === "meeting" ? 1 : 0;
 
+  const leadsSent = enrichedLeads.filter(
+    (lead) =>
+      outreachLifecycleRank(
+        lead.stage,
+      ) >=
+        outreachLifecycleRank(
+          "Sent",
+        ) ||
+      lead.outreachSentAtMs > 0,
+  );
+
+  const leadsReplied =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Replied",
+        ),
+    );
+
+  const leadsInterested =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Qualified",
+        ),
+    );
+
+  const leadsMeeting =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Meeting",
+        ),
+    );
+
+  const allLeadEventTimes =
+    enrichedLeads.flatMap(
+      (lead) =>
+        [
+          lead.foundAtMs,
+          lead.outreachSentAtMs,
+          lead.lastActivityAt,
+        ].filter(
+          (timestamp) =>
+            timestamp > 0,
+        ),
+    );
+
+  const leadBucketEnd =
+    Date.now();
+
+  const leadBucketStart =
+    allLeadEventTimes.length > 0
+      ? Math.min(
+          ...allLeadEventTimes,
+        )
+      : leadBucketEnd -
+        24 *
+          60 *
+          60 *
+          1000;
+
+  const leadBucketCount = 12;
+
+  const buildLeadBuckets = (
+    timestamps: number[],
+  ) => {
+    const buckets =
+      Array.from(
+        {
+          length:
+            leadBucketCount,
+        },
+        () => 0,
+      );
+
+    const duration = Math.max(
+      1,
+      leadBucketEnd -
+        leadBucketStart,
+    );
+
+    timestamps.forEach(
+      (timestamp) => {
+        if (
+          !timestamp ||
+          timestamp <
+            leadBucketStart ||
+          timestamp >
+            leadBucketEnd
+        ) {
+          return;
+        }
+
+        const position =
+          (timestamp -
+            leadBucketStart) /
+          duration;
+
+        const bucketIndex =
+          Math.min(
+            leadBucketCount -
+              1,
+            Math.max(
+              0,
+              Math.floor(
+                position *
+                  leadBucketCount,
+              ),
+            ),
+          );
+
+        buckets[
+          bucketIndex
+        ] += 1;
+      },
+    );
+
+    return buckets;
+  };
+
+  const leadMetricLabels =
+    Array.from(
+      {
+        length:
+          leadBucketCount,
+      },
+      (_, index) => {
+        const duration =
+          Math.max(
+            1,
+            leadBucketEnd -
+              leadBucketStart,
+          );
+
+        const timestamp =
+          leadBucketStart +
+          (duration /
+            leadBucketCount) *
+            (index + 0.5);
+
+        const totalDays =
+          duration /
+          (24 *
+            60 *
+            60 *
+            1000);
+
+        return new Date(
+          timestamp,
+        ).toLocaleString(
+          "en-US",
+          totalDays <= 2
+            ? {
+                month: "short",
+                day: "numeric",
+                hour: "numeric",
+                minute:
+                  "2-digit",
+              }
+            : totalDays <= 90
+              ? {
+                  month:
+                    "short",
+                  day: "numeric",
+                }
+              : {
+                  month:
+                    "short",
+                  year: "numeric",
+                },
+        );
+      },
+    );
+
+  const leadMetricCards = [
+    {
+      label: "Leads found",
+      value: String(
+        enrichedLeads.length,
+      ),
+      values:
+        buildLeadBuckets(
+          enrichedLeads.map(
+            (lead) =>
+              lead.foundAtMs ||
+              lead.createdAtMs ||
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "DMs sent",
+      value: String(
+        leadsSent.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsSent.map(
+            (lead) =>
+              lead.outreachSentAtMs ||
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Replies",
+      value: String(
+        leadsReplied.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsReplied.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Interested",
+      value: String(
+        leadsInterested.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsInterested.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Meetings",
+      value: String(
+        leadsMeeting.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsMeeting.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+  ];
+
+  const leadReplyRate =
+    leadsSent.length > 0
+      ? Math.round(
+          (leadsReplied.length /
+            leadsSent.length) *
+            1000,
+        ) / 10
+      : 0;
+
+  const formatLeadAxis = (
+    timestamp: number,
+  ) => {
+    const duration =
+      Math.max(
+        1,
+        leadBucketEnd -
+          leadBucketStart,
+      );
+
+    const totalDays =
+      duration /
+      (24 *
+        60 *
+        60 *
+        1000);
+
+    return new Date(
+      timestamp,
+    ).toLocaleString(
+      "en-US",
+      totalDays <= 2
+        ? {
+            hour: "numeric",
+            minute: "2-digit",
+          }
+        : totalDays <= 90
+          ? {
+              month: "short",
+              day: "numeric",
+            }
+          : {
+              month: "short",
+              year: "numeric",
+            },
+    );
+  };
+
   const searchInput = (
     <div className="search-wrap">
       <span className="search-icon">
@@ -3050,216 +3691,417 @@ export default function LeadsPage() {
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{ __html: css }} />
+      <style
+        dangerouslySetInnerHTML={{
+          __html: css,
+        }}
+      />
 
       <div className="leads-page">
         <div className="leads-root">
- 
-          <div className="leads-heading">
-            <h1>Leads</h1>
-            <p>{enrichedLeads.length} people Bantico found on Reddit</p>
-          </div>
+          <main className="leads-supabase-shell">
+            <header className="leads-supabase-header">
+              <div>
+                <h1 className="leads-supabase-title">
+                  Leads
+                </h1>
 
-          <main className="leads-body">
-            <div className="controls-shell">
-              <div className="controls-row">
-                <div className="desktop-search">
-                  {searchInput}
+                <p className="leads-supabase-subtitle">
+                  People Bantico found on Reddit and their outreach progress.
+                </p>
+              </div>
+            </header>
+
+            <section>
+              <div className="leads-summary-row">
+                <div className="leads-summary-copy">
+                  <span>
+                    <strong>
+                      {enrichedLeads.length}
+                    </strong>{" "}
+                    Total leads
+                  </span>
+
+                  <span>
+                    <strong>
+                      {leadReplyRate}%
+                    </strong>{" "}
+                    Reply rate
+                  </span>
                 </div>
 
-                <div className="controls-right">
-                  <div className="segment segment-three">
-                    <span
-                      className={`segment-pill pos-${firstSegmentPosition}`}
-                    />
+                <div className="leads-sync-status">
+                  <span
+                    className="leads-sync-dot"
+                    aria-hidden="true"
+                  />
+                  Live
+                </div>
+              </div>
 
-                    <button
-                      type="button"
-                      title="All leads"
-                      aria-label="All leads"
-                      className={`segment-button ${
-                        view === "all" || view === "interested" || view === "meeting"
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() => setView("all")}
-                    >
-                      <PeopleIcon />
-                    </button>
-
-                    <button
-                      type="button"
-                      title="DMs sent"
-                      aria-label="DMs sent"
-                      className={`segment-button ${
-                        view === "sent" ? "active" : ""
-                      }`}
-                      onClick={() => setView("sent")}
-                    >
-                      <SendIcon />
-                    </button>
-
-                    <button
-                      type="button"
-                      title="Replied"
-                      aria-label="Replied"
-                      className={`segment-button ${
-                        view === "replied" ? "active" : ""
-                      }`}
-                      onClick={() => setView("replied")}
-                    >
-                      <ReplyIcon />
-                    </button>
-                  </div>
-
-                  <div className="segment segment-two">
-                    <span
-                      className={`segment-pill pos-${secondSegmentPosition}`}
-                    />
-
-                    <button
-                      type="button"
-                      title="Interested"
-                      aria-label="Interested"
-                      className={`segment-button ${
-                        view === "interested" ? "active" : ""
-                      }`}
-                      onClick={() => setView("interested")}
-                    >
-                      <InterestedIcon />
-                    </button>
-
-                    <button
-                      type="button"
-                      title="Meeting"
-                      aria-label="Meeting"
-                      className={`segment-button ${
-                        view === "meeting" ? "active" : ""
-                      }`}
-                      onClick={() => setView("meeting")}
-                    >
-                      <MeetingIcon />
-                    </button>
-                  </div>
-
-                  <div className="filter-wrap" ref={stageMenuRef}>
-                    <button
-                      type="button"
-                      className="round-button"
-                      aria-label="Filter leads"
-                      aria-haspopup="menu"
-                      aria-expanded={stageMenuOpen}
-                      onClick={() =>
-                        setStageMenuOpen((open) => !open)
-                      }
-                    >
-                      <FilterIcon />
-                    </button>
-
-                    {stageMenuOpen ? (
+              <div className="leads-metrics-scroll">
+                <div className="leads-metrics-row">
+                  {leadMetricCards.map(
+                    (metric) => (
                       <div
-                        className="filter-menu"
-                        role="menu"
-                        aria-label="Filter leads by stage"
+                        className="leads-metric-card"
+                        key={
+                          metric.label
+                        }
                       >
-                        <div className="filter-menu-group">
-                          <div className="filter-menu-label">
-                            Sort by
-                          </div>
-
-                          {[
-                            { value: "latest" as const, label: "Latest first" },
-                            { value: "oldest" as const, label: "Oldest first" },
-                          ].map((option) => (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              key={option.value}
-                              className="filter-menu-item"
-                              onClick={() => {
-                                setLeadSort(option.value);
-                                setStageMenuOpen(false);
-                              }}
-                            >
-                              <span>{option.label}</span>
-                              {leadSort === option.value ? (
-                                <span className="filter-dot" />
-                              ) : null}
-                            </button>
-                          ))}
+                        <div className="leads-metric-label">
+                          {metric.label}
                         </div>
 
-                        <div className="filter-menu-group">
-                          <div className="filter-menu-label">
-                            Filter leads by
-                          </div>
+                        <div className="leads-metric-value">
+                          {metric.value}
+                        </div>
 
-                          {[
-                            "All stages",
-                            "Not sent",
-                            "Replied",
-                            "Interested",
-                            "Meeting",
-                          ].map((option) => (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              key={option}
-                              className="filter-menu-item"
-                              onClick={() => {
-                                setStageFilter(option);
-                                setStageMenuOpen(false);
-                              }}
-                            >
-                              <span>{option}</span>
-                              {stageFilter === option ? (
-                                <span className="filter-dot" />
-                              ) : null}
-                            </button>
-                          ))}
+                        <div className="leads-mini-chart">
+                          <LeadMetricChart
+                            values={
+                              metric.values
+                            }
+                            labels={
+                              leadMetricLabels
+                            }
+                            seriesLabel={
+                              metric.label
+                            }
+                          />
+                        </div>
+
+                        <div className="leads-card-axis">
+                          <span>
+                            {formatLeadAxis(
+                              leadBucketStart,
+                            )}
+                          </span>
+
+                          <span>
+                            {formatLeadAxis(
+                              leadBucketEnd,
+                            )}
+                          </span>
                         </div>
                       </div>
-                    ) : null}
+                    ),
+                  )}
+                </div>
+              </div>
+            </section>
+
+            <section className="leads-list-panel">
+              <div className="leads-section-heading">
+                <h2>Leads</h2>
+
+                <span>
+                  {filteredLeads.length}{" "}
+                  {filteredLeads.length ===
+                  1
+                    ? "person"
+                    : "people"}
+                </span>
+              </div>
+
+              <div className="controls-shell">
+                <div className="controls-row">
+                  <div className="desktop-search">
+                    {searchInput}
+                  </div>
+
+                  <div className="controls-right">
+                    <div className="segment segment-three">
+                      <span
+                        className={`segment-pill pos-${firstSegmentPosition}`}
+                      />
+
+                      <button
+                        type="button"
+                        title="All leads"
+                        aria-label="All leads"
+                        className={`segment-button ${
+                          view ===
+                            "all" ||
+                          view ===
+                            "interested" ||
+                          view ===
+                            "meeting"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "all",
+                          )
+                        }
+                      >
+                        <PeopleIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="DMs sent"
+                        aria-label="DMs sent"
+                        className={`segment-button ${
+                          view ===
+                          "sent"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "sent",
+                          )
+                        }
+                      >
+                        <SendIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Replied"
+                        aria-label="Replied"
+                        className={`segment-button ${
+                          view ===
+                          "replied"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "replied",
+                          )
+                        }
+                      >
+                        <ReplyIcon />
+                      </button>
+                    </div>
+
+                    <div className="segment segment-two">
+                      <span
+                        className={`segment-pill pos-${secondSegmentPosition}`}
+                      />
+
+                      <button
+                        type="button"
+                        title="Interested"
+                        aria-label="Interested"
+                        className={`segment-button ${
+                          view ===
+                          "interested"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "interested",
+                          )
+                        }
+                      >
+                        <InterestedIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Meeting"
+                        aria-label="Meeting"
+                        className={`segment-button ${
+                          view ===
+                          "meeting"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "meeting",
+                          )
+                        }
+                      >
+                        <MeetingIcon />
+                      </button>
+                    </div>
+
+                    <div
+                      className="filter-wrap"
+                      ref={stageMenuRef}
+                    >
+                      <button
+                        type="button"
+                        className="round-button"
+                        aria-label="Filter leads"
+                        aria-haspopup="menu"
+                        aria-expanded={
+                          stageMenuOpen
+                        }
+                        onClick={() =>
+                          setStageMenuOpen(
+                            (open) =>
+                              !open,
+                          )
+                        }
+                      >
+                        <FilterIcon />
+                      </button>
+
+                      {stageMenuOpen ? (
+                        <div
+                          className="filter-menu"
+                          role="menu"
+                          aria-label="Filter leads by stage"
+                        >
+                          <div className="filter-menu-group">
+                            <div className="filter-menu-label">
+                              Sort by
+                            </div>
+
+                            {[
+                              {
+                                value:
+                                  "latest" as const,
+                                label:
+                                  "Latest first",
+                              },
+                              {
+                                value:
+                                  "oldest" as const,
+                                label:
+                                  "Oldest first",
+                              },
+                            ].map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  key={
+                                    option.value
+                                  }
+                                  className="filter-menu-item"
+                                  onClick={() => {
+                                    setLeadSort(
+                                      option.value,
+                                    );
+                                    setStageMenuOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option.label
+                                    }
+                                  </span>
+
+                                  {leadSort ===
+                                  option.value ? (
+                                    <span className="filter-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                          </div>
+
+                          <div className="filter-menu-group">
+                            <div className="filter-menu-label">
+                              Filter leads by
+                            </div>
+
+                            {[
+                              "All stages",
+                              "Not sent",
+                              "Replied",
+                              "Interested",
+                              "Meeting",
+                            ].map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  key={
+                                    option
+                                  }
+                                  className="filter-menu-item"
+                                  onClick={() => {
+                                    setStageFilter(
+                                      option,
+                                    );
+                                    setStageMenuOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option
+                                    }
+                                  </span>
+
+                                  {stageFilter ===
+                                  option ? (
+                                    <span className="filter-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="mobile-search">
-                {searchInput}
-              </div>
-            </div>
-
-            <div className="list-root">
-              <LeadSection
-                title="Recently found"
-                leads={recentlyActive}
-                onOpen={(lead) =>
-                  setSelectedLeadId(lead.id)
-                }
-              />
-
-              <LeadSection
-                title="Earlier"
-                leads={earlier}
-                onOpen={(lead) =>
-                  setSelectedLeadId(lead.id)
-                }
-              />
-
-              {filteredLeads.length === 0 ? (
-                <div className="empty-state">
-                  No leads found
+                <div className="mobile-search">
+                  {searchInput}
                 </div>
-              ) : null}
-            </div>
+              </div>
+
+              <div className="list-root">
+                <LeadSection
+                  title="Recently found"
+                  leads={
+                    recentlyActive
+                  }
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                />
+
+                <LeadSection
+                  title="Earlier"
+                  leads={earlier}
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                />
+
+                {filteredLeads.length ===
+                0 ? (
+                  <div className="empty-state">
+                    No leads found
+                  </div>
+                ) : null}
+              </div>
+            </section>
           </main>
         </div>
       </div>
 
       <LeadDecisionPanel
-        open={Boolean(selectedLead)}
+        open={Boolean(
+          selectedLead,
+        )}
         onClose={() =>
-          setSelectedLeadId(null)
+          setSelectedLeadId(
+            null,
+          )
         }
         lead={selectedLead}
         campaignName={

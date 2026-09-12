@@ -66,6 +66,191 @@ function readString(value) {
     : "";
 }
 
+function hasInternalAdminClaim(authContext) {
+  const token =
+    authContext &&
+    typeof authContext === "object" &&
+    authContext.token &&
+    typeof authContext.token === "object"
+      ? authContext.token
+      : {};
+
+  return (
+    token.internalAdmin === true ||
+    token.internalAccess === true ||
+    token.admin === true
+  );
+}
+
+function hasInternalAccessFlag(data) {
+  const source =
+    data &&
+    typeof data === "object"
+      ? data
+      : {};
+
+  const billing =
+    source.billing &&
+    typeof source.billing === "object"
+      ? source.billing
+      : {};
+
+  return (
+    source.internalAccess === true ||
+    billing.internalAccess === true
+  );
+}
+
+async function isInternalBanticoAdmin(authContext) {
+  const uid =
+    readString(
+      authContext?.uid
+    );
+
+  if (!uid) {
+    return false;
+  }
+
+  /*
+   * Prefer a verified Firebase custom claim when present.
+   * Never trust a client request-body flag for internal access.
+   */
+  if (hasInternalAdminClaim(authContext)) {
+    return true;
+  }
+
+  /*
+   * Owner fallback for Bantico's own internal Organisation.
+   */
+  const ownedOrganisations =
+    await db
+      .collection("Organisation")
+      .where(
+        "ownerUid",
+        "==",
+        uid
+      )
+      .limit(10)
+      .get();
+
+  for (
+    const organisationDocument
+    of ownedOrganisations.docs
+  ) {
+    const organisationData =
+      organisationDocument.data() || {};
+
+    if (
+      hasInternalAccessFlag(
+        organisationData
+      )
+    ) {
+      return true;
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection("WorkSpace")
+        .get();
+
+    for (
+      const workspaceDocument
+      of workspacesSnapshot.docs
+    ) {
+      if (
+        hasInternalAccessFlag(
+          workspaceDocument.data() || {}
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  /*
+   * Membership fallback matching Bantico's internal admin model:
+   * active People membership inside an Organisation/WorkSpace carrying
+   * internalAccess.
+   */
+  const memberships =
+    await db
+      .collectionGroup("People")
+      .where(
+        "uid",
+        "==",
+        uid
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const personDocument
+    of memberships.docs
+  ) {
+    const personData =
+      personDocument.data() || {};
+
+    const status =
+      readString(
+        personData.status
+      ).toLowerCase();
+
+    if (
+      personData.active === false ||
+      [
+        "disabled",
+        "inactive",
+        "removed",
+      ].includes(status)
+    ) {
+      continue;
+    }
+
+    const workspaceRef =
+      personDocument.ref.parent.parent;
+
+    const organisationRef =
+      workspaceRef?.parent.parent;
+
+    if (
+      !workspaceRef ||
+      !organisationRef ||
+      workspaceRef.parent.id !== "WorkSpace" ||
+      organisationRef.parent.id !== "Organisation"
+    ) {
+      continue;
+    }
+
+    const [
+      workspaceSnapshot,
+      organisationSnapshot,
+    ] = await Promise.all([
+      workspaceRef.get(),
+      organisationRef.get(),
+    ]);
+
+    if (
+      !workspaceSnapshot.exists ||
+      !organisationSnapshot.exists
+    ) {
+      continue;
+    }
+
+    if (
+      hasInternalAccessFlag(
+        workspaceSnapshot.data() || {}
+      ) ||
+      hasInternalAccessFlag(
+        organisationSnapshot.data() || {}
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 
 function getWorkspaceContextFromIntegrationSnapshot(
   integrationSnapshot
@@ -194,6 +379,7 @@ function getWorkspaceContextFromIntegrationSnapshot(
 async function validateWorkspaceAccess({
   uid,
   context,
+  allowInternalAdmin = false,
 }) {
   const {
     organisationRef,
@@ -264,7 +450,8 @@ async function validateWorkspaceAccess({
   if (
     !isOwner &&
     !isActiveWorkspacePerson &&
-    !isConnectedUser
+    !isConnectedUser &&
+    !allowInternalAdmin
   ) {
     throw new HttpsError(
       "permission-denied",
@@ -279,6 +466,7 @@ async function loadWorkspaceRedditIntegration({
   uid,
   organisationId,
   workspaceId,
+  allowInternalAdmin = false,
 }) {
   const cleanOrganisationId =
     readString(organisationId);
@@ -327,6 +515,7 @@ async function loadWorkspaceRedditIntegration({
   return validateWorkspaceAccess({
     uid,
     context,
+    allowInternalAdmin,
   });
 }
 
@@ -556,16 +745,51 @@ async function resolveWorkspaceRedditContext({
   uid,
   organisationId,
   workspaceId,
+  allowInternalAdmin = false,
 }) {
+  const cleanOrganisationId =
+    readString(organisationId);
+
+  const cleanWorkspaceId =
+    readString(workspaceId);
+
+  if (
+    allowInternalAdmin &&
+    (
+      !cleanOrganisationId ||
+      !cleanWorkspaceId
+    )
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "organisationId and workspaceId are required when an internal admin operates a customer workspace."
+    );
+  }
+
   const explicitContext =
     await loadWorkspaceRedditIntegration({
       uid,
-      organisationId,
-      workspaceId,
+      organisationId:
+        cleanOrganisationId,
+      workspaceId:
+        cleanWorkspaceId,
+      allowInternalAdmin,
     });
 
   if (explicitContext) {
     return explicitContext;
+  }
+
+  /*
+   * Internal-admin customer mode is explicit-only.
+   * Never fall back to the admin user's own Reddit connection, People
+   * membership, or Organisation ownership.
+   */
+  if (allowInternalAdmin) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The selected customer workspace does not have a valid connected Reddit integration."
+    );
   }
 
   const connectedContext =
@@ -2472,6 +2696,10 @@ const syncRedditCommentsFromZernio =
             requestedOrganisationId,
           workspaceId:
             requestedWorkspaceId,
+          allowInternalAdmin:
+            await isInternalBanticoAdmin(
+              request.auth
+            ),
         });
 
       const {

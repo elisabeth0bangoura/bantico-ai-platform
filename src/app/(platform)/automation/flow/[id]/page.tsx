@@ -3,24 +3,21 @@
 import React, {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   doc,
   getDoc,
-  getDocs,
-  limit,
   onSnapshot,
-  query as firestoreQuery,
   serverTimestamp,
   setDoc,
-  where,
 } from "firebase/firestore";
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../../WorkspaceContext";
 import {
   ArrowLeft,
   ChevronDown,
@@ -95,15 +92,6 @@ type SavedMessage = {
   updatedAt?: number;
 };
 
-const FLOW_LIBRARY_STORAGE_KEY = "bantico:automation-flows";
-
-const ORGANISATION_ID_SESSION_KEY =
-  "bantico.signup.organisationId";
-const WORKSPACE_ID_SESSION_KEY =
-  "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY =
-  "bantico_signup_draft";
-
 type BanticoWorkspaceContext = {
   organisationId: string;
   workspaceId: string;
@@ -130,208 +118,6 @@ function cleanWorkspaceId(value: unknown) {
   } catch {
     return raw;
   }
-}
-
-function persistWorkspaceContext(
-  context: BanticoWorkspaceContext,
-) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage should never block the flow editor.
-  }
-}
-
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params =
-      new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanWorkspaceId(params.get("organisationId")) ||
-      cleanWorkspaceId(params.get("organizationId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(
-          ORGANISATION_ID_SESSION_KEY,
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("banticoOrganisationId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("organisationId"),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(params.get("workspaceId")) ||
-      cleanWorkspaceId(params.get("workSpaceId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(
-          WORKSPACE_ID_SESSION_KEY,
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("workspaceId"),
-      );
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft =
-        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanWorkspaceId(draft.organisationId) ||
-          cleanWorkspaceId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanWorkspaceId(draft.workspaceId) ||
-          cleanWorkspaceId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Ignore malformed browser storage.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readStoredWorkspaceContext();
-
-  if (stored.organisationId && stored.workspaceId) {
-    const workspaceSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        stored.organisationId,
-        "WorkSpace",
-        stored.workspaceId,
-      ),
-    );
-
-    if (workspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const organisations = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(5),
-    ),
-  );
-
-  for (const organisationDocument of organisations.docs) {
-    const organisationId = organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId =
-      cleanWorkspaceId(organisationData.currentWorkspaceId);
-
-    if (currentWorkspaceId) {
-      const currentWorkspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          currentWorkspaceId,
-        ),
-      );
-
-      if (currentWorkspaceSnapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId: currentWorkspaceId,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const workspaces = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-        ),
-        where("ownerUid", "==", user.uid),
-        limit(5),
-      ),
-    );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId: workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation/WorkSpace could not be resolved.",
-  );
 }
 
 function firestoreMillis(value: unknown) {
@@ -2382,6 +2168,40 @@ function StepBody({
 export default function BanticoAutomationFlowPage() {
   const router = useRouter();
   const params = useParams<{ id: string }>();
+
+  const {
+    user,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext =
+    useMemo<BanticoWorkspaceContext | null>(() => {
+      const resolvedOrganisationId =
+        cleanWorkspaceId(organisationId);
+
+      const resolvedWorkspaceId =
+        cleanWorkspaceId(workspaceId);
+
+      if (
+        !resolvedOrganisationId ||
+        !resolvedWorkspaceId
+      ) {
+        return null;
+      }
+
+      return {
+        organisationId:
+          resolvedOrganisationId,
+        workspaceId:
+          resolvedWorkspaceId,
+      };
+    }, [
+      organisationId,
+      workspaceId,
+    ]);
+
   const flowId =
     typeof params?.id === "string" ? decodeURIComponent(params.id) : "";
 
@@ -2393,8 +2213,6 @@ export default function BanticoAutomationFlowPage() {
   const skipNextFlowAutosave = useRef(false);
 
   const [flowHydrated, setFlowHydrated] = useState(false);
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
   const [flowName, setFlowName] = useState("Automation");
   const [flowStatus, setFlowStatus] =
     useState<AutomationFlowRecord["status"]>("draft");
@@ -2440,140 +2258,108 @@ export default function BanticoAutomationFlowPage() {
   } | null>(null);
 
   useEffect(() => {
-    if (!flowId) return;
-
     let cancelled = false;
 
-    const unsubscribeAuth = onAuthStateChanged(
-      auth,
-      (user) => {
-        if (!user) {
+    /*
+     * WorkspaceContext is the single source of truth.
+     *
+     * The authenticated user only proves there is a valid session.
+     * The flow itself always loads from the currently selected customer
+     * Organisation/WorkSpace (Kevin, Omar, etc.).
+     */
+    setFlowHydrated(false);
+    setSavedMessages([]);
+    setMessagePickerNodeId(null);
+    setMessageSearch("");
+    setAddMenu(null);
+    setSelected(null);
+
+    if (workspaceLoading) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!user || !flowId || !workspaceContext) {
+      router.replace("/automation");
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const flowRef = doc(
+      db,
+      "Organisation",
+      workspaceContext.organisationId,
+      "WorkSpace",
+      workspaceContext.workspaceId,
+      "AutomationFlows",
+      flowId,
+    );
+
+    void getDoc(flowRef)
+      .then((snapshot) => {
+        if (cancelled) return;
+
+        /*
+         * Do NOT migrate a browser-local flow into a customer workspace.
+         * If this flow does not exist for the selected customer, return to
+         * that customer's Automation library instead of copying another
+         * account's local data into it.
+         */
+        if (!snapshot.exists()) {
           router.replace("/automation");
           return;
         }
 
-        setFlowHydrated(false);
+        const flow = normalizeFlowRecord({
+          ...snapshot.data(),
+          id: snapshot.id,
+        });
 
-        void resolveWorkspaceContext(user)
-          .then(async (context) => {
-            if (cancelled) return;
+        if (!flow) {
+          router.replace("/automation");
+          return;
+        }
 
-            setWorkspaceContext(context);
+        skipNextFlowAutosave.current = true;
+        setFlowName(flow.name);
+        setFlowStatus(flow.status);
+        setSteps(cloneSteps(flow.steps));
+        setEdges(cloneEdges(flow.edges));
+        setMessageSelections({
+          ...flow.messageSelections,
+        });
+        setOffsets({});
+        setSelected(null);
+        setAddMenu(null);
+        setMessagePickerNodeId(null);
+        setMessageSearch("");
+        setZoom(1);
+        setFlowHydrated(true);
+      })
+      .catch((error) => {
+        if (cancelled) return;
 
-            const flowRef = doc(
-              db,
-              "Organisation",
-              context.organisationId,
-              "WorkSpace",
-              context.workspaceId,
-              "AutomationFlows",
-              flowId,
-            );
-
-            let snapshot = await getDoc(flowRef);
-
-            /*
-             * Preserve the flow the user already built before Firebase
-             * was connected. If this flow only exists in localStorage,
-             * migrate it once into the workspace AutomationFlows collection.
-             */
-            if (!snapshot.exists() && typeof window !== "undefined") {
-              try {
-                const raw = window.localStorage.getItem(
-                  FLOW_LIBRARY_STORAGE_KEY,
-                );
-                const parsed: unknown = raw ? JSON.parse(raw) : [];
-
-                const legacyFlow = Array.isArray(parsed)
-                  ? parsed
-                      .map(normalizeFlowRecord)
-                      .filter(
-                        (
-                          flow,
-                        ): flow is AutomationFlowRecord =>
-                          flow !== null,
-                      )
-                      .find((flow) => flow.id === flowId)
-                  : undefined;
-
-                if (legacyFlow) {
-                  await setDoc(
-                    flowRef,
-                    {
-                      id: legacyFlow.id,
-                      name: legacyFlow.name,
-                      status: legacyFlow.status,
-                      active: legacyFlow.status === "active",
-                      steps: cloneSteps(legacyFlow.steps),
-                      edges: cloneEdges(legacyFlow.edges),
-                      messageSelections: {
-                        ...legacyFlow.messageSelections,
-                      },
-                      updatedAtMs: legacyFlow.updatedAt,
-                      updatedAt: serverTimestamp(),
-                      migratedFromLocalStorage: true,
-                    },
-                    { merge: true },
-                  );
-
-                  snapshot = await getDoc(flowRef);
-                }
-              } catch (error) {
-                console.error(
-                  "[Bantico Flow] Could not migrate legacy flow:",
-                  error,
-                );
-              }
-            }
-
-            if (cancelled) return;
-
-            if (!snapshot.exists()) {
-              router.replace("/automation");
-              return;
-            }
-
-            const flow = normalizeFlowRecord({
-              ...snapshot.data(),
-              id: snapshot.id,
-            });
-
-            if (!flow) {
-              router.replace("/automation");
-              return;
-            }
-
-            skipNextFlowAutosave.current = true;
-            setFlowName(flow.name);
-            setFlowStatus(flow.status);
-            setSteps(cloneSteps(flow.steps));
-            setEdges(cloneEdges(flow.edges));
-            setMessageSelections({ ...flow.messageSelections });
-            setOffsets({});
-            setSelected(null);
-            setAddMenu(null);
-            setMessagePickerNodeId(null);
-            setMessageSearch("");
-            setZoom(1);
-            setFlowHydrated(true);
-          })
-          .catch((error) => {
-            if (cancelled) return;
-
-            console.error(
-              "[Bantico Flow] Could not load flow from Firebase:",
-              error,
-            );
-            router.replace("/automation");
-          });
-      },
-    );
+        console.error(
+          "[Bantico Flow] Could not load selected customer flow from Firebase:",
+          error,
+        );
+        router.replace("/automation");
+      });
 
     return () => {
       cancelled = true;
-      unsubscribeAuth();
     };
-  }, [flowId, router]);
+  }, [
+    user?.uid,
+    workspaceLoading,
+    flowId,
+    router,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext || !flowId) {

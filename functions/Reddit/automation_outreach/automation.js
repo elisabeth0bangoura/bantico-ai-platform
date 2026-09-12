@@ -90,6 +90,140 @@ function readString(value) {
 }
 
 
+function hasInternalAdminClaim(authData) {
+  const token =
+    authData &&
+    typeof authData === "object" &&
+    authData.token &&
+    typeof authData.token === "object"
+      ? authData.token
+      : {};
+
+  return (
+    token.internalAdmin === true ||
+    token.internalAccess === true ||
+    token.admin === true
+  );
+}
+
+async function isInternalBanticoAdmin(authData) {
+  const uid =
+    readString(authData?.uid);
+
+  if (!uid) {
+    return false;
+  }
+
+  /*
+   * Prefer a verified Firebase custom claim when one exists.
+   */
+  if (hasInternalAdminClaim(authData)) {
+    return true;
+  }
+
+  /*
+   * Fallback to Bantico's existing internal-access model:
+   * an active People membership whose Organisation or WorkSpace has
+   * billing.internalAccess === true.
+   *
+   * This does NOT grant access based on a client-supplied flag.
+   */
+  const memberships =
+    await db
+      .collectionGroup("People")
+      .where(
+        "uid",
+        "==",
+        uid
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const personDocument
+    of memberships.docs
+  ) {
+    const personData =
+      personDocument.data() || {};
+
+    const status =
+      readString(
+        personData.status
+      ).toLowerCase();
+
+    if (
+      personData.active === false ||
+      [
+        "disabled",
+        "inactive",
+        "removed",
+      ].includes(status)
+    ) {
+      continue;
+    }
+
+    const workspaceRef =
+      personDocument.ref.parent.parent;
+
+    const organisationRef =
+      workspaceRef?.parent.parent;
+
+    if (
+      !workspaceRef ||
+      !organisationRef ||
+      workspaceRef.parent.id !== "WorkSpace" ||
+      organisationRef.parent.id !== "Organisation"
+    ) {
+      continue;
+    }
+
+    const [
+      workspaceSnapshot,
+      organisationSnapshot,
+    ] = await Promise.all([
+      workspaceRef.get(),
+      organisationRef.get(),
+    ]);
+
+    if (
+      !workspaceSnapshot.exists ||
+      !organisationSnapshot.exists
+    ) {
+      continue;
+    }
+
+    const workspaceData =
+      workspaceSnapshot.data() || {};
+
+    const organisationData =
+      organisationSnapshot.data() || {};
+
+    const workspaceBilling =
+      workspaceData.billing &&
+      typeof workspaceData.billing === "object"
+        ? workspaceData.billing
+        : {};
+
+    const organisationBilling =
+      organisationData.billing &&
+      typeof organisationData.billing === "object"
+        ? organisationData.billing
+        : {};
+
+    if (
+      workspaceBilling.internalAccess === true ||
+      organisationBilling.internalAccess === true ||
+      workspaceData.internalAccess === true ||
+      organisationData.internalAccess === true
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+
 function getWorkspaceContextFromIntegrationSnapshot(
   integrationSnapshot
 ) {
@@ -217,6 +351,7 @@ function getWorkspaceContextFromIntegrationSnapshot(
 async function validateWorkspaceAccess({
   uid,
   context,
+  allowInternalAdmin = false,
 }) {
   const {
     organisationRef,
@@ -287,7 +422,8 @@ async function validateWorkspaceAccess({
   if (
     !isOwner &&
     !isActiveWorkspacePerson &&
-    !isConnectedUser
+    !isConnectedUser &&
+    !allowInternalAdmin
   ) {
     throw new HttpsError(
       "permission-denied",
@@ -302,6 +438,7 @@ async function loadWorkspaceRedditIntegration({
   uid,
   organisationId,
   workspaceId,
+  allowInternalAdmin = false,
 }) {
   const cleanOrganisationId =
     readString(organisationId);
@@ -350,6 +487,7 @@ async function loadWorkspaceRedditIntegration({
   return validateWorkspaceAccess({
     uid,
     context,
+    allowInternalAdmin,
   });
 }
 
@@ -579,16 +717,56 @@ async function resolveWorkspaceRedditContext({
   uid,
   organisationId,
   workspaceId,
+  allowInternalAdmin = false,
 }) {
+  const cleanOrganisationId =
+    readString(organisationId);
+
+  const cleanWorkspaceId =
+    readString(workspaceId);
+
+  /*
+   * Internal-admin customer mode is intentionally strict.
+   * The selected customer Organisation + WorkSpace must be explicit so an
+   * admin session can never silently fall back to the admin's own Reddit
+   * connection.
+   */
+  if (
+    allowInternalAdmin &&
+    (
+      !cleanOrganisationId ||
+      !cleanWorkspaceId
+    )
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "organisationId and workspaceId are required when an internal admin operates a customer workspace."
+    );
+  }
+
   const explicitContext =
     await loadWorkspaceRedditIntegration({
       uid,
-      organisationId,
-      workspaceId,
+      organisationId:
+        cleanOrganisationId,
+      workspaceId:
+        cleanWorkspaceId,
+      allowInternalAdmin,
     });
 
   if (explicitContext) {
     return explicitContext;
+  }
+
+  /*
+   * A verified internal admin is only allowed to use the explicit customer
+   * workspace above. Never continue into UID-based discovery.
+   */
+  if (allowInternalAdmin) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The selected customer workspace does not have a valid connected Reddit integration."
+    );
   }
 
   const connectedContext =
@@ -5725,6 +5903,11 @@ const automationOutreach_runAutomationFlowsNow =
           ? request.data
           : {};
 
+      const allowInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth
+        );
+
       const context =
         await resolveWorkspaceRedditContext({
           uid: request.auth.uid,
@@ -5738,6 +5921,7 @@ const automationOutreach_runAutomationFlowsNow =
               data.workspaceId ||
               data.workSpaceId
             ),
+          allowInternalAdmin,
         });
 
       const apiKey =
@@ -5884,6 +6068,11 @@ const runRedditCampaignOutreachNow =
         );
       }
 
+      const allowInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth
+        );
+
       const context =
         await resolveWorkspaceRedditContext({
           uid: request.auth.uid,
@@ -5897,6 +6086,7 @@ const runRedditCampaignOutreachNow =
               data.workspaceId ||
               data.workSpaceId
             ),
+          allowInternalAdmin,
         });
 
       const requestedCampaignId =
@@ -5976,6 +6166,11 @@ const syncRedditChatsFromZernio =
         );
       }
 
+      const allowInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth
+        );
+
       const workspaceContext =
         await resolveWorkspaceRedditContext({
           uid,
@@ -5983,6 +6178,7 @@ const syncRedditChatsFromZernio =
             requestedOrganisationId,
           workspaceId:
             requestedWorkspaceId,
+          allowInternalAdmin,
         });
 
       const {

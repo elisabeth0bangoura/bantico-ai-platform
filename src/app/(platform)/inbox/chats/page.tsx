@@ -1,19 +1,14 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { type User } from "firebase/auth";
 import {
   collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
   onSnapshot,
-  query,
-  where,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 
 type InboxTab = "primary" | "interested" | "requests";
 
@@ -1381,47 +1376,6 @@ function normalizeMessage(
   };
 }
 
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
-
-  return {
-    organisationId:
-      cleanId(
-        window.localStorage.getItem("bantico:organisationId") ||
-        window.localStorage.getItem("organisationId") ||
-        window.localStorage.getItem("organizationId") ||
-        ""
-      ),
-    workspaceId:
-      cleanId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId") ||
-        window.localStorage.getItem("bantico:workspaceId") ||
-        window.localStorage.getItem("workspaceId") ||
-        ""
-      ),
-  };
-}
-
-function persistWorkspaceContext(
-  context: BanticoWorkspaceContext
-) {
-  if (typeof window === "undefined") return;
-
-  window.localStorage.setItem(
-    "bantico:organisationId",
-    context.organisationId
-  );
-  window.localStorage.setItem(
-    "bantico:selectedWorkspaceId",
-    context.workspaceId
-  );
-}
-
 type SyncRedditChatsResult = {
   success?: boolean;
   conversationsFound?: number;
@@ -1528,207 +1482,6 @@ async function sendRedditMessageThroughZernio(
 
   return payload.result ?? {};
 }
-
-async function resolveWorkspaceContext(
-  user: User
-): Promise<BanticoWorkspaceContext> {
-  const stored =
-    readStoredWorkspaceContext();
-
-  if (
-    stored.organisationId &&
-    stored.workspaceId
-  ) {
-    const workspaceSnapshot =
-      await getDoc(
-        doc(
-          db,
-          "Organisation",
-          stored.organisationId,
-          "WorkSpace",
-          stored.workspaceId
-        )
-      );
-
-    if (workspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const ownedOrganisations =
-    await getDocs(
-      query(
-        collection(db, "Organisation"),
-        where("ownerUid", "==", user.uid),
-        limit(5)
-      )
-    );
-
-  const selectedWorkspaceHint =
-    typeof window !== "undefined"
-      ? cleanId(
-          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
-          window.localStorage.getItem("workspaceId") ||
-          ""
-        )
-      : "";
-
-  for (
-    const organisationDocument
-    of ownedOrganisations.docs
-  ) {
-    const organisationId =
-      organisationDocument.id;
-
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId =
-      cleanId(
-        organisationData.currentWorkspaceId
-      );
-
-    for (
-      const workspaceId
-      of Array.from(
-        new Set(
-          [
-            selectedWorkspaceHint,
-            currentWorkspaceId,
-          ].filter(Boolean)
-        )
-      )
-    ) {
-      const workspaceSnapshot =
-        await getDoc(
-          doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId
-          )
-        );
-
-      if (workspaceSnapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const workspaces =
-      await getDocs(
-        query(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace"
-          ),
-          where("ownerUid", "==", user.uid),
-          limit(5)
-        )
-      );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId:
-          workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  const organisations =
-    await getDocs(
-      query(
-        collection(db, "Organisation"),
-        limit(25)
-      )
-    );
-
-  for (
-    const organisationDocument
-    of organisations.docs
-  ) {
-    const organisationId =
-      organisationDocument.id;
-
-    const workspaces =
-      await getDocs(
-        query(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace"
-          ),
-          limit(25)
-        )
-      );
-
-    for (
-      const workspaceDocument
-      of workspaces.docs
-    ) {
-      const memberSnapshot =
-        await getDoc(
-          doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceDocument.id,
-            "People",
-            user.uid
-          )
-        );
-
-      if (!memberSnapshot.exists()) {
-        continue;
-      }
-
-      const memberData =
-        memberSnapshot.data() as Record<string, unknown>;
-
-      const status =
-        cleanText(memberData.status)
-          .toLowerCase();
-
-      if (
-        memberData.active === false ||
-        status === "disabled" ||
-        status === "inactive" ||
-        status === "removed"
-      ) {
-        continue;
-      }
-
-      const context = {
-        organisationId,
-        workspaceId:
-          workspaceDocument.id,
-      };
-
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation / WorkSpace could not be found."
-  );
-}
-
 
 function SearchIcon() {
   return (
@@ -1890,6 +1643,27 @@ function IntentBadge({ value }: { value?: Conversation["intent"] }) {
 }
 
 export default function BanticoInboxPage() {
+  const {
+    user,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const cleanOrganisationId = cleanId(organisationId);
+    const cleanWorkspaceId = cleanId(workspaceId);
+
+    if (!cleanOrganisationId || !cleanWorkspaceId) {
+      return null;
+    }
+
+    return {
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceId,
+    };
+  }, [organisationId, workspaceId]);
+
   const [tab, setTab] = useState<InboxTab>("primary");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState("");
@@ -1899,8 +1673,6 @@ export default function BanticoInboxPage() {
   const messageAreaRef =
     useRef<HTMLDivElement | null>(null);
 
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
   const [conversations, setConversations] =
     useState<Conversation[]>([]);
   const [messagesByConversation, setMessagesByConversation] =
@@ -1917,62 +1689,47 @@ export default function BanticoInboxPage() {
   ];
 
   useEffect(() => {
-    let cancelled = false;
+    /*
+     * WorkspaceContext is the single source of truth.
+     * In admin customer mode this is the currently selected customer base.
+     * The signed-in Firebase user only authorizes backend calls.
+     */
+    setConversations([]);
+    setMessagesByConversation({});
+    setSelectedId("");
+    setDraft("");
+    setEmojiOpen(false);
+    setSendError("");
 
-    const unsubscribeAuth =
-      onAuthStateChanged(
-        auth,
-        (user) => {
-          if (!user) {
-            setWorkspaceContext(null);
-            setConversations([]);
-            setMessagesByConversation({});
-            setSelectedId("");
-            setInboxLoading(false);
-            setInboxError(
-              "Please sign in to load Reddit conversations."
-            );
-            return;
-          }
+    if (workspaceLoading) {
+      setInboxLoading(true);
+      setInboxError("");
+      return;
+    }
 
-          setInboxLoading(true);
-          setInboxError("");
+    if (!user) {
+      setInboxLoading(false);
+      setInboxError("Please sign in to load Reddit conversations.");
+      return;
+    }
 
-          void resolveWorkspaceContext(user)
-            .then((context) => {
-              if (cancelled) return;
-              setWorkspaceContext(context);
-            })
-            .catch((error) => {
-              if (cancelled) return;
+    if (!workspaceContext) {
+      setInboxLoading(false);
+      setInboxError("Inbox workspace could not be loaded.");
+      return;
+    }
 
-              console.error(
-                "Inbox workspace could not be resolved:",
-                error
-              );
-
-              setWorkspaceContext(null);
-              setConversations([]);
-              setMessagesByConversation({});
-              setSelectedId("");
-              setInboxLoading(false);
-              setInboxError(
-                error instanceof Error
-                  ? error.message
-                  : "Inbox workspace could not be loaded."
-              );
-            });
-        }
-      );
-
-    return () => {
-      cancelled = true;
-      unsubscribeAuth();
-    };
-  }, []);
+    setInboxLoading(true);
+    setInboxError("");
+  }, [
+    user?.uid,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
-    if (!workspaceContext) {
+    if (!workspaceContext || !user) {
       return;
     }
 
@@ -1985,12 +1742,6 @@ export default function BanticoInboxPage() {
         syncInFlight ||
         document.visibilityState === "hidden"
       ) {
-        return;
-      }
-
-      const user = auth.currentUser;
-
-      if (!user) {
         return;
       }
 
@@ -2096,12 +1847,26 @@ export default function BanticoInboxPage() {
         handleVisibilityChange
       );
     };
-  }, [workspaceContext]);
+  }, [
+    user?.uid,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext) {
+      setConversations([]);
+      setMessagesByConversation({});
+      setSelectedId("");
+      setInboxLoading(false);
       return;
     }
+
+    setConversations([]);
+    setMessagesByConversation({});
+    setSelectedId("");
+    setInboxLoading(true);
+    setInboxError("");
 
     const chatsRef =
       collection(
@@ -2507,7 +2272,10 @@ export default function BanticoInboxPage() {
       unsubscribeChats();
       clearMessageListeners();
     };
-  }, [workspaceContext]);
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const visibleConversations = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -2596,8 +2364,6 @@ export default function BanticoInboxPage() {
       );
       return;
     }
-
-    const user = auth.currentUser;
 
     if (!user) {
       setSendError("Please sign in again before sending a message.");

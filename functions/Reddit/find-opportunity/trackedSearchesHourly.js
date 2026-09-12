@@ -1866,10 +1866,11 @@ async function getWorkspaceRedditIntegration(
     readString(integrationData.connectionStatus)
       .toLowerCase();
 
-  if (
-    integrationData.connected === false ||
-    connectionStatus === "disconnected"
-  ) {
+  const connected =
+    integrationData.connected === true ||
+    connectionStatus === "connected";
+
+  if (!connected) {
     throw new Error(
       `Reddit integration at ${integrationRef.path} is not connected.`,
     );
@@ -1929,16 +1930,16 @@ async function hydrateTrackedSearch(
     redditUsername:
       readString(redditIntegration?.redditUsername) ||
       readString(redditIntegration?.username) ||
-      readString(trackedSearchData.redditUsername),
+      null,
 
     zernioProfileId:
       readString(redditIntegration?.zernioProfileId) ||
       readString(redditIntegration?.profileId) ||
-      readString(trackedSearchData.zernioProfileId),
+      null,
 
     connectedByUid:
       readString(redditIntegration?.connectedByUid) ||
-      readString(trackedSearchData.connectedByUid),
+      null,
   };
 }
 
@@ -2048,21 +2049,20 @@ async function getNewRankedPosts({
   trackedSearchRef,
   workspaceRef,
   trackedSearchData,
+  accountId,
   apiKey,
   openAiApiKey,
 }) {
-  const accountId =
-    readString(trackedSearchData.accountId) ||
-    readString(trackedSearchData.redditAccountId) ||
-    readString(trackedSearchData.zernioAccountId);
+  const canonicalAccountId =
+    readString(accountId);
 
   const query =
     readString(trackedSearchData.query) ||
     readString(trackedSearchData.searchQuery);
 
-  if (!accountId) {
+  if (!canonicalAccountId) {
     throw new Error(
-      "Tracked search is missing accountId.",
+      "The selected workspace Reddit integration is missing accountId.",
     );
   }
 
@@ -2122,7 +2122,7 @@ async function getNewRankedPosts({
     generatedQueries.map((generatedQuery) =>
       searchZernioPosts({
         apiKey,
-        accountId,
+        accountId: canonicalAccountId,
         query: generatedQuery,
         subreddit,
         restrictSubreddit,
@@ -2252,7 +2252,7 @@ async function getNewRankedPosts({
   const candidateComments =
     await collectRecentComments({
       apiKey,
-      accountId,
+      accountId: canonicalAccountId,
       posts: [...commentSourcePostMap.values()],
       cutoffCreatedUtc: lookbackStartSeconds,
     });
@@ -2363,7 +2363,7 @@ async function getNewRankedPosts({
   }
 
   return {
-    accountId,
+    accountId: canonicalAccountId,
     query,
     subreddit,
     restrictSubreddit,
@@ -2775,6 +2775,8 @@ async function runTrackedSearch({
         freshSnapshot.ref,
       workspaceRef,
       trackedSearchData,
+      accountId:
+        redditIntegration.accountId,
       apiKey: zernioApiKey,
       openAiApiKey,
     });

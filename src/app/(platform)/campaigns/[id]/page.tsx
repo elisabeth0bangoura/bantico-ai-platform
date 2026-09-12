@@ -2,22 +2,17 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { type User } from "firebase/auth";
 import {
   collection,
-  collectionGroup,
   doc,
-  getDoc,
-  getDocs,
-  limit,
   onSnapshot,
-  query as firestoreQuery,
-  where,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 import LeadDecisionPanel from "./panel";
 
 type BanticoWorkspaceContext = {
@@ -910,249 +905,6 @@ function cleanWorkspaceId(value: unknown) {
   } catch {
     return raw;
   }
-}
-
-function contextFromPeoplePath(
-  path: string,
-  data: DocumentData,
-): BanticoWorkspaceContext | null {
-  const parts = path.split("/");
-  const organisationIndex = parts.indexOf("Organisation");
-  const workspaceIndex = parts.indexOf("WorkSpace");
-
-  const organisationId =
-    cleanWorkspaceId(data.organisationId) ||
-    cleanWorkspaceId(data.organizationId) ||
-    (organisationIndex >= 0
-      ? cleanWorkspaceId(parts[organisationIndex + 1])
-      : "");
-
-  const workspaceId =
-    cleanWorkspaceId(data.workspaceId) ||
-    cleanWorkspaceId(data.workSpaceId) ||
-    (workspaceIndex >= 0
-      ? cleanWorkspaceId(parts[workspaceIndex + 1])
-      : "");
-
-  if (!organisationId || !workspaceId) {
-    return null;
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-async function workspaceContainsCampaign(
-  context: BanticoWorkspaceContext,
-  campaignId: string,
-) {
-  if (
-    !context.organisationId ||
-    !context.workspaceId ||
-    !campaignId
-  ) {
-    return false;
-  }
-
-  try {
-    const campaignSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        context.organisationId,
-        "WorkSpace",
-        context.workspaceId,
-        "Campaigns",
-        campaignId,
-      ),
-    );
-
-    return campaignSnapshot.exists();
-  } catch (error) {
-    console.error(
-      "[Bantico Campaign Leads] Could not check campaign workspace:",
-      context,
-      campaignId,
-      error,
-    );
-
-    return false;
-  }
-}
-
-async function resolveCampaignWorkspaceContext(
-  user: User,
-  campaignId: string,
-): Promise<BanticoWorkspaceContext> {
-  if (!campaignId) {
-    throw new Error("Campaign ID is missing.");
-  }
-
-  /*
-   * The campaign ID in /campaigns/[id] is the source of truth.
-   * Find the exact workspace that contains:
-   *
-   * /Organisation/{organisationId}
-   * /WorkSpace/{workspaceId}
-   * /Campaigns/{campaignId}
-   *
-   * This prevents an old/empty workspace from being selected.
-   */
-  try {
-    const organisations = await getDocs(
-      firestoreQuery(
-        collection(db, "Organisation"),
-        where("ownerUid", "==", user.uid),
-        limit(20),
-      ),
-    );
-
-    for (const organisationDocument of organisations.docs) {
-      const organisationId = organisationDocument.id;
-      const organisationData =
-        organisationDocument.data() as DocumentData;
-
-      const currentWorkspaceId = cleanWorkspaceId(
-        organisationData.currentWorkspaceId,
-      );
-
-      if (currentWorkspaceId) {
-        const currentContext = {
-          organisationId,
-          workspaceId: currentWorkspaceId,
-        };
-
-        if (
-          await workspaceContainsCampaign(
-            currentContext,
-            campaignId,
-          )
-        ) {
-          console.debug(
-            "[Bantico Campaign Leads] Resolved campaign workspace:",
-            `/Organisation/${organisationId}/WorkSpace/${currentWorkspaceId}/Campaigns/${campaignId}`,
-          );
-
-          return currentContext;
-        }
-      }
-
-      const workspaces = await getDocs(
-        firestoreQuery(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-          ),
-          limit(50),
-        ),
-      );
-
-      for (const workspaceDocument of workspaces.docs) {
-        const context = {
-          organisationId,
-          workspaceId: workspaceDocument.id,
-        };
-
-        if (
-          await workspaceContainsCampaign(
-            context,
-            campaignId,
-          )
-        ) {
-          console.debug(
-            "[Bantico Campaign Leads] Resolved campaign workspace:",
-            `/Organisation/${organisationId}/WorkSpace/${workspaceDocument.id}/Campaigns/${campaignId}`,
-          );
-
-          return context;
-        }
-      }
-    }
-  } catch (error) {
-    console.warn(
-      "[Bantico Campaign Leads] Could not search owned workspaces:",
-      error,
-    );
-  }
-
-  /*
-   * Team/member fallback.
-   * If the user does not own the workspace, inspect their People memberships
-   * and check the campaign path in each workspace.
-   */
-  try {
-    const people = await getDocs(
-      firestoreQuery(
-        collectionGroup(db, "People"),
-        where("uid", "==", user.uid),
-        limit(30),
-      ),
-    );
-
-    const seen = new Set<string>();
-
-    for (const personDocument of people.docs) {
-      const data =
-        personDocument.data() as DocumentData;
-
-      const status =
-        cleanWorkspaceId(data.status).toLowerCase();
-
-      if (
-        status === "inactive" ||
-        status === "disabled" ||
-        status === "removed"
-      ) {
-        continue;
-      }
-
-      const context =
-        contextFromPeoplePath(
-          personDocument.ref.path,
-          data,
-        );
-
-      if (!context) {
-        continue;
-      }
-
-      const key =
-        `${context.organisationId}::${context.workspaceId}`;
-
-      if (seen.has(key)) {
-        continue;
-      }
-
-      seen.add(key);
-
-      if (
-        await workspaceContainsCampaign(
-          context,
-          campaignId,
-        )
-      ) {
-        console.debug(
-          "[Bantico Campaign Leads] Resolved member campaign workspace:",
-          `/Organisation/${context.organisationId}/WorkSpace/${context.workspaceId}/Campaigns/${campaignId}`,
-        );
-
-        return context;
-      }
-    }
-  } catch (error) {
-    console.warn(
-      "[Bantico Campaign Leads] Could not search member workspaces:",
-      error,
-    );
-  }
-
-  throw new Error(
-    `Campaign ${campaignId} could not be found in any accessible Bantico workspace.`,
-  );
 }
 
 function getWorkspaceRef(context: BanticoWorkspaceContext) {
@@ -2141,6 +1893,29 @@ export default function CampaignLeadsPage() {
   const params = useParams<{ id: string | string[] }>();
   const searchParams = useSearchParams();
 
+  const {
+    user: currentUser,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const cleanOrganisationId = cleanWorkspaceId(organisationId);
+    const cleanWorkspaceIdValue = cleanWorkspaceId(workspaceId);
+
+    if (!cleanOrganisationId || !cleanWorkspaceIdValue) {
+      return null;
+    }
+
+    return {
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceIdValue,
+    };
+  }, [organisationId, workspaceId]);
+
+  const currentUserId = currentUser?.uid ?? null;
+
   const campaignId = useMemo(() => {
     const raw = params?.id;
     return cleanWorkspaceId(Array.isArray(raw) ? raw[0] : raw);
@@ -2163,10 +1938,6 @@ export default function CampaignLeadsPage() {
   const [view, setView] = useState<LeadView>(initialView);
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [stageFilter, setStageFilter] = useState("All stages");
-
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [campaignName, setCampaignName] = useState("Campaign");
   const [campaignExists, setCampaignExists] = useState<boolean | null>(null);
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
@@ -2205,39 +1976,35 @@ export default function CampaignLeadsPage() {
 
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUserId(user?.uid ?? null);
-      setWorkspaceContext(null);
-      setCampaignName("Campaign");
-      setCampaignExists(null);
-      setRedditLeads([]);
-      setCanonicalLeadDetails({});
-      setSelectedLead(null);
-      setRelationshipStages({});
-      setLeadChatActivity({});
+    /*
+     * WorkspaceContext is the only source of truth.
+     * When an internal admin opens Kevin/Omar/etc., organisationId/workspaceId
+     * already point at that customer base. Never search other workspaces from
+     * the authenticated user's ownership or People membership.
+     */
+    setCampaignName("Campaign");
+    setCampaignExists(null);
+    setRedditLeads([]);
+    setCanonicalLeadDetails({});
+    setSelectedLead(null);
+    setRelationshipStages({});
+    setLeadChatActivity({});
 
-      if (!user || !campaignId) {
-        return;
-      }
-
-      void resolveCampaignWorkspaceContext(
-        user,
-        campaignId,
-      )
-        .then((context) => {
-          setWorkspaceContext(context);
-        })
-        .catch((error) => {
-          console.error(
-            "[Bantico Campaign Leads] Could not resolve campaign workspace:",
-            error,
-          );
-          setCampaignExists(false);
-        });
-    });
-
-    return unsubscribe;
-  }, [campaignId]);
+    if (
+      workspaceLoading ||
+      !currentUser ||
+      !workspaceContext ||
+      !campaignId
+    ) {
+      return;
+    }
+  }, [
+    currentUserId,
+    workspaceLoading,
+    campaignId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!currentUserId || !workspaceContext || !campaignId) {
@@ -2414,10 +2181,7 @@ export default function CampaignLeadsPage() {
         return;
       }
 
-      const user =
-        auth.currentUser;
-
-      if (!user) {
+      if (!currentUser) {
         return;
       }
 
@@ -2426,7 +2190,7 @@ export default function CampaignLeadsPage() {
 
       try {
         await syncLeadsRedditChats(
-          user,
+          currentUser,
           workspaceContext,
         );
       } catch (error) {

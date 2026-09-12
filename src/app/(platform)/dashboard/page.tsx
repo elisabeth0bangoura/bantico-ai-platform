@@ -1,9 +1,12 @@
+
 "use client";
 
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { Building2, CheckCircle2, Copy, Globe2, Play, Square } from "lucide-react";
+import { CircleFlag } from "react-circle-flags";
+import { type User } from "firebase/auth";
 import {
   collection,
   doc,
@@ -24,6 +27,7 @@ import {
 import { auth, db } from "@/lib/firebaseClient";
 import CreateCampaignModal from "./CreateCampaignModal";
 import Charts from "./Charts";
+import { useWorkspace } from "../WorkspaceContext";
 
 /**
  * Visitors-style Bantico dashboard page.
@@ -93,11 +97,24 @@ type DashboardCampaignOutreach = {
 type DashboardStats = {
   leadsFound: number;
   dmsSent: number;
+  postsPublished: number;
+  commentsPosted: number;
   replies: number;
   interested: number;
   revenue: number;
   revenueCurrency: string;
   replyRate: number;
+};
+
+type CompanySpaceProfile = {
+  name: string;
+  websiteUrl: string;
+  description: string;
+  offering: string;
+  offeringType: string;
+  industry: string;
+  country: string;
+  logoUrl: string;
 };
 
 type DashboardPayment = {
@@ -178,9 +195,77 @@ function cleanDashboardString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function countryCodeForFlag(country: string) {
+  const value = cleanDashboardString(country);
+  if (!value) return "";
+
+  const normalized = value
+    .toLowerCase()
+    .replace(/[._-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const countryCodes: Record<string, string> = {
+    germany: "DE",
+    deutschland: "DE",
+    "united states": "US",
+    "united states of america": "US",
+    usa: "US",
+    us: "US",
+    america: "US",
+    "united kingdom": "GB",
+    uk: "GB",
+    england: "GB",
+    france: "FR",
+    italy: "IT",
+    spain: "ES",
+    ireland: "IE",
+    netherlands: "NL",
+    belgium: "BE",
+    switzerland: "CH",
+    austria: "AT",
+    sweden: "SE",
+    norway: "NO",
+    denmark: "DK",
+    finland: "FI",
+    poland: "PL",
+    portugal: "PT",
+    canada: "CA",
+    australia: "AU",
+    india: "IN",
+    japan: "JP",
+    china: "CN",
+    singapore: "SG",
+    brazil: "BR",
+    mexico: "MX",
+  };
+
+  const code =
+    /^[a-z]{2}$/i.test(value)
+      ? value.toUpperCase()
+      : countryCodes[normalized];
+
+  return code ? code.toLowerCase() : "";
+}
+
 function dashboardNumber(value: unknown) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+function formatDashboardRevenue(
+  amount: number,
+  currency = "USD",
+) {
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currency || "USD",
+      maximumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    }).format(amount);
+  } catch {
+    return `$${amount.toFixed(Number.isInteger(amount) ? 0 : 2)}`;
+  }
 }
 
 function dashboardMoneyNumber(value: unknown) {
@@ -356,33 +441,6 @@ function toDashboardPayment(
         raw.username,
       ),
   };
-}
-
-function formatDashboardRevenue(
-  amount: number,
-  currency = "USD",
-) {
-  try {
-    return new Intl.NumberFormat(
-      "en-US",
-      {
-        style: "currency",
-        currency:
-          (currency || "USD")
-            .toUpperCase(),
-        maximumFractionDigits:
-          Number.isInteger(amount)
-            ? 0
-            : 2,
-      },
-    ).format(amount);
-  } catch {
-    return `$${amount.toFixed(
-      Number.isInteger(amount)
-        ? 0
-        : 2,
-    )}`;
-  }
 }
 
 function getDashboardPeriodRange(
@@ -1463,6 +1521,57 @@ svg {
   transition: all .15s;
   cursor: pointer;
 }
+
+
+.acquisition-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+
+.acquisition-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.acquisition-switch-button:hover,
+.acquisition-switch-button.active {
+  color:var(--fg-4);
+}
+
+.acquisition-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.acquisition-switch-pill.run { right:35px; }
+.acquisition-switch-pill.stop { right:1px; }
 
 .pill-button:hover,
 .round-button:hover {
@@ -2682,6 +2791,606 @@ svg {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* Company space profile: Supabase project-overview layout */
+.sb-company-space {
+  width:100%;
+  padding:42px 28px 20px;
+  display:grid;
+  grid-template-columns:minmax(520px,.98fr) minmax(520px,1.02fr);
+  gap:56px;
+  align-items:stretch;
+}
+
+.sb-company-profile {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  padding:18px 18px 18px 18px;
+}
+
+.sb-company-header {
+  min-width:0;
+  margin-bottom:28px;
+}
+
+.sb-company-name {
+  margin:0;
+  max-width:100%;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.sb-company-url-row {
+  min-height:32px;
+  margin-top:6px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.sb-company-url {
+  min-width:0;
+  color:var(--fg-3);
+  font-size:14px;
+  line-height:20px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.sb-company-url:hover { color:var(--fg-4); }
+
+.sb-company-copy-button {
+  height:28px;
+  padding:0 10px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  flex:0 0 auto;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  font-weight:500;
+  cursor:pointer;
+}
+
+.sb-company-copy-button:hover {
+  background:#fafafa;
+  color:var(--fg-4);
+}
+
+.sb-company-meta {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  column-gap:54px;
+  row-gap:22px;
+  width:100%;
+  max-width:650px;
+}
+
+.sb-company-meta-item {
+  min-width:0;
+  min-height:66px;
+  display:grid;
+  grid-template-columns:64px minmax(0,1fr);
+  align-items:center;
+  gap:16px;
+  border-radius:9px;
+  cursor:default;
+}
+
+.sb-company-meta-icon {
+  width:64px;
+  height:64px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  color:var(--fg-4);
+  transition:background .14s ease,border-color .14s ease,box-shadow .14s ease;
+}
+
+.sb-company-meta-item:hover .sb-company-meta-icon {
+  background:#f7f7f7;
+  border-color:rgba(24,25,37,.14);
+  box-shadow:0 1px 2px rgba(0,0,0,.025);
+}
+
+.sb-company-meta-item:hover .sb-company-meta-value {
+  color:var(--fg-4);
+}
+
+.sb-company-meta-copy { min-width:0; }
+
+.sb-company-meta-label {
+  display:block;
+  color:var(--fg-3);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.12em;
+  text-transform:uppercase;
+}
+
+.sb-company-meta-value {
+  display:block;
+  margin-top:6px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+  font-weight:400;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  transition:color .14s ease;
+}
+
+.sb-company-map {
+  min-height:420px;
+  position:relative;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:9px;
+  background-color:#fff;
+  background-image:radial-gradient(rgba(24,25,37,.13) .65px, transparent .65px);
+  background-size:15px 15px;
+}
+
+.sb-company-map::before,
+.sb-company-map::after {
+  content:"";
+  position:absolute;
+  width:420px;
+  height:1px;
+  background:rgba(24,25,37,.055);
+}
+.sb-company-map::before { transform:rotate(24deg); }
+.sb-company-map::after { transform:rotate(-21deg); }
+
+.sb-company-node {
+  position:relative;
+  z-index:2;
+  width:min(320px,calc(100% - 70px));
+  min-height:94px;
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:14px;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 2px 8px rgba(0,0,0,.035);
+}
+
+.sb-company-node-logo {
+  width:38px;
+  height:38px;
+  flex:0 0 38px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  overflow:hidden;
+  border-radius:7px;
+  background:var(--bg-2);
+  color:var(--fg-3);
+}
+.sb-company-node-logo img { width:100%; height:100%; object-fit:cover; }
+.sb-company-node-copy { min-width:0; flex:1; }
+.sb-company-node-name {
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.sb-company-node-meta {
+  margin-top:2px;
+  color:var(--fg-2);
+  font-size:11px;
+  line-height:16px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.sb-company-node-side {
+  flex:0 0 auto;
+  align-self:stretch;
+  display:flex;
+  flex-direction:column;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:10px;
+}
+
+.sb-company-country-flag {
+  width:30px;
+  height:30px;
+  flex:0 0 30px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:999px;
+  background:#fff;
+  overflow:hidden;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-company-country-flag img,
+.sb-company-country-flag svg {
+  width:22px;
+  height:22px;
+  display:block;
+}
+
+.sb-company-node-status {
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  color:var(--fg-2);
+  font-size:10px;
+}
+.sb-company-node-status i {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--green-4);
+}
+
+@media (max-width: 1180px) {
+  .sb-company-space {
+    grid-template-columns:minmax(440px,.92fr) minmax(420px,1.08fr);
+    gap:32px;
+  }
+  .sb-company-meta { column-gap:28px; }
+}
+
+@media (max-width: 980px) {
+  .sb-company-space { grid-template-columns:1fr; gap:26px; }
+  .sb-company-profile { padding-inline:0; }
+  .sb-company-meta { max-width:none; }
+  .sb-company-map { min-height:320px; }
+}
+
+@media (max-width: 680px) {
+  .sb-company-space { padding:28px 18px 16px; }
+  .sb-company-name { font-size:25px; line-height:32px; }
+  .sb-company-meta { grid-template-columns:1fr; gap:14px; }
+  .sb-company-map { min-height:240px; }
+}
+
+/* Supabase-style dashboard refresh */
+.v-container {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  padding-inline: 28px;
+}
+
+.v-main {
+  gap: 28px;
+  padding-top: 30px;
+  padding-bottom: 72px;
+}
+
+.sb-overview {
+  width: 100%;
+  padding: 0 28px;
+}
+
+.sb-overview-heading,
+.sb-section-heading {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.sb-overview-heading-left,
+.sb-section-heading-left {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.sb-drag-handle {
+  width: 9px;
+  height: 14px;
+  flex: 0 0 auto;
+  opacity: .55;
+  background-image: radial-gradient(circle, #8f8f8f 1px, transparent 1.2px);
+  background-size: 4px 4px;
+}
+
+.sb-overview-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.sb-overview-stat strong {
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.sb-overview-stat span {
+  color: var(--fg-3);
+  font-weight: 450;
+}
+
+.sb-dashboard-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sb-dashboard-controls .top-controls {
+  width: auto;
+  gap: 10px;
+}
+
+.sb-metric-strip {
+  width: 100%;
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0 0 4px;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.sb-metric-strip::-webkit-scrollbar { display: none; }
+
+.sb-metric-card {
+  flex: 0 0 clamp(290px, 23vw, 340px);
+  min-width: 290px;
+  scroll-snap-align: start;
+  height: 228px;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-metric-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sb-metric-label {
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sb-metric-value {
+  margin-top: 5px;
+  color: var(--fg-4);
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.sb-metric-meta {
+  color: var(--fg-2);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.sb-metric-chart {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin-top: 15px;
+}
+
+.sb-metric-bars {
+  position: absolute;
+  inset: 5px 0 26px;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.sb-metric-bar-slot {
+  height: 100%;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.sb-metric-bar {
+  width: min(20px, 72%);
+  min-width: 6px;
+  border-radius: 1px 1px 0 0;
+  background: #45ca92;
+}
+
+.sb-metric-empty {
+  position: absolute;
+  inset: 0 0 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-1);
+  font-size: 11px;
+}
+
+.sb-metric-axis {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.sb-section {
+  width: 100%;
+  padding: 0 28px;
+}
+
+.sb-section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-4);
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.sb-section-action {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.sb-chart-panel {
+  width: 100%;
+  min-height: 360px;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sb-chart-panel > * {
+  width: 100% !important;
+  max-width: none !important;
+  margin-inline: 0 !important;
+}
+
+.sb-reports {
+  overflow: hidden;
+}
+
+.sb-reports .cards {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(340px, 380px);
+  grid-template-columns: none;
+  gap: 12px;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 4px;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.sb-reports .cards::-webkit-scrollbar {
+  display: none;
+}
+
+.sb-reports .card {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  scroll-snap-align: start;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: none;
+}
+
+.sb-reports .card-header {
+  min-height: 50px;
+  padding: 14px 16px 10px;
+}
+
+.sb-reports .card-title {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.sb-reports .section-summary,
+.sb-reports .action-content,
+.sb-reports .stat-card-content,
+.sb-reports .visitors-sales-content,
+.sb-reports .reddit-profile-list {
+  font-size: 12px;
+}
+
+@media (max-width: 1180px) {
+  .sb-reports .cards {
+    grid-auto-columns: minmax(320px, 360px);
+  }
+}
+
+@media (max-width: 760px) {
+  .v-container,
+  .sb-overview,
+  .sb-section {
+    padding-inline: 16px;
+  }
+
+  .sb-overview-heading,
+  .sb-section-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-overview-heading-left {
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .sb-metric-strip {
+    grid-auto-columns: minmax(225px, 82vw);
+  }
+
+  .sb-reports .cards {
+    grid-auto-columns: minmax(280px, 86vw);
+  }
+}
+
 `;
 
 const Chevron = () => (
@@ -2801,27 +3510,11 @@ function Metrics({
   stats: DashboardStats;
 }) {
   const metrics = [
-    ["Leads found", String(stats.leadsFound), "", "purple", "neutral"],
     ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
+    ["Posts published", String(stats.postsPublished), "", "purple", "neutral"],
+    ["Comments posted", String(stats.commentsPosted), "", "gray", "neutral"],
     ["Replies", String(stats.replies), "", "gray", "positive"],
     ["Interested", String(stats.interested), "", "green", "positive"],
-    [
-      "Revenue",
-      formatDashboardRevenue(
-        stats.revenue,
-        stats.revenueCurrency,
-      ),
-      "",
-      "green",
-      "positive",
-    ],
-    [
-      "Reply rate",
-      `${stats.replyRate.toFixed(stats.replyRate % 1 === 0 ? 0 : 1)}%`,
-      "",
-      "",
-      "neutral",
-    ],
   ];
 
   return (
@@ -2838,6 +3531,112 @@ function Metrics({
           {delta ? <span className={`delta delta-${tone}`}>{delta}</span> : null}
         </div>
       ))}
+    </div>
+  );
+}
+
+
+type SupabaseMetricEvent = {
+  atMs: number;
+  value?: number;
+};
+
+function buildSupabaseMetricBuckets(
+  events: SupabaseMetricEvent[],
+  range: { start: number; end: number },
+  bucketCount = 9,
+) {
+  const buckets = Array.from({ length: bucketCount }, () => 0);
+  const span = Math.max(1, range.end - range.start);
+
+  events.forEach((event) => {
+    if (!event.atMs || event.atMs < range.start || event.atMs >= range.end) {
+      return;
+    }
+
+    const ratio = Math.min(
+      0.999999,
+      Math.max(0, (event.atMs - range.start) / span),
+    );
+    const index = Math.floor(ratio * bucketCount);
+    buckets[index] += Number.isFinite(event.value) ? Number(event.value) : 1;
+  });
+
+  return buckets;
+}
+
+function formatSupabaseMetricDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    return new Intl.DateTimeFormat("en", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(value));
+  } catch {
+    return "—";
+  }
+}
+
+function SupabaseMetricCard({
+  label,
+  value,
+  events,
+  range,
+  meta,
+}: {
+  label: string;
+  value: string;
+  events: SupabaseMetricEvent[];
+  range: { start: number; end: number };
+  meta?: string;
+}) {
+  const buckets = buildSupabaseMetricBuckets(events, range);
+  const max = Math.max(...buckets, 1);
+  const hasActivity = buckets.some((bucket) => bucket > 0);
+
+  return (
+    <div className="sb-metric-card">
+      <div className="sb-metric-card-top">
+        <div>
+          <div className="sb-metric-label">{label}</div>
+          <div className="sb-metric-value">{value}</div>
+        </div>
+
+        {meta ? <span className="sb-metric-meta">{meta}</span> : null}
+      </div>
+
+      <div className="sb-metric-chart" aria-hidden="true">
+        <div className="sb-metric-bars">
+          {buckets.map((bucket, index) => (
+            <span
+              key={`${label}-${index}`}
+              className="sb-metric-bar-slot"
+            >
+              <span
+                className="sb-metric-bar"
+                style={{
+                  height:
+                    bucket > 0
+                      ? `${Math.max(12, (bucket / max) * 100)}%`
+                      : "0%",
+                }}
+              />
+            </span>
+          ))}
+        </div>
+
+        {!hasActivity ? (
+          <div className="sb-metric-empty">No activity</div>
+        ) : null}
+
+        <div className="sb-metric-axis">
+          <span>{formatSupabaseMetricDate(range.start)}</span>
+          <span>{formatSupabaseMetricDate(range.end)}</span>
+        </div>
+      </div>
     </div>
   );
 }
@@ -3027,6 +3826,114 @@ function OutreachSentCard({ value }: { value: number }) {
         <div className="visitors-revenue-value">{value}</div>
 
         <div className="visitors-sparkline" aria-hidden="true" />
+      </div>
+    </Card>
+  );
+}
+
+
+function PostActivityCard({
+  postsPublished,
+  commentsPosted,
+}: {
+  postsPublished: number;
+  commentsPosted: number;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Post outreach</div>
+        <Link href="/post-outreach" className="mini-action">
+          View posts <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="visitors-sales-content">
+        <div className="visitors-sales-row">
+          <span className="visitors-sales-value">{postsPublished}</span>
+          <span className="visitors-sales-copy">
+            {postsPublished === 1 ? "post published" : "posts published"}
+          </span>
+        </div>
+
+        <div className="section-summary">
+          {commentsPosted} {commentsPosted === 1 ? "comment" : "comments"} posted · No post scheduled next
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function AcquisitionStatusCard({
+  activeCampaigns,
+  leadDiscoveryRunning,
+}: {
+  activeCampaigns: number;
+  leadDiscoveryRunning: boolean;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">
+          Acquisition
+          <span className="card-title-muted">running</span>
+        </div>
+        <span className="visitors-stat-header-badge">Live</span>
+      </div>
+
+      <div
+        className="action-content"
+        style={{
+          gap: 10,
+          paddingTop: 2,
+        }}
+      >
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            {leadDiscoveryRunning
+              ? "Finding new prospects now"
+              : "Prospect discovery is monitoring Reddit"}
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            DM outreach · {activeCampaigns} {activeCampaigns === 1 ? "campaign" : "campaigns"} active
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            Post outreach · Ready for scheduled publishing
+          </span>
+        </div>
       </div>
     </Card>
   );
@@ -3872,21 +4779,9 @@ function InterestedLeadsCard({
       <div className="card-header">
         <div className="card-title">Priority prospects</div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <button
-            type="button"
-            className="header-badge-button"
-            disabled={!canRun || running}
-            onClick={onRun}
-            title="Run lead discovery"
-          >
-            {running ? "Running…" : "Run"}
-          </button>
-
-          <Link href="/view-leads" className="mini-action">
-            View leads <ArrowRight/>
-          </Link>
-        </div>
+        <Link href="/view-leads" className="mini-action">
+          View leads <ArrowRight/>
+        </Link>
       </div>
 
       <div className="section-summary">
@@ -3956,7 +4851,7 @@ function LatestRepliesCard({
     <Card>
       <div className="card-header">
         <div className="card-title">Recent responses</div>
-        <Link href="/inbox" className="mini-action">
+        <Link href="/inbox/chats" className="mini-action">
           Open inbox <ArrowRight/>
         </Link>
       </div>
@@ -3973,7 +4868,7 @@ function LatestRepliesCard({
         ) : (
           replies.slice(0, 3).map((reply, index) => (
             <Link
-              href="/inbox"
+              href="/inbox/chats"
               className="reddit-profile-row"
               key={reply.id}
             >
@@ -4007,10 +4902,19 @@ function LatestRepliesCard({
 
 export default function BanticoVisitorsFull() {
   const [period, setPeriod] = useState("Today");
+  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
-  const [user, setUser] = useState<User | null>(null);
+
+  const {
+    user,
+    organisationId: activeOrganisationId,
+    workspaceId: activeWorkspaceId,
+    loading: workspaceContextLoading,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
 
   const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
   const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
@@ -4062,6 +4966,17 @@ export default function BanticoVisitorsFull() {
     error: "",
   });
 
+  const [companySpace, setCompanySpace] = useState<CompanySpaceProfile>({
+    name: "Company space",
+    websiteUrl: "",
+    description: "",
+    offering: "",
+    offeringType: "",
+    industry: "",
+    country: "",
+    logoUrl: "",
+  });
+
   const {
     organisationId,
     workspaceId,
@@ -4092,15 +5007,40 @@ export default function BanticoVisitorsFull() {
   );
 
   useEffect(() => {
-    return onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-    });
-  }, []);
-
-  useEffect(() => {
     let cancelled = false;
+    let unsubscribeWorkspaceProfile: (() => void) | null = null;
+    let unsubscribeOrganisationProfile: (() => void) | null = null;
 
-    if (!user) {
+    const resetCompanySpace = () => {
+      setCompanySpace({
+        name: "Company space",
+        websiteUrl: "",
+        description: "",
+        offering: "",
+        offeringType: "",
+        industry: "",
+        country: "",
+        logoUrl: "",
+      });
+    };
+
+    if (workspaceContextLoading) {
+      setCampaignContext((current) => ({
+        ...current,
+        loading: true,
+        error: "",
+      }));
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (
+      !user ||
+      !activeOrganisationId ||
+      !activeWorkspaceId
+    ) {
       setCampaignContext({
         organisationId: "",
         workspaceId: "",
@@ -4109,185 +5049,520 @@ export default function BanticoVisitorsFull() {
         error: "",
       });
 
+      resetCompanySpace();
+
       return () => {
         cancelled = true;
       };
     }
 
-    const cleanId = (value: unknown) => {
-      const raw = String(value ?? "").trim();
+    const organisationId =
+      activeOrganisationId;
 
-      if (
-        !raw ||
-        raw === "null" ||
-        raw === "undefined" ||
-        raw === "[object Object]"
-      ) {
-        return "";
-      }
+    const workspaceId =
+      activeWorkspaceId;
 
-      return raw;
-    };
+    setCampaignContext({
+      organisationId,
+      workspaceId,
+      role: "",
+      loading: true,
+      error: "",
+    });
 
-    const readFirst = (
-      storage: Storage,
-      keys: readonly string[]
-    ) => {
-      for (const key of keys) {
-        const value = cleanId(storage.getItem(key));
-        if (value) return value;
-      }
+    /*
+     * Clear the previous company immediately whenever the active base changes.
+     * This prevents the Dashboard from briefly showing Bantico/Snapbook data
+     * while the newly selected customer workspace is loading.
+     */
+    resetCompanySpace();
 
-      return "";
-    };
+    const resolveCanonicalWorkspace =
+      async () => {
+        try {
+          const workspaceRef =
+            doc(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+            );
 
-    const resolveCanonicalWorkspace = async () => {
-      setCampaignContext((current) => ({
-        ...current,
-        loading: true,
-        error: "",
-      }));
+          const organisationRef =
+            doc(
+              db,
+              "Organisation",
+              organisationId,
+            );
 
-      if (typeof window === "undefined") return;
+          const [
+            workspaceSnap,
+            organisationSnap,
+          ] = await Promise.all([
+            getDoc(workspaceRef),
+            getDoc(organisationRef),
+          ]);
 
-      const organisationKeys = [
-        "bantico.signup.organisationId",
-        "banticoOrganisationId",
-        "organisationId",
-      ] as const;
+          if (!workspaceSnap.exists()) {
+            throw new Error(
+              "WorkSpace does not exist.",
+            );
+          }
 
-      const workspaceKeys = [
-        "bantico.signup.workspaceId",
-        "bantico:selectedWorkspaceId",
-        "workspaceId",
-      ] as const;
-
-      const organisationId =
-        readFirst(window.sessionStorage, organisationKeys) ||
-        readFirst(window.localStorage, organisationKeys);
-
-      const workspaceId =
-        readFirst(window.sessionStorage, workspaceKeys) ||
-        readFirst(window.localStorage, workspaceKeys);
-
-      if (!organisationId || !workspaceId) {
-        if (!cancelled) {
-          setCampaignContext({
-            organisationId: "",
-            workspaceId: "",
-            role: "",
-            loading: false,
-            error:
-              "Missing Organisation or WorkSpace context.",
-          });
-        }
-        return;
-      }
-
-      try {
-        const workspaceRef = doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId
-        );
-
-        const workspaceSnap = await getDoc(workspaceRef);
-
-        if (!workspaceSnap.exists()) {
-          throw new Error("WorkSpace does not exist.");
-        }
-
-        const workspaceData = workspaceSnap.data() as Record<
-          string,
-          unknown
-        >;
-
-        let resolvedRole = "";
-
-        if (String(workspaceData.ownerUid || "") === user.uid) {
-          resolvedRole = "owner";
-        } else {
-          const personRef = doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId,
-            "People",
-            user.uid
-          );
-
-          const personSnap = await getDoc(personRef);
-
-          if (personSnap.exists()) {
-            const personData = personSnap.data() as Record<
+          const workspaceData =
+            workspaceSnap.data() as Record<
               string,
               unknown
             >;
 
-            const active =
-              personData.active !== false &&
-              String(personData.status || "") !== "disabled";
+          const organisationData =
+            organisationSnap.exists()
+              ? (organisationSnap.data() as Record<
+                  string,
+                  unknown
+                >)
+              : {};
 
-            if (active) {
-              resolvedRole = String(personData.role || "member");
+          const readObject = (
+            value: unknown,
+          ): Record<string, unknown> => {
+            return value &&
+              typeof value === "object" &&
+              !Array.isArray(value)
+              ? (value as Record<
+                  string,
+                  unknown
+                >)
+              : {};
+          };
+
+          const readLogoUrl = (
+            value: unknown,
+          ) => {
+            if (
+              typeof value ===
+              "string"
+            ) {
+              return cleanDashboardString(
+                value,
+              );
+            }
+
+            const objectValue =
+              readObject(value);
+
+            return (
+              cleanDashboardString(
+                objectValue.url,
+              ) ||
+              cleanDashboardString(
+                objectValue.logoUrl,
+              )
+            );
+          };
+
+          const buildCompanySpace = (
+            nextWorkspaceData: Record<
+              string,
+              unknown
+            >,
+            nextOrganisationData: Record<
+              string,
+              unknown
+            >,
+          ): CompanySpaceProfile => {
+            const rawBusinessProfile =
+              readObject(
+                nextWorkspaceData.businessProfile,
+              );
+
+            const workspaceOffering =
+              readObject(
+                nextWorkspaceData.offering,
+              );
+
+            const organisationOffering =
+              readObject(
+                nextOrganisationData.offering,
+              );
+
+            /*
+             * Customer bases created from the admin signup panel store the
+             * analyzed website data inside `offering`. Older Bantico workspaces
+             * can still have the same data inside `businessProfile`, so the
+             * Dashboard supports both shapes.
+             */
+            const companyName =
+              cleanDashboardString(
+                nextWorkspaceData.companyName,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.businessName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.companyName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.businessName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.name,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.name,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.companyName,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.businessName,
+              ) ||
+              "Company space";
+
+            const companyWebsite =
+              cleanDashboardString(
+                workspaceOffering.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                organisationOffering.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.website,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.url,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.website,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.url,
+              );
+
+            const companyLogo =
+              cleanDashboardString(
+                rawBusinessProfile.logoUrl,
+              ) ||
+              readLogoUrl(
+                rawBusinessProfile.logo,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.logoUrl,
+              ) ||
+              readLogoUrl(
+                nextWorkspaceData.logo,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.logoUrl,
+              ) ||
+              readLogoUrl(
+                nextOrganisationData.logo,
+              );
+
+            return {
+              name: companyName,
+              websiteUrl:
+                companyWebsite,
+              description:
+                cleanDashboardString(
+                  workspaceOffering.description,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.description,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.description,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.description,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.description,
+                ),
+              offering:
+                cleanDashboardString(
+                  workspaceOffering.name,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.name,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.offering,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.name,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.offeringName,
+                ),
+              offeringType:
+                cleanDashboardString(
+                  workspaceOffering.type,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.type,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.companyType,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.companyType,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.offeringType,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.type,
+                ),
+              industry:
+                cleanDashboardString(
+                  workspaceOffering.industry,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.industry,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.industry,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.industry,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.industry,
+                ),
+              country:
+                cleanDashboardString(
+                  nextWorkspaceData.country,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.country,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.country,
+                ),
+              logoUrl: companyLogo,
+            };
+          };
+
+          if (!cancelled) {
+            setCompanySpace(
+              buildCompanySpace(
+                workspaceData,
+                organisationData,
+              ),
+            );
+          }
+
+          let resolvedRole = "";
+
+          /*
+           * Internal Bantico admin access does not require us to create
+           * Elisabeth as a People member inside every customer workspace.
+           * Firestore rules already authorize the internal admin account.
+           */
+          if (
+            isInternalAdmin &&
+            isAdminCustomerMode
+          ) {
+            resolvedRole = "admin";
+          } else if (
+            String(
+              workspaceData.ownerUid ||
+                "",
+            ) === user.uid
+          ) {
+            resolvedRole = "owner";
+          } else {
+            const personRef =
+              doc(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+                workspaceId,
+                "People",
+                user.uid,
+              );
+
+            const personSnap =
+              await getDoc(personRef);
+
+            if (
+              personSnap.exists()
+            ) {
+              const personData =
+                personSnap.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const active =
+                personData.active !==
+                  false &&
+                String(
+                  personData.status ||
+                    "",
+                ) !== "disabled";
+
+              if (active) {
+                resolvedRole =
+                  String(
+                    personData.role ||
+                      "member",
+                  );
+              }
             }
           }
-        }
 
-        if (
-          resolvedRole !== "owner" &&
-          resolvedRole !== "admin" &&
-          resolvedRole !== "member"
-        ) {
-          throw new Error(
-            "Signed-in user is not an editable WorkSpace member."
-          );
-        }
-
-        if (!cancelled) {
-          setCampaignContext({
-            organisationId,
-            workspaceId,
-            role: resolvedRole,
-            loading: false,
-            error: "",
-          });
-        }
-      } catch (error) {
-        console.error(
-          "Failed to resolve canonical Bantico workspace:",
-          {
-            error,
-            organisationId,
-            workspaceId,
-            userUid: user.uid,
+          if (
+            resolvedRole !==
+              "owner" &&
+            resolvedRole !==
+              "admin" &&
+            resolvedRole !==
+              "member"
+          ) {
+            throw new Error(
+              "Signed-in user is not an editable WorkSpace member.",
+            );
           }
-        );
 
-        if (!cancelled) {
-          setCampaignContext({
-            organisationId,
-            workspaceId,
-            role: "",
-            loading: false,
-            error:
-              error instanceof Error
-                ? error.message
-                : "Could not resolve WorkSpace.",
-          });
+          if (!cancelled) {
+            setCampaignContext({
+              organisationId,
+              workspaceId,
+              role: resolvedRole,
+              loading: false,
+              error: "",
+            });
+          }
+
+          /*
+           * Keep the company card live. If the admin edits the customer base
+           * or the customer later completes more onboarding fields, the
+           * Dashboard updates without requiring a refresh.
+           */
+          let latestWorkspaceData =
+            workspaceData;
+
+          let latestOrganisationData =
+            organisationData;
+
+          const refreshCompanySpace =
+            () => {
+              if (cancelled) {
+                return;
+              }
+
+              setCompanySpace(
+                buildCompanySpace(
+                  latestWorkspaceData,
+                  latestOrganisationData,
+                ),
+              );
+            };
+
+          unsubscribeWorkspaceProfile =
+            onSnapshot(
+              workspaceRef,
+              (snapshot) => {
+                if (
+                  !snapshot.exists()
+                ) {
+                  return;
+                }
+
+                latestWorkspaceData =
+                  snapshot.data() as Record<
+                    string,
+                    unknown
+                  >;
+
+                refreshCompanySpace();
+              },
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not listen to active workspace profile:",
+                  error,
+                );
+              },
+            );
+
+          unsubscribeOrganisationProfile =
+            onSnapshot(
+              organisationRef,
+              (snapshot) => {
+                latestOrganisationData =
+                  snapshot.exists()
+                    ? (snapshot.data() as Record<
+                        string,
+                        unknown
+                      >)
+                    : {};
+
+                refreshCompanySpace();
+              },
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not listen to active organisation profile:",
+                  error,
+                );
+              },
+            );
+        } catch (error) {
+          console.error(
+            "Failed to resolve active Bantico workspace:",
+            {
+              error,
+              organisationId,
+              workspaceId,
+              userUid: user.uid,
+              isInternalAdmin,
+              isAdminCustomerMode,
+            },
+          );
+
+          if (!cancelled) {
+            setCampaignContext({
+              organisationId,
+              workspaceId,
+              role: "",
+              loading: false,
+              error:
+                error instanceof
+                Error
+                  ? error.message
+                  : "Could not resolve WorkSpace.",
+            });
+          }
         }
-      }
-    };
+      };
 
     void resolveCanonicalWorkspace();
 
     return () => {
       cancelled = true;
+      unsubscribeWorkspaceProfile?.();
+      unsubscribeOrganisationProfile?.();
     };
-  }, [user]);
+  }, [
+    user,
+    activeOrganisationId,
+    activeWorkspaceId,
+    workspaceContextLoading,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  ]);
 
   useEffect(() => {
     if (
@@ -5797,6 +7072,8 @@ export default function BanticoVisitorsFull() {
       periodLeads.length,
     dmsSent:
       periodDmCount,
+    postsPublished: 0,
+    commentsPosted: 0,
     replies:
       periodReplies.length,
     interested:
@@ -5828,6 +7105,30 @@ export default function BanticoVisitorsFull() {
     ["All time"],
   ];
 
+  const companyWebsiteLabel = (() => {
+    if (!companySpace.websiteUrl) return "Website not set";
+    try {
+      return new URL(
+        /^https?:\/\//i.test(companySpace.websiteUrl)
+          ? companySpace.websiteUrl
+          : `https://${companySpace.websiteUrl}`,
+      ).hostname.replace(/^www\./i, "");
+    } catch {
+      return companySpace.websiteUrl;
+    }
+  })();
+
+  const companyWebsiteHref = companySpace.websiteUrl
+    ? /^https?:\/\//i.test(companySpace.websiteUrl)
+      ? companySpace.websiteUrl
+      : `https://${companySpace.websiteUrl}`
+    : "";
+
+  const companyDescription =
+    companySpace.description ||
+    companySpace.offering ||
+    "Your company profile, acquisition activity and customer signals in one space.";
+
   return (
     <>
       <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
@@ -5836,164 +7137,445 @@ export default function BanticoVisitorsFull() {
         <div className="v-root">
      
           <div className="v-main">
-            <div className="v-container">
-              <div className="top-controls">
-                <button
-                  type="button"
-                  className="pill-button"
-                  onClick={openCampaignModal}
-                  aria-haspopup="dialog"
-                  aria-expanded={campaignModalOpen}
-                >
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                    <path
-                      d="M7 2.5V11.5M2.5 7H11.5"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  Start a campaign
-                </button>
+            <section className="sb-company-space" aria-label="Company space">
+              <div className="sb-company-profile">
+                <div className="sb-company-header">
+                  <h1 className="sb-company-name">{companySpace.name}</h1>
 
-                <div
-                  className="period-filter-wrap"
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      setPeriodOpen(false);
-                    }
-                  }}
-                >
-                  <button
-                    className="pill-button"
-                    type="button"
-                    aria-haspopup="menu"
-                    aria-expanded={periodOpen}
-                    onClick={() => setPeriodOpen((open) => !open)}
-                  >
-                    {period} <Chevron/>
-                  </button>
+                  <div className="sb-company-url-row">
+                    {companyWebsiteHref ? (
+                      <a
+                        className="sb-company-url"
+                        href={companyWebsiteHref}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={companySpace.websiteUrl}
+                      >
+                        {companySpace.websiteUrl}
+                      </a>
+                    ) : (
+                      <span className="sb-company-url">Website not set</span>
+                    )}
 
-                  {periodOpen ? (
-                    <div
-                      className="period-menu"
-                      role="menu"
-                      aria-label="Period"
-                    >
-                      {periodGroups.map((group, groupIndex) => (
-                        <React.Fragment key={groupIndex}>
-                          <div className="period-menu-group" role="group">
-                            {groupIndex === 0 ? (
-                              <div className="period-menu-label">
-                                Period
-                              </div>
-                            ) : null}
+                    {companySpace.websiteUrl ? (
+                      <button
+                        type="button"
+                        className="sb-company-copy-button"
+                        aria-label="Copy company website"
+                        title="Copy website"
+                        onClick={() => {
+                          if (typeof navigator !== "undefined") {
+                            void navigator.clipboard?.writeText(companySpace.websiteUrl);
+                          }
+                        }}
+                      >
+                        <span>Copy</span>
+                        <Copy size={12} strokeWidth={1.5} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
 
-                            {group.map((option) => (
-                              <button
-                                key={option}
-                                type="button"
-                                className="period-menu-item"
-                                role="menuitem"
-                                onClick={() => {
-                                  setPeriod(option);
-                                  setPeriodOpen(false);
-                                }}
-                              >
-                                <span className="period-menu-item-inner">
-                                  <span>{option}</span>
+                <div className="sb-company-meta">
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <CheckCircle2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Status</span>
+                      <span className="sb-company-meta-value">Active</span>
+                    </span>
+                  </div>
 
-                                  {period === option ? (
-                                    <span
-                                      className="period-menu-selected-dot"
-                                      aria-hidden="true"
-                                    />
-                                  ) : null}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <Building2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Company type</span>
+                      <span className="sb-company-meta-value">
+                        {companySpace.offeringType || "Company workspace"}
+                      </span>
+                    </span>
+                  </div>
 
-                          {groupIndex < periodGroups.length - 1 ? (
-                            <div
-                              className="period-menu-separator"
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  ) : null}
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <Globe2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Industry</span>
+                      <span className="sb-company-meta-value">
+                        {companySpace.industry || "Not set"}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <Building2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Offering</span>
+                      <span className="sb-company-meta-value">
+                        {companySpace.offering || "Not set"}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <Globe2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Website</span>
+                      <span className="sb-company-meta-value">{companyWebsiteLabel}</span>
+                    </span>
+                  </div>
+
+                  <div className="sb-company-meta-item">
+                    <span className="sb-company-meta-icon" aria-hidden="true">
+                      <CheckCircle2 size={20} strokeWidth={1.5} />
+                    </span>
+                    <span className="sb-company-meta-copy">
+                      <span className="sb-company-meta-label">Profile</span>
+                      <span className="sb-company-meta-value">
+                        {companySpace.description ? "Configured" : "Needs details"}
+                      </span>
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="v-container">
-              <Metrics stats={dashboardStats}/>
-            </div>
+              <div className="sb-company-map" aria-hidden="true">
+                <div className="sb-company-node">
+                  <div className="sb-company-node-logo">
+                    {companySpace.logoUrl ? (
+                      <img src={companySpace.logoUrl} alt="" />
+                    ) : (
+                      <Building2 size={18} strokeWidth={1.5} />
+                    )}
+                  </div>
+                  <div className="sb-company-node-copy">
+                    <div className="sb-company-node-name">{companySpace.name}</div>
+                    <div className="sb-company-node-meta">
+                      {[
+                        companySpace.industry ||
+                          companySpace.offeringType ||
+                          companyWebsiteLabel,
+                        companySpace.country,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                  </div>
 
-            <Charts
-              key={period}
-              timeline="today"
-              rangeStartMs={
-                dashboardPeriodRange.start
-              }
-              rangeEndMs={
-                dashboardPeriodRange.end
-              }
-              rangeLabel={period}
-              organisationId={
-                organisationId
-              }
-              workspaceId={
-                workspaceId
-              }
-            />
+                  <div className="sb-company-node-side">
+                    {companySpace.country &&
+                    countryCodeForFlag(companySpace.country) ? (
+                      <span
+                        className="sb-company-country-flag"
+                        title={companySpace.country}
+                        aria-label={companySpace.country}
+                      >
+                        <CircleFlag
+                          countryCode={countryCodeForFlag(
+                            companySpace.country,
+                          )}
+                          height={22}
+                          width={22}
+                        />
+                      </span>
+                    ) : null}
 
-            <div className="v-container">
+                    <span className="sb-company-node-status">
+                      <i /> Active
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="sb-overview">
+              <div className="sb-overview-heading">
+                <div className="sb-overview-heading-left">
+                  <span className="sb-drag-handle" aria-hidden="true" />
+
+                  <div className="sb-overview-stat">
+                    <strong>{dashboardStats.dmsSent}</strong>
+                    <span>Outreach sent</span>
+                  </div>
+
+                  <div className="sb-overview-stat">
+                    <strong>
+                      {dashboardStats.replyRate.toFixed(
+                        dashboardStats.replyRate % 1 === 0 ? 0 : 1,
+                      )}%
+                    </strong>
+                    <span>Reply rate</span>
+                  </div>
+                </div>
+
+                <div className="sb-dashboard-controls">
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      aria-live="polite"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        color: "var(--fg-4)",
+                        fontSize: 13,
+                        fontWeight: 500,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          background: acquisitionRunning
+                            ? "var(--green-4)"
+                            : "var(--gray-3)",
+                        }}
+                      />
+                      {acquisitionRunning ? "Running" : "Stopped"}
+                    </div>
+
+                    <div
+                      className="acquisition-switch"
+                      role="group"
+                      aria-label="Acquisition control"
+                    >
+                      <span
+                        className={`acquisition-switch-pill ${
+                          acquisitionRunning ? "run" : "stop"
+                        }`}
+                        aria-hidden="true"
+                      />
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          acquisitionRunning ? "active" : ""
+                        }`}
+                        onClick={() => setAcquisitionRunning(true)}
+                        aria-pressed={acquisitionRunning}
+                        aria-label="Run acquisition"
+                        title="Run acquisition"
+                      >
+                        <Play
+                          className="h-[14px] w-[14px]"
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          !acquisitionRunning ? "active" : ""
+                        }`}
+                        onClick={() => setAcquisitionRunning(false)}
+                        aria-pressed={!acquisitionRunning}
+                        aria-label="Stop acquisition"
+                        title="Stop acquisition"
+                      >
+                        <Square
+                          className="h-[13px] w-[13px]"
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className="period-filter-wrap"
+                    onBlur={(event) => {
+                      if (
+                        !event.currentTarget.contains(
+                          event.relatedTarget as Node | null,
+                        )
+                      ) {
+                        setPeriodOpen(false);
+                      }
+                    }}
+                  >
+                    <button
+                      className="pill-button"
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={periodOpen}
+                      onClick={() => setPeriodOpen((open) => !open)}
+                    >
+                      {period} <Chevron />
+                    </button>
+
+                    {periodOpen ? (
+                      <div
+                        className="period-menu"
+                        role="menu"
+                        aria-label="Period"
+                      >
+                        {periodGroups.map((group, groupIndex) => (
+                          <React.Fragment key={groupIndex}>
+                            <div className="period-menu-group" role="group">
+                              {groupIndex === 0 ? (
+                                <div className="period-menu-label">Period</div>
+                              ) : null}
+
+                              {group.map((option) => (
+                                <button
+                                  key={option}
+                                  type="button"
+                                  className="period-menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setPeriod(option);
+                                    setPeriodOpen(false);
+                                  }}
+                                >
+                                  <span className="period-menu-item-inner">
+                                    <span>{option}</span>
+                                    {period === option ? (
+                                      <span
+                                        className="period-menu-selected-dot"
+                                        aria-hidden="true"
+                                      />
+                                    ) : null}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+
+                            {groupIndex < periodGroups.length - 1 ? (
+                              <div
+                                className="period-menu-separator"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="sb-metric-strip">
+                <SupabaseMetricCard
+                  label="Leads found"
+                  value={String(dashboardStats.leadsFound)}
+                  events={periodLeads.map((lead) => ({ atMs: lead.foundAtMs }))}
+                  range={dashboardPeriodRange}
+                />
+
+                <SupabaseMetricCard
+                  label="DMs sent"
+                  value={String(dashboardStats.dmsSent)}
+                  events={canonicalCampaignSendTimes.map((atMs) => ({ atMs }))}
+                  range={dashboardPeriodRange}
+                />
+
+                <SupabaseMetricCard
+                  label="Replies"
+                  value={String(dashboardStats.replies)}
+                  events={periodReplies.map((reply) => ({ atMs: reply.atMs }))}
+                  range={dashboardPeriodRange}
+                />
+
+                <SupabaseMetricCard
+                  label="Interested"
+                  value={String(dashboardStats.interested)}
+                  events={periodReplies
+                    .filter(
+                      (reply) =>
+                        reply.status === "Interested" ||
+                        reply.status === "Meeting",
+                    )
+                    .map((reply) => ({ atMs: reply.atMs }))}
+                  range={dashboardPeriodRange}
+                />
+
+                <SupabaseMetricCard
+                  label="Revenue"
+                  value={formatDashboardRevenue(
+                    dashboardStats.revenue,
+                    dashboardStats.revenueCurrency,
+                  )}
+                  events={periodPayments.map((payment) => ({
+                    atMs: payment.paidAtMs,
+                    value: payment.amount,
+                  }))}
+                  range={dashboardPeriodRange}
+                />
+              </div>
+            </section>
+
+            <section className="sb-section">
+              <div className="sb-section-heading">
+                <div className="sb-section-heading-left">
+                  <span className="sb-drag-handle" aria-hidden="true" />
+                  <div className="sb-section-title">Performance</div>
+                </div>
+                <div className="sb-section-action">{period}</div>
+              </div>
+
+              <div className="sb-chart-panel">
+                <Charts
+                  key={period}
+                  timeline="today"
+                  rangeStartMs={dashboardPeriodRange.start}
+                  rangeEndMs={dashboardPeriodRange.end}
+                  rangeLabel={period}
+                  organisationId={organisationId}
+                  workspaceId={workspaceId}
+                />
+              </div>
+            </section>
+
+            <section className="sb-section sb-reports">
+              <div className="sb-section-heading">
+                <div className="sb-section-heading-left">
+                  <span className="sb-drag-handle" aria-hidden="true" />
+                  <div className="sb-section-title">Reports</div>
+                </div>
+              </div>
+
               <div className="cards">
-                <ActiveCampaignsCard
-                  campaigns={dashboardCampaigns}
-                  leads={dashboardLeads}
-                  audienceByCampaign={
-                    dashboardCampaignAudienceByCampaign
+                <AcquisitionStatusCard
+                  activeCampaigns={
+                    dashboardCampaigns.filter((campaign) => campaign.active).length
                   }
-                  loading={dashboardCampaignsLoading}
-                  error={dashboardCampaignsError}
+                  leadDiscoveryRunning={dashboardLeadDiscoveryRunning}
                 />
 
-                <PerformanceStatCard
-                  title="High-intent leads"
-                  value={String(dashboardLeads.length)}
-                  detail="Prospects showing strong buying signals"
+                <PostActivityCard
+                  postsPublished={dashboardStats.postsPublished}
+                  commentsPosted={dashboardStats.commentsPosted}
                 />
 
-                <OutreachSentCard value={dashboardStats.dmsSent}/>
+                <OutreachSentCard value={dashboardStats.dmsSent} />
 
                 <ActiveConversationsCard
                   replies={dashboardStats.replies}
                   outreachSent={dashboardStats.dmsSent}
                 />
 
-                <PipelineValueCard
-                  interestedProspects={
-                    currentPipelineUsers.size
-                  }
-                  interestedAtMs={
-                    currentPipelineInterestedAtMs
-                  }
-                  periodRange={{
-                    start:
-                      earliestDashboardEventMs,
-                    end:
-                      Date.now(),
-                  }}
-                  organisationId={
-                    organisationId
-                  }
-                  workspaceId={
-                    workspaceId
-                  }
+                <PerformanceStatCard
+                  title="High-intent prospects"
+                  value={String(dashboardLeads.length)}
+                  detail="People Bantico found with strong buying signals"
+                  period={period}
                 />
 
                 <InterestedLeadsCard
@@ -6005,9 +7587,10 @@ export default function BanticoVisitorsFull() {
                   canRun={leadDiscoveryReady}
                   onRun={runLeadDiscovery}
                 />
-                <LatestRepliesCard replies={dashboardReplies}/>
+
+                <LatestRepliesCard replies={dashboardReplies} />
               </div>
-            </div>
+            </section>
           </div>
         </div>
       </div>
@@ -6031,4 +7614,4 @@ export default function BanticoVisitorsFull() {
       />
     </>
   );
-}
+};

@@ -1,4 +1,4 @@
-// src/app/(platform)/BanticoSidebarShell.tsx
+// src/app/(platform)/MainSidebar.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -13,7 +13,6 @@ import {
   ChevronsUpDown,
   CircleHelp,
   Inbox,
-  History,
   LayoutDashboard,
   Lightbulb,
   ListTodo,
@@ -35,15 +34,13 @@ import {
   ListPlus,
   BookmarkPlus,
   Trash2,
-  Brain,
+  Store,
 } from "lucide-react";
-import { onAuthStateChanged, signOut, type User } from "firebase/auth";
+import { signOut } from "firebase/auth";
 import {
   addDoc,
   collection,
-  collectionGroup,
   doc,
-  getDocs,
   limit,
   onSnapshot,
   query as firestoreQuery,
@@ -62,66 +59,11 @@ import {
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
+import { useWorkspace } from "./WorkspaceContext";
 import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
-const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
-const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
-
-type BillingPlanKey =
-  | "starter"
-  | "pro"
-  | "business"
-  | "advanced"
-  | "scale";
-
-const CREDIT_LIMIT_BY_PLAN: Record<BillingPlanKey, number> = {
-  starter: 100,
-  pro: 300,
-  business: 1000,
-  advanced: 2500,
-  scale: 5000,
-};
-
-function isBillingPlanKey(value: string): value is BillingPlanKey {
-  return (
-    value === "starter" ||
-    value === "pro" ||
-    value === "business" ||
-    value === "advanced" ||
-    value === "scale"
-  );
-}
-
-function getPlanCreditLimit(plan: string, interval: string) {
-  const normalizedPlan = normalizeStatusKey(plan);
-  const normalizedInterval = normalizeStatusKey(interval);
-
-  if (!isBillingPlanKey(normalizedPlan)) {
-    return 0;
-  }
-
-  const monthlyLimit = CREDIT_LIMIT_BY_PLAN[normalizedPlan];
-
-  return normalizedInterval === "year" || normalizedInterval === "yearly"
-    ? monthlyLimit * 12
-    : monthlyLimit;
-}
-
-function getBillingPlanDisplayName(plan: string) {
-  const normalizedPlan = normalizeStatusKey(plan);
-
-  if (!normalizedPlan) return "Plan";
-
-  return normalizedPlan
-    .split("_")
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-
 
 type SidebarSubItem = {
   label: string;
@@ -366,211 +308,6 @@ function normalizeStatusKey(value: unknown) {
     .replace(/^_+|_+$/g, "");
 }
 
-
-type BanticoWorkspaceContext = {
-  organisationId: string;
-  workspaceId: string;
-};
-
-const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
-
-function readWorkspaceContextFromBrowser(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanId(params.get("organisationId")) ||
-      cleanId(params.get("organizationId")) ||
-      cleanId(window.sessionStorage.getItem(ORGANISATION_ID_KEY)) ||
-      cleanId(window.localStorage.getItem("banticoOrganisationId")) ||
-      cleanId(window.localStorage.getItem("organisationId"));
-
-    workspaceId =
-      cleanId(params.get("workspaceId")) ||
-      cleanId(params.get("workSpaceId")) ||
-      cleanId(window.sessionStorage.getItem(WORKSPACE_ID_KEY)) ||
-      cleanId(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
-      cleanId(window.localStorage.getItem("workspaceId"));
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanId(draft.organisationId) ||
-          cleanId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanId(draft.workspaceId) ||
-          cleanId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Browser storage should never prevent the sidebar from loading.
-  }
-
-  return { organisationId, workspaceId };
-}
-
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_KEY,
-      context.workspaceId,
-    );
-
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage should never prevent the sidebar from loading.
-  }
-}
-
-async function resolveBanticoWorkspaceContext(
-  currentUser: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readWorkspaceContextFromBrowser();
-
-  // Prefer the workspace selected by the app/router when both IDs are known.
-  if (stored.organisationId && stored.workspaceId) {
-    persistWorkspaceContext(stored);
-    return stored;
-  }
-
-  // Team/member resolution stays entirely inside the canonical Organisation tree:
-  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{personId}
-  try {
-    const peopleSnapshot = await getDocs(
-      firestoreQuery(
-        collectionGroup(db, "People"),
-        where("uid", "==", currentUser.uid),
-        limit(20),
-      ),
-    );
-
-    for (const personDocument of peopleSnapshot.docs) {
-      const person = personDocument.data() as Record<string, unknown>;
-      const status = normalizeStatusKey(person.status);
-
-      if (
-        person.active === false ||
-        status === "disabled" ||
-        status === "inactive" ||
-        status === "deleted"
-      ) {
-        continue;
-      }
-
-      const workspaceDocument = personDocument.ref.parent.parent;
-      const organisationDocument = workspaceDocument?.parent.parent;
-
-      if (
-        workspaceDocument &&
-        organisationDocument &&
-        workspaceDocument.parent.id === "WorkSpace" &&
-        organisationDocument.parent.id === "Organisation"
-      ) {
-        const context = {
-          organisationId: organisationDocument.id,
-          workspaceId: workspaceDocument.id,
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-  } catch (error) {
-    console.warn(
-      "Could not resolve workspace membership from Organisation/WorkSpace/People:",
-      error,
-    );
-  }
-
-  // Owner fallback also stays inside Organisation.
-  const organisationsSnapshot = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", currentUser.uid),
-      limit(10),
-    ),
-  );
-
-  for (const organisationDocument of organisationsSnapshot.docs) {
-    const workspacesSnapshot = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationDocument.id,
-          "WorkSpace",
-        ),
-        limit(20),
-      ),
-    );
-
-    if (workspacesSnapshot.empty) continue;
-
-    const preferredWorkspace = stored.workspaceId
-      ? workspacesSnapshot.docs.find(
-          (workspaceDocument) =>
-            workspaceDocument.id === stored.workspaceId,
-        )
-      : null;
-
-    const workspaceDocument =
-      preferredWorkspace || workspacesSnapshot.docs[0];
-
-    const context = {
-      organisationId: organisationDocument.id,
-      workspaceId: workspaceDocument.id,
-    };
-
-    persistWorkspaceContext(context);
-    return context;
-  }
-
-  throw new Error(
-    "Your Bantico Organisation or WorkSpace could not be found.",
-  );
-}
 
 function normalizeDomain(domain: string) {
   return domain
@@ -1234,6 +971,16 @@ function DesktopSidebar() {
     cleanId(searchParams.get("pipelineId"));
   const shellTopPx = useShellTopPx();
 
+  const {
+    user: currentUser,
+    organisationId: activeOrganisationId,
+    workspaceId: activeWorkspaceId,
+    workspaceName: adminWorkspaceName,
+    isInternalAdmin,
+    isAdminCustomerMode,
+    exitCustomerBase,
+  } = useWorkspace();
+
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -1251,7 +998,8 @@ function DesktopSidebar() {
   const [relationshipListError, setRelationshipListError] =
     useState<string | null>(null);
   const [roadmapOpen, setRoadmapOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
+  const [hoverExpanded, setHoverExpanded] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
     if (typeof window === "undefined") return new Set();
 
@@ -1263,18 +1011,8 @@ function DesktopSidebar() {
       return new Set();
     }
   });
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [currentMemberProfile, setCurrentMemberProfile] =
     useState<DocumentData | null>(null);
-  const [hasInternalAdminAccess, setHasInternalAdminAccess] = useState(false);
-
-  // Records pages should never arrive with only the 48px collapsed rail.
-  // This also fixes Fast Refresh preserving a previously-collapsed state.
-  useEffect(() => {
-    if (pathname.startsWith("/records")) {
-      setCollapsed(false);
-    }
-  }, [pathname]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1314,10 +1052,6 @@ function DesktopSidebar() {
     useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
   const [openTaskCount, setOpenTaskCount] = useState(0);
-  const [billingPlan, setBillingPlan] = useState("");
-  const [creditLimit, setCreditLimit] = useState(0);
-  const [creditsUsed, setCreditsUsed] = useState(0);
-  const [creditsReserved, setCreditsReserved] = useState(0);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
   const [openDiscoverSearchMenuId, setOpenDiscoverSearchMenuId] = useState<string | null>(null);
@@ -1329,11 +1063,8 @@ function DesktopSidebar() {
   const [renameDiscoverValue, setRenameDiscoverValue] = useState("");
   const [renameDiscoverError, setRenameDiscoverError] = useState<string | null>(null);
 
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-
-  const organisationId = cleanId(workspaceContext?.organisationId);
-  const workspaceId = cleanId(workspaceContext?.workspaceId);
+  const organisationId = cleanId(activeOrganisationId);
+  const workspaceId = cleanId(activeWorkspaceId);
   const effectiveProjectId = cleanId(selectedProjectId);
   const effectiveWorkspaceId = workspaceId;
 
@@ -1348,99 +1079,6 @@ function DesktopSidebar() {
       workspaceId,
     );
   }, [organisationId, workspaceId]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setBillingPlan("");
-      setCreditLimit(0);
-      setCreditsUsed(0);
-      setCreditsReserved(0);
-      return;
-    }
-
-    /*
-     * Source of truth for plan credits:
-     * /Organisation/{organisationId}/WorkSpace/{workspaceId}.billing
-     *
-     * Stripe writes the selected plan and the authoritative credit counters to
-     * the workspace. Prefer aiCreditsLimit exactly as stored by the backend so
-     * yearly subscriptions and future plan changes are reflected automatically.
-     */
-    return onSnapshot(
-      workspaceRef,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          setBillingPlan("");
-          setCreditLimit(0);
-          setCreditsUsed(0);
-          setCreditsReserved(0);
-          return;
-        }
-
-        const workspaceData = snapshot.data() as Record<string, unknown>;
-        const billing =
-          workspaceData.billing &&
-          typeof workspaceData.billing === "object"
-            ? (workspaceData.billing as Record<string, unknown>)
-            : {};
-
-        const plan = safeString(billing.plan).toLowerCase();
-        const interval = safeString(billing.interval).toLowerCase();
-
-        const storedLimit = Number(billing.aiCreditsLimit);
-        const fallbackLimit = getPlanCreditLimit(plan, interval);
-        const nextLimit =
-          Number.isFinite(storedLimit) && storedLimit >= 0
-            ? storedLimit
-            : fallbackLimit;
-
-        const nextUsed = Math.max(
-          0,
-          Number(billing.aiCreditsUsed) || 0,
-        );
-
-        const nextReserved = Math.max(
-          0,
-          Number(billing.aiCreditsReserved) || 0,
-        );
-
-        setBillingPlan(plan);
-        setCreditLimit(nextLimit);
-        setCreditsUsed(nextUsed);
-        setCreditsReserved(nextReserved);
-      },
-      (error) => {
-        console.error(
-          "Failed to load workspace plan credits:",
-          error,
-        );
-
-        setBillingPlan("");
-        setCreditLimit(0);
-        setCreditsUsed(0);
-        setCreditsReserved(0);
-      },
-    );
-  }, [workspaceRef]);
-
-  const creditsLeft = Math.max(
-    0,
-    creditLimit - creditsUsed - creditsReserved,
-  );
-
-  const creditsProgress =
-    creditLimit > 0
-      ? creditsLeft / creditLimit
-      : 0;
-
-  const creditsRingDegrees = Math.max(
-    0,
-    Math.min(360, creditsProgress * 360),
-  );
-
-  const billingPlanLabel = getBillingPlanDisplayName(billingPlan);
-
-  const canAccessCustomerHealthAdmin = hasInternalAdminAccess;
 
   function trackSidebarEvent(
     eventName: string,
@@ -1465,169 +1103,79 @@ function DesktopSidebar() {
   }
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
-    return [
+    const baseItems: SidebarItem[] = [
       {
-        label: "Dashboard",
-        items: [
-          {
-            label: "Dashboard",
-            href: "/dashboard",
-            icon: MusicDashboard2,
-            exact: true,
-          },
-          {
-            label: "Campaigns",
-            href: "/campaigns",
-            icon: Send,
-          },
-          {
-            label: "Leads",
-            href: "/view-leads",
-            icon: Users,
-          },
-        ],
+        label: "Overview",
+        href: "/dashboard",
+        icon: MusicDashboard2,
+        exact: true,
+      },
+      {
+        label: "Campaigns",
+        href: "/campaigns",
+        icon: Send,
+      },
+      {
+        label: "DM Outreach",
+        href: "/dm-outreach",
+        icon: MessagesSquare,
+      },
+      {
+        label: "Post Outreach",
+        href: "/post-outreach",
+        icon: SquarePen,
+      },
+      {
+        label: "Prospects",
+        href: "/view-leads",
+        icon: Users,
+      },
+      {
+        label: "Inbox",
+        href: "/inbox/chats",
+        icon: Inbox,
+      },
+      {
+        label: "Communities",
+        href: "/communities",
+        icon: MessagesSquare,
       },
       {
         label: "Automation",
-        items: [
-          {
-            label: "Flows",
-            href: "/automation",
-            icon: Brain,
-            exact: true,
-          },
-          {
-            label: "Messages",
-            href: "/automation/messages",
-            icon: MessagesSquare,
-          },
-        ],
-      },
-      {
-        label: "Workspace",
-        items: [
-          {
-            label: "Inbox",
-            href: "/inbox/chats",
-            icon: Inbox,
-          },
-          {
-            label: "Insights",
-            href: "/insights",
-            icon: Eye,
-          },
-        
-        ],
+        href: "/automation",
+        icon: Plug,
       },
     ];
-  }, []);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-
-      if (!user || typeof window === "undefined") {
-        setSelectedProjectId("");
-        return;
-      }
-
-      const storedProjectId =
-        window.localStorage.getItem(
-          "bantico:selectedProjectId",
-        ) ||
-        window.localStorage.getItem(
-          "selectedProjectId",
-        ) ||
-        "";
-
-      setSelectedProjectId(cleanId(storedProjectId));
-    });
-
-    return () => unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    if (!currentUser?.uid) {
-      setHasInternalAdminAccess(false);
-      return;
-    }
-
-    const internalTeamMemberRef = doc(
-      db,
-      "Organisation",
-      INTERNAL_ADMIN_ORGANISATION_ID,
-      "WorkSpace",
-      INTERNAL_ADMIN_WORKSPACE_ID,
-      "People",
-      currentUser.uid,
-    );
-
-    const unsubscribe = onSnapshot(
-      internalTeamMemberRef,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          setHasInternalAdminAccess(false);
-          return;
-        }
-
-        const member = snapshot.data() as DocumentData;
-        const status = normalizeStatusKey(member.status);
-
-        setHasInternalAdminAccess(
-          member.active !== false &&
-            status !== "disabled" &&
-            status !== "inactive" &&
-            status !== "deleted",
-        );
-      },
-      (error) => {
-        console.error("Failed to verify internal admin access:", error);
-        setHasInternalAdminAccess(false);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [currentUser?.uid]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!currentUser) {
-      setWorkspaceContext(null);
-      return;
-    }
-
-    setWorkspaceContext(null);
-
-    void resolveBanticoWorkspaceContext(currentUser)
-      .then((context) => {
-        if (!cancelled) {
-          setWorkspaceContext(context);
-        }
-      })
-      .catch((error) => {
-        console.error(
-          "Failed to resolve Organisation WorkSpace for sidebar:",
-          error,
-        );
-
-        if (!cancelled) {
-          setWorkspaceContext(null);
-          setBusiness(null);
-          setProjects([]);
-          setLists([]);
-          setWorkspacePipelines([]);
-          setTrackedSearches([]);
-          setPipelinePostings([]);
-          setHiddenTrackedPipelineIds(new Set());
-          setDiscoverHistory([]);
-        }
+    if (isInternalAdmin) {
+      baseItems.push({
+        label: "Customer Bases",
+        href: "/admin/customer-bases",
+        icon: Store,
       });
+    }
 
-    return () => {
-      cancelled = true;
-    };
-  }, [currentUser?.uid]);
+    return [
+      {
+        label: "Base",
+        items: baseItems,
+      },
+    ];
+  }, [isInternalAdmin]);
+
+  useEffect(() => {
+    if (!currentUser || typeof window === "undefined") {
+      setSelectedProjectId("");
+      return;
+    }
+
+    const storedProjectId =
+      window.localStorage.getItem("bantico:selectedProjectId") ||
+      window.localStorage.getItem("selectedProjectId") ||
+      "";
+
+    setSelectedProjectId(cleanId(storedProjectId));
+  }, [currentUser?.uid, organisationId, workspaceId]);
 
   useEffect(() => {
     if (!workspaceRef || !currentUser?.uid) {
@@ -2394,6 +1942,7 @@ function DesktopSidebar() {
     business?.name ||
     business?.businessName ||
     business?.companyName ||
+    adminWorkspaceName ||
     "Workspace";
 
   const selectedProjectName = selectedProject
@@ -2954,6 +2503,37 @@ function DesktopSidebar() {
     }
   }
 
+  function expandSidebarFromHover() {
+    setHoverExpanded(true);
+    setCollapsed(false);
+  }
+
+  function expandSidebarPinned() {
+    setHoverExpanded(false);
+    setCollapsed(false);
+  }
+
+  function collapseSidebar() {
+    setHoverExpanded(false);
+    setAccountMenuOpen(false);
+    setCollapsed(true);
+  }
+
+  function collapseSidebarAfterHover() {
+    if (
+      !hoverExpanded ||
+      accountMenuOpen ||
+      roadmapOpen ||
+      pipelineCreateModalOpen ||
+      relationshipCreateModalOpen
+    ) {
+      return;
+    }
+
+    setHoverExpanded(false);
+    setCollapsed(true);
+  }
+
   if (collapsed) {
     return (
       <aside
@@ -2962,17 +2542,72 @@ function DesktopSidebar() {
           bottom: 0,
           width: "48px",
         }}
-        className="fixed left-0 z-[60] hidden border-r border-[#f3f3f3] bg-white md:block"
+        className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-white md:flex"
+        data-bantico-desktop-sidebar="true"
       >
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          aria-label="Expand sidebar"
-          title="Expand sidebar"
-          className="absolute left-[8px] top-[8px] flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#444444] transition-colors hover:bg-black/[0.045]"
+        <div className="flex h-[44px] shrink-0 items-center justify-center">
+          <button
+            type="button"
+            onClick={expandSidebarPinned}
+            onMouseEnter={expandSidebarFromHover}
+            aria-label="Expand sidebar"
+            title="Expand sidebar"
+            className="flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#444444] transition-colors hover:bg-black/[0.045]"
+          >
+            <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.7} />
+          </button>
+        </div>
+
+        <nav
+          className="flex min-h-0 flex-1 flex-col items-center gap-[3px] overflow-y-auto px-[6px] py-[4px]"
+          aria-label="Base navigation"
         >
-          <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.7} />
-        </button>
+          {sidebarSections.flatMap((section) =>
+            section.items.map((item) => {
+              const Icon = item.icon;
+              const active = isSidebarHrefActive(
+                pathname,
+                item.href,
+                item.exact,
+              );
+
+              return (
+                <Link
+                  key={`${section.label}-${item.label}-${item.href}`}
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  aria-label={item.label}
+                  title={item.label}
+                  onMouseEnter={expandSidebarFromHover}
+                  className={[
+                    "flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[6px] transition-colors duration-100",
+                    active
+                      ? "bg-[#f1f1f1] text-[#303030]"
+                      : "text-[#5b5b5b] hover:bg-[#f7f7f7] hover:text-[#303030]",
+                  ].join(" ")}
+                >
+                  <Icon
+                    className="h-[17px] w-[17px]"
+                    strokeWidth={1.75}
+                  />
+                </Link>
+              );
+            }),
+          )}
+        </nav>
+
+        <div className="flex shrink-0 flex-col items-center gap-[3px] border-t border-[#f3f3f3] px-[6px] py-[7px]">
+          <button
+            type="button"
+            onClick={() => setRoadmapOpen(true)}
+            onMouseEnter={expandSidebarFromHover}
+            aria-label="Roadmap & ideas"
+            title="Roadmap & ideas"
+            className="flex h-[32px] w-[32px] items-center justify-center rounded-[6px] text-[#5b5b5b] transition-colors hover:bg-[#f7f7f7] hover:text-[#303030]"
+          >
+            <Lightbulb className="h-[17px] w-[17px]" strokeWidth={1.75} />
+          </button>
+        </div>
       </aside>
     );
   }
@@ -2985,6 +2620,7 @@ function DesktopSidebar() {
         bottom: 0,
         width: "250px",
       }}
+      onMouseLeave={collapseSidebarAfterHover}
       className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-white transition-[width] duration-150 md:flex"
     >
       <div
@@ -3052,8 +2688,7 @@ function DesktopSidebar() {
             <button
               type="button"
               onClick={() => {
-                setAccountMenuOpen(false);
-                setCollapsed(true);
+                collapseSidebar();
               }}
               aria-label="Collapse sidebar"
               title="Collapse sidebar"
@@ -3065,7 +2700,7 @@ function DesktopSidebar() {
         ) : (
           <button
             type="button"
-            onClick={() => setCollapsed(false)}
+            onClick={expandSidebarPinned}
             aria-label="Expand sidebar"
             title="Expand sidebar"
             className="absolute -right-[13px] top-[9px] flex h-[26px] w-[26px] items-center justify-center rounded-full border border-[#dedede] bg-[#f5f5f5] text-[#555555] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-white"
@@ -3131,6 +2766,48 @@ function DesktopSidebar() {
         userId={currentUser?.uid}
         onTriggerClick={() => setAccountMenuOpen(false)}
       />
+
+      {isAdminCustomerMode ? (
+        <div className="mx-[8px] mb-[4px] mt-[5px] rounded-[8px] bg-[#f6f6f6] p-[7px]">
+          <div className="flex items-center gap-[7px]">
+            {business?.logo?.url || business?.logoUrl ? (
+              <img
+                src={business?.logo?.url || business?.logoUrl}
+                alt=""
+                width={22}
+                height={22}
+                className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover"
+              />
+            ) : (
+              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
+                <Building className="h-[13px] w-[13px]" strokeWidth={1.7} />
+              </span>
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px] font-[550] leading-[16px] text-[#303236]">
+                {workspaceName}
+              </div>
+              <div className="text-[10.5px] leading-[14px] text-[#8a8a8a]">
+                Admin mode
+              </div>
+            </div>
+
+            <button
+              type="button"
+              aria-label="Exit customer base"
+              title="Exit customer base"
+              onClick={() => {
+                exitCustomerBase();
+                router.push("/admin/customer-bases");
+              }}
+              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777] transition-colors hover:bg-black/[0.055] hover:text-[#333]"
+            >
+              <X className="h-[13px] w-[13px]" strokeWidth={1.8} />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-[8px] pb-4">
         {sidebarSections.map((section) => {
@@ -3410,94 +3087,8 @@ function DesktopSidebar() {
         })}
       </div>
 
-      {!collapsed ? (
-        <div className="shrink-0 px-[8px] pb-[8px]">
-          <div className="overflow-hidden rounded-[12px] border border-black/[0.08] bg-[#f3f3f3] shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-            <div className="relative h-[96px] w-full overflow-hidden bg-[#e9e9e9]">
-              <img
-                src="/sidebar-updates-new.png"
-                alt=""
-                draggable={false}
-                className="h-full w-full object-cover"
-                onError={(event) => {
-                  event.currentTarget.style.display = "none";
-                }}
-              />
-
-              <button
-                type="button"
-                aria-label="Dismiss updates card"
-                className="absolute right-[7px] top-[7px] flex h-[20px] w-[20px] items-center justify-center rounded-full bg-white/80 text-[#878787] backdrop-blur-[6px] transition-colors hover:bg-white hover:text-[#555555]"
-              >
-                <X className="h-[12px] w-[12px]" strokeWidth={1.8} />
-              </button>
-            </div>
-
-            <div className="px-[12px] pb-[11px] pt-[9px]">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[12px] font-[600] leading-[16px] text-[#303030]">
-                    Upgrade to Pro
-                  </div>
-                  <div className="mt-[1px] text-[11px] leading-[15px] text-[#808080]">
-                    Unlock more leads and outreach
-                  </div>
-                </div>
-
-                <span className="mt-[1px] flex h-[17px] w-[17px] shrink-0 items-center justify-center text-[#8a8a8a]">
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M6 3.5H3.75C3.05964 3.5 2.5 4.05964 2.5 4.75V12.25C2.5 12.9404 3.05964 13.5 3.75 13.5H11.25C11.9404 13.5 12.5 12.9404 12.5 12.25V10"
-                      stroke="currentColor"
-                      strokeWidth="1.35"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M9 2.5H13.5V7M13.25 2.75L7 9"
-                      stroke="currentColor"
-                      strokeWidth="1.35"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-[8px] flex min-h-[58px] items-center justify-between rounded-[12px] bg-[#f5f5f5] px-[12px] py-[9px]">
-            <div className="min-w-0 pr-2">
-              <div className="text-[12px] font-[600] leading-[16px] text-[#303030]">
-                {creditsLeft.toLocaleString()} credits left
-              </div>
-              <div className="mt-[1px] text-[11px] leading-[15px] text-[#888888]">
-                {billingPlanLabel} plan · {creditLimit.toLocaleString()} credits
-              </div>
-            </div>
-
-            <div
-              aria-label={`${creditsLeft.toLocaleString()} of ${creditLimit.toLocaleString()} credits remaining`}
-              title={`${creditsLeft.toLocaleString()} of ${creditLimit.toLocaleString()} credits remaining`}
-              className="relative h-[28px] w-[28px] shrink-0 rounded-full"
-              style={{
-                background: `conic-gradient(#33c758 0deg ${creditsRingDegrees}deg, #dedede ${creditsRingDegrees}deg 360deg)`,
-              }}
-            >
-              <div className="absolute inset-[4px] rounded-full bg-[#f5f5f5]" />
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-<div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[12px] pb-[12px]">
-  <button
+      <div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[6px]">
+        <button
           type="button"
           onClick={() => {
             if (!roadmapOpen) {
@@ -3526,9 +3117,7 @@ function DesktopSidebar() {
 
       <div
         className={[
-          !collapsed && selectedProjectLogo
-            ? "flex h-[43px] shrink-0 items-center"
-            : "h-[6px] shrink-0",
+          "flex h-[43px] shrink-0 items-center",
           collapsed ? "justify-center px-0" : "justify-between px-[13px]",
         ].join(" ")}
       >
@@ -3827,20 +3416,12 @@ function MobileTopShell() {
   );
 }
 
-export default function BanticoSidebarShell() {
+export default function MainSidebar() {
   return (
     <>
       <style>{`
         .bantico-sidebar-shell-safe img {
           max-width: 100%;
-        }
-
-        /* Keep the Notifications trigger identical to the other sidebar rows.
-           This fixes typography without replacing/removing the sidebar. */
-        .bantico-sidebar-shell-safe [data-notifications-trigger] {
-          font-size: 13px !important;
-          line-height: 16px !important;
-          font-weight: 450 !important;
         }
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">

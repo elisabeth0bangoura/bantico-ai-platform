@@ -2,7 +2,6 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   deleteDoc,
@@ -14,10 +13,10 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  where,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 import {
   Braces,
   ChevronDown,
@@ -102,368 +101,49 @@ function cleanId(value: unknown): string {
   return raw;
 }
 
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  const organisationId = cleanId(
-    window.localStorage.getItem("bantico:organisationId") ||
-      window.localStorage.getItem("organisationId") ||
-      window.localStorage.getItem("organizationId") ||
-      ""
-  );
-
-  const workspaceId = cleanId(
-    window.localStorage.getItem("bantico:selectedWorkspaceId") ||
-      window.localStorage.getItem("bantico:workspaceId") ||
-      window.localStorage.getItem("workspaceId") ||
-      ""
-  );
-
-  return { organisationId, workspaceId };
-}
-
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  window.localStorage.setItem(
-    "bantico:organisationId",
-    context.organisationId
-  );
-  window.localStorage.setItem(
-    "bantico:selectedWorkspaceId",
-    context.workspaceId
-  );
-}
-
-async function resolveWorkspaceContext(
-  user: User
-): Promise<BanticoWorkspaceContext> {
-  const stored = readStoredWorkspaceContext();
-
-  if (stored.organisationId && stored.workspaceId) {
-    const workspaceSnapshot = await getDoc(
-      doc(
-        db,
-        "Organisation",
-        stored.organisationId,
-        "WorkSpace",
-        stored.workspaceId
-      )
-    );
-
-    if (workspaceSnapshot.exists()) {
-      persistWorkspaceContext(stored);
-      return stored;
-    }
-  }
-
-  const ownedOrganisations = await getDocs(
-    query(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(5)
-    )
-  );
-
-  const selectedWorkspaceHint =
-    typeof window !== "undefined"
-      ? cleanId(
-          window.localStorage.getItem("bantico:selectedWorkspaceId") ||
-            window.localStorage.getItem("workspaceId") ||
-            ""
-        )
-      : "";
-
-  for (const organisationDocument of ownedOrganisations.docs) {
-    const organisationId = organisationDocument.id;
-    const organisationData =
-      organisationDocument.data() as Record<string, unknown>;
-
-    const currentWorkspaceId = cleanId(
-      organisationData.currentWorkspaceId
-    );
-
-    for (const workspaceId of Array.from(
-      new Set(
-        [selectedWorkspaceHint, currentWorkspaceId].filter(Boolean)
-      )
-    )) {
-      const workspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId
-        )
-      );
-
-      if (workspaceSnapshot.exists()) {
-        const context = { organisationId, workspaceId };
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-
-    const ownedWorkspaces = await getDocs(
-      query(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace"
-        ),
-        where("ownerUid", "==", user.uid),
-        limit(5)
-      )
-    );
-
-    if (!ownedWorkspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId: ownedWorkspaces.docs[0].id,
-      };
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  // Team-member fallback.
-  const organisations = await getDocs(
-    query(collection(db, "Organisation"), limit(25))
-  );
-
-  for (const organisationDocument of organisations.docs) {
-    const organisationId = organisationDocument.id;
-
-    const workspaces = await getDocs(
-      query(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace"
-        ),
-        limit(25)
-      )
-    );
-
-    for (const workspaceDocument of workspaces.docs) {
-      const memberSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceDocument.id,
-          "People",
-          user.uid
-        )
-      );
-
-      if (!memberSnapshot.exists()) continue;
-
-      const memberData =
-        memberSnapshot.data() as Record<string, unknown>;
-      const status = String(memberData.status ?? "")
-        .trim()
-        .toLowerCase();
-
-      if (
-        status === "inactive" ||
-        status === "disabled" ||
-        status === "removed" ||
-        memberData.active === false
-      ) {
-        continue;
-      }
-
-      const context = {
-        organisationId,
-        workspaceId: workspaceDocument.id,
-      };
-      persistWorkspaceContext(context);
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Your Bantico Organisation / WorkSpace could not be found."
-  );
-}
-
-function readStoredAutomationFlowId() {
-  if (typeof window === "undefined") return "";
-
-  return cleanId(
-    window.localStorage.getItem("bantico:selectedAutomationFlowId") ||
-      window.localStorage.getItem("automationFlowId") ||
-      ""
-  );
-}
-
-
-type LocalAutomationFlowCandidate = {
-  id: string;
-  name: string;
-  status: string;
-  updatedAt: number;
-};
-
-function readLocalAutomationFlowCandidates(): LocalAutomationFlowCandidate[] {
-  if (typeof window === "undefined") return [];
-
-  try {
-    const raw = window.localStorage.getItem("bantico:automation-flows");
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-
-    if (!Array.isArray(parsed)) return [];
-
-    return parsed
-      .map((value) => {
-        if (!value || typeof value !== "object") return null;
-
-        const record = value as Record<string, unknown>;
-        const id = cleanId(record.id);
-        if (!id) return null;
-
-        const name =
-          String(record.name ?? "").trim() || "Automation";
-        const status =
-          String(record.status ?? "").trim() || "draft";
-        const updatedAt =
-          typeof record.updatedAt === "number" &&
-          Number.isFinite(record.updatedAt)
-            ? record.updatedAt
-            : 0;
-
-        return {
-          id,
-          name,
-          status,
-          updatedAt,
-        } satisfies LocalAutomationFlowCandidate;
-      })
-      .filter(
-        (flow): flow is LocalAutomationFlowCandidate => flow !== null
-      )
-      .sort((first, second) => second.updatedAt - first.updatedAt);
-  } catch {
-    return [];
-  }
-}
-
-function persistAutomationFlowId(flowId: string) {
-  if (typeof window === "undefined" || !flowId) return;
-
-  window.localStorage.setItem(
-    "bantico:selectedAutomationFlowId",
-    flowId
-  );
-}
 
 async function resolveAutomationFlowId(
   context: BanticoWorkspaceContext,
   requestedFlowId: string
 ) {
-  const localFlows = readLocalAutomationFlowCandidates();
-  const storedFlowId = readStoredAutomationFlowId();
+  const requestedId = cleanId(requestedFlowId);
 
-  const requestedCandidates = Array.from(
-    new Set([requestedFlowId, storedFlowId].filter(Boolean))
-  );
-
-  for (const flowId of requestedCandidates) {
-    const flowRef = doc(
+  if (requestedId) {
+    const requestedFlowRef = doc(
       db,
       "Organisation",
       context.organisationId,
       "WorkSpace",
       context.workspaceId,
       "AutomationFlows",
-      flowId
+      requestedId
     );
 
-    const flowSnapshot = await getDoc(flowRef);
+    const requestedFlowSnapshot =
+      await getDoc(requestedFlowRef);
 
-    if (flowSnapshot.exists()) {
-      persistAutomationFlowId(flowId);
-      return flowId;
-    }
-
-    const localFlow = localFlows.find((flow) => flow.id === flowId);
-
-    if (localFlow) {
-      await setDoc(
-        flowRef,
-        {
-          id: localFlow.id,
-          name: localFlow.name,
-          status: localFlow.status,
-          source: "automation",
-          migratedFromLocalFlow: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-
-      persistAutomationFlowId(flowId);
-      return flowId;
+    if (requestedFlowSnapshot.exists()) {
+      return requestedId;
     }
   }
 
-  const localFlow = localFlows[0];
-
-  if (localFlow) {
-    const flowRef = doc(
-      db,
-      "Organisation",
-      context.organisationId,
-      "WorkSpace",
-      context.workspaceId,
-      "AutomationFlows",
-      localFlow.id
+  const automationFlowsSnapshot =
+    await getDocs(
+      query(
+        collection(
+          db,
+          "Organisation",
+          context.organisationId,
+          "WorkSpace",
+          context.workspaceId,
+          "AutomationFlows"
+        ),
+        limit(1)
+      )
     );
-
-    await setDoc(
-      flowRef,
-      {
-        id: localFlow.id,
-        name: localFlow.name,
-        status: localFlow.status,
-        source: "automation",
-        migratedFromLocalFlow: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    persistAutomationFlowId(localFlow.id);
-    return localFlow.id;
-  }
-
-  const automationFlowsSnapshot = await getDocs(
-    query(
-      collection(
-        db,
-        "Organisation",
-        context.organisationId,
-        "WorkSpace",
-        context.workspaceId,
-        "AutomationFlows"
-      ),
-      limit(1)
-    )
-  );
 
   if (!automationFlowsSnapshot.empty) {
-    const flowId = automationFlowsSnapshot.docs[0].id;
-    persistAutomationFlowId(flowId);
-    return flowId;
+    return automationFlowsSnapshot.docs[0].id;
   }
 
   const fallbackFlowId = "default";
@@ -490,9 +170,9 @@ async function resolveAutomationFlowId(
     { merge: true }
   );
 
-  persistAutomationFlowId(fallbackFlowId);
   return fallbackFlowId;
 }
+
 
 function firestoreTimeToMillis(value: unknown) {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -1661,6 +1341,40 @@ const messagesCss = `
 
 export default function BanticoMessagesPage() {
   const searchParams = useSearchParams();
+
+  const {
+    user,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext =
+    useMemo<BanticoWorkspaceContext | null>(() => {
+      const resolvedOrganisationId =
+        cleanId(organisationId);
+
+      const resolvedWorkspaceId =
+        cleanId(workspaceId);
+
+      if (
+        !resolvedOrganisationId ||
+        !resolvedWorkspaceId
+      ) {
+        return null;
+      }
+
+      return {
+        organisationId:
+          resolvedOrganisationId,
+        workspaceId:
+          resolvedWorkspaceId,
+      };
+    }, [
+      organisationId,
+      workspaceId,
+    ]);
+
   const requestedAutomationFlowId = cleanId(
     searchParams.get("flowId") ||
       searchParams.get("automationFlowId") ||
@@ -1669,8 +1383,6 @@ export default function BanticoMessagesPage() {
 
   const [messages, setMessages] = useState<SavedMessage[]>([]);
   const [query, setQuery] = useState("");
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
   const [automationFlowId, setAutomationFlowId] = useState("");
   const [messagesLoading, setMessagesLoading] = useState(true);
   const [messagesError, setMessagesError] = useState("");
@@ -1692,57 +1404,84 @@ export default function BanticoMessagesPage() {
   useEffect(() => {
     let cancelled = false;
 
-    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      if (!user) {
-        setWorkspaceContext(null);
+    /*
+     * WorkspaceContext is the single source of truth.
+     * The signed-in Firebase user only proves there is an authenticated
+     * session; it never chooses which customer's messages are loaded.
+     */
+    setAutomationFlowId("");
+    setMessages([]);
+    setMessagesError("");
+
+    if (workspaceLoading) {
+      setMessagesLoading(true);
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!user) {
+      setMessagesLoading(false);
+      setMessagesError(
+        "Please sign in to load messages."
+      );
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!workspaceContext) {
+      setMessagesLoading(false);
+      setMessagesError(
+        "Messages workspace could not be loaded."
+      );
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setMessagesLoading(true);
+
+    void resolveAutomationFlowId(
+      workspaceContext,
+      requestedAutomationFlowId
+    )
+      .then((flowId) => {
+        if (cancelled) return;
+
+        setAutomationFlowId(flowId);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+
+        console.error(
+          "Messages automation flow could not be resolved for the selected customer workspace:",
+          error
+        );
+
         setAutomationFlowId("");
         setMessages([]);
         setMessagesLoading(false);
-        setMessagesError("Please sign in to load messages.");
-        return;
-      }
-
-      setMessagesLoading(true);
-      setMessagesError("");
-
-      void resolveWorkspaceContext(user)
-        .then(async (context) => {
-          if (cancelled) return;
-
-          const flowId = await resolveAutomationFlowId(
-            context,
-            requestedAutomationFlowId
-          );
-
-          if (cancelled) return;
-
-          setWorkspaceContext(context);
-          setAutomationFlowId(flowId);
-        })
-        .catch((error) => {
-          if (cancelled) return;
-
-          console.error(
-            "Messages workspace / automation flow could not be resolved:",
-            error
-          );
-          setWorkspaceContext(null);
-          setAutomationFlowId("");
-          setMessages([]);
-          setMessagesLoading(false);
-          setMessagesError(
-            error instanceof Error
-              ? error.message
-              : "Messages could not be loaded."
-          );
-        });
-    });
+        setMessagesError(
+          error instanceof Error
+            ? error.message
+            : "Messages could not be loaded."
+        );
+      });
 
     return () => {
       cancelled = true;
-      unsubscribeAuth();
     };
-  }, [requestedAutomationFlowId]);
+  }, [
+    user?.uid,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    requestedAutomationFlowId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext || !automationFlowId) {
@@ -1816,7 +1555,12 @@ export default function BanticoMessagesPage() {
         );
       }
     );
-  }, [workspaceContext, automationFlowId]);
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    automationFlowId,
+    messagesError,
+  ]);
 
   const filteredMessages = useMemo(() => {
     const normalized = query.trim().toLowerCase();

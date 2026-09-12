@@ -124,14 +124,6 @@ const SOURCING_CREDIT_FEATURE =
 
 const SOURCING_CREDITS_PER_RUN = 1;
 
-// Internal Bantico admins can run buyer discovery while developing/testing
-// without consuming a customer sourcing plan credit. This is checked from
-// the verified Firebase Auth token on the server, never from client input.
-const INTERNAL_SOURCING_BYPASS_EMAILS =
-  new Set([
-    "elisabeth97bangoura@gmail.com",
-  ]);
-
 // Customer-facing plan entitlements.
 // One successful buyer-sourcing Run consumes one sourcing credit.
 // Outreach and message personalization do not consume sourcing credits.
@@ -2720,20 +2712,48 @@ async function assertWorkspaceAccess({
   organisationId,
   workspaceId,
   uid,
+  authData = null,
+  allowInternalAdmin = null,
 }) {
+  const cleanOrganisationId =
+    cleanString(
+      organisationId,
+    );
+
+  const cleanWorkspaceId =
+    cleanString(
+      workspaceId,
+    );
+
+  const cleanUid =
+    cleanString(
+      uid,
+    );
+
+  if (
+    !cleanOrganisationId ||
+    !cleanWorkspaceId ||
+    !cleanUid
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "organisationId, workspaceId, and an authenticated user are required.",
+    );
+  }
+
   const organisationRef =
     db
       .collection(
         "Organisation",
       )
       .doc(
-        organisationId,
+        cleanOrganisationId,
       );
 
   const workspaceRef =
     getWorkspaceRef(
-      organisationId,
-      workspaceId,
+      cleanOrganisationId,
+      cleanWorkspaceId,
     );
 
   const personRef =
@@ -2742,7 +2762,7 @@ async function assertWorkspaceAccess({
         "People",
       )
       .doc(
-        uid,
+        cleanUid,
       );
 
   const [
@@ -2780,24 +2800,54 @@ async function assertWorkspaceAccess({
         {}
       : {};
 
+  const personStatus =
+    cleanString(
+      personData.status,
+    )
+      .toLowerCase();
+
   const isOwner =
-    organisationData.ownerUid ===
-      uid ||
-    workspaceData.ownerUid ===
-      uid;
+    cleanString(
+      organisationData.ownerUid,
+    ) ===
+      cleanUid ||
+    cleanString(
+      workspaceData.ownerUid,
+    ) ===
+      cleanUid;
 
   const isActivePerson =
     personSnapshot.exists &&
     personData.active !==
       false &&
-    personData.status !==
-      "inactive" &&
-    personData.status !==
-      "disabled";
+    ![
+      "inactive",
+      "disabled",
+      "removed",
+    ].includes(
+      personStatus,
+    );
+
+  let isInternalAdmin =
+    allowInternalAdmin ===
+    true;
 
   if (
     !isOwner &&
-    !isActivePerson
+    !isActivePerson &&
+    allowInternalAdmin ===
+      null
+  ) {
+    isInternalAdmin =
+      await isInternalBanticoAdmin(
+        authData,
+      );
+  }
+
+  if (
+    !isOwner &&
+    !isActivePerson &&
+    !isInternalAdmin
   ) {
     throw new HttpsError(
       "permission-denied",
@@ -2815,6 +2865,216 @@ function cleanString(value) {
   )
     ? value.trim()
     : "";
+}
+
+
+function hasInternalAdminClaim(authContext) {
+  const token =
+    authContext &&
+    typeof authContext === "object" &&
+    authContext.token &&
+    typeof authContext.token === "object"
+      ? authContext.token
+      : {};
+
+  return (
+    token.internalAdmin === true ||
+    token.internalAccess === true ||
+    token.admin === true
+  );
+}
+
+function hasInternalAccessFlag(data) {
+  const source =
+    data &&
+    typeof data === "object"
+      ? data
+      : {};
+
+  const billing =
+    source.billing &&
+    typeof source.billing === "object"
+      ? source.billing
+      : {};
+
+  return (
+    source.internalAccess === true ||
+    billing.internalAccess === true
+  );
+}
+
+async function isInternalBanticoAdmin(
+  authContext,
+) {
+  const uid =
+    cleanString(
+      authContext?.uid,
+    );
+
+  if (!uid) {
+    return false;
+  }
+
+  /*
+   * Prefer a verified Firebase custom claim when available.
+   * Never trust a client request-body flag for internal access.
+   */
+  if (
+    hasInternalAdminClaim(
+      authContext,
+    )
+  ) {
+    return true;
+  }
+
+  /*
+   * Owner fallback for Bantico's own internal Organisation.
+   */
+  const ownedOrganisations =
+    await db
+      .collection(
+        "Organisation",
+      )
+      .where(
+        "ownerUid",
+        "==",
+        uid,
+      )
+      .limit(10)
+      .get();
+
+  for (
+    const organisationDocument
+    of ownedOrganisations.docs
+  ) {
+    const organisationData =
+      organisationDocument.data() ||
+      {};
+
+    if (
+      hasInternalAccessFlag(
+        organisationData,
+      )
+    ) {
+      return true;
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection(
+          "WorkSpace",
+        )
+        .get();
+
+    for (
+      const workspaceDocument
+      of workspacesSnapshot.docs
+    ) {
+      if (
+        hasInternalAccessFlag(
+          workspaceDocument.data() ||
+          {},
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  /*
+   * Membership fallback matching Bantico's existing internal-admin model.
+   */
+  const memberships =
+    await db
+      .collectionGroup(
+        "People",
+      )
+      .where(
+        "uid",
+        "==",
+        uid,
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const personDocument
+    of memberships.docs
+  ) {
+    const personData =
+      personDocument.data() ||
+      {};
+
+    const status =
+      cleanString(
+        personData.status,
+      )
+        .toLowerCase();
+
+    if (
+      personData.active === false ||
+      [
+        "disabled",
+        "inactive",
+        "removed",
+      ].includes(
+        status,
+      )
+    ) {
+      continue;
+    }
+
+    const workspaceRef =
+      personDocument.ref
+        .parent
+        .parent;
+
+    const organisationRef =
+      workspaceRef?.parent
+        .parent;
+
+    if (
+      !workspaceRef ||
+      !organisationRef ||
+      workspaceRef.parent.id !==
+        "WorkSpace" ||
+      organisationRef.parent.id !==
+        "Organisation"
+    ) {
+      continue;
+    }
+
+    const [
+      workspaceSnapshot,
+      organisationSnapshot,
+    ] =
+      await Promise.all([
+        workspaceRef.get(),
+        organisationRef.get(),
+      ]);
+
+    if (
+      !workspaceSnapshot.exists ||
+      !organisationSnapshot.exists
+    ) {
+      continue;
+    }
+
+    if (
+      hasInternalAccessFlag(
+        workspaceSnapshot.data() ||
+        {},
+      ) ||
+      hasInternalAccessFlag(
+        organisationSnapshot.data() ||
+        {},
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function extractZernioAccounts(
@@ -2966,11 +3226,18 @@ async function resolveCurrentZernioRedditAccount({
         integration.accountId,
     );
 
+  /*
+   * The selected WorkSpace integration is the ONLY source of truth.
+   * A browser/admin supplied accountId can never switch the customer account.
+   */
   const accountId =
-    canonicalAccountId ||
-    cleanString(
-      requestedAccountId,
-    );
+    canonicalAccountId;
+
+  /*
+   * Keep this argument for backward-compatible callers, but never use it
+   * to choose or replace the workspace's connected Reddit account.
+   */
+  void requestedAccountId;
 
   if (!accountId) {
     throw new HttpsError(
@@ -9299,6 +9566,11 @@ const findLeadsAutomatically =
           200,
         );
 
+      const isInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth,
+        );
+
       const workspaceRef =
         await assertWorkspaceAccess({
           organisationId,
@@ -9308,21 +9580,13 @@ const findLeadsAutomatically =
             request
               .auth
               .uid,
+
+          authData:
+            request.auth,
+
+          allowInternalAdmin:
+            isInternalAdmin,
         });
-
-      const authenticatedEmail =
-        cleanString(
-          request
-            .auth
-            .token
-            ?.email,
-        )
-          .toLowerCase();
-
-      const isInternalAdmin =
-        INTERNAL_SOURCING_BYPASS_EMAILS.has(
-          authenticatedEmail,
-        );
 
       try {
         return await runAutomaticLeadDiscovery({
@@ -9466,6 +9730,9 @@ const searchRedditPostsFromZernio =
           organisationId,
           workspaceId,
           uid,
+
+          authData:
+            request.auth,
         });
 
       const query =
@@ -10823,6 +11090,9 @@ const enrichRedditProfiles =
           request
             .auth
             .uid,
+
+        authData:
+          request.auth,
       });
 
       const usernames =

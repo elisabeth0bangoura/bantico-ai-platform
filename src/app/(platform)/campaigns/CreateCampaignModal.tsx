@@ -838,8 +838,6 @@ export default function CreateCampaignModal({
   organisationId: organisationIdProp = "",
   workspaceId: workspaceIdProp = "",
   workspaceReady: workspaceReadyProp,
-  ownerUidForReads: ownerUidForReadsProp = "",
-  workspaceIdForReads: workspaceIdForReadsProp = "",
   role: roleProp = "",
   accessScope: accessScopeProp = "",
   projectReady: projectReadyProp,
@@ -852,13 +850,13 @@ export default function CreateCampaignModal({
   const router = useRouter();
 
   const organisationId = useMemo(
-    () => normalizeWorkspaceId(organisationIdProp || ownerUidForReadsProp),
-    [organisationIdProp, ownerUidForReadsProp]
+    () => normalizeWorkspaceId(organisationIdProp),
+    [organisationIdProp]
   );
 
   const workspaceId = useMemo(
-    () => normalizeWorkspaceId(workspaceIdProp || workspaceIdForReadsProp),
-    [workspaceIdProp, workspaceIdForReadsProp]
+    () => normalizeWorkspaceId(workspaceIdProp),
+    [workspaceIdProp]
   );
 
   const role = String(roleProp || "");

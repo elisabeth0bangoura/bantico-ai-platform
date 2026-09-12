@@ -7,18 +7,21 @@ import React, {
   useRef,
   useState,
 } from "react";
+
 import { usePathname } from "next/navigation";
 
 import { PlatformChromeProvider } from "./PlatformChromeContext";
-import BanticoSidebarShell from "./BanticoSidebarShell";
-import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
+import { WorkspaceProvider } from "./WorkspaceContext";
+import MainSidebar from "./MainSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 250;
 
 function findDesktopSidebar(): HTMLElement | null {
-  if (typeof document === "undefined") return null;
+  if (typeof document === "undefined") {
+    return null;
+  }
 
   // Prefer the real Bantico desktop sidebar marker.
   const markedSidebar =
@@ -26,7 +29,9 @@ function findDesktopSidebar(): HTMLElement | null {
       '[data-bantico-desktop-sidebar="true"]',
     );
 
-  if (markedSidebar) return markedSidebar;
+  if (markedSidebar) {
+    return markedSidebar;
+  }
 
   // Fallback for older sidebar versions.
   const sidebars = Array.from(
@@ -36,28 +41,24 @@ function findDesktopSidebar(): HTMLElement | null {
   );
 
   return (
-    sidebars.find(
-      (element) => {
-        const styles =
-          window.getComputedStyle(
-            element,
-          );
-
-        const rect =
-          element.getBoundingClientRect();
-
-        return (
-          styles.position ===
-            "fixed" &&
-          styles.display !==
-            "none" &&
-          styles.visibility !==
-            "hidden" &&
-          rect.left <= 1 &&
-          rect.width > 0
+    sidebars.find((element) => {
+      const styles =
+        window.getComputedStyle(
+          element,
         );
-      },
-    ) ?? null
+
+      const rect =
+        element.getBoundingClientRect();
+
+      return (
+        styles.position === "fixed" &&
+        styles.display !== "none" &&
+        styles.visibility !==
+          "hidden" &&
+        rect.left <= 1 &&
+        rect.width > 0
+      );
+    }) ?? null
   );
 }
 
@@ -86,6 +87,10 @@ function PlatformShell({
     DEFAULT_DESKTOP_SIDEBAR_WIDTH,
   );
 
+  /*
+   * Reset the main page scroll
+   * whenever the route changes.
+   */
   useEffect(() => {
     const previousPathname =
       previousPathnameRef.current;
@@ -119,15 +124,10 @@ function PlatformShell({
             "[data-pipeline-board-scroll]",
           ].join(", "),
         )
-        .forEach(
-          (element) => {
-            element.scrollTop =
-              0;
-
-            element.scrollLeft =
-              0;
-          },
-        );
+        .forEach((element) => {
+          element.scrollTop = 0;
+          element.scrollLeft = 0;
+        });
     };
 
     resetScroll();
@@ -154,6 +154,11 @@ function PlatformShell({
     };
   }, [pathname]);
 
+  /*
+   * Measure the real sidebar width
+   * so the platform content always
+   * sits directly beside it.
+   */
   useLayoutEffect(() => {
     let activeSidebar:
       | HTMLElement
@@ -184,8 +189,7 @@ function PlatformShell({
 
       setSidebarWidth(
         (currentWidth) =>
-          currentWidth ===
-          safeWidth
+          currentWidth === safeWidth
             ? currentWidth
             : safeWidth,
       );
@@ -207,6 +211,7 @@ function PlatformShell({
         setMeasuredWidth(
           DEFAULT_DESKTOP_SIDEBAR_WIDTH,
         );
+
         return;
       }
 
@@ -218,69 +223,65 @@ function PlatformShell({
       );
     };
 
-    const attachToSidebar =
-      () => {
-        const nextSidebar =
-          findDesktopSidebar();
+    const attachToSidebar = () => {
+      const nextSidebar =
+        findDesktopSidebar();
 
-        if (!nextSidebar) {
-          activeSidebar =
-            null;
-
-          sidebarResizeObserver?.disconnect();
-
-          sidebarResizeObserver =
-            null;
-
-          measure();
-
-          return false;
-        }
-
-        if (
-          activeSidebar ===
-            nextSidebar &&
-          sidebarResizeObserver
-        ) {
-          measure();
-          return true;
-        }
-
-        activeSidebar =
-          nextSidebar;
+      if (!nextSidebar) {
+        activeSidebar = null;
 
         sidebarResizeObserver?.disconnect();
 
         sidebarResizeObserver =
-          new ResizeObserver(
-            measure,
-          );
-
-        sidebarResizeObserver.observe(
-          nextSidebar,
-        );
+          null;
 
         measure();
 
+        return false;
+      }
+
+      if (
+        activeSidebar ===
+          nextSidebar &&
+        sidebarResizeObserver
+      ) {
+        measure();
         return true;
-      };
+      }
+
+      activeSidebar =
+        nextSidebar;
+
+      sidebarResizeObserver?.disconnect();
+
+      sidebarResizeObserver =
+        new ResizeObserver(
+          measure,
+        );
+
+      sidebarResizeObserver.observe(
+        nextSidebar,
+      );
+
+      measure();
+
+      return true;
+    };
 
     attachToSidebar();
 
     bodyMutationObserver =
-      new MutationObserver(
-        () => {
-          if (
-            !activeSidebar ||
-            !activeSidebar.isConnected
-          ) {
-            attachToSidebar();
-            return;
-          }
+      new MutationObserver(() => {
+        if (
+          !activeSidebar ||
+          !activeSidebar.isConnected
+        ) {
+          attachToSidebar();
+          return;
+        }
 
-          measure();
-        },
-      );
+        measure();
+      });
 
     bodyMutationObserver.observe(
       document.body,
@@ -335,6 +336,7 @@ function PlatformShell({
       );
 
       sidebarResizeObserver?.disconnect();
+
       bodyMutationObserver?.disconnect();
     };
   }, [pathname]);
@@ -357,6 +359,7 @@ function PlatformShell({
             margin-left: var(
               --bantico-sidebar-width
             );
+
             width: calc(
               100% -
                 var(
@@ -367,10 +370,8 @@ function PlatformShell({
         }
       `}</style>
 
-      <Suspense
-        fallback={null}
-      >
-        <BanticoSidebarShell />
+      <Suspense fallback={null}>
+        <MainSidebar />
       </Suspense>
 
       <main
@@ -385,8 +386,10 @@ function PlatformShell({
           {
             WebkitOverflowScrolling:
               "touch",
+
             backgroundColor:
               "#ffffff",
+
             [
               "--bantico-sidebar-width" as string
             ]: `${sidebarWidth}px`,
@@ -395,8 +398,6 @@ function PlatformShell({
       >
         {children}
       </main>
-
-    
     </div>
   );
 }
@@ -409,9 +410,11 @@ export default function PlatformLayoutClient({
   return (
     <PlatformChromeProvider>
       <SubscriptionAccessGate>
-        <PlatformShell>
-          {children}
-        </PlatformShell>
+        <WorkspaceProvider>
+          <PlatformShell>
+            {children}
+          </PlatformShell>
+        </WorkspaceProvider>
       </SubscriptionAccessGate>
     </PlatformChromeProvider>
   );

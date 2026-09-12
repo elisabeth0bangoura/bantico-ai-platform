@@ -198,8 +198,46 @@ automationOutreach_runAutomationFlowsNow
 } = require("./Reddit/automation_outreach/automation");
 
 
+
+
+  // post-outreach
+const { findPostOutreachCommunities } = require("./Reddit/post-outreach/communities");
+const {
+  generatePostOutreachDraft,
+  savePostOutreachDraft,
+} = require("./Reddit/post-outreach/posts");
+const {
+  schedulePostOutreachPost,
+  publishPostOutreachPostNow,
+  refreshPostOutreachStatus,
+} = require("./Reddit/post-outreach/scheduling");
+
+  // Invite customer to their bases
+const {
+  sendCustomerBaseInviteEmail,
+  claimCustomerBaseInvite,
+} = require("./Onboarding/customerBaseInvites");
+
+
+
+
 // Exports
 module.exports = {
+
+  // Invite customer to their bases
+    sendCustomerBaseInviteEmail,
+  claimCustomerBaseInvite,
+
+
+  // post-outreach
+  findPostOutreachCommunities,
+  generatePostOutreachDraft,
+  savePostOutreachDraft,
+  schedulePostOutreachPost,
+  publishPostOutreachPostNow,
+  refreshPostOutreachStatus,
+
+
 // automation
   automationOutreach_runAutomationFlows,
 automationOutreach_runAutomationFlowsNow,

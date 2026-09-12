@@ -1,0 +1,1670 @@
+"use strict";
+
+const {
+  createHash,
+  randomBytes,
+  timingSafeEqual,
+} = require("node:crypto");
+
+const {
+  getApps,
+  initializeApp,
+} = require("firebase-admin/app");
+
+const {
+  getAuth,
+} = require("firebase-admin/auth");
+
+const {
+  FieldValue,
+  Timestamp,
+  getFirestore,
+} = require("firebase-admin/firestore");
+
+const {
+  defineSecret,
+} = require("firebase-functions/params");
+
+const {
+  HttpsError,
+  onCall,
+} = require("firebase-functions/v2/https");
+
+const {
+  Resend,
+} = require("resend");
+
+if (getApps().length === 0) {
+  initializeApp();
+}
+
+const db = getFirestore();
+const adminAuth = getAuth();
+
+const RESEND_API_KEY =
+  defineSecret("RESEND_API_KEY");
+
+const APP_URL =
+  "https://app.bantico.com";
+
+const INTERNAL_ADMIN_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+
+const INTERNAL_ADMIN_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
+
+const INTERNAL_INVITE_TEST_EMAIL =
+  "ebang087@gmail.com";
+
+const INVITE_EXPIRY_MS =
+  7 * 24 * 60 * 60 * 1000;
+
+function cleanString(value) {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function normalizeEmail(value) {
+  return cleanString(value)
+    .toLowerCase();
+}
+
+function isValidEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+    normalizeEmail(value)
+  );
+}
+
+function escapeHtml(value) {
+  return cleanString(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function hasInternalAdminClaim(authContext) {
+  const token =
+    authContext &&
+    typeof authContext === "object" &&
+    authContext.token &&
+    typeof authContext.token === "object"
+      ? authContext.token
+      : {};
+
+  return (
+    token.internalAdmin === true ||
+    token.internalAccess === true ||
+    token.admin === true
+  );
+}
+
+function hasInternalAccessFlag(data) {
+  const source =
+    data &&
+    typeof data === "object"
+      ? data
+      : {};
+
+  const billing =
+    source.billing &&
+    typeof source.billing === "object"
+      ? source.billing
+      : {};
+
+  return (
+    source.internalAccess === true ||
+    billing.internalAccess === true
+  );
+}
+
+async function isInternalBanticoAdmin(
+  authContext
+) {
+  const uid =
+    cleanString(
+      authContext?.uid
+    );
+
+  if (!uid) {
+    return false;
+  }
+
+  /*
+   * First choice: verified Firebase custom claim.
+   */
+  if (
+    hasInternalAdminClaim(
+      authContext
+    )
+  ) {
+    return true;
+  }
+
+  /*
+   * Canonical internal Bantico workspace check.
+   *
+   * This is deliberately an exact document lookup rather than a
+   * collectionGroup query. It cannot accidentally select a customer
+   * workspace and it does not require a Firestore collection-group index.
+   */
+  const organisationRef =
+    db
+      .collection("Organisation")
+      .doc(
+        INTERNAL_ADMIN_ORGANISATION_ID
+      );
+
+  const workspaceRef =
+    organisationRef
+      .collection("WorkSpace")
+      .doc(
+        INTERNAL_ADMIN_WORKSPACE_ID
+      );
+
+  const personRef =
+    workspaceRef
+      .collection("People")
+      .doc(uid);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    personSnapshot,
+  ] =
+    await Promise.all([
+      organisationRef.get(),
+      workspaceRef.get(),
+      personRef.get(),
+    ]);
+
+  if (
+    !organisationSnapshot.exists ||
+    !workspaceSnapshot.exists
+  ) {
+    return false;
+  }
+
+  const organisationData =
+    organisationSnapshot.data() || {};
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  if (
+    cleanString(
+      organisationData.ownerUid
+    ) === uid ||
+    cleanString(
+      workspaceData.ownerUid
+    ) === uid
+  ) {
+    return true;
+  }
+
+  if (!personSnapshot.exists) {
+    return false;
+  }
+
+  const personData =
+    personSnapshot.data() || {};
+
+  const status =
+    cleanString(
+      personData.status
+    ).toLowerCase();
+
+  return (
+    personData.active !== false &&
+    ![
+      "disabled",
+      "inactive",
+      "removed",
+    ].includes(status)
+  );
+}
+
+function getWorkspaceRef(
+  organisationId,
+  workspaceId
+) {
+  return db
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId);
+}
+
+function getInviteId(
+  organisationId,
+  workspaceId
+) {
+  return createHash("sha256")
+    .update(
+      `${organisationId}:${workspaceId}`
+    )
+    .digest("hex");
+}
+
+function hashInviteToken(token) {
+  return createHash("sha256")
+    .update(token)
+    .digest("hex");
+}
+
+function tokenMatches(
+  suppliedToken,
+  storedHash
+) {
+  const suppliedHash =
+    hashInviteToken(
+      suppliedToken
+    );
+
+  const expected =
+    Buffer.from(
+      cleanString(storedHash),
+      "hex"
+    );
+
+  const actual =
+    Buffer.from(
+      suppliedHash,
+      "hex"
+    );
+
+  return (
+    expected.length === actual.length &&
+    expected.length > 0 &&
+    timingSafeEqual(
+      expected,
+      actual
+    )
+  );
+}
+
+function readOwnerProfile(
+  workspaceData,
+  organisationData
+) {
+  const workspaceProfile =
+    workspaceData?.pendingOwnerProfile &&
+    typeof workspaceData.pendingOwnerProfile === "object"
+      ? workspaceData.pendingOwnerProfile
+      : {};
+
+  const organisationProfile =
+    organisationData?.pendingOwnerProfile &&
+    typeof organisationData.pendingOwnerProfile === "object"
+      ? organisationData.pendingOwnerProfile
+      : {};
+
+  const source = {
+    ...organisationProfile,
+    ...workspaceProfile,
+  };
+
+  const firstName =
+    cleanString(source.firstName);
+
+  const lastName =
+    cleanString(source.lastName);
+
+  const fullName =
+    cleanString(source.fullName) ||
+    [firstName, lastName]
+      .filter(Boolean)
+      .join(" ");
+
+  return {
+    firstName,
+    lastName,
+    fullName,
+    professionalRole:
+      cleanString(
+        source.professionalRole
+      ),
+    professionalRoleLabel:
+      cleanString(
+        source.professionalRoleLabel
+      ),
+  };
+}
+
+function getCompanyName(
+  workspaceData,
+  organisationData
+) {
+  return (
+    cleanString(
+      workspaceData?.companyName
+    ) ||
+    cleanString(
+      workspaceData?.businessName
+    ) ||
+    cleanString(
+      workspaceData?.workspaceName
+    ) ||
+    cleanString(
+      workspaceData?.name
+    ) ||
+    cleanString(
+      organisationData?.companyName
+    ) ||
+    cleanString(
+      organisationData?.businessName
+    ) ||
+    cleanString(
+      organisationData?.name
+    ) ||
+    "your workspace"
+  );
+}
+
+function buildInviteUrl({
+  inviteId,
+  inviteToken,
+}) {
+  const params =
+    new URLSearchParams({
+      inviteId,
+      token:
+        inviteToken,
+    });
+
+  return (
+    `${APP_URL}/activate/customer?` +
+    params.toString()
+  );
+}
+
+function buildInviteEmailHtml({
+  companyName,
+  ownerName,
+  inviteUrl,
+  isTest = false,
+}) {
+  const safeCompany =
+    escapeHtml(companyName);
+
+  const safeName =
+    escapeHtml(ownerName);
+
+  const greeting =
+    safeName
+      ? `Hi ${safeName},`
+      : "Hi,";
+
+  return `<!doctype html>
+<html>
+  <body style="margin:0;padding:0;background:#f6f7f8;font-family:Arial,Helvetica,sans-serif;color:#181925;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f6f7f8;padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#ffffff;border-radius:14px;border:1px solid #e8eaed;">
+            <tr>
+              <td style="padding:30px;">
+                <div style="font-size:18px;font-weight:700;margin-bottom:28px;">Bantico</div>
+                <div style="font-size:15px;line-height:24px;margin-bottom:14px;">${greeting}</div>
+                <h1 style="font-size:24px;line-height:31px;margin:0 0 14px;font-weight:650;letter-spacing:-0.02em;">
+                  Your ${safeCompany} workspace is ready
+                </h1>
+                <p style="font-size:15px;line-height:24px;color:#5f6672;margin:0 0 24px;">
+                  Your Bantico workspace has been prepared for you. Activate your account to take ownership of the workspace and connect your Reddit account.
+                </p>
+                <a href="${escapeHtml(inviteUrl)}" style="display:inline-block;background:#181925;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 18px;border-radius:8px;">
+                  ${isTest ? "Open test page" : "Activate workspace"}
+                </a>
+                <p style="font-size:12px;line-height:19px;color:#9298a2;margin:26px 0 0;">
+                  ${isTest
+                    ? "This is an internal Bantico test email. No customer workspace will be claimed or changed."
+                    : "This invitation expires in 7 days and can only be claimed once."}
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+}
+
+async function restoreInviteAfterSendFailure({
+  inviteRef,
+  previousInviteSnapshot,
+}) {
+  try {
+    if (previousInviteSnapshot?.exists) {
+      await inviteRef.set(
+        previousInviteSnapshot.data() || {},
+        { merge: false }
+      );
+    } else {
+      await inviteRef.delete();
+    }
+  } catch (restoreError) {
+    console.error(
+      "[sendCustomerBaseInviteEmail] Could not restore prior invite after send failure:",
+      restoreError
+    );
+  }
+}
+
+const sendCustomerBaseInviteEmail =
+  onCall(
+    {
+      region:
+        "europe-west3",
+      timeoutSeconds:
+        60,
+      memory:
+        "256MiB",
+      maxInstances:
+        20,
+      secrets: [
+        RESEND_API_KEY,
+      ],
+    },
+    async (request) => {
+      if (!request.auth) {
+        throw new HttpsError(
+          "unauthenticated",
+          "You must be signed in."
+        );
+      }
+
+      let internalAdmin = false;
+
+      try {
+        internalAdmin =
+          await isInternalBanticoAdmin(
+            request.auth
+          );
+      } catch (error) {
+        const message =
+          cleanString(
+            error?.message
+          ) ||
+          String(error);
+
+        console.error(
+          "[sendCustomerBaseInviteEmail] internal-admin verification failed:",
+          message
+        );
+
+        throw new HttpsError(
+          "internal",
+          `Could not verify Bantico internal access: ${message}`,
+          {
+            stage:
+              "internal_admin_verification",
+            originalError:
+              message,
+          }
+        );
+      }
+
+      if (!internalAdmin) {
+        throw new HttpsError(
+          "permission-denied",
+          "Only Bantico internal admins can send customer invitations."
+        );
+      }
+
+      const data =
+        request.data &&
+        typeof request.data ===
+          "object"
+          ? request.data
+          : {};
+
+      const organisationId =
+        cleanString(
+          data.organisationId ||
+          data.organizationId
+        );
+
+      const workspaceId =
+        cleanString(
+          data.workspaceId ||
+          data.workSpaceId
+        );
+
+      const testOnly =
+        data.testOnly === true;
+
+      if (
+        !organisationId ||
+        !workspaceId
+      ) {
+        throw new HttpsError(
+          "invalid-argument",
+          "organisationId and workspaceId are required."
+        );
+      }
+
+      const organisationRef =
+        db
+          .collection("Organisation")
+          .doc(organisationId);
+
+      const workspaceRef =
+        getWorkspaceRef(
+          organisationId,
+          workspaceId
+        );
+
+      const [
+        organisationSnapshot,
+        workspaceSnapshot,
+      ] =
+        await Promise.all([
+          organisationRef.get(),
+          workspaceRef.get(),
+        ]);
+
+      if (
+        !organisationSnapshot.exists ||
+        !workspaceSnapshot.exists
+      ) {
+        throw new HttpsError(
+          "not-found",
+          "The customer organisation or workspace could not be found."
+        );
+      }
+
+      const organisationData =
+        organisationSnapshot.data() || {};
+
+      const workspaceData =
+        workspaceSnapshot.data() || {};
+
+      const ownerEmail =
+        testOnly
+          ? INTERNAL_INVITE_TEST_EMAIL
+          : normalizeEmail(
+              workspaceData.pendingOwnerEmail ||
+              organisationData.pendingOwnerEmail ||
+              workspaceData.ownerEmail ||
+              organisationData.ownerEmail
+            );
+
+      if (!isValidEmail(ownerEmail)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This customer base does not have a valid owner email."
+        );
+      }
+
+      const workspaceOnboarding =
+        workspaceData.customerOnboarding &&
+        typeof workspaceData.customerOnboarding ===
+          "object"
+          ? workspaceData.customerOnboarding
+          : {};
+
+      const organisationOnboarding =
+        organisationData.customerOnboarding &&
+        typeof organisationData.customerOnboarding ===
+          "object"
+          ? organisationData.customerOnboarding
+          : {};
+
+      const existingOwnerUid =
+        cleanString(
+          workspaceData.ownerUid ||
+          organisationData.ownerUid
+        );
+
+      const awaitingOwnerClaim =
+        workspaceOnboarding
+          .awaitingOwnerClaim !== false &&
+        organisationOnboarding
+          .awaitingOwnerClaim !== false;
+
+      if (
+        !testOnly &&
+        existingOwnerUid &&
+        !awaitingOwnerClaim
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This customer base has already been claimed."
+        );
+      }
+
+      const companyName =
+        getCompanyName(
+          workspaceData,
+          organisationData
+        );
+
+      const ownerProfile =
+        readOwnerProfile(
+          workspaceData,
+          organisationData
+        );
+
+      if (testOnly) {
+        /*
+         * Internal email-preview mode.
+         *
+         * Only an internal-access Bantico Organisation/WorkSpace can use it.
+         * It sends the real invitation email layout to the workspace owner,
+         * but it does NOT create an invite, change ownerUid, or touch
+         * customerOnboarding.
+         */
+        if (
+          organisationId !==
+            INTERNAL_ADMIN_ORGANISATION_ID ||
+          workspaceId !==
+            INTERNAL_ADMIN_WORKSPACE_ID
+        ) {
+          throw new HttpsError(
+            "permission-denied",
+            "Test invitations are only available for the Bantico internal workspace."
+          );
+        }
+
+        const resendApiKey =
+          RESEND_API_KEY.value();
+
+        if (!resendApiKey) {
+          throw new HttpsError(
+            "failed-precondition",
+            "RESEND_API_KEY is not configured."
+          );
+        }
+
+        const resend =
+          new Resend(
+            resendApiKey
+          );
+
+        const ownerName =
+          ownerProfile.firstName ||
+          ownerProfile.fullName;
+
+        const testUrl =
+          `${APP_URL}/activate/customer?test=1`;
+
+        let testResult;
+
+        try {
+          testResult =
+            await resend.emails.send({
+              from:
+                "Bantico <hello@bantico.com>",
+              to: [
+                INTERNAL_INVITE_TEST_EMAIL,
+              ],
+              subject:
+                `[TEST] ${companyName} is ready on Bantico`,
+              html:
+                buildInviteEmailHtml({
+                  companyName,
+                  ownerName,
+                  inviteUrl:
+                    testUrl,
+                  isTest:
+                    true,
+                }),
+              text:
+`${ownerName ? `Hi ${ownerName},\n\n` : ""}This is a Bantico customer invitation test.
+
+Your ${companyName} workspace is ready on Bantico.
+
+Open the test page:
+${testUrl}
+
+No workspace ownership, customer access, or invitation state will be changed by this test email.`,
+            });
+        } catch (error) {
+          const providerMessage =
+            cleanString(
+              error?.message
+            ) ||
+            String(error);
+
+          console.error(
+            "[sendCustomerBaseInviteEmail] test Resend request failed:",
+            providerMessage
+          );
+
+          throw new HttpsError(
+            "internal",
+            `Resend could not send the test invitation: ${providerMessage}`,
+            {
+              stage:
+                "resend_request",
+              originalError:
+                providerMessage,
+            }
+          );
+        }
+
+        if (testResult?.error) {
+          const providerMessage =
+            cleanString(
+              testResult.error
+                .message
+            ) ||
+            JSON.stringify(
+              testResult.error
+            );
+
+          console.error(
+            "[sendCustomerBaseInviteEmail] test Resend response error:",
+            providerMessage
+          );
+
+          throw new HttpsError(
+            "internal",
+            `Resend could not send the test invitation: ${providerMessage}`,
+            {
+              stage:
+                "resend_response",
+              originalError:
+                providerMessage,
+            }
+          );
+        }
+
+        return {
+          success:
+            true,
+          testOnly:
+            true,
+          organisationId,
+          workspaceId,
+          email:
+            INTERNAL_INVITE_TEST_EMAIL,
+          inviteStatus:
+            "test_sent",
+        };
+      }
+
+      const inviteId =
+        getInviteId(
+          organisationId,
+          workspaceId
+        );
+
+      const inviteRef =
+        db
+          .collection(
+            "CustomerBaseInvites"
+          )
+          .doc(inviteId);
+
+      const previousInviteSnapshot =
+        await inviteRef.get();
+
+      const inviteToken =
+        randomBytes(32)
+          .toString("base64url");
+
+      const tokenHash =
+        hashInviteToken(
+          inviteToken
+        );
+
+      const expiresAtMs =
+        Date.now() +
+        INVITE_EXPIRY_MS;
+
+      const inviteUrl =
+        buildInviteUrl({
+          inviteId,
+          inviteToken,
+        });
+
+      /*
+       * Write only the token HASH before sending. The raw token exists only
+       * in the email URL. A resend rotates the token and invalidates old links.
+       */
+      await inviteRef.set(
+        {
+          id:
+            inviteId,
+          organisationId,
+          workspaceId,
+          email:
+            ownerEmail,
+          companyName,
+          ownerProfile,
+          tokenHash,
+          status:
+            "sending",
+          expiresAt:
+            Timestamp.fromMillis(
+              expiresAtMs
+            ),
+          expiresAtMs,
+          createdByUid:
+            request.auth.uid,
+          updatedAt:
+            FieldValue
+              .serverTimestamp(),
+          createdAt:
+            previousInviteSnapshot.exists
+              ? previousInviteSnapshot
+                  .data()
+                  ?.createdAt ||
+                FieldValue
+                  .serverTimestamp()
+              : FieldValue
+                  .serverTimestamp(),
+          sendCount:
+            Number(
+              previousInviteSnapshot
+                .data()
+                ?.sendCount ||
+              0
+            ) + 1,
+        },
+        {
+          merge:
+            false,
+        }
+      );
+
+      const resendApiKey =
+        RESEND_API_KEY.value();
+
+      if (!resendApiKey) {
+        await restoreInviteAfterSendFailure({
+          inviteRef,
+          previousInviteSnapshot,
+        });
+
+        throw new HttpsError(
+          "failed-precondition",
+          "RESEND_API_KEY is not configured."
+        );
+      }
+
+      const resend =
+        new Resend(
+          resendApiKey
+        );
+
+      const ownerName =
+        ownerProfile.firstName ||
+        ownerProfile.fullName;
+
+      let resendResult;
+
+      try {
+        resendResult =
+          await resend.emails.send({
+            from:
+              "Bantico <hello@bantico.com>",
+            to: [
+              ownerEmail,
+            ],
+            subject:
+              `${companyName} is ready on Bantico`,
+            html:
+              buildInviteEmailHtml({
+                companyName,
+                ownerName,
+                inviteUrl,
+              }),
+            text:
+`${ownerName ? `Hi ${ownerName},\n\n` : ""}Your ${companyName} workspace is ready on Bantico.
+
+Activate your workspace:
+${inviteUrl}
+
+After activation, you can connect your Reddit account from your own browser.
+
+This invitation expires in 7 days and can only be claimed once.`,
+          });
+      } catch (error) {
+        await restoreInviteAfterSendFailure({
+          inviteRef,
+          previousInviteSnapshot,
+        });
+
+        throw new HttpsError(
+          "internal",
+          "Could not send the customer invitation email.",
+          {
+            originalError:
+              error?.message ||
+              String(error),
+          }
+        );
+      }
+
+      if (resendResult?.error) {
+        await restoreInviteAfterSendFailure({
+          inviteRef,
+          previousInviteSnapshot,
+        });
+
+        throw new HttpsError(
+          "internal",
+          "Could not send the customer invitation email.",
+          {
+            originalError:
+              resendResult.error
+                .message ||
+              JSON.stringify(
+                resendResult.error
+              ),
+          }
+        );
+      }
+
+      const updateBatch =
+        db.batch();
+
+      updateBatch.update(
+        inviteRef,
+        {
+          status:
+            "sent",
+          resendId:
+            resendResult?.data
+              ?.id ||
+            null,
+          emailedAt:
+            FieldValue
+              .serverTimestamp(),
+          updatedAt:
+            FieldValue
+              .serverTimestamp(),
+        }
+      );
+
+      const onboardingUpdate = {
+        "customerOnboarding.inviteStatus":
+          "sent",
+        "customerOnboarding.inviteId":
+          inviteId,
+        "customerOnboarding.inviteSentAt":
+          FieldValue
+            .serverTimestamp(),
+        "customerOnboarding.awaitingOwnerClaim":
+          true,
+        "customerOnboarding.customerAccessStatus":
+          "pending",
+      };
+
+      updateBatch.update(
+        organisationRef,
+        onboardingUpdate
+      );
+
+      updateBatch.update(
+        workspaceRef,
+        onboardingUpdate
+      );
+
+      await updateBatch.commit();
+
+      return {
+        success:
+          true,
+        inviteId,
+        organisationId,
+        workspaceId,
+        email:
+          ownerEmail,
+        inviteStatus:
+          "sent",
+        expiresAtMs,
+      };
+    }
+  );
+
+const claimCustomerBaseInvite =
+  onCall(
+    {
+      region:
+        "europe-west3",
+      timeoutSeconds:
+        60,
+      memory:
+        "256MiB",
+      maxInstances:
+        50,
+    },
+    async (request) => {
+      const data =
+        request.data &&
+        typeof request.data ===
+          "object"
+          ? request.data
+          : {};
+
+      const inviteId =
+        cleanString(
+          data.inviteId
+        );
+
+      const inviteToken =
+        cleanString(
+          data.token
+        );
+
+      if (
+        !inviteId ||
+        !inviteToken
+      ) {
+        throw new HttpsError(
+          "invalid-argument",
+          "This customer invitation link is invalid."
+        );
+      }
+
+      const inviteRef =
+        db
+          .collection(
+            "CustomerBaseInvites"
+          )
+          .doc(inviteId);
+
+      const inviteSnapshot =
+        await inviteRef.get();
+
+      if (!inviteSnapshot.exists) {
+        throw new HttpsError(
+          "not-found",
+          "This customer invitation could not be found."
+        );
+      }
+
+      const invite =
+        inviteSnapshot.data() || {};
+
+      const status =
+        cleanString(
+          invite.status
+        ).toLowerCase();
+
+      if (status === "claimed") {
+        throw new HttpsError(
+          "failed-precondition",
+          "This invitation has already been claimed."
+        );
+      }
+
+      if (
+        status !== "sent" &&
+        status !== "sending"
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This invitation is not active."
+        );
+      }
+
+      const expiresAtMs =
+        Number(
+          invite.expiresAtMs
+        ) || 0;
+
+      if (
+        !expiresAtMs ||
+        Date.now() >
+          expiresAtMs
+      ) {
+        throw new HttpsError(
+          "deadline-exceeded",
+          "This invitation has expired. Ask Bantico to send a new invitation."
+        );
+      }
+
+      if (
+        !tokenMatches(
+          inviteToken,
+          invite.tokenHash
+        )
+      ) {
+        throw new HttpsError(
+          "permission-denied",
+          "This invitation link is invalid."
+        );
+      }
+
+      const organisationId =
+        cleanString(
+          invite.organisationId
+        );
+
+      const workspaceId =
+        cleanString(
+          invite.workspaceId
+        );
+
+      const email =
+        normalizeEmail(
+          invite.email
+        );
+
+      if (
+        !organisationId ||
+        !workspaceId ||
+        !isValidEmail(email)
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This invitation is missing its customer workspace information."
+        );
+      }
+
+      const organisationRef =
+        db
+          .collection("Organisation")
+          .doc(organisationId);
+
+      const workspaceRef =
+        getWorkspaceRef(
+          organisationId,
+          workspaceId
+        );
+
+      const [
+        organisationSnapshot,
+        workspaceSnapshot,
+      ] =
+        await Promise.all([
+          organisationRef.get(),
+          workspaceRef.get(),
+        ]);
+
+      if (
+        !organisationSnapshot.exists ||
+        !workspaceSnapshot.exists
+      ) {
+        throw new HttpsError(
+          "not-found",
+          "The customer workspace no longer exists."
+        );
+      }
+
+      const organisationData =
+        organisationSnapshot.data() || {};
+
+      const workspaceData =
+        workspaceSnapshot.data() || {};
+
+      const expectedEmail =
+        normalizeEmail(
+          workspaceData.pendingOwnerEmail ||
+          organisationData.pendingOwnerEmail ||
+          workspaceData.ownerEmail ||
+          organisationData.ownerEmail
+        );
+
+      if (
+        !expectedEmail ||
+        expectedEmail !== email
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This invitation no longer matches the customer owner email."
+        );
+      }
+
+      const existingOwnerUid =
+        cleanString(
+          workspaceData.ownerUid ||
+          organisationData.ownerUid
+        );
+
+      if (existingOwnerUid) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This customer workspace already has an owner."
+        );
+      }
+
+      const inviteOwnerProfile =
+        invite.ownerProfile &&
+        typeof invite.ownerProfile ===
+          "object"
+          ? invite.ownerProfile
+          : {};
+
+      const currentOwnerProfile =
+        readOwnerProfile(
+          workspaceData,
+          organisationData
+        );
+
+      const ownerProfile = {
+        firstName:
+          cleanString(
+            inviteOwnerProfile.firstName
+          ) ||
+          currentOwnerProfile
+            .firstName,
+        lastName:
+          cleanString(
+            inviteOwnerProfile.lastName
+          ) ||
+          currentOwnerProfile
+            .lastName,
+        fullName:
+          cleanString(
+            inviteOwnerProfile.fullName
+          ) ||
+          currentOwnerProfile
+            .fullName,
+        professionalRole:
+          cleanString(
+            inviteOwnerProfile
+              .professionalRole
+          ) ||
+          currentOwnerProfile
+            .professionalRole,
+        professionalRoleLabel:
+          cleanString(
+            inviteOwnerProfile
+              .professionalRoleLabel
+          ) ||
+          currentOwnerProfile
+            .professionalRoleLabel,
+      };
+
+      if (!ownerProfile.fullName) {
+        ownerProfile.fullName =
+          [
+            ownerProfile.firstName,
+            ownerProfile.lastName,
+          ]
+            .filter(Boolean)
+            .join(" ");
+      }
+
+      let userRecord;
+      let createdAuthUser = false;
+
+      try {
+        userRecord =
+          await adminAuth
+            .getUserByEmail(
+              email
+            );
+      } catch (error) {
+        if (
+          error?.code !==
+          "auth/user-not-found"
+        ) {
+          throw new HttpsError(
+            "internal",
+            "Could not verify the customer account.",
+            {
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+
+        userRecord =
+          await adminAuth
+            .createUser({
+              email,
+              emailVerified:
+                true,
+              displayName:
+                ownerProfile.fullName ||
+                undefined,
+            });
+
+        createdAuthUser = true;
+      }
+
+      if (!userRecord.emailVerified) {
+        userRecord =
+          await adminAuth
+            .updateUser(
+              userRecord.uid,
+              {
+                emailVerified:
+                  true,
+                displayName:
+                  ownerProfile.fullName ||
+                  userRecord
+                    .displayName ||
+                  undefined,
+              }
+            );
+      } else if (
+        ownerProfile.fullName &&
+        !userRecord.displayName
+      ) {
+        userRecord =
+          await adminAuth
+            .updateUser(
+              userRecord.uid,
+              {
+                displayName:
+                  ownerProfile.fullName,
+              }
+            );
+      }
+
+      const uid =
+        userRecord.uid;
+
+      const personRef =
+        workspaceRef
+          .collection("People")
+          .doc(uid);
+
+      try {
+        await db.runTransaction(
+          async (
+            transaction
+          ) => {
+            const [
+              freshInviteSnapshot,
+              freshOrganisationSnapshot,
+              freshWorkspaceSnapshot,
+              personSnapshot,
+            ] =
+              await Promise.all([
+                transaction.get(
+                  inviteRef
+                ),
+                transaction.get(
+                  organisationRef
+                ),
+                transaction.get(
+                  workspaceRef
+                ),
+                transaction.get(
+                  personRef
+                ),
+              ]);
+
+            if (
+              !freshInviteSnapshot.exists ||
+              !freshOrganisationSnapshot.exists ||
+              !freshWorkspaceSnapshot.exists
+            ) {
+              throw new HttpsError(
+                "not-found",
+                "This customer invitation is no longer available."
+              );
+            }
+
+            const freshInvite =
+              freshInviteSnapshot.data() || {};
+
+            const freshStatus =
+              cleanString(
+                freshInvite.status
+              ).toLowerCase();
+
+            if (
+              freshStatus !== "sent" &&
+              freshStatus !== "sending"
+            ) {
+              throw new HttpsError(
+                "failed-precondition",
+                "This invitation is no longer active."
+              );
+            }
+
+            const freshExpiresAtMs =
+              Number(
+                freshInvite.expiresAtMs
+              ) || 0;
+
+            if (
+              !freshExpiresAtMs ||
+              Date.now() >
+                freshExpiresAtMs
+            ) {
+              throw new HttpsError(
+                "deadline-exceeded",
+                "This invitation has expired."
+              );
+            }
+
+            if (
+              !tokenMatches(
+                inviteToken,
+                freshInvite.tokenHash
+              )
+            ) {
+              throw new HttpsError(
+                "permission-denied",
+                "This invitation link is invalid."
+              );
+            }
+
+            const freshOrganisation =
+              freshOrganisationSnapshot.data() || {};
+
+            const freshWorkspace =
+              freshWorkspaceSnapshot.data() || {};
+
+            const freshExpectedEmail =
+              normalizeEmail(
+                freshWorkspace.pendingOwnerEmail ||
+                freshOrganisation.pendingOwnerEmail ||
+                freshWorkspace.ownerEmail ||
+                freshOrganisation.ownerEmail
+              );
+
+            if (
+              freshExpectedEmail !==
+              email
+            ) {
+              throw new HttpsError(
+                "failed-precondition",
+                "The customer owner email changed after this invitation was sent."
+              );
+            }
+
+            const freshOwnerUid =
+              cleanString(
+                freshWorkspace.ownerUid ||
+                freshOrganisation.ownerUid
+              );
+
+            if (freshOwnerUid) {
+              throw new HttpsError(
+                "failed-precondition",
+                "This customer workspace has already been claimed."
+              );
+            }
+
+            const personData = {
+              id:
+                uid,
+              personId:
+                uid,
+              uid,
+              organisationId,
+              workspaceId,
+              firstName:
+                ownerProfile.firstName,
+              lastName:
+                ownerProfile.lastName,
+              fullName:
+                ownerProfile.fullName,
+              email,
+              role:
+                "owner",
+              isOwner:
+                true,
+              active:
+                true,
+              status:
+                "active",
+              professionalRole:
+                ownerProfile
+                  .professionalRole,
+              professionalRoleLabel:
+                ownerProfile
+                  .professionalRoleLabel,
+              profileType:
+                "none",
+              updatedAt:
+                FieldValue
+                  .serverTimestamp(),
+            };
+
+            if (!personSnapshot.exists) {
+              personData.createdAt =
+                FieldValue
+                  .serverTimestamp();
+            }
+
+            transaction.set(
+              personRef,
+              personData,
+              {
+                merge:
+                  true,
+              }
+            );
+
+            const claimedOnboardingUpdate = {
+              "customerOnboarding.awaitingOwnerClaim":
+                false,
+              "customerOnboarding.customerAccessStatus":
+                "active",
+              "customerOnboarding.inviteStatus":
+                "claimed",
+              "customerOnboarding.inviteId":
+                inviteId,
+              "customerOnboarding.claimedAt":
+                FieldValue
+                  .serverTimestamp(),
+              "customerOnboarding.nextStep":
+                "connect_reddit",
+              "customerOnboarding.awaitingRedditConnection":
+                true,
+              ownerUid:
+                uid,
+              ownerEmail:
+                email,
+              pendingOwnerEmail:
+                FieldValue
+                  .delete(),
+              pendingOwnerProfile:
+                FieldValue
+                  .delete(),
+              updatedAt:
+                FieldValue
+                  .serverTimestamp(),
+            };
+
+            transaction.update(
+              organisationRef,
+              claimedOnboardingUpdate
+            );
+
+            transaction.update(
+              workspaceRef,
+              claimedOnboardingUpdate
+            );
+
+            transaction.update(
+              inviteRef,
+              {
+                status:
+                  "claimed",
+                claimedByUid:
+                  uid,
+                claimedAt:
+                  FieldValue
+                    .serverTimestamp(),
+                tokenHash:
+                  FieldValue
+                    .delete(),
+                updatedAt:
+                  FieldValue
+                    .serverTimestamp(),
+              }
+            );
+          }
+        );
+      } catch (error) {
+        /*
+         * Avoid leaving an orphan Firebase Auth account if this claim was the
+         * operation that created it but the workspace transaction failed.
+         */
+        if (createdAuthUser) {
+          try {
+            await adminAuth
+              .deleteUser(
+                uid
+              );
+          } catch (
+            cleanupError
+          ) {
+            console.error(
+              "[claimCustomerBaseInvite] Could not remove orphan auth user:",
+              cleanupError
+            );
+          }
+        }
+
+        if (
+          error instanceof
+          HttpsError
+        ) {
+          throw error;
+        }
+
+        throw new HttpsError(
+          "internal",
+          "Could not activate this customer workspace.",
+          {
+            originalError:
+              error?.message ||
+              String(error),
+          }
+        );
+      }
+
+      const customToken =
+        await adminAuth
+          .createCustomToken(
+            uid,
+            {
+              organisationId,
+              workspaceId,
+              role:
+                "owner",
+            }
+          );
+
+      return {
+        success:
+          true,
+        customToken,
+        uid,
+        email,
+        organisationId,
+        workspaceId,
+        ownerProfile: {
+          ...ownerProfile,
+          email,
+          role:
+            "owner",
+        },
+        next:
+          "/signup/connect-reddit",
+      };
+    }
+  );
+
+module.exports = {
+  sendCustomerBaseInviteEmail,
+  claimCustomerBaseInvite,
+};

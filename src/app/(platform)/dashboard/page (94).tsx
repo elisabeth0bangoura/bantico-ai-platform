@@ -1,0 +1,6153 @@
+"use client";
+
+
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { Play, Square } from "lucide-react";
+import { onAuthStateChanged, type User } from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from "firebase/firestore";
+import {
+  getFunctions,
+  httpsCallable,
+} from "firebase/functions";
+
+import { auth, db } from "@/lib/firebaseClient";
+import CreateCampaignModal from "./CreateCampaignModal";
+import Charts from "./Charts";
+
+/**
+ * Visitors-style Bantico dashboard page.
+ *
+ * The chart is NOT hardcoded here anymore.
+ * It renders ./Charts, which renders ./VisitorsChartView and uses
+ * ./ChartDashboardTooltips for the interactive tooltips.
+ *
+ * Keep Charts.tsx, VisitorsChartView.tsx, and ChartDashboardTooltips.tsx
+ * next to this page.tsx, or update the import paths to match your project.
+ */
+
+
+type DashboardLead = {
+  id: string;
+  redditUsername: string;
+  displayName: string;
+  avatarUrl: string | null;
+  matchScore: number;
+  whyTheyMatch: string;
+  sourceTitle: string;
+  sourceText: string;
+  sourceUrl: string | null;
+  subreddit: string | null;
+  status: string;
+  outreachStatus: string;
+  campaignId: string | null;
+  foundAtMs: number;
+  outreachSentAtMs: number;
+  lastReplyText: string;
+  lastReplyAtMs: number;
+  lastReplyStatus: string;
+  foundFromPosts: boolean;
+  foundFromComments: boolean;
+};
+
+type DashboardCampaign = {
+  id: string;
+  name: string;
+  status: string;
+  active: boolean;
+  leadsFound: number;
+  dmsSent: number;
+  replies: number;
+  positiveReplies: number;
+  interested: number;
+  meetings: number;
+  updatedAtMs: number;
+};
+
+type CampaignAudienceProfile = {
+  id: string;
+  username: string;
+  avatarUrl: string | null;
+  outreachStatus: string;
+  outreachSentAtMs: number;
+};
+
+type DashboardCampaignOutreach = {
+  id: string;
+  campaignId: string;
+  leadId: string;
+  status: string;
+  sentAtMs: number;
+};
+
+type DashboardStats = {
+  leadsFound: number;
+  dmsSent: number;
+  postsPublished: number;
+  commentsPosted: number;
+  replies: number;
+  interested: number;
+  revenue: number;
+  revenueCurrency: string;
+  replyRate: number;
+};
+
+type DashboardPayment = {
+  id: string;
+  provider: string;
+  status: string;
+  amount: number;
+  currency: string;
+  paidAtMs: number;
+  campaignId: string;
+  redditUsername: string;
+};
+
+type DashboardReply = {
+  id: string;
+  username: string;
+  copy: string;
+  status: string;
+  tone: "" | "purple" | "neutral";
+  avatarUrl: string | null;
+  atMs: number;
+};
+
+type DashboardChatMessage = {
+  id: string;
+  text: string;
+  atMs: number;
+  direction: "incoming" | "outgoing";
+  source: string;
+  campaignId: string;
+  leadId: string;
+};
+
+type DashboardChatActivity = {
+  chatId: string;
+  username: string;
+  avatarUrl: string | null;
+  campaignId: string;
+  leadId: string;
+  intent: string;
+  messages: DashboardChatMessage[];
+};
+
+type SyncRedditChatsResponse = {
+  success?: boolean;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  messagesSynced?: number;
+};
+
+type CallableHttpResponse<T> = {
+  result?: T;
+  error?: {
+    message?: string;
+  };
+};
+
+const SYNC_REDDIT_CHATS_URL =
+  "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const DASHBOARD_SYNC_INTERVAL_MS = 2 * 60_000;
+
+type FindLeadsAutomaticallyResponse = {
+  success?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  resultCount?: number;
+  postCandidateCount?: number;
+  commentCandidateCount?: number;
+  searchSignals?: string[];
+  runId?: string;
+  aiCreditsBypassed?: boolean;
+  creditsCharged?: number;
+  leads?: Array<Record<string, unknown>>;
+};
+
+function cleanDashboardString(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function dashboardNumber(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+function dashboardMoneyNumber(value: unknown) {
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return value;
+  }
+
+  if (
+    typeof value === "string" &&
+    value.trim()
+  ) {
+    const parsed = Number(
+      value.replace(
+        /[,$€£\s]/g,
+        "",
+      ),
+    );
+
+    return Number.isFinite(parsed)
+      ? parsed
+      : 0;
+  }
+
+  return 0;
+}
+
+function isSuccessfulDashboardPaymentStatus(value: unknown) {
+  const status =
+    cleanDashboardString(
+      value,
+    ).toLowerCase();
+
+  return [
+    "paid",
+    "succeeded",
+    "success",
+    "completed",
+    "complete",
+    "captured",
+    "settled",
+  ].some(
+    (candidate) =>
+      status === candidate ||
+      status.includes(candidate),
+  );
+}
+
+function normalizeDashboardPaymentAmount(
+  raw: Record<string, unknown>,
+) {
+  const major =
+    dashboardMoneyNumber(
+      raw.amountMajor ??
+      raw.amount_major ??
+      raw.revenue ??
+      raw.value,
+    );
+
+  if (major > 0) {
+    return major;
+  }
+
+  const minor =
+    dashboardMoneyNumber(
+      raw.amountTotal ??
+      raw.amount_total ??
+      raw.amountReceived ??
+      raw.amount_received ??
+      raw.amountPaid ??
+      raw.amount_paid ??
+      raw.totalAmount ??
+      raw.total_amount,
+    );
+
+  if (minor > 0) {
+    return minor / 100;
+  }
+
+  const rawAmount =
+    dashboardMoneyNumber(
+      raw.amount,
+    );
+
+  if (
+    rawAmount > 0 &&
+    (
+      raw.amountInCents === true ||
+      raw.amount_in_cents === true ||
+      raw.minorUnits === true ||
+      raw.minor_units === true
+    )
+  ) {
+    return rawAmount / 100;
+  }
+
+  return rawAmount;
+}
+
+function toDashboardPayment(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardPayment | null {
+  const status =
+    cleanDashboardString(
+      raw.status ??
+      raw.paymentStatus ??
+      raw.payment_status,
+    ).toLowerCase();
+
+  if (
+    !isSuccessfulDashboardPaymentStatus(
+      status,
+    )
+  ) {
+    return null;
+  }
+
+  const amount =
+    normalizeDashboardPaymentAmount(
+      raw,
+    );
+
+  const paidAtMs =
+    dashboardToMillis(
+      raw.paidAt ??
+      raw.paid_at ??
+      raw.succeededAt ??
+      raw.succeeded_at ??
+      raw.completedAt ??
+      raw.completed_at ??
+      raw.createdAt ??
+      raw.created_at ??
+      raw.timestamp ??
+      raw.updatedAt,
+    );
+
+  if (
+    amount <= 0 ||
+    paidAtMs <= 0
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    provider:
+      cleanDashboardString(
+        raw.provider ??
+        raw.paymentProvider ??
+        raw.payment_provider,
+      ).toLowerCase() ||
+      "payment",
+    status,
+    amount,
+    currency:
+      cleanDashboardString(
+        raw.currency,
+      ).toUpperCase() ||
+      "USD",
+    paidAtMs,
+    campaignId:
+      cleanDashboardString(
+        raw.campaignId ??
+        raw.campaign_id,
+      ),
+    redditUsername:
+      normalizeDashboardRedditUsername(
+        raw.redditUsername ??
+        raw.reddit_username ??
+        raw.username,
+      ),
+  };
+}
+
+function getDashboardPeriodRange(
+  period: string,
+  allTimeStartMs = 0,
+) {
+  const now = new Date();
+  const end = now.getTime();
+  const start = new Date(now);
+
+  switch (period) {
+    case "Today":
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "Yesterday": {
+      start.setDate(
+        start.getDate() - 1,
+      );
+      start.setHours(0, 0, 0, 0);
+
+      const yesterdayEnd =
+        new Date(start);
+
+      yesterdayEnd.setDate(
+        yesterdayEnd.getDate() + 1,
+      );
+
+      return {
+        start:
+          start.getTime(),
+        end:
+          yesterdayEnd.getTime(),
+      };
+    }
+
+    case "This week": {
+      const day = start.getDay();
+      const diff =
+        day === 0
+          ? 6
+          : day - 1;
+
+      start.setDate(
+        start.getDate() - diff,
+      );
+      start.setHours(0, 0, 0, 0);
+      break;
+    }
+
+    case "This month":
+      start.setDate(1);
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "This year":
+      start.setMonth(0, 1);
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "7 days":
+      start.setTime(
+        end -
+          7 *
+            24 *
+            60 *
+            60 *
+            1000,
+      );
+      break;
+
+    case "30 days":
+      start.setTime(
+        end -
+          30 *
+            24 *
+            60 *
+            60 *
+            1000,
+      );
+      break;
+
+    case "6 months":
+      start.setMonth(
+        start.getMonth() - 6,
+      );
+      break;
+
+    case "12 months":
+      start.setMonth(
+        start.getMonth() - 12,
+      );
+      break;
+
+    case "All time":
+      return {
+        start:
+          allTimeStartMs > 0
+            ? allTimeStartMs
+            : 0,
+        end,
+      };
+
+    default:
+      start.setHours(0, 0, 0, 0);
+  }
+
+  return {
+    start:
+      start.getTime(),
+    end,
+  };
+}
+
+function inDashboardPeriod(
+  timestampMs: number,
+  range: {
+    start: number;
+    end: number;
+  },
+) {
+  return (
+    timestampMs > 0 &&
+    timestampMs >=
+      range.start &&
+    timestampMs <
+      range.end
+  );
+}
+
+function dashboardToMillis(value: unknown): number {
+  if (!value) return 0;
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  if (typeof value === "object") {
+    const record = value as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: number;
+      _seconds?: number;
+    };
+
+    if (typeof record.toMillis === "function") {
+      return record.toMillis();
+    }
+
+    if (typeof record.toDate === "function") {
+      const date = record.toDate();
+      return date instanceof Date ? date.getTime() : 0;
+    }
+
+    const seconds = record.seconds ?? record._seconds;
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function toDashboardLead(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardLead {
+  const username = String(
+    raw.redditUsername ||
+      raw.username ||
+      "",
+  )
+    .trim()
+    .replace(/^u\//i, "");
+
+  const lastReplyText = cleanDashboardString(
+    raw.lastReplyText ||
+      raw.latestReplyText ||
+      raw.replyText ||
+      raw.lastInboundMessage ||
+      raw.lastReply,
+  );
+
+  return {
+    id,
+    redditUsername: username,
+    displayName:
+      String(raw.displayName || username).trim() || username,
+    avatarUrl:
+      typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
+        ? raw.avatarUrl.trim()
+        : null,
+    matchScore: dashboardNumber(raw.matchScore),
+    whyTheyMatch: cleanDashboardString(raw.whyTheyMatch),
+    sourceTitle: cleanDashboardString(raw.sourceTitle),
+    sourceText: cleanDashboardString(raw.sourceText),
+    sourceUrl:
+      typeof raw.sourceUrl === "string" && raw.sourceUrl.trim()
+        ? raw.sourceUrl.trim()
+        : null,
+    subreddit:
+      typeof raw.subreddit === "string" && raw.subreddit.trim()
+        ? raw.subreddit.trim()
+        : null,
+    status: cleanDashboardString(raw.status) || "found",
+    outreachStatus:
+      cleanDashboardString(raw.outreachStatus) || "not_started",
+    campaignId:
+      cleanDashboardString(raw.campaignId) || null,
+    foundAtMs:
+      dashboardToMillis(
+        raw.lastFoundAt ||
+          raw.foundAt ||
+          raw.discoveredAt ||
+          raw.createdAt ||
+          raw.updatedAt,
+      ),
+    outreachSentAtMs:
+      dashboardToMillis(
+        raw.outreachSentAt ||
+          raw.sentAt ||
+          raw.lastOutreachAt,
+      ),
+    lastReplyText,
+    lastReplyAtMs: dashboardToMillis(
+      raw.lastReplyAt ||
+        raw.latestReplyAt ||
+        raw.repliedAt ||
+        raw.lastInboundAt ||
+        raw.updatedAt,
+    ),
+    lastReplyStatus:
+      cleanDashboardString(
+        raw.lastReplyStatus ||
+          raw.replyStatus ||
+          raw.status,
+      ) || "Replied",
+    foundFromPosts: raw.foundFromPosts === true,
+    foundFromComments: raw.foundFromComments === true,
+  };
+}
+
+function toDashboardCampaign(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardCampaign {
+  const status =
+    (
+      cleanDashboardString(raw.status) ||
+      "draft"
+    ).toLowerCase();
+
+  const active =
+    raw.active === true ||
+    status === "active" ||
+    status === "running" ||
+    status === "live";
+
+  return {
+    id,
+    name:
+      cleanDashboardString(
+        raw.name ||
+          raw.campaignName ||
+          raw.title,
+      ) || "Untitled campaign",
+    status,
+    active,
+    leadsFound:
+      dashboardNumber(
+        raw.leadsFound ??
+          raw.leads,
+      ),
+    dmsSent:
+      dashboardNumber(
+        raw.dmsSent ??
+          raw.sent,
+      ),
+    replies:
+      dashboardNumber(
+        raw.replies,
+      ),
+    positiveReplies:
+      dashboardNumber(
+        raw.positiveReplies,
+      ),
+    interested:
+      dashboardNumber(
+        raw.interested ??
+          raw.positiveReplies,
+      ),
+    meetings:
+      dashboardNumber(
+        raw.meetings,
+      ),
+    updatedAtMs:
+      dashboardToMillis(
+        raw.lastActivityAt ||
+          raw.updatedAt ||
+          raw.createdAt,
+      ),
+  };
+}
+
+function leadMeta(lead: DashboardLead) {
+  if (lead.whyTheyMatch) return lead.whyTheyMatch;
+  if (lead.sourceTitle) return lead.sourceTitle;
+  if (lead.subreddit) return `Found in r/${lead.subreddit}`;
+  return "Matched your business profile";
+}
+
+function normalizeDashboardRedditUsername(
+  value: unknown,
+) {
+  return cleanDashboardString(value)
+    .replace(
+      /^https?:\/\/(?:www\.)?reddit\.com\/user\//i,
+      "",
+    )
+    .replace(/^\/?u\//i, "")
+    .replace(/^@/, "")
+    .replace(/\/+$/, "")
+    .trim();
+}
+
+function dashboardMessageDirection(
+  raw: Record<string, unknown>,
+): "incoming" | "outgoing" {
+  const direction =
+    cleanDashboardString(
+      raw.direction,
+    ).toLowerCase();
+
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    raw.isIncoming === false ||
+    raw.incoming === false ||
+    raw.isMine === true ||
+    raw.fromMe === true;
+
+  return outgoing
+    ? "outgoing"
+    : "incoming";
+}
+
+function toDashboardChatMessage(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardChatMessage | null {
+  const text =
+    cleanDashboardString(
+      raw.message ||
+        raw.text ||
+        raw.body ||
+        raw.content,
+    );
+
+  const atMs =
+    dashboardToMillis(
+      raw.sentAt ||
+        raw.createdAt ||
+        raw.timestamp ||
+        raw.createdTime ||
+        raw.updatedAt,
+    );
+
+  if (!text || !atMs) {
+    return null;
+  }
+
+  return {
+    id,
+    text,
+    atMs,
+    direction:
+      dashboardMessageDirection(raw),
+    source:
+      cleanDashboardString(raw.source),
+    campaignId:
+      cleanDashboardString(
+        raw.campaignId,
+      ),
+    leadId:
+      cleanDashboardString(raw.leadId),
+  };
+}
+
+function dashboardReplyStatus(
+  lead: DashboardLead,
+  chat: DashboardChatActivity,
+  replyText = "",
+) {
+  const combined =
+    [
+      lead.outreachStatus,
+      lead.status,
+      lead.lastReplyStatus,
+      chat.intent,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+  if (
+    combined.includes("meeting") ||
+    combined.includes("booked")
+  ) {
+    return "Meeting";
+  }
+
+  if (
+    combined.includes("interested") ||
+    combined.includes("positive") ||
+    combined.includes("qualified") ||
+    combined.includes("pricing") ||
+    combined.includes("demo")
+  ) {
+    return "Interested";
+  }
+
+  const normalizedReply =
+    replyText
+      .trim()
+      .toLowerCase()
+      .replace(/[’‘]/g, "'");
+
+  /*
+   * Explicit rejection/disqualification wins before any positive phrase.
+   * Avoid a generic /\bno\b/ check because phrases like "no problem"
+   * should not incorrectly become a rejection.
+   */
+  const explicitNegative =
+    [
+      /\bnot interested\b/,
+      /\bno thanks\b/,
+      /\bno thank you\b/,
+      /\bdon't contact\b/,
+      /\bdo not contact\b/,
+      /\bstop messaging\b/,
+      /\bleave me alone\b/,
+      /\b(stopped|closed|shut down|ended)\b.{0,40}\b(business|store|company|brand)\b/,
+      /\b(business|store|company|brand)\b.{0,40}\b(stopped|closed|shut down|ended)\b/,
+      /\b(debt|debts|bankrupt|bankruptcy)\b/,
+    ].some(
+      (pattern) =>
+        pattern.test(
+          normalizedReply,
+        ),
+    );
+
+  if (explicitNegative) {
+    return "Replied";
+  }
+
+  /*
+   * Positive buying intent includes direct yes/interest, willingness to
+   * try the service, pricing questions, and trust/legitimacy objections
+   * that happen after the prospect says they would be willing to buy.
+   */
+  const explicitInterest =
+    [
+      /\byes sure\b/,
+      /\byes\b/,
+      /\byeah\b/,
+      /\byep\b/,
+      /\bsure\b/,
+      /\binterested\b/,
+      /\bsounds good\b/,
+      /\btell me more\b/,
+      /\bwhat kind of help\b/,
+      /\bwhat are you proposing\b/,
+      /\bwhat do you offer\b/,
+      /\bhow does it work\b/,
+      /\bhow would it work\b/,
+      /\bhow can you help\b/,
+      /\bi would be willing\b/,
+      /\bi'd be willing\b/,
+      /\bi am willing\b/,
+      /\bi'm willing\b/,
+      /\bwould be willing to\b/,
+      /\bi would try\b/,
+      /\bi'd try\b/,
+      /\bcan we try\b/,
+      /\blet'?s try\b/,
+      /\bpricing\b/,
+      /\bprice\b/,
+      /\bhow much\b/,
+      /\bcost\b/,
+      /\btest month\b/,
+      /\bstart today\b/,
+      /\bcan start\b/,
+      /\bhow can you guarantee\b/,
+      /\bguarantee\b.{0,40}\b(legit|service|work|results)\b/,
+      /\blegit service\b/,
+    ].some(
+      (pattern) =>
+        pattern.test(
+          normalizedReply,
+        ),
+    );
+
+  if (explicitInterest) {
+    return "Interested";
+  }
+
+  return "Replied";
+}
+
+async function syncDashboardRedditChats(
+  user: User,
+  organisationId: string,
+  workspaceId: string,
+): Promise<SyncRedditChatsResponse> {
+  const idToken =
+    await user.getIdToken();
+
+  const response =
+    await fetch(
+      SYNC_REDDIT_CHATS_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization:
+            `Bearer ${idToken}`,
+          "Content-Type":
+            "application/json",
+        },
+        body: JSON.stringify({
+          data: {
+            organisationId,
+            workspaceId,
+          },
+        }),
+      },
+    );
+
+  const payload =
+    (await response
+      .json()
+      .catch(
+        () => ({}),
+      )) as CallableHttpResponse<
+        SyncRedditChatsResponse
+      >;
+
+  if (
+    !response.ok ||
+    payload.error
+  ) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit sync failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+function replyTone(
+  status: string,
+): DashboardReply["tone"] {
+  const normalized =
+    status.toLowerCase();
+
+  if (
+    normalized.includes("interested") ||
+    normalized.includes("positive") ||
+    normalized.includes("demo") ||
+    normalized.includes("talk")
+  ) {
+    return "";
+  }
+
+  if (
+    normalized.includes("reply") ||
+    normalized.includes("respond")
+  ) {
+    return "purple";
+  }
+
+  return "neutral";
+}
+
+const visitorsCss = `
+:root {
+  --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+  --color-blue-500: oklch(62.3% .214 259.815);
+  --color-gray-600: oklch(44.6% .03 256.802);
+  --color-gray-700: oklch(37.3% .034 259.733);
+  --color-black: #000;
+  --color-white: #fff;
+  --spacing: .25rem;
+  --container-xs: 20rem;
+  --container-sm: 24rem;
+  --container-md: 28rem;
+  --container-lg: 32rem;
+  --container-xl: 36rem;
+  --container-3xl: 48rem;
+  --container-5xl: 64rem;
+
+  --text-xs: .75rem;
+  --text-sm: .875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+  --text-4xl: 2.25rem;
+  --text-5xl: 3rem;
+  --text-6xl: 3.75rem;
+  --text-9xl: 8rem;
+
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-extrabold: 800;
+
+  --tracking-tighter: -.05em;
+  --tracking-normal: 0em;
+  --tracking-widest: .1em;
+
+  --leading-snug: 1.375;
+  --leading-relaxed: 1.625;
+
+  --radius-1: .125rem;
+  --radius-2: .25rem;
+  --radius-3: .375rem;
+  --radius-4: .5rem;
+  --radius-5: .75rem;
+  --radius-6: 1rem;
+  --radius-2xl: 1rem;
+  --radius-3xl: 1.5rem;
+  --radius-4xl: 2rem;
+
+  --ease-out: cubic-bezier(0,0,.2,1);
+  --ease-in-out: cubic-bezier(.4,0,.2,1);
+
+  --blur-sm: 8px;
+  --blur-md: 12px;
+  --blur-lg: 16px;
+  --blur-xl: 24px;
+  --blur-2xl: 40px;
+
+  --default-transition-duration: .15s;
+  --default-transition-timing-function: cubic-bezier(.4,0,.2,1);
+
+  --default-font-family: "OpenRunde","Open Runde","Inter",sans-serif;
+  --default-mono-font-family: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+
+  --background: #fff;
+  --background-subtle: #fafafa;
+
+  --bg-1: #fff;
+  --bg-2: #f5f5f5;
+  --bg-3: #f0f0f0;
+  --bg-4: #e8e8e8;
+
+  --fg-1: #b3b3b3;
+  --fg-2: #999;
+  --fg-3: #666;
+  --fg-4: #181925;
+
+  --bg-a1: #00000008;
+  --bg-a2: #0000000d;
+  --bg-a3: #00000014;
+  --bg-a4: #0000001f;
+
+  --fg-a1: #0000004d;
+  --fg-a2: #0006;
+  --fg-a3: #0009;
+  --fg-a4: #181925e0;
+
+  --gray-1: #f7f7f7;
+  --gray-2: #e0e0e0;
+  --gray-3: #ccc;
+  --gray-4: #b3b3b3;
+  --gray-a1: #00000008;
+  --gray-a2: #0000001a;
+  --gray-a3: #0003;
+  --gray-a4: #0000004d;
+
+  --blue-1: #f0fbff;
+  --blue-2: #c2f1ff;
+  --blue-3: #4cd5ff;
+  --blue-4: #00c4ff;
+
+  --red-1: #fff3f0;
+  --red-2: #ffe2db;
+  --red-3: #ffd5cc;
+  --red-4: #ff2f00;
+
+  --green-1: #effbf2;
+  --green-2: #c2efcd;
+  --green-3: #71da8b;
+  --green-4: #33c758;
+
+  --amber-1: #fff8eb;
+  --amber-2: #ffeac2;
+  --amber-3: #ffc65c;
+  --amber-4: #ffa600;
+
+  --purple-1: #f1f1fe;
+  --purple-2: #dad9fc;
+  --purple-3: #b5b3f9;
+  --purple-4: #918df6;
+
+  --sky-1: #ebf2ff;
+  --sky-2: #bed5fe;
+  --sky-3: #689ffd;
+  --sky-4: #2c78fc;
+
+  --yellow-1: #fffdeb;
+  --yellow-2: #fff6b3;
+  --yellow-3: #ffec5c;
+  --yellow-4: #f5d90a;
+
+  --pink-1: #fff0f9;
+  --pink-2: #ffc2e9;
+  --pink-3: #f075c3;
+  --pink-4: #d6409f;
+
+  --orange-1: #fff6f0;
+  --orange-2: #ffdac2;
+  --orange-3: #ffa366;
+  --orange-4: #f76808;
+
+  --blue-a1: #00c4ff14;
+  --blue-a2: #00c4ff29;
+  --blue-a3: #00c4ff66;
+  --blue-a4: #00c4ff;
+
+  --red-a1: #ff2f0014;
+  --red-a2: #ff2f0029;
+  --red-a3: #ff2f0066;
+  --red-a4: #ff2f00;
+
+  --green-a1: #33c75814;
+  --green-a2: #33c75829;
+  --green-a3: #33c75866;
+  --green-a4: #33c758;
+
+  --amber-a1: #ffa60014;
+  --amber-a2: #ffa60029;
+  --amber-a3: #ffa60066;
+  --amber-a4: #ffa600;
+
+  --purple-a1: #918df614;
+  --purple-a2: #918df629;
+  --purple-a3: #918df666;
+  --purple-a4: #918df6;
+
+  --sky-a1: #2c78fc14;
+  --sky-a2: #2c78fc29;
+  --sky-a3: #2c78fc66;
+  --sky-a4: #2c78fc;
+
+  --yellow-a1: #f5d90a14;
+  --yellow-a2: #f5d90a29;
+  --yellow-a3: #f5d90a66;
+  --yellow-a4: #f5d90a;
+
+  --pink-a1: #d6409f14;
+  --pink-a2: #d6409f29;
+  --pink-a3: #d6409f66;
+  --pink-a4: #d6409f;
+
+  --orange-a1: #f7680814;
+  --orange-a2: #f7680829;
+  --orange-a3: #f7680866;
+  --orange-a4: #f76808;
+
+  --shadow-1: 0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
+  --shadow-2: 0px 1px 3px #00000014,0px 0px 0px 1px #00000005;
+  --shadow-3: 0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
+  --shadow-4: 0px 3px 12px #0000000f,0px 4px 16px #0000000f,0px 0px 0px 1px #00000008;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--background);
+  color: var(--fg-3);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+img,
+svg {
+  display: block;
+}
+
+.v-page {
+  min-height: 100dvh;
+  width: 100%;
+  overflow-x: hidden;
+  background: var(--background);
+  color: var(--fg-3);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  letter-spacing: -.02em;
+  cursor: default;
+}
+
+.v-root {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 100dvh;
+  flex-direction: column;
+}
+
+.v-header {
+  position: fixed;
+  z-index: 50;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.v-header-blur {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: -16px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--background) 1%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
+  -webkit-mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
+}
+
+.v-header-gradient {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, var(--background), transparent);
+}
+
+.v-container {
+  width: 100%;
+  max-width: var(--container-3xl);
+  margin-inline: auto;
+  padding-inline: 20px;
+}
+
+.v-header-inner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.v-header-left,
+.v-header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.logo {
+  width: 32px;
+  height: 32px;
+  color: var(--fg-4);
+  flex-shrink: 0;
+}
+
+.logo:hover {
+  opacity: .8;
+}
+
+.workspace-button {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 10px 0 4px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all .15s var(--ease-out);
+}
+
+.workspace-button:hover {
+  background: color-mix(in srgb, var(--bg-a2) 70%, transparent);
+}
+
+.workspace-favicon {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px rgba(0,0,0,.10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.workspace-favicon-inner {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #181925;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8px;
+  font-weight: 600;
+}
+
+.avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-4);
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.v-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  padding-top: 58px;
+  padding-bottom: 48px;
+}
+
+.top-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.period-filter-wrap {
+  position: relative;
+}
+
+.period-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 80;
+  width: 220px;
+  min-width: 128px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--background);
+  color: var(--fg-2);
+  box-shadow: var(--shadow-3);
+  transform-origin: top right;
+  animation: periodMenuIn .15s var(--ease-out);
+}
+
+@keyframes periodMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.period-menu-group {
+  padding: 5px;
+}
+
+.period-menu-label {
+  padding: 6px 8px 4px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.period-menu-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  text-align: left;
+  cursor: default;
+  transition: background .12s var(--ease-out);
+}
+
+.period-menu-item:hover {
+  background: var(--bg-a1);
+}
+
+.period-menu-item-inner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.period-menu-selected-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--purple-4);
+}
+
+.period-menu-separator {
+  height: 1px;
+  background: var(--bg-3);
+}
+
+.pill-button,
+.round-button {
+  background: var(--background);
+  color: var(--fg-4);
+  box-shadow: 0px 1px 1px rgba(0,0,0,.08), 0px 0px 0px 1px rgba(0,0,0,.05);
+  transition: all .15s;
+  cursor: pointer;
+}
+
+.pill-button:hover,
+.round-button:hover {
+  box-shadow: 0px 1px 1px rgba(0,0,0,.12), 0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.pill-button {
+  height: 32px;
+  border-radius: 999px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.round-button {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+}
+
+.metrics {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 32px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.metrics::-webkit-scrollbar { display: none; }
+
+.metric {
+  min-width: 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metric-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.metric-label {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.dot-purple { background: var(--purple-4); }
+.dot-green { background: var(--green-4); }
+.dot-gray { background: var(--gray-2); }
+
+.metric-value {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.delta {
+  width: fit-content;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.delta-positive {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.delta-neutral {
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.delta-negative {
+  background: var(--red-1);
+  color: var(--red-4);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: 24px;
+}
+
+.card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--background);
+  box-shadow: var(--shadow-2);
+}
+
+.card-header {
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.card-title {
+  width: 100%;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.card-title-muted {
+  color: var(--fg-2);
+}
+
+.mini-action {
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border-radius: 999px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mini-action:hover {
+  background: var(--bg-a2);
+}
+
+.realtime-content {
+  min-height: 80px;
+  height: 80px;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 16px 0;
+}
+
+.realtime-bar-slot {
+  height: 100%;
+  flex: 1;
+  padding: 0 1px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.realtime-bar {
+  width: 100%;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.realtime-bar.hot {
+  height: 72px;
+  background: color-mix(in srgb, var(--purple-4) 100%, transparent);
+}
+
+.realtime-bar.cold {
+  height: 9.66667px;
+  background: color-mix(in srgb, var(--sky-2) 30%, transparent);
+}
+
+.score-content {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 16px 16px;
+}
+
+.score-ring {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  flex-shrink: 0;
+}
+
+.score-ring svg {
+  width: 64px;
+  height: 64px;
+}
+
+.score-number {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-4);
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.score-copy h5 {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.score-copy p {
+  margin: 2px 0 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  max-width: 256px;
+}
+
+.stat-card-content {
+  padding: 0 16px 16px;
+  display: flex;
+  align-items: flex-end;
+  position: relative;
+  min-height: 46px;
+}
+
+.visitors-stat-header-badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.visitors-revenue-content {
+  padding: 0 16px 16px;
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  position: relative;
+  min-height: 58px;
+}
+
+.visitors-revenue-value {
+  width: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.visitors-sparkline {
+  width: 50%;
+  height: 40px;
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+}
+
+.visitors-sales-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.visitors-sales-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.visitors-sales-value {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.visitors-sales-copy {
+  width: 50%;
+  margin-top: -8px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.big-stat {
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.header-badge-button {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.header-badge-button:hover {
+  background: var(--bg-a2);
+  color: var(--fg-3);
+}
+
+.stat-side-copy {
+  margin-left: auto;
+  width: 50%;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.latest-replies-badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 5px;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.latest-replies-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.latest-replies-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.latest-replies-value {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.latest-replies-copy {
+  width: 50%;
+  margin-top: -8px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.action-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.action-row,
+.reply-preview {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-a1);
+}
+
+.campaign-list {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.campaign-progress-row {
+  position: relative;
+  height: 36px;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.campaign-progress-bg {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 36px;
+  border-radius: 8px;
+  background: var(--bg-a2);
+}
+
+.campaign-progress-inner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+}
+
+.campaign-audience-stack {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.campaign-audience-avatar {
+  width: 16.5px;
+  height: 16.5px;
+  border-radius: 999px;
+  object-fit: cover;
+  background: var(--bg-3);
+  box-shadow: 0 0 0 1px var(--background);
+}
+
+.campaign-audience-avatar + .campaign-audience-avatar {
+  margin-left: -6px;
+}
+
+.action-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--green-4);
+  flex-shrink: 0;
+}
+
+.action-copy,
+.reply-preview-copy {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.action-count {
+  color: var(--fg-2);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.reply-preview {
+  align-items: flex-start;
+}
+
+.reply-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-3);
+  color: var(--fg-3);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.reply-preview-copy strong {
+  display: block;
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+
+.reply-preview-copy span {
+  color: var(--fg-2);
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lead-list,
+.reply-list {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reddit-profile-list {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reddit-profile-row {
+  min-height: 40px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  transition: background .15s var(--ease-out);
+}
+
+.reddit-profile-row:hover {
+  background: var(--bg-a1);
+}
+
+.reddit-profile-avatar {
+  width: 16.5px;
+  height: 16.5px;
+  margin-top: .25px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--bg-3);
+}
+
+.reddit-profile-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.reddit-profile-name {
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reddit-profile-meta {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reddit-profile-side {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lead-item,
+.reply-item {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  transition: background .15s var(--ease-out);
+}
+
+.lead-item:hover,
+.reply-item:hover {
+  background: var(--bg-a1);
+}
+
+.lead-avatar,
+.reply-item-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-3);
+  color: var(--fg-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lead-main,
+.reply-item-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.lead-name,
+.reply-item-name {
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+}
+
+.lead-meta,
+.reply-item-copy {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.intent-pill {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.intent-pill.neutral {
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.intent-pill.purple {
+  background: var(--purple-a1);
+  color: var(--purple-4);
+}
+
+.section-summary {
+  padding: 0 16px 12px;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.spark {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  width: 50%;
+  height: 40px;
+}
+
+.list-card {
+  height: 320px;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tabs button {
+  padding: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tabs button.active,
+.tabs button:hover {
+  color: var(--fg-4);
+}
+
+.list-content {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 8px 4px;
+  mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
+  -webkit-mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
+}
+
+.row {
+  position: relative;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.row-bg {
+  position: absolute;
+  inset: 2px auto 2px 0;
+  border-radius: 8px;
+  background: var(--bg-a2);
+}
+
+.row-inner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+}
+
+.row-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.row-name {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg-4);
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row:hover .row-name {
+  text-decoration: underline;
+}
+
+.row-count {
+  color: var(--fg-3);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.empty-card-content {
+  height: 100%;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-icon {
+  width: 40px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--bg-3);
+  color: var(--fg-1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-text {
+  color: var(--fg-1);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+
+
+.pipeline-card-content {
+  position: relative;
+  min-height: 190px;
+  padding: 0 16px 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pipeline-card-copy {
+  position: relative;
+  z-index: 2;
+}
+
+.pipeline-card-chart {
+  width: 100%;
+  min-height: 64px;
+  height: 64px;
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+}
+
+.pipeline-bars {
+  width: 100%;
+  height: 100%;
+  min-height: 64px;
+  display: flex;
+  align-items: flex-end;
+}
+
+.pipeline-bar-slot {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 1px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  cursor: pointer;
+}
+
+.pipeline-bar-hover {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--bg-3);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.pipeline-bar {
+  position: relative;
+  z-index: 10;
+  width: 100%;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition:
+    height .3s var(--ease-out),
+    background .15s var(--ease-out);
+}
+
+/* Visitors-style "empty / no value" baseline */
+.pipeline-bar.empty {
+  height: 9.66667px;
+  background: color-mix(in srgb, var(--green-2) 30%, transparent);
+}
+
+/* Real pipeline activity */
+.pipeline-bar.active {
+  background: var(--green-4);
+}
+
+.pipeline-bar-slot:hover .pipeline-bar.active {
+  background: color-mix(in srgb, var(--green-4) 82%, black 0%);
+}
+
+.pipeline-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(24,25,37,.18);
+}
+
+.pipeline-modal {
+  position: relative;
+  width: 100%;
+  max-width: 320px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--background);
+  box-shadow: var(--shadow-4);
+}
+
+.pipeline-modal-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.pipeline-modal-close:hover {
+  background: var(--bg-a2);
+  color: var(--fg-4);
+}
+
+.pipeline-modal-header {
+  padding: 24px 24px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.pipeline-modal-subtitle {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pipeline-modal-title {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 500;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-copy {
+  max-width: 288px;
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-main {
+  width: 100%;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pipeline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pipeline-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pipeline-field-label {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pipeline-field-hint {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.pipeline-input-wrap {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--bg-a1);
+  box-shadow: inset 0 0 0 1px var(--bg-a1);
+}
+
+.pipeline-currency {
+  padding-left: 14px;
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.pipeline-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px 0 5px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.pipeline-input::placeholder {
+  color: var(--fg-1);
+}
+
+.pipeline-formula {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-formula strong {
+  color: var(--fg-4);
+  font-weight: 500;
+}
+
+.pipeline-example {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-actions {
+  padding: 0 24px 24px;
+}
+
+.pipeline-primary-button {
+  width: 100%;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--purple-4);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity .15s var(--ease-out), transform .15s var(--ease-out);
+}
+
+.pipeline-primary-button:hover:not(:disabled) {
+  opacity: .9;
+}
+
+.pipeline-primary-button:active:not(:disabled) {
+  transform: scale(.99);
+}
+
+.pipeline-primary-button:disabled {
+  background: var(--purple-2);
+  color: #fff;
+  cursor: not-allowed;
+}
+
+.bottom-wrap {
+  position: fixed;
+  z-index: 50;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 20px 16px;
+  max-width: 100%;
+}
+
+.bottom-shell {
+  width: 254.305px;
+  height: 42px;
+  min-height: 42px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: #14141f;
+  box-shadow: var(--shadow-3);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.bottom-nav {
+  height: 42px;
+  padding: 4px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-item {
+  position: relative;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #9192a1;
+}
+
+.nav-item.active {
+  color: #eaeaeb;
+}
+
+.nav-item.live {
+  color: #9580ff;
+}
+
+.nav-pill {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: #333447;
+}
+
+.nav-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (min-width: 768px) {
+  .v-header-gradient {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .cards {
+    grid-template-columns: 1fr;
+  }
+}
+`;
+
+const Chevron = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ color: "var(--fg-2)", marginLeft: -2 }}>
+    <path d="M4 9.5L8 13.5L12 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M4 6.5L8 2.5L12 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const ArrowRight = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M6 12L10 8L6 4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const Logo = () => (
+  <svg className="logo" viewBox="0 0 32 32" fill="none">
+    <path d="M16 3C27 3 31 10 31 16C31 22 27 29 16 29C5 29 1 22 1 16C1 10 5 3 16 3ZM15 9C11.134 9 8 12.134 8 16C8 19.866 11.134 23 15 23H17C20.866 23 24 19.866 24 16C24 12.134 20.866 9 17 9H15Z" fill="currentColor"/>
+  </svg>
+);
+
+function Header() {
+  return (
+    <header className="v-header">
+      <div className="v-header-blur"/>
+      <div className="v-header-gradient"/>
+      <div className="v-container v-header-inner">
+        <div className="v-header-left">
+          <a href="/dashboard"><Logo /></a>
+          <button className="workspace-button">
+            <span className="workspace-favicon">
+           
+            </span>
+            <span>Bantico</span>
+            <Chevron />
+          </button>
+        </div>
+
+      </div>
+    </header>
+  );
+}
+
+const DashboardIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M15 14H1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M15 10C10.5 10 12.5313 2 8 2C3.5 2 5.5 10 1 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const PeopleIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z" stroke="currentColor" strokeWidth="1.5"/>
+    <path d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor"/>
+    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor"/>
+  </svg>
+);
+
+const PerformanceIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M10.2703 6.48649L8.19668 10.4609M14.0541 10.8378H1.94595M12.9497 3.05026C10.2161.316581 5.78393.316581 3.05026 3.05026.316581 5.78391.316581 10.2161 3.05026 12.9497 5.78391 15.6834 10.2161 15.6834 12.9497 12.9497 15.6834 10.2161 15.6834 5.78393 12.9497 3.05026Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const FunnelIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M1 15s1.5-2 3-2h4s2.5-2.5 4-2.5H15M4 13V3H8V13M4 3C2.5 3 1 1 1 1M8 3s2.5 2.5 4 2.5H15M12 5.5v5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const SettingsIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M8 1c.437 0 .846.219 1.088.582l.432.648c.349.524.986.777 1.599.635l.533-.123c.45-.104.921.031 1.248.358.327.327.462.798.358 1.248l-.123.533c-.142.613.111 1.25.635 1.599l.648.432C14.781 7.154 15 7.563 15 8c0 .437-.219.846-.582 1.088l-.648.432c-.524.349-.777.986-.635 1.599l.123.533c.104.45-.031.921-.358 1.248-.327.327-.798.462-1.248.358l-.533-.123c-.613-.142-1.25.111-1.599.635l-.432.648C8.846 14.781 8.437 15 8 15c-.437 0-.846-.219-1.088-.582l-.432-.648c-.349-.524-.986-.777-1.599-.635l-.533.123c-.45.104-.921-.031-1.248-.358-.327-.327-.462-.798-.358-1.248l.123-.533c.142-.613-.111-1.25-.635-1.599l-.648-.432C1.219 8.846 1 8.437 1 8c0-.437.219-.846.582-1.088l.648-.432c.524-.349.777-.986.635-1.599l-.123-.533c-.104-.45.031-.921.358-1.248.327-.327.798-.462 1.248-.358l.533.123c.613.142 1.25-.111 1.599-.635l.432-.648C7.154 1.219 7.563 1 8 1Z" stroke="currentColor" strokeWidth="1.5"/>
+    <circle cx="8" cy="8" r="2.081" stroke="currentColor" strokeWidth="1.5"/>
+  </svg>
+);
+
+const GlobeIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M8 15c3.866 0 7-3.134 7-7s-3.134-7-7-7M8 15c-3.866 0-7-3.134-7-7s3.134-7 7-7M8 15c-1.776 0-3.216-3.134-3.216-7S6.224 1 8 1M8 15c1.776 0 3.216-3.134 3.216-7S9.776 1 8 1M14.811 8H1.189" stroke="currentColor" strokeWidth="1.5"/>
+  </svg>
+);
+
+function BottomNav() {
+  const nav = [
+    { icon: <DashboardIcon/>, active: true },
+    { icon: <PeopleIcon/> },
+    { icon: <PerformanceIcon/> },
+    { icon: <FunnelIcon/> },
+    { icon: <SettingsIcon/> },
+    { icon: <GlobeIcon/>, live: true, count: "0" },
+  ];
+
+  return (
+    <div className="bottom-wrap">
+      <div className="bottom-shell">
+        <nav className="bottom-nav">
+          {nav.map((item, i) => (
+            <a className={`nav-item ${item.active ? "active" : ""} ${item.live ? "live" : ""}`} href="#" key={i}>
+              {item.active && <span className="nav-pill"/>}
+              <span className="nav-content">
+                {item.icon}
+                {item.count && <span>{item.count}</span>}
+              </span>
+            </a>
+          ))}
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+function Metrics({
+  stats,
+}: {
+  stats: DashboardStats;
+}) {
+  const metrics = [
+    ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
+    ["Posts published", String(stats.postsPublished), "", "purple", "neutral"],
+    ["Comments posted", String(stats.commentsPosted), "", "gray", "neutral"],
+    ["Replies", String(stats.replies), "", "gray", "positive"],
+    ["Interested", String(stats.interested), "", "green", "positive"],
+  ];
+
+  return (
+    <div className="metrics">
+      {metrics.map(([label,value,delta,dot,tone]) => (
+        <div className="metric" key={label}>
+          <div>
+            <div className="metric-label-row">
+              <h6 className="metric-label">{label}</h6>
+              {dot && <span className={`dot dot-${dot}`}/>}
+            </div>
+            <div className="metric-value">{value}</div>
+          </div>
+          {delta ? <span className={`delta delta-${tone}`}>{delta}</span> : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Card({children, className=""}:{children:React.ReactNode;className?:string}) {
+  return <div className={`card ${className}`}>{children}</div>;
+}
+
+
+function CampaignAudienceStack({
+  people,
+}:{
+  people:{ username:string; avatarUrl:string | null }[];
+}) {
+  const visible = people
+    .filter((person) => person.username)
+    .slice(0, 3);
+
+  return (
+    <span
+      className="campaign-audience-stack"
+      aria-label={`${people.length} target profiles`}
+    >
+      {visible.map((person, index) => (
+        <img
+          key={person.username}
+          className="campaign-audience-avatar"
+          src={
+            person.avatarUrl ||
+            `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${index % 8}.png`
+          }
+          alt={`u/${person.username}`}
+          title={`u/${person.username}`}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
+        />
+      ))}
+    </span>
+  );
+}
+
+function ActiveCampaignsCard({
+  campaigns,
+  leads,
+  audienceByCampaign,
+  loading,
+  error,
+}: {
+  campaigns: DashboardCampaign[];
+  leads: DashboardLead[];
+  audienceByCampaign: Record<string, CampaignAudienceProfile[]>;
+  loading: boolean;
+  error: string;
+}) {
+  const activeCampaigns =
+    campaigns.filter((campaign) => {
+      if (campaign.active) return true;
+
+      // Keep a campaign visible as running while it still has leads that
+      // have not received their first outreach yet. The backend may update
+      // the campaign document status separately from the per-lead queue.
+      return leads.some((lead) => {
+        if (lead.campaignId !== campaign.id) return false;
+
+        const outreachStatus =
+          cleanDashboardString(lead.outreachStatus).toLowerCase();
+
+        return (
+          !lead.outreachSentAtMs &&
+          (
+            !outreachStatus ||
+            outreachStatus === "not_started" ||
+            outreachStatus === "pending" ||
+            outreachStatus === "queued" ||
+            outreachStatus === "sending"
+          )
+        );
+      });
+    });
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">
+          <span>
+            <span>{activeCampaigns.length}</span>{" "}
+            {activeCampaigns.length === 1 ? "campaign" : "campaigns"}
+          </span>
+          <span className="card-title-muted">running now</span>
+        </div>
+        <Link href="/campaigns" className="mini-action">View campaigns <ArrowRight/></Link>
+      </div>
+
+      <div className="campaign-list">
+        {loading ? (
+          <div className="section-summary">Loading campaigns…</div>
+        ) : error ? (
+          <div className="section-summary">{error}</div>
+        ) : activeCampaigns.length === 0 ? (
+          <div className="section-summary">No campaigns are running.</div>
+        ) : (
+          activeCampaigns
+            .slice(0, 3)
+            .map((campaign) => {
+              const campaignLeads =
+                (
+                  audienceByCampaign[
+                    campaign.id
+                  ] ||
+                  leads
+                    .filter(
+                      (lead) =>
+                        lead.campaignId ===
+                        campaign.id,
+                    )
+                    .map((lead) => ({
+                      id: lead.id,
+                      username:
+                        lead.redditUsername,
+                      avatarUrl:
+                        lead.avatarUrl,
+                      outreachStatus:
+                        lead.outreachStatus,
+                      outreachSentAtMs:
+                        lead.outreachSentAtMs,
+                    }))
+                ).map((lead) => ({
+                  username:
+                    lead.username,
+                  avatarUrl:
+                    lead.avatarUrl,
+                }));
+
+              const progress =
+                campaign.leadsFound > 0
+                  ? Math.max(
+                      1,
+                      Math.min(
+                        100,
+                        (
+                          campaign.dmsSent /
+                          campaign.leadsFound
+                        ) * 100,
+                      ),
+                    )
+                  : 1;
+
+              return (
+                <Link
+                  href="/campaigns"
+                  className="campaign-progress-row"
+                  key={campaign.id}
+                >
+                  <span
+                    className="campaign-progress-bg"
+                    style={{
+                      width: `${progress}%`,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <span className="campaign-progress-inner">
+                    <CampaignAudienceStack people={campaignLeads}/>
+                    <span className="action-copy">{campaign.name}</span>
+                    <span className="intent-pill">Running</span>
+                  </span>
+                </Link>
+              );
+            })
+        )}
+      </div>
+    </Card>
+  );
+}
+
+
+
+function OutreachSentCard({ value }: { value: number }) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Outreach sent</div>
+        <span className="visitors-stat-header-badge">Live</span>
+      </div>
+
+      <div className="visitors-revenue-content">
+        <div className="visitors-revenue-value">{value}</div>
+
+        <div className="visitors-sparkline" aria-hidden="true" />
+      </div>
+    </Card>
+  );
+}
+
+
+function PostActivityCard({
+  postsPublished,
+  commentsPosted,
+}: {
+  postsPublished: number;
+  commentsPosted: number;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Post outreach</div>
+        <Link href="/post-outreach" className="mini-action">
+          View posts <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="visitors-sales-content">
+        <div className="visitors-sales-row">
+          <span className="visitors-sales-value">{postsPublished}</span>
+          <span className="visitors-sales-copy">
+            {postsPublished === 1 ? "post published" : "posts published"}
+          </span>
+        </div>
+
+        <div className="section-summary">
+          {commentsPosted} {commentsPosted === 1 ? "comment" : "comments"} posted · No post scheduled next
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function AcquisitionStatusCard({
+  activeCampaigns,
+  leadDiscoveryRunning,
+}: {
+  activeCampaigns: number;
+  leadDiscoveryRunning: boolean;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">
+          Acquisition
+          <span className="card-title-muted">running</span>
+        </div>
+        <span className="visitors-stat-header-badge">Live</span>
+      </div>
+
+      <div
+        className="action-content"
+        style={{
+          gap: 10,
+          paddingTop: 2,
+        }}
+      >
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            {leadDiscoveryRunning
+              ? "Finding new prospects now"
+              : "Prospect discovery is monitoring Reddit"}
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            DM outreach · {activeCampaigns} {activeCampaigns === 1 ? "campaign" : "campaigns"} active
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            Post outreach · Ready for scheduled publishing
+          </span>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function ActiveConversationsCard({
+  replies,
+  outreachSent,
+}: {
+  replies: number;
+  outreachSent: number;
+}) {
+  const replyRate =
+    outreachSent > 0
+      ? (replies / outreachSent) * 100
+      : 0;
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Active conversations</div>
+        <span className="visitors-stat-header-badge">
+          {replyRate.toFixed(replyRate % 1 === 0 ? 0 : 1)}% RR
+        </span>
+      </div>
+
+      <div className="visitors-sales-content">
+        <div className="visitors-sales-row">
+          <span className="visitors-sales-value">{replies}</span>
+          <span className="visitors-sales-copy">
+            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} outreach {outreachSent === 1 ? "message" : "messages"} sent
+          </span>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function PerformanceStatCard({
+  title,
+  value,
+  detail,
+  period = "Last 7 days",
+}:{
+  title:string;
+  value:string;
+  detail:string;
+  period?:string;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">{title}</div>
+        <span className="badge">{period}</span>
+      </div>
+      <div className="stat-card-content">
+        <div>
+          <div className="big-stat">{value}</div>
+          <div style={{
+            marginTop: "4px",
+            color: "var(--fg-2)",
+            fontSize: "13px",
+            lineHeight: "17px"
+          }}>
+            {detail}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function PipelineValueCard({
+  interestedProspects,
+  interestedAtMs,
+  periodRange,
+  organisationId,
+  workspaceId,
+}: {
+  interestedProspects: number;
+  interestedAtMs: number[];
+  periodRange: {
+    start: number;
+    end: number;
+  };
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const DEFAULT_DEAL_SIZE = 29;
+
+  const [dealSize, setDealSize] =
+    useState<number>(
+      DEFAULT_DEAL_SIZE,
+    );
+  const [draftDealSize, setDraftDealSize] =
+    useState("");
+  const [isOpen, setIsOpen] =
+    useState(false);
+
+  const [
+    hoveredPipelineBucket,
+    setHoveredPipelineBucket,
+  ] = useState<number | null>(
+    null,
+  );
+
+  const dealSizeStorageKey =
+    useMemo(
+      () =>
+        organisationId &&
+        workspaceId
+          ? `bantico:dashboard:averageDealValue:${organisationId}:${workspaceId}`
+          : "",
+      [
+        organisationId,
+        workspaceId,
+      ],
+    );
+
+  /*
+   * Average deal value is persistent workspace data.
+   *
+   * Primary source:
+   * Organisation/{org}/WorkSpace/{workspace}
+   *   dashboardSettings.averageDealValue
+   *
+   * Behavior:
+   * - The UI always starts with $29 instead of `—`.
+   * - A saved browser value is restored immediately.
+   * - Firestore is the persistent source of truth.
+   * - If an older workspace has no saved value yet, Bantico automatically
+   *   initializes it to $29 once. The user does NOT need to enter it again.
+   */
+  useEffect(() => {
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    const workspaceRef =
+      doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+      );
+
+    const cached =
+      dealSizeStorageKey
+        ? Number(
+            window.localStorage.getItem(
+              dealSizeStorageKey,
+            ),
+          )
+        : 0;
+
+    if (
+      Number.isFinite(cached) &&
+      cached > 0
+    ) {
+      setDealSize(cached);
+    }
+
+    let initializedMissingValue =
+      false;
+
+    const unsubscribe =
+      onSnapshot(
+        workspaceRef,
+        (workspaceSnapshot) => {
+          const workspaceData =
+            workspaceSnapshot.data() as
+              | Record<
+                  string,
+                  unknown
+                >
+              | undefined;
+
+          const dashboardSettings =
+            (
+              workspaceData
+                ?.dashboardSettings &&
+              typeof workspaceData
+                .dashboardSettings ===
+                "object"
+                ? workspaceData
+                    .dashboardSettings
+                : {}
+            ) as Record<
+              string,
+              unknown
+            >;
+
+          const stored =
+            Number(
+              dashboardSettings
+                .averageDealValue,
+            );
+
+          if (
+            Number.isFinite(
+              stored,
+            ) &&
+            stored > 0
+          ) {
+            setDealSize(stored);
+
+            if (
+              dealSizeStorageKey
+            ) {
+              window.localStorage.setItem(
+                dealSizeStorageKey,
+                String(stored),
+              );
+            }
+
+            return;
+          }
+
+          /*
+           * One-time migration/default for workspaces created before
+           * averageDealValue existed.
+           */
+          if (
+            !initializedMissingValue
+          ) {
+            initializedMissingValue =
+              true;
+
+            const initialValue =
+              Number.isFinite(
+                cached,
+              ) &&
+              cached > 0
+                ? cached
+                : DEFAULT_DEAL_SIZE;
+
+            setDealSize(
+              initialValue,
+            );
+
+            if (
+              dealSizeStorageKey
+            ) {
+              window.localStorage.setItem(
+                dealSizeStorageKey,
+                String(
+                  initialValue,
+                ),
+              );
+            }
+
+            void setDoc(
+              workspaceRef,
+              {
+                dashboardSettings: {
+                  averageDealValue:
+                    initialValue,
+                  currency:
+                    "USD",
+                  updatedAt:
+                    serverTimestamp(),
+                },
+              },
+              {
+                merge: true,
+              },
+            ).catch(
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not initialize average deal value:",
+                  error,
+                );
+              },
+            );
+          }
+        },
+        (error) => {
+          /*
+           * Even if Firestore is temporarily unavailable, keep the cached
+           * value/default so the dashboard never falls back to `—`.
+           */
+          console.debug(
+            "[Bantico Dashboard] Could not subscribe to average deal value:",
+            error,
+          );
+        },
+      );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [
+    organisationId,
+    workspaceId,
+    dealSizeStorageKey,
+  ]);
+
+  const pipelineValue =
+    dealSize *
+    interestedProspects;
+
+  const formattedPipeline =
+    new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      pipelineValue,
+    );
+
+  const pipelineBuckets =
+    useMemo(() => {
+      /*
+       * Visitors-style mini history:
+       * exactly 30 calendar-day buckets, ending with today.
+       *
+       * Each bar = one day.
+       */
+      const bucketCount = 30;
+
+      const todayStart =
+        new Date();
+
+      todayStart.setHours(
+        0,
+        0,
+        0,
+        0,
+      );
+
+      const firstDay =
+        new Date(
+          todayStart,
+        );
+
+      firstDay.setDate(
+        firstDay.getDate() -
+          (
+            bucketCount -
+            1
+          ),
+      );
+
+      const buckets =
+        Array.from(
+          {
+            length:
+              bucketCount,
+          },
+          (
+            _,
+            index,
+          ) => {
+            const start =
+              new Date(
+                firstDay,
+              );
+
+            start.setDate(
+              firstDay.getDate() +
+                index,
+            );
+
+            const end =
+              new Date(
+                start,
+              );
+
+            end.setDate(
+              end.getDate() +
+                1,
+            );
+
+            return {
+              count: 0,
+              startMs:
+                start.getTime(),
+              endMs:
+                end.getTime(),
+              label:
+                start.toLocaleDateString(
+                  "en-US",
+                  {
+                    month:
+                      "short",
+                    day:
+                      "numeric",
+                  },
+                ),
+            };
+          },
+        );
+
+      interestedAtMs.forEach(
+        (timestamp) => {
+          if (
+            !Number.isFinite(
+              timestamp,
+            )
+          ) {
+            return;
+          }
+
+          const index =
+            buckets.findIndex(
+              (bucket) =>
+                timestamp >=
+                  bucket.startMs &&
+                timestamp <
+                  bucket.endMs,
+            );
+
+          if (index >= 0) {
+            buckets[index].count +=
+              1;
+          }
+        },
+      );
+
+      return buckets;
+    }, [
+      interestedAtMs,
+    ]);
+
+  function openEditor() {
+    setDraftDealSize(
+      String(dealSize),
+    );
+    setIsOpen(true);
+  }
+
+  async function saveDealSize() {
+    const parsed =
+      Number(
+        draftDealSize,
+      );
+
+    if (
+      !Number.isFinite(
+        parsed,
+      ) ||
+      parsed <= 0
+    ) {
+      return;
+    }
+
+    /*
+     * Update the UI immediately, then persist.
+     */
+    setDealSize(parsed);
+    setIsOpen(false);
+
+    if (
+      dealSizeStorageKey
+    ) {
+      window.localStorage.setItem(
+        dealSizeStorageKey,
+        String(parsed),
+      );
+    }
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      await setDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+        {
+          dashboardSettings: {
+            averageDealValue:
+              parsed,
+            currency:
+              "USD",
+            updatedAt:
+              serverTimestamp(),
+          },
+        },
+        {
+          merge: true,
+        },
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not save average deal value:",
+        error,
+      );
+    }
+  }
+
+  const displayedInterestedProspects =
+    hoveredPipelineBucket !== null
+      ? pipelineBuckets[
+          hoveredPipelineBucket
+        ]?.count ?? 0
+      : interestedProspects;
+
+  const displayedPipelineDate =
+    hoveredPipelineBucket !== null
+      ? pipelineBuckets[
+          hoveredPipelineBucket
+        ]?.label || ""
+      : "";
+
+  const displayedPipelineValue =
+    displayedInterestedProspects *
+    dealSize;
+
+  const displayedFormattedPipeline =
+    new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      displayedPipelineValue,
+    );
+
+  const displayedProspectLabel =
+    `${displayedPipelineDate
+      ? `${displayedPipelineDate} · `
+      : ""
+    }${displayedInterestedProspects} interested prospect${
+      displayedInterestedProspects === 1
+        ? ""
+        : "s"
+    } × ${new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      dealSize,
+    )} average deal value.`;
+
+  return (
+    <>
+      <Card>
+        <div className="card-header">
+          <div className="card-title">Estimated pipeline</div>
+          <button
+            className="header-badge-button"
+            type="button"
+            onClick={openEditor}
+          >
+            Edit deal size
+          </button>
+        </div>
+
+        <div className="pipeline-card-content">
+          <div className="pipeline-card-copy">
+            <div className="big-stat">{displayedFormattedPipeline}</div>
+
+            <div
+              style={{
+                marginTop: "4px",
+                color: "var(--fg-2)",
+                fontSize: "13px",
+                lineHeight: "17px",
+                maxWidth: "290px",
+              }}
+            >
+              {displayedProspectLabel}
+            </div>
+          </div>
+
+          <div
+            className="pipeline-card-chart"
+            aria-label="Estimated pipeline activity by day for the last 30 days"
+          >
+            <div className="pipeline-bars">
+              {pipelineBuckets.map(
+                (
+                  bucket,
+                  index,
+                ) => {
+                  const count =
+                    bucket.count;
+
+                  const active =
+                    count > 0;
+
+                  /*
+                   * Visitors-style compact activity bars.
+                   *
+                   * A single interested event should NOT become the tallest
+                   * possible bar just because it is the max bucket.
+                   */
+                  const activeHeight =
+                    active
+                      ? Math.min(
+                          30,
+                          10 +
+                            count *
+                              8,
+                        )
+                      : 9.66667;
+
+                  return (
+                    <div
+                      className="pipeline-bar-slot"
+                      key={index}
+                      title={`${bucket.label} · ${
+                        active
+                          ? `${count} interested prospect${
+                              count === 1
+                                ? ""
+                                : "s"
+                            }`
+                          : "0 interested prospects"
+                      }`}
+                      onMouseEnter={() =>
+                        setHoveredPipelineBucket(
+                          index,
+                        )
+                      }
+                      onMouseLeave={() =>
+                        setHoveredPipelineBucket(
+                          null,
+                        )
+                      }
+                      onFocus={() =>
+                        setHoveredPipelineBucket(
+                          index,
+                        )
+                      }
+                      onBlur={() =>
+                        setHoveredPipelineBucket(
+                          null,
+                        )
+                      }
+                      tabIndex={0}
+                    >
+                      {hoveredPipelineBucket ===
+                      index ? (
+                        <div
+                          className="pipeline-bar-hover"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+
+                      <div
+                        className={`pipeline-bar ${
+                          active
+                            ? "active"
+                            : "empty"
+                        }`}
+                        style={{
+                          height:
+                            `${activeHeight}px`,
+                        }}
+                      />
+                    </div>
+                  );
+                },
+              )}
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {isOpen ? (
+        <div
+          className="pipeline-modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setIsOpen(false);
+            }
+          }}
+        >
+          <div
+            className="pipeline-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pipeline-modal-title"
+          >
+            <button
+              className="pipeline-modal-close"
+              type="button"
+              aria-label="Close"
+              onClick={() => setIsOpen(false)}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M4 4L12 12M12 4L4 12"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+
+            <div className="pipeline-modal-header">
+              <span className="pipeline-modal-subtitle">Pipeline</span>
+
+              <h2 id="pipeline-modal-title" className="pipeline-modal-title">
+                Set your average deal value
+              </h2>
+
+              <p className="pipeline-modal-copy">
+                Enter how much a typical new customer is worth to your business.
+                Bantico uses it to estimate the value of your interested prospects.
+              </p>
+            </div>
+
+            <div className="pipeline-modal-main">
+              <div className="pipeline-field">
+                <div className="pipeline-field-label-row">
+                  <label
+                    className="pipeline-field-label"
+                    htmlFor="average-deal-value"
+                  >
+                    Average deal value
+                  </label>
+                  <span className="pipeline-field-hint">Per customer</span>
+                </div>
+
+                <div className="pipeline-input-wrap">
+                  <span className="pipeline-currency">$</span>
+                  <input
+                    id="average-deal-value"
+                    className="pipeline-input"
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="3,000"
+                    value={draftDealSize}
+                    onChange={(event) => setDraftDealSize(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        saveDealSize();
+                      }
+
+                      if (event.key === "Escape") {
+                        setIsOpen(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              <div className="pipeline-formula">
+                <strong>Average deal value × Interested prospects</strong>
+                <br />
+                = Estimated pipeline
+              </div>
+
+              <p className="pipeline-example">
+                Example: your average deal value × the real number of interested prospects.
+              </p>
+            </div>
+
+            <div className="pipeline-modal-actions">
+              <button
+                className="pipeline-primary-button"
+                type="button"
+                disabled={
+                  !draftDealSize ||
+                  !Number.isFinite(Number(draftDealSize)) ||
+                  Number(draftDealSize) <= 0
+                }
+                onClick={saveDealSize}
+              >
+                Save deal value
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function RedditProfileAvatar({
+  username,
+  avatarIndex,
+  avatarUrl,
+}:{
+  username:string;
+  avatarIndex:number;
+  avatarUrl?:string | null;
+}) {
+  return (
+    <img
+      className="reddit-profile-avatar"
+      src={
+        avatarUrl ||
+        `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${avatarIndex % 8}.png`
+      }
+      alt={`u/${username}`}
+      title={`u/${username}`}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+    />
+  );
+}
+
+
+function InterestedLeadsCard({
+  leads,
+  loading,
+  running,
+  error,
+  status,
+  canRun,
+  onRun,
+}: {
+  leads: DashboardLead[];
+  loading: boolean;
+  running: boolean;
+  error: string;
+  status: string;
+  canRun: boolean;
+  onRun: () => void;
+}) {
+  const priorityLeads = leads.slice(0, 3);
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Priority prospects</div>
+
+        <Link href="/view-leads" className="mini-action">
+          View leads <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="section-summary">
+        Reddit profiles showing the strongest buying intent.
+      </div>
+
+      <div className="reddit-profile-list">
+        {(loading || running) && priorityLeads.length === 0 ? (
+          <div className="section-summary">
+            {status || (running ? "Running lead discovery…" : "Loading leads…")}
+          </div>
+        ) : null}
+
+        {!loading && !running && error && priorityLeads.length === 0 ? (
+          <div className="section-summary">{error}</div>
+        ) : null}
+
+        {!loading && !running && !error && status && priorityLeads.length === 0 ? (
+          <div className="section-summary">{status}</div>
+        ) : null}
+
+        {!loading && !running && !error && !status && priorityLeads.length === 0 ? (
+          <div className="section-summary">
+            No qualified leads found yet.
+          </div>
+        ) : null}
+
+        {priorityLeads.map((lead, index) => (
+          <Link
+            href="/view-leads"
+            className="reddit-profile-row"
+            key={lead.id || lead.redditUsername}
+          >
+            <RedditProfileAvatar
+              username={lead.redditUsername}
+              avatarIndex={index + 1}
+              avatarUrl={lead.avatarUrl}
+            />
+
+            <div className="reddit-profile-main">
+              <div className="reddit-profile-name">
+                u/{lead.redditUsername}
+              </div>
+              <div className="reddit-profile-meta">
+                {leadMeta(lead)}
+              </div>
+            </div>
+
+            <div className="reddit-profile-side">
+              <span className="intent-pill">
+                {Math.round(lead.matchScore)}% match
+              </span>
+            </div>
+          </Link>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function LatestRepliesCard({
+  replies,
+}: {
+  replies: DashboardReply[];
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Recent responses</div>
+        <Link href="/inbox" className="mini-action">
+          Open inbox <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="section-summary">
+        Latest replies from Reddit prospects.
+      </div>
+
+      <div className="reddit-profile-list">
+        {replies.length === 0 ? (
+          <div className="section-summary">
+            No prospect replies yet.
+          </div>
+        ) : (
+          replies.slice(0, 3).map((reply, index) => (
+            <Link
+              href="/inbox"
+              className="reddit-profile-row"
+              key={reply.id}
+            >
+              <RedditProfileAvatar
+                username={reply.username}
+                avatarIndex={index + 1}
+                avatarUrl={reply.avatarUrl}
+              />
+
+              <div className="reddit-profile-main">
+                <div className="reddit-profile-name">
+                  u/{reply.username}
+                </div>
+                <div className="reddit-profile-meta">
+                  “{reply.copy}”
+                </div>
+              </div>
+
+              <div className="reddit-profile-side">
+                <span className={`intent-pill ${reply.tone}`}>
+                  {reply.status}
+                </span>
+              </div>
+            </Link>
+          ))
+        )}
+      </div>
+    </Card>
+  );
+}
+
+export default function BanticoVisitorsFull() {
+  const [period, setPeriod] = useState("Today");
+  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
+  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+  const [user, setUser] = useState<User | null>(null);
+
+  const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
+  const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
+  const [dashboardLeadsError, setDashboardLeadsError] = useState("");
+  const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
+  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
+    useState(false);
+
+  const [dashboardCampaigns, setDashboardCampaigns] =
+    useState<DashboardCampaign[]>([]);
+  const [dashboardCampaignsLoading, setDashboardCampaignsLoading] =
+    useState(false);
+  const [dashboardCampaignsError, setDashboardCampaignsError] =
+    useState("");
+
+  const [
+    dashboardCampaignAudienceByCampaign,
+    setDashboardCampaignAudienceByCampaign,
+  ] = useState<
+    Record<string, CampaignAudienceProfile[]>
+  >({});
+
+  const [
+    dashboardCampaignOutreachByCampaign,
+    setDashboardCampaignOutreachByCampaign,
+  ] = useState<
+    Record<string, DashboardCampaignOutreach[]>
+  >({});
+
+  const [
+    dashboardPayments,
+    setDashboardPayments,
+  ] = useState<
+    DashboardPayment[]
+  >([]);
+
+  const [
+    dashboardChatActivity,
+    setDashboardChatActivity,
+  ] = useState<
+    Record<string, DashboardChatActivity>
+  >({});
+
+  const [campaignContext, setCampaignContext] = useState({
+    organisationId: "",
+    workspaceId: "",
+    role: "",
+    loading: true,
+    error: "",
+  });
+
+  const {
+    organisationId,
+    workspaceId,
+    role,
+    loading: campaignContextLoading,
+  } = campaignContext;
+
+  const canEdit =
+    role === "owner" ||
+    role === "admin" ||
+    role === "member";
+
+  const workspaceReady = Boolean(
+    !campaignContextLoading &&
+      user &&
+      organisationId &&
+      workspaceId &&
+      canEdit
+  );
+
+  // Lead discovery should not depend on the campaign editor role check.
+  // As soon as the signed-in user and Bantico IDs are resolved, the dashboard
+  // Run button can call findLeadsAutomatically again.
+  const leadDiscoveryReady = Boolean(
+    user &&
+      organisationId &&
+      workspaceId
+  );
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!user) {
+      setCampaignContext({
+        organisationId: "",
+        workspaceId: "",
+        role: "",
+        loading: false,
+        error: "",
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const cleanId = (value: unknown) => {
+      const raw = String(value ?? "").trim();
+
+      if (
+        !raw ||
+        raw === "null" ||
+        raw === "undefined" ||
+        raw === "[object Object]"
+      ) {
+        return "";
+      }
+
+      return raw;
+    };
+
+    const readFirst = (
+      storage: Storage,
+      keys: readonly string[]
+    ) => {
+      for (const key of keys) {
+        const value = cleanId(storage.getItem(key));
+        if (value) return value;
+      }
+
+      return "";
+    };
+
+    const resolveCanonicalWorkspace = async () => {
+      setCampaignContext((current) => ({
+        ...current,
+        loading: true,
+        error: "",
+      }));
+
+      if (typeof window === "undefined") return;
+
+      const organisationKeys = [
+        "bantico.signup.organisationId",
+        "banticoOrganisationId",
+        "organisationId",
+      ] as const;
+
+      const workspaceKeys = [
+        "bantico.signup.workspaceId",
+        "bantico:selectedWorkspaceId",
+        "workspaceId",
+      ] as const;
+
+      const organisationId =
+        readFirst(window.sessionStorage, organisationKeys) ||
+        readFirst(window.localStorage, organisationKeys);
+
+      const workspaceId =
+        readFirst(window.sessionStorage, workspaceKeys) ||
+        readFirst(window.localStorage, workspaceKeys);
+
+      if (!organisationId || !workspaceId) {
+        if (!cancelled) {
+          setCampaignContext({
+            organisationId: "",
+            workspaceId: "",
+            role: "",
+            loading: false,
+            error:
+              "Missing Organisation or WorkSpace context.",
+          });
+        }
+        return;
+      }
+
+      try {
+        const workspaceRef = doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId
+        );
+
+        const workspaceSnap = await getDoc(workspaceRef);
+
+        if (!workspaceSnap.exists()) {
+          throw new Error("WorkSpace does not exist.");
+        }
+
+        const workspaceData = workspaceSnap.data() as Record<
+          string,
+          unknown
+        >;
+
+        let resolvedRole = "";
+
+        if (String(workspaceData.ownerUid || "") === user.uid) {
+          resolvedRole = "owner";
+        } else {
+          const personRef = doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+            "People",
+            user.uid
+          );
+
+          const personSnap = await getDoc(personRef);
+
+          if (personSnap.exists()) {
+            const personData = personSnap.data() as Record<
+              string,
+              unknown
+            >;
+
+            const active =
+              personData.active !== false &&
+              String(personData.status || "") !== "disabled";
+
+            if (active) {
+              resolvedRole = String(personData.role || "member");
+            }
+          }
+        }
+
+        if (
+          resolvedRole !== "owner" &&
+          resolvedRole !== "admin" &&
+          resolvedRole !== "member"
+        ) {
+          throw new Error(
+            "Signed-in user is not an editable WorkSpace member."
+          );
+        }
+
+        if (!cancelled) {
+          setCampaignContext({
+            organisationId,
+            workspaceId,
+            role: resolvedRole,
+            loading: false,
+            error: "",
+          });
+        }
+      } catch (error) {
+        console.error(
+          "Failed to resolve canonical Bantico workspace:",
+          {
+            error,
+            organisationId,
+            workspaceId,
+            userUid: user.uid,
+          }
+        );
+
+        if (!cancelled) {
+          setCampaignContext({
+            organisationId,
+            workspaceId,
+            role: "",
+            loading: false,
+            error:
+              error instanceof Error
+                ? error.message
+                : "Could not resolve WorkSpace.",
+          });
+        }
+      }
+    };
+
+    void resolveCanonicalWorkspace();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLeads([]);
+      setDashboardLeadsLoading(false);
+      return;
+    }
+
+    setDashboardLeadsLoading(true);
+    setDashboardLeadsError("");
+
+    const leadsQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "Leads",
+        ),
+        orderBy(
+          "lastFoundAt",
+          "desc",
+        ),
+        limit(50),
+      );
+
+    return onSnapshot(
+      leadsQuery,
+      (snapshot) => {
+        const leads =
+          snapshot.docs
+            .map((leadDoc) =>
+              toDashboardLead(
+                leadDoc.id,
+                leadDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .filter(
+              (lead) =>
+                Boolean(
+                  lead.redditUsername,
+                ) &&
+                lead.matchScore >= 80,
+            );
+
+        setDashboardLeads(
+          leads,
+        );
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Leads:",
+          error,
+        );
+
+        setDashboardLeads([]);
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load Bantico leads.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardCampaigns([]);
+      setDashboardCampaignsLoading(
+        false,
+      );
+      return;
+    }
+
+    setDashboardCampaignsLoading(
+      true,
+    );
+    setDashboardCampaignsError(
+      "",
+    );
+
+    const campaignsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Campaigns",
+      );
+
+    return onSnapshot(
+      campaignsRef,
+      (snapshot) => {
+        const campaigns =
+          snapshot.docs
+            .map((campaignDoc) =>
+              toDashboardCampaign(
+                campaignDoc.id,
+                campaignDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .sort(
+              (first, second) =>
+                second.updatedAtMs -
+                first.updatedAtMs,
+            );
+
+        setDashboardCampaigns(
+          campaigns,
+        );
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Campaigns:",
+          error,
+        );
+
+        setDashboardCampaigns([]);
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load campaigns.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignAudienceByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Leads",
+            ),
+            (snapshot) => {
+              const audience =
+                snapshot.docs
+                  .map((leadDoc) => {
+                    const data =
+                      leadDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const username =
+                      normalizeDashboardRedditUsername(
+                        data.redditUsername ||
+                          data.username ||
+                          data.displayName,
+                      );
+
+                    if (!username) {
+                      return null;
+                    }
+
+                    return {
+                      id: leadDoc.id,
+                      username,
+                      avatarUrl:
+                        cleanDashboardString(
+                          data.avatarUrl ||
+                            data.participantPicture ||
+                            data.profilePicture ||
+                            data.iconImg ||
+                            data.snoovatarImg,
+                        ) || null,
+                      outreachStatus:
+                        cleanDashboardString(
+                          data.outreachStatus,
+                        ).toLowerCase() ||
+                        "not_started",
+                      outreachSentAtMs:
+                        dashboardToMillis(
+                          data.outreachSentAt ||
+                            data.sentAt ||
+                            data.lastOutreachAt,
+                        ),
+                    };
+                  })
+                  .filter(
+                    (
+                      person,
+                    ): person is CampaignAudienceProfile =>
+                      person !== null,
+                  );
+
+              setDashboardCampaignAudienceByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    audience,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignOutreachByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const liveCampaignIds =
+      new Set(
+        dashboardCampaigns.map(
+          (campaign) =>
+            campaign.id,
+        ),
+      );
+
+    setDashboardCampaignOutreachByCampaign(
+      (current) =>
+        Object.fromEntries(
+          Object.entries(
+            current,
+          ).filter(
+            ([campaignId]) =>
+              liveCampaignIds.has(
+                campaignId,
+              ),
+          ),
+        ),
+    );
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Outreach",
+            ),
+            (snapshot) => {
+              const outreach =
+                snapshot.docs
+                  .map((outreachDoc) => {
+                    const data =
+                      outreachDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const status =
+                      cleanDashboardString(
+                        data.status,
+                      ).toLowerCase();
+
+                    const sentAtMs =
+                      dashboardToMillis(
+                        data.sentAt ||
+                          data.outreachSentAt ||
+                          data.createdAt ||
+                          data.updatedAt,
+                      );
+
+                    return {
+                      id: outreachDoc.id,
+                      campaignId:
+                        cleanDashboardString(
+                          data.campaignId,
+                        ) ||
+                        campaign.id,
+                      leadId:
+                        cleanDashboardString(
+                          data.leadId,
+                        ) ||
+                        outreachDoc.id,
+                      status,
+                      sentAtMs,
+                    };
+                  })
+                  .filter(
+                    (item) =>
+                      item.status ===
+                        "sent" &&
+                      item.sentAtMs > 0,
+                  );
+
+              setDashboardCampaignOutreachByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    outreach,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardPayments([]);
+      return;
+    }
+
+    const paymentsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Payments",
+      );
+
+    return onSnapshot(
+      paymentsRef,
+      (snapshot) => {
+        const payments =
+          snapshot.docs
+            .map(
+              (paymentDoc) =>
+                toDashboardPayment(
+                  paymentDoc.id,
+                  paymentDoc.data() as Record<
+                    string,
+                    unknown
+                  >,
+                ),
+            )
+            .filter(
+              (
+                payment,
+              ): payment is DashboardPayment =>
+                payment !== null,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first.paidAtMs -
+                second.paidAtMs,
+            );
+
+        setDashboardPayments(
+          payments,
+        );
+      },
+      (error) => {
+        console.debug(
+          "[Bantico Dashboard] Payments are not available yet:",
+          error,
+        );
+        setDashboardPayments([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let syncInFlight = false;
+    let lastSyncStartedAtMs = 0;
+
+    const runSync = async () => {
+      const nowMs = Date.now();
+
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState ===
+          "hidden" ||
+        (
+          lastSyncStartedAtMs > 0 &&
+          nowMs - lastSyncStartedAtMs <
+            DASHBOARD_SYNC_INTERVAL_MS
+        )
+      ) {
+        return;
+      }
+
+      lastSyncStartedAtMs = nowMs;
+      syncInFlight = true;
+
+      try {
+        await syncDashboardRedditChats(
+          user,
+          organisationId,
+          workspaceId,
+        );
+      } catch (error) {
+        /*
+         * Do not blank the Dashboard if a background Zernio refresh fails.
+         * Existing Firestore data remains visible; the next interval/focus
+         * will retry.
+         */
+        console.error(
+          "[Bantico Dashboard] Reddit chat sync failed:",
+          error,
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void runSync();
+    };
+
+    const handleVisibilityChange =
+      () => {
+        if (
+          document.visibilityState ===
+          "visible"
+        ) {
+          void runSync();
+        }
+      };
+
+    void runSync();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runSync();
+        },
+        DASHBOARD_SYNC_INTERVAL_MS,
+      );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+
+      window.clearInterval(
+        intervalId,
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    workspaceReady,
+    user,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardChatActivity({});
+      return;
+    }
+
+    const chatsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "redditChats",
+      );
+
+    const messageUnsubscribes =
+      new Map<
+        string,
+        () => void
+      >();
+
+    const clearMessageListeners =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+
+        messageUnsubscribes.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsRef,
+        (snapshot) => {
+          clearMessageListeners();
+
+          const chatMeta =
+            new Map<
+              string,
+              Omit<
+                DashboardChatActivity,
+                "messages"
+              >
+            >();
+
+          snapshot.docs.forEach(
+            (chatDoc) => {
+              const data =
+                chatDoc.data() as
+                  Record<
+                    string,
+                    unknown
+                  >;
+
+              const username =
+                normalizeDashboardRedditUsername(
+                  data.participantUsername ||
+                    data.redditUsername ||
+                    data.username ||
+                    data.participantName,
+                );
+
+              if (!username) {
+                return;
+              }
+
+              const meta = {
+                chatId:
+                  chatDoc.id,
+                username,
+                avatarUrl:
+                  cleanDashboardString(
+                    data.participantPicture ||
+                      data.avatarUrl ||
+                      data.profilePicture ||
+                      data.iconImg ||
+                      data.snoovatarImg,
+                  ) || null,
+                campaignId:
+                  cleanDashboardString(
+                    data.campaignId,
+                  ),
+                leadId:
+                  cleanDashboardString(
+                    data.leadId,
+                  ),
+                intent:
+                  cleanDashboardString(
+                    data.intent ||
+                      data.intentLabel ||
+                      data.replyIntent ||
+                      data.classification ||
+                      data.status,
+                  ),
+              };
+
+              chatMeta.set(
+                chatDoc.id,
+                meta,
+              );
+
+              setDashboardChatActivity(
+                (current) => ({
+                  ...current,
+                  [chatDoc.id]: {
+                    ...meta,
+                    messages:
+                      current[
+                        chatDoc.id
+                      ]?.messages ||
+                      [],
+                  },
+                }),
+              );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  collection(
+                    chatDoc.ref,
+                    "messages",
+                  ),
+                  (
+                    messagesSnapshot,
+                  ) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (
+                            messageDoc,
+                          ) =>
+                            toDashboardChatMessage(
+                              messageDoc.id,
+                              messageDoc.data() as
+                                Record<
+                                  string,
+                                  unknown
+                                >,
+                            ),
+                        )
+                        .filter(
+                          (
+                            message,
+                          ): message is DashboardChatMessage =>
+                            message !==
+                            null,
+                        )
+                        .sort(
+                          (
+                            first,
+                            second,
+                          ) =>
+                            first.atMs -
+                            second.atMs,
+                        );
+
+                    setDashboardChatActivity(
+                      (current) => ({
+                        ...current,
+                        [chatDoc.id]: {
+                          ...meta,
+                          messages,
+                        },
+                      }),
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Dashboard] Could not load Reddit messages for u/${username}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDoc.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          const liveChatIds =
+            new Set(
+              snapshot.docs.map(
+                (document) =>
+                  document.id,
+              ),
+            );
+
+          setDashboardChatActivity(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(
+                  current,
+                ).filter(
+                  ([chatId]) =>
+                    liveChatIds.has(
+                      chatId,
+                    ),
+                ),
+              ),
+          );
+        },
+        (error) => {
+          console.error(
+            "[Bantico Dashboard] Could not listen to redditChats:",
+            error,
+          );
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessageListeners();
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  const runLeadDiscovery = async () => {
+    if (
+      !leadDiscoveryReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardLeadDiscoveryRunning
+    ) {
+      return;
+    }
+
+    setDashboardLeadDiscoveryRunning(true);
+    setDashboardLeadsError("");
+    setDashboardLeadsStatus(
+      "Scanning Reddit posts and comments for 80%+ matches…",
+    );
+
+    try {
+      // Use the exact Firebase app that owns the current Auth session.
+      // This avoids accidentally invoking Functions from a different/default app.
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const findLeads = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+        },
+        FindLeadsAutomaticallyResponse
+      >(
+        functions,
+        "findLeadsAutomatically",
+        {
+          // The backend lead-discovery function can run for up to 300 seconds.
+          // Firebase callable clients otherwise time out much earlier by default.
+          timeout: 330_000,
+        },
+      );
+
+      const response = await findLeads({
+        organisationId,
+        workspaceId,
+      });
+
+      const backendData = response.data || {};
+
+      if (backendData.skipped) {
+        const reason = String(
+          backendData.reason || "",
+        );
+
+        const message =
+          reason === "reddit_not_connected"
+            ? "Reddit is not connected. Connect Reddit before running lead discovery."
+            : reason === "business_profile_missing"
+              ? "Complete your Business Profile in Settings before running."
+              : reason === "no_search_signals"
+                ? "Bantico could not create search signals from your Business Profile."
+                : reason === "workspace_not_found"
+                  ? "The Bantico workspace could not be found."
+                  : "Lead discovery was skipped.";
+
+        setDashboardLeadsError(message);
+        setDashboardLeadsStatus("");
+        return;
+      }
+
+      // Show returned leads immediately. The Firestore listener will keep this
+      // list authoritative as the backend finishes persisting the same leads.
+      const returnedLeads = Array.isArray(backendData.leads)
+        ? backendData.leads
+            .map((raw, index) => {
+              const username = normalizeDashboardRedditUsername(
+                raw.redditUsername ?? raw.username,
+              );
+
+              return toDashboardLead(
+                cleanDashboardString(raw.id ?? raw.leadId) ||
+                  username ||
+                  `backend-${index}`,
+                raw,
+              );
+            })
+            .filter(
+              (lead) =>
+                Boolean(lead.redditUsername) &&
+                lead.matchScore >= 80,
+            )
+        : [];
+
+      if (returnedLeads.length > 0) {
+        // Replace the visible list immediately with the leads returned by this run.
+        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
+        // so the newest qualified leads remain at the top instead of old high scores.
+        setDashboardLeads(
+          returnedLeads.slice(0, 50),
+        );
+      }
+
+      const newLeadCount = Number(
+        backendData.resultCount ?? returnedLeads.length ?? 0,
+      );
+
+      const scannedEvidence =
+        Number(backendData.postCandidateCount || 0) +
+        Number(backendData.commentCandidateCount || 0);
+
+      const creditCopy = backendData.aiCreditsBypassed
+        ? "Admin run — no credit used."
+        : `${Number(
+            backendData.creditsCharged ?? 1,
+          )} credit used.`;
+
+      if (newLeadCount > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
+        );
+      } else if (scannedEvidence > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
+        );
+      } else {
+        setDashboardLeadsStatus(
+          `Run finished. No qualifying Reddit candidates were found. ${creditCopy}`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Lead discovery Run failed:",
+        error,
+      );
+
+      const errorCode =
+        error &&
+        typeof error === "object" &&
+        "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Lead discovery failed. The Run credit was not charged.";
+
+      setDashboardLeadsError(
+        errorCode
+          ? `${message} (${errorCode})`
+          : message,
+      );
+      setDashboardLeadsStatus("");
+    } finally {
+      setDashboardLeadDiscoveryRunning(false);
+    }
+  };
+
+  const campaignDmCount =
+    dashboardCampaigns.reduce(
+      (total, campaign) =>
+        total +
+        campaign.dmsSent,
+      0,
+    );
+
+  const leadByUsername =
+    new Map(
+      dashboardLeads.map(
+        (lead) => [
+          lead.redditUsername.toLowerCase(),
+          lead,
+        ],
+      ),
+    );
+
+  const realCampaignReplies =
+    Object.values(
+      dashboardChatActivity,
+    )
+      .map((chat) => {
+        const usernameKey =
+          chat.username.toLowerCase();
+
+        const lead =
+          (
+            chat.leadId
+              ? dashboardLeads.find(
+                  (candidate) =>
+                    candidate.id ===
+                    chat.leadId,
+                )
+              : undefined
+          ) ||
+          leadByUsername.get(
+            usernameKey,
+          );
+
+        if (
+          !lead ||
+          !lead.campaignId
+        ) {
+          return null;
+        }
+
+        /*
+         * The campaign sender writes campaignId/leadId onto redditChats.
+         * Prefer those exact links; username is only a compatibility
+         * fallback for chats created before those fields existed.
+         */
+        if (
+          chat.leadId &&
+          chat.leadId !==
+            lead.id
+        ) {
+          return null;
+        }
+
+        if (
+          chat.campaignId &&
+          chat.campaignId !==
+            lead.campaignId
+        ) {
+          return null;
+        }
+
+        const campaignSendAtMs =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "outgoing" &&
+                (
+                  message.source ===
+                    "campaign_outreach" ||
+                  message.campaignId ===
+                    lead.campaignId ||
+                  message.leadId ===
+                    lead.id
+                ),
+            )
+            .map(
+              (message) =>
+                message.atMs,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first -
+                second,
+            )[0] ||
+          lead.outreachSentAtMs ||
+          0;
+
+        const incomingAfterSend =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "incoming" &&
+                (
+                  !campaignSendAtMs ||
+                  message.atMs >=
+                    campaignSendAtMs
+                ),
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                second.atMs -
+                first.atMs,
+            )[0];
+
+        if (!incomingAfterSend) {
+          return null;
+        }
+
+        const status =
+          dashboardReplyStatus(
+            lead,
+            chat,
+            incomingAfterSend.text,
+          );
+
+        return {
+          id:
+            `${chat.chatId}:${incomingAfterSend.id}`,
+          leadId:
+            lead.id,
+          username:
+            lead.redditUsername,
+          copy:
+            incomingAfterSend.text,
+          status,
+          tone:
+            replyTone(status),
+          avatarUrl:
+            chat.avatarUrl ||
+            lead.avatarUrl,
+          atMs:
+            incomingAfterSend.atMs,
+        };
+      })
+      .filter(
+        (
+          reply,
+        ): reply is DashboardReply & {
+          leadId: string;
+        } =>
+          reply !== null,
+      );
+
+  /*
+   * One prospect counts once in Dashboard reply metrics even if they send
+   * several inbound messages. Recent responses still shows the latest
+   * inbound message from that person.
+   */
+  const latestReplyByLead =
+    new Map<
+      string,
+      DashboardReply
+    >();
+
+  realCampaignReplies.forEach(
+    (reply) => {
+      const current =
+        latestReplyByLead.get(
+          reply.leadId,
+        );
+
+      if (
+        !current ||
+        reply.atMs >
+          current.atMs
+      ) {
+        latestReplyByLead.set(
+          reply.leadId,
+          reply,
+        );
+      }
+    },
+  );
+
+  const dashboardReplies: DashboardReply[] =
+    Array.from(
+      latestReplyByLead.values(),
+    ).sort(
+      (first, second) =>
+        second.atMs -
+        first.atMs,
+    );
+
+  const interestedLeadIds =
+    new Set<string>();
+
+  const meetingLeadIds =
+    new Set<string>();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const matchingChats =
+        Object.values(
+          dashboardChatActivity,
+        ).filter(
+          (chat) =>
+            (
+              chat.leadId &&
+              chat.leadId ===
+                lead.id
+            ) ||
+            chat.username.toLowerCase() ===
+              lead.redditUsername.toLowerCase(),
+        );
+
+      const combined =
+        [
+          lead.outreachStatus,
+          lead.status,
+          lead.lastReplyStatus,
+          ...matchingChats.map(
+            (chat) =>
+              chat.intent,
+          ),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+
+      if (
+        combined.includes(
+          "meeting",
+        ) ||
+        combined.includes(
+          "booked",
+        )
+      ) {
+        meetingLeadIds.add(
+          lead.id,
+        );
+        interestedLeadIds.add(
+          lead.id,
+        );
+        return;
+      }
+
+      if (
+        combined.includes(
+          "interested",
+        ) ||
+        combined.includes(
+          "positive",
+        ) ||
+        combined.includes(
+          "qualified",
+        ) ||
+        combined.includes(
+          "pricing",
+        ) ||
+        combined.includes(
+          "demo",
+        )
+      ) {
+        interestedLeadIds.add(
+          lead.id,
+        );
+      }
+    },
+  );
+
+  /*
+   * Canonical first-outreach source:
+   * Campaigns/{campaignId}/Outreach/{leadId}
+   *
+   * markOutreachSuccess writes one successful send record here immediately,
+   * so the Dashboard does not have to wait for redditChats to sync before the
+   * "Outreach sent" / "DMs sent" number updates.
+   */
+  const canonicalSendByKey = new Map<string, number>();
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        outreach.status !== "sent" ||
+        !outreach.sentAtMs
+      ) {
+        return;
+      }
+
+      const key =
+        outreach.leadId
+          ? `lead:${outreach.leadId}`
+          : `outreach:${outreach.campaignId}:${outreach.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          outreach.sentAtMs,
+        );
+      }
+    });
+
+  /*
+   * Compatibility fallback #1: canonical redditChats/messages.
+   * New campaign sends contain the same leadId, so this deduplicates against
+   * the Outreach document instead of counting the same DM twice.
+   */
+  const campaignOutreachSendEvents =
+    Object.values(dashboardChatActivity)
+      .flatMap((chat) =>
+        chat.messages
+          .filter(
+            (message) =>
+              message.direction === "outgoing" &&
+              (
+                message.source === "campaign_outreach" ||
+                Boolean(message.campaignId) ||
+                Boolean(message.leadId)
+              ),
+          )
+          .map((message) => ({
+            key:
+              message.leadId
+                ? `lead:${message.leadId}`
+                : message.campaignId
+                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
+                  : `chat:${chat.chatId}:message:${message.id}`,
+            atMs: message.atMs,
+          })),
+      );
+
+  campaignOutreachSendEvents.forEach((event) => {
+    if (!canonicalSendByKey.has(event.key)) {
+      canonicalSendByKey.set(
+        event.key,
+        event.atMs,
+      );
+    }
+  });
+
+  /*
+   * Compatibility fallback #2: Campaign-local Leads.
+   * Keep this for older campaigns that predate Outreach audit documents.
+   */
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (
+        !lead.outreachSentAtMs &&
+        lead.outreachStatus !== "sent"
+      ) {
+        return;
+      }
+
+      if (!lead.outreachSentAtMs) {
+        return;
+      }
+
+      const key =
+        `lead:${lead.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          lead.outreachSentAtMs,
+        );
+      }
+    });
+
+  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
+  dashboardLeads.forEach((lead) => {
+    if (!lead.outreachSentAtMs) return;
+
+    const key = `lead:${lead.id}`;
+    if (!canonicalSendByKey.has(key)) {
+      canonicalSendByKey.set(key, lead.outreachSentAtMs);
+    }
+  });
+
+  const canonicalCampaignSendTimes =
+    Array.from(canonicalSendByKey.values());
+
+  const earliestDashboardEventMs =
+    [
+      ...dashboardLeads.flatMap(
+        (lead) => [
+          lead.foundAtMs,
+          lead.outreachSentAtMs,
+          lead.lastReplyAtMs,
+        ],
+      ),
+      ...canonicalCampaignSendTimes,
+      ...dashboardReplies.map(
+        (reply) =>
+          reply.atMs,
+      ),
+      ...dashboardPayments.map(
+        (payment) =>
+          payment.paidAtMs,
+      ),
+    ]
+      .filter(
+        (value) =>
+          Number.isFinite(
+            value,
+          ) &&
+          value > 0,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) =>
+          first -
+          second,
+      )[0] ||
+    Date.now();
+
+  const dashboardPeriodRange =
+    getDashboardPeriodRange(
+      period,
+      earliestDashboardEventMs,
+    );
+
+  const periodLeads =
+    dashboardLeads.filter(
+      (lead) =>
+        inDashboardPeriod(
+          lead.foundAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        inDashboardPeriod(
+          reply.atMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodInterestedUsers =
+    new Set(
+      periodReplies
+        .filter(
+          (reply) =>
+            reply.status ===
+              "Interested" ||
+            reply.status ===
+              "Meeting",
+        )
+        .map(
+          (reply) =>
+            reply.username
+              .toLowerCase(),
+        ),
+    );
+
+  const periodPayments =
+    dashboardPayments.filter(
+      (payment) =>
+        inDashboardPeriod(
+          payment.paidAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodRevenue =
+    periodPayments.reduce(
+      (
+        total,
+        payment,
+      ) =>
+        total +
+        payment.amount,
+      0,
+    );
+
+  const revenueCurrency =
+    periodPayments[0]
+      ?.currency ||
+    "USD";
+
+  const periodDmCount =
+    canonicalCampaignSendTimes.filter((sentAtMs) =>
+      inDashboardPeriod(
+        sentAtMs,
+        dashboardPeriodRange,
+      ),
+    ).length;
+
+  /*
+   * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
+   * period metric. A prospect who became interested yesterday is still
+   * part of today's pipeline until they are closed/disqualified.
+   *
+   * Keep the top KPI row period-filtered, but the pipeline card uses the
+   * full current Interested/Meeting set.
+   */
+  const currentPipelineReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        reply.status ===
+          "Interested" ||
+        reply.status ===
+          "Meeting",
+    );
+
+  const currentPipelineUsers =
+    new Set(
+      currentPipelineReplies.map(
+        (reply) =>
+          reply.username
+            .toLowerCase(),
+      ),
+    );
+
+  const currentPipelineInterestedAtMs =
+    currentPipelineReplies.map(
+      (reply) =>
+        reply.atMs,
+    );
+
+  const dashboardStats: DashboardStats = {
+    leadsFound:
+      periodLeads.length,
+    dmsSent:
+      periodDmCount,
+    postsPublished: 0,
+    commentsPosted: 0,
+    replies:
+      periodReplies.length,
+    interested:
+      periodInterestedUsers.size,
+    revenue:
+      periodRevenue,
+    revenueCurrency,
+    replyRate:
+      periodDmCount > 0
+        ? (
+            periodReplies.length /
+            periodDmCount
+          ) * 100
+        : 0,
+  };
+
+  const openCampaignModal = () => {
+    setCampaignModalResetKey((current) => current + 1);
+    setCampaignModalOpen(true);
+  };
+
+  const closeCampaignModal = () => {
+    setCampaignModalOpen(false);
+  };
+
+  const periodGroups = [
+    ["Today", "Yesterday", "This week", "This month", "This year"],
+    ["7 days", "30 days", "6 months", "12 months"],
+    ["All time"],
+  ];
+
+  return (
+    <>
+      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+
+      <div className="v-page">
+        <div className="v-root">
+     
+          <div className="v-main">
+            <div className="v-container">
+              <div className="top-controls">
+                <div
+                  role="group"
+                  aria-label="Acquisition control"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    height: 34,
+                    padding: 2,
+                    borderRadius: 999,
+                    background: "var(--bg-2)",
+                    boxShadow:
+                      "inset 0 0 0 1px rgba(0,0,0,.04)",
+                  }}
+                >
+                  <div
+                    aria-live="polite"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      height: 30,
+                      padding: "0 11px",
+                      borderRadius: 999,
+                      color: "var(--fg-4)",
+                      fontSize: 14,
+                      fontWeight: 500,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: 999,
+                        background: acquisitionRunning
+                          ? "var(--green-4)"
+                          : "var(--gray-3)",
+                      }}
+                    />
+                    {acquisitionRunning
+                      ? "Acquisition running"
+                      : "Acquisition stopped"}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAcquisitionRunning(
+                        (running) => !running,
+                      )
+                    }
+                    aria-label={
+                      acquisitionRunning
+                        ? "Stop acquisition"
+                        : "Run acquisition"
+                    }
+                    title={
+                      acquisitionRunning
+                        ? "Stop acquisition"
+                        : "Run acquisition"
+                    }
+                    style={{
+                      width: 34,
+                      height: 30,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderRadius: 999,
+                      background: "var(--background)",
+                      color: "var(--fg-4)",
+                      boxShadow:
+                        "0 1px 2px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.08)",
+                      cursor: "pointer",
+                      transition:
+                        "background .15s, box-shadow .15s",
+                    }}
+                  >
+                    {acquisitionRunning ? (
+                      <Square
+                        className="h-[13px] w-[13px]"
+                        strokeWidth={2}
+                        fill="currentColor"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Play
+                        className="h-[13px] w-[13px]"
+                        strokeWidth={2}
+                        fill="currentColor"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                </div>
+
+                <div
+                  className="period-filter-wrap"
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setPeriodOpen(false);
+                    }
+                  }}
+                >
+                  <button
+                    className="pill-button"
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={periodOpen}
+                    onClick={() => setPeriodOpen((open) => !open)}
+                  >
+                    {period} <Chevron/>
+                  </button>
+
+                  {periodOpen ? (
+                    <div
+                      className="period-menu"
+                      role="menu"
+                      aria-label="Period"
+                    >
+                      {periodGroups.map((group, groupIndex) => (
+                        <React.Fragment key={groupIndex}>
+                          <div className="period-menu-group" role="group">
+                            {groupIndex === 0 ? (
+                              <div className="period-menu-label">
+                                Period
+                              </div>
+                            ) : null}
+
+                            {group.map((option) => (
+                              <button
+                                key={option}
+                                type="button"
+                                className="period-menu-item"
+                                role="menuitem"
+                                onClick={() => {
+                                  setPeriod(option);
+                                  setPeriodOpen(false);
+                                }}
+                              >
+                                <span className="period-menu-item-inner">
+                                  <span>{option}</span>
+
+                                  {period === option ? (
+                                    <span
+                                      className="period-menu-selected-dot"
+                                      aria-hidden="true"
+                                    />
+                                  ) : null}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+
+                          {groupIndex < periodGroups.length - 1 ? (
+                            <div
+                              className="period-menu-separator"
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            <div className="v-container">
+              <Metrics stats={dashboardStats}/>
+            </div>
+
+            <Charts
+              key={period}
+              timeline="today"
+              rangeStartMs={
+                dashboardPeriodRange.start
+              }
+              rangeEndMs={
+                dashboardPeriodRange.end
+              }
+              rangeLabel={period}
+              organisationId={
+                organisationId
+              }
+              workspaceId={
+                workspaceId
+              }
+            />
+
+            <div className="v-container">
+              <div className="cards">
+                <AcquisitionStatusCard
+                  activeCampaigns={
+                    dashboardCampaigns.filter((campaign) => campaign.active).length
+                  }
+                  leadDiscoveryRunning={dashboardLeadDiscoveryRunning}
+                />
+
+                <PostActivityCard
+                  postsPublished={dashboardStats.postsPublished}
+                  commentsPosted={dashboardStats.commentsPosted}
+                />
+
+                <OutreachSentCard value={dashboardStats.dmsSent}/>
+
+                <ActiveConversationsCard
+                  replies={dashboardStats.replies}
+                  outreachSent={dashboardStats.dmsSent}
+                />
+
+                <PerformanceStatCard
+                  title="High-intent prospects"
+                  value={String(dashboardLeads.length)}
+                  detail="People Bantico found with strong buying signals"
+                />
+
+                <InterestedLeadsCard
+                  leads={dashboardLeads}
+                  loading={dashboardLeadsLoading}
+                  running={dashboardLeadDiscoveryRunning}
+                  error={dashboardLeadsError}
+                  status={dashboardLeadsStatus}
+                  canRun={leadDiscoveryReady}
+                  onRun={runLeadDiscovery}
+                />
+
+                <LatestRepliesCard replies={dashboardReplies}/>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <CreateCampaignModal
+        key={`dashboard-create-campaign-${campaignModalResetKey}`}
+        open={campaignModalOpen}
+        hasCampaigns={dashboardCampaigns.length > 0}
+        canEdit={canEdit}
+        user={user}
+        organisationId={organisationId}
+        workspaceId={workspaceId}
+        role={role}
+        workspaceReady={workspaceReady}
+        resetKey={campaignModalResetKey}
+        onClose={closeCampaignModal}
+        onCreated={() => {
+          setCampaignModalOpen(false);
+          setCampaignModalResetKey((current) => current + 1);
+        }}
+      />
+    </>
+  );
+}

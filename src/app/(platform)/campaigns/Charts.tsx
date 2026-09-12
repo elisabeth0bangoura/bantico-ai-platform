@@ -3,19 +3,13 @@
 "use client";
 
 import React, { useMemo, useEffect, useState } from "react";
-import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
   onSnapshot,
-  query,
-  where,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../WorkspaceContext";
 import type { Timeline } from "@/components/Home/Top_Stats/page";
 import VisitorsChartView, {
   type BucketConfig,
@@ -613,12 +607,6 @@ function sourceColor(label: string) {
   return "#a1a1aa";
 }
 
-const ORGANISATION_ID_SESSION_KEY =
-  "bantico.signup.organisationId";
-
-const WORKSPACE_ID_SESSION_KEY =
-  "bantico.signup.workspaceId";
-
 function readString(value: unknown) {
   return typeof value === "string"
     ? value.trim()
@@ -840,262 +828,6 @@ function normalizeRedditUsername(
     .replace(/\/+$/, "")
     .trim();
 }
-
-function readStoredWorkspaceContext():
-  BanticoWorkspaceContext {
-  if (
-    typeof window === "undefined"
-  ) {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params =
-      new URLSearchParams(
-        window.location.search,
-      );
-
-    organisationId =
-      cleanWorkspaceId(
-        params.get(
-          "organisationId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        params.get(
-          "organizationId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(
-          ORGANISATION_ID_SESSION_KEY,
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem(
-          "banticoOrganisationId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem(
-          "organisationId",
-        ),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(
-        params.get(
-          "workspaceId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        params.get(
-          "workSpaceId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(
-          WORKSPACE_ID_SESSION_KEY,
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem(
-          "bantico:selectedWorkspaceId",
-        ),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem(
-          "workspaceId",
-        ),
-      );
-  } catch {
-    // Storage is only a fast path.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-function persistWorkspaceContext(
-  context: BanticoWorkspaceContext,
-) {
-  if (
-    typeof window === "undefined"
-  ) {
-    return;
-  }
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage must not block chart loading.
-  }
-}
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored =
-    readStoredWorkspaceContext();
-
-  if (
-    stored.organisationId &&
-    stored.workspaceId
-  ) {
-    const snapshot =
-      await getDoc(
-        doc(
-          db,
-          "Organisation",
-          stored.organisationId,
-          "WorkSpace",
-          stored.workspaceId,
-        ),
-      );
-
-    if (snapshot.exists()) {
-      persistWorkspaceContext(
-        stored,
-      );
-
-      return stored;
-    }
-  }
-
-  const organisations =
-    await getDocs(
-      query(
-        collection(
-          db,
-          "Organisation",
-        ),
-        where(
-          "ownerUid",
-          "==",
-          user.uid,
-        ),
-        limit(5),
-      ),
-    );
-
-  for (
-    const organisationDocument
-    of organisations.docs
-  ) {
-    const organisationId =
-      organisationDocument.id;
-
-    const organisationData =
-      organisationDocument.data() as
-        Record<string, unknown>;
-
-    const currentWorkspaceId =
-      cleanWorkspaceId(
-        organisationData
-          .currentWorkspaceId,
-      );
-
-    if (currentWorkspaceId) {
-      const snapshot =
-        await getDoc(
-          doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            currentWorkspaceId,
-          ),
-        );
-
-      if (snapshot.exists()) {
-        const context = {
-          organisationId,
-          workspaceId:
-            currentWorkspaceId,
-        };
-
-        persistWorkspaceContext(
-          context,
-        );
-
-        return context;
-      }
-    }
-
-    const workspaces =
-      await getDocs(
-        query(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-          ),
-          where(
-            "ownerUid",
-            "==",
-            user.uid,
-          ),
-          limit(5),
-        ),
-      );
-
-    if (!workspaces.empty) {
-      const context = {
-        organisationId,
-        workspaceId:
-          workspaces.docs[0].id,
-      };
-
-      persistWorkspaceContext(
-        context,
-      );
-
-      return context;
-    }
-  }
-
-  throw new Error(
-    "Bantico workspace could not be resolved.",
-  );
-}
-
 
 function mapChartPayment(
   id: string,
@@ -1863,6 +1595,26 @@ export default function Charts({
   rangeEndMs,
   rangeLabel = "",
 }: ChartsProps) {
+  const {
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const cleanOrganisationId = cleanWorkspaceId(organisationId);
+    const cleanWorkspaceIdValue = cleanWorkspaceId(workspaceId);
+
+    if (!cleanOrganisationId || !cleanWorkspaceIdValue) {
+      return null;
+    }
+
+    return {
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceIdValue,
+    };
+  }, [organisationId, workspaceId]);
+
   const timeline = normalizeTimeline(timelineInput);
 
   const hasExactRange =
@@ -1878,13 +1630,6 @@ export default function Charts({
       Number(
         rangeStartMs,
       );
-
-  const [
-    workspaceContext,
-    setWorkspaceContext,
-  ] = useState<
-    BanticoWorkspaceContext | null
-  >(null);
 
   const [leads, setLeads] =
     useState<ChartLead[]>([]);
@@ -1907,63 +1652,23 @@ export default function Charts({
   >({});
 
   useEffect(() => {
-    let cancelled = false;
+    /*
+     * Never discover a workspace from the signed-in user here.
+     * The active customer workspace comes from WorkspaceContext.
+     */
+    setLeads([]);
+    setPayments([]);
+    setZernioAvatarByUsername({});
+    setIncomingMessageTimesByUsername({});
 
-    const unsubscribe =
-      onAuthStateChanged(
-        auth,
-        (user) => {
-          if (!user) {
-            setWorkspaceContext(
-              null,
-            );
-            setLeads([]);
-            setPayments([]);
-            setZernioAvatarByUsername({});
-            setIncomingMessageTimesByUsername({});
-            return;
-          }
-
-          void resolveWorkspaceContext(
-            user,
-          )
-            .then(
-              (context) => {
-                if (cancelled) {
-                  return;
-                }
-
-                setWorkspaceContext(
-                  context,
-                );
-              },
-            )
-            .catch(
-              (error) => {
-                if (cancelled) {
-                  return;
-                }
-
-                console.error(
-                  "[Bantico Campaign Chart] Could not resolve workspace:",
-                  error,
-                );
-
-                setWorkspaceContext(
-                  null,
-                );
-                setLeads([]);
-                setPayments([]);
-              },
-            );
-        },
-      );
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, []);
+    if (workspaceLoading || !workspaceContext) {
+      return;
+    }
+  }, [
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext) {
@@ -2289,7 +1994,10 @@ export default function Charts({
       unsubscribeChats();
       clearMessageListeners();
     };
-  }, [workspaceContext]);
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
 

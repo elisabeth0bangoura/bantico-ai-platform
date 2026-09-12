@@ -35,6 +35,7 @@ import {
   identifyMixpanelUser,
   trackMixpanel,
 } from "@/components/analytics/MixpanelAnalytics";
+import { useWorkspace } from "../WorkspaceContext";
 
 
 const NOTIFICATION_REFRESH_INTERVAL_MS = 60_000; // refresh every 1 minute
@@ -1401,12 +1402,21 @@ export default function SidebarNotifications({
   const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [redditAvatarsLoading, setRedditAvatarsLoading] = useState(true);
+  const {
+    user: workspaceUser,
+    loading: workspaceProviderLoading,
+    organisationId: activeOrganisationId,
+    workspaceId: activeWorkspaceId,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
   const [authUserId, setAuthUserId] = useState<string | null>(
     () => auth.currentUser?.uid ?? null,
   );
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [notificationTargetUserId, setNotificationTargetUserId] =
+    useState("");
+  const [notificationTargetLoading, setNotificationTargetLoading] =
+    useState(true);
 
   const combinedRedditAvatarLookup = useMemo(
     () => ({ ...redditAvatarLookup, ...remoteRedditAvatarLookup }),
@@ -1414,7 +1424,26 @@ export default function SidebarNotifications({
   );
 
   const cleanUserId = cleanId(userId);
-  const activeUserId = cleanId(authUserId) || cleanUserId;
+  const authenticatedUserId =
+    cleanId(workspaceUser?.uid) || cleanId(authUserId) || cleanUserId;
+
+  /*
+   * IMPORTANT:
+   * WorkspaceContext is the single source of truth for the active Bantico
+   * workspace. In admin customer mode this is Kevin/Omar/etc. — not the
+   * internal Bantico workspace belonging to the signed-in admin.
+   */
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const organisationId = cleanId(activeOrganisationId);
+    const workspaceId = cleanId(activeWorkspaceId);
+
+    if (!organisationId || !workspaceId) return null;
+
+    return {
+      organisationId,
+      workspaceId,
+    };
+  }, [activeOrganisationId, activeWorkspaceId]);
 
   const workspaceRef = useMemo(() => {
     if (!workspaceContext) return null;
@@ -1424,6 +1453,88 @@ export default function SidebarNotifications({
       workspaceContext.workspaceId,
     );
   }, [workspaceContext]);
+
+  /*
+   * Normal users read their own People/{uid}/notifications.
+   * When the internal admin enters a customer base, notifications belong to
+   * the customer who connected that workspace's Reddit integration, not to the
+   * admin's Firebase uid. Resolve that customer uid from THIS workspace only.
+   */
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!workspaceRef || !workspaceContext) {
+      setNotificationTargetUserId("");
+      setNotificationTargetLoading(false);
+      return;
+    }
+
+    if (!isAdminCustomerMode) {
+      setNotificationTargetUserId(authenticatedUserId);
+      setNotificationTargetLoading(false);
+      return;
+    }
+
+    setNotificationTargetLoading(true);
+
+    void Promise.all([
+      getDoc(doc(workspaceRef, "Integrations", "reddit")),
+      getDoc(workspaceRef),
+      getDoc(doc(db, "Organisation", workspaceContext.organisationId)),
+    ])
+      .then(([integrationSnapshot, workspaceSnapshot, organisationSnapshot]) => {
+        if (cancelled) return;
+
+        const integrationData = integrationSnapshot.exists()
+          ? (integrationSnapshot.data() as DocumentData)
+          : {};
+        const workspaceData = workspaceSnapshot.exists()
+          ? (workspaceSnapshot.data() as DocumentData)
+          : {};
+        const organisationData = organisationSnapshot.exists()
+          ? (organisationSnapshot.data() as DocumentData)
+          : {};
+
+        const targetUserId =
+          cleanId(integrationData.connectedByUid) ||
+          cleanId(integrationData.oauthStartedByUid) ||
+          cleanId(workspaceData.ownerUid) ||
+          cleanId(organisationData.ownerUid);
+
+        setNotificationTargetUserId(targetUserId);
+      })
+      .catch((error) => {
+        console.error(
+          "Failed to resolve the customer notification owner for the active workspace:",
+          error,
+        );
+
+        if (!cancelled) {
+          setNotificationTargetUserId("");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setNotificationTargetLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    workspaceRef,
+    workspaceContext,
+    isAdminCustomerMode,
+    authenticatedUserId,
+  ]);
+
+  const activeUserId = isAdminCustomerMode
+    ? cleanId(notificationTargetUserId)
+    : authenticatedUserId;
+
+  const workspaceLoading =
+    workspaceProviderLoading || notificationTargetLoading;
 
   const personRef = useMemo(() => {
     if (!workspaceRef || !activeUserId) return null;
@@ -1435,44 +1546,6 @@ export default function SidebarNotifications({
       setAuthUserId(user?.uid ?? null);
     });
   }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const currentUser = auth.currentUser;
-
-    if (!activeUserId || !currentUser || currentUser.uid !== activeUserId) {
-      setWorkspaceContext(null);
-      setWorkspaceLoading(false);
-      return;
-    }
-
-    setWorkspaceLoading(true);
-
-    void resolveBanticoWorkspaceContext(currentUser)
-      .then((context) => {
-        if (cancelled) return;
-        setWorkspaceContext(context);
-      })
-      .catch((error) => {
-        console.error(
-          "Failed to resolve Organisation WorkSpace for notifications:",
-          error,
-        );
-
-        if (!cancelled) {
-          setWorkspaceContext(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setWorkspaceLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeUserId]);
 
   const refreshRedditNotifications = useCallback(async (force = false) => {
     const user = auth.currentUser;
@@ -1515,7 +1588,10 @@ export default function SidebarNotifications({
       lastNotificationRefreshAtRef.current = Date.now();
 
       console.log("[SidebarNotifications] Reddit notification refresh:", {
-        uid: user.uid,
+        authenticatedUid: user.uid,
+        notificationTargetUid: activeUserId || null,
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
         success: result.data?.success,
         accountsProcessed: result.data?.accountsProcessed,
         notificationsCreated: result.data?.notificationsCreated,
@@ -1526,7 +1602,7 @@ export default function SidebarNotifications({
     } finally {
       notificationRefreshInFlightRef.current = false;
     }
-  }, [workspaceContext]);
+  }, [workspaceContext, activeUserId]);
 
   useEffect(() => {
     if (!activeUserId || !workspaceContext) return;

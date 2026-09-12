@@ -6,15 +6,12 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
 import { EllipsisVertical, Loader2 } from "lucide-react";
-import { onAuthStateChanged, type User } from "firebase/auth";
+import { type User } from "firebase/auth";
 import {
   collection,
-  collectionGroup,
   deleteDoc,
   doc,
-  getDoc,
   getDocs,
-  limit,
   onSnapshot,
   query as firestoreQuery,
   serverTimestamp,
@@ -26,6 +23,7 @@ import {
 } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../WorkspaceContext";
 import Charts from "./Charts";
 import CreateCampaignModal from "./CreateCampaignModal";
 
@@ -62,10 +60,6 @@ const SYNC_REDDIT_CHATS_URL =
 
 const RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL =
   "https://runredditcampaignoutreachnow-d75swaux4a-ew.a.run.app";
-
-const ORGANISATION_ID_SESSION_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_SESSION_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -137,374 +131,6 @@ function cleanWorkspaceId(value: unknown) {
   }
 }
 
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_SESSION_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_SESSION_KEY,
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Storage should never block the campaign page.
-  }
-}
-
-function readStoredWorkspaceContext(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return { organisationId: "", workspaceId: "" };
-  }
-
-  let organisationId = "";
-  let workspaceId = "";
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    organisationId =
-      cleanWorkspaceId(params.get("organisationId")) ||
-      cleanWorkspaceId(params.get("organizationId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("banticoOrganisationId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("organisationId"),
-      );
-
-    workspaceId =
-      cleanWorkspaceId(params.get("workspaceId")) ||
-      cleanWorkspaceId(params.get("workSpaceId")) ||
-      cleanWorkspaceId(
-        window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("bantico:selectedWorkspaceId"),
-      ) ||
-      cleanWorkspaceId(
-        window.localStorage.getItem("workspaceId"),
-      );
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft =
-        window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanWorkspaceId(draft.organisationId) ||
-          cleanWorkspaceId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanWorkspaceId(draft.workspaceId) ||
-          cleanWorkspaceId(draft.workSpaceId);
-      }
-    }
-  } catch {
-    // Ignore malformed browser storage.
-  }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
-}
-
-function readStoredWorkspaceCandidates(): BanticoWorkspaceContext[] {
-  if (typeof window === "undefined") return [];
-
-  const candidates: BanticoWorkspaceContext[] = [];
-  const seen = new Set<string>();
-
-  const addCandidate = (
-    organisationValue: unknown,
-    workspaceValue: unknown,
-  ) => {
-    const organisationId = cleanWorkspaceId(organisationValue);
-    const workspaceId = cleanWorkspaceId(workspaceValue);
-
-    if (!organisationId || !workspaceId) return;
-
-    const key = `${organisationId}::${workspaceId}`;
-    if (seen.has(key)) return;
-
-    seen.add(key);
-    candidates.push({ organisationId, workspaceId });
-  };
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-
-    addCandidate(
-      params.get("organisationId") || params.get("organizationId"),
-      params.get("workspaceId") || params.get("workSpaceId"),
-    );
-
-    addCandidate(
-      window.sessionStorage.getItem(ORGANISATION_ID_SESSION_KEY),
-      window.sessionStorage.getItem(WORKSPACE_ID_SESSION_KEY),
-    );
-
-    addCandidate(
-      window.localStorage.getItem("banticoOrganisationId"),
-      window.localStorage.getItem("bantico:selectedWorkspaceId"),
-    );
-
-    addCandidate(
-      window.localStorage.getItem("organisationId"),
-      window.localStorage.getItem("workspaceId"),
-    );
-
-    const rawDraft =
-      window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-    if (rawDraft) {
-      const draft = JSON.parse(rawDraft) as {
-        organisationId?: unknown;
-        organizationId?: unknown;
-        workspaceId?: unknown;
-        workSpaceId?: unknown;
-      };
-
-      addCandidate(
-        draft.organisationId ?? draft.organizationId,
-        draft.workspaceId ?? draft.workSpaceId,
-      );
-    }
-  } catch {
-    // Ignore malformed browser storage.
-  }
-
-  return candidates;
-}
-
-function contextFromPeoplePath(
-  path: string,
-  data: DocumentData,
-): BanticoWorkspaceContext | null {
-  const parts = path.split("/");
-  const organisationIndex = parts.indexOf("Organisation");
-  const workspaceIndex = parts.indexOf("WorkSpace");
-
-  const organisationId =
-    cleanWorkspaceId(data.organisationId) ||
-    cleanWorkspaceId(data.organizationId) ||
-    (organisationIndex >= 0
-      ? cleanWorkspaceId(parts[organisationIndex + 1])
-      : "");
-
-  const workspaceId =
-    cleanWorkspaceId(data.workspaceId) ||
-    cleanWorkspaceId(data.workSpaceId) ||
-    (workspaceIndex >= 0
-      ? cleanWorkspaceId(parts[workspaceIndex + 1])
-      : "");
-
-  if (!organisationId || !workspaceId) return null;
-
-  return { organisationId, workspaceId };
-}
-
-
-async function resolveWorkspaceContext(
-  user: User,
-): Promise<BanticoWorkspaceContext> {
-  const storedCandidates = readStoredWorkspaceCandidates();
-
-  const verifyWorkspace = async (
-    context: BanticoWorkspaceContext,
-    requireLeads: boolean,
-  ): Promise<BanticoWorkspaceContext | null> => {
-    if (!context.organisationId || !context.workspaceId) {
-      return null;
-    }
-
-    try {
-      const workspaceSnapshot = await getDoc(
-        doc(
-          db,
-          "Organisation",
-          context.organisationId,
-          "WorkSpace",
-          context.workspaceId,
-        ),
-      );
-
-      if (!workspaceSnapshot.exists()) return null;
-
-      if (
-        requireLeads &&
-        !(await workspaceHasLeadDocuments(
-          context.organisationId,
-          context.workspaceId,
-        ))
-      ) {
-        return null;
-      }
-
-      persistWorkspaceContext(context);
-
-      console.debug(
-        "[Bantico Campaigns] Resolved workspace:",
-        `/Organisation/${context.organisationId}/WorkSpace/${context.workspaceId}`,
-      );
-
-      return context;
-    } catch {
-      return null;
-    }
-  };
-
-  // Try every known Bantico workspace pair. This prevents an old signup
-  // session value from overriding the current selected workspace.
-  for (const candidate of storedCandidates) {
-    const verified = await verifyWorkspace(candidate, true);
-    if (verified) return verified;
-  }
-
-  // Owner fallback.
-  try {
-    const organisations = await getDocs(
-      firestoreQuery(
-        collection(db, "Organisation"),
-        where("ownerUid", "==", user.uid),
-        limit(10),
-      ),
-    );
-
-    for (const organisationDocument of organisations.docs) {
-      const organisationId = organisationDocument.id;
-      const organisationData =
-        organisationDocument.data() as DocumentData;
-
-      const currentWorkspaceId = cleanWorkspaceId(
-        organisationData.currentWorkspaceId,
-      );
-
-      if (currentWorkspaceId) {
-        const verified = await verifyWorkspace(
-          {
-            organisationId,
-            workspaceId: currentWorkspaceId,
-          },
-          true,
-        );
-
-        if (verified) return verified;
-      }
-
-      const workspaces = await getDocs(
-        firestoreQuery(
-          collection(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-          ),
-          limit(25),
-        ),
-      );
-
-      for (const workspaceDocument of workspaces.docs) {
-        const verified = await verifyWorkspace(
-          {
-            organisationId,
-            workspaceId: workspaceDocument.id,
-          },
-          true,
-        );
-
-        if (verified) return verified;
-      }
-    }
-  } catch (error) {
-    console.warn(
-      "Could not resolve owned Bantico workspace:",
-      error,
-    );
-  }
-
-  // Canonical team/workspace membership fallback. This is the same
-  // membership source used by Bantico Business Settings.
-  try {
-    const people = await getDocs(
-      firestoreQuery(
-        collectionGroup(db, "People"),
-        where("uid", "==", user.uid),
-        limit(20),
-      ),
-    );
-
-    for (const personDocument of people.docs) {
-      const data = personDocument.data() as DocumentData;
-
-      const status = cleanWorkspaceId(data.status).toLowerCase();
-      if (
-        status === "inactive" ||
-        status === "disabled" ||
-        status === "removed"
-      ) {
-        continue;
-      }
-
-      const context = contextFromPeoplePath(
-        personDocument.ref.path,
-        data,
-      );
-
-      if (!context) continue;
-
-      const verified = await verifyWorkspace(context, true);
-      if (verified) return verified;
-    }
-  } catch (error) {
-    console.warn(
-      "Could not resolve Bantico workspace from People:",
-      error,
-    );
-  }
-
-  // Brand-new workspace fallback: allow a valid workspace with zero Leads.
-  for (const candidate of storedCandidates) {
-    const verified = await verifyWorkspace(candidate, false);
-    if (verified) return verified;
-  }
-
-  throw new Error(
-    "Your Bantico Organisation/WorkSpace could not be resolved.",
-  );
-}
-
 function getWorkspaceRef(context: BanticoWorkspaceContext) {
   return doc(
     db,
@@ -515,37 +141,6 @@ function getWorkspaceRef(context: BanticoWorkspaceContext) {
   );
 }
 
-
-async function workspaceHasLeadDocuments(
-  organisationId: string,
-  workspaceId: string,
-) {
-  try {
-    const leadsSnapshot = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-          "Leads",
-        ),
-        limit(1),
-      ),
-    );
-
-    return !leadsSnapshot.empty;
-  } catch (error) {
-    console.error(
-      "Could not check workspace Leads:",
-      organisationId,
-      workspaceId,
-      error,
-    );
-    return false;
-  }
-}
 
 function normalizeRedditUsername(value: string) {
   return value.replace(/^\/?u\//i, "").trim();
@@ -2617,6 +2212,339 @@ svg {
     width:64px;
   }
 }
+
+/* Supabase-style Campaigns page */
+.page-body {
+  gap:42px;
+  padding:58px 28px 120px;
+}
+
+.sb-campaign-overview {
+  width:100%;
+  min-width:0;
+}
+
+.sb-campaign-page-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+  margin-bottom:54px;
+}
+
+.sb-campaign-page-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.sb-campaign-page-subtitle {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.sb-campaign-create-button {
+  height:34px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  flex:0 0 auto;
+  padding:0 13px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:20px;
+  font-weight:500;
+  cursor:pointer;
+  box-shadow:0 1px 2px rgba(0,0,0,.025);
+  transition:background .15s ease,border-color .15s ease;
+}
+
+.sb-campaign-create-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.18);
+}
+
+.sb-campaign-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.sb-campaign-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.sb-campaign-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.sb-campaign-period-dropdown {
+  position:relative;
+  z-index:30;
+}
+
+.sb-campaign-period-button {
+  height:32px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  cursor:pointer;
+}
+
+.sb-campaign-metrics-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.sb-campaign-metrics-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.sb-campaign-metrics-row {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+}
+
+.sb-campaign-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  background:#fff;
+}
+
+.sb-campaign-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.sb-campaign-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.sb-campaign-metric-label {
+  color:var(--fg-3);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.sb-campaign-metric-value {
+  margin-top:4px;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.sb-campaign-mini-chart {
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  border:1px dashed rgba(24,25,37,.10);
+  border-bottom:0;
+}
+
+.sb-campaign-mini-bars {
+  width:100%;
+  height:100%;
+  display:flex;
+  align-items:flex-end;
+  gap:8px;
+  padding:20px 14px 0;
+}
+
+.sb-campaign-mini-bar {
+  width:12px;
+  min-height:8px;
+  flex:0 0 12px;
+  background:#45cf93;
+  border-radius:1px 1px 0 0;
+}
+
+.sb-campaign-no-data {
+  align-self:center;
+  margin:auto;
+  color:var(--fg-1);
+  font-size:11px;
+  line-height:16px;
+}
+
+.sb-campaign-card-axis {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
+}
+
+.sb-campaign-card-axis span {
+  max-width:45%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.sb-campaign-performance-section {
+  width:100%;
+}
+
+.sb-campaign-section-heading {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:12px;
+}
+
+.sb-campaign-section-heading h2 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.sb-campaign-section-heading span {
+  color:var(--fg-2);
+  font-size:12px;
+}
+
+.sb-campaign-chart-frame {
+  width:100%;
+  min-height:390px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.105);
+  border-radius:8px;
+  background:#fff;
+}
+
+.sb-campaign-chart-frame .chart-shell {
+  width:100%;
+  height:390px;
+  margin:0;
+}
+
+.sb-campaign-list-title {
+  width:100%;
+  margin:0 0 -24px;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.performance-controls-wrap,
+.performance-summary-wrap,
+.list-controls-wrap,
+.section-heading-inner,
+.campaign-row-inner {
+  max-width:none;
+}
+
+.list-controls-wrap,
+.section-heading-inner,
+.campaign-row-inner {
+  padding-left:0;
+  padding-right:0;
+}
+
+.list-stack {
+  gap:34px;
+}
+
+.section-heading-inner {
+  padding-top:8px;
+  padding-bottom:8px;
+}
+
+@media (max-width:900px) {
+  .page-body {
+    padding-left:18px;
+    padding-right:18px;
+  }
+
+  .sb-campaign-page-header {
+    margin-bottom:38px;
+  }
+
+  .sb-campaign-metric-card {
+    width:280px;
+    min-width:280px;
+    flex-basis:280px;
+  }
+}
+
+@media (max-width:640px) {
+  .sb-campaign-page-header {
+    flex-direction:column;
+    align-items:stretch;
+  }
+
+  .sb-campaign-create-button {
+    align-self:flex-start;
+  }
+
+  .sb-campaign-summary-row {
+    align-items:flex-start;
+  }
+
+  .sb-campaign-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+}
+
 `;
 
 const Chevron = () => (
@@ -2925,56 +2853,30 @@ function CampaignPerformanceTop({
   const [periodOpen, setPeriodOpen] = useState(false);
   const periodDropdownRef = useRef<HTMLDivElement | null>(null);
 
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [activeFilterMenu, setActiveFilterMenu] =
-    useState<PerformanceFilterKey | null>(null);
-  const [selectedPerformanceFilters, setSelectedPerformanceFilters] =
-    useState<Partial<Record<PerformanceFilterKey, string>>>({});
-  const filterDropdownRef = useRef<HTMLDivElement | null>(null);
-
-  const performanceFilters = useMemo(
-    () => getPerformanceFilters(campaigns),
-    [campaigns],
-  );
-
   useEffect(() => {
     if (!periodOpen) return;
 
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-
+    const close = (event: MouseEvent) => {
       if (
         periodDropdownRef.current &&
-        !periodDropdownRef.current.contains(target)
+        !periodDropdownRef.current.contains(event.target as Node)
       ) {
         setPeriodOpen(false);
       }
-
-      if (
-        filterDropdownRef.current &&
-        !filterDropdownRef.current.contains(target)
-      ) {
-        setFilterOpen(false);
-        setActiveFilterMenu(null);
-      }
     };
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPeriodOpen(false);
-        setFilterOpen(false);
-        setActiveFilterMenu(null);
-      }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPeriodOpen(false);
     };
 
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", closeOnEscape);
 
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [periodOpen, filterOpen]);
+  }, [periodOpen]);
 
   const totalLeads = campaigns.reduce((sum, campaign) => sum + campaign.leads, 0);
   const totalSent = campaigns.reduce((sum, campaign) => sum + campaign.sent, 0);
@@ -2983,359 +2885,205 @@ function CampaignPerformanceTop({
     (sum, campaign) => sum + campaign.interested,
     0,
   );
-  const paymentRange =
-    getCampaignPeriodRange(
-      period,
-    );
 
-  const paymentsInPeriod =
-    payments.filter(
-      (payment) =>
-        payment.paidAtMs >=
-          paymentRange.start &&
-        payment.paidAtMs <
-          paymentRange.end,
-    );
+  const paymentRange = getCampaignPeriodRange(period);
+  const paymentsInPeriod = payments.filter(
+    (payment) =>
+      payment.paidAtMs >= paymentRange.start &&
+      payment.paidAtMs < paymentRange.end,
+  );
 
-  const totalRevenue =
-    paymentsInPeriod.reduce(
-      (
-        total,
-        payment,
-      ) =>
-        total +
-        payment.amount,
-      0,
-    );
-
-  const revenueCurrency =
-    paymentsInPeriod[0]
-      ?.currency ||
-    "USD";
-
+  const totalRevenue = paymentsInPeriod.reduce(
+    (sum, payment) => sum + payment.amount,
+    0,
+  );
+  const revenueCurrency = paymentsInPeriod[0]?.currency || "USD";
   const replyRate = totalSent > 0 ? (totalReplies / totalSent) * 100 : 0;
-  const interestedRate =
-    totalReplies > 0 ? (totalInterested / totalReplies) * 100 : 0;
 
-  const score = Math.round(replyRate);
-  const ringRadius = 36;
-  const circumference = 2 * Math.PI * ringRadius;
-  const progress = Math.max(0, Math.min(score / 100, 1));
-  const dashOffset = circumference * (1 - progress);
+  const revenueByCampaign = new Map<string, number>();
+  paymentsInPeriod.forEach((payment) => {
+    revenueByCampaign.set(
+      payment.campaignId,
+      (revenueByCampaign.get(payment.campaignId) || 0) + payment.amount,
+    );
+  });
+
+  const metrics = [
+    {
+      label: "Leads found",
+      value: String(totalLeads),
+      values: campaigns.map((campaign) => campaign.leads),
+    },
+    {
+      label: "DMs sent",
+      value: String(totalSent),
+      values: campaigns.map((campaign) => campaign.sent),
+    },
+    {
+      label: "Replies",
+      value: String(totalReplies),
+      values: campaigns.map((campaign) => campaign.replies),
+    },
+    {
+      label: "Interested",
+      value: String(totalInterested),
+      values: campaigns.map((campaign) => campaign.interested),
+    },
+    {
+      label: "Revenue",
+      value: formatCampaignRevenue(totalRevenue, revenueCurrency),
+      values: campaigns.map(
+        (campaign) => revenueByCampaign.get(campaign.id) || 0,
+      ),
+    },
+  ];
 
   return (
-    <>
-      <div className="performance-controls-wrap">
-        <div className="performance-controls-row">
+    <section className="sb-campaign-overview">
+      <div className="sb-campaign-page-header">
+        <div>
+          <h1 className="sb-campaign-page-title">Campaigns</h1>
+          <p className="sb-campaign-page-subtitle">
+            Create, manage, and measure your Reddit outreach campaigns.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          className="sb-campaign-create-button"
+          onClick={onStartCampaign}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 14 14"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M7 2.5V11.5M2.5 7H11.5"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
+          Start campaign
+        </button>
+      </div>
+
+      <div className="sb-campaign-summary-row">
+        <div className="sb-campaign-summary-copy">
+          <span>
+            <strong>{campaigns.length}</strong>{" "}
+            {campaigns.length === 1 ? "Total Campaign" : "Total Campaigns"}
+          </span>
+          <span>
+            <strong>{Math.round(replyRate * 10) / 10}%</strong> Reply Rate
+          </span>
+        </div>
+
+        <div
+          className="sb-campaign-period-dropdown"
+          ref={periodDropdownRef}
+        >
           <button
             type="button"
-            className="pill-button"
-            onClick={onStartCampaign}
-            aria-haspopup="dialog"
+            className="sb-campaign-period-button"
+            aria-haspopup="menu"
+            aria-expanded={periodOpen}
+            onClick={() => setPeriodOpen((open) => !open)}
           >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 14 14"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M7 2.5V11.5M2.5 7H11.5"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
-            Start a campaign
+            {period}
+            <Chevron />
           </button>
 
-          <div className="performance-controls-right">
-            <div
-              className="performance-period-dropdown"
-              ref={periodDropdownRef}
-            >
-              <button
-                type="button"
-                className="pill-button"
-                aria-haspopup="menu"
-                aria-expanded={periodOpen}
-                onClick={() => setPeriodOpen((open) => !open)}
-              >
-                {period}
-                <Chevron />
-              </button>
+          {periodOpen ? (
+            <div className="period-menu" role="menu" aria-label="Period">
+              <div className="period-menu-group" role="group">
+                <div className="period-menu-label">Period</div>
 
-              {periodOpen ? (
-                <div
-                  className="period-menu"
-                  role="menu"
-                  aria-label="Period"
-                >
-                  <div className="period-menu-group" role="group">
-                    <div className="period-menu-label">
-                      Period
-                    </div>
-
-                    {CAMPAIGN_PERIODS.map((option) => {
-                      const selected = option === period;
-
-                      return (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          key={option}
-                          className="period-menu-item"
-                          onClick={() => {
-                            setPeriod(option);
-                            setPeriodOpen(false);
-                          }}
-                        >
-                          <span className="period-menu-item-inner">
-                            <span>{option}</span>
-
-                            {selected ? (
-                              <span className="period-selected-dot" />
-                            ) : null}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
+                {CAMPAIGN_PERIODS.map((option) => (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    key={option}
+                    className="period-menu-item"
+                    onClick={() => {
+                      setPeriod(option);
+                      setPeriodOpen(false);
+                    }}
+                  >
+                    <span className="period-menu-item-inner">
+                      <span>{option}</span>
+                      {period === option ? (
+                        <span className="period-selected-dot" />
+                      ) : null}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
-
-            <div
-              className="performance-filter-dropdown"
-              ref={filterDropdownRef}
-            >
-              <button
-                type="button"
-                className="round-button"
-                aria-label="Filter performance"
-                aria-haspopup="menu"
-                aria-expanded={filterOpen}
-                onClick={() => {
-                  setFilterOpen((open) => !open);
-                  setActiveFilterMenu(null);
-                }}
-              >
-                <FilterIcon />
-              </button>
-
-              {filterOpen ? (
-                <div
-                  className="filter-menu"
-                  role="menu"
-                  aria-label="Filter DMs by"
-                >
-                  <div className="filter-menu-group" role="group">
-                    <div className="filter-menu-label">
-                      Filter DMs by
-                    </div>
-
-                    {performanceFilters.map((item) => (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        key={item.key}
-                        className="filter-menu-item"
-                        onMouseEnter={() => setActiveFilterMenu(item.key)}
-                        onClick={() =>
-                          setActiveFilterMenu((current) =>
-                            current === item.key ? null : item.key,
-                          )
-                        }
-                      >
-                        <span className="filter-menu-item-inner">
-                          <span className="filter-menu-item-label">
-                            {getPerformanceFilterIcon(item.key)}
-                            {item.key}
-                          </span>
-
-                          <SmallChevronRight />
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeFilterMenu ? (
-                    <div
-                      className="filter-submenu"
-                      role="menu"
-                      aria-label={activeFilterMenu}
-                    >
-                      <div className="filter-submenu-group">
-                        <div className="filter-submenu-label">
-                          {activeFilterMenu}
-                        </div>
-
-                        {performanceFilters.find(
-                          (item) => item.key === activeFilterMenu,
-                        )?.options.map((option) => {
-                          const selected =
-                            selectedPerformanceFilters[activeFilterMenu] ===
-                            option;
-
-                          return (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              key={option}
-                              className="filter-menu-item"
-                              onClick={() => {
-                                setSelectedPerformanceFilters((current) => ({
-                                  ...current,
-                                  [activeFilterMenu]: option,
-                                }));
-                                setFilterOpen(false);
-                                setActiveFilterMenu(null);
-                              }}
-                            >
-                              <span className="filter-menu-item-inner">
-                                <span>{option}</span>
-
-                                {selected ? (
-                                  <span className="filter-selected-dot" />
-                                ) : null}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
+          ) : null}
         </div>
       </div>
 
-      <div className="performance-summary-wrap">
-        <div className="performance-summary">
-          <div className="performance-summary-left">
-            <div className="performance-score-ring">
-              <svg viewBox="0 0 80 80" aria-hidden="true">
-                <circle
-                  cx="40"
-                  cy="40"
-                  r={ringRadius}
-                  fill="none"
-                  stroke="var(--bg-3)"
-                  strokeWidth="8"
-                />
-                <circle
-                  cx="40"
-                  cy="40"
-                  r={ringRadius}
-                  fill="none"
-                  stroke="var(--green-4)"
-                  strokeWidth="8"
-                  strokeLinecap="round"
-                  strokeDasharray={circumference}
-                  strokeDashoffset={dashOffset}
-                  transform="rotate(-90 40 40)"
-                  style={{ transition: "stroke-dashoffset 300ms ease-out" }}
-                />
-              </svg>
+      <div className="sb-campaign-metrics-scroll">
+        <div className="sb-campaign-metrics-row">
+          {metrics.map((metric) => {
+            const maxValue = Math.max(...metric.values, 0);
+            const hasData = maxValue > 0;
 
-              <div className="performance-score-number">{score}%</div>
-            </div>
+            return (
+              <div className="sb-campaign-metric-card" key={metric.label}>
+                <div className="sb-campaign-metric-label">{metric.label}</div>
+                <div className="sb-campaign-metric-value">{metric.value}</div>
 
-            <div className="performance-copy-group">
-              <h1 className="performance-title">Strong</h1>
-              <p className="performance-copy">
-                {totalReplies} people replied from {totalSent} messages sent.
-                Bantico is turning outreach into real conversations.
-              </p>
-            </div>
+                <div className="sb-campaign-mini-chart">
+                  {hasData ? (
+                    <div className="sb-campaign-mini-bars">
+                      {metric.values.slice(0, 18).map((value, index) => {
+                        const height =
+                          maxValue > 0
+                            ? Math.max(8, Math.round((value / maxValue) * 100))
+                            : 0;
 
-            <div className="performance-legend">
-              <div className="performance-legend-item">
-                <span
-                  className="performance-legend-dot"
-                  style={{ background: "var(--green-4)" }}
-                />
-                Replies
-              </div>
-
-              <div className="performance-legend-item">
-                <span
-                  className="performance-legend-dot"
-                  style={{ background: "var(--purple-4)" }}
-                />
-                Interested
-              </div>
-            </div>
-          </div>
-
-          <div className="performance-summary-right">
-            <p>
-              Campaign performance shows how Bantico moves people from discovery
-              to qualified customer conversations across your active outreach.
-            </p>
-
-            <div className="performance-markers">
-              <div className="performance-marker">
-                <span className="performance-marker-label">Leads found</span>
-                <span className="performance-marker-value">
-                  {totalLeads}
-                  <span className="performance-marker-dot" />
-                </span>
-              </div>
-
-              <div className="performance-marker">
-                <span className="performance-marker-label">DMs sent</span>
-                <span className="performance-marker-value">
-                  {totalSent}
-                  <span className="performance-marker-dot" />
-                </span>
-              </div>
-
-              <div className="performance-marker">
-                <span className="performance-marker-label">Replies</span>
-                <span className="performance-marker-value">
-                  {totalReplies}
-                  <span className="performance-marker-dot" />
-                </span>
-              </div>
-
-              <div className="performance-marker">
-                <span className="performance-marker-label">Interested</span>
-                <span className="performance-marker-value">
-                  {totalInterested}
-                  <span className="performance-marker-dot" />
-                </span>
-              </div>
-
-              <div className="performance-marker">
-                <span className="performance-marker-label">Revenue</span>
-                <span className="performance-marker-value">
-                  {formatCampaignRevenue(
-                    totalRevenue,
-                    revenueCurrency,
+                        return (
+                          <span
+                            key={`${metric.label}-${campaigns[index]?.id ?? index}`}
+                            className="sb-campaign-mini-bar"
+                            style={{ height: `${height}%` }}
+                            title={
+                              campaigns[index]
+                                ? `${campaigns[index].name}: ${value}`
+                                : String(value)
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="sb-campaign-no-data">
+                      No data for selected period
+                    </div>
                   )}
-                  <span className="performance-marker-dot" />
-                </span>
-              </div>
+                </div>
 
-              <div className="performance-marker">
-                <span className="performance-marker-label">Interest rate</span>
-                <span className="performance-marker-value">
-                  {Math.round(interestedRate)}%
-                  <span className="performance-marker-dot" />
-                </span>
+                <div className="sb-campaign-card-axis">
+                  <span>{campaigns[0]?.name || "Campaigns"}</span>
+                  <span>
+                    {campaigns.length > 1
+                      ? campaigns[campaigns.length - 1]?.name
+                      : period}
+                  </span>
+                </div>
               </div>
-            </div>
-          </div>
+            );
+          })}
         </div>
       </div>
-    </>
+    </section>
   );
 }
-
 
 function PauseIcon() {
   return (
@@ -4004,13 +3752,32 @@ function campaignPeriodToTimeline(
 }
 
 export default function CampaignsPage() {
+  const {
+    user: currentUser,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const cleanOrganisationId = cleanWorkspaceId(organisationId);
+    const cleanWorkspaceIdValue = cleanWorkspaceId(workspaceId);
+
+    if (!cleanOrganisationId || !cleanWorkspaceIdValue) {
+      return null;
+    }
+
+    return {
+      organisationId: cleanOrganisationId,
+      workspaceId: cleanWorkspaceIdValue,
+    };
+  }, [organisationId, workspaceId]);
+
+  const currentUserId = currentUser?.uid ?? null;
+
   const [query, setQuery] = useState("");
   const [period, setPeriod] = useState<CampaignPeriod>("24 hours");
   const [filter, setFilter] = useState<"all" | CampaignStatus>("all");
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
@@ -4038,32 +3805,32 @@ export default function CampaignsPage() {
   >({});
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-      setCurrentUserId(user?.uid ?? null);
-      setWorkspaceContext(null);
-      setRedditProfiles([]);
-      setCampaigns([]);
-      setPayments([]);
-      setCampaignLeadProfiles([]);
-      setCampaignLocalLeadsByCampaign({});
-      setCampaignCompletionByCampaign({});
-      setCampaignChatActivity({});
+    /*
+     * WorkspaceContext is the only source of truth for campaign data.
+     * In internal-admin customer mode this is the selected customer base;
+     * the signed-in admin user is only the authenticated operator.
+     */
+    setRedditProfiles([]);
+    setCampaigns([]);
+    setPayments([]);
+    setCampaignLeadProfiles([]);
+    setCampaignLocalLeadsByCampaign({});
+    setCampaignCompletionByCampaign({});
+    setCampaignChatActivity({});
 
-      if (!user) return;
-
-      void resolveWorkspaceContext(user)
-        .then((context) => {
-          setWorkspaceContext(context);
-
-        })
-        .catch((error) => {
-          console.error("Could not resolve Bantico workspace:", error);
-        });
-    });
-
-    return unsubscribe;
-  }, []);
+    if (
+      workspaceLoading ||
+      !currentUser ||
+      !workspaceContext
+    ) {
+      return;
+    }
+  }, [
+    currentUserId,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (
@@ -5016,13 +4783,24 @@ export default function CampaignsPage() {
               onStartCampaign={openCampaignModal}
             />
 
-            <Charts
-              key={period}
-              timeline={campaignPeriodToTimeline(period)}
-              rangeStartMs={campaignChartRange.start}
-              rangeEndMs={campaignChartRange.end}
-              rangeLabel={period}
-            />
+            <section className="sb-campaign-performance-section">
+              <div className="sb-campaign-section-heading">
+                <h2>Performance</h2>
+                <span>{period}</span>
+              </div>
+
+              <div className="sb-campaign-chart-frame">
+                <Charts
+                  key={period}
+                  timeline={campaignPeriodToTimeline(period)}
+                  rangeStartMs={campaignChartRange.start}
+                  rangeEndMs={campaignChartRange.end}
+                  rangeLabel={period}
+                />
+              </div>
+            </section>
+
+            <h2 className="sb-campaign-list-title">Campaigns</h2>
 
             <div className="list-controls-wrap">
               <div className="controls-row">

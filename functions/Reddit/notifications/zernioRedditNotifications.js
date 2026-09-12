@@ -48,6 +48,8 @@ const db = getFirestore();
 const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
 const ZERNIO_WEBHOOK_SECRET = defineSecret("ZERNIO_WEBHOOK_SECRET");
 
+const INTERNAL_ADMIN_EMAIL = "elisabeth97bangoura@gmail.com";
+
 const ZERNIO_API_BASE_URL = "https://zernio.com/api/v1";
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 4;
@@ -112,6 +114,11 @@ function getErrorMessage(error) {
 
 function readString(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function isInternalAdminAuth(authContext) {
+  const email = readString(authContext?.token?.email).toLowerCase();
+  return Boolean(email) && email === INTERNAL_ADMIN_EMAIL.toLowerCase();
 }
 
 function readNumber(value, fallback = 0) {
@@ -1055,6 +1062,7 @@ async function resolveWorkspaceContextForRequest({
   uid,
   organisationId,
   workspaceId,
+  allowInternalAdmin = false,
 }) {
   const cleanUid = readString(uid);
   const cleanOrganisationId = readString(organisationId);
@@ -1122,7 +1130,12 @@ async function resolveWorkspaceContextForRequest({
     );
   const isConnectedUser = connectedByUid === cleanUid;
 
-  if (!isOwner && !isActivePerson && !isConnectedUser) {
+  if (
+    !isOwner &&
+    !isActivePerson &&
+    !isConnectedUser &&
+    !allowInternalAdmin
+  ) {
     throw new HttpsError(
       "permission-denied",
       "You do not have access to this Bantico workspace.",
@@ -4163,6 +4176,10 @@ const refreshMyZernioRedditNotifications = onCall(
       uid,
       organisationId: request.data?.organisationId,
       workspaceId: request.data?.workspaceId,
+      // The signed-in Bantico admin may operate a selected customer workspace,
+      // but the Reddit account is still resolved ONLY from that workspace's
+      // Integrations/reddit document. auth.uid never selects the Reddit account.
+      allowInternalAdmin: isInternalAdminAuth(request.auth),
     });
     const targetUid = requestContext.uid;
     const accountIds = requestContext.accountId
@@ -4170,8 +4187,9 @@ const refreshMyZernioRedditNotifications = onCall(
       : [];
 
     logger.info("Manual Reddit notification refresh started", {
-      uid,
+      authenticatedUid: uid,
       targetUid,
+      internalAdmin: isInternalAdminAuth(request.auth),
       organisationId: requestContext.organisationId,
       workspaceId: requestContext.workspaceId,
       accountIds,

@@ -1,4 +1,4 @@
-// src/app/(platform)/BanticoSidebarShell.tsx
+// src/app/(platform)/MainSidebar.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -36,13 +36,11 @@ import {
   Trash2,
   Store,
 } from "lucide-react";
-import { onAuthStateChanged, signOut, type User } from "firebase/auth";
+import { signOut } from "firebase/auth";
 import {
   addDoc,
   collection,
-  collectionGroup,
   doc,
-  getDocs,
   limit,
   onSnapshot,
   query as firestoreQuery,
@@ -61,13 +59,17 @@ import {
 import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
 import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
+import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
+import { useWorkspace } from "./WorkspaceContext";
 import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
-const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
-const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 
+const INTERNAL_ADMIN_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
 
 type SidebarSubItem = {
   label: string;
@@ -312,263 +314,6 @@ function normalizeStatusKey(value: unknown) {
     .replace(/^_+|_+$/g, "");
 }
 
-
-type BanticoWorkspaceContext = {
-  organisationId: string;
-  workspaceId: string;
-  mode?: "normal" | "admin_customer";
-};
-
-const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
-const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
-const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
-
-const ADMIN_MODE_KEY = "bantico:adminMode";
-const ADMIN_ORGANISATION_ID_KEY = "bantico:adminOrganisationId";
-const ADMIN_WORKSPACE_ID_KEY = "bantico:adminWorkspaceId";
-const ADMIN_WORKSPACE_CHANGE_EVENT = "bantico:workspace-context-changed";
-
-function readWorkspaceContextFromBrowser(): BanticoWorkspaceContext {
-  if (typeof window === "undefined") {
-    return {
-      organisationId: "",
-      workspaceId: "",
-      mode: "normal",
-    };
-  }
-
-  try {
-    /*
-     * Internal admin customer mode always wins while it is active.
-     *
-     * These IDs live in separate sessionStorage keys so opening a customer
-     * workspace never overwrites the admin's own Bantico workspace.
-     */
-    const adminMode =
-      window.sessionStorage.getItem(ADMIN_MODE_KEY) === "true";
-
-    const adminOrganisationId = cleanId(
-      window.sessionStorage.getItem(ADMIN_ORGANISATION_ID_KEY),
-    );
-
-    const adminWorkspaceId = cleanId(
-      window.sessionStorage.getItem(ADMIN_WORKSPACE_ID_KEY),
-    );
-
-    if (adminMode && adminOrganisationId && adminWorkspaceId) {
-      return {
-        organisationId: adminOrganisationId,
-        workspaceId: adminWorkspaceId,
-        mode: "admin_customer",
-      };
-    }
-
-    const params = new URLSearchParams(window.location.search);
-
-    let organisationId =
-      cleanId(params.get("organisationId")) ||
-      cleanId(params.get("organizationId")) ||
-      cleanId(window.sessionStorage.getItem(ORGANISATION_ID_KEY)) ||
-      cleanId(window.localStorage.getItem("banticoOrganisationId")) ||
-      cleanId(window.localStorage.getItem("organisationId"));
-
-    let workspaceId =
-      cleanId(params.get("workspaceId")) ||
-      cleanId(params.get("workSpaceId")) ||
-      cleanId(window.sessionStorage.getItem(WORKSPACE_ID_KEY)) ||
-      cleanId(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
-      cleanId(window.localStorage.getItem("workspaceId"));
-
-    if (!organisationId || !workspaceId) {
-      const rawDraft = window.sessionStorage.getItem(SIGNUP_STORAGE_KEY);
-
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft) as {
-          organisationId?: unknown;
-          organizationId?: unknown;
-          workspaceId?: unknown;
-          workSpaceId?: unknown;
-        };
-
-        organisationId =
-          organisationId ||
-          cleanId(draft.organisationId) ||
-          cleanId(draft.organizationId);
-
-        workspaceId =
-          workspaceId ||
-          cleanId(draft.workspaceId) ||
-          cleanId(draft.workSpaceId);
-      }
-    }
-
-    return {
-      organisationId,
-      workspaceId,
-      mode: "normal",
-    };
-  } catch {
-    // Browser storage should never prevent the sidebar from loading.
-    return {
-      organisationId: "",
-      workspaceId: "",
-      mode: "normal",
-    };
-  }
-}
-
-function persistWorkspaceContext(context: BanticoWorkspaceContext) {
-  if (typeof window === "undefined") return;
-
-  /*
-   * Never write an admin customer override into the normal Bantico workspace
-   * keys. Those normal keys are what let us return to the admin's own base.
-   */
-  if (context.mode === "admin_customer") return;
-
-  try {
-    window.sessionStorage.setItem(
-      ORGANISATION_ID_KEY,
-      context.organisationId,
-    );
-    window.sessionStorage.setItem(
-      WORKSPACE_ID_KEY,
-      context.workspaceId,
-    );
-
-    window.localStorage.setItem(
-      "banticoOrganisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "organisationId",
-      context.organisationId,
-    );
-    window.localStorage.setItem(
-      "bantico:selectedWorkspaceId",
-      context.workspaceId,
-    );
-    window.localStorage.setItem(
-      "workspaceId",
-      context.workspaceId,
-    );
-  } catch {
-    // Browser storage should never prevent the sidebar from loading.
-  }
-}
-
-async function resolveBanticoWorkspaceContext(
-  currentUser: User,
-): Promise<BanticoWorkspaceContext> {
-  const stored = readWorkspaceContextFromBrowser();
-
-  // Prefer the workspace selected by the app/router when both IDs are known.
-  if (stored.organisationId && stored.workspaceId) {
-    if (stored.mode !== "admin_customer") {
-      persistWorkspaceContext(stored);
-    }
-
-    return stored;
-  }
-
-  // Team/member resolution stays entirely inside the canonical Organisation tree:
-  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/People/{personId}
-  try {
-    const peopleSnapshot = await getDocs(
-      firestoreQuery(
-        collectionGroup(db, "People"),
-        where("uid", "==", currentUser.uid),
-        limit(20),
-      ),
-    );
-
-    for (const personDocument of peopleSnapshot.docs) {
-      const person = personDocument.data() as Record<string, unknown>;
-      const status = normalizeStatusKey(person.status);
-
-      if (
-        person.active === false ||
-        status === "disabled" ||
-        status === "inactive" ||
-        status === "deleted"
-      ) {
-        continue;
-      }
-
-      const workspaceDocument = personDocument.ref.parent.parent;
-      const organisationDocument = workspaceDocument?.parent.parent;
-
-      if (
-        workspaceDocument &&
-        organisationDocument &&
-        workspaceDocument.parent.id === "WorkSpace" &&
-        organisationDocument.parent.id === "Organisation"
-      ) {
-        const context: BanticoWorkspaceContext = {
-          organisationId: organisationDocument.id,
-          workspaceId: workspaceDocument.id,
-          mode: "normal",
-        };
-
-        persistWorkspaceContext(context);
-        return context;
-      }
-    }
-  } catch (error) {
-    console.warn(
-      "Could not resolve workspace membership from Organisation/WorkSpace/People:",
-      error,
-    );
-  }
-
-  // Owner fallback also stays inside Organisation.
-  const organisationsSnapshot = await getDocs(
-    firestoreQuery(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", currentUser.uid),
-      limit(10),
-    ),
-  );
-
-  for (const organisationDocument of organisationsSnapshot.docs) {
-    const workspacesSnapshot = await getDocs(
-      firestoreQuery(
-        collection(
-          db,
-          "Organisation",
-          organisationDocument.id,
-          "WorkSpace",
-        ),
-        limit(20),
-      ),
-    );
-
-    if (workspacesSnapshot.empty) continue;
-
-    const preferredWorkspace = stored.workspaceId
-      ? workspacesSnapshot.docs.find(
-          (workspaceDocument) =>
-            workspaceDocument.id === stored.workspaceId,
-        )
-      : null;
-
-    const workspaceDocument =
-      preferredWorkspace || workspacesSnapshot.docs[0];
-
-    const context: BanticoWorkspaceContext = {
-      organisationId: organisationDocument.id,
-      workspaceId: workspaceDocument.id,
-      mode: "normal",
-    };
-
-    persistWorkspaceContext(context);
-    return context;
-  }
-
-  throw new Error(
-    "Your Bantico Organisation or WorkSpace could not be found.",
-  );
-}
 
 function normalizeDomain(domain: string) {
   return domain
@@ -1232,6 +977,16 @@ function DesktopSidebar() {
     cleanId(searchParams.get("pipelineId"));
   const shellTopPx = useShellTopPx();
 
+  const {
+    user: currentUser,
+    organisationId: activeOrganisationId,
+    workspaceId: activeWorkspaceId,
+    workspaceName: adminWorkspaceName,
+    isInternalAdmin,
+    isAdminCustomerMode,
+    exitCustomerBase,
+  } = useWorkspace();
+
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -1262,10 +1017,8 @@ function DesktopSidebar() {
       return new Set();
     }
   });
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [currentMemberProfile, setCurrentMemberProfile] =
     useState<DocumentData | null>(null);
-  const [hasInternalAdminAccess, setHasInternalAdminAccess] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1316,13 +1069,8 @@ function DesktopSidebar() {
   const [renameDiscoverValue, setRenameDiscoverValue] = useState("");
   const [renameDiscoverError, setRenameDiscoverError] = useState<string | null>(null);
 
-  const [workspaceContext, setWorkspaceContext] =
-    useState<BanticoWorkspaceContext | null>(null);
-
-  const organisationId = cleanId(workspaceContext?.organisationId);
-  const workspaceId = cleanId(workspaceContext?.workspaceId);
-  const isAdminCustomerMode =
-    workspaceContext?.mode === "admin_customer";
+  const organisationId = cleanId(activeOrganisationId);
+  const workspaceId = cleanId(activeWorkspaceId);
   const effectiveProjectId = cleanId(selectedProjectId);
   const effectiveWorkspaceId = workspaceId;
 
@@ -1337,19 +1085,6 @@ function DesktopSidebar() {
       workspaceId,
     );
   }, [organisationId, workspaceId]);
-
-  const isInternalBanticoWorkspace =
-    organisationId ===
-      INTERNAL_ADMIN_ORGANISATION_ID &&
-    workspaceId ===
-      INTERNAL_ADMIN_WORKSPACE_ID;
-
-  const showInternalAdminNavigation =
-    hasInternalAdminAccess &&
-    isInternalBanticoWorkspace;
-
-  const canAccessCustomerHealthAdmin =
-    showInternalAdminNavigation;
 
   function trackSidebarEvent(
     eventName: string,
@@ -1418,6 +1153,13 @@ function DesktopSidebar() {
       },
     ];
 
+    const showInternalAdminNavigation =
+      isInternalAdmin &&
+      activeOrganisationId ===
+        INTERNAL_ADMIN_ORGANISATION_ID &&
+      activeWorkspaceId ===
+        INTERNAL_ADMIN_WORKSPACE_ID;
+
     if (showInternalAdminNavigation) {
       baseItems.push({
         label: "Customer Bases",
@@ -1432,152 +1174,25 @@ function DesktopSidebar() {
         items: baseItems,
       },
     ];
-  }, [showInternalAdminNavigation]);
+  }, [
+    isInternalAdmin,
+    activeOrganisationId,
+    activeWorkspaceId,
+  ]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-
-      if (!user || typeof window === "undefined") {
-        setSelectedProjectId("");
-        return;
-      }
-
-      const storedProjectId =
-        window.localStorage.getItem(
-          "bantico:selectedProjectId",
-        ) ||
-        window.localStorage.getItem(
-          "selectedProjectId",
-        ) ||
-        "";
-
-      setSelectedProjectId(cleanId(storedProjectId));
-    });
-
-    return () => unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    if (!currentUser?.uid) {
-      setHasInternalAdminAccess(false);
-      return;
-    }
-
-    const internalTeamMemberRef = doc(
-      db,
-      "Organisation",
-      INTERNAL_ADMIN_ORGANISATION_ID,
-      "WorkSpace",
-      INTERNAL_ADMIN_WORKSPACE_ID,
-      "People",
-      currentUser.uid,
-    );
-
-    const unsubscribe = onSnapshot(
-      internalTeamMemberRef,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          setHasInternalAdminAccess(false);
-          return;
-        }
-
-        const member = snapshot.data() as DocumentData;
-        const status = normalizeStatusKey(member.status);
-
-        setHasInternalAdminAccess(
-          member.active !== false &&
-            status !== "disabled" &&
-            status !== "inactive" &&
-            status !== "deleted",
-        );
-      },
-      (error) => {
-        console.error("Failed to verify internal admin access:", error);
-        setHasInternalAdminAccess(false);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [currentUser?.uid]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!currentUser) {
-      setWorkspaceContext(null);
-      return;
-    }
-
-    const clearWorkspaceScopedState = () => {
-      setWorkspaceContext(null);
-      setBusiness(null);
-      setProjects([]);
-      setLists([]);
-      setWorkspacePipelines([]);
-      setTrackedSearches([]);
-      setPipelinePostings([]);
-      setHiddenTrackedPipelineIds(new Set());
-      setDiscoverHistory([]);
-      setOpenTaskCount(0);
-      setCurrentMemberProfile(null);
-    };
-
-    const resolveWorkspace = async () => {
-      try {
-        const context = await resolveBanticoWorkspaceContext(currentUser);
-
-        if (!cancelled) {
-          setWorkspaceContext(context);
-        }
-      } catch (error) {
-        console.error(
-          "Failed to resolve Organisation WorkSpace for sidebar:",
-          error,
-        );
-
-        if (!cancelled) {
-          clearWorkspaceScopedState();
-        }
-      }
-    };
-
-    clearWorkspaceScopedState();
-    void resolveWorkspace();
-
-    const handleWorkspaceContextChanged = () => {
-      if (cancelled) return;
-
-      /*
-       * Project IDs belong to one workspace. Never carry a project selected in
-       * Bantico into OddsRabbit or another customer workspace.
-       */
+    if (!currentUser || typeof window === "undefined") {
       setSelectedProjectId("");
+      return;
+    }
 
-      try {
-        window.localStorage.removeItem("bantico:selectedProjectId");
-        window.localStorage.removeItem("selectedProjectId");
-      } catch {
-        // Storage cleanup should never prevent a workspace switch.
-      }
+    const storedProjectId =
+      window.localStorage.getItem("bantico:selectedProjectId") ||
+      window.localStorage.getItem("selectedProjectId") ||
+      "";
 
-      clearWorkspaceScopedState();
-      void resolveWorkspace();
-    };
-
-    window.addEventListener(
-      ADMIN_WORKSPACE_CHANGE_EVENT,
-      handleWorkspaceContextChanged,
-    );
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener(
-        ADMIN_WORKSPACE_CHANGE_EVENT,
-        handleWorkspaceContextChanged,
-      );
-    };
-  }, [currentUser?.uid, pathname]);
+    setSelectedProjectId(cleanId(storedProjectId));
+  }, [currentUser?.uid, organisationId, workspaceId]);
 
   useEffect(() => {
     if (!workspaceRef || !currentUser?.uid) {
@@ -2344,6 +1959,7 @@ function DesktopSidebar() {
     business?.name ||
     business?.businessName ||
     business?.companyName ||
+    adminWorkspaceName ||
     "Workspace";
 
   const selectedProjectName = selectedProject
@@ -2393,42 +2009,14 @@ function DesktopSidebar() {
         .filter(Boolean)
     : [];
 
-  const workspaceLogo =
-    business?.logo?.url ||
-    business?.logoUrl ||
-    null;
-
   const selectedProjectLogo =
     selectedProject?.logo?.url ||
     selectedProject?.logoUrl ||
     selectedProject?.profileImageUrl ||
     selectedProject?.imageUrl ||
-    workspaceLogo ||
+    business?.logo?.url ||
+    business?.logoUrl ||
     null;
-
-  function exitAdminCustomerBase() {
-    if (typeof window === "undefined") return;
-
-    try {
-      window.sessionStorage.removeItem(ADMIN_MODE_KEY);
-      window.sessionStorage.removeItem(ADMIN_ORGANISATION_ID_KEY);
-      window.sessionStorage.removeItem(ADMIN_WORKSPACE_ID_KEY);
-
-      window.localStorage.removeItem("bantico:selectedProjectId");
-      window.localStorage.removeItem("selectedProjectId");
-    } catch {
-      // Storage cleanup should never prevent leaving a customer base.
-    }
-
-    setSelectedProjectId("");
-    setAccountMenuOpen(false);
-
-    window.dispatchEvent(
-      new CustomEvent(ADMIN_WORKSPACE_CHANGE_EVENT),
-    );
-
-    router.push("/admin/customer-bases");
-  }
 
   function renderAvatar(sizeClass = "h-[20px] w-[20px]") {
     const avatarSize = sizeClass.includes("30px") ? 30 : 20;
@@ -3197,35 +2785,19 @@ function DesktopSidebar() {
       />
 
       {isAdminCustomerMode ? (
-        <div className="mx-[8px] mb-[8px] mt-[4px] rounded-[8px] bg-[#f7f7f7] px-[9px] py-[8px]">
+        <div className="mx-[8px] mb-[4px] mt-[5px] rounded-[8px] bg-[#f6f6f6] p-[7px]">
           <div className="flex items-center gap-[7px]">
-            {workspaceLogo ? (
+            {business?.logo?.url || business?.logoUrl ? (
               <img
-                src={workspaceLogo}
-                alt={workspaceName}
+                src={business?.logo?.url || business?.logoUrl}
+                alt=""
                 width={22}
                 height={22}
-                draggable={false}
                 className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover"
-                style={{
-                  display: "block",
-                  width: "22px",
-                  height: "22px",
-                  minWidth: "22px",
-                  minHeight: "22px",
-                  maxWidth: "22px",
-                  maxHeight: "22px",
-                  objectFit: "cover",
-                  borderRadius: "5px",
-                  flex: "0 0 auto",
-                }}
               />
             ) : (
-              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
-                <Building
-                  className="h-[13px] w-[13px]"
-                  strokeWidth={1.7}
-                />
+              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
+                <Building className="h-[13px] w-[13px]" strokeWidth={1.7} />
               </span>
             )}
 
@@ -3233,7 +2805,6 @@ function DesktopSidebar() {
               <div className="truncate text-[12px] font-[550] leading-[16px] text-[#303236]">
                 {workspaceName}
               </div>
-
               <div className="text-[10.5px] leading-[14px] text-[#8a8a8a]">
                 Admin mode
               </div>
@@ -3241,15 +2812,15 @@ function DesktopSidebar() {
 
             <button
               type="button"
-              onClick={exitAdminCustomerBase}
-              aria-label={`Exit ${workspaceName} customer base`}
+              aria-label="Exit customer base"
               title="Exit customer base"
-              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777777] transition-colors hover:bg-black/[0.055] hover:text-[#333333]"
+              onClick={() => {
+                exitCustomerBase();
+                router.push("/admin/customer-bases");
+              }}
+              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777] transition-colors hover:bg-black/[0.055] hover:text-[#333]"
             >
-              <X
-                className="h-[13px] w-[13px]"
-                strokeWidth={1.8}
-              />
+              <X className="h-[13px] w-[13px]" strokeWidth={1.8} />
             </button>
           </div>
         </div>
@@ -3840,6 +3411,322 @@ function DesktopSidebar() {
   );
 }
 
+function getPlatformHeaderSection(
+  pathname: string | null,
+) {
+  if (!pathname) return "Dashboard";
+
+  const routes: Array<
+    [string, string]
+  > = [
+    ["/dashboard", "Dashboard"],
+    ["/discover", "Discover"],
+    ["/campaigns", "Campaigns"],
+    ["/post-outreach", "Post outreach"],
+    ["/view-leads", "Prospects"],
+    ["/inbox", "Inbox"],
+    ["/communities", "Communities"],
+    ["/automation", "Automation"],
+    ["/people", "People"],
+    ["/relationships", "Relationships"],
+    ["/tasks", "Tasks"],
+    ["/admin/customer-bases", "Customer bases"],
+    ["/settings", "Settings"],
+  ];
+
+  const match =
+    routes.find(
+      ([route]) =>
+        pathname === route ||
+        pathname.startsWith(
+          `${route}/`,
+        ),
+    );
+
+  if (match) {
+    return match[1];
+  }
+
+  const segment =
+    pathname
+      .split("/")
+      .filter(Boolean)[0] ||
+    "Dashboard";
+
+  return segment
+    .replace(/-/g, " ")
+    .replace(
+      /\b\w/g,
+      (letter) =>
+        letter.toUpperCase(),
+    );
+}
+
+function HeaderSlash() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      stroke="currentColor"
+      strokeWidth="1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0 text-[#d4d4d4]"
+    >
+      <path d="M16 3.55 7.12 20.6" />
+    </svg>
+  );
+}
+
+function HeaderWorkspaceIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="14"
+      height="14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0 text-[#8b8b8b]"
+    >
+      <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.73Z" />
+      <path d="m3.3 7 8.7 5 8.7-5" />
+      <path d="M12 22V12" />
+    </svg>
+  );
+}
+
+function DesktopTopHeader() {
+  const pathname =
+    usePathname();
+
+  const {
+    user: currentUser,
+    workspaceName,
+  } = useWorkspace();
+
+  const section =
+    getPlatformHeaderSection(
+      pathname,
+    );
+
+  const accountEmail =
+    currentUser?.email ||
+    "Bantico account";
+
+  const avatarSeed =
+    currentUser?.uid ||
+    accountEmail;
+
+  const [
+    roadmapOpen,
+    setRoadmapOpen,
+  ] = useState(false);
+
+  const [
+    supportOpen,
+    setSupportOpen,
+  ] = useState(false);
+
+  return (
+    <>
+      <header
+      className="top-level-banners bantico-global-desktop-header"
+      data-bantico-platform-header="true"
+    >
+      <div className="bantico-global-header-inner">
+        <div className="bantico-global-header-left">
+          <div className="bantico-global-header-segment">
+            <BanticoLogoMark
+              size={20}
+            />
+
+            <span className="bantico-global-header-brand">
+              Bantico
+            </span>
+          </div>
+
+          <HeaderSlash />
+
+          <div className="bantico-global-header-segment bantico-global-header-account">
+            <span
+              className="bantico-global-header-account-email"
+              title={accountEmail}
+            >
+              {accountEmail}
+            </span>
+          </div>
+
+          <HeaderSlash />
+
+          <div className="bantico-global-header-segment bantico-global-header-workspace">
+            <HeaderWorkspaceIcon />
+
+            <span
+              className="bantico-global-header-workspace-name"
+              title={
+                workspaceName ||
+                "Workspace"
+              }
+            >
+              {workspaceName ||
+                "Workspace"}
+            </span>
+          </div>
+
+          <HeaderSlash />
+
+          <div className="bantico-global-header-segment">
+            <span className="bantico-global-header-section">
+              {section}
+            </span>
+
+            <span className="bantico-global-header-environment">
+              Production
+            </span>
+          </div>
+
+          <Link
+            href="/automation"
+            className="bantico-global-header-connect"
+            title="Connect integrations"
+          >
+            <Plug
+              size={13}
+              strokeWidth={1.8}
+            />
+            <span>Connect</span>
+          </Link>
+        </div>
+
+        <div className="bantico-global-header-right">
+          <a
+            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
+            className="bantico-global-header-feedback"
+          >
+            Feedback
+          </a>
+
+          <Link
+            href="/discover"
+            className="bantico-global-header-search"
+            title="Search"
+          >
+            <Search
+              size={14}
+              strokeWidth={1.7}
+            />
+            <span>Search...</span>
+            <span className="bantico-global-header-shortcut">
+              ⌘K
+            </span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() =>
+              setSupportOpen(
+                (current) =>
+                  !current,
+              )
+            }
+            className="bantico-global-header-icon-button"
+            title="Help"
+            aria-label="Help"
+            aria-expanded={supportOpen}
+          >
+            <CircleHelp
+              size={15}
+              strokeWidth={1.7}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setRoadmapOpen(true)
+            }
+            className="bantico-global-header-icon-button"
+            title="Roadmap & ideas"
+            aria-label="Roadmap & ideas"
+            aria-expanded={roadmapOpen}
+          >
+            <Lightbulb
+              size={15}
+              strokeWidth={1.7}
+            />
+          </button>
+
+          <Link
+            href="/settings/account"
+            className="bantico-global-header-icon-button"
+            title="Settings"
+            aria-label="Settings"
+          >
+            <Settings
+              size={15}
+              strokeWidth={1.7}
+            />
+          </Link>
+
+          <Link
+            href="/settings"
+            className="bantico-global-header-profile"
+            title={accountEmail}
+            aria-label={`Account: ${accountEmail}`}
+          >
+            <span className="bantico-global-header-avatar">
+              {currentUser?.photoURL ? (
+                <img
+                  src={
+                    currentUser.photoURL
+                  }
+                  alt=""
+                />
+              ) : (
+                <Avatar
+                  size={26}
+                  name={avatarSeed}
+                  variant="marble"
+                  colors={[
+                    "#4966CE",
+                    "#7C8FE6",
+                    "#B8C3F4",
+                    "#E8ECFF",
+                    "#252525",
+                  ]}
+                />
+              )}
+            </span>
+          </Link>
+        </div>
+      </div>
+      </header>
+
+      <RoadmapPanel
+        open={roadmapOpen}
+        onClose={() =>
+          setRoadmapOpen(false)
+        }
+      />
+
+      <CustomerSupportWidget
+        open={supportOpen}
+        onOpenChange={
+          setSupportOpen
+        }
+        hideLauncher
+      />
+    </>
+  );
+}
+
 function MobileTopShell() {
   return (
     <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-white px-3 md:hidden">
@@ -3862,15 +3749,267 @@ function MobileTopShell() {
   );
 }
 
-export default function BanticoSidebarShell() {
+export default function MainSidebar() {
   return (
     <>
       <style>{`
         .bantico-sidebar-shell-safe img {
           max-width: 100%;
         }
+
+        .bantico-global-desktop-header {
+          position: fixed;
+          inset: 0 0 auto 0;
+          z-index: 100;
+          display: none;
+          height: 48px;
+          align-items: center;
+          border-bottom: 1px solid #e7e7e7;
+          background: #ffffff;
+          color: #252525;
+        }
+
+        .bantico-global-header-inner {
+          display: flex;
+          width: 100%;
+          min-width: 0;
+          height: 100%;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 0 12px 0 16px;
+        }
+
+        .bantico-global-header-left,
+        .bantico-global-header-right {
+          display: flex;
+          min-width: 0;
+          align-items: center;
+        }
+
+        .bantico-global-header-left {
+          flex: 1 1 auto;
+          gap: 8px;
+          overflow: hidden;
+          white-space: nowrap;
+        }
+
+        .bantico-global-header-right {
+          flex: 0 0 auto;
+          gap: 7px;
+        }
+
+        .bantico-global-header-segment {
+          display: flex;
+          min-width: 0;
+          flex: 0 0 auto;
+          align-items: center;
+          gap: 8px;
+        }
+
+        .bantico-global-header-account {
+          max-width: 230px;
+        }
+
+        .bantico-global-header-workspace {
+          max-width: min(25vw, 300px);
+        }
+
+        .bantico-global-header-brand,
+        .bantico-global-header-account-email,
+        .bantico-global-header-workspace-name,
+        .bantico-global-header-section {
+          font-size: 13px;
+          line-height: 18px;
+          font-weight: 500;
+          color: #303030;
+        }
+
+        .bantico-global-header-account-email,
+        .bantico-global-header-workspace-name {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        .bantico-global-header-account-email {
+          color: #5f5f5f;
+        }
+
+        .bantico-global-header-environment {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          border: 0;
+          border-radius: 999px;
+          background: #FFF3D6;
+          padding: 3px 7px;
+          color: #9A6700;
+          font-size: 9px;
+          line-height: 1;
+          font-weight: 600;
+          letter-spacing: .07em;
+          text-transform: uppercase;
+        }
+
+        .bantico-global-header-connect {
+          display: inline-flex;
+          height: 27px;
+          flex: 0 0 auto;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          margin-left: 4px;
+          border: 0;
+          border-radius: 999px;
+          background: #DDF7E3;
+          padding: 0 11px;
+          color: #177A3C;
+          font-size: 12px;
+          line-height: 1;
+          font-weight: 600;
+          text-decoration: none;
+          transition: background-color .15s ease, border-color .15s ease;
+        }
+
+        .bantico-global-header-connect:hover {
+          background: #D2F1DA;
+        }
+
+        .bantico-global-header-feedback {
+          display: inline-flex;
+          height: 30px;
+          align-items: center;
+          justify-content: center;
+          border-radius: 999px;
+          padding: 0 9px;
+          color: #666666;
+          font-size: 12px;
+          font-weight: 500;
+          text-decoration: none;
+          transition: background-color .15s ease, color .15s ease;
+        }
+
+        .bantico-global-header-feedback:hover {
+          background: #f5f5f5;
+          color: #303030;
+        }
+
+        .bantico-global-header-search {
+          display: inline-flex;
+          height: 30px;
+          min-width: 164px;
+          align-items: center;
+          gap: 6px;
+          border: 1px solid #dedede;
+          border-radius: 999px;
+          background: #ffffff;
+          padding: 0 8px 0 10px;
+          color: #777777;
+          font-size: 12px;
+          text-decoration: none;
+          transition: border-color .15s ease, background-color .15s ease;
+        }
+
+        .bantico-global-header-search:hover {
+          border-color: #cfcfcf;
+          background: #fafafa;
+        }
+
+        .bantico-global-header-shortcut {
+          margin-left: auto;
+          color: #a0a0a0;
+          font-size: 10px;
+        }
+
+        .bantico-global-header-icon-button {
+          display: inline-flex;
+          width: 30px;
+          height: 30px;
+          padding: 0;
+          font: inherit;
+          cursor: pointer;
+          flex: 0 0 auto;
+          align-items: center;
+          justify-content: center;
+          border: 1px solid #dedede;
+          border-radius: 999px;
+          background: #ffffff;
+          color: #626262;
+          text-decoration: none;
+          transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+        }
+
+        .bantico-global-header-icon-button:hover {
+          border-color: #cecece;
+          background: #f7f7f7;
+          color: #303030;
+        }
+
+        .bantico-global-header-profile {
+          display: inline-flex;
+          min-width: 0;
+          height: 32px;
+          align-items: center;
+          gap: 7px;
+          margin-left: 1px;
+          border-radius: 999px;
+          padding-left: 7px;
+          color: #555555;
+          text-decoration: none;
+        }
+
+        .bantico-global-header-profile:hover {
+          background: #f6f6f6;
+        }
+
+        .bantico-global-header-avatar {
+          display: inline-flex;
+          width: 28px;
+          height: 28px;
+          flex: 0 0 auto;
+          align-items: center;
+          justify-content: center;
+          overflow: hidden;
+          border: 1px solid rgba(37, 37, 37, .10);
+          border-radius: 999px;
+          background: #ffffff;
+        }
+
+        .bantico-global-header-avatar img {
+          display: block;
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+        }
+
+        @media (max-width: 1180px) {
+          .bantico-global-header-feedback {
+            display: none;
+          }
+
+          .bantico-global-header-search {
+            min-width: 132px;
+          }
+
+          .bantico-global-header-account {
+            max-width: 180px;
+          }
+
+          .bantico-global-header-workspace {
+            max-width: 200px;
+          }
+        }
+
+        @media (min-width: 768px) {
+          .bantico-global-desktop-header {
+            display: flex !important;
+          }
+        }
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">
+        <DesktopTopHeader />
         <DesktopSidebar />
         <MobileTopShell />
       </div>

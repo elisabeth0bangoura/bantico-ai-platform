@@ -287,11 +287,34 @@ function MessageAttachments({ attachments, isUserMessage }: { attachments: Suppo
   );
 }
 
-export default function CustomerSupportWidget() {
+type CustomerSupportWidgetProps = {
+  open?: boolean;
+  onOpenChange?: (
+    open: boolean,
+  ) => void;
+  hideLauncher?: boolean;
+};
+
+export default function CustomerSupportWidget({
+  open,
+  onOpenChange,
+  hideLauncher = false,
+}: CustomerSupportWidgetProps = {}) {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
-  const [isOpen, setIsOpen] = useState(false);
+  const [
+    internalOpen,
+    setInternalOpen,
+  ] = useState(false);
   const [isWidgetMounted, setIsWidgetMounted] = useState(false);
+
+  const isControlled =
+    typeof open === "boolean";
+
+  const isOpen =
+    isControlled
+      ? Boolean(open)
+      : internalOpen;
   const [conversation, setConversation] = useState<SupportConversation | null>(null);
   const [messages, setMessages] = useState<SupportMessage[]>([]);
   const [message, setMessage] = useState("");
@@ -305,6 +328,12 @@ export default function CustomerSupportWidget() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsWidgetMounted(true);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     const updateSupportAvailability = () => setSupportAvailability(getCustomerSupportAvailability());
@@ -393,10 +422,31 @@ export default function CustomerSupportWidget() {
 
   useEffect(() => {
     if (!isOpen) return;
+
+    const handleEscape = (
+      event: KeyboardEvent,
+    ) => {
+      if (event.key === "Escape") {
+        setWidgetOpen(false);
+      }
+    };
+
+    window.addEventListener(
+      "keydown",
+      handleEscape,
+    );
+
     const frame = window.requestAnimationFrame(() => {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     });
-    return () => window.cancelAnimationFrame(frame);
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener(
+        "keydown",
+        handleEscape,
+      );
+    };
   }, [isOpen, messages, pendingAttachments]);
 
   function handleFileSelection(event: ChangeEvent<HTMLInputElement>) {
@@ -607,15 +657,27 @@ export default function CustomerSupportWidget() {
     }
   }
 
+  function setWidgetOpen(
+    nextOpen: boolean,
+  ) {
+    if (!isControlled) {
+      setInternalOpen(nextOpen);
+    }
+
+    onOpenChange?.(nextOpen);
+  }
+
   function toggleWidget() {
     if (isOpen) {
-      setIsOpen(false);
+      setWidgetOpen(false);
       return;
     }
 
     setIsWidgetMounted(true);
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => setIsOpen(true));
+      window.requestAnimationFrame(() =>
+        setWidgetOpen(true),
+      );
     });
   }
 
@@ -625,15 +687,17 @@ export default function CustomerSupportWidget() {
 
   return (
     <>
-      <button
-        type="button"
-        onClick={toggleWidget}
-        aria-label={isOpen ? "Close Bantico support" : "Open Bantico support"}
-        className="fixed bottom-5 right-5 z-[100] grid h-[52px] w-[52px] place-items-center rounded-full bg-[#111111] text-white transition hover:scale-[1.03] active:scale-[0.97]"
-      >
-        {isOpen ? <CloseIcon /> : <LauncherIcon />}
-        {!isOpen && conversation?.unreadByUser ? <span className="absolute right-0 top-0 h-3.5 w-3.5 rounded-full border-[3px] border-white bg-[#7A74FF]" /> : null}
-      </button>
+      {!hideLauncher ? (
+        <button
+          type="button"
+          onClick={toggleWidget}
+          aria-label={isOpen ? "Close Bantico support" : "Open Bantico support"}
+          className="fixed bottom-5 right-5 z-[100] grid h-[52px] w-[52px] place-items-center rounded-full bg-[#111111] text-white transition hover:scale-[1.03] active:scale-[0.97]"
+        >
+          {isOpen ? <CloseIcon /> : <LauncherIcon />}
+          {!isOpen && conversation?.unreadByUser ? <span className="absolute right-0 top-0 h-3.5 w-3.5 rounded-full border-[3px] border-white bg-[#7A74FF]" /> : null}
+        </button>
+      ) : null}
 
       {isWidgetMounted ? (
         <section
@@ -642,7 +706,7 @@ export default function CustomerSupportWidget() {
             if (event.target === event.currentTarget && !isOpen) setIsWidgetMounted(false);
           }}
           className={[
-            "fixed bottom-[84px] right-5 z-[99] flex h-[min(650px,calc(100vh-110px))] w-[min(390px,calc(100vw-24px))] origin-bottom-right flex-col overflow-hidden rounded-[20px] border border-black/[0.08] bg-white shadow-[0_26px_80px_rgba(0,0,0,0.21)] will-change-transform transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+            "fixed bottom-[15px] right-5 z-[99] flex h-[min(650px,calc(100vh-110px))] w-[min(390px,calc(100vw-24px))] origin-bottom-right flex-col overflow-hidden rounded-[20px] border border-black/[0.08] bg-white shadow-[0_26px_80px_rgba(0,0,0,0.21)] will-change-transform transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
             isOpen ? "translate-y-0 scale-100 opacity-100" : "pointer-events-none translate-y-4 scale-[0.96] opacity-0",
           ].join(" ")}
         >
@@ -656,6 +720,29 @@ export default function CustomerSupportWidget() {
                   <span>{supportAvailability.label}</span>
                 </div>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setWidgetOpen(false)}
+                aria-label="Close support"
+                title="Close support"
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-black/45 transition hover:bg-black/[0.045] hover:text-black/70"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                  className="h-[17px] w-[17px]"
+                >
+                  <path
+                    d="m7 9.5 5 5 5-5"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
             </header>
 
             <div className="min-h-0 flex-1 overflow-y-auto bg-[#FCFCFC] px-5 py-5">

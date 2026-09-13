@@ -397,33 +397,33 @@ function buildInviteEmailHtml({
 
   const greeting =
     safeName
-      ? `Hi ${safeName},`
-      : "Hi,";
+      ? `Hey ${safeName},`
+      : "Hey,";
 
   const preheader =
     isTest
       ? "This is a Bantico customer invitation test."
-      : `Your ${safeCompany} workspace is ready on Bantico.`;
+      : `Your ${safeCompany} dashboard is ready.`;
 
   const actionLabel =
     isTest
       ? "Open the test activation page"
-      : "Activate your Bantico workspace";
+      : "Open your dashboard";
 
   const introCopy =
     isTest
       ? `I wanted to send myself the exact invitation experience before using it with customers. This is the same email layout a customer will receive for their ${safeCompany} workspace.`
-      : `I’m Elisabeth, the founder of <span style="color:#4966CE">Bantico</span>. I’ve set up your ${safeCompany} workspace and wanted to make sure you can get into it properly.`;
+      : `I’ve set up your ${safeCompany} dashboard so you can see the work I’m doing for you in one place. You don’t need to manage anything manually. I’m handling the outreach and the work on my side.`;
 
   const secondCopy =
     isTest
-      ? `The activation link below is running in safe test mode. It will let me verify the invitation and Reddit onboarding flow without changing workspace ownership.`
-      : `Use the link below to activate your account. Once you’re in, the next step is to connect Reddit so <span style="color:#4966CE">Bantico</span> can start bringing your conversations and opportunities into your workspace.`;
+      ? `The activation link below is running in safe test mode. It will let me verify the invitation and onboarding flow without changing workspace ownership.`
+      : `The dashboard is mainly there so you can follow what’s happening without me constantly sending you DMs and spamming you with updates 😄. I’m sending this invitation to the email address I received from your Stripe payment.`;
 
   const footerCopy =
     isTest
       ? "This is an internal Bantico test email. No customer workspace ownership will be changed."
-      : "You are receiving this email because a Bantico workspace was created for you.";
+      : "You’re receiving this because I created a Bantico dashboard for your customer acquisition work.";
 
   return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html dir="ltr" lang="en">
@@ -494,16 +494,16 @@ function buildInviteEmailHtml({
                         href="${safeInviteUrl}"
                         rel="noopener noreferrer"
                         target="_blank"
-                        style="color:#4966CE;text-decoration:none;font-weight:600"
+                        style="display:inline-block;background:#18181B;color:#FFFFFF;text-decoration:none;font-size:14px;line-height:20px;font-weight:600;padding:10px 16px;border-radius:8px"
                       >
-                        ${actionLabel} →
+                        ${actionLabel}
                       </a>
                     </p>
 
                     <p style="margin:21px 0 0;padding:0">
                       ${isTest
                         ? "If this opens correctly, the email invitation and activation route are working."
-                        : "The invitation is valid for 7 days and can only be claimed once."}
+                        : "If anything is unclear or you notice something you want me to change, just reply to this email."}
                     </p>
 
                     <p style="margin:21px 0 0;padding:0">
@@ -1140,25 +1140,33 @@ const sendCustomerBaseInviteEmail =
                 INTERNAL_INVITE_TEST_EMAIL,
               ],
               subject:
-                `[TEST] ${companyName} is ready on Bantico`,
+                `Your ${companyName} dashboard is ready`,
               html:
                 buildInviteEmailHtml({
                   companyName,
                   ownerName,
                   inviteUrl:
                     testUrl,
+                  /*
+                   * Safe preview mode must look exactly like the real
+                   * customer email. Only the URL remains test-only.
+                   */
                   isTest:
-                    true,
+                    false,
                 }),
               text:
-`${ownerName ? `Hi ${ownerName},\n\n` : ""}This is a Bantico customer invitation test.
+`${ownerName ? `Hi ${ownerName},\n\n` : ""}I’ve set up your ${companyName} dashboard so you can see the work I’m doing for you in one place.
 
-Your ${companyName} workspace is ready on Bantico.
+You don’t need to manage anything manually — I’m handling the outreach and the work on my side. The dashboard is mainly there so you can follow what’s happening without me constantly sending you DMs and spamming you with updates 😄
 
-Open the test page:
+I’m sending this invitation to the email address I received from your Stripe payment.
+
+Open your dashboard:
 ${testUrl}
 
-No workspace ownership, customer access, or invitation state will be changed by this test email.`,
+If anything is unclear or you notice something you want me to change, just reply to this email.
+
+Elisabeth`,
             });
         } catch (error) {
           const providerMessage =
@@ -1349,7 +1357,7 @@ No workspace ownership, customer access, or invitation state will be changed by 
               ownerEmail,
             ],
             subject:
-              `${companyName} is ready on Bantico`,
+              `Your ${companyName} dashboard is ready`,
             html:
               buildInviteEmailHtml({
                 companyName,
@@ -1357,14 +1365,18 @@ No workspace ownership, customer access, or invitation state will be changed by 
                 inviteUrl,
               }),
             text:
-`${ownerName ? `Hi ${ownerName},\n\n` : ""}Your ${companyName} workspace is ready on Bantico.
+`${ownerName ? `Hi ${ownerName},\n\n` : ""}I’ve set up your ${companyName} dashboard so you can see the work I’m doing for you in one place.
 
-Activate your workspace:
+You don’t need to manage anything manually — I’m handling the outreach and the work on my side. The dashboard is mainly there so you can follow what’s happening without me constantly sending you DMs and spamming you with updates 😄
+
+I’m sending this invitation to the email address I received from your Stripe payment.
+
+Open your dashboard:
 ${inviteUrl}
 
-After activation, you can connect your Reddit account from your own browser.
+If anything is unclear or you notice something you want me to change, just reply to this email.
 
-This invitation expires in 7 days and can only be claimed once.`,
+Elisabeth`,
           });
       } catch (error) {
         await restoreInviteAfterSendFailure({

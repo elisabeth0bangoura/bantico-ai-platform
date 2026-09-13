@@ -243,7 +243,7 @@ function PlatformShell({
         data-platform-scroll
         className={[
           "bantico-platform-main",
-          "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px] md:pt-0",
+          "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px]",
           "transition-[margin-left,width] duration-[220ms] ease-[cubic-bezier(0.16,1,0.3,1)]",
         ].join(" ")}
         style={

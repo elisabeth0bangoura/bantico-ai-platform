@@ -542,14 +542,22 @@ const findPostOutreachCommunities = onCall(
     );
     const workspaceId = getRequiredString(data.workspaceId, "workspaceId", 200);
 
-    const { workspaceRef, workspaceData } = await assertWorkspaceAccess({
+    const {
+      workspaceRef,
+      workspaceData,
+      organisationData,
+    } = await assertWorkspaceAccess({
       organisationId,
       workspaceId,
       uid: request.auth.uid,
-    authData: request.auth,
+      authData: request.auth,
     });
 
-    const profile = normalizeWorkspaceBusinessProfile(workspaceData);
+    const profile =
+      normalizeWorkspaceBusinessProfile(
+        workspaceData,
+        organisationData,
+      );
     if (!businessProfileHasContext(profile)) {
       throw new HttpsError(
         "failed-precondition",

@@ -23,7 +23,26 @@ function cleanString(value) {
 }
 
 
-function hasInternalAdminClaim(authData) {
+const BANTICO_INTERNAL_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+
+const BANTICO_INTERNAL_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
+
+const BANTICO_INTERNAL_ADMIN_EMAIL =
+  "elisabeth97bangoura@gmail.com";
+
+async function isInternalBanticoAdmin({
+  uid,
+  authData,
+}) {
+  const cleanUid =
+    cleanString(uid);
+
+  if (!cleanUid) {
+    return false;
+  }
+
   const token =
     authData &&
     typeof authData === "object" &&
@@ -32,166 +51,63 @@ function hasInternalAdminClaim(authData) {
       ? authData.token
       : {};
 
-  return (
-    token.internalAdmin === true ||
-    token.internalAccess === true ||
-    token.admin === true
-  );
-}
+  const email =
+    cleanString(
+      token.email
+    ).toLowerCase();
 
-function hasInternalAccessFlag(data) {
-  const source =
-    data &&
-    typeof data === "object"
-      ? data
-      : {};
-
-  const billing =
-    source.billing &&
-    typeof source.billing === "object"
-      ? source.billing
-      : {};
-
-  return (
-    source.internalAccess === true ||
-    billing.internalAccess === true
-  );
-}
-
-async function isInternalBanticoAdmin({
-  uid,
-  authData,
-}) {
-  const cleanUid = cleanString(uid);
-
-  if (!cleanUid) {
+  /*
+   * Mirror the actual Firestore admin rule:
+   * - authenticated email must be Elisabeth's Bantico account
+   * - People/{uid} must exist in Bantico's internal workspace
+   * - the People record must not be inactive/disabled/removed
+   *
+   * No internalAccess field, no collection-group lookup, and no invented
+   * workspace metadata are used here.
+   */
+  if (
+    email !==
+    BANTICO_INTERNAL_ADMIN_EMAIL
+  ) {
     return false;
   }
 
-  /*
-   * Prefer a verified Firebase custom claim when one exists.
-   * Never trust a client request-body flag for internal access.
-   */
-  if (hasInternalAdminClaim(authData)) {
-    return true;
-  }
-
-  /*
-   * Owner fallback for Bantico's internal Organisation.
-   */
-  const ownedOrganisations =
-    await db
+  const personRef =
+    db
       .collection("Organisation")
-      .where("ownerUid", "==", cleanUid)
-      .limit(10)
-      .get();
-
-  for (
-    const organisationDocument
-    of ownedOrganisations.docs
-  ) {
-    const organisationData =
-      organisationDocument.data() || {};
-
-    if (hasInternalAccessFlag(organisationData)) {
-      return true;
-    }
-
-    const workspacesSnapshot =
-      await organisationDocument.ref
-        .collection("WorkSpace")
-        .get();
-
-    for (
-      const workspaceDocument
-      of workspacesSnapshot.docs
-    ) {
-      if (
-        hasInternalAccessFlag(
-          workspaceDocument.data() || {}
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-
-  /*
-   * Membership fallback matching Bantico's internal-admin model.
-   */
-  const memberships =
-    await db
-      .collectionGroup("People")
-      .where("uid", "==", cleanUid)
-      .limit(20)
-      .get();
-
-  for (
-    const personDocument
-    of memberships.docs
-  ) {
-    const personData =
-      personDocument.data() || {};
-
-    const status =
-      cleanString(
-        personData.status
-      ).toLowerCase();
-
-    if (
-      personData.active === false ||
-      [
-        "disabled",
-        "inactive",
-        "removed",
-      ].includes(status)
-    ) {
-      continue;
-    }
-
-    const workspaceRef =
-      personDocument.ref.parent.parent;
-
-    const organisationRef =
-      workspaceRef?.parent.parent;
-
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !== "WorkSpace" ||
-      organisationRef.parent.id !== "Organisation"
-    ) {
-      continue;
-    }
-
-    const [
-      workspaceSnapshot,
-      organisationSnapshot,
-    ] = await Promise.all([
-      workspaceRef.get(),
-      organisationRef.get(),
-    ]);
-
-    if (
-      !workspaceSnapshot.exists ||
-      !organisationSnapshot.exists
-    ) {
-      continue;
-    }
-
-    if (
-      hasInternalAccessFlag(
-        workspaceSnapshot.data() || {}
-      ) ||
-      hasInternalAccessFlag(
-        organisationSnapshot.data() || {}
+      .doc(
+        BANTICO_INTERNAL_ORGANISATION_ID
       )
-    ) {
-      return true;
-    }
+      .collection("WorkSpace")
+      .doc(
+        BANTICO_INTERNAL_WORKSPACE_ID
+      )
+      .collection("People")
+      .doc(cleanUid);
+
+  const personSnapshot =
+    await personRef.get();
+
+  if (!personSnapshot.exists) {
+    return false;
   }
 
-  return false;
+  const personData =
+    personSnapshot.data() || {};
+
+  const status =
+    cleanString(
+      personData.status
+    ).toLowerCase();
+
+  return (
+    personData.active !== false &&
+    ![
+      "disabled",
+      "inactive",
+      "removed",
+    ].includes(status)
+  );
 }
 
 function normalizeStringArray(value) {
@@ -352,23 +268,151 @@ async function assertWorkspaceAccess({
   };
 }
 
-function normalizeWorkspaceBusinessProfile(workspaceData) {
-  const raw =
+function normalizeWorkspaceBusinessProfile(
+  workspaceData,
+  organisationData = {},
+) {
+  const businessProfile =
     workspaceData?.businessProfile &&
-    typeof workspaceData.businessProfile === "object"
+    typeof workspaceData.businessProfile ===
+      "object" &&
+    !Array.isArray(
+      workspaceData.businessProfile
+    )
       ? workspaceData.businessProfile
       : {};
 
+  const workspaceOffering =
+    workspaceData?.offering &&
+    typeof workspaceData.offering ===
+      "object" &&
+    !Array.isArray(
+      workspaceData.offering
+    )
+      ? workspaceData.offering
+      : {};
+
+  const organisationOffering =
+    organisationData?.offering &&
+    typeof organisationData.offering ===
+      "object" &&
+    !Array.isArray(
+      organisationData.offering
+    )
+      ? organisationData.offering
+      : {};
+
+  const firstArray = (...values) => {
+    for (const value of values) {
+      const normalized =
+        normalizeStringArray(value);
+
+      if (normalized.length > 0) {
+        return normalized;
+      }
+    }
+
+    return [];
+  };
+
   return {
-    offering: cleanString(raw.offering),
-    description: cleanString(raw.description),
-    targetCustomers: normalizeStringArray(raw.targetCustomers),
-    customerProblems: normalizeStringArray(raw.customerProblems),
-    buyingSignals: normalizeStringArray(raw.buyingSignals),
-    targetDetails: normalizeStringArray(raw.targetDetails),
-    industry: cleanString(raw.industry),
-    offeringType: cleanString(raw.offeringType),
-    websiteUrl: cleanString(raw.websiteUrl),
+    offering:
+      cleanString(
+        businessProfile.offering
+      ) ||
+      cleanString(
+        workspaceOffering.name
+      ) ||
+      cleanString(
+        organisationOffering.name
+      ),
+
+    description:
+      cleanString(
+        businessProfile.description
+      ) ||
+      cleanString(
+        workspaceOffering.description
+      ) ||
+      cleanString(
+        organisationOffering.description
+      ),
+
+    targetCustomers:
+      firstArray(
+        businessProfile.targetCustomers,
+        workspaceOffering.targetCustomers,
+        organisationOffering.targetCustomers,
+      ),
+
+    customerProblems:
+      firstArray(
+        businessProfile.customerProblems,
+        workspaceOffering.problemsSolved,
+        organisationOffering.problemsSolved,
+      ),
+
+    buyingSignals:
+      firstArray(
+        businessProfile.buyingSignals,
+        workspaceOffering.buyingSignals,
+        organisationOffering.buyingSignals,
+      ),
+
+    targetDetails:
+      firstArray(
+        businessProfile.targetDetails,
+        workspaceOffering.targetDetails,
+        organisationOffering.targetDetails,
+      ),
+
+    industry:
+      cleanString(
+        businessProfile.industry
+      ) ||
+      cleanString(
+        workspaceOffering.industry
+      ) ||
+      cleanString(
+        organisationOffering.industry
+      ) ||
+      cleanString(
+        workspaceData?.industry
+      ) ||
+      cleanString(
+        organisationData?.industry
+      ),
+
+    offeringType:
+      cleanString(
+        businessProfile.offeringType
+      ) ||
+      cleanString(
+        workspaceOffering.type
+      ) ||
+      cleanString(
+        organisationOffering.type
+      ) ||
+      cleanString(
+        workspaceData?.companyType
+      ) ||
+      cleanString(
+        organisationData?.companyType
+      ),
+
+    websiteUrl:
+      cleanString(
+        businessProfile.websiteUrl
+      ) ||
+      cleanString(
+        workspaceOffering.websiteUrl
+      ) ||
+      cleanString(
+        organisationOffering.websiteUrl
+      ) ||
+      cleanString(
+        workspaceData?.companyWebsite
+      ),
   };
 }
 
@@ -435,72 +479,58 @@ async function resolveCurrentZernioRedditAccount({
   workspaceRef,
   requestedAccountId,
 }) {
-  const integrationRef =
-    workspaceRef
-      .collection("Integrations")
-      .doc("reddit");
+  const workspaceSnapshot =
+    await workspaceRef.get();
 
-  const integrationSnapshot =
-    await integrationRef.get();
-
-  if (!integrationSnapshot.exists) {
+  if (!workspaceSnapshot.exists) {
     throw new HttpsError(
-      "failed-precondition",
-      "No connected Reddit account was found for this workspace. Connect Reddit first, then try again.",
+      "not-found",
+      "The customer workspace could not be found.",
     );
   }
 
-  const integration =
-    integrationSnapshot.data() || {};
+  const workspaceData =
+    workspaceSnapshot.data() || {};
 
-  const connected =
-    integration.connected === true ||
-    cleanString(
-      integration.connectionStatus
-    ).toLowerCase() === "connected";
-
-  if (!connected) {
+  if (
+    workspaceData.redditConnected !==
+    true
+  ) {
     throw new HttpsError(
       "failed-precondition",
-      "Reddit is not connected for this workspace. Reconnect Reddit and try again.",
+      "Reddit is not connected for this customer base. Connect Reddit first, then try again.",
     );
   }
 
-  /*
-   * The selected WorkSpace integration is the ONLY source of truth.
-   * Never use an accountId supplied by the browser/admin as a fallback.
-   */
   const accountId =
     cleanString(
-      integration.zernioAccountId ||
-      integration.accountId
+      workspaceData.redditAccountId
     );
 
   if (!accountId) {
     throw new HttpsError(
       "failed-precondition",
-      "The connected Reddit integration is missing its Zernio account ID. Reconnect Reddit and try again.",
+      "This customer base is marked as Reddit connected but redditAccountId is missing.",
     );
   }
 
   /*
-   * Keep the argument for backward-compatible callers, but it cannot select
-   * or replace the customer workspace's connected Reddit account.
+   * The selected customer WorkSpace is the source of truth.
+   * Never let an admin/browser supplied accountId switch the Reddit account
+   * used for another customer base.
    */
   void requestedAccountId;
 
   return {
     accountId,
+
     username:
       cleanString(
-        integration.redditUsername ||
-        integration.username
+        workspaceData.redditUsername
       ) || null,
+
     profileId:
-      cleanString(
-        integration.zernioProfileId ||
-        integration.profileId
-      ) || null,
+      null,
   };
 }
 

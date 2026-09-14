@@ -1086,14 +1086,21 @@ export default function AutomationPage() {
             <button
               type="button"
               className="new-flow-button"
-              onClick={() => setCreateFlowOpen(true)}
+              onClick={() => {
+                if (activeTab === "messages") {
+                  router.push("/automation/messages");
+                  return;
+                }
+
+                setCreateFlowOpen(true);
+              }}
               disabled={!workspaceContext}
             >
               <Plus
                 size={14}
                 strokeWidth={1.5}
               />
-              New flow
+              {activeTab === "messages" ? "New message" : "New flow"}
             </button>
           </header>
 
@@ -1184,8 +1191,8 @@ export default function AutomationPage() {
                       : ""
                   }`}
                   onClick={() => {
-                    setActiveTab("messages");
                     setQuery("");
+                    router.push("/automation/messages");
                   }}
                 >
                   <MessageSquareText

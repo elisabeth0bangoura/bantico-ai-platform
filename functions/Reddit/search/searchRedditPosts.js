@@ -2868,40 +2868,11 @@ function cleanString(value) {
 }
 
 
-function hasInternalAdminClaim(authContext) {
-  const token =
-    authContext &&
-    typeof authContext === "object" &&
-    authContext.token &&
-    typeof authContext.token === "object"
-      ? authContext.token
-      : {};
+const BANTICO_INTERNAL_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
 
-  return (
-    token.internalAdmin === true ||
-    token.internalAccess === true ||
-    token.admin === true
-  );
-}
-
-function hasInternalAccessFlag(data) {
-  const source =
-    data &&
-    typeof data === "object"
-      ? data
-      : {};
-
-  const billing =
-    source.billing &&
-    typeof source.billing === "object"
-      ? source.billing
-      : {};
-
-  return (
-    source.internalAccess === true ||
-    billing.internalAccess === true
-  );
-}
+const BANTICO_INTERNAL_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
 
 async function isInternalBanticoAdmin(
   authContext,
@@ -2915,166 +2886,75 @@ async function isInternalBanticoAdmin(
     return false;
   }
 
-  /*
-   * Prefer a verified Firebase custom claim when available.
-   * Never trust a client request-body flag for internal access.
-   */
-  if (
-    hasInternalAdminClaim(
-      authContext,
-    )
-  ) {
-    return true;
-  }
-
-  /*
-   * Owner fallback for Bantico's own internal Organisation.
-   */
-  const ownedOrganisations =
-    await db
-      .collection(
-        "Organisation",
-      )
-      .where(
-        "ownerUid",
-        "==",
-        uid,
-      )
-      .limit(10)
-      .get();
-
-  for (
-    const organisationDocument
-    of ownedOrganisations.docs
-  ) {
-    const organisationData =
-      organisationDocument.data() ||
-      {};
+  try {
+    const workspaceSnapshot =
+      await getWorkspaceRef(
+        BANTICO_INTERNAL_ORGANISATION_ID,
+        BANTICO_INTERNAL_WORKSPACE_ID,
+      ).get();
 
     if (
-      hasInternalAccessFlag(
-        organisationData,
-      )
+      !workspaceSnapshot.exists
     ) {
-      return true;
+      return false;
     }
 
-    const workspacesSnapshot =
-      await organisationDocument.ref
-        .collection(
-          "WorkSpace",
-        )
-        .get();
-
-    for (
-      const workspaceDocument
-      of workspacesSnapshot.docs
-    ) {
-      if (
-        hasInternalAccessFlag(
-          workspaceDocument.data() ||
-          {},
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-
-  /*
-   * Membership fallback matching Bantico's existing internal-admin model.
-   */
-  const memberships =
-    await db
-      .collectionGroup(
-        "People",
-      )
-      .where(
-        "uid",
-        "==",
-        uid,
-      )
-      .limit(20)
-      .get();
-
-  for (
-    const personDocument
-    of memberships.docs
-  ) {
-    const personData =
-      personDocument.data() ||
+    const workspaceData =
+      workspaceSnapshot.data() ||
       {};
 
-    const status =
+    /*
+     * Use only fields that actually exist on the Bantico workspace:
+     * ownerUid, businessName, name, workspaceName, organisationId, workspaceId.
+     */
+    const isOwner =
       cleanString(
-        personData.status,
-      )
-        .toLowerCase();
+        workspaceData.ownerUid,
+      ) === uid;
 
-    if (
-      personData.active === false ||
+    const workspaceNames =
       [
-        "disabled",
-        "inactive",
-        "removed",
-      ].includes(
-        status,
-      )
-    ) {
-      continue;
-    }
+        workspaceData.businessName,
+        workspaceData.name,
+        workspaceData.workspaceName,
+      ]
+        .map((value) =>
+          cleanString(value)
+            .toLowerCase(),
+        )
+        .filter(Boolean);
 
-    const workspaceRef =
-      personDocument.ref
-        .parent
-        .parent;
+    const isBanticoWorkspace =
+      workspaceNames.includes(
+        "bantico",
+      ) &&
+      cleanString(
+        workspaceData.organisationId,
+      ) ===
+        BANTICO_INTERNAL_ORGANISATION_ID &&
+      cleanString(
+        workspaceData.workspaceId,
+      ) ===
+        BANTICO_INTERNAL_WORKSPACE_ID;
 
-    const organisationRef =
-      workspaceRef?.parent
-        .parent;
+    return (
+      isOwner &&
+      isBanticoWorkspace
+    );
+  } catch (error) {
+    logger.error(
+      "Could not verify Bantico admin workspace ownership",
+      {
+        uid,
+        error:
+          getErrorMessage(
+            error,
+          ),
+      },
+    );
 
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !==
-        "WorkSpace" ||
-      organisationRef.parent.id !==
-        "Organisation"
-    ) {
-      continue;
-    }
-
-    const [
-      workspaceSnapshot,
-      organisationSnapshot,
-    ] =
-      await Promise.all([
-        workspaceRef.get(),
-        organisationRef.get(),
-      ]);
-
-    if (
-      !workspaceSnapshot.exists ||
-      !organisationSnapshot.exists
-    ) {
-      continue;
-    }
-
-    if (
-      hasInternalAccessFlag(
-        workspaceSnapshot.data() ||
-        {},
-      ) ||
-      hasInternalAccessFlag(
-        organisationSnapshot.data() ||
-        {},
-      )
-    ) {
-      return true;
-    }
+    return false;
   }
-
-  return false;
 }
 
 function extractZernioAccounts(
@@ -3172,114 +3052,62 @@ async function resolveCurrentZernioRedditAccount({
   workspaceRef,
   requestedAccountId,
 }) {
-  const integrationRef =
-    workspaceRef
-      .collection(
-        "Integrations",
-      )
-      .doc(
-        "reddit",
-      );
-
-  const integrationSnapshot =
-    await integrationRef.get();
+  const workspaceSnapshot =
+    await workspaceRef.get();
 
   if (
-    !integrationSnapshot.exists
+    !workspaceSnapshot.exists
+  ) {
+    throw new HttpsError(
+      "not-found",
+      "The Bantico workspace could not be found.",
+    );
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() ||
+    {};
+
+  if (
+    workspaceData.redditConnected !==
+    true
   ) {
     throw new HttpsError(
       "failed-precondition",
-      "No connected Reddit account was found for this workspace. Connect Reddit first, then try again.",
+      "Reddit is not connected for this workspace.",
     );
   }
 
-  const integration =
-    integrationSnapshot.data() ||
-    {};
-
-  const connected =
-    integration.connected ===
-      true ||
-    cleanString(
-      integration
-        .connectionStatus,
-    )
-      .toLowerCase() ===
-      "connected";
-
-  if (!connected) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Reddit is not connected for this workspace. Reconnect Reddit and try again.",
-    );
-  }
-
-  // Canonical source of truth:
-  // /Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
-  //
-  // The Reddit connect flow updates these fields after a reconnect.
-  // Never use browser localStorage or legacy /users/{uid}/integrationSyncs.
-  const canonicalAccountId =
-    cleanString(
-      integration
-        .zernioAccountId ||
-        integration.accountId,
-    );
-
-  /*
-   * The selected WorkSpace integration is the ONLY source of truth.
-   * A browser/admin supplied accountId can never switch the customer account.
-   */
   const accountId =
-    canonicalAccountId;
+    cleanString(
+      workspaceData.redditAccountId,
+    );
 
   /*
-   * Keep this argument for backward-compatible callers, but never use it
-   * to choose or replace the workspace's connected Reddit account.
+   * The selected workspace's own redditAccountId is the source of truth.
+   * Never let a browser/admin supplied account id switch customer accounts.
    */
   void requestedAccountId;
 
   if (!accountId) {
     throw new HttpsError(
       "failed-precondition",
-      "The connected Reddit integration is missing its Zernio account ID. Reconnect Reddit and try again.",
+      "This workspace is missing redditAccountId.",
     );
   }
 
   return {
     accountId,
-
-    profileId:
-      cleanString(
-        integration
-          .zernioProfileId ||
-          integration.profileId,
-      ) ||
-      null,
-
     platform:
       "reddit",
-
     username:
       cleanString(
-        integration
-          .redditUsername ||
-          integration.username,
+        workspaceData.redditUsername,
       ) ||
       null,
-
     displayName:
-      cleanString(
-        integration
-          .displayName,
-      ) ||
       null,
-
     profileUrl:
-      cleanString(
-        integration
-          .profileUrl,
-      ) ||
       null,
   };
 }
@@ -8668,17 +8496,34 @@ async function runAutomaticLeadDiscovery({
     workspaceSnapshot.data() ||
     {};
 
-  const workspaceBilling =
-    workspaceData.billing &&
-    typeof workspaceData.billing ===
-      "object"
-      ? workspaceData.billing
-      : {};
+  /*
+   * Persistent lead-discovery switch.
+   *
+   * Missing/undefined remains backwards-compatible and is treated as enabled.
+   * Only an explicit false stops automatic/manual discovery from doing any
+   * provider/OpenAI work or consuming sourcing credits.
+   */
+  if (
+    workspaceData
+      .leadDiscoveryEnabled ===
+    false
+  ) {
+    return {
+      success:
+        false,
+
+      skipped:
+        true,
+
+      reason:
+        "lead_discovery_stopped",
+
+      leadDiscoveryEnabled:
+        false,
+    };
+  }
 
   const shouldBypassSourcingCredits =
-    workspaceBilling
-      .internalAccess ===
-      true ||
     bypassSourcingCredits ===
       true;
 
@@ -8704,18 +8549,9 @@ async function runAutomaticLeadDiscovery({
     };
   }
 
-  const integrationSnapshot =
-    await workspaceRef
-      .collection(
-        "Integrations",
-      )
-      .doc(
-        "reddit",
-      )
-      .get();
-
   if (
-    !integrationSnapshot.exists
+    workspaceData.redditConnected !==
+    true
   ) {
     return {
       success:
@@ -8729,21 +8565,11 @@ async function runAutomaticLeadDiscovery({
     };
   }
 
-  const integration =
-    integrationSnapshot.data() ||
-    {};
-
-  const redditConnected =
-    integration.connected ===
-      true ||
-    cleanString(
-      integration
-        .connectionStatus,
+  if (
+    !cleanString(
+      workspaceData.redditAccountId,
     )
-      .toLowerCase() ===
-      "connected";
-
-  if (!redditConnected) {
+  ) {
     return {
       success:
         false,
@@ -8752,7 +8578,7 @@ async function runAutomaticLeadDiscovery({
         true,
 
       reason:
-        "reddit_not_connected",
+        "reddit_account_missing",
     };
   }
 
@@ -9643,14 +9469,322 @@ const findLeadsAutomatically =
           throw error;
         }
 
+        const originalError =
+          getErrorMessage(
+            error,
+          );
+
         throw new HttpsError(
-          "internal",
-          "Could not find Reddit leads automatically.",
+          isInternalAdmin
+            ? "failed-precondition"
+            : "internal",
+          isInternalAdmin
+            ? originalError
+            : "Could not find Reddit leads automatically.",
           {
-            originalError:
+            originalError,
+          },
+        );
+      }
+    },
+  );
+
+
+const setLeadDiscoveryEnabled =
+  onCall(
+    {
+      region:
+        "europe-west1",
+
+      timeoutSeconds:
+        300,
+
+      memory:
+        "1GiB",
+
+      maxInstances:
+        10,
+
+      secrets: [
+        ZERNIO_API_KEY,
+        OPENAI_API_KEY,
+      ],
+    },
+
+    async (request) => {
+      if (
+        !request.auth
+      ) {
+        throw new HttpsError(
+          "unauthenticated",
+          "You must be signed in to control lead discovery.",
+        );
+      }
+
+      const data =
+        request.data &&
+        typeof request.data ===
+          "object"
+          ? request.data
+          : {};
+
+      const organisationId =
+        getRequiredString(
+          data
+            .organisationId ??
+            data
+              .organizationId ??
+            data
+              .OrganisationId,
+
+          "organisationId",
+
+          200,
+        );
+
+      const workspaceId =
+        getRequiredString(
+          data.workspaceId ??
+            data
+              .workSpaceId ??
+            data
+              .WorkSpaceId,
+
+          "workspaceId",
+
+          200,
+        );
+
+      if (
+        typeof data.enabled !==
+        "boolean"
+      ) {
+        throw new HttpsError(
+          "invalid-argument",
+          "enabled must be a boolean.",
+        );
+      }
+
+      const enabled =
+        data.enabled;
+
+      const runNow =
+        enabled &&
+        data.runNow ===
+          true;
+
+      const isInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth,
+        );
+
+      const workspaceRef =
+        await assertWorkspaceAccess({
+          organisationId,
+          workspaceId,
+
+          uid:
+            request
+              .auth
+              .uid,
+
+          authData:
+            request.auth,
+
+          allowInternalAdmin:
+            isInternalAdmin,
+        });
+
+      await workspaceRef.set(
+        {
+          leadDiscoveryEnabled:
+            enabled,
+
+          leadDiscoveryState:
+            enabled
+              ? "running"
+              : "stopped",
+
+          leadDiscoveryUpdatedAt:
+            FieldValue
+              .serverTimestamp(),
+
+          leadDiscoveryUpdatedBy:
+            request
+              .auth
+              .uid,
+        },
+        {
+          merge:
+            true,
+        },
+      );
+
+      /*
+       * Stop only prevents future discovery work. A callable invocation that
+       * already started cannot be force-cancelled from another request.
+       */
+      if (!enabled) {
+        return {
+          success:
+            true,
+
+          enabled:
+            false,
+
+          state:
+            "stopped",
+
+          runNow:
+            false,
+        };
+      }
+
+      if (!runNow) {
+        return {
+          success:
+            true,
+
+          enabled:
+            true,
+
+          state:
+            "running",
+
+          runNow:
+            false,
+        };
+      }
+
+      try {
+        const runResult =
+          await runAutomaticLeadDiscovery({
+            organisationId,
+            workspaceId,
+            workspaceRef,
+
+            bypassSourcingCredits:
+              isInternalAdmin,
+          });
+
+        if (
+          runResult?.skipped
+        ) {
+          await workspaceRef.set(
+            {
+              leadDiscoveryEnabled:
+                false,
+
+              leadDiscoveryState:
+                "stopped",
+
+              leadDiscoveryUpdatedAt:
+                FieldValue
+                  .serverTimestamp(),
+
+              leadDiscoveryUpdatedBy:
+                request
+                  .auth
+                  .uid,
+            },
+            {
+              merge:
+                true,
+            },
+          );
+
+          return {
+            success:
+              false,
+
+            enabled:
+              false,
+
+            state:
+              "stopped",
+
+            runNow:
+              true,
+
+            runResult,
+          };
+        }
+
+        return {
+          success:
+            true,
+
+          enabled:
+            true,
+
+          state:
+            "running",
+
+          runNow:
+            true,
+
+          runResult,
+        };
+      } catch (error) {
+        logger.error(
+          "Lead discovery start/run failed",
+          {
+            organisationId,
+            workspaceId,
+
+            uid:
+              request
+                .auth
+                .uid,
+
+            error:
               getErrorMessage(
                 error,
               ),
+          },
+        );
+
+        if (
+          error instanceof
+          AiCreditsUnavailableError
+        ) {
+          throw new HttpsError(
+            "resource-exhausted",
+            error.message,
+            {
+              reason:
+                error.reason,
+
+              creditType:
+                "sourcing",
+
+              creditsPerRun:
+                SOURCING_CREDITS_PER_RUN,
+            },
+          );
+        }
+
+        if (
+          error instanceof
+          HttpsError
+        ) {
+          throw error;
+        }
+
+        const originalError =
+          getErrorMessage(
+            error,
+          );
+
+        throw new HttpsError(
+          isInternalAdmin
+            ? "failed-precondition"
+            : "internal",
+          isInternalAdmin
+            ? originalError
+            : "Could not start lead discovery.",
+          {
+            originalError,
           },
         );
       }
@@ -11137,6 +11271,9 @@ const enrichRedditProfiles =
 module.exports = {
   // New Bantico: business-profile-driven people discovery
   findLeadsAutomatically,
+
+  // Persistent Start / Stop control used by Bantico admin + customer workspace UI
+  setLeadDiscoveryEnabled,
 
   // Existing functions kept for compatibility while the new product is migrated
   searchRedditPostsFromZernio,

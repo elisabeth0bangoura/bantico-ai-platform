@@ -14,6 +14,7 @@ import {
 import {
   collection,
   doc,
+  getDoc,
   serverTimestamp,
   writeBatch,
 } from "firebase/firestore";
@@ -52,6 +53,8 @@ type OfferingState = {
   description: string;
   targetCustomers: string[];
   problemsSolved: string[];
+  buyingSignals: string[];
+  targetDetails: string[];
   sourcePages: string[];
   confidence: number | null;
   provider: string;
@@ -81,6 +84,8 @@ type Props = {
   open: boolean;
   onClose: () => void;
   onCreated: (base: CustomerBase) => void;
+  editBase?: CustomerBase | null;
+  onUpdated?: (base: CustomerBase) => void;
 };
 
 const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
@@ -146,6 +151,8 @@ function emptyOffering(): OfferingState {
     description: "",
     targetCustomers: [],
     problemsSolved: [],
+    buyingSignals: [],
+    targetDetails: [],
     sourcePages: [],
     confidence: null,
     provider: "",
@@ -171,6 +178,27 @@ function emptyCreateBaseDraft(): CreateBaseDraft {
 
 function cleanString(value: unknown) {
   return String(value ?? "").trim();
+}
+
+function readRecord(value: unknown): Record<string, unknown> {
+  return (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  )
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function readStringArray(value: unknown) {
+  return Array.isArray(value)
+    ? value.map((item) => cleanString(item)).filter(Boolean)
+    : [];
+}
+
+function looksLikeUrl(value: unknown) {
+  const cleaned = cleanString(value);
+  return /^https?:\/\//i.test(cleaned) || /^www\./i.test(cleaned);
 }
 
 function normalizeOfferingUrl(value: string) {
@@ -228,6 +256,8 @@ export default function CreateCustomerBasePanel({
   open,
   onClose,
   onCreated,
+  editBase = null,
+  onUpdated,
 }: Props) {
   const router = useRouter();
   const { user, isInternalAdmin, enterCustomerBase } = useWorkspace();
@@ -236,6 +266,7 @@ export default function CreateCustomerBasePanel({
   const [draft, setDraft] = useState<CreateBaseDraft>(emptyCreateBaseDraft);
   const [creating, setCreating] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [loadingExisting, setLoadingExisting] = useState(false);
   const [error, setError] = useState("");
   const [createdResult, setCreatedResult] = useState<CreatedBaseResult | null>(
     null,
@@ -262,9 +293,9 @@ export default function CreateCustomerBasePanel({
           "Keep the same onboarding information Bantico normally collects during signup.",
       },
       offering: {
-        title: "What are they offering?",
+        title: "Business knowledge",
         description:
-          "Add the website and customer context Bantico needs for discovery and outreach.",
+          "Add the same business knowledge Bantico uses for lead discovery, matching and outreach.",
       },
       tools: {
         title: "What tools are they already using?",
@@ -272,18 +303,253 @@ export default function CreateCustomerBasePanel({
           "Select the tools they use today so the base matches normal onboarding data.",
       },
       workspace: {
-        title: "Create their workspace",
+        title: editBase ? "Workspace" : "Create their workspace",
         description:
           "Choose the name that will appear when you or the customer enter this base.",
       },
       review: {
-        title: "Review customer setup",
-        description:
-          "Create the base now. Customer login, invite email and Reddit connection stay pending for later.",
+        title: editBase ? "Review changes" : "Review customer setup",
+        description: editBase
+          ? "Review the customer information before saving it back to this existing base."
+          : "Create the base now. Customer login, invite email and Reddit connection stay pending for later.",
       },
     }),
-    [],
+    [editBase],
   );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!open || !editBase) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const loadExistingBase = async () => {
+      setLoadingExisting(true);
+      setError("");
+      setCreatedResult(null);
+      setStep(0);
+
+      try {
+        const organisationRef = doc(
+          db,
+          "Organisation",
+          editBase.organisationId,
+        );
+
+        const workspaceRef = doc(
+          db,
+          "Organisation",
+          editBase.organisationId,
+          "WorkSpace",
+          editBase.workspaceId,
+        );
+
+        const [
+          organisationSnapshot,
+          workspaceSnapshot,
+        ] = await Promise.all([
+          getDoc(organisationRef),
+          getDoc(workspaceRef),
+        ]);
+
+        if (!workspaceSnapshot.exists()) {
+          throw new Error("Customer workspace does not exist.");
+        }
+
+        const organisationData =
+          organisationSnapshot.exists()
+            ? organisationSnapshot.data() as Record<string, unknown>
+            : {};
+
+        const workspaceData =
+          workspaceSnapshot.data() as Record<string, unknown>;
+
+        const workspaceOwner =
+          readRecord(workspaceData.pendingOwnerProfile);
+
+        const organisationOwner =
+          readRecord(organisationData.pendingOwnerProfile);
+
+        const owner =
+          Object.keys(workspaceOwner).length > 0
+            ? workspaceOwner
+            : organisationOwner;
+
+        const workspaceOffering =
+          readRecord(workspaceData.offering);
+
+        const organisationOffering =
+          readRecord(organisationData.offering);
+
+        const businessProfile =
+          readRecord(workspaceData.businessProfile);
+
+        const rawOffering =
+          Object.keys(workspaceOffering).length > 0
+            ? workspaceOffering
+            : organisationOffering;
+
+        /*
+         * Lead discovery reads the customer knowledge from:
+         * Organisation/{organisationId}/WorkSpace/{workspaceId}.businessProfile
+         *
+         * Keep that as the source of truth when editing a base. The older
+         * workspace.offering object is only a fallback for existing bases that
+         * have not yet populated businessProfile.
+         */
+        const profileTargetCustomers =
+          readStringArray(businessProfile.targetCustomers);
+        const profileCustomerProblems =
+          readStringArray(businessProfile.customerProblems);
+        const profileBuyingSignals =
+          readStringArray(businessProfile.buyingSignals);
+        const profileTargetDetails =
+          readStringArray(businessProfile.targetDetails);
+        const profileSourcePages =
+          readStringArray(businessProfile.sourcePages);
+
+        const nextOffering: OfferingState = {
+          websiteUrl:
+            cleanString(businessProfile.websiteUrl) ||
+            cleanString(rawOffering.websiteUrl) ||
+            cleanString(workspaceData.companyWebsite),
+          name:
+            cleanString(businessProfile.offering) ||
+            cleanString(rawOffering.name),
+          type:
+            cleanString(businessProfile.offeringType) ||
+            cleanString(rawOffering.type) ||
+            cleanString(workspaceData.companyType) ||
+            cleanString(organisationData.companyType),
+          industry:
+            cleanString(businessProfile.industry) ||
+            cleanString(rawOffering.industry) ||
+            cleanString(workspaceData.industry) ||
+            cleanString(organisationData.industry),
+          description:
+            cleanString(businessProfile.description) ||
+            cleanString(rawOffering.description),
+          targetCustomers:
+            profileTargetCustomers.length > 0
+              ? profileTargetCustomers
+              : readStringArray(rawOffering.targetCustomers),
+          problemsSolved:
+            profileCustomerProblems.length > 0
+              ? profileCustomerProblems
+              : readStringArray(rawOffering.problemsSolved),
+          buyingSignals:
+            profileBuyingSignals.length > 0
+              ? profileBuyingSignals
+              : readStringArray(rawOffering.buyingSignals),
+          targetDetails:
+            profileTargetDetails.length > 0
+              ? profileTargetDetails
+              : readStringArray(rawOffering.targetDetails),
+          sourcePages:
+            profileSourcePages.length > 0
+              ? profileSourcePages
+              : readStringArray(rawOffering.sourcePages),
+          confidence:
+            typeof businessProfile.researchConfidence === "number"
+              ? businessProfile.researchConfidence
+              : typeof rawOffering.confidence === "number"
+                ? rawOffering.confidence
+                : null,
+          provider:
+            cleanString(businessProfile.researchProvider) ||
+            cleanString(rawOffering.provider),
+          model:
+            cleanString(businessProfile.researchModel) ||
+            cleanString(rawOffering.model),
+          analyzed:
+            Boolean(
+              cleanString(businessProfile.description) ||
+              cleanString(businessProfile.offering),
+            ) ||
+            rawOffering.analyzed === true,
+        };
+
+        const firstName =
+          cleanString(owner.firstName);
+
+        const lastName =
+          cleanString(owner.lastName);
+
+        const ownerEmail =
+          cleanString(workspaceData.ownerEmail) ||
+          cleanString(workspaceData.pendingOwnerEmail) ||
+          cleanString(organisationData.ownerEmail) ||
+          cleanString(organisationData.pendingOwnerEmail) ||
+          cleanString(owner.email);
+
+        const professionalRole =
+          cleanString(owner.professionalRole) as ProfessionalRole | "";
+
+        const businessName =
+          cleanString(workspaceData.businessName) ||
+          cleanString(workspaceData.companyName) ||
+          cleanString(organisationData.businessName) ||
+          cleanString(organisationData.companyName) ||
+          editBase.companyName;
+
+        const nextDraft: CreateBaseDraft = {
+          firstName,
+          lastName,
+          ownerEmail,
+          professionalRole,
+          businessName,
+          country:
+            cleanString(workspaceData.country) ||
+            cleanString(organisationData.country) ||
+            editBase.country ||
+            "United States",
+          teamSize:
+            cleanString(workspaceData.teamSize) ||
+            cleanString(organisationData.teamSize) ||
+            "1",
+          offering: nextOffering,
+          tools:
+            readStringArray(workspaceData.tools).length > 0
+              ? readStringArray(workspaceData.tools)
+              : readStringArray(organisationData.tools),
+          workspaceName: (() => {
+            const storedWorkspaceName =
+              cleanString(workspaceData.workspaceName) ||
+              cleanString(workspaceData.name);
+
+            return storedWorkspaceName && !looksLikeUrl(storedWorkspaceName)
+              ? storedWorkspaceName
+              : businessName;
+          })(),
+        };
+
+        if (!cancelled) {
+          setDraft(nextDraft);
+        }
+      } catch (cause) {
+        if (!cancelled) {
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : "Could not load this customer base.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingExisting(false);
+        }
+      }
+    };
+
+    void loadExistingBase();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, editBase]);
 
   if (!open) return null;
 
@@ -293,6 +559,7 @@ export default function CreateCustomerBasePanel({
     setDraft(emptyCreateBaseDraft());
     setError("");
     setCreatedResult(null);
+    setLoadingExisting(false);
     onClose();
   }
 
@@ -506,7 +773,12 @@ export default function CreateCustomerBasePanel({
         industry: cleanString(data.industry),
         description: cleanString(data.description),
         targetCustomers: asStringArray(data.targetCustomers),
-        problemsSolved: asStringArray(data.problemsSolved),
+        problemsSolved:
+          asStringArray(data.problemsSolved).length > 0
+            ? asStringArray(data.problemsSolved)
+            : asStringArray(data.customerProblems),
+        buyingSignals: asStringArray(data.buyingSignals),
+        targetDetails: asStringArray(data.targetDetails),
         sourcePages: asStringArray(data.sourcePages),
         confidence: typeof data.confidence === "number" ? data.confidence : null,
         provider: cleanString(data.provider),
@@ -554,6 +826,34 @@ export default function CreateCustomerBasePanel({
       description: draft.offering.description.trim(),
       targetCustomers: draft.offering.targetCustomers,
       problemsSolved: draft.offering.problemsSolved,
+      buyingSignals: draft.offering.buyingSignals,
+      targetDetails: draft.offering.targetDetails,
+    };
+
+    /*
+     * Canonical lead-discovery knowledge:
+     * Organisation/{organisationId}/WorkSpace/{workspaceId}.businessProfile
+     *
+     * Do not create a second knowledge schema. The customer Business settings
+     * page reads and writes these exact same fields.
+     */
+    const businessProfile = {
+      offering: offering.name,
+      description: offering.description,
+      targetCustomers: offering.targetCustomers,
+      customerProblems: offering.problemsSolved,
+      buyingSignals: offering.buyingSignals,
+      targetDetails: offering.targetDetails,
+      industry: offering.industry,
+      offeringType: offering.type,
+      websiteUrl: offering.websiteUrl,
+      sourcePages: offering.sourcePages,
+      researchConfidence: offering.confidence,
+      researchProvider: offering.provider,
+      researchModel: offering.model,
+      researchedAt: offering.analyzed ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
     };
 
     setCreating(true);
@@ -633,6 +933,8 @@ export default function CreateCustomerBasePanel({
         teamSize: draft.teamSize,
         teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
         offering,
+        businessProfile,
+        companyWebsite: safeWebsiteUrl,
         companyType: offering.type || null,
         industry: offering.industry || null,
         tools: draft.tools,
@@ -679,6 +981,173 @@ export default function CreateCustomerBasePanel({
     }
   }
 
+  async function updateCustomerBase() {
+    if (!editBase || !isInternalAdmin || !user || creating) return;
+    if (!validateCurrentStep()) return;
+
+    const safeOwnerEmail = draft.ownerEmail.trim().toLowerCase();
+    const safeFirstName = draft.firstName.trim();
+    const safeLastName = draft.lastName.trim();
+    const safeBusinessName = draft.businessName.trim().replace(/\s+/g, " ");
+    const safeWorkspaceName =
+      draft.workspaceName.trim().replace(/\s+/g, " ") || safeBusinessName;
+    const safeCountry = draft.country.trim() || "United States";
+    const safeWebsiteUrl = normalizeOfferingUrl(draft.offering.websiteUrl);
+
+    const selectedRole = PROFESSIONAL_ROLE_OPTIONS.find(
+      (option) => option.value === draft.professionalRole,
+    );
+
+    const selectedTeamSize = TEAM_SIZES.find(
+      (item) => item.value === draft.teamSize,
+    );
+
+    const usesNoTools =
+      draft.tools.length === 1 &&
+      draft.tools[0] === "I don't use any tools";
+
+    const offering: OfferingState = {
+      ...draft.offering,
+      websiteUrl: safeWebsiteUrl,
+      name: draft.offering.name.trim(),
+      type: draft.offering.type.trim(),
+      industry: draft.offering.industry.trim(),
+      description: draft.offering.description.trim(),
+      targetCustomers: draft.offering.targetCustomers,
+      problemsSolved: draft.offering.problemsSolved,
+      buyingSignals: draft.offering.buyingSignals,
+      targetDetails: draft.offering.targetDetails,
+    };
+
+    /*
+     * Save edits back to the exact same WorkSpace.businessProfile path used by
+     * the customer's Business settings and lead discovery.
+     */
+    const businessProfile = {
+      offering: offering.name,
+      description: offering.description,
+      targetCustomers: offering.targetCustomers,
+      customerProblems: offering.problemsSolved,
+      buyingSignals: offering.buyingSignals,
+      targetDetails: offering.targetDetails,
+      industry: offering.industry,
+      offeringType: offering.type,
+      websiteUrl: offering.websiteUrl,
+      sourcePages: offering.sourcePages,
+      researchConfidence: offering.confidence,
+      researchProvider: offering.provider,
+      researchModel: offering.model,
+      researchedAt: offering.analyzed ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
+    const ownerProfile = {
+      firstName: safeFirstName,
+      lastName: safeLastName,
+      fullName: `${safeFirstName} ${safeLastName}`.trim(),
+      email: safeOwnerEmail,
+      role: "owner",
+      professionalRole: draft.professionalRole,
+      professionalRoleLabel: selectedRole?.label || "",
+      status: "pending_claim",
+    };
+
+    setCreating(true);
+    setError("");
+
+    try {
+      const organisationRef = doc(
+        db,
+        "Organisation",
+        editBase.organisationId,
+      );
+
+      const workspaceRef = doc(
+        db,
+        "Organisation",
+        editBase.organisationId,
+        "WorkSpace",
+        editBase.workspaceId,
+      );
+
+      const batch = writeBatch(db);
+
+      batch.set(
+        organisationRef,
+        {
+          name: safeBusinessName,
+          businessName: safeBusinessName,
+          companyName: safeBusinessName,
+          ownerEmail: safeOwnerEmail,
+          pendingOwnerEmail: safeOwnerEmail,
+          pendingOwnerProfile: ownerProfile,
+          country: safeCountry,
+          teamSize: draft.teamSize,
+          teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
+          offering,
+          companyType: offering.type || null,
+          industry: offering.industry || null,
+          tools: draft.tools,
+          usesNoTools,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      batch.set(
+        workspaceRef,
+        {
+          name: safeWorkspaceName,
+          workspaceName: safeWorkspaceName,
+          businessName: safeBusinessName,
+          companyName: safeBusinessName,
+          ownerEmail: safeOwnerEmail,
+          pendingOwnerEmail: safeOwnerEmail,
+          pendingOwnerProfile: ownerProfile,
+          country: safeCountry,
+          teamSize: draft.teamSize,
+          teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
+          offering,
+          businessProfile,
+          companyWebsite: safeWebsiteUrl,
+          companyType: offering.type || null,
+          industry: offering.industry || null,
+          tools: draft.tools,
+          usesNoTools,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      await batch.commit();
+
+      const updatedBase: CustomerBase = {
+        ...editBase,
+        companyName: safeBusinessName,
+        ownerEmail: safeOwnerEmail,
+        country: safeCountry,
+      };
+
+      onUpdated?.(updatedBase);
+
+      setStep(0);
+      setDraft(emptyCreateBaseDraft());
+      setError("");
+      setCreatedResult(null);
+      setCreating(false);
+      onClose();
+    } catch (cause) {
+      console.error("Could not update customer base:", cause);
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "Could not update the customer base.",
+      );
+      setCreating(false);
+    }
+  }
+
   function openCreatedBase() {
     if (!createdResult) return;
     const entered = enterCustomerBase({
@@ -705,14 +1174,18 @@ export default function CreateCustomerBasePanel({
         className="fixed bottom-[5px] right-[8px] top-[5px] z-[99999] w-[min(1080px,calc(100vw-245px))] overflow-hidden rounded-[14px] border border-[#E8E8EA] bg-white text-[#666] shadow-[0_20px_80px_rgba(15,23,42,0.14)] max-md:left-[5px] max-md:right-[5px] max-md:w-auto"
         role="dialog"
         aria-modal="true"
-        aria-label="Create customer base"
+        aria-label={editBase ? "Edit customer base" : "Create customer base"}
       >
         <div className="flex h-full flex-col bg-white">
           <header className="flex h-[64px] shrink-0 items-center justify-between border-b border-[#ECECEE] px-6">
             <div className="min-w-0">
               <div className="flex items-center gap-2.5">
                 <h2 className="truncate text-[15px] font-[550] tracking-[-0.015em] text-[#202126]">
-                  {createdResult ? "Customer base created" : "Create customer base"}
+                  {createdResult
+                    ? "Customer base created"
+                    : editBase
+                      ? "Edit customer base"
+                      : "Create customer base"}
                 </h2>
                 {!createdResult ? (
                   <span className="rounded-[5px] bg-[#F2F2F3] px-2 py-0.5 text-[10.5px] font-[550] text-[#8B8C91]">
@@ -723,14 +1196,16 @@ export default function CreateCustomerBasePanel({
               <p className="mt-0.5 truncate text-[11.5px] text-[#97989C]">
                 {createdResult
                   ? "The workspace is ready for internal admin work. Customer access stays pending."
-                  : "Complete the same onboarding data you would normally collect during signup."}
+                  : editBase
+                    ? "Update the customer information stored in this base."
+                    : "Complete the same onboarding data you would normally collect during signup."}
               </p>
             </div>
 
             <button
               type="button"
               onClick={resetAndClose}
-              disabled={creating || analyzing}
+              disabled={creating || analyzing || loadingExisting}
               className="grid h-8 w-8 shrink-0 place-items-center rounded-[7px] text-[#77787D] transition hover:bg-black/[0.045] hover:text-[#2D2E32] disabled:opacity-40"
               aria-label="Close"
             >
@@ -748,7 +1223,11 @@ export default function CreateCustomerBasePanel({
           ) : null}
 
           <div className="min-h-0 flex-1 overflow-hidden">
-            {createdResult ? (
+            {loadingExisting ? (
+              <div className="flex h-full items-center justify-center text-[12.5px] text-[#8A8B90]">
+                Loading customer base…
+              </div>
+            ) : createdResult ? (
               <CreatedState
                 result={createdResult}
                 onOpenDashboard={openCreatedBase}
@@ -826,7 +1305,10 @@ export default function CreateCustomerBasePanel({
                       <WorkspaceStep draft={draft} patchDraft={patchDraft} />
                     ) : null}
                     {currentStep.id === "review" ? (
-                      <ReviewStep draft={draft} />
+                      <ReviewStep
+                        draft={draft}
+                        editing={Boolean(editBase)}
+                      />
                     ) : null}
 
                     {error ? (
@@ -845,7 +1327,7 @@ export default function CreateCustomerBasePanel({
               <button
                 type="button"
                 onClick={step === 0 ? resetAndClose : goBack}
-                disabled={creating || analyzing}
+                disabled={creating || analyzing || loadingExisting}
                 className="inline-flex h-9 items-center gap-1.5 rounded-[7px] border border-[#DADADD] bg-white px-3 text-[12.5px] font-[520] text-[#5D5E63] transition hover:bg-[#FAFAFA] disabled:opacity-45"
               >
                 {step > 0 ? <ArrowLeft className="h-3.5 w-3.5" /> : null}
@@ -855,18 +1337,30 @@ export default function CreateCustomerBasePanel({
               {currentStep.id === "review" ? (
                 <button
                   type="button"
-                  onClick={() => void createCustomerBase()}
-                  disabled={creating || analyzing}
+                  onClick={() =>
+                    void (
+                      editBase
+                        ? updateCustomerBase()
+                        : createCustomerBase()
+                    )
+                  }
+                  disabled={creating || analyzing || loadingExisting}
                   className="inline-flex h-9 items-center gap-2 rounded-[7px] bg-[#202126] px-4 text-[12.5px] font-[560] text-white shadow-[0_1px_2px_rgba(0,0,0,0.08)] transition hover:bg-black disabled:cursor-not-allowed disabled:bg-[#D8D8DA]"
                 >
-                  {creating ? "Creating base…" : "Create customer base"}
+                  {creating
+                    ? editBase
+                      ? "Saving changes…"
+                      : "Creating base…"
+                    : editBase
+                      ? "Save changes"
+                      : "Create customer base"}
                   {!creating ? <ChevronRight className="h-3.5 w-3.5" /> : null}
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={continueFlow}
-                  disabled={creating || analyzing}
+                  disabled={creating || analyzing || loadingExisting}
                   className="inline-flex h-9 items-center gap-2 rounded-[7px] bg-[#202126] px-4 text-[12.5px] font-[560] text-white shadow-[0_1px_2px_rgba(0,0,0,0.08)] transition hover:bg-black disabled:cursor-not-allowed disabled:bg-[#D8D8DA]"
                 >
                   Continue
@@ -1193,7 +1687,7 @@ function OfferingStep({
   const offering = draft.offering;
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-6">
       <div>
         <FieldLabel>Website</FieldLabel>
         <div className="mt-1.5 flex gap-2">
@@ -1215,18 +1709,12 @@ function OfferingStep({
             {analyzing ? "Analyzing…" : "Analyze"}
           </button>
         </div>
+        <p className="mt-1.5 text-[11px] leading-4 text-[#A0A1A6]">
+          Analyze can prefill the knowledge below. Every field remains editable.
+        </p>
       </div>
 
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
-        <label>
-          <FieldLabel>Offering</FieldLabel>
-          <input
-            className={inputClass}
-            value={offering.name}
-            onChange={(event) => patchOffering({ name: event.target.value })}
-            placeholder="Customer acquisition platform"
-          />
-        </label>
         <label>
           <FieldLabel>Type</FieldLabel>
           <input
@@ -1236,54 +1724,121 @@ function OfferingStep({
             placeholder="SaaS"
           />
         </label>
+
+        <label>
+          <FieldLabel>Industry</FieldLabel>
+          <input
+            className={inputClass}
+            value={offering.industry}
+            onChange={(event) => patchOffering({ industry: event.target.value })}
+            placeholder="Software"
+          />
+        </label>
       </div>
 
-      <label>
-        <FieldLabel>Industry</FieldLabel>
-        <input
-          className={inputClass}
-          value={offering.industry}
-          onChange={(event) => patchOffering({ industry: event.target.value })}
-          placeholder="Software"
-        />
-      </label>
+      <div className="border-t border-[#ECECEE] pt-6">
+        <div className="mb-5">
+          <p className="text-[12.5px] font-[600] text-[#3A3B40]">
+            Lead discovery knowledge
+          </p>
+          <p className="mt-1 text-[11.5px] leading-[18px] text-[#929398]">
+            These fields are saved to this customer&apos;s WorkSpace businessProfile
+            and are the same knowledge used by Bantico when sourcing leads.
+          </p>
+        </div>
 
-      <label>
-        <FieldLabel>What they sell</FieldLabel>
-        <textarea
-          rows={4}
-          className={textareaClass}
-          value={offering.description}
-          onChange={(event) => patchOffering({ description: event.target.value })}
-          placeholder="Describe the product or service..."
-        />
-      </label>
+        <div className="flex flex-col gap-5">
+          <label>
+            <FieldLabel>What you sell</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.name}
+              onChange={(event) => patchOffering({ name: event.target.value })}
+              placeholder="Example: AI recruiting platform for sourcing, outreach and candidate tracking."
+            />
+          </label>
 
-      <label>
-        <FieldLabel>Ideal customers</FieldLabel>
-        <textarea
-          rows={3}
-          className={textareaClass}
-          value={offering.targetCustomers.join(", ")}
-          onChange={(event) =>
-            patchOffering({ targetCustomers: splitList(event.target.value) })
-          }
-          placeholder="startup founder, SaaS founder, agency owner"
-        />
-      </label>
+          <label>
+            <FieldLabel>About your business</FieldLabel>
+            <textarea
+              rows={4}
+              className={textareaClass}
+              value={offering.description}
+              onChange={(event) =>
+                patchOffering({ description: event.target.value })
+              }
+              placeholder="Explain what the product does, how it works, and what makes it useful."
+            />
+          </label>
 
-      <label>
-        <FieldLabel>Customer problems</FieldLabel>
-        <textarea
-          rows={3}
-          className={textareaClass}
-          value={offering.problemsSolved.join(", ")}
-          onChange={(event) =>
-            patchOffering({ problemsSolved: splitList(event.target.value) })
-          }
-          placeholder="finding customers, lead generation, customer acquisition"
-        />
-      </label>
+          <label>
+            <FieldLabel>Ideal customers</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.targetCustomers.join(", ")}
+              onChange={(event) =>
+                patchOffering({
+                  targetCustomers: splitList(event.target.value),
+                })
+              }
+              placeholder="startup founders, recruiters, agencies, B2B SaaS teams"
+            />
+            <span className="mt-1.5 block text-[11px] leading-4 text-[#A0A1A6]">
+              Separate multiple values with commas or new lines.
+            </span>
+          </label>
+
+          <label>
+            <FieldLabel>Customer problems</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.problemsSolved.join(", ")}
+              onChange={(event) =>
+                patchOffering({
+                  problemsSolved: splitList(event.target.value),
+                })
+              }
+              placeholder="manual prospecting, finding qualified buyers, slow outreach"
+            />
+            <span className="mt-1.5 block text-[11px] leading-4 text-[#A0A1A6]">
+              These save as businessProfile.customerProblems.
+            </span>
+          </label>
+
+          <label>
+            <FieldLabel>Buying signals</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.buyingSignals.join(", ")}
+              onChange={(event) =>
+                patchOffering({
+                  buyingSignals: splitList(event.target.value),
+                })
+              }
+              placeholder="asking for recommendations, looking for an alternative, unhappy with a current tool"
+            />
+          </label>
+
+          <label>
+            <FieldLabel>Targeting</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.targetDetails.join(", ")}
+              onChange={(event) =>
+                patchOffering({
+                  targetDetails: splitList(event.target.value),
+                })
+              }
+              placeholder="Singapore, SME, bookkeeping, payroll, CRM"
+            />
+          </label>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1343,7 +1898,13 @@ function WorkspaceStep({
   );
 }
 
-function ReviewStep({ draft }: { draft: CreateBaseDraft }) {
+function ReviewStep({
+  draft,
+  editing,
+}: {
+  draft: CreateBaseDraft;
+  editing: boolean;
+}) {
   return (
     <div className="flex flex-col gap-5">
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
@@ -1368,10 +1929,14 @@ function ReviewStep({ draft }: { draft: CreateBaseDraft }) {
           </span>
           <div>
             <p className="text-[12.5px] font-[600] text-[#3D3B78]">
-              Create the base now, connect the customer later
+              {editing
+                ? "Update this existing customer base"
+                : "Create the base now, connect the customer later"}
             </p>
             <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
-              This creates the real Organisation and WorkSpace with their onboarding data. Reddit, customer login and the invite email stay pending for now. You can still enter the customer dashboard as Bantico admin.
+              {editing
+                ? "Saving changes updates this same Organisation and WorkSpace. It does not create a new customer base."
+                : "This creates the real Organisation and WorkSpace with their onboarding data. Reddit, customer login and the invite email stay pending for now. You can still enter the customer dashboard as Bantico admin."}
             </p>
           </div>
         </div>
@@ -1379,7 +1944,7 @@ function ReviewStep({ draft }: { draft: CreateBaseDraft }) {
 
       <div className="rounded-[10px] border border-[#E8E8EA] bg-[#FAFAFA] p-4">
         <p className="text-[11px] font-[650] uppercase tracking-[0.07em] text-[#A0A1A6]">
-          Status after creation
+          {editing ? "Current base setup" : "Status after creation"}
         </p>
         <div className="mt-3 flex flex-col gap-2">
           <StatusRow label="Profile & business data" done />

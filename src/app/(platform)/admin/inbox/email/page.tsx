@@ -2,22 +2,22 @@
 
 import React, {
   type FormEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import Avatar from "boring-avatars";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import {
-  addDoc,
   collection,
   doc,
   getDoc,
-  increment,
+  getDocs,
+  limit,
   onSnapshot,
-  serverTimestamp,
-  setDoc,
+  query as firestoreQuery,
+  where,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -45,10 +45,10 @@ import {
   MessageSquare,
   MoreHorizontal,
   Paperclip,
+  RefreshCw,
   Reply,
   Rows3,
   Search,
-  Send,
   Sparkles,
   Star,
   Tag,
@@ -57,6 +57,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { Send12 } from "reicon-react";
 
 import { auth, db } from "@/lib/firebaseClient";
 import {
@@ -64,11 +65,18 @@ import {
   trackMixpanel,
 } from "@/components/analytics/MixpanelAnalytics";
 
-const CUSTOMER_SUPPORT_ROOT = [
-  "BanticoTeam",
-  "CustomerSupport",
-  "users",
-] as const;
+const SYNC_GMAIL_INBOX_URL =
+  process.env.NEXT_PUBLIC_SYNC_GMAIL_INBOX_URL ||
+  "https://syncgmailinbox-d75swaux4a-ey.a.run.app";
+
+const SEND_GMAIL_URL =
+  process.env.NEXT_PUBLIC_SEND_GMAIL_URL ||
+  "https://sendgmail-d75swaux4a-ey.a.run.app";
+
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+
+const SYNCED_USERS_THIS_PAGE_LOAD = new Set<string>();
 
 export type ConversationItem = {
   id: string;
@@ -83,11 +91,6 @@ export type ConversationItem = {
   messageCount: number;
   participantEmail?: string;
   participantName?: string;
-  organisationId?: string;
-  workspaceId?: string;
-  peopleId: string;
-  boringAvatar?: SavedBoringAvatar;
-  preferBoringAvatar?: boolean;
   redditUsername?: string;
   relationshipId?: string;
   sourceRelationshipPlatform?: string;
@@ -95,21 +98,7 @@ export type ConversationItem = {
   unread: boolean;
 };
 
-type SavedBoringAvatar = {
-  seed: string;
-  colors: string[];
-  variant: SavedBoringAvatarVariant;
-};
-
-type SavedBoringAvatarVariant =
-  | "marble"
-  | "beam"
-  | "pixel"
-  | "sunset"
-  | "ring"
-  | "bauhaus";
-
-export type RedditMessageItem = {
+export type EmailMessageItem = {
   id: string;
   message: string;
   senderName?: string;
@@ -139,6 +128,37 @@ type RightTab =
   | "notes"
   | "tasks"
   | "files";
+
+type GmailSyncResult = {
+  success?: boolean;
+  accountEmail?: string;
+  threadsFetched?: number;
+  threadsStored?: number;
+  relationshipsMatched?: number;
+  needsReplyCount?: number;
+  unreadCount?: number;
+};
+
+type SendGmailResult = {
+  success?: boolean;
+  id?: string;
+  messageId?: string;
+  threadId?: string;
+};
+
+type WorkspaceIds = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+type CallableResponse<T> = {
+  result?: T;
+  error?: {
+    message?: string;
+    status?: string;
+    details?: unknown;
+  };
+};
 
 type RightTabDefinition = {
   id: RightTab;
@@ -184,6 +204,107 @@ const RIGHT_TABS: RightTabDefinition[] = [
     icon: FolderOpen,
   },
 ];
+
+
+type PillTone =
+  | "purple"
+  | "pink"
+  | "cherry"
+  | "red"
+  | "vermilion"
+  | "orange"
+  | "amber"
+  | "yellow"
+  | "lime"
+  | "shamrock"
+  | "green"
+  | "teal"
+  | "mint"
+  | "turquoise"
+  | "sky"
+  | "blue"
+  | "indigo"
+  | "sapphire"
+  | "violet"
+  | "grape";
+
+const PILL_STYLES: Record<PillTone, { bg: string; text: string }> = {
+  purple: { bg: "#F1EAFF", text: "#7A49C6" },
+  pink: { bg: "#F9E3F1", text: "#B73E8B" },
+  cherry: { bg: "#FBE5EC", text: "#BE3B63" },
+  red: { bg: "#FBE5E4", text: "#C84A3D" },
+  vermilion: { bg: "#FAE8E0", text: "#C85E33" },
+  orange: { bg: "#F8E9DE", text: "#C06B1C" },
+  amber: { bg: "#F6EDD9", text: "#A87712" },
+  yellow: { bg: "#F2ECC9", text: "#9A8611" },
+  lime: { bg: "#E7F3D9", text: "#5E8F18" },
+  shamrock: { bg: "#DFF6E3", text: "#269B49" },
+  green: { bg: "#DDF7E8", text: "#15995B" },
+  teal: { bg: "#D9F6EF", text: "#157E76" },
+  mint: { bg: "#DCF6F1", text: "#1C8A7C" },
+  turquoise: { bg: "#D8F4F7", text: "#127E96" },
+  sky: { bg: "#DDF2FA", text: "#2588B5" },
+  blue: { bg: "#DDEEFE", text: "#2974D1" },
+  indigo: { bg: "#DFEBFE", text: "#3D68C4" },
+  sapphire: { bg: "#DFE8FE", text: "#4566C9" },
+  violet: { bg: "#ECE9FD", text: "#6854C8" },
+  grape: { bg: "#EEE6FE", text: "#6F4FC8" },
+};
+
+function getStageTone(stage: LeadDetails["stage"]): PillTone {
+  switch (stage) {
+    case "New lead":
+      return "amber";
+    case "Replied":
+      return "sky";
+    case "Qualified":
+      return "mint";
+    case "Meeting":
+      return "violet";
+    default:
+      return "grape";
+  }
+}
+
+function getSourceTone(source: string): PillTone {
+  const value = source.trim().toLowerCase();
+
+  if (value.includes("email") || value.includes("gmail")) return "blue";
+  if (value.includes("comment")) return "teal";
+  if (value.includes("chat") || value.includes("reddit")) return "grape";
+  return "indigo";
+}
+
+function PastelPill({
+  tone,
+  children,
+  icon,
+  size = "md",
+}: {
+  tone: PillTone;
+  children: React.ReactNode;
+  icon?: React.ReactNode;
+  size?: "sm" | "md";
+}) {
+  const style = PILL_STYLES[tone];
+
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 rounded-[8px] font-[600] ${
+        size === "sm"
+          ? "h-[22px] px-[8px] text-[11px] leading-none"
+          : "h-[24px] px-[9px] text-[11.5px] leading-none"
+      }`}
+      style={{
+        backgroundColor: style.bg,
+        color: style.text,
+      }}
+    >
+      {icon ? <span className="grid place-items-center">{icon}</span> : null}
+      <span className="truncate">{children}</span>
+    </span>
+  );
+}
 
 function readString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -259,11 +380,6 @@ function normalizeAvatarUrl(value: string) {
 
 function extractStoredAvatarUrl(data: DocumentData) {
   const avatar = readNestedString(data, [
-    ["profileImageUrl"],
-    ["profilePhotoUrl"],
-    ["photoURL"],
-    ["photoUrl"],
-    ["imageUrl"],
     ["participantPicture"],
     ["participantAvatar"],
     ["participantAvatarUrl"],
@@ -296,45 +412,6 @@ function extractStoredAvatarUrl(data: DocumentData) {
   ]);
 
   return normalizeAvatarUrl(avatar) || undefined;
-}
-
-function extractSavedBoringAvatar(data: DocumentData) {
-  const rawAvatar = data.boringAvatar;
-
-  if (
-    !rawAvatar ||
-    typeof rawAvatar !== "object" ||
-    Array.isArray(rawAvatar)
-  ) {
-    return undefined;
-  }
-
-  const avatar = rawAvatar as Record<string, unknown>;
-  const seed = readString(avatar.seed) || readString(avatar.name);
-  const colors = Array.isArray(avatar.colors)
-    ? avatar.colors.map(readString).filter(Boolean)
-    : [];
-  const storedVariant = readString(avatar.variant).toLowerCase();
-  const variant = [
-    "marble",
-    "beam",
-    "pixel",
-    "sunset",
-    "ring",
-    "bauhaus",
-  ].includes(storedVariant)
-    ? (storedVariant as SavedBoringAvatarVariant)
-    : undefined;
-
-  if (!seed || colors.length === 0 || !variant) {
-    return undefined;
-  }
-
-  return {
-    seed,
-    colors,
-    variant,
-  } satisfies SavedBoringAvatar;
 }
 
 function readMessageText(value: unknown): string {
@@ -470,83 +547,32 @@ function mapConversationDocument(
 ): ConversationItem {
   const data = snapshot.data();
 
-  const organisationId =
-    readString(data.organisationId) ||
-    readString(data.organizationId) ||
-    readString(data.organisationID) ||
-    readString(data.organizationID) ||
-    readString(data.organisation_id) ||
-    readString(data.organization_id) ||
-    readNestedString(data, [
-      ["workspace", "organisationId"],
-      ["workspace", "organizationId"],
-      ["context", "organisationId"],
-      ["context", "organizationId"],
-    ]) ||
-    undefined;
-
-  const workspaceId =
-    readString(data.workspaceId) ||
-    readString(data.workSpaceId) ||
-    readString(data.workspaceID) ||
-    readString(data.workSpaceID) ||
-    readString(data.workspace_id) ||
-    readNestedString(data, [
-      ["workspace", "workspaceId"],
-      ["workspace", "workSpaceId"],
-      ["context", "workspaceId"],
-      ["context", "workSpaceId"],
-    ]) ||
-    undefined;
-
-  const peopleId =
-    readString(data.peopleId) ||
-    readString(data.personId) ||
-    readString(data.userId) ||
-    readString(data.uid) ||
-    readNestedString(data, [
-      ["participant", "peopleId"],
-      ["participant", "personId"],
-      ["participant", "userId"],
-      ["participant", "uid"],
-    ]) ||
-    snapshot.id;
-
   const participantEmail =
-    readString(data.participantEmail) ||
-    readString(data.userEmail) ||
-    readString(data.email) ||
-    undefined;
+    readString(data.participantEmail) || undefined;
 
   const participantName =
-    readString(data.participantName) ||
-    readString(data.userName) ||
-    readString(data.displayName) ||
-    readString(data.fullName) ||
-    readString(data.name) ||
-    undefined;
+    readString(data.participantName) || undefined;
 
   const redditUsername =
-    normalizeRedditUsername(readString(data.redditUsername)) || undefined;
+    normalizeRedditUsername(
+      readString(data.redditUsername),
+    ) || undefined;
 
   const displayName =
-    participantName ||
-    participantEmail ||
-    (redditUsername ? `u/${redditUsername}` : snapshot.id);
+    redditUsername
+      ? `u/${redditUsername}`
+      : participantName ||
+        participantEmail ||
+        "Unknown sender";
 
   const lastActivityAt =
     readNumber(data.lastActivityAtMs) ||
     toMillis(data.lastActivityAt) ||
-    toMillis(data.lastMessageAt) ||
-    toMillis(data.updatedAt) ||
-    toMillis(data.createdAt);
+    toMillis(data.updatedAt);
 
   const preview =
-    readMessageText(data.lastMessage) ||
     readString(data.preview) ||
     readString(data.snippet) ||
-    readString(data.lastMessageText) ||
-    readString(data.lastMessagePreview) ||
     "No message preview";
 
   return {
@@ -555,142 +581,311 @@ function mapConversationDocument(
     username: displayName,
     subject:
       readString(data.subject) ||
-      readString(data.title) ||
-      "Bantico support conversation",
+      "(no subject)",
     preview,
     fullMessage: preview,
     date: formatChatDate(lastActivityAt),
-    avatarUrl: undefined,
     lastActivityAt,
     messageCount:
-      readNumber(data.messageCount) ||
-      readNumber(data.messagesCount),
+      readNumber(data.messageCount),
     participantEmail,
     participantName,
-    organisationId,
-    workspaceId,
-    peopleId,
     redditUsername,
-    relationshipId: readString(data.relationshipId) || undefined,
+    relationshipId:
+      readString(data.relationshipId) || undefined,
     sourceRelationshipPlatform:
       readString(data.sourceRelationshipPlatform) || undefined,
     needsReply:
-      data.needsReply === true ||
-      readString(data.lastSenderRole).toLowerCase() === "customer" ||
-      readString(data.lastSenderType).toLowerCase() === "customer",
-    unread: data.unread === true || readNumber(data.unreadCount) > 0,
+      data.needsReply === true,
+    unread:
+      data.unread === true,
   };
-}
-async function loadPeopleAvatar(
-  conversation: ConversationItem,
-): Promise<ConversationItem> {
-  try {
-    const currentUser = auth.currentUser;
-
-    if (!currentUser) {
-      return conversation;
-    }
-
-    /*
-     * The customer-support document id is the Firebase UID.
-     * Older support documents were created with workspaceId: null and
-     * without organisationId, so the browser cannot reliably construct
-     * Organisation/{org}/WorkSpace/{workspace}/People/{uid}.
-     *
-     * Resolve the People document on the server with Firebase Admin instead.
-     */
-    const idToken = await currentUser.getIdToken();
-
-    const response = await fetch("/api/admin/people-avatar", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({
-        userId: conversation.peopleId || conversation.firestoreId,
-        email: conversation.participantEmail || "",
-      }),
-    });
-
-    if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
-
-      console.error("Could not load People avatar:", {
-        status: response.status,
-        body: errorBody,
-        userId: conversation.peopleId || conversation.firestoreId,
-      });
-
-      return conversation;
-    }
-
-    const payload = (await response.json()) as {
-      boringAvatar?: SavedBoringAvatar;
-      avatarUrl?: string;
-    };
-
-    const boringAvatar = payload.boringAvatar;
-    const avatarUrl = payload.avatarUrl;
-
-    return {
-      ...conversation,
-      boringAvatar,
-      avatarUrl: boringAvatar ? undefined : avatarUrl,
-      preferBoringAvatar: Boolean(boringAvatar),
-    };
-  } catch (error) {
-    console.error("Could not load People avatar:", error);
-    return conversation;
-  }
 }
 
 function mapMessageDocument(
   snapshot: QueryDocumentSnapshot<DocumentData>,
-): RedditMessageItem {
+): EmailMessageItem {
   const data = snapshot.data();
-  const senderRole =
-    readString(data.senderRole) ||
-    readString(data.senderType) ||
-    readString(data.authorRole) ||
-    readString(data.role) ||
-    readString(data.sender);
-  const sentBySupport =
-    data.isAdmin === true ||
-    data.fromAdmin === true ||
-    /admin|support|agent|bantico|team/i.test(senderRole);
 
   return {
     id: snapshot.id,
     message:
       readString(data.textBody) ||
-      readMessageText(data.message) ||
-      readMessageText(data.text) ||
-      readMessageText(data.body) ||
-      readMessageText(data.content) ||
       readString(data.snippet) ||
+      readMessageText(data.body) ||
       "No message body",
     senderName:
       readString(data.senderName) ||
-      readString(data.authorName) ||
-      readString(data.displayName) ||
       undefined,
-    senderEmail: readString(data.senderEmail) || undefined,
+    senderEmail:
+      readString(data.senderEmail) ||
+      undefined,
     direction:
       readString(data.direction) ||
-      (sentBySupport ? "outgoing" : "incoming"),
-    subject: readString(data.subject) || undefined,
+      undefined,
+    subject:
+      readString(data.subject) ||
+      undefined,
     createdAt:
       readNumber(data.internalDateMs) ||
       toMillis(data.createdAt) ||
-      toMillis(data.sentAt) ||
-      toMillis(data.timestamp) ||
       toMillis(data.updatedAt),
   };
 }
 
 function isOutgoingMessage(direction?: string) {
   return /outgoing|outbound|sent|self/i.test(direction ?? "");
+}
+
+async function callGmailInboxSync(
+  user: User,
+): Promise<GmailSyncResult> {
+  const {
+    organisationId,
+    workspaceId,
+  } = await resolveWorkspaceIds(user.uid);
+
+  const idToken =
+    await user.getIdToken();
+
+  const response =
+    await fetch(
+      SYNC_GMAIL_INBOX_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization:
+            `Bearer ${idToken}`,
+          "Content-Type":
+            "application/json",
+        },
+        body:
+          JSON.stringify({
+            data: {
+              organisationId,
+              workspaceId,
+              maxResults: 50,
+            },
+          }),
+      },
+    );
+
+  const payload =
+    (await response
+      .json()
+      .catch(() => ({}))) as
+      CallableResponse<GmailSyncResult>;
+
+  if (
+    !response.ok ||
+    payload.error ||
+    !payload.result?.success
+  ) {
+    throw new Error(
+      payload.error?.message ||
+        `Gmail sync failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result;
+}
+
+async function resolveWorkspaceIds(userId: string): Promise<WorkspaceIds> {
+  if (typeof window !== "undefined") {
+    const sessionOrganisationId =
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY)?.trim() || "";
+    const sessionWorkspaceId =
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY)?.trim() || "";
+
+    if (sessionOrganisationId && sessionWorkspaceId) {
+      return {
+        organisationId: sessionOrganisationId,
+        workspaceId: sessionWorkspaceId,
+      };
+    }
+  }
+
+  const userSnapshot = await getDoc(doc(db, "users", userId));
+  const userData = userSnapshot.exists() ? userSnapshot.data() : {};
+
+  const userOrganisationId =
+    readString(userData.organisationId) ||
+    readString(userData.organizationId) ||
+    readNestedString(userData, [
+      ["onboarding", "organisationId"],
+      ["onboarding", "organizationId"],
+    ]);
+
+  const userWorkspaceId =
+    readString(userData.workspaceId) ||
+    readString(userData.currentWorkspaceId) ||
+    readNestedString(userData, [
+      ["onboarding", "workspaceId"],
+      ["onboarding", "currentWorkspaceId"],
+    ]);
+
+  if (userOrganisationId && userWorkspaceId) {
+    if (typeof window !== "undefined") {
+      window.sessionStorage.setItem(
+        ORGANISATION_ID_KEY,
+        userOrganisationId,
+      );
+      window.sessionStorage.setItem(
+        WORKSPACE_ID_KEY,
+        userWorkspaceId,
+      );
+    }
+
+    return {
+      organisationId: userOrganisationId,
+      workspaceId: userWorkspaceId,
+    };
+  }
+
+  const organisationSnapshot = await getDocs(
+    firestoreQuery(
+      collection(db, "Organisation"),
+      where("ownerUid", "==", userId),
+      limit(1),
+    ),
+  );
+
+  const organisationDocument = organisationSnapshot.docs[0];
+
+  if (organisationDocument) {
+    const organisationId = organisationDocument.id;
+    const organisationData = organisationDocument.data();
+    let workspaceId =
+      readString(organisationData.currentWorkspaceId) ||
+      (typeof window !== "undefined"
+        ? window.localStorage.getItem("bantico:selectedWorkspaceId")?.trim() ||
+          window.localStorage.getItem("workspaceId")?.trim() ||
+          ""
+        : "");
+
+    if (!workspaceId) {
+      const workspaceSnapshot = await getDocs(
+        firestoreQuery(
+          collection(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+          ),
+          where("ownerUid", "==", userId),
+          limit(1),
+        ),
+      );
+
+      workspaceId = workspaceSnapshot.docs[0]?.id || "";
+    }
+
+    if (workspaceId) {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem(
+          ORGANISATION_ID_KEY,
+          organisationId,
+        );
+        window.sessionStorage.setItem(
+          WORKSPACE_ID_KEY,
+          workspaceId,
+        );
+      }
+
+      return {
+        organisationId,
+        workspaceId,
+      };
+    }
+  }
+
+  throw new Error(
+    "Your Bantico organisation or workspace could not be found.",
+  );
+}
+
+async function callSendGmail({
+  user,
+  conversation,
+  to,
+  subject,
+  body,
+}: {
+  user: User;
+  conversation: ConversationItem;
+  to: string;
+  subject: string;
+  body: string;
+}): Promise<SendGmailResult & WorkspaceIds> {
+  const { organisationId, workspaceId } =
+    await resolveWorkspaceIds(user.uid);
+
+  const idToken = await user.getIdToken();
+
+  const requestData = {
+    organisationId,
+    workspaceId,
+    ownerUidForReads: user.uid,
+    to,
+    subject,
+    body,
+    leadName: conversation.username,
+    relationshipId: conversation.firestoreId,
+    source: "reddit_chat",
+  };
+
+  const response = await fetch(SEND_GMAIL_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    /*
+     * Keep the top-level fields for the existing HTTP sendGmail function
+     * and include the same payload under `data` for callable-compatible
+     * handlers. Extra fields are ignored by either style.
+     */
+    body: JSON.stringify({
+      ...requestData,
+      data: requestData,
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as
+    | (SendGmailResult & { error?: string | { message?: string } })
+    | {
+        result?: SendGmailResult;
+        error?: string | { message?: string };
+      };
+
+  const result =
+    "result" in payload && payload.result
+      ? payload.result
+      : (payload as SendGmailResult);
+
+  const errorValue =
+    "error" in payload ? payload.error : undefined;
+  const errorMessage =
+    typeof errorValue === "string"
+      ? errorValue
+      : errorValue?.message;
+
+  const confirmed =
+    result?.success === true ||
+    Boolean(result?.messageId || result?.id);
+
+  if (!response.ok || errorMessage || !confirmed) {
+    throw new Error(
+      errorMessage ||
+        `Gmail did not confirm that the email was sent (${response.status}).`,
+    );
+  }
+
+  return {
+    ...result,
+    organisationId,
+    workspaceId,
+  };
 }
 
 function cleanExtractedValue(value?: string) {
@@ -751,7 +946,7 @@ function extractExternalWebsite(text: string) {
 
 function extractLeadDetails(
   conversation: ConversationItem,
-  messages: RedditMessageItem[],
+  messages: EmailMessageItem[],
 ): LeadDetails {
   const text =
     messages
@@ -760,50 +955,101 @@ function extractLeadDetails(
       .join("\n\n") ||
     conversation.fullMessage ||
     conversation.preview;
-  const website = extractExternalWebsite(text);
-  const nameMatch = text.match(
-    /(?:[Mm]y name is|I['’]m|I am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?=[,.\s])/,
-  );
+
+  const website =
+    extractExternalWebsite(text);
+
+  const nameMatch =
+    text.match(
+      /(?:[Mm]y name is|I['’]m|I am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?=[,.\s])/,
+    );
+
   const fullName =
-    conversation.participantName || cleanExtractedValue(nameMatch?.[1]);
-  const companyMatch = text.match(
-    /(?:our\s+(?:company|product|startup|app)\s+is\s+called|(?:company|product|startup|app)\s+is\s+called|founder\s+of)\s+([A-Z][A-Za-z0-9&_-]*(?:\s+[A-Z][A-Za-z0-9&_-]*){0,3})(?=[.,!?]|$)/,
-  );
-  const company = cleanExtractedValue(companyMatch?.[1]);
-  const roleMatch = text.match(
-    /(?:i'm|i am)\s+(?:the\s+)?(founder|co-founder|ceo|owner|marketing manager|growth lead|developer)/i,
-  );
-  const role = /founder\s+of/i.test(text)
-    ? "Founder"
-    : cleanExtractedValue(roleMatch?.[1]);
+    conversation.participantName ||
+    cleanExtractedValue(
+      nameMatch?.[1],
+    );
+
+  const companyMatch =
+    text.match(
+      /(?:our\s+(?:company|product|startup|app)\s+is\s+called|(?:company|product|startup|app)\s+is\s+called|founder\s+of)\s+([A-Z][A-Za-z0-9&_-]*(?:\s+[A-Z][A-Za-z0-9&_-]*){0,3})(?=[.,!?]|$)/,
+    );
+
+  const company =
+    cleanExtractedValue(
+      companyMatch?.[1],
+    );
+
+  const roleMatch =
+    text.match(
+      /(?:i'm|i am)\s+(?:the\s+)?(founder|co-founder|ceo|owner|marketing manager|growth lead|developer)/i,
+    );
+
+  const role =
+    /founder\s+of/i.test(text)
+      ? "Founder"
+      : cleanExtractedValue(
+          roleMatch?.[1],
+        );
 
   let need: string | undefined;
 
-  if (/social media campaigns?|social media testing/i.test(text)) {
-    need = "Social media campaign validation";
-  } else if (/validat(?:e|ing|ion).*(?:launch|app|product)/i.test(text)) {
-    need = "Product validation";
-  } else if (/website/i.test(text)) {
-    need = "Website support";
-  } else if (/lead generation|finding clients|client acquisition/i.test(text)) {
-    need = "Client acquisition";
+  if (
+    /social media campaigns?|social media testing/i.test(
+      text,
+    )
+  ) {
+    need =
+      "Social media campaign validation";
+  } else if (
+    /validat(?:e|ing|ion).*(?:launch|app|product)/i.test(
+      text,
+    )
+  ) {
+    need =
+      "Product validation";
+  } else if (
+    /website/i.test(text)
+  ) {
+    need =
+      "Website support";
+  } else if (
+    /lead generation|finding clients|client acquisition/i.test(
+      text,
+    )
+  ) {
+    need =
+      "Client acquisition";
   }
 
-  const hasOutgoingMessage = messages.some((message) =>
-    isOutgoingMessage(message.direction),
-  );
+  const hasOutgoingMessage =
+    messages.some(
+      (message) =>
+        isOutgoingMessage(
+          message.direction,
+        ),
+    );
 
   return {
-    redditUsername: conversation.redditUsername || "",
+    redditUsername:
+      conversation.redditUsername ||
+      "",
     fullName,
-    email: conversation.participantEmail,
+    email:
+      conversation.participantEmail,
     company,
     website,
     role,
     location: undefined,
     need,
-    source: conversation.redditUsername ? "Reddit → Support" : "Support",
-    stage: hasOutgoingMessage ? "Replied" : "New lead",
+    source:
+      conversation.redditUsername
+        ? "Reddit → Email"
+        : "Email",
+    stage:
+      hasOutgoingMessage
+        ? "Replied"
+        : "New lead",
   };
 }
 
@@ -854,43 +1100,9 @@ function HeaderButton({
   );
 }
 
-const PASTEL_PILL = {
-  purple: "bg-[#F0E7FF] text-[#7142B7]",
-  pink: "bg-[#F8E4F1] text-[#A12D71]",
-  cherry: "bg-[#F9E4EA] text-[#A12A56]",
-  red: "bg-[#F9E8E4] text-[#A33B2E]",
-  vermilion: "bg-[#FAE9DF] text-[#A74519]",
-  orange: "bg-[#F9EAD9] text-[#A25B08]",
-  amber: "bg-[#F9EED7] text-[#956A05]",
-  yellow: "bg-[#F8F1C7] text-[#7E7200]",
-  lime: "bg-[#EAF5D5] text-[#5D7D08]",
-  shamrock: "bg-[#DDF5D9] text-[#258438]",
-  green: "bg-[#DDF7E7] text-[#18783A]",
-  teal: "bg-[#D7F5EC] text-[#187B69]",
-  mint: "bg-[#D9F7EC] text-[#1A8369]",
-  turquoise: "bg-[#D8F7F5] text-[#137D82]",
-  sky: "bg-[#DFF4FA] text-[#176C8A]",
-  blue: "bg-[#E2F2FB] text-[#1768AE]",
-  indigo: "bg-[#E5F0FB] text-[#2F65AE]",
-  sapphire: "bg-[#E6EEF9] text-[#355EAD]",
-  violet: "bg-[#ECE9FC] text-[#6650B8]",
-  grape: "bg-[#EFEBFA] text-[#674BB0]",
-  neutral: "bg-[#F1F1F3] text-[#66686C]",
-} as const;
-
-const PASTEL_PILL_BASE =
-  "inline-flex h-[20px] shrink-0 items-center justify-center gap-1 rounded-[5px] px-[7px] text-[11px] font-[500] leading-none";
-
-function getStagePillClass(stage: LeadDetails["stage"]) {
-  if (stage === "Qualified") return PASTEL_PILL.green;
-  if (stage === "Meeting") return PASTEL_PILL.amber;
-  if (stage === "Replied") return PASTEL_PILL.sky;
-  return PASTEL_PILL.purple;
-}
-
 function CountBadge({ count }: { count: number }) {
   return (
-    <span className={`${PASTEL_PILL_BASE} min-w-[20px] ${PASTEL_PILL.neutral}`}>
+    <span className="ml-[2px] inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#f0f1f2] px-[4px] text-[10px] font-[500] text-[#7a7d82]">
       {count}
     </span>
   );
@@ -899,42 +1111,37 @@ function CountBadge({ count }: { count: number }) {
 function PersonAvatar({
   username,
   avatarUrl,
-  boringAvatar,
-  preferBoringAvatar: _preferBoringAvatar = false,
   size = 34,
 }: {
   username: string;
   avatarUrl?: string;
-  boringAvatar?: SavedBoringAvatar;
-  preferBoringAvatar?: boolean;
   size?: number;
 }) {
-  const [imageFailed, setImageFailed] = useState(false);
+  const [imageFailed, setImageFailed] =
+    useState(false);
 
   useEffect(() => {
     setImageFailed(false);
   }, [avatarUrl]);
 
-  const showBoringAvatar = Boolean(
-    boringAvatar &&
-      boringAvatar.seed &&
-      boringAvatar.colors.length > 0 &&
-      boringAvatar.variant,
-  );
+  const initial =
+    username
+      .replace(/^u\//i, "")
+      .trim()
+      .charAt(0)
+      .toUpperCase() ||
+    "@";
 
   return (
     <div
-      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#ececef]"
-      style={{ width: size, height: size }}
+      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#E9E6FF] text-[#6250A8]"
+      style={{
+        width: size,
+        height: size,
+      }}
     >
-      {showBoringAvatar && boringAvatar ? (
-        <Avatar
-          size={size}
-          name={boringAvatar.seed}
-          colors={boringAvatar.colors}
-          variant={boringAvatar.variant}
-        />
-      ) : avatarUrl && !imageFailed ? (
+      {avatarUrl &&
+      !imageFailed ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
           src={avatarUrl}
@@ -943,9 +1150,26 @@ function PersonAvatar({
           referrerPolicy="no-referrer"
           loading="lazy"
           decoding="async"
-          onError={() => setImageFailed(true)}
+          onError={() =>
+            setImageFailed(true)
+          }
         />
-      ) : null}
+      ) : (
+        <span
+          className="font-[650]"
+          style={{
+            fontSize:
+              Math.max(
+                10,
+                Math.round(
+                  size * 0.34,
+                ),
+              ),
+          }}
+        >
+          {initial}
+        </span>
+      )}
     </div>
   );
 }
@@ -959,50 +1183,93 @@ function ConversationRow({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const primaryName =
+    conversation.redditUsername
+      ? `u/${conversation.redditUsername}`
+      : conversation.participantName ||
+        conversation.participantEmail ||
+        "Unknown sender";
+
   return (
     <button
       type="button"
       onClick={onSelect}
-      className={`flex min-h-[104px] w-full items-start gap-[11px] border-b border-[#ececee] px-[18px] py-[14px] text-left transition ${
-        selected ? "bg-[#F4F4F3]" : "bg-[#FAFAFA] hover:bg-[#F4F4F3]/55"
+      className={`flex min-h-[126px] w-full items-start gap-[12px] border-b border-[#ebecef] px-[18px] py-[15px] text-left transition ${
+        selected
+          ? "bg-[#F4F4F3]"
+          : "bg-[#FAFAFA] hover:bg-[#F4F4F3]/55"
       }`}
     >
       <PersonAvatar
-        username={conversation.username}
+        username={primaryName}
         avatarUrl={conversation.avatarUrl}
-        boringAvatar={conversation.boringAvatar}
-        preferBoringAvatar={conversation.preferBoringAvatar}
-        size={34}
+        size={38}
       />
 
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-start justify-between gap-[12px]">
           <div className="min-w-0">
-            <p className="truncate text-[13px] font-[600] leading-[18px] text-[#2a2b2e]">
-              {conversation.username}
+            <p className="truncate text-[13px] font-[650] leading-[18px] text-[#2a2b2e]">
+              {primaryName}
             </p>
-            <p className="mt-0.5 truncate text-[11.5px] leading-[17px] text-[#7b7e83]">
-              {conversation.participantEmail || "Support"}
-            </p>
+
+            {conversation.participantEmail ? (
+              <p className="mt-[2px] truncate text-[11.5px] leading-[17px] text-[#7b7e83]">
+                {conversation.participantEmail}
+              </p>
+            ) : null}
+
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <PastelPill tone="blue" size="sm">
+                Email
+              </PastelPill>
+
+              {conversation.redditUsername ? (
+                <PastelPill tone="grape" size="sm">
+                  From Reddit
+                </PastelPill>
+              ) : null}
+            </div>
           </div>
 
-          <span className="shrink-0 pt-[1px] text-[11.5px] text-[#94979c]">
+          <span className="shrink-0 pt-[1px] text-[11.5px] font-[500] text-[#94979c]">
             {conversation.date}
           </span>
         </div>
 
-        <p className="mt-[4px] line-clamp-2 text-[12.5px] leading-[18px] text-[#56595e]">
-          {stripRedditMarkdownForPreview(conversation.preview)}
+        <p className="mt-[8px] truncate text-[12px] font-[600] leading-[18px] text-[#3f4247]">
+          {conversation.subject}
         </p>
 
-        {conversation.messageCount > 0 ? (
-          <div className="mt-[7px]">
-            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
-              <MessageSquare className="h-[12px] w-[12px]" />
-              {conversation.messageCount} messages
-            </span>
-          </div>
-        ) : null}
+        <p className="mt-[2px] line-clamp-2 text-[12.5px] leading-[18px] text-[#60636a]">
+          {conversation.preview}
+        </p>
+
+        <div className="mt-[9px] flex flex-wrap items-center gap-1.5">
+          {conversation.messageCount > 0 ? (
+            <PastelPill
+              tone="sky"
+              size="sm"
+              icon={
+                <Mail className="h-[11px] w-[11px]" />
+              }
+            >
+              {conversation.messageCount} emails
+            </PastelPill>
+          ) : null}
+
+          {conversation.needsReply ? (
+            <PastelPill tone="amber" size="sm">
+              Needs reply
+            </PastelPill>
+          ) : null}
+
+          {conversation.unread ? (
+            <PastelPill tone="mint" size="sm">
+              Unread
+            </PastelPill>
+          ) : null}
+        </div>
       </div>
     </button>
   );
@@ -1372,15 +1639,19 @@ function MessageActivityItem({
   conversation,
   onCopy,
 }: {
-  message: RedditMessageItem;
+  message: EmailMessageItem;
   isLast: boolean;
   conversation: ConversationItem;
-  onCopy: (message: RedditMessageItem) => void;
+  onCopy: (message: EmailMessageItem) => void;
 }) {
   const outgoing = isOutgoingMessage(message.direction);
   const displayUsername = outgoing
     ? "you"
-    : message.senderName || conversation.username;
+    : message.senderName ||
+      message.senderEmail ||
+      conversation.participantName ||
+      conversation.participantEmail ||
+      conversation.username;
 
   return (
     <article className="mx-1.5 grid grid-cols-[24px_minmax(0,1fr)] gap-1.5">
@@ -1389,10 +1660,6 @@ function MessageActivityItem({
           <PersonAvatar
             username={displayUsername}
             avatarUrl={outgoing ? undefined : conversation.avatarUrl}
-            boringAvatar={outgoing ? undefined : conversation.boringAvatar}
-            preferBoringAvatar={
-              outgoing ? false : conversation.preferBoringAvatar
-            }
             size={18}
           />
         </div>
@@ -1407,8 +1674,8 @@ function MessageActivityItem({
             <span className="block min-w-0 text-[13px] font-[425] leading-[1.38] tracking-[0.00015em] text-black/75">
               <span className="font-[500] text-black/[0.85]">
                 {outgoing
-                  ? "You sent a reply"
-                  : `${displayUsername} sent a message`}
+                  ? "You sent an email"
+                  : `${displayUsername} sent you an email`}
               </span>{" "}
               {message.createdAt ? (
                 <span className="text-black/50">
@@ -1471,7 +1738,7 @@ function ChatMessagesView({
   onToggleResolved,
 }: {
   conversation: ConversationItem;
-  messages: RedditMessageItem[];
+  messages: EmailMessageItem[];
   leadDetails: LeadDetails;
   relationshipSaved: boolean;
   relationshipResolved: boolean;
@@ -1481,6 +1748,11 @@ function ChatMessagesView({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyText, setReplyText] = useState("");
+  const [emailSubject, setEmailSubject] = useState(
+    conversation.subject.toLowerCase().startsWith("re:")
+      ? conversation.subject
+      : `Re: ${conversation.subject}`,
+  );
   const [replyNotice, setReplyNotice] = useState("");
   const [replyNoticeTone, setReplyNoticeTone] = useState<"success" | "error">(
     "success",
@@ -1513,14 +1785,21 @@ function ChatMessagesView({
   ].filter(Boolean).length;
   const conversationSummary = useMemo(() => {
     if (messages.length === 0) {
-      return "No support messages have been sent in this conversation yet.";
+      return "No Gmail messages have been synced for this conversation yet.";
     }
 
-    return `This support conversation contains ${messages.length} ${
+    const sender =
+      conversation.redditUsername
+        ? `u/${conversation.redditUsername}`
+        : conversation.participantName ||
+          conversation.participantEmail ||
+          "this contact";
+
+    return `This email thread contains ${messages.length} ${
       messages.length === 1 ? "message" : "messages"
     }. ${incomingMessages.length} ${
       incomingMessages.length === 1 ? "message was" : "messages were"
-    } sent by ${conversation.username}, and ${outgoingMessages.length} ${
+    } sent by ${sender}, and ${outgoingMessages.length} ${
       outgoingMessages.length === 1 ? "reply was" : "replies were"
     } sent by you. ${
       capturedValues > 0
@@ -1531,7 +1810,9 @@ function ChatMessagesView({
     }`;
   }, [
     capturedValues,
-    conversation.username,
+    conversation.participantEmail,
+    conversation.participantName,
+    conversation.redditUsername,
     incomingMessages.length,
     messages.length,
     outgoingMessages.length,
@@ -1539,6 +1820,11 @@ function ChatMessagesView({
 
   useEffect(() => {
     setReplyText("");
+    setEmailSubject(
+      conversation.subject.toLowerCase().startsWith("re:")
+        ? conversation.subject
+        : `Re: ${conversation.subject}`,
+    );
     setReplyNotice("");
     setReplyNoticeTone("success");
     setIsSendingReply(false);
@@ -1553,20 +1839,46 @@ function ChatMessagesView({
     return () => window.cancelAnimationFrame(frame);
   }, [conversation.id]);
 
-  const submitReply = async (event: FormEvent<HTMLFormElement>) => {
+  const submitReply = async (
+    event: FormEvent<HTMLFormElement>,
+  ) => {
     event.preventDefault();
 
-    const cleanedReply = replyText.trim();
+    const cleanedReply =
+      replyText.trim();
 
-    if (!cleanedReply || isSendingReply) {
+    if (
+      !cleanedReply ||
+      isSendingReply
+    ) {
       return;
     }
 
-    const currentUser = auth.currentUser;
+    const currentUser =
+      auth.currentUser;
 
     if (!currentUser) {
-      setReplyNoticeTone("error");
-      setReplyNotice("You must be signed in to send a support reply.");
+      setReplyNoticeTone(
+        "error",
+      );
+      setReplyNotice(
+        "You must be signed in to send an email.",
+      );
+      return;
+    }
+
+    const recipient =
+      conversation.participantEmail ||
+      leadDetails.email ||
+      "";
+
+    if (!recipient) {
+      setReplyNoticeTone(
+        "error",
+      );
+      setReplyNotice(
+        "This Gmail thread does not have a recipient email address.",
+      );
       return;
     }
 
@@ -1574,84 +1886,104 @@ function ChatMessagesView({
     setReplyNotice("");
 
     try {
-      const customerRef = doc(
-        db,
-        ...CUSTOMER_SUPPORT_ROOT,
-        conversation.firestoreId,
+      const cleanedSubject =
+        emailSubject.trim() ||
+        conversation.subject ||
+        "Following up";
+
+      const sendResult =
+        await callSendGmail({
+          user:
+            currentUser,
+          conversation,
+          to:
+            recipient,
+          subject:
+            cleanedSubject,
+          body:
+            cleanedReply,
+        });
+
+      identifyMixpanelUser(
+        currentUser.uid,
       );
-      const messagesRef = collection(customerRef, "messages");
 
-      await addDoc(messagesRef, {
-        text: cleanedReply,
-        message: cleanedReply,
-        senderId: currentUser.uid,
-        senderName: currentUser.displayName || "Bantico Support",
-        senderEmail: currentUser.email || "",
-        senderRole: "admin",
-        senderType: "support",
-        sender: "support",
-        fromAdmin: true,
-        direction: "outgoing",
-        isAdmin: true,
-        createdAt: serverTimestamp(),
-      });
-
-      await setDoc(
-        customerRef,
+      trackMixpanel(
+        "Email Sent",
         {
-          lastMessage: cleanedReply,
-          lastMessageAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-          lastSenderId: currentUser.uid,
-          lastSenderRole: "admin",
-          lastSenderType: "support",
-          messageCount: increment(1),
-          needsReply: false,
-          unread: false,
+          userId:
+            currentUser.uid,
+          source:
+            "email_inbox",
+          platform:
+            "gmail",
+          relationshipId:
+            conversation.relationshipId ||
+            "",
+          sourceConversationId:
+            conversation.firestoreId,
+          redditUsername:
+            conversation.redditUsername ||
+            "",
+          gmailMessageId:
+            sendResult.messageId ||
+            sendResult.id ||
+            "",
+          gmailThreadId:
+            sendResult.threadId ||
+            conversation.firestoreId,
+          organisationId:
+            sendResult.organisationId,
+          workspaceId:
+            sendResult.workspaceId,
+          messageLength:
+            cleanedReply.length,
+          subjectLength:
+            cleanedSubject.length,
+          hasRecipient:
+            true,
         },
-        { merge: true },
       );
-
-      identifyMixpanelUser(currentUser.uid);
-      trackMixpanel("Support Reply Sent", {
-        source: "admin_support",
-        platform: "in_app_support",
-        customerUserId: conversation.firestoreId,
-        messageLength: cleanedReply.length,
-      });
 
       setReplyText("");
-      setReplyNoticeTone("success");
-      setReplyNotice("Reply sent.");
+      setReplyNoticeTone(
+        "success",
+      );
+      setReplyNotice(
+        "Email sent.",
+      );
+
+      void callGmailInboxSync(
+        currentUser,
+      ).catch((error) => {
+        console.warn(
+          "Email sent, but Gmail refresh failed:",
+          error,
+        );
+      });
     } catch (error) {
-      console.error("Could not send support reply:", error);
-      setReplyNoticeTone("error");
+      console.error(
+        "Could not send Gmail email:",
+        error,
+      );
+
+      setReplyNoticeTone(
+        "error",
+      );
+
       setReplyNotice(
         error instanceof Error
           ? error.message
-          : "Could not send the support reply.",
+          : "Could not send the email.",
       );
     } finally {
       setIsSendingReply(false);
     }
   };
 
-  const copyMessage = async (message: RedditMessageItem) => {
+  const copyMessage = async (message: EmailMessageItem) => {
     if (message.message) {
       await navigator.clipboard.writeText(message.message);
-
-      const currentUser = auth.currentUser;
-
-      if (currentUser) {
-        identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Support Message Copied", {
-          source: "admin_support",
-          platform: "in_app_support",
-          direction: isOutgoingMessage(message.direction)
-            ? "outgoing"
-            : "incoming",
-        });
-      }
     }
   };
 
@@ -1666,8 +1998,6 @@ function ChatMessagesView({
             <PersonAvatar
               username={conversation.username}
               avatarUrl={conversation.avatarUrl}
-              boringAvatar={conversation.boringAvatar}
-              preferBoringAvatar={conversation.preferBoringAvatar}
               size={42}
             />
             <div className="min-w-0 pt-[3px]">
@@ -1675,7 +2005,7 @@ function ChatMessagesView({
                 {conversation.subject}
               </h2>
               <p className="mt-1 text-[12px] font-[425] text-black/45">
-                {messages.length} {messages.length === 1 ? "message" : "messages"} · Support
+                {messages.length} {messages.length === 1 ? "message" : "messages"} · Email
               </p>
             </div>
           </div>
@@ -1689,7 +2019,7 @@ function ChatMessagesView({
             </section>
 
             <section>
-              <SectionHeader title="Latest message from customer" />
+              <SectionHeader title="Latest email from contact" />
               {latestIncomingMessage ? (
                 <RedditMarkdown value={latestIncomingMessage.message} />
               ) : (
@@ -1708,29 +2038,45 @@ function ChatMessagesView({
                   <PersonAvatar
                     username={conversation.username}
                     avatarUrl={conversation.avatarUrl}
-                    boringAvatar={conversation.boringAvatar}
-                    preferBoringAvatar={conversation.preferBoringAvatar}
                     size={20}
                   />
                   <span className="min-w-0 flex-1 truncate text-[13px] font-[500] text-black/[0.82]">
-                    {conversation.username}
+                    {conversation.redditUsername
+                      ? `u/${conversation.redditUsername}`
+                      : conversation.participantName ||
+                        conversation.participantEmail ||
+                        conversation.username}
                   </span>
                 </button>
 
-                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
+                <PastelPill tone={getStageTone(leadDetails.stage)} size="sm">
                   {leadDetails.stage}
-                </span>
+                </PastelPill>
+
+                {conversation.redditUsername ? (
+                  <PastelPill tone="grape" size="sm">
+                    From Reddit
+                  </PastelPill>
+                ) : null}
 
                 {relationshipSaved ? (
-                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.violet}`}>
-                    <Check className="h-[10px] w-[10px]" /> Saved
-                  </span>
+                  <PastelPill
+                    tone="grape"
+                    size="sm"
+                    icon={<Check className="h-[10px] w-[10px]" />}
+                  >
+                    Saved
+                  </PastelPill>
                 ) : null}
 
                 {relationshipResolved ? (
-                  <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.green}`}>
-                    <Check className="h-[10px] w-[10px]" /> Resolved
-                  </span>
+                  <PastelPill
+                    tone="mint"
+                    size="sm"
+                    icon={<Check className="h-[10px] w-[10px]" />}
+                  >
+                    Resolved
+                  </PastelPill>
                 ) : null}
 
                 <button
@@ -1756,17 +2102,14 @@ function ChatMessagesView({
                     </button>
                     <button
                       type="button"
-                      disabled={relationshipSaved}
                       onClick={() => {
                         onToggleSaved();
                         setRelationshipMenuOpen(false);
                       }}
-                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035] disabled:cursor-default disabled:opacity-55 disabled:hover:bg-transparent"
+                      className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-[425] text-black/[0.78] hover:bg-black/[0.035]"
                     >
                       <ListPlus className="h-[13px] w-[13px]" />
-                      {relationshipSaved
-                        ? "Relationship saved"
-                        : "Save relationship"}
+                      {relationshipSaved ? "Remove relationship" : "Save relationship"}
                     </button>
                     <button
                       type="button"
@@ -1842,13 +2185,33 @@ function ChatMessagesView({
             onSubmit={submitReply}
             className="rounded-[10px] border-[0.5px] border-black/[0.10] bg-[#fff] px-[10px] pb-[8px] pt-[7px] shadow-[0_2px_12px_rgba(0,0,0,0.055)]"
           >
-            <div className="mb-1 flex items-center justify-between gap-3">
-              <span className={`${PASTEL_PILL_BASE} max-w-[280px] ${PASTEL_PILL.indigo}`}>
-                <MessageSquare className="h-[11px] w-[11px]" />
-                <span className="truncate">
-                  Replying to {conversation.username}
-                </span>
+            <div className="mb-1.5 flex items-center justify-between gap-3">
+              <PastelPill
+                tone="blue"
+                size="sm"
+                icon={
+                  <Mail className="h-[11px] w-[11px]" />
+                }
+              >
+                Email
+              </PastelPill>
+
+              <span className="max-w-[360px] truncate text-[11px] font-[425] text-black/40">
+                To: {conversation.participantEmail || "Unknown recipient"}
               </span>
+            </div>
+
+            <div className="mb-1 border-b border-black/[0.07] pb-1">
+              <input
+                type="text"
+                value={emailSubject}
+                onChange={(event) =>
+                  setEmailSubject(event.target.value)
+                }
+                placeholder="Subject"
+                disabled={isSendingReply}
+                className="h-[28px] w-full bg-transparent px-[1px] text-[12.5px] font-[425] text-black/[0.72] outline-none placeholder:text-black/30"
+              />
             </div>
 
             <textarea
@@ -1867,7 +2230,7 @@ function ChatMessagesView({
                 }
               }}
               rows={1}
-              placeholder="Write a reply"
+              placeholder="Write an email"
               disabled={isSendingReply}
               className="block h-[30px] max-h-[120px] w-full resize-none bg-transparent px-[1px] py-[3px] text-[15px] font-[425] leading-6 text-black/[0.85] outline-none placeholder:text-black/30 disabled:cursor-wait"
             />
@@ -1900,14 +2263,18 @@ function ChatMessagesView({
                 </button>
                 <button
                   type="submit"
-                  aria-label="Send support reply"
-                  disabled={!replyText.trim() || isSendingReply}
+                  aria-label="Send email"
+                  disabled={
+                    !replyText.trim() ||
+                    isSendingReply ||
+                    !conversation.participantEmail
+                  }
                   className="grid h-7 w-7 place-items-center rounded-[7px] bg-[#6250EE] text-white transition enabled:hover:bg-[#5745dc] disabled:cursor-default disabled:bg-black/[0.05] disabled:text-black/20"
                 >
                   {isSendingReply ? (
                     <LoaderCircle className="h-[14px] w-[14px] animate-spin" />
                   ) : (
-                    <Send className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                    <Send12 className="h-[14px] w-[14px]" strokeWidth={1.8} />
                   )}
                 </button>
               </div>
@@ -1936,9 +2303,9 @@ function ActivityView({
   messages,
 }: {
   conversation: ConversationItem;
-  messages: RedditMessageItem[];
+  messages: EmailMessageItem[];
 }) {
-  const copyMessage = async (message: RedditMessageItem) => {
+  const copyMessage = async (message: EmailMessageItem) => {
     if (message.message) {
       await navigator.clipboard.writeText(message.message);
     }
@@ -1948,10 +2315,10 @@ function ActivityView({
     <div className="h-full overflow-y-auto bg-[#FAFAFA] px-4 py-6 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
       <div className="mx-auto w-full max-w-[732px] px-1.5">
         <h2 className="text-[24px] font-[500] tracking-[-0.0125em] text-black/[0.85]">
-          Activity with {conversation.username}
+          Activity with u/{conversation.username}
         </h2>
         <p className="mt-1 text-[12px] text-black/45">
-          Complete support conversation history
+          Complete Reddit conversation history
         </p>
 
         <div className="mt-7">
@@ -1984,7 +2351,7 @@ function RelationshipView({
   onToggleResolved,
 }: {
   conversation: ConversationItem;
-  messages: RedditMessageItem[];
+  messages: EmailMessageItem[];
   leadDetails: LeadDetails;
   relationshipSaved: boolean;
   relationshipResolved: boolean;
@@ -2014,17 +2381,25 @@ function RelationshipView({
             <PersonAvatar
               username={conversation.username}
               avatarUrl={conversation.avatarUrl}
-              boringAvatar={conversation.boringAvatar}
-              preferBoringAvatar={conversation.preferBoringAvatar}
               size={42}
             />
             <div className="min-w-0 pt-[3px]">
               <h2 className="break-words text-[24px] font-[500] leading-[1.29] tracking-[-0.0125em] text-black/[0.85]">
-                {conversation.username}
+                u/{conversation.username}
               </h2>
-              <p className="mt-1 text-[12px] text-black/45">
-                Support relationship · {leadDetails.stage}
-              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <PastelPill tone={getSourceTone("Reddit chat")} size="sm">
+                  Email relationship
+                </PastelPill>
+                <PastelPill tone={getStageTone(leadDetails.stage)} size="sm">
+                  {leadDetails.stage}
+                </PastelPill>
+                {leadDetails.email ? (
+                  <PastelPill tone="blue" size="sm" icon={<Mail className="h-[10px] w-[10px]" />}>
+                    Email captured
+                  </PastelPill>
+                ) : null}
+              </div>
             </div>
           </div>
 
@@ -2032,7 +2407,7 @@ function RelationshipView({
             <button
               type="button"
               onClick={onToggleSaved}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-black/[0.08] px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
             >
               {relationshipSaved ? (
                 <Check className="h-[13px] w-[13px]" />
@@ -2044,7 +2419,7 @@ function RelationshipView({
             <button
               type="button"
               onClick={onToggleResolved}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-black/[0.08] px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/[0.72] hover:bg-black/[0.03]"
             >
               <Check className="h-[13px] w-[13px]" />
               {relationshipResolved ? "Resolved" : "Mark resolved"}
@@ -2055,14 +2430,14 @@ function RelationshipView({
         <div className="mt-7">
           <DetailSection title="Details">
             <div className="space-y-[1px]">
-              <DetailRow
-                icon={<Hash className="h-[13px] w-[13px]" />}
-                label="Reddit profile"
-              >
-                {conversation.redditUsername
-                  ? `u/${conversation.redditUsername}`
-                  : conversation.participantEmail || conversation.username}
-              </DetailRow>
+              {conversation.redditUsername ? (
+                <DetailRow
+                  icon={<Hash className="h-[13px] w-[13px]" />}
+                  label="Reddit profile"
+                >
+                  u/{conversation.redditUsername}
+                </DetailRow>
+              ) : null}
               <DetailRow
                 icon={<UserRound className="h-[13px] w-[13px]" />}
                 label="Full name"
@@ -2146,15 +2521,17 @@ function RelationshipView({
                 icon={<Link2 className="h-[13px] w-[13px]" />}
                 label="Source"
               >
-                {leadDetails.source || "Support"}
+                <PastelPill tone={getSourceTone(leadDetails.source || "Email")} size="sm">
+                  {leadDetails.source || "Email"}
+                </PastelPill>
               </DetailRow>
               <DetailRow
                 icon={<Rows3 className="h-[13px] w-[13px]" />}
                 label="Stage"
               >
-                <span className={`${PASTEL_PILL_BASE} ${getStagePillClass(leadDetails.stage)}`}>
+                <PastelPill tone={getStageTone(leadDetails.stage)} size="sm">
                   {leadDetails.stage}
-                </span>
+                </PastelPill>
               </DetailRow>
             </div>
           </DetailSection>
@@ -2172,10 +2549,10 @@ function RelationshipView({
                 label="Need reply"
               >
                 <span
-                  className={`${PASTEL_PILL_BASE} ${
+                  className={`inline-flex rounded-[5px] px-[6px] py-[2px] text-[11px] font-[500] ${
                     needsReply
-                      ? PASTEL_PILL.orange
-                      : PASTEL_PILL.green
+                      ? "bg-[#fff4e5] text-[#8a6124]"
+                      : "bg-[#edf4b2] text-[#5f691d]"
                   }`}
                 >
                   {needsReply ? "Yes" : "No"}
@@ -2232,28 +2609,75 @@ function LoadingChats() {
     <div className="flex h-full min-h-[300px] items-center justify-center">
       <div className="flex items-center gap-[8px] text-[12.5px] text-[#777a80]">
         <LoaderCircle className="h-[16px] w-[16px] animate-spin" />
-        Loading support…
+        Loading email…
       </div>
     </div>
   );
 }
 
-export default function AdminSupportPage() {
+export default function EmailInboxPage() {
   const [activeTab, setActiveTab] = useState<RightTab>("messages");
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState("");
-  const [selectedMessages, setSelectedMessages] = useState<RedditMessageItem[]>([]);
+  const [selectedMessages, setSelectedMessages] = useState<EmailMessageItem[]>([]);
   const [loadingChats, setLoadingChats] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [syncingChats, setSyncingChats] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [syncSummary, setSyncSummary] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [starred, setStarred] = useState(false);
   const [rightPanelWidth, setRightPanelWidth] = useState(1050);
   const [relationshipSaved, setRelationshipSaved] = useState(false);
   const [relationshipResolved, setRelationshipResolved] = useState(false);
+
+  const autoSyncedUidRef = useRef<string | null>(null);
+
+  const runEmailSync = useCallback(async (force = false) => {
+    const user = auth.currentUser;
+
+    if (!user) {
+      setLoadError("You must be signed in before Gmail can be loaded.");
+      return;
+    }
+
+    if (!force && SYNCED_USERS_THIS_PAGE_LOAD.has(user.uid)) {
+      return;
+    }
+
+    SYNCED_USERS_THIS_PAGE_LOAD.add(user.uid);
+    setSyncingChats(true);
+    setLoadError("");
+    setSyncSummary("");
+
+    try {
+      const result = await callGmailInboxSync(user);
+      const syncedThreads =
+        result.threadsStored ?? 0;
+      const matchedRelationships =
+        result.relationshipsMatched ?? 0;
+
+      setSyncSummary(
+        `${syncedThreads} email threads synced${
+          matchedRelationships > 0
+            ? ` · ${matchedRelationships} matched to relationships`
+            : ""
+        }`,
+      );
+    } catch (error) {
+      SYNCED_USERS_THIS_PAGE_LOAD.delete(user.uid);
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : "Gmail could not be synced.",
+      );
+    } finally {
+      setSyncingChats(false);
+    }
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(
@@ -2267,7 +2691,7 @@ export default function AdminSupportPage() {
           setSelectedConversationId("");
           setSelectedMessages([]);
           setLoadingChats(false);
-          setLoadError("Sign in to load customer support.");
+          setLoadError("Sign in to load your email.");
         }
       },
       (error) => {
@@ -2285,17 +2709,19 @@ export default function AdminSupportPage() {
       return;
     }
 
-    let cancelled = false;
-    let snapshotVersion = 0;
     setLoadingChats(true);
     setLoadError("");
 
-    const chatsReference = collection(db, ...CUSTOMER_SUPPORT_ROOT);
+    const chatsReference = collection(
+      db,
+      "users",
+      currentUserId,
+      "gmailThreads",
+    );
 
-    const unsubscribe = onSnapshot(
+    return onSnapshot(
       chatsReference,
       (snapshot) => {
-        const currentSnapshotVersion = ++snapshotVersion;
         const nextConversations = snapshot.docs
           .map(mapConversationDocument)
           .sort(
@@ -2307,30 +2733,12 @@ export default function AdminSupportPage() {
         setConversations(nextConversations);
         setLoadingChats(false);
         setLoadError("");
-
-        void Promise.all(nextConversations.map(loadPeopleAvatar)).then(
-          (conversationsWithPeopleAvatars) => {
-            if (
-              cancelled ||
-              currentSnapshotVersion !== snapshotVersion
-            ) {
-              return;
-            }
-
-            setConversations(conversationsWithPeopleAvatars);
-          },
-        );
       },
       (error) => {
         setLoadingChats(false);
-        setLoadError(`Could not load support conversations: ${error.message}`);
+        setLoadError(`Could not load Gmail threads: ${error.message}`);
       },
     );
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
   }, [currentUserId]);
 
   useEffect(() => {
@@ -2356,15 +2764,8 @@ export default function AdminSupportPage() {
     [conversations, selectedConversationId],
   );
 
-  const openConversation = (conversation: ConversationItem) => {
-    setSelectedConversationId(conversation.id);
-  };
-
   useEffect(() => {
-    if (
-      !currentUserId ||
-      !selectedConversation?.firestoreId
-    ) {
+    if (!currentUserId || !selectedConversation?.firestoreId) {
       setSelectedMessages([]);
       setLoadingMessages(false);
       return;
@@ -2374,10 +2775,14 @@ export default function AdminSupportPage() {
 
     const messagesReference = collection(
       db,
-      ...CUSTOMER_SUPPORT_ROOT,
+      "users",
+      currentUserId,
+      "gmailThreads",
       selectedConversation.firestoreId,
       "messages",
     );
+    let hasTrackedConversationOpen = false;
+
     return onSnapshot(
       messagesReference,
       (snapshot) => {
@@ -2386,16 +2791,41 @@ export default function AdminSupportPage() {
           .filter((message) => message.message)
           .sort((first, second) => first.createdAt - second.createdAt);
 
+        if (!hasTrackedConversationOpen) {
+          hasTrackedConversationOpen = true;
+
+          identifyMixpanelUser(currentUserId);
+          trackMixpanel("Conversation Opened", {
+            userId: currentUserId,
+            source: "email_inbox",
+            platform: "gmail",
+            conversationId: selectedConversation.firestoreId,
+            gmailThreadId: selectedConversation.firestoreId,
+            relationshipId: selectedConversation.relationshipId || "",
+            redditUsername: selectedConversation.redditUsername || "",
+            messageCount: messages.length,
+          });
+        }
+
         setSelectedMessages(messages);
         setLoadingMessages(false);
       },
       (error) => {
         setSelectedMessages([]);
         setLoadingMessages(false);
-        setLoadError(`Could not load support messages: ${error.message}`);
+        setLoadError(`Could not load Gmail messages: ${error.message}`);
       },
     );
   }, [currentUserId, selectedConversation?.firestoreId]);
+
+  useEffect(() => {
+    if (!currentUserId || autoSyncedUidRef.current === currentUserId) {
+      return;
+    }
+
+    autoSyncedUidRef.current = currentUserId;
+    void runEmailSync();
+  }, [currentUserId, runEmailSync]);
 
   useEffect(() => {
     setRelationshipSaved(false);
@@ -2455,9 +2885,7 @@ export default function AdminSupportPage() {
       .map((message) => {
         const sender = isOutgoingMessage(message.direction)
           ? "You"
-          : message.senderName ||
-            message.senderEmail ||
-            selectedConversation.username;
+          : message.senderName || `u/${selectedConversation.username}`;
         const timestamp = formatMessageTimestamp(message.createdAt);
         return `${sender}${timestamp ? ` · ${timestamp}` : ""}\n${message.message}`;
       })
@@ -2465,17 +2893,6 @@ export default function AdminSupportPage() {
 
     if (transcript) {
       await navigator.clipboard.writeText(transcript);
-
-      const currentUser = auth.currentUser;
-
-      if (currentUser) {
-        identifyMixpanelUser(currentUser.uid);
-        trackMixpanel("Support Chat Copied", {
-          source: "admin_support",
-          platform: "in_app_support",
-          messageCount: selectedMessages.length,
-        });
-      }
     }
   };
 
@@ -2524,10 +2941,10 @@ export default function AdminSupportPage() {
           <div>
             <MessageSquare className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
             <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-              Select a support conversation
+              Select an email thread
             </p>
             <p className="mt-[3px] text-[11.5px] leading-[17px] text-[#92959a]">
-              Its messages and customer context will appear here.
+              Its emails and relationship context will appear here.
             </p>
           </div>
         </div>
@@ -2596,7 +3013,7 @@ export default function AdminSupportPage() {
 
   const pageTitle = selectedConversation
     ? selectedConversation.subject
-    : "Support inbox";
+    : "Email";
 
   return (
     <main
@@ -2610,9 +3027,9 @@ export default function AdminSupportPage() {
         <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#ebebed] px-[20px]">
           <div className="flex min-w-0 items-center gap-[9px] text-[12.5px]">
             <div className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] bg-[#6250EE] text-white">
-              <MessageSquare className="h-[12px] w-[12px]" strokeWidth={2} />
+              <Mail className="h-[12px] w-[12px]" strokeWidth={2} />
             </div>
-            <span className="font-[500] text-[#55585d]">Support inbox</span>
+            <span className="font-[500] text-[#55585d]">Email</span>
             <span className="text-[#a0a2a6]">/</span>
             <span className="max-w-[520px] truncate font-[600] text-[#2c2e32]">
               {pageTitle}
@@ -2621,7 +3038,7 @@ export default function AdminSupportPage() {
             {selectedConversation ? (
               <button
                 type="button"
-                aria-label="Favorite support conversation"
+                aria-label="Favorite email thread"
                 onClick={() => setStarred((current) => !current)}
                 className="ml-[1px] flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#8c8f94] hover:bg-black/[0.04]"
               >
@@ -2647,18 +3064,14 @@ export default function AdminSupportPage() {
                 <PersonAvatar
                   username={selectedConversation.username}
                   avatarUrl={selectedConversation.avatarUrl}
-                  boringAvatar={selectedConversation.boringAvatar}
-                  preferBoringAvatar={
-                    selectedConversation.preferBoringAvatar
-                  }
                   size={34}
                 />
                 <div className="min-w-0">
                   <h1 className="max-w-[720px] truncate text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
-                    Chat with {selectedConversation.username}
+                    Chat with u/{selectedConversation.username}
                   </h1>
                   <p className="truncate text-[11.5px] text-[#878a8f]">
-                    Support · {selectedConversation.date || "No recent activity"}
+                    Reddit · {selectedConversation.date || "No recent activity"}
                   </p>
                 </div>
               </div>
@@ -2682,12 +3095,26 @@ export default function AdminSupportPage() {
             <div className="flex w-full items-center justify-between">
               <div>
                 <h1 className="text-[17px] font-[650] tracking-[-0.015em] text-[#24262a]">
-                  Support inbox
+                  Email
                 </h1>
                 <p className="text-[11.5px] text-[#878a8f]">
-                  Read and reply to customer conversations from Bantico support.
+                  Synchronize conversations from your connected Gmail account.
                 </p>
               </div>
+
+              <HeaderButton
+                onClick={() => void runEmailSync(true)}
+                disabled={syncingChats}
+                icon={
+                  syncingChats ? (
+                    <LoaderCircle className="h-[15px] w-[15px] animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-[15px] w-[15px]" />
+                  )
+                }
+              >
+                {syncingChats ? "Synchronizing" : "Sync Gmail"}
+              </HeaderButton>
             </div>
           )}
         </section>
@@ -2698,19 +3125,19 @@ export default function AdminSupportPage() {
               <Sparkles className="h-[12px] w-[12px]" strokeWidth={2} />
               {capturedValues} captured {capturedValues === 1 ? "value" : "values"}
             </span>
-            <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.sky}`}>
+            <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#f6f7f7] px-[7px] text-[11px] font-[500] text-[#686b70]">
               <MessageSquare className="h-[12px] w-[12px]" strokeWidth={1.7} />
               {selectedMessages.length} messages
             </span>
             {needsReply ? (
-              <span className={`${PASTEL_PILL_BASE} ${PASTEL_PILL.orange}`}>
+              <span className="inline-flex h-[22px] items-center gap-[5px] rounded-[6px] bg-[#fff4e5] px-[7px] text-[11px] font-[500] text-[#8a6124]">
                 1 needs reply
               </span>
             ) : null}
           </section>
         ) : null}
 
-        {loadError ? (
+        {loadError || syncSummary ? (
           <div
             className={`flex min-h-[36px] shrink-0 items-center justify-between border-b px-[20px] text-[11.5px] ${
               loadError
@@ -2718,11 +3145,12 @@ export default function AdminSupportPage() {
                 : "border-[#dfeadf] bg-[#f6fbf6] text-[#4d744f]"
             }`}
           >
-            <span className="truncate">{loadError}</span>
+            <span className="truncate">{loadError || syncSummary}</span>
             <button
               type="button"
               onClick={() => {
                 setLoadError("");
+                setSyncSummary("");
               }}
               className="ml-[10px] flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[6px] hover:bg-black/[0.04]"
               aria-label="Dismiss status"
@@ -2743,7 +3171,7 @@ export default function AdminSupportPage() {
           <div
             onPointerDown={handleRightPanelResize}
             role="separator"
-            aria-label="Resize chat workspace"
+            aria-label="Resize email workspace"
             aria-orientation="vertical"
             className="group absolute bottom-0 top-0 z-30 hidden w-[9px] cursor-col-resize touch-none xl:block"
             style={{
@@ -2760,10 +3188,24 @@ export default function AdminSupportPage() {
                 <input
                   value={searchQuery}
                   onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="Search support"
+                  placeholder="Search email"
                   className="h-[32px] w-full rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] pl-9 pr-3 text-[12px] text-[#33353a] outline-none placeholder:text-[#a0a3a8] focus:border-[#cfd1d5]"
                 />
               </div>
+
+              <button
+                type="button"
+                disabled={syncingChats}
+                onClick={() => void runEmailSync(true)}
+                className="inline-flex h-[32px] shrink-0 items-center gap-[6px] rounded-[8px] border border-[#e4e5e7] bg-[#FAFAFA] px-[9px] text-[12px] font-[500] text-[#33353a] hover:bg-black/[0.025] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {syncingChats ? (
+                  <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
+                ) : (
+                  <RefreshCw className="h-[13px] w-[13px]" />
+                )}
+                {syncingChats ? "Syncing" : "Sync"}
+              </button>
 
               <button
                 type="button"
@@ -2777,7 +3219,7 @@ export default function AdminSupportPage() {
                 <div className="absolute right-[12px] top-[39px] z-40 w-[230px] rounded-[10px] border border-[#dedfe2] bg-[#FAFAFA] p-[8px] shadow-[0_12px_35px_rgba(0,0,0,0.12)]">
                   <div className="flex items-center justify-between px-[7px] py-[4px]">
                     <span className="text-[12px] font-[600] text-[#34363b]">
-                      Filter support
+                      Filter email
                     </span>
                     <button
                       type="button"
@@ -2819,22 +3261,7 @@ export default function AdminSupportPage() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => {
-                      if (activeTab !== tab.id) {
-                        const currentUser = auth.currentUser;
-
-                        if (currentUser) {
-                          identifyMixpanelUser(currentUser.uid);
-                          trackMixpanel("Support Inbox Tab Viewed", {
-                            source: "admin_support",
-                            platform: "in_app_support",
-                            tab: tab.id,
-                          });
-                        }
-                      }
-
-                      setActiveTab(tab.id);
-                    }}
+                    onClick={() => setActiveTab(tab.id)}
                     className={`relative flex h-[43px] shrink-0 items-center gap-[6px] px-[9px] text-[12.5px] font-[500] transition ${
                       active
                         ? "text-[#2f3135]"
@@ -2863,18 +3290,24 @@ export default function AdminSupportPage() {
                     <div className="text-center">
                       <UserRound className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
                       <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-                        Sign in to load customer support
+                        Sign in to load Email
                       </p>
                     </div>
                   </div>
                 ) : filteredConversations.length === 0 ? (
                   <div className="flex h-full min-h-[260px] items-center justify-center px-[30px]">
                     <div className="text-center">
-                      <MessageSquare className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
+                      {syncingChats ? (
+                        <LoaderCircle className="mx-auto h-[22px] w-[22px] animate-spin text-[#a2a5aa]" />
+                      ) : (
+                        <MessageSquare className="mx-auto h-[22px] w-[22px] text-[#a2a5aa]" />
+                      )}
                       <p className="mt-[9px] text-[12.5px] font-[550] text-[#44474c]">
-                        {searchQuery.trim()
-                          ? "No matching support conversations"
-                          : "No support conversations found"}
+                        {syncingChats
+                          ? "Synchronizing Email"
+                          : searchQuery.trim()
+                            ? "No matching Email"
+                            : "No Email found"}
                       </p>
                     </div>
                   </div>
@@ -2884,7 +3317,7 @@ export default function AdminSupportPage() {
                       key={conversation.id}
                       conversation={conversation}
                       selected={selectedConversation?.id === conversation.id}
-                      onSelect={() => openConversation(conversation)}
+                      onSelect={() => setSelectedConversationId(conversation.id)}
                     />
                   ))
                 )}

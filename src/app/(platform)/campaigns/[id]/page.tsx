@@ -329,7 +329,7 @@ img {
   width:100%;
   max-width:none;
   margin:0;
-  padding:34px 28px 0;
+  padding:58px 28px 0;
   display:flex;
   align-items:flex-start;
   justify-content:space-between;
@@ -343,16 +343,16 @@ img {
 .leads-heading h1 {
   margin:0;
   color:var(--fg-4);
-  font-size:24px;
-  line-height:32px;
+  font-size:30px;
+  line-height:38px;
   font-weight:500;
-  letter-spacing:-.025em;
+  letter-spacing:-.04em;
 }
 
 .leads-heading p {
   margin:4px 0 0;
   color:var(--fg-2);
-  font-size:13px;
+  font-size:14px;
   line-height:20px;
 }
 

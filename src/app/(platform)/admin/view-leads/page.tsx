@@ -1,0 +1,5867 @@
+"use client";
+
+
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { type User } from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDocs,
+  onSnapshot,
+  serverTimestamp,
+  updateDoc,
+  query as firestoreQuery,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from "firebase/firestore";
+
+import { auth, db } from "@/lib/firebaseClient";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { Play, Square } from "lucide-react";
+import LeadDecisionPanel from "./panel";
+import { useWorkspace } from "../../WorkspaceContext";
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+type LeadStage = "Not sent" | "Replied" | "Qualified" | "Meeting" | string;
+
+type LeadInteractionEvent = {
+  atMs: number;
+  type:
+    | "found"
+    | "outreach"
+    | "reply"
+    | "interested"
+    | "meeting";
+  label: string;
+};
+
+type LeadEvidence = {
+  sourceType?: string;
+  subreddit?: string;
+  text?: string;
+  title?: string;
+  url?: string;
+  whyTheyMatch?: string;
+  buyingSignal?: string;
+  matchScore?: number;
+};
+
+type RedditLead = {
+  id: string;
+  username: string;
+  displayName?: string;
+  avatarUrl?: string;
+  profileUrl?: string;
+  platform?: string;
+  lastActivityAt: number;
+  foundAtMs: number;
+  messageCount: number;
+  stage: LeadStage;
+  outreachStatus: string;
+  campaignId?: string;
+  outreachSentAtMs: number;
+  createdAtMs: number;
+  matchScore: number;
+  signal?: string;
+  whyTheyMatch?: string;
+  buyingSignal?: string;
+  sourceText?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  sourceSubreddit?: string;
+  evidence?: LeadEvidence[];
+  outreachMessage?: string;
+  sourceLeadId?: string;
+  interactionEvents?: LeadInteractionEvent[];
+};
+
+type LeadChatMessage = {
+  id: string;
+  text: string;
+  atMs: number;
+  direction: "incoming" | "outgoing";
+  source: string;
+  campaignId: string;
+  leadId: string;
+};
+
+type LeadChatActivity = {
+  chatId: string;
+  username: string;
+  avatarUrl?: string;
+  campaignId: string;
+  leadId: string;
+  intent: string;
+  messages: LeadChatMessage[];
+};
+
+type SyncRedditChatsResult = {
+  success?: boolean;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  messagesSynced?: number;
+};
+
+type CallableResponse<T> = {
+  result?: T;
+  error?: {
+    message?: string;
+  };
+};
+
+const SYNC_REDDIT_CHATS_URL =
+  "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const LEADS_SYNC_INTERVAL_MS = 30_000;
+
+type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
+type LeadSort = "latest" | "oldest";
+
+const css = `
+:root {
+  --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+  --spacing:.25rem;
+  --container-3xl:48rem;
+  --default-font-family:"OpenRunde","Open Runde","Inter",sans-serif;
+
+  --background:#fff;
+  --background-subtle:#fafafa;
+  --bg-1:#fff;
+  --bg-2:#f5f5f5;
+  --bg-3:#f0f0f0;
+  --bg-4:#e8e8e8;
+  --fg-1:#b3b3b3;
+  --fg-2:#999;
+  --fg-3:#666;
+  --fg-4:#181925;
+  --bg-a1:#00000008;
+  --bg-a2:#0000000d;
+  --bg-a3:#00000014;
+  --bg-a4:#0000001f;
+
+  --green-1:#effbf2;
+  --green-2:#c2efcd;
+  --green-4:#33c758;
+  --amber-1:#fff8eb;
+  --amber-4:#ffa600;
+  --purple-1:#f1f1fe;
+  --purple-2:#dad9fc;
+  --purple-4:#918df6;
+
+  --shadow-1:0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
+  --shadow-3:0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing:border-box;
+}
+
+html,
+body {
+  margin:0;
+  min-height:100%;
+  background:var(--background);
+  color:var(--fg-3);
+  font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif);
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+}
+
+button,
+input {
+  font:inherit;
+}
+
+button {
+  border:0;
+}
+
+a {
+  color:inherit;
+  text-decoration:none;
+}
+
+svg,
+img {
+  display:block;
+}
+
+.leads-page {
+  min-height:100dvh;
+  width:100%;
+  background:var(--background);
+  color:var(--fg-3);
+  font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif);
+  letter-spacing:-.02em;
+}
+
+.leads-root {
+  position:relative;
+  display:flex;
+  min-height:100dvh;
+  flex-direction:column;
+}
+
+.visitors-container {
+  width:100%;
+  max-width:var(--container-3xl);
+  margin-inline:auto;
+  padding-inline:20px;
+}
+
+/* Header copied from the Visitors People layout */
+.visitors-header {
+  position:fixed;
+  z-index:50;
+  top:0;
+  left:0;
+  right:0;
+  display:flex;
+  flex-direction:column;
+}
+
+.visitors-header-blur {
+  position:absolute;
+  left:0;
+  right:0;
+  top:0;
+  bottom:-16px;
+  pointer-events:none;
+  background:color-mix(in srgb,var(--background) 1%,transparent);
+  backdrop-filter:blur(16px);
+  -webkit-backdrop-filter:blur(16px);
+  mask:linear-gradient(to top,rgba(0,0,0,0) 0%,rgba(0,0,0,1) 50%);
+  -webkit-mask:linear-gradient(to top,rgba(0,0,0,0) 0%,rgba(0,0,0,1) 50%);
+}
+
+.visitors-header-inner {
+  position:relative;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding-top:4px;
+  padding-bottom:4px;
+}
+
+.visitors-header-left,
+.visitors-header-right {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.visitors-logo {
+  width:32px;
+  height:32px;
+  color:var(--fg-4);
+  flex-shrink:0;
+  transition:opacity .15s;
+}
+
+.visitors-logo:hover {
+  opacity:.8;
+}
+
+.workspace-button {
+  display:flex;
+  height:32px;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  padding:0 10px 0 4px;
+  border-radius:999px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  font-weight:500;
+  cursor:pointer;
+  transition:all .15s;
+}
+
+.workspace-button:hover {
+  background:color-mix(in srgb,var(--bg-a2) 70%,transparent);
+}
+
+.workspace-favicon {
+  width:24px;
+  height:24px;
+  border-radius:999px;
+  background:var(--bg-2);
+  box-shadow:0 0 0 1px rgba(0,0,0,.10);
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+
+.workspace-favicon-inner {
+  width:16px;
+  height:16px;
+  border-radius:999px;
+  background:#181925;
+  color:#fff;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-size:8px;
+  font-weight:600;
+}
+
+.account-avatar {
+  width:30px;
+  height:30px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--bg-4);
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:500;
+  cursor:pointer;
+  transition:opacity .15s;
+}
+
+.account-avatar:hover {
+  opacity:.8;
+}
+
+/* Exact People-page page rhythm */
+.leads-heading {
+  width:100%;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  flex-direction:column;
+  padding-top:54px;
+  gap:4px;
+}
+
+.leads-heading h1 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:24px;
+  line-height:32px;
+  font-weight:500;
+  letter-spacing:-.025em;
+}
+
+.leads-heading p {
+  margin:0;
+  color:var(--fg-3);
+  font-size:14px;
+  line-height:20px;
+}
+
+.leads-body {
+  display:flex;
+  flex:1;
+  flex-direction:column;
+  gap:24px;
+  width:100%;
+  padding-top:48px;
+  padding-bottom:48px;
+}
+
+.controls-shell {
+  width:100%;
+  max-width:var(--container-3xl);
+  margin-inline:auto;
+  padding:0 20px;
+  display:flex;
+  flex-direction:column;
+  gap:24px;
+}
+
+.controls-row {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.desktop-search {
+  width:100%;
+  display:block;
+}
+
+.search-wrap {
+  position:relative;
+  width:100%;
+  max-width:288px;
+}
+
+.search-icon {
+  position:absolute;
+  left:10px;
+  top:50%;
+  transform:translateY(-50%);
+  color:var(--fg-2);
+  pointer-events:none;
+  z-index:5;
+}
+
+.search-input {
+  width:100%;
+  height:32px;
+  padding:0 12px 0 32px;
+  border-radius:8px;
+  background:var(--bg-2);
+  color:var(--fg-4);
+  outline:2px solid transparent;
+  border:0;
+  font-size:14px;
+  font-weight:500;
+  transition:all .15s;
+}
+
+.search-input::placeholder {
+  color:var(--fg-1);
+}
+
+.search-input:focus {
+  outline-color:var(--purple-4);
+  box-shadow:0 0 0 2px var(--purple-2);
+}
+
+.controls-right {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:16px;
+}
+
+.segment {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.segment-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.segment-button:hover {
+  color:var(--fg-4);
+}
+
+.segment-button.active {
+  color:var(--fg-4);
+}
+
+.segment-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.segment-three .segment-pill.pos-0 { left:1px; }
+.segment-three .segment-pill.pos-1 { left:35px; }
+.segment-three .segment-pill.pos-2 { left:69px; }
+
+.segment-two .segment-pill.pos-0 { left:1px; }
+.segment-two .segment-pill.pos-1 { left:35px; }
+
+.filter-wrap {
+  position:relative;
+}
+
+.round-button {
+  width:30px;
+  height:30px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  cursor:pointer;
+  transition:all .15s;
+}
+
+.round-button:hover {
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.round-button.active {
+  color:var(--fg-4);
+  background:var(--bg-2);
+}
+
+.filter-menu {
+  position:absolute;
+  z-index:80;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  animation:menuIn .15s ease both;
+}
+
+.filter-menu-group {
+  padding:5px;
+}
+
+.filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:500;
+}
+
+.filter-menu-item {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+
+.filter-menu-item:hover {
+  background:var(--bg-a1);
+}
+
+.filter-dot {
+  width:8px;
+  height:8px;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+.mobile-search {
+  display:none;
+}
+
+@keyframes menuIn {
+  from {
+    opacity:0;
+    transform:translateY(-8px) scale(.95);
+  }
+  to {
+    opacity:1;
+    transform:translateY(0) scale(1);
+  }
+}
+
+/* Unified Supabase-style leads list */
+.list-root {
+  width:100%;
+  display:flex;
+  flex-direction:column;
+  gap:0;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.leads-table-head {
+  min-height:38px;
+  padding:0 14px;
+  display:grid;
+  grid-template-columns:
+    minmax(220px,1.5fr)
+    minmax(150px,1fr)
+    110px
+    64px;
+  align-items:center;
+  gap:16px;
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.leads-table-head > :last-child {
+  text-align:right;
+}
+
+.list-section {
+  display:flex;
+  flex-direction:column;
+}
+
+.section-header {
+  display:block;
+  margin:0;
+}
+
+.section-header-inner {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:8px 14px;
+  border:0;
+  background:#fff;
+  color:var(--fg-2);
+  font-size:11px;
+  line-height:16px;
+  font-weight:500;
+}
+
+.lead-row {
+  position:relative;
+  width:100%;
+  min-height:46px;
+  height:auto;
+  padding:0;
+  border:0;
+  background:#fff;
+  color:inherit;
+  font:inherit;
+  text-align:left;
+  display:flex;
+  align-items:center;
+  cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.lead-row:hover,
+.lead-row:focus-visible,
+.lead-row:focus-within {
+  background:#fafafa;
+  outline:none;
+}
+
+.lead-row-inner {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:46px;
+  max-width:none;
+  margin:0;
+  padding:0 14px;
+  display:grid;
+  grid-template-columns:
+    minmax(220px,1.5fr)
+    minmax(150px,1fr)
+    110px
+    64px;
+  align-items:center;
+  gap:16px;
+  overflow:hidden;
+  border-radius:0;
+}
+
+.lead-primary {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:9px;
+  overflow:hidden;
+}
+
+.lead-avatar-wrap {
+  width:22px;
+  height:22px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-shrink:0;
+  overflow:hidden;
+  border-radius:999px;
+  background:var(--bg-3);
+  box-shadow:0 0 0 1px rgba(24,25,37,.07);
+}
+
+.lead-avatar {
+  width:22px;
+  height:22px;
+  border-radius:999px;
+  object-fit:cover;
+}
+
+.lead-name-wrap {
+  flex:1;
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:4px;
+  overflow:hidden;
+}
+
+.lead-name {
+  margin:0;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+
+.lead-row:hover .lead-name,
+.lead-row:focus-visible .lead-name,
+.lead-row:focus-within .lead-name {
+  text-decoration:none;
+}
+
+.source-column {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  position:relative;
+}
+
+.reddit-pill {
+  max-width:100%;
+  height:24px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  background:#fff;
+  border:1px solid rgba(24,25,37,.10);
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  white-space:nowrap;
+}
+
+.reddit-mark {
+  width:15px;
+  height:15px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:#ff4500;
+  color:#fff;
+  flex-shrink:0;
+}
+
+.stage-column {
+  width:auto;
+  min-width:0;
+  flex-shrink:1;
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+
+.stage-column.interested,
+.stage-column.meeting {
+  color:var(--green-4);
+}
+
+.time-column {
+  width:auto;
+  min-width:0;
+  flex-shrink:1;
+  text-align:right;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+}
+
+.empty-state {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:44px 20px;
+  color:var(--fg-2);
+  font-size:13px;
+  line-height:20px;
+  text-align:center;
+}
+
+@media (max-width:767px) {
+  .leads-table-head {
+    grid-template-columns:minmax(180px,1fr) 90px 52px;
+  }
+
+  .leads-table-head .source-head {
+    display:none;
+  }
+
+  .lead-row-inner {
+    grid-template-columns:minmax(180px,1fr) 90px 52px;
+  }
+
+  .source-column {
+    display:none;
+  }
+}
+
+/* Bottom nav copied from Visitors */
+.bottom-wrap {
+  position:fixed;
+  z-index:50;
+  bottom:0;
+  left:50%;
+  transform:translateX(-50%);
+  padding:0 20px 16px;
+  max-width:100%;
+}
+
+.bottom-shell {
+  width:256px;
+  height:42px;
+  min-height:42px;
+  overflow:hidden;
+  border-radius:20px;
+  background:#14141f;
+  box-shadow:var(--shadow-3);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+}
+
+.bottom-nav {
+  height:42px;
+  padding:4px;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  gap:4px;
+}
+
+.nav-item {
+  position:relative;
+  min-width:36px;
+  min-height:36px;
+  padding:0 8px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:#9192a1;
+}
+
+.nav-item.active {
+  color:#eaeaeb;
+}
+
+.nav-item.live {
+  color:#9580ff;
+}
+
+.nav-pill {
+  position:absolute;
+  inset:0;
+  border-radius:999px;
+  background:#333447;
+}
+
+.nav-content {
+  position:relative;
+  z-index:1;
+  display:flex;
+  align-items:center;
+  gap:4px;
+}
+
+@media (max-width:767px) {
+  .desktop-search {
+    display:none;
+  }
+
+  .mobile-search {
+    display:block;
+  }
+
+  .controls-row {
+    align-items:center;
+  }
+
+  .controls-right {
+    gap:10px;
+  }
+
+  .source-column {
+    display:none;
+  }
+
+  .stage-column {
+    width:68px;
+  }
+}
+
+/* Supabase-style Leads overview */
+.leads-supabase-shell {
+  width:100%;
+  min-width:0;
+  padding:58px 28px 120px;
+  display:flex;
+  flex-direction:column;
+  gap:42px;
+}
+
+.leads-supabase-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+}
+
+.leads-supabase-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.leads-supabase-subtitle {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.leads-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.leads-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.leads-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.leads-sync-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:var(--fg-3);
+  font-size:12px;
+  white-space:nowrap;
+}
+
+.leads-sync-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--green-4);
+}
+
+.leads-metrics-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.leads-metrics-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.leads-metrics-row {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+}
+
+.leads-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  background:#fff;
+}
+
+.leads-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.leads-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.leads-metric-label {
+  color:var(--fg-3);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.leads-metric-value {
+  margin-top:4px;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.leads-mini-chart {
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  position:relative;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+}
+
+.leads-interactive-chart {
+  position:relative;
+  width:100%;
+  height:100%;
+  min-height:112px;
+  display:flex;
+  align-items:flex-end;
+}
+
+.leads-mini-bars {
+  width:100%;
+  height:100%;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.leads-mini-bar-hit {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.leads-mini-bar-hit::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px 0;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.leads-mini-bar-hit:hover::before,
+.leads-mini-bar-hit.active::before,
+.leads-mini-bar-hit:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.leads-mini-bar-hit:focus-visible {
+  box-shadow:0 0 0 2px rgba(145,141,246,.24);
+}
+
+.leads-mini-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  background:#45cf93;
+  border-radius:1px 1px 0 0;
+  transition:height .16s ease,opacity .12s ease,filter .12s ease;
+  pointer-events:none;
+}
+
+.leads-mini-bar-hit:hover .leads-mini-bar,
+.leads-mini-bar-hit.active .leads-mini-bar,
+.leads-mini-bar-hit:focus-visible .leads-mini-bar {
+  filter:saturate(1.18) brightness(.93);
+}
+
+.leads-chart-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.98);
+  box-shadow:0 8px 24px rgba(0,0,0,.10);
+  color:var(--fg-4);
+  pointer-events:none;
+  white-space:nowrap;
+}
+
+.leads-chart-tooltip-time {
+  margin-bottom:5px;
+  color:var(--fg-3);
+  font-size:10px;
+  line-height:14px;
+}
+
+.leads-chart-tooltip-row {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr) auto;
+  align-items:center;
+  gap:6px;
+  font-size:11px;
+  line-height:15px;
+}
+
+.leads-chart-tooltip-row strong {
+  color:var(--fg-4);
+  font-weight:600;
+}
+
+.leads-chart-tooltip-swatch {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.leads-chart-tooltip-label {
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  color:var(--fg-3);
+}
+
+.leads-no-data {
+  margin:auto;
+  color:var(--fg-1);
+  font-size:11px;
+  line-height:16px;
+}
+
+.leads-card-axis {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
+}
+
+.leads-list-panel {
+  width:100%;
+  min-width:0;
+}
+
+.leads-section-heading {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:12px;
+}
+
+.leads-section-heading h2 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.leads-section-heading span {
+  color:var(--fg-2);
+  font-size:12px;
+}
+
+.leads-list-panel .controls-shell {
+  max-width:none;
+  padding:0;
+  margin:0 0 18px;
+}
+
+@media (max-width:900px) {
+  .leads-supabase-shell {
+    padding-left:18px;
+    padding-right:18px;
+  }
+
+  .leads-metric-card {
+    width:280px;
+    min-width:280px;
+    flex-basis:280px;
+  }
+}
+
+@media (max-width:640px) {
+  .leads-supabase-header {
+    flex-direction:column;
+  }
+
+  .leads-summary-row {
+    align-items:flex-start;
+  }
+
+  .leads-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+}
+
+`;
+
+function readString(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function readNumber(value: unknown) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  return 0;
+}
+
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
+
+function normalizeRedditUsername(value: string) {
+  return value.replace(/^\/?u\//i, "").trim();
+}
+
+function normalizeRedditUrl(value: string) {
+  const cleaned = String(value || "").trim();
+
+  if (!cleaned) return "";
+
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  if (cleaned.startsWith("/")) {
+    return `https://www.reddit.com${cleaned}`;
+  }
+
+  if (/^(?:www\.)?reddit\.com\//i.test(cleaned)) {
+    return `https://${cleaned.replace(/^www\./i, "www.")}`;
+  }
+
+  return cleaned;
+}
+
+function normalizeAvatarUrl(value: string) {
+  const cleaned = value
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!cleaned) return "";
+
+  if (cleaned.startsWith("//")) {
+    return `https:${cleaned}`;
+  }
+
+  if (/^http:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  return cleaned;
+}
+
+function readNestedString(
+  value: unknown,
+  paths: ReadonlyArray<ReadonlyArray<string>>,
+) {
+  if (!value || typeof value !== "object") {
+    return "";
+  }
+
+  for (const path of paths) {
+    let current: unknown = value;
+
+    for (const key of path) {
+      if (!current || typeof current !== "object") {
+        current = undefined;
+        break;
+      }
+
+      current = (current as Record<string, unknown>)[key];
+    }
+
+    const result = readString(current);
+
+    if (result) {
+      return result;
+    }
+  }
+
+  return "";
+}
+
+function extractStoredAvatarUrl(data: DocumentData) {
+  const avatar = readNestedString(data, [
+    ["participantPicture"],
+    ["participantAvatar"],
+    ["participantAvatarUrl"],
+    ["participantImage"],
+    ["participantImageUrl"],
+    ["participantPhoto"],
+    ["participantPhotoUrl"],
+    ["participantProfilePicture"],
+    ["participant_picture"],
+    ["participant_avatar"],
+    ["participant_avatar_url"],
+    ["avatar"],
+    ["avatarUrl"],
+    ["avatar_url"],
+    ["profilePicture"],
+    ["profilePictureUrl"],
+    ["iconImg"],
+    ["icon_img"],
+    ["snoovatarImg"],
+    ["snoovatar_img"],
+    ["participant", "picture"],
+    ["participant", "avatar"],
+    ["participant", "avatarUrl"],
+    ["participant", "imageUrl"],
+    ["participant", "profilePicture"],
+    ["user", "avatar"],
+    ["user", "avatarUrl"],
+    ["profile", "avatar"],
+    ["profile", "avatarUrl"],
+  ]);
+
+  return normalizeAvatarUrl(avatar) || undefined;
+}
+
+function toMillis(value: unknown): number {
+  if (!value) return 0;
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+
+  if (typeof value === "string") {
+    const numeric = Number(value);
+
+    if (Number.isFinite(numeric) && value.trim()) {
+      return numeric < 10_000_000_000 ? numeric * 1000 : numeric;
+    }
+
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "object") {
+    const timestamp = value as {
+      seconds?: number;
+      _seconds?: number;
+      toMillis?: () => number;
+      toDate?: () => Date;
+    };
+
+    if (typeof timestamp.toMillis === "function") {
+      return timestamp.toMillis();
+    }
+
+    if (typeof timestamp.toDate === "function") {
+      return timestamp.toDate().getTime();
+    }
+
+    const seconds = timestamp.seconds ?? timestamp._seconds;
+
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function getRedditFallbackAvatar(username: string) {
+  let hash = 0;
+
+  for (const character of username) {
+    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  }
+
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function deriveLeadStage(data: DocumentData): LeadStage {
+  const outreachStatus =
+    readString(data.outreachStatus).toLowerCase();
+
+  if (
+    outreachStatus.includes("meeting") ||
+    outreachStatus.includes("booked")
+  ) {
+    return "Meeting";
+  }
+
+  if (
+    outreachStatus.includes("interested") ||
+    outreachStatus.includes("qualified") ||
+    outreachStatus.includes("positive")
+  ) {
+    return "Qualified";
+  }
+
+  if (
+    outreachStatus.includes("replied") ||
+    outreachStatus.includes("reply")
+  ) {
+    return "Replied";
+  }
+
+  if (outreachStatus === "sent") {
+    return "Sent";
+  }
+
+  if (outreachStatus === "sending") {
+    return "Sending";
+  }
+
+  if (
+    outreachStatus === "failed" ||
+    outreachStatus === "send_blocked" ||
+    outreachStatus === "send_unknown" ||
+    outreachStatus === "rate_limited"
+  ) {
+    return "Failed";
+  }
+
+  return "Not sent";
+}
+
+function mapLeadEvidence(value: unknown): LeadEvidence[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") {
+      return [];
+    }
+
+    const data = item as Record<string, unknown>;
+
+    return [
+      {
+        sourceType:
+          readString(data.sourceType) ||
+          undefined,
+        subreddit:
+          readString(data.subreddit) ||
+          undefined,
+        text:
+          readString(data.text) ||
+          undefined,
+        title:
+          readString(data.title) ||
+          undefined,
+        url:
+          normalizeRedditUrl(
+            readString(data.url) ||
+              readString(data.sourceUrl) ||
+              readString(data.postUrl) ||
+              readString(data.redditUrl) ||
+              readString(data.permalink) ||
+              readString(data.link),
+          ) || undefined,
+        whyTheyMatch:
+          readString(data.whyTheyMatch) ||
+          undefined,
+        buyingSignal:
+          readString(data.buyingSignal) ||
+          undefined,
+        matchScore:
+          readNumber(data.matchScore) ||
+          undefined,
+      },
+    ];
+  });
+}
+
+function mapRedditLeadDocument(
+  snapshot: QueryDocumentSnapshot<DocumentData>,
+): RedditLead {
+  const data = snapshot.data();
+
+  const username = normalizeRedditUsername(
+    readString(data.redditUsername) ||
+      readString(data.username) ||
+      readString(data.displayName) ||
+      "Unknown Reddit user",
+  );
+
+  const evidence = mapLeadEvidence(data.evidence);
+  const bestEvidence =
+    [...evidence].sort(
+      (first, second) =>
+        (second.matchScore || 0) -
+        (first.matchScore || 0),
+    )[0];
+
+  return {
+    id: snapshot.id,
+    username,
+    displayName:
+      readString(data.displayName) ||
+      readString(data.redditDisplayName) ||
+      readString(data.authorDisplayName) ||
+      readString(data.profileDisplayName) ||
+      readString(data.participantDisplayName) ||
+      readNestedString(data, [
+        ["author", "displayName"],
+        ["profile", "displayName"],
+        ["participant", "displayName"],
+        ["user", "displayName"],
+      ]) ||
+      username,
+    avatarUrl:
+      normalizeAvatarUrl(readString(data.avatarUrl)) ||
+      extractStoredAvatarUrl(data),
+    profileUrl:
+      normalizeRedditUrl(
+        readString(data.profileUrl) ||
+          readString(data.redditProfileUrl) ||
+          readString(data.authorProfileUrl),
+      ) ||
+      (username
+        ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+        : undefined),
+    platform:
+      readString(data.platform) ||
+      "reddit",
+    lastActivityAt:
+      toMillis(data.lastFoundAt) ||
+      toMillis(data.updatedAt) ||
+      toMillis(data.createdAt),
+    foundAtMs:
+      toMillis(data.lastFoundAt) ||
+      toMillis(data.createdAt) ||
+      toMillis(data.updatedAt),
+    messageCount:
+      readNumber(data.evidenceCount) ||
+      readNumber(data.messageCount) ||
+      readNumber(data.messagesCount),
+    stage: deriveLeadStage(data),
+    outreachStatus:
+      readString(data.outreachStatus).toLowerCase() ||
+      "not_started",
+    campaignId:
+      readString(data.campaignId) || undefined,
+    outreachSentAtMs:
+      toMillis(
+        data.outreachSentAt ||
+          data.sentAt ||
+          data.lastOutreachAt,
+      ),
+    createdAtMs:
+      toMillis(data.createdAt),
+    matchScore:
+      readNumber(data.matchScore),
+    signal:
+      readString(data.signal) ||
+      undefined,
+    whyTheyMatch:
+      bestEvidence?.whyTheyMatch ||
+      readString(data.whyTheyMatch) ||
+      readString(data.signal) ||
+      undefined,
+    buyingSignal:
+      bestEvidence?.buyingSignal ||
+      readString(data.buyingSignal) ||
+      undefined,
+    sourceText:
+      bestEvidence?.text ||
+      readString(data.sourceText) ||
+      undefined,
+    sourceTitle:
+      bestEvidence?.title ||
+      readString(data.sourceTitle) ||
+      undefined,
+    sourceUrl:
+      bestEvidence?.url ||
+      normalizeRedditUrl(
+        readString(data.sourceUrl) ||
+          readString(data.postUrl) ||
+          readString(data.redditUrl) ||
+          readString(data.permalink) ||
+          readString(data.url),
+      ) ||
+      undefined,
+    sourceSubreddit:
+      bestEvidence?.subreddit ||
+      readString(data.subreddit) ||
+      undefined,
+    evidence,
+    outreachMessage:
+      readString(data.outreachMessage) ||
+      undefined,
+    sourceLeadId:
+      readString(data.sourceLeadId) ||
+      snapshot.id,
+  };
+}
+
+function mapLeadChatMessage(
+  id: string,
+  data: DocumentData,
+): LeadChatMessage | null {
+  const text =
+    readString(
+      data.message ||
+        data.text ||
+        data.body ||
+        data.content,
+    );
+
+  const atMs =
+    toMillis(
+      data.sentAt ||
+        data.createdAt ||
+        data.timestamp ||
+        data.createdTime ||
+        data.updatedAt,
+    );
+
+  if (!text || !atMs) {
+    return null;
+  }
+
+  const direction =
+    readString(
+      data.direction,
+    ).toLowerCase();
+
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true;
+
+  return {
+    id,
+    text,
+    atMs,
+    direction:
+      outgoing
+        ? "outgoing"
+        : "incoming",
+    source:
+      readString(data.source),
+    campaignId:
+      readString(data.campaignId),
+    leadId:
+      readString(data.leadId),
+  };
+}
+
+async function syncLeadsRedditChats(
+  user: User,
+  context: BanticoWorkspaceContext,
+): Promise<SyncRedditChatsResult> {
+  const idToken =
+    await user.getIdToken();
+
+  const response =
+    await fetch(
+      SYNC_REDDIT_CHATS_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization:
+            `Bearer ${idToken}`,
+          "Content-Type":
+            "application/json",
+        },
+        body: JSON.stringify({
+          data: {
+            organisationId:
+              context.organisationId,
+            workspaceId:
+              context.workspaceId,
+          },
+        }),
+      },
+    );
+
+  const payload =
+    (await response
+      .json()
+      .catch(
+        () => ({}),
+      )) as CallableResponse<
+        SyncRedditChatsResult
+      >;
+
+  if (
+    !response.ok ||
+    payload.error
+  ) {
+    throw new Error(
+      payload.error?.message ||
+        `Reddit sync failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+function realLeadStageFromChat(
+  lead: RedditLead,
+  relationshipStage: string | undefined,
+  chat: LeadChatActivity | undefined,
+): {
+  stage: LeadStage;
+  outreachStatus: string;
+  avatarUrl?: string;
+  lastActivityAt: number;
+} {
+  const relationship =
+    readString(
+      relationshipStage,
+    );
+
+  const combined =
+    [
+      lead.outreachStatus,
+      lead.stage,
+      relationship,
+      chat?.intent,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+  let stage =
+    mergeOutreachStage(
+      lead.stage,
+      relationship,
+    );
+
+  let effectiveOutreachStatus =
+    lead.outreachStatus;
+
+  if (
+    combined.includes("meeting") ||
+    combined.includes("booked")
+  ) {
+    stage = "Meeting";
+    effectiveOutreachStatus =
+      "meeting";
+  } else if (
+    combined.includes("interested") ||
+    combined.includes("positive") ||
+    combined.includes("qualified") ||
+    combined.includes("pricing") ||
+    combined.includes("demo")
+  ) {
+    stage = "Qualified";
+    effectiveOutreachStatus =
+      "interested";
+  }
+
+  let latestMessageAt = 0;
+
+  if (chat) {
+    latestMessageAt =
+      chat.messages.reduce(
+        (latest, message) =>
+          Math.max(
+            latest,
+            message.atMs,
+          ),
+        0,
+      );
+
+    const campaignSendAtMs =
+      chat.messages
+        .filter(
+          (message) =>
+            message.direction ===
+              "outgoing" &&
+            (
+              message.source ===
+                "campaign_outreach" ||
+              message.campaignId ===
+                lead.campaignId ||
+              message.leadId ===
+                lead.id
+            ),
+        )
+        .map(
+          (message) =>
+            message.atMs,
+        )
+        .sort(
+          (
+            first,
+            second,
+          ) =>
+            first - second,
+        )[0] ||
+      lead.outreachSentAtMs ||
+      0;
+
+    const hasRealReply =
+      chat.messages.some(
+        (message) =>
+          message.direction ===
+            "incoming" &&
+          (
+            !campaignSendAtMs ||
+            message.atMs >=
+              campaignSendAtMs
+          ),
+      );
+
+    /*
+     * A real incoming Zernio message promotes Sent -> Replied.
+     * It must NOT downgrade Interested / Meeting.
+     */
+    if (
+      hasRealReply &&
+      outreachLifecycleRank(stage) <
+        outreachLifecycleRank(
+          "Replied",
+        )
+    ) {
+      stage = "Replied";
+      effectiveOutreachStatus =
+        "replied";
+    } else if (
+      hasRealReply &&
+      ![
+        "interested",
+        "qualified",
+        "positive",
+        "meeting",
+        "booked",
+      ].some(
+        (status) =>
+          effectiveOutreachStatus.includes(
+            status,
+          ),
+      )
+    ) {
+      effectiveOutreachStatus =
+        "replied";
+    }
+  }
+
+  return {
+    stage,
+    outreachStatus:
+      effectiveOutreachStatus,
+    avatarUrl:
+      chat?.avatarUrl ||
+      lead.avatarUrl,
+    lastActivityAt:
+      Math.max(
+        lead.lastActivityAt,
+        latestMessageAt,
+      ),
+  };
+}
+
+function isRedditSystemLead(lead: RedditLead) {
+  const username = lead.username.toLowerCase();
+
+  return (
+    username.startsWith("#") ||
+    username === "reddit" ||
+    username === "redditadmin" ||
+    username === "automoderator" ||
+    username === "[deleted]"
+  );
+}
+
+function stageFromRelationship(data: DocumentData) {
+  return readString(data.stage);
+}
+
+function relationshipUsername(data: DocumentData) {
+  const direct =
+    readString(data.redditUsername) ||
+    readString(data.username);
+
+  if (direct) {
+    return normalizeRedditUsername(direct).toLowerCase();
+  }
+
+  const personKey = readString(data.personKey);
+
+  if (personKey.toLowerCase().startsWith("reddit:")) {
+    return personKey.slice("reddit:".length).trim().toLowerCase();
+  }
+
+  return "";
+}
+
+function formatAge(timestamp: number) {
+  if (!timestamp) return "—";
+
+  const diff = Math.max(0, Date.now() - timestamp);
+  const minutes = Math.floor(diff / 60_000);
+
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+
+  const hours = Math.floor(minutes / 60);
+
+  if (hours < 24) return `${hours}h`;
+
+  const days = Math.floor(hours / 24);
+
+  if (days < 30) return `${days}d`;
+
+  return `${Math.floor(days / 30)}mo`;
+}
+
+function normalizeStage(stage: LeadStage) {
+  return stage.trim().toLowerCase();
+}
+
+function displayStage(stage: LeadStage) {
+  const normalized = normalizeStage(stage);
+
+  if (normalized === "qualified") return "Interested";
+  if (normalized === "meeting") return "Meeting";
+  if (normalized === "replied") return "Replied";
+  if (normalized === "sent") return "Sent";
+  if (normalized === "sending") return "Sending";
+  if (normalized === "failed") return "Failed";
+  if (
+    normalized === "new lead" ||
+    normalized === "new" ||
+    normalized === "found" ||
+    normalized === "not_started" ||
+    normalized === "not started" ||
+    normalized === "not sent"
+  ) {
+    return "Not sent";
+  }
+
+  return stage || "Not sent";
+}
+
+function outreachLifecycleRank(stage: LeadStage) {
+  const normalized = normalizeStage(stage);
+
+  if (normalized === "meeting") return 6;
+  if (normalized === "qualified" || normalized === "interested") return 5;
+  if (normalized === "replied") return 4;
+  if (normalized === "sent") return 3;
+  if (normalized === "sending") return 2;
+  if (normalized === "failed") return 1;
+  return 0;
+}
+
+function mergeOutreachStage(
+  outreachStage: LeadStage,
+  relationshipStage?: string,
+): LeadStage {
+  const relationship = readString(relationshipStage);
+
+  if (!relationship) {
+    return outreachStage;
+  }
+
+  /*
+   * Relationship stages may know that a prospect replied / became interested /
+   * booked a meeting. They may promote the lifecycle, but generic values such
+   * as "Not sent" must never downgrade a real Sent status.
+   */
+  return outreachLifecycleRank(relationship) > outreachLifecycleRank(outreachStage)
+    ? relationship
+    : outreachStage;
+}
+
+function stageClass(stage: LeadStage) {
+  const normalized = normalizeStage(stage);
+
+  if (normalized === "qualified") return "interested";
+  if (normalized === "meeting") return "meeting";
+
+  return "";
+}
+
+
+
+const SearchIcon = () => (
+  <svg width="14" height="14" fill="none" viewBox="0 0 16 16">
+    <path
+      d="M15 15L11.5013 11.5013M11.5013 11.5013C12.6145 10.3881 13.303 8.85018 13.303 7.15152C13.303 3.75413 10.5489 1 7.15152 1C3.75413 1 1 3.75413 1 7.15152C1 10.5489 3.75413 13.303 7.15152 13.303C8.85018 13.303 10.3881 12.6145 11.5013 11.5013Z"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const FilterIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path
+      d="M1 3H15M3 8H13M5 13H11"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const PeopleIcon = ({ size = 16 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none">
+    <path
+      d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    />
+    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor" />
+    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor" />
+  </svg>
+);
+
+const SendIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path
+      d="M14.5 1.75L7.2 14.25L5.85 9.1L1.5 6.4L14.5 1.75Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5.9 9.05L14.5 1.75"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+const ReplyIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path
+      d="M2 3.5C2 2.672 2.672 2 3.5 2H12.5C13.328 2 14 2.672 14 3.5V9.5C14 10.328 13.328 11 12.5 11H7L3.5 14V11H3.5C2.672 11 2 10.328 2 9.5V3.5Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+const InterestedIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path
+      d="M6.70312 1.42297C7.41906.707 8.57997.707 9.2959 1.42297L10.1133 2.23938C10.2696 2.39548 10.4813 2.48352 10.7021 2.48352H11.6836C12.6959 2.48376 13.5165 3.30421 13.5166 4.31653V5.29797C13.5167 5.51888 13.6045 5.73063 13.7607 5.88684L14.5771 6.70325C15.2931 7.41914 15.293 8.58001 14.5771 9.29602L13.7607 10.1134C13.6045 10.2697 13.5166 10.4813 13.5166 10.7023V11.6837C13.5164 12.6959 12.6958 13.5165 11.6836 13.5167H10.7021C10.4812 13.5167 10.2696 13.6046 10.1133 13.7609L9.2959 14.5773C8.57996 15.2931 7.41904 15.2932 6.70312 14.5773L5.88672 13.7609C5.73051 13.6046 5.51875 13.5168 5.29785 13.5167H4.31641C3.30406 13.5167 2.48363 12.696 2.4834 11.6837V10.7023C2.4834 10.4813 2.39536 10.2696 2.23926 10.1134L1.42285 9.29602C.706892 8.58002.706892 7.41918 1.42285 6.70325L2.23926 5.88684C2.39538 5.73064 2.48332 5.51882 2.4834 5.29797V4.31653C2.48346 3.30409 3.30396 2.48356 4.31641 2.48352H5.29785C5.5187 2.48344 5.73052 2.39552 5.88672 2.23938L6.70312 1.42297Z"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5.5 8L7.1875 9.75L10.5 5.75"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+
+const MeetingIcon = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <rect x="2" y="3.5" width="12" height="10.5" rx="2" stroke="currentColor" strokeWidth="1.5" />
+    <path d="M5 1.5V5M11 1.5V5M2 7H14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+  </svg>
+);
+
+const RedditIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+    <path
+      d="M12.72 7.22c.79 0 1.43.64 1.43 1.43 0 .5-.26.94-.65 1.2.03.17.05.34.05.51 0 2.15-2.48 3.89-5.54 3.89s-5.54-1.74-5.54-3.89c0-.18.02-.35.05-.52a1.43 1.43 0 1 1 1.63-2.3c.98-.67 2.32-1.08 3.8-1.09l.72-3.34 2.35.5a1.2 1.2 0 1 1-.16.74l-1.52-.32-.52 2.43c1.42.1 2.69.52 3.63 1.16.08-.2.2-.4.37-.56.26-.22.58-.34.92-.34Z"
+      fill="currentColor"
+    />
+    <circle cx="5.58" cy="9.72" r=".82" fill="#ff4500" />
+    <circle cx="10.42" cy="9.72" r=".82" fill="#ff4500" />
+    <path
+      d="M5.62 11.54c.7.53 1.48.78 2.38.78.91 0 1.71-.27 2.4-.8"
+      stroke="#ff4500"
+      strokeWidth=".85"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+
+
+
+
+
+
+function RedditAvatar({ lead }: { lead: RedditLead }) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [lead.avatarUrl]);
+
+  const src =
+    lead.avatarUrl && !failed
+      ? lead.avatarUrl
+      : getRedditFallbackAvatar(lead.username || "reddit");
+
+  return (
+    <img
+      className="lead-avatar"
+      src={src}
+      alt={`u/${lead.username}`}
+      title={`u/${lead.username}`}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+function LeadRow({
+  lead,
+  onOpen,
+}: {
+  lead: RedditLead;
+  onOpen: (lead: RedditLead) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="lead-row"
+      onClick={() => onOpen(lead)}
+      aria-label={`Open lead details for u/${lead.username}`}
+    >
+      <div className="lead-row-inner">
+        <div className="lead-primary">
+          <div className="lead-avatar-wrap">
+            <RedditAvatar lead={lead} />
+          </div>
+
+          <div className="lead-name-wrap">
+            <h2 className="lead-name">u/{lead.username}</h2>
+          </div>
+        </div>
+
+        <div className="source-column">
+          <span className="reddit-pill">
+            <span className="reddit-mark">
+              <RedditIcon />
+            </span>
+            <span>Reddit</span>
+          </span>
+        </div>
+
+        <span className={`stage-column ${stageClass(lead.stage)}`}>
+          {displayStage(lead.stage)}
+        </span>
+
+        <span className="time-column">
+          {formatAge(lead.foundAtMs)}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+function LeadSection({
+  title,
+  leads,
+  onOpen,
+}: {
+  title: string;
+  leads: RedditLead[];
+  onOpen: (lead: RedditLead) => void;
+}) {
+  if (!leads.length) return null;
+
+  return (
+    <section className="list-section">
+      <div className="section-header">
+        <div className="section-header-inner">{title}</div>
+      </div>
+
+      {leads.map((lead) => (
+        <LeadRow
+          key={lead.id}
+          lead={lead}
+          onOpen={onOpen}
+        />
+      ))}
+    </section>
+  );
+}
+
+
+type LeadMetricChartProps = {
+  values: number[];
+  labels: string[];
+  seriesLabel: string;
+};
+
+function LeadMetricChart({
+  values,
+  labels,
+  seriesLabel,
+}: LeadMetricChartProps) {
+  const [activeIndex, setActiveIndex] =
+    useState<number | null>(null);
+
+  const maxValue = Math.max(
+    ...values,
+    0,
+  );
+
+  if (maxValue <= 0) {
+    return (
+      <div className="leads-no-data">
+        No activity yet
+      </div>
+    );
+  }
+
+  const resolvedIndex =
+    activeIndex !== null &&
+    activeIndex >= 0 &&
+    activeIndex < values.length
+      ? activeIndex
+      : null;
+
+  const tooltipLeft =
+    resolvedIndex === null
+      ? 50
+      : Math.max(
+          16,
+          Math.min(
+            84,
+            ((resolvedIndex + 0.5) /
+              Math.max(
+                values.length,
+                1,
+              )) *
+              100,
+          ),
+        );
+
+  return (
+    <div
+      className="leads-interactive-chart"
+      onMouseLeave={() =>
+        setActiveIndex(null)
+      }
+    >
+      <div
+        className="leads-mini-bars"
+        role="group"
+        aria-label={`${seriesLabel} chart`}
+      >
+        {values.map(
+          (
+            value,
+            index,
+          ) => {
+            const height =
+              maxValue > 0
+                ? Math.max(
+                    value > 0
+                      ? 8
+                      : 2,
+                    Math.round(
+                      (value /
+                        maxValue) *
+                        100,
+                    ),
+                  )
+                : 0;
+
+            const label =
+              labels[index] ||
+              `Bucket ${index + 1}`;
+
+            return (
+              <button
+                key={`${seriesLabel}-${index}`}
+                type="button"
+                className={`leads-mini-bar-hit ${
+                  resolvedIndex === index
+                    ? "active"
+                    : ""
+                }`}
+                onMouseEnter={() =>
+                  setActiveIndex(
+                    index,
+                  )
+                }
+                onFocus={() =>
+                  setActiveIndex(
+                    index,
+                  )
+                }
+                onBlur={() =>
+                  setActiveIndex(
+                    null,
+                  )
+                }
+                onClick={() =>
+                  setActiveIndex(
+                    (current) =>
+                      current ===
+                      index
+                        ? null
+                        : index,
+                  )
+                }
+                aria-label={`${label}, ${seriesLabel}: ${value}`}
+                aria-pressed={
+                  resolvedIndex ===
+                  index
+                }
+              >
+                <span
+                  className="leads-mini-bar"
+                  style={{
+                    height: `${height}%`,
+                    opacity:
+                      value > 0
+                        ? 1
+                        : 0.16,
+                  }}
+                  aria-hidden="true"
+                />
+              </button>
+            );
+          },
+        )}
+      </div>
+
+      {resolvedIndex !== null ? (
+        <div
+          className="leads-chart-tooltip"
+          style={{
+            left: `${tooltipLeft}%`,
+          }}
+          role="status"
+        >
+          <div className="leads-chart-tooltip-time">
+            {labels[
+              resolvedIndex
+            ] ||
+              `Bucket ${
+                resolvedIndex +
+                1
+              }`}
+          </div>
+
+          <div className="leads-chart-tooltip-row">
+            <span
+              className="leads-chart-tooltip-swatch"
+              aria-hidden="true"
+            />
+            <span className="leads-chart-tooltip-label">
+              {seriesLabel}
+            </span>
+            <strong>
+              {values[
+                resolvedIndex
+              ] || 0}
+            </strong>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+
+type AdminLeadBaseRow = {
+  id: string;
+  organisationId: string;
+  workspaceId: string;
+  companyName: string;
+  running: boolean;
+  total: number;
+  notSent: number;
+  sent: number;
+  replies: number;
+  interested: number;
+  meetings: number;
+  lastFoundAtMs: number;
+};
+
+type FindLeadsAutomaticallyResponse = {
+  skipped?: boolean;
+  reason?: string;
+  resultCount?: number;
+  leads?: unknown[];
+  aiCreditsBypassed?: boolean;
+  creditsCharged?: number;
+};
+
+function adminLeadCompanyName(
+  workspaceData: Record<string, unknown>,
+  organisationData: Record<string, unknown>,
+  workspaceId: string,
+) {
+  return (
+    readString(workspaceData.companyName) ||
+    readString(workspaceData.businessName) ||
+    readString(workspaceData.name) ||
+    readString(organisationData.companyName) ||
+    readString(organisationData.businessName) ||
+    readString(organisationData.name) ||
+    workspaceId
+  );
+}
+
+function adminLeadAge(timestampMs: number) {
+  if (!timestampMs) return "—";
+
+  const diff = Math.max(0, Date.now() - timestampMs);
+  const minutes = Math.floor(diff / 60_000);
+
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+
+  return `${Math.floor(days / 30)}mo`;
+}
+
+function summarizeAdminLeadDocuments(
+  documents: QueryDocumentSnapshot<DocumentData>[],
+) {
+  const leads = documents
+    .map(mapRedditLeadDocument)
+    .filter((lead) => !isRedditSystemLead(lead));
+
+  const sent = leads.filter(
+    (lead) =>
+      lead.outreachSentAtMs > 0 ||
+      outreachLifecycleRank(lead.stage) >=
+        outreachLifecycleRank("Sent"),
+  ).length;
+
+  const replies = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Replied"),
+  ).length;
+
+  const interested = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Qualified"),
+  ).length;
+
+  const meetings = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Meeting"),
+  ).length;
+
+  const lastFoundAtMs = Math.max(
+    0,
+    ...leads.map(
+      (lead) =>
+        lead.foundAtMs ||
+        lead.createdAtMs ||
+        lead.lastActivityAt ||
+        0,
+    ),
+  );
+
+  return {
+    total: leads.length,
+    notSent: Math.max(0, leads.length - sent),
+    sent,
+    replies,
+    interested,
+    meetings,
+    lastFoundAtMs,
+  };
+}
+
+function leadDiscoveryErrorMessage(
+  reason: string,
+) {
+  if (reason === "reddit_not_connected") {
+    return "Reddit is not connected for this base.";
+  }
+
+  if (reason === "business_profile_missing") {
+    return "This base is missing its Business Profile.";
+  }
+
+  if (reason === "no_search_signals") {
+    return "Bantico could not create search signals for this base.";
+  }
+
+  if (reason === "workspace_not_found") {
+    return "The customer workspace could not be found.";
+  }
+
+  return "Lead discovery was skipped.";
+}
+
+type SetLeadDiscoveryEnabledResponse = {
+  success?: boolean;
+  enabled?: boolean;
+  state?: string;
+  runNow?: boolean;
+  internalAdmin?: boolean;
+  runResult?: FindLeadsAutomaticallyResponse;
+  error?: {
+    message?: string;
+    reason?: string;
+    stage?: string;
+  };
+};
+
+function getLeadDiscoveryCallableErrorMessage(
+  error: unknown,
+) {
+  if (
+    error &&
+    typeof error === "object"
+  ) {
+    const candidate =
+      error as {
+        message?: unknown;
+        code?: unknown;
+        details?: unknown;
+      };
+
+    const details =
+      candidate.details &&
+      typeof candidate.details ===
+        "object"
+        ? (candidate.details as {
+            originalError?: unknown;
+            reason?: unknown;
+            stage?: unknown;
+          })
+        : {};
+
+    const originalError =
+      typeof details.originalError ===
+      "string"
+        ? details.originalError.trim()
+        : "";
+
+    if (originalError) {
+      return originalError;
+    }
+
+    const reason =
+      typeof details.reason ===
+      "string"
+        ? details.reason.trim()
+        : "";
+
+    if (reason) {
+      return leadDiscoveryErrorMessage(
+        reason,
+      );
+    }
+
+    const message =
+      typeof candidate.message ===
+      "string"
+        ? candidate.message.trim()
+        : "";
+
+    if (
+      message &&
+      message !== "INTERNAL" &&
+      message !== "internal"
+    ) {
+      return message;
+    }
+
+    const code =
+      typeof candidate.code ===
+      "string"
+        ? candidate.code.trim()
+        : "";
+
+    if (code) {
+      const cleanCode =
+        code.replace(
+          /^functions\//,
+          "",
+        );
+
+      if (
+        cleanCode === "not-found"
+      ) {
+        return "setLeadDiscoveryEnabled is not deployed in europe-west1.";
+      }
+
+      return cleanCode;
+    }
+  }
+
+  return "Lead discovery failed.";
+}
+
+async function setAdminLeadDiscoveryEnabled({
+  organisationId,
+  workspaceId,
+  enabled,
+  runNow = false,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  enabled: boolean;
+  runNow?: boolean;
+}) {
+  const currentUser =
+    auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error(
+      "You are signed out.",
+    );
+  }
+
+  const functions =
+    getFunctions(
+      auth.app,
+      "europe-west1",
+    );
+
+  const setLeadDiscoveryEnabled =
+    httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+        enabled: boolean;
+        runNow: boolean;
+      },
+      SetLeadDiscoveryEnabledResponse
+    >(
+      functions,
+      "setLeadDiscoveryEnabled",
+      {
+        timeout: 330_000,
+      },
+    );
+
+  try {
+    const response =
+      await setLeadDiscoveryEnabled({
+        organisationId,
+        workspaceId,
+        enabled,
+        runNow,
+      });
+
+    const data =
+      response.data || {};
+
+    if (
+      data.success === false
+    ) {
+      const reason =
+        String(
+          data.error?.reason ||
+            data.runResult?.reason ||
+            "",
+        );
+
+      const message =
+        String(
+          data.error?.message ||
+            "",
+        ).trim();
+
+      const stage =
+        String(
+          data.error?.stage ||
+            "",
+        ).trim();
+
+      throw new Error(
+        message ||
+          (
+            stage
+              ? `Lead discovery failed during ${stage}: ${reason || "unknown_error"}.`
+              : leadDiscoveryErrorMessage(
+                  reason,
+                )
+          ),
+      );
+    }
+
+    if (
+      data.runResult?.skipped
+    ) {
+      throw new Error(
+        leadDiscoveryErrorMessage(
+          String(
+            data.runResult.reason ||
+              "",
+          ),
+        ),
+      );
+    }
+
+    return data;
+  } catch (error) {
+    throw new Error(
+      getLeadDiscoveryCallableErrorMessage(
+        error,
+      ),
+    );
+  }
+}
+
+
+const adminLeadsCss = `
+.admin-leads-page {
+  width:100%;
+  min-height:100dvh;
+  padding:58px 28px 96px;
+  background:#fff;
+  color:#181925;
+}
+
+.admin-leads-header {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+}
+
+.admin-leads-title {
+  margin:0;
+  color:#181925;
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.admin-leads-subtitle {
+  margin:4px 0 0;
+  color:#999;
+  font-size:14px;
+  line-height:20px;
+}
+
+.admin-leads-summary {
+  margin-top:44px;
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:26px;
+  color:#666;
+  font-size:14px;
+  line-height:20px;
+}
+
+.admin-leads-summary strong {
+  color:#181925;
+  font-weight:500;
+}
+
+.admin-leads-cards {
+  margin-top:22px;
+  display:grid;
+  grid-template-columns:repeat(6,minmax(0,1fr));
+  gap:8px;
+}
+
+.admin-leads-card {
+  min-height:100px;
+  padding:14px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  background:#fff;
+}
+
+.admin-leads-card-label {
+  color:#999;
+  font-family:var(--font-mono,SF Mono,Menlo,monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-leads-card-value {
+  margin-top:18px;
+  color:#181925;
+  font-size:20px;
+  line-height:26px;
+  font-weight:500;
+}
+
+.admin-leads-section {
+  margin-top:38px;
+}
+
+.admin-leads-section-heading {
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:20px;
+}
+
+.admin-leads-section-title {
+  margin:0;
+  color:#181925;
+  font-size:15px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.admin-leads-section-copy {
+  margin:2px 0 0;
+  color:#999;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-leads-count {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-toolbar {
+  margin-top:16px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-leads-search {
+  width:260px;
+  height:32px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  outline:none;
+  background:#fff;
+  color:#181925;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-leads-search::placeholder {
+  color:#b3b3b3;
+}
+
+.admin-leads-search:focus {
+  border-color:rgba(24,25,37,.20);
+}
+
+.admin-leads-global {
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.admin-leads-global-label {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+  white-space:nowrap;
+}
+
+.admin-leads-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:rgba(0,0,0,.03);
+  width:max-content;
+}
+
+.admin-leads-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:#999;
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.admin-leads-switch-button:hover,
+.admin-leads-switch-button.active {
+  color:#181925;
+}
+
+.admin-leads-switch-button:disabled {
+  cursor:default;
+  opacity:.45;
+}
+
+.admin-leads-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:#fff;
+  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
+  transition:left .2s ease,right .2s ease;
+}
+
+.admin-leads-switch-pill.run {
+  right:35px;
+}
+
+.admin-leads-switch-pill.stop {
+  right:1px;
+}
+
+.admin-leads-error {
+  margin-top:10px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-table {
+  margin-top:16px;
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  background:#fff;
+}
+
+.admin-leads-table-head,
+.admin-leads-row {
+  display:grid;
+  grid-template-columns:minmax(210px,1.4fr) 104px 76px 76px 76px 82px 86px 90px 90px;
+  align-items:center;
+  gap:14px;
+  padding:0 13px;
+}
+
+.admin-leads-table-head {
+  min-height:36px;
+  border-bottom:1px solid rgba(24,25,37,.08);
+  background:#fafafa;
+  color:#999;
+  font-family:var(--font-mono,SF Mono,Menlo,monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-leads-row {
+  min-height:46px;
+  border-bottom:1px solid rgba(24,25,37,.06);
+  outline:none;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  cursor:pointer;
+  transition:background .12s ease;
+}
+
+.admin-leads-row:last-child {
+  border-bottom:0;
+}
+
+.admin-leads-row:hover {
+  background:#fafafa;
+}
+
+.admin-leads-name {
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  color:#181925;
+  font-weight:500;
+}
+
+.admin-leads-status {
+  width:max-content;
+  min-height:22px;
+  padding:0 7px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:#666;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-status-dot {
+  width:6px;
+  height:6px;
+  border-radius:999px;
+  background:#b3b3b3;
+}
+
+.admin-leads-status-dot.live {
+  background:#33c758;
+}
+
+.admin-leads-status-dot.scanning {
+  background:#ffa600;
+}
+
+.admin-leads-number {
+  color:#181925;
+  font-variant-numeric:tabular-nums;
+}
+
+.admin-leads-muted {
+  color:#666;
+}
+
+.admin-leads-empty {
+  padding:44px 20px;
+  color:#999;
+  font-size:13px;
+  line-height:20px;
+  text-align:center;
+}
+
+@media (max-width:1100px) {
+  .admin-leads-cards {
+    grid-template-columns:repeat(3,minmax(0,1fr));
+  }
+
+  .admin-leads-table {
+    overflow-x:auto;
+  }
+
+  .admin-leads-table-head,
+  .admin-leads-row {
+    min-width:1050px;
+  }
+}
+
+@media (max-width:767px) {
+  .admin-leads-page {
+    padding-inline:16px;
+  }
+
+  .admin-leads-cards {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+
+  .admin-leads-toolbar {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-leads-search {
+    width:100%;
+  }
+
+  .admin-leads-global {
+    width:100%;
+    justify-content:flex-end;
+  }
+}
+`;
+
+function AdminLeadsOverview() {
+  const router = useRouter();
+
+  const {
+    isInternalAdmin,
+    enterCustomerBase,
+  } = useWorkspace();
+
+  const [bases, setBases] =
+    useState<AdminLeadBaseRow[]>([]);
+  const [loading, setLoading] =
+    useState(true);
+  const [error, setError] =
+    useState("");
+  const [query, setQuery] =
+    useState("");
+  const [savingId, setSavingId] =
+    useState("");
+  const [
+    generatingIds,
+    setGeneratingIds,
+  ] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const loadBaseMetrics = async (
+    organisationId: string,
+    workspaceId: string,
+  ) => {
+    const leadsSnapshot = await getDocs(
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Leads",
+      ),
+    );
+
+    return summarizeAdminLeadDocuments(
+      leadsSnapshot.docs,
+    );
+  };
+
+  const refreshBaseMetrics = async (
+    baseId: string,
+    organisationId: string,
+    workspaceId: string,
+  ) => {
+    try {
+      const metrics =
+        await loadBaseMetrics(
+          organisationId,
+          workspaceId,
+        );
+
+      setBases((current) =>
+        current.map((base) =>
+          base.id === baseId
+            ? {
+                ...base,
+                ...metrics,
+              }
+            : base,
+        ),
+      );
+    } catch (refreshError) {
+      console.error(
+        "[Bantico Admin Leads] Could not refresh base lead metrics:",
+        refreshError,
+      );
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!isInternalAdmin) {
+      setBases([]);
+      setLoading(false);
+      return;
+    }
+
+    const loadAllBases = async () => {
+      setLoading(true);
+      setError("");
+
+      try {
+        const organisations =
+          await getDocs(
+            collection(
+              db,
+              "Organisation",
+            ),
+          );
+
+        const nextBases:
+          AdminLeadBaseRow[] = [];
+
+        for (
+          const organisationDocument of
+            organisations.docs
+        ) {
+          const organisationId =
+            organisationDocument.id;
+
+          const organisationData =
+            organisationDocument.data() as Record<
+              string,
+              unknown
+            >;
+
+          const workspaces =
+            await getDocs(
+              collection(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+              ),
+            );
+
+          for (
+            const workspaceDocument of
+              workspaces.docs
+          ) {
+            const workspaceId =
+              workspaceDocument.id;
+
+            const workspaceData =
+              workspaceDocument.data() as Record<
+                string,
+                unknown
+              >;
+
+            const metrics =
+              await loadBaseMetrics(
+                organisationId,
+                workspaceId,
+              );
+
+            nextBases.push({
+              id:
+                `${organisationId}:${workspaceId}`,
+              organisationId,
+              workspaceId,
+              companyName:
+                adminLeadCompanyName(
+                  workspaceData,
+                  organisationData,
+                  workspaceId,
+                ),
+              running:
+                workspaceData.leadDiscoveryEnabled ===
+                true,
+              ...metrics,
+            });
+          }
+        }
+
+        nextBases.sort(
+          (first, second) =>
+            second.lastFoundAtMs -
+              first.lastFoundAtMs ||
+            first.companyName.localeCompare(
+              second.companyName,
+            ),
+        );
+
+        if (!cancelled) {
+          setBases(nextBases);
+        }
+      } catch (loadError) {
+        console.error(
+          "[Bantico Admin Leads] Could not load all customer bases:",
+          loadError,
+        );
+
+        if (!cancelled) {
+          setBases([]);
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load Leads.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void loadAllBases();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isInternalAdmin]);
+
+  const visibleBases = useMemo(() => {
+    const normalized =
+      query.trim().toLowerCase();
+
+    if (!normalized) {
+      return bases;
+    }
+
+    return bases.filter((base) =>
+      base.companyName
+        .toLowerCase()
+        .includes(normalized),
+    );
+  }, [bases, query]);
+
+  const totals = useMemo(() => {
+    return bases.reduce(
+      (summary, base) => {
+        summary.total += base.total;
+        summary.notSent += base.notSent;
+        summary.sent += base.sent;
+        summary.replies += base.replies;
+        summary.interested +=
+          base.interested;
+
+        if (base.running) {
+          summary.activeBases += 1;
+        }
+
+        return summary;
+      },
+      {
+        activeBases: 0,
+        total: 0,
+        notSent: 0,
+        sent: 0,
+        replies: 0,
+        interested: 0,
+      },
+    );
+  }, [bases]);
+
+  const allRunning =
+    bases.length > 0 &&
+    bases.every(
+      (base) => base.running,
+    );
+
+  const startGenerationForBase =
+    async (
+      base: AdminLeadBaseRow,
+    ) => {
+      setGeneratingIds(
+        (current) => {
+          const next =
+            new Set(current);
+          next.add(base.id);
+          return next;
+        },
+      );
+
+      try {
+        await setAdminLeadDiscoveryEnabled({
+          organisationId:
+            base.organisationId,
+          workspaceId:
+            base.workspaceId,
+          enabled:
+            true,
+          runNow:
+            true,
+        });
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      true,
+                  }
+                : candidate,
+          ),
+        );
+
+        await refreshBaseMetrics(
+          base.id,
+          base.organisationId,
+          base.workspaceId,
+        );
+      } catch (
+        generationError
+      ) {
+        console.warn(
+          `[Bantico Admin Leads] Lead generation failed for ${base.companyName}:`,
+          generationError,
+        );
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      false,
+                  }
+                : candidate,
+          ),
+        );
+
+        setError(
+          generationError instanceof
+          Error
+            ? `${base.companyName}: ${generationError.message}`
+            : `Could not generate leads for ${base.companyName}.`,
+        );
+      } finally {
+        setGeneratingIds(
+          (current) => {
+            const next =
+              new Set(current);
+            next.delete(base.id);
+            return next;
+          },
+        );
+      }
+    };
+
+  const setBaseRunning = async (
+    event:
+      React.MouseEvent<HTMLButtonElement>,
+    base: AdminLeadBaseRow,
+    nextRunning: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (
+      savingId === base.id ||
+      generatingIds.has(
+        base.id,
+      ) ||
+      base.running ===
+        nextRunning
+    ) {
+      return;
+    }
+
+    setSavingId(base.id);
+    setError("");
+
+    try {
+      if (nextRunning) {
+        await startGenerationForBase(
+          base,
+        );
+      } else {
+        await setAdminLeadDiscoveryEnabled({
+          organisationId:
+            base.organisationId,
+          workspaceId:
+            base.workspaceId,
+          enabled:
+            false,
+          runNow:
+            false,
+        });
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      false,
+                  }
+                : candidate,
+          ),
+        );
+      }
+    } catch (saveError) {
+      console.warn(
+        "[Bantico Admin Leads] Could not update lead discovery:",
+        saveError,
+      );
+
+      setError(
+        saveError instanceof Error
+          ? `${base.companyName}: ${saveError.message}`
+          : "Could not update lead discovery.",
+      );
+    } finally {
+      setSavingId("");
+    }
+  };
+
+  const setAllRunning = async (
+    event:
+      React.MouseEvent<HTMLButtonElement>,
+    nextRunning: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (
+      savingId ||
+      bases.length === 0
+    ) {
+      return;
+    }
+
+    setSavingId("__all__");
+    setError("");
+
+    if (nextRunning) {
+      setGeneratingIds(
+        new Set(
+          bases.map(
+            (base) => base.id,
+          ),
+        ),
+      );
+    }
+
+    const results =
+      await Promise.allSettled(
+        bases.map(
+          async (base) => {
+            await setAdminLeadDiscoveryEnabled({
+              organisationId:
+                base.organisationId,
+              workspaceId:
+                base.workspaceId,
+              enabled:
+                nextRunning,
+              runNow:
+                nextRunning,
+            });
+
+            if (nextRunning) {
+              await refreshBaseMetrics(
+                base.id,
+                base.organisationId,
+                base.workspaceId,
+              );
+            }
+
+            return base.id;
+          },
+        ),
+      );
+
+    const successfulIds =
+      new Set<string>();
+
+    const failures: string[] =
+      [];
+
+    results.forEach(
+      (result, index) => {
+        if (
+          result.status ===
+          "fulfilled"
+        ) {
+          successfulIds.add(
+            result.value,
+          );
+          return;
+        }
+
+        const base =
+          bases[index];
+
+        failures.push(
+          `${
+            base?.companyName ||
+            "Customer base"
+          }: ${
+            result.reason instanceof
+            Error
+              ? result.reason.message
+              : "Lead discovery failed."
+          }`,
+        );
+      },
+    );
+
+    setBases((current) =>
+      current.map((base) =>
+        successfulIds.has(
+          base.id,
+        )
+          ? {
+              ...base,
+              running:
+                nextRunning,
+            }
+          : nextRunning
+            ? {
+                ...base,
+                running:
+                  false,
+              }
+            : base,
+      ),
+    );
+
+    if (
+      failures.length > 0
+    ) {
+      setError(
+        failures.join(" · "),
+      );
+    }
+
+    if (nextRunning) {
+      setGeneratingIds(
+        new Set(),
+      );
+    }
+
+    setSavingId("");
+  };
+
+  const openBase = (
+    base: AdminLeadBaseRow,
+  ) => {
+    const entered =
+      enterCustomerBase({
+        organisationId:
+          base.organisationId,
+        workspaceId:
+          base.workspaceId,
+        companyName:
+          base.companyName,
+      });
+
+    if (!entered) {
+      return;
+    }
+
+    router.push("/view-leads");
+  };
+
+  return (
+    <>
+      <style
+        dangerouslySetInnerHTML={{
+          __html: adminLeadsCss,
+        }}
+      />
+
+      <main className="admin-leads-page">
+        <header className="admin-leads-header">
+          <div>
+            <h1 className="admin-leads-title">
+              Leads
+            </h1>
+
+            <p className="admin-leads-subtitle">
+              Monitor and run Reddit lead discovery across all customer bases.
+            </p>
+          </div>
+        </header>
+
+        <div className="admin-leads-summary">
+          <span>
+            <strong>
+              {totals.activeBases}
+            </strong>{" "}
+            active discoveries
+          </span>
+
+          <span>
+            <strong>
+              {totals.total}
+            </strong>{" "}
+            total leads
+          </span>
+
+          <span>
+            <strong>
+              {totals.sent}
+            </strong>{" "}
+            contacted
+          </span>
+
+          <span>
+            <strong>
+              {totals.replies}
+            </strong>{" "}
+            replies
+          </span>
+
+          <span>
+            <strong>
+              {totals.interested}
+            </strong>{" "}
+            interested
+          </span>
+        </div>
+
+        <section className="admin-leads-cards">
+          {[
+            {
+              label:
+                "Active discoveries",
+              value:
+                totals.activeBases,
+            },
+            {
+              label:
+                "Total leads",
+              value:
+                totals.total,
+            },
+            {
+              label:
+                "Not sent",
+              value:
+                totals.notSent,
+            },
+            {
+              label:
+                "DMs sent",
+              value:
+                totals.sent,
+            },
+            {
+              label:
+                "Replies",
+              value:
+                totals.replies,
+            },
+            {
+              label:
+                "Interested",
+              value:
+                totals.interested,
+            },
+          ].map((card) => (
+            <div
+              className="admin-leads-card"
+              key={card.label}
+            >
+              <div className="admin-leads-card-label">
+                {card.label}
+              </div>
+
+              <div className="admin-leads-card-value">
+                {card.value}
+              </div>
+            </div>
+          ))}
+        </section>
+
+        <section className="admin-leads-section">
+          <div className="admin-leads-section-heading">
+            <div>
+              <h2 className="admin-leads-section-title">
+                Lead discovery
+              </h2>
+
+              <p className="admin-leads-section-copy">
+                Leads and discovery controls grouped by customer base.
+              </p>
+            </div>
+
+            <span className="admin-leads-count">
+              {visibleBases.length}{" "}
+              {visibleBases.length === 1
+                ? "base"
+                : "bases"}
+            </span>
+          </div>
+
+          <div className="admin-leads-toolbar">
+            <input
+              className="admin-leads-search"
+              value={query}
+              onChange={(event) =>
+                setQuery(
+                  event.target.value,
+                )
+              }
+              placeholder="Search customer base"
+              aria-label="Search customer base"
+            />
+
+            <div className="admin-leads-global">
+              <span className="admin-leads-global-label">
+                All companies
+              </span>
+
+              <div
+                className="admin-leads-switch"
+                role="group"
+                aria-label="All company lead discovery control"
+              >
+                <span
+                  className={`admin-leads-switch-pill ${
+                    allRunning
+                      ? "run"
+                      : "stop"
+                  }`}
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className={`admin-leads-switch-button ${
+                    allRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllRunning(
+                      event,
+                      true,
+                    )
+                  }
+                  aria-pressed={
+                    allRunning
+                  }
+                  aria-label="Start lead discovery for all companies"
+                  title="Start lead discovery for all companies"
+                >
+                  <Play
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  className={`admin-leads-switch-button ${
+                    !allRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllRunning(
+                      event,
+                      false,
+                    )
+                  }
+                  aria-pressed={
+                    !allRunning
+                  }
+                  aria-label="Stop lead discovery for all companies"
+                  title="Stop lead discovery for all companies"
+                >
+                  <Square
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {error ? (
+            <div className="admin-leads-error">
+              {error}
+            </div>
+          ) : null}
+
+          <div className="admin-leads-table">
+            <div className="admin-leads-table-head">
+              <span>Base</span>
+              <span>Status</span>
+              <span>Leads</span>
+              <span>Not sent</span>
+              <span>Sent</span>
+              <span>Replies</span>
+              <span>Interested</span>
+              <span>Last found</span>
+              <span>Control</span>
+            </div>
+
+            {loading ? (
+              <div className="admin-leads-empty">
+                Loading lead discovery…
+              </div>
+            ) : visibleBases.length ===
+              0 ? (
+              <div className="admin-leads-empty">
+                No customer bases found.
+              </div>
+            ) : (
+              visibleBases.map(
+                (base) => {
+                  const generating =
+                    generatingIds.has(
+                      base.id,
+                    );
+
+                  return (
+                    <div
+                      className="admin-leads-row"
+                      key={base.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        openBase(base)
+                      }
+                      onKeyDown={(event) => {
+                        if (
+                          event.key ===
+                            "Enter" ||
+                          event.key === " "
+                        ) {
+                          event.preventDefault();
+                          openBase(base);
+                        }
+                      }}
+                    >
+                      <span className="admin-leads-name">
+                        {base.companyName}
+                      </span>
+
+                      <span className="admin-leads-status">
+                        <span
+                          className={`admin-leads-status-dot ${
+                            generating
+                              ? "scanning"
+                              : base.running
+                                ? "live"
+                                : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+
+                        {generating
+                          ? "Scanning"
+                          : base.running
+                            ? "Running"
+                            : "Stopped"}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.total}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.notSent}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.sent}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.replies}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.interested}
+                      </span>
+
+                      <span className="admin-leads-muted">
+                        {adminLeadAge(
+                          base.lastFoundAtMs,
+                        )}
+                      </span>
+
+                      <div
+                        className="admin-leads-switch"
+                        role="group"
+                        aria-label={`${base.companyName} lead discovery control`}
+                        onClick={(event) =>
+                          event.stopPropagation()
+                        }
+                      >
+                        <span
+                          className={`admin-leads-switch-pill ${
+                            base.running
+                              ? "run"
+                              : "stop"
+                          }`}
+                          aria-hidden="true"
+                        />
+
+                        <button
+                          type="button"
+                          className={`admin-leads-switch-button ${
+                            base.running
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={
+                            savingId ===
+                              base.id ||
+                            savingId ===
+                              "__all__"
+                          }
+                          onClick={(event) =>
+                            void setBaseRunning(
+                              event,
+                              base,
+                              true,
+                            )
+                          }
+                          aria-pressed={
+                            base.running
+                          }
+                          aria-label={`Start lead discovery for ${base.companyName}`}
+                          title={`Start lead discovery for ${base.companyName}`}
+                        >
+                          <Play
+                            className="h-[14px] w-[14px]"
+                            strokeWidth={1.8}
+                            aria-hidden="true"
+                          />
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`admin-leads-switch-button ${
+                            !base.running
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={
+                            savingId ===
+                              base.id ||
+                            savingId ===
+                              "__all__"
+                          }
+                          onClick={(event) =>
+                            void setBaseRunning(
+                              event,
+                              base,
+                              false,
+                            )
+                          }
+                          aria-pressed={
+                            !base.running
+                          }
+                          aria-label={`Stop lead discovery for ${base.companyName}`}
+                          title={`Stop lead discovery for ${base.companyName}`}
+                        >
+                          <Square
+                            className="h-[13px] w-[13px]"
+                            strokeWidth={1.8}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                },
+              )
+            )}
+          </div>
+        </section>
+      </main>
+    </>
+  );
+}
+
+function CustomerLeadsPage() {
+  const searchParams = useSearchParams();
+  const requestedFilter = searchParams.get("filter");
+  const {
+    user: workspaceUser,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+  } = useWorkspace();
+
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    if (workspaceLoading || !organisationId || !workspaceId) {
+      return null;
+    }
+
+    return {
+      organisationId,
+      workspaceId,
+    };
+  }, [workspaceLoading, organisationId, workspaceId]);
+
+  const currentUserId = workspaceUser?.uid ?? null;
+
+  const initialView: LeadView =
+    requestedFilter === "interested"
+      ? "interested"
+      : requestedFilter === "replied"
+        ? "replied"
+        : requestedFilter === "sent"
+          ? "sent"
+          : requestedFilter === "meeting"
+            ? "meeting"
+            : "all";
+
+  const [query, setQuery] = useState("");
+  const [view, setView] = useState<LeadView>(initialView);
+  const [leadSort, setLeadSort] = useState<LeadSort>("latest");
+  const [stageMenuOpen, setStageMenuOpen] = useState(false);
+  const [stageFilter, setStageFilter] = useState("All stages");
+  const [selectedLeadId, setSelectedLeadId] =
+    useState<string | null>(null);
+  const [campaignNames, setCampaignNames] =
+    useState<Record<string, string>>({});
+
+  const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
+  const [relationshipStages, setRelationshipStages] = useState<
+    Record<string, string>
+  >({});
+
+  const [
+    leadChatActivity,
+    setLeadChatActivity,
+  ] = useState<
+    Record<string, LeadChatActivity>
+  >({});
+
+  const stageMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const nextView: LeadView =
+      requestedFilter === "interested"
+        ? "interested"
+        : requestedFilter === "replied"
+          ? "replied"
+          : requestedFilter === "sent"
+            ? "sent"
+            : requestedFilter === "meeting"
+              ? "meeting"
+              : "all";
+
+    setView(nextView);
+  }, [requestedFilter]);
+
+
+  useEffect(() => {
+    // When the active Bantico workspace changes (for example when an internal
+    // admin enters Kevin's or Omar's customer base), clear the previous
+    // workspace data immediately so nothing from another customer flashes here.
+    setRedditLeads([]);
+    setRelationshipStages({});
+    setLeadChatActivity({});
+    setCampaignNames({});
+    setSelectedLeadId(null);
+  }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) return;
+
+    const leadsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "Leads",
+    );
+
+    console.debug(
+      "[Bantico Leads] Loading discovered leads from:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/Leads`,
+    );
+
+    return onSnapshot(
+      leadsReference,
+      (snapshot) => {
+        const leads = snapshot.docs
+          .map(mapRedditLeadDocument)
+          .filter((lead) => !isRedditSystemLead(lead))
+          .sort(
+            (first, second) =>
+              second.foundAtMs - first.foundAtMs ||
+              second.matchScore - first.matchScore ||
+              first.username.localeCompare(second.username),
+          );
+
+        setRedditLeads(leads);
+      },
+      (error) => {
+        console.error("Could not load Bantico Leads:", error);
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let syncInFlight = false;
+
+    const runSync = async () => {
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState ===
+          "hidden"
+      ) {
+        return;
+      }
+
+      if (!workspaceUser) {
+        return;
+      }
+
+      syncInFlight = true;
+
+      try {
+        await syncLeadsRedditChats(
+          workspaceUser,
+          workspaceContext,
+        );
+      } catch (error) {
+        /*
+         * Existing Firebase data stays visible if a background sync fails.
+         * The next interval / focus will retry.
+         */
+        console.error(
+          "[Bantico Leads] Reddit chat sync failed:",
+          error,
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void runSync();
+    };
+
+    const handleVisibilityChange =
+      () => {
+        if (
+          document.visibilityState ===
+          "visible"
+        ) {
+          void runSync();
+        }
+      };
+
+    void runSync();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runSync();
+        },
+        LEADS_SYNC_INTERVAL_MS,
+      );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+
+      window.clearInterval(
+        intervalId,
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    currentUserId,
+    workspaceUser,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext
+    ) {
+      setLeadChatActivity({});
+      return;
+    }
+
+    const chatsReference =
+      collection(
+        getWorkspaceRef(
+          workspaceContext,
+        ),
+        "redditChats",
+      );
+
+    const messageUnsubscribes =
+      new Map<
+        string,
+        () => void
+      >();
+
+    const clearMessageListeners =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+
+        messageUnsubscribes.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsReference,
+        (snapshot) => {
+          clearMessageListeners();
+
+          const liveChatIds =
+            new Set(
+              snapshot.docs.map(
+                (document) =>
+                  document.id,
+              ),
+            );
+
+          snapshot.docs.forEach(
+            (chatDocument) => {
+              const data =
+                chatDocument.data();
+
+              const username =
+                normalizeRedditUsername(
+                  readString(
+                    data.participantUsername,
+                  ) ||
+                  readString(
+                    data.participantName,
+                  ) ||
+                  readString(
+                    data.redditUsername,
+                  ) ||
+                  readString(
+                    data.username,
+                  ),
+                );
+
+              if (!username) {
+                return;
+              }
+
+              const meta = {
+                chatId:
+                  chatDocument.id,
+                username,
+                /*
+                 * Use the canonical real Zernio Reddit profile image.
+                 */
+                avatarUrl:
+                  normalizeAvatarUrl(
+                    readString(
+                      data.participantPicture,
+                    ),
+                  ) ||
+                  undefined,
+                campaignId:
+                  readString(
+                    data.campaignId,
+                  ),
+                leadId:
+                  readString(
+                    data.leadId,
+                  ),
+                intent:
+                  readString(
+                    data.intent ||
+                    data.intentLabel ||
+                    data.replyIntent ||
+                    data.classification ||
+                    data.status,
+                  ),
+              };
+
+              setLeadChatActivity(
+                (current) => ({
+                  ...current,
+                  [chatDocument.id]: {
+                    ...meta,
+                    messages:
+                      current[
+                        chatDocument.id
+                      ]?.messages ||
+                      [],
+                  },
+                }),
+              );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  collection(
+                    chatDocument.ref,
+                    "messages",
+                  ),
+                  (
+                    messagesSnapshot,
+                  ) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (
+                            messageDocument,
+                          ) =>
+                            mapLeadChatMessage(
+                              messageDocument.id,
+                              messageDocument.data(),
+                            ),
+                        )
+                        .filter(
+                          (
+                            message,
+                          ): message is LeadChatMessage =>
+                            message !==
+                            null,
+                        )
+                        .sort(
+                          (
+                            first,
+                            second,
+                          ) =>
+                            first.atMs -
+                            second.atMs,
+                        );
+
+                    setLeadChatActivity(
+                      (current) => ({
+                        ...current,
+                        [chatDocument.id]: {
+                          ...meta,
+                          messages,
+                        },
+                      }),
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Leads] Could not load Reddit messages for u/${username}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDocument.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          setLeadChatActivity(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(
+                  current,
+                ).filter(
+                  ([chatId]) =>
+                    liveChatIds.has(
+                      chatId,
+                    ),
+                ),
+              ),
+          );
+        },
+        (error) => {
+          console.error(
+            "[Bantico Leads] Could not load redditChats:",
+            error,
+          );
+
+          setLeadChatActivity({});
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessageListeners();
+    };
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) {
+      setCampaignNames({});
+      return;
+    }
+
+    const campaignsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "Campaigns",
+    );
+
+    return onSnapshot(
+      campaignsReference,
+      (snapshot) => {
+        const names: Record<string, string> = {};
+
+        snapshot.docs.forEach((campaignDocument) => {
+          const data = campaignDocument.data();
+
+          names[campaignDocument.id] =
+            readString(data.name) ||
+            readString(data.campaignName) ||
+            readString(data.title) ||
+            "Campaign";
+        });
+
+        setCampaignNames(names);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Leads] Could not load campaign names:",
+          error,
+        );
+        setCampaignNames({});
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) return;
+
+    const relationshipsReference = collection(
+      getWorkspaceRef(workspaceContext),
+      "relationships",
+    );
+
+    return onSnapshot(
+      relationshipsReference,
+      (snapshot) => {
+        const stages: Record<string, string> = {};
+
+        snapshot.docs.forEach((relationship) => {
+          const data = relationship.data();
+          const username = relationshipUsername(data);
+          const stage = stageFromRelationship(data);
+
+          if (username && stage) {
+            stages[username] = stage;
+          }
+        });
+
+        setRelationshipStages(stages);
+      },
+      (error) => {
+        console.error("Could not load lead stages:", error);
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!stageMenuOpen) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+
+      if (
+        stageMenuRef.current &&
+        !stageMenuRef.current.contains(target)
+      ) {
+        setStageMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setStageMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [stageMenuOpen]);
+
+  const enrichedLeads = useMemo(() => {
+    const chats =
+      Object.values(
+        leadChatActivity,
+      );
+
+    return redditLeads.map((lead) => {
+      const matchingChat =
+        chats
+          .filter(
+            (chat) => {
+              if (
+                chat.leadId &&
+                chat.leadId !== lead.id
+              ) {
+                return false;
+              }
+
+              if (
+                chat.campaignId &&
+                lead.campaignId &&
+                chat.campaignId !==
+                  lead.campaignId
+              ) {
+                return false;
+              }
+
+              return (
+                chat.leadId ===
+                  lead.id ||
+                chat.username.toLowerCase() ===
+                  lead.username.toLowerCase()
+              );
+            },
+          )
+          .sort(
+            (first, second) => {
+              const firstLatest =
+                first.messages.reduce(
+                  (latest, message) =>
+                    Math.max(
+                      latest,
+                      message.atMs,
+                    ),
+                  0,
+                );
+
+              const secondLatest =
+                second.messages.reduce(
+                  (latest, message) =>
+                    Math.max(
+                      latest,
+                      message.atMs,
+                    ),
+                  0,
+                );
+
+              return (
+                secondLatest -
+                firstLatest
+              );
+            },
+          )[0];
+
+      const realState =
+        realLeadStageFromChat(
+          lead,
+          relationshipStages[
+            lead.username.toLowerCase()
+          ],
+          matchingChat,
+        );
+
+      const interactionEvents: LeadInteractionEvent[] = [];
+
+      if (lead.createdAtMs) {
+        interactionEvents.push({
+          atMs: lead.createdAtMs,
+          type: "found",
+          label: "Bantico found this lead",
+        });
+      }
+
+      const chatMessages =
+        matchingChat?.messages || [];
+
+      const campaignOutgoingMessages =
+        chatMessages
+          .filter(
+            (message) =>
+              message.direction ===
+                "outgoing" &&
+              (
+                message.source ===
+                  "campaign_outreach" ||
+                message.campaignId ===
+                  lead.campaignId ||
+                message.leadId ===
+                  lead.id
+              ),
+          )
+          .sort(
+            (first, second) =>
+              first.atMs -
+              second.atMs,
+          );
+
+      campaignOutgoingMessages.forEach(
+        (message) => {
+          interactionEvents.push({
+            atMs: message.atMs,
+            type: "outreach",
+            label: "Outreach sent",
+          });
+        },
+      );
+
+      if (
+        !campaignOutgoingMessages.length &&
+        lead.outreachSentAtMs
+      ) {
+        interactionEvents.push({
+          atMs: lead.outreachSentAtMs,
+          type: "outreach",
+          label: "Outreach sent",
+        });
+      }
+
+      const incomingMessages =
+        chatMessages
+          .filter(
+            (message) =>
+              message.direction ===
+                "incoming",
+          )
+          .sort(
+            (first, second) =>
+              first.atMs -
+              second.atMs,
+          );
+
+      incomingMessages.forEach(
+        (message) => {
+          interactionEvents.push({
+            atMs: message.atMs,
+            type: "reply",
+            label: "Replied",
+          });
+        },
+      );
+
+      const normalizedRealStage =
+        String(realState.stage)
+          .trim()
+          .toLowerCase();
+
+      const latestIncomingAt =
+        incomingMessages.length
+          ? incomingMessages[
+              incomingMessages.length - 1
+            ].atMs
+          : 0;
+
+      if (
+        normalizedRealStage.includes(
+          "meeting",
+        ) ||
+        normalizedRealStage.includes(
+          "booked",
+        )
+      ) {
+        interactionEvents.push({
+          atMs:
+            latestIncomingAt ||
+            realState.lastActivityAt,
+          type: "meeting",
+          label: "Meeting booked",
+        });
+      } else if (
+        normalizedRealStage.includes(
+          "qualified",
+        ) ||
+        normalizedRealStage.includes(
+          "interested",
+        )
+      ) {
+        interactionEvents.push({
+          atMs:
+            latestIncomingAt ||
+            realState.lastActivityAt,
+          type: "interested",
+          label: "Marked interested",
+        });
+      } else if (
+        normalizedRealStage.includes(
+          "replied",
+        ) &&
+        !incomingMessages.length &&
+        realState.lastActivityAt
+      ) {
+        interactionEvents.push({
+          atMs: realState.lastActivityAt,
+          type: "reply",
+          label: "Replied",
+        });
+      }
+
+      const dedupedInteractionEvents =
+        Array.from(
+          new Map(
+            interactionEvents
+              .filter(
+                (event) =>
+                  Number.isFinite(
+                    event.atMs,
+                  ) &&
+                  event.atMs > 0,
+              )
+              .map(
+                (event) => [
+                  `${event.type}:${event.atMs}`,
+                  event,
+                ],
+              ),
+          ).values(),
+        ).sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        );
+
+      return {
+        ...lead,
+        stage:
+          realState.stage,
+        outreachStatus:
+          realState.outreachStatus,
+        avatarUrl:
+          realState.avatarUrl,
+        lastActivityAt:
+          realState.lastActivityAt,
+        interactionEvents:
+          dedupedInteractionEvents,
+      };
+    });
+  }, [
+    redditLeads,
+    relationshipStages,
+    leadChatActivity,
+  ]);
+
+  const selectedLead = useMemo(
+    () =>
+      selectedLeadId
+        ? enrichedLeads.find(
+            (lead) =>
+              lead.id === selectedLeadId,
+          ) || null
+        : null,
+    [enrichedLeads, selectedLeadId],
+  );
+
+  const filteredLeads = useMemo(() => {
+    const q = query.trim().toLowerCase();
+
+    return enrichedLeads
+      .filter((lead) => {
+        if (q && !lead.username.toLowerCase().includes(q)) {
+          return false;
+        }
+
+        const stage = normalizeStage(lead.stage);
+        const outreachStatus = lead.outreachStatus.toLowerCase();
+
+        if (
+          view === "sent" &&
+          ![
+            "sent",
+            "replied",
+            "interested",
+            "qualified",
+            "meeting",
+          ].some(
+            (status) =>
+              outreachStatus.includes(
+                status,
+              ) ||
+              stage.includes(
+                status,
+              ),
+          )
+        ) {
+          return false;
+        }
+
+        if (
+          view === "replied" &&
+          stage !== "replied" &&
+          !outreachStatus.includes("replied")
+        ) {
+          return false;
+        }
+
+        if (
+          view === "interested" &&
+          stage !== "qualified" &&
+          !outreachStatus.includes("interested") &&
+          !outreachStatus.includes("qualified") &&
+          !outreachStatus.includes("positive")
+        ) {
+          return false;
+        }
+
+        if (
+          view === "meeting" &&
+          stage !== "meeting" &&
+          !outreachStatus.includes("meeting") &&
+          !outreachStatus.includes("booked")
+        ) {
+          return false;
+        }
+
+        if (
+          stageFilter !== "All stages" &&
+          displayStage(lead.stage) !== stageFilter
+        ) {
+          return false;
+        }
+
+        return true;
+      })
+      .sort((first, second) => {
+        const foundDifference =
+          leadSort === "latest"
+            ? second.foundAtMs - first.foundAtMs
+            : first.foundAtMs - second.foundAtMs;
+
+        return (
+          foundDifference ||
+          second.matchScore - first.matchScore ||
+          first.username.localeCompare(second.username)
+        );
+      });
+  }, [enrichedLeads, query, view, stageFilter, leadSort]);
+
+  const recentlyActive = useMemo(() => {
+    const threshold = Date.now() - 60 * 60 * 1000;
+
+    return filteredLeads.filter(
+      (lead) => lead.foundAtMs >= threshold,
+    );
+  }, [filteredLeads]);
+
+  const earlier = useMemo(() => {
+    const threshold = Date.now() - 60 * 60 * 1000;
+
+    return filteredLeads.filter(
+      (lead) => !lead.foundAtMs || lead.foundAtMs < threshold,
+    );
+  }, [filteredLeads]);
+
+  const firstSegmentPosition =
+    view === "sent"
+      ? 1
+      : view === "replied"
+        ? 2
+        : 0;
+
+  const secondSegmentPosition =
+    view === "meeting" ? 1 : 0;
+
+  const leadsSent = enrichedLeads.filter(
+    (lead) =>
+      outreachLifecycleRank(
+        lead.stage,
+      ) >=
+        outreachLifecycleRank(
+          "Sent",
+        ) ||
+      lead.outreachSentAtMs > 0,
+  );
+
+  const leadsReplied =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Replied",
+        ),
+    );
+
+  const leadsInterested =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Qualified",
+        ),
+    );
+
+  const leadsMeeting =
+    enrichedLeads.filter(
+      (lead) =>
+        outreachLifecycleRank(
+          lead.stage,
+        ) >=
+        outreachLifecycleRank(
+          "Meeting",
+        ),
+    );
+
+  const allLeadEventTimes =
+    enrichedLeads.flatMap(
+      (lead) =>
+        [
+          lead.foundAtMs,
+          lead.outreachSentAtMs,
+          lead.lastActivityAt,
+        ].filter(
+          (timestamp) =>
+            timestamp > 0,
+        ),
+    );
+
+  const leadBucketEnd =
+    Date.now();
+
+  const leadBucketStart =
+    allLeadEventTimes.length > 0
+      ? Math.min(
+          ...allLeadEventTimes,
+        )
+      : leadBucketEnd -
+        24 *
+          60 *
+          60 *
+          1000;
+
+  const leadBucketCount = 12;
+
+  const buildLeadBuckets = (
+    timestamps: number[],
+  ) => {
+    const buckets =
+      Array.from(
+        {
+          length:
+            leadBucketCount,
+        },
+        () => 0,
+      );
+
+    const duration = Math.max(
+      1,
+      leadBucketEnd -
+        leadBucketStart,
+    );
+
+    timestamps.forEach(
+      (timestamp) => {
+        if (
+          !timestamp ||
+          timestamp <
+            leadBucketStart ||
+          timestamp >
+            leadBucketEnd
+        ) {
+          return;
+        }
+
+        const position =
+          (timestamp -
+            leadBucketStart) /
+          duration;
+
+        const bucketIndex =
+          Math.min(
+            leadBucketCount -
+              1,
+            Math.max(
+              0,
+              Math.floor(
+                position *
+                  leadBucketCount,
+              ),
+            ),
+          );
+
+        buckets[
+          bucketIndex
+        ] += 1;
+      },
+    );
+
+    return buckets;
+  };
+
+  const leadMetricLabels =
+    Array.from(
+      {
+        length:
+          leadBucketCount,
+      },
+      (_, index) => {
+        const duration =
+          Math.max(
+            1,
+            leadBucketEnd -
+              leadBucketStart,
+          );
+
+        const timestamp =
+          leadBucketStart +
+          (duration /
+            leadBucketCount) *
+            (index + 0.5);
+
+        const totalDays =
+          duration /
+          (24 *
+            60 *
+            60 *
+            1000);
+
+        return new Date(
+          timestamp,
+        ).toLocaleString(
+          "en-US",
+          totalDays <= 2
+            ? {
+                month: "short",
+                day: "numeric",
+                hour: "numeric",
+                minute:
+                  "2-digit",
+              }
+            : totalDays <= 90
+              ? {
+                  month:
+                    "short",
+                  day: "numeric",
+                }
+              : {
+                  month:
+                    "short",
+                  year: "numeric",
+                },
+        );
+      },
+    );
+
+  const leadMetricCards = [
+    {
+      label: "Leads found",
+      value: String(
+        enrichedLeads.length,
+      ),
+      values:
+        buildLeadBuckets(
+          enrichedLeads.map(
+            (lead) =>
+              lead.foundAtMs ||
+              lead.createdAtMs ||
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "DMs sent",
+      value: String(
+        leadsSent.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsSent.map(
+            (lead) =>
+              lead.outreachSentAtMs ||
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Replies",
+      value: String(
+        leadsReplied.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsReplied.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Interested",
+      value: String(
+        leadsInterested.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsInterested.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+    {
+      label: "Meetings",
+      value: String(
+        leadsMeeting.length,
+      ),
+      values:
+        buildLeadBuckets(
+          leadsMeeting.map(
+            (lead) =>
+              lead.lastActivityAt,
+          ),
+        ),
+    },
+  ];
+
+  const leadReplyRate =
+    leadsSent.length > 0
+      ? Math.round(
+          (leadsReplied.length /
+            leadsSent.length) *
+            1000,
+        ) / 10
+      : 0;
+
+  const formatLeadAxis = (
+    timestamp: number,
+  ) => {
+    const duration =
+      Math.max(
+        1,
+        leadBucketEnd -
+          leadBucketStart,
+      );
+
+    const totalDays =
+      duration /
+      (24 *
+        60 *
+        60 *
+        1000);
+
+    return new Date(
+      timestamp,
+    ).toLocaleString(
+      "en-US",
+      totalDays <= 2
+        ? {
+            hour: "numeric",
+            minute: "2-digit",
+          }
+        : totalDays <= 90
+          ? {
+              month: "short",
+              day: "numeric",
+            }
+          : {
+              month: "short",
+              year: "numeric",
+            },
+    );
+  };
+
+  const searchInput = (
+    <div className="search-wrap">
+      <span className="search-icon">
+        <SearchIcon />
+      </span>
+
+      <input
+        className="search-input"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        placeholder=""
+        aria-label="Search leads"
+      />
+    </div>
+  );
+
+  return (
+    <>
+      <style
+        dangerouslySetInnerHTML={{
+          __html: css,
+        }}
+      />
+
+      <div className="leads-page">
+        <div className="leads-root">
+          <main className="leads-supabase-shell">
+            <header className="leads-supabase-header">
+              <div>
+                <h1 className="leads-supabase-title">
+                  Leads
+                </h1>
+
+                <p className="leads-supabase-subtitle">
+                  People Bantico found on Reddit and their outreach progress.
+                </p>
+              </div>
+            </header>
+
+            <section>
+              <div className="leads-summary-row">
+                <div className="leads-summary-copy">
+                  <span>
+                    <strong>
+                      {enrichedLeads.length}
+                    </strong>{" "}
+                    Total leads
+                  </span>
+
+                  <span>
+                    <strong>
+                      {leadReplyRate}%
+                    </strong>{" "}
+                    Reply rate
+                  </span>
+                </div>
+
+                <div className="leads-sync-status">
+                  <span
+                    className="leads-sync-dot"
+                    aria-hidden="true"
+                  />
+                  Live
+                </div>
+              </div>
+
+              <div className="leads-metrics-scroll">
+                <div className="leads-metrics-row">
+                  {leadMetricCards.map(
+                    (metric) => (
+                      <div
+                        className="leads-metric-card"
+                        key={
+                          metric.label
+                        }
+                      >
+                        <div className="leads-metric-label">
+                          {metric.label}
+                        </div>
+
+                        <div className="leads-metric-value">
+                          {metric.value}
+                        </div>
+
+                        <div className="leads-mini-chart">
+                          <LeadMetricChart
+                            values={
+                              metric.values
+                            }
+                            labels={
+                              leadMetricLabels
+                            }
+                            seriesLabel={
+                              metric.label
+                            }
+                          />
+                        </div>
+
+                        <div className="leads-card-axis">
+                          <span>
+                            {formatLeadAxis(
+                              leadBucketStart,
+                            )}
+                          </span>
+
+                          <span>
+                            {formatLeadAxis(
+                              leadBucketEnd,
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    ),
+                  )}
+                </div>
+              </div>
+            </section>
+
+            <section className="leads-list-panel">
+              <div className="leads-section-heading">
+                <h2>Leads</h2>
+
+                <span>
+                  {filteredLeads.length}{" "}
+                  {filteredLeads.length ===
+                  1
+                    ? "person"
+                    : "people"}
+                </span>
+              </div>
+
+              <div className="controls-shell">
+                <div className="controls-row">
+                  <div className="desktop-search">
+                    {searchInput}
+                  </div>
+
+                  <div className="controls-right">
+                    <div className="segment segment-three">
+                      <span
+                        className={`segment-pill pos-${firstSegmentPosition}`}
+                      />
+
+                      <button
+                        type="button"
+                        title="All leads"
+                        aria-label="All leads"
+                        className={`segment-button ${
+                          view ===
+                            "all" ||
+                          view ===
+                            "interested" ||
+                          view ===
+                            "meeting"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "all",
+                          )
+                        }
+                      >
+                        <PeopleIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="DMs sent"
+                        aria-label="DMs sent"
+                        className={`segment-button ${
+                          view ===
+                          "sent"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "sent",
+                          )
+                        }
+                      >
+                        <SendIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Replied"
+                        aria-label="Replied"
+                        className={`segment-button ${
+                          view ===
+                          "replied"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "replied",
+                          )
+                        }
+                      >
+                        <ReplyIcon />
+                      </button>
+                    </div>
+
+                    <div className="segment segment-two">
+                      <span
+                        className={`segment-pill pos-${secondSegmentPosition}`}
+                      />
+
+                      <button
+                        type="button"
+                        title="Interested"
+                        aria-label="Interested"
+                        className={`segment-button ${
+                          view ===
+                          "interested"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "interested",
+                          )
+                        }
+                      >
+                        <InterestedIcon />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Meeting"
+                        aria-label="Meeting"
+                        className={`segment-button ${
+                          view ===
+                          "meeting"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setView(
+                            "meeting",
+                          )
+                        }
+                      >
+                        <MeetingIcon />
+                      </button>
+                    </div>
+
+                    <div
+                      className="filter-wrap"
+                      ref={stageMenuRef}
+                    >
+                      <button
+                        type="button"
+                        className="round-button"
+                        aria-label="Filter leads"
+                        aria-haspopup="menu"
+                        aria-expanded={
+                          stageMenuOpen
+                        }
+                        onClick={() =>
+                          setStageMenuOpen(
+                            (open) =>
+                              !open,
+                          )
+                        }
+                      >
+                        <FilterIcon />
+                      </button>
+
+                      {stageMenuOpen ? (
+                        <div
+                          className="filter-menu"
+                          role="menu"
+                          aria-label="Filter leads by stage"
+                        >
+                          <div className="filter-menu-group">
+                            <div className="filter-menu-label">
+                              Sort by
+                            </div>
+
+                            {[
+                              {
+                                value:
+                                  "latest" as const,
+                                label:
+                                  "Latest first",
+                              },
+                              {
+                                value:
+                                  "oldest" as const,
+                                label:
+                                  "Oldest first",
+                              },
+                            ].map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  key={
+                                    option.value
+                                  }
+                                  className="filter-menu-item"
+                                  onClick={() => {
+                                    setLeadSort(
+                                      option.value,
+                                    );
+                                    setStageMenuOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option.label
+                                    }
+                                  </span>
+
+                                  {leadSort ===
+                                  option.value ? (
+                                    <span className="filter-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                          </div>
+
+                          <div className="filter-menu-group">
+                            <div className="filter-menu-label">
+                              Filter leads by
+                            </div>
+
+                            {[
+                              "All stages",
+                              "Not sent",
+                              "Replied",
+                              "Interested",
+                              "Meeting",
+                            ].map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  key={
+                                    option
+                                  }
+                                  className="filter-menu-item"
+                                  onClick={() => {
+                                    setStageFilter(
+                                      option,
+                                    );
+                                    setStageMenuOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option
+                                    }
+                                  </span>
+
+                                  {stageFilter ===
+                                  option ? (
+                                    <span className="filter-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mobile-search">
+                  {searchInput}
+                </div>
+              </div>
+
+              <div className="list-root">
+                <div className="leads-table-head">
+                  <span>Prospect</span>
+                  <span className="source-head">Source</span>
+                  <span>Stage</span>
+                  <span>Activity</span>
+                </div>
+
+                <LeadSection
+                  title="Recently found"
+                  leads={
+                    recentlyActive
+                  }
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                />
+
+                <LeadSection
+                  title="Earlier"
+                  leads={earlier}
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                />
+
+                {filteredLeads.length ===
+                0 ? (
+                  <div className="empty-state">
+                    No leads found
+                  </div>
+                ) : null}
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+
+      <LeadDecisionPanel
+        open={Boolean(
+          selectedLead,
+        )}
+        onClose={() =>
+          setSelectedLeadId(
+            null,
+          )
+        }
+        lead={selectedLead}
+        campaignName={
+          selectedLead?.campaignId
+            ? campaignNames[
+                selectedLead.campaignId
+              ]
+            : undefined
+        }
+      />
+    </>
+  );
+}
+
+
+export default function LeadsPage() {
+  const {
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
+  if (
+    isInternalAdmin &&
+    !isAdminCustomerMode
+  ) {
+    return <AdminLeadsOverview />;
+  }
+
+  return <CustomerLeadsPage />;
+}
+

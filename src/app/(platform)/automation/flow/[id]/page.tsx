@@ -2,11 +2,30 @@
 
 import React, {
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import {
+  Background,
+  BackgroundVariant,
+  BaseEdge,
+  MiniMap,
+  EdgeLabelRenderer,
+  Handle as FlowHandle,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  getBezierPath,
+  useReactFlow,
+  useViewport,
+  useNodesState,
+  type Edge as ReactFlowEdge,
+  type EdgeProps,
+  type Node as ReactFlowNode,
+  type NodeProps,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import { useParams, useRouter } from "next/navigation";
 import {
   collection,
@@ -75,6 +94,8 @@ export type StepNode = {
   conditionValue?: string;
   waitValue?: number;
   waitUnit?: "minutes" | "hours" | "days";
+  /** Persisted React Flow canvas position. Old flows can omit this. */
+  position?: { x: number; y: number };
 };
 
 type Edge = {
@@ -162,6 +183,7 @@ function cloneSteps(steps: StepNode[]) {
   return steps.map((step) => ({
     ...step,
     kind: step.kind ? { ...step.kind } : undefined,
+    position: step.position ? { ...step.position } : undefined,
   }));
 }
 
@@ -336,22 +358,82 @@ const flowCss = `
   width: 100%;
   height: 100dvh;
   min-height: 100dvh;
-  overflow: auto;
+  overflow: hidden;
   border-radius: 0;
-  background-color: #fff;
-  background-image: radial-gradient(var(--bf-line-strong) 1px, transparent 1.25px);
-  background-size: 22px 22px;
-  background-position: center;
+  background: #fff;
   box-shadow: var(--bf-shadow-1);
   user-select: none;
-  overscroll-behavior: contain;
+  overscroll-behavior: none;
 }
 
-.bf-stage {
-  position: relative;
-  min-width: 760px;
-  margin: 0 auto;
-  transform-origin: top center;
+.bf-react-flow {
+  width: 100%;
+  height: 100%;
+  background: #fff;
+}
+
+.bf-react-flow .react-flow__pane {
+  cursor: grab;
+}
+
+.bf-react-flow .react-flow__pane.dragging,
+.bf-react-flow .react-flow__node.dragging {
+  cursor: grabbing;
+}
+
+/* Let React Flow own the live drag position. Re-rendering the controlled
+   node from Firestore-backed step state on every pointermove makes the
+   element fight React Flow's internal transform and causes visible flicker. */
+.bf-react-flow .react-flow__node.dragging {
+  z-index: 150000 !important;
+}
+
+.bf-react-flow .react-flow__node.dragging .bf-card,
+.bf-react-flow .react-flow__node.dragging .bf-condition {
+  transition: none !important;
+}
+
+.bf-react-flow .react-flow__node {
+  overflow: visible;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font: inherit;
+}
+
+.bf-react-flow .react-flow__edge-path {
+  transition: stroke .15s ease;
+}
+
+.bf-react-flow .react-flow__edgelabel-renderer {
+  z-index: 50;
+}
+
+.bf-flow-handle {
+  width: 2px !important;
+  height: 2px !important;
+  min-width: 2px !important;
+  min-height: 2px !important;
+  border: 0 !important;
+  background: transparent !important;
+  opacity: 0;
+  pointer-events: none !important;
+}
+
+.bf-minimap {
+  border-radius: 14px !important;
+  overflow: hidden;
+  background: rgba(255,255,255,.96) !important;
+  box-shadow: none !important;
+  border: 1px solid #e5e7eb;
+}
+
+.bf-minimap .react-flow__minimap-mask {
+  fill: rgba(145,141,246,.08);
+}
+
+.bf-minimap .react-flow__minimap-node {
+  stroke-width: 0;
 }
 
 .bf-zoom-controls {
@@ -400,12 +482,12 @@ const flowCss = `
 }
 
 .bf-node-wrap {
-  position: absolute;
+  position: relative;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  transform: translateX(-50%);
   touch-action: none;
 }
 
@@ -1025,7 +1107,7 @@ const flowCss = `
 }
 
 .bf-edge-label {
-  position: absolute;
+  position: static;
   z-index: 2;
   padding: 2px 6px;
   border-radius: 5px;
@@ -1035,6 +1117,45 @@ const flowCss = `
   font-size: 10.5px;
   line-height: 15px;
   pointer-events: none;
+}
+
+.bf-rf-edge-control {
+  position: absolute;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  transform: translate(-50%, -50%);
+  pointer-events: all;
+}
+
+.bf-rf-edge-control:has(.bf-add-menu) {
+  z-index: 90000;
+}
+
+.bf-rf-leaf-add {
+  position: absolute;
+  z-index: 40;
+  left: 50%;
+  top: calc(100% + 28px);
+  transform: translateX(-50%);
+}
+
+.bf-rf-leaf-add:has(.bf-add-menu),
+.bf-rf-branch-add:has(.bf-add-menu) {
+  z-index: 90000;
+}
+
+.bf-rf-branch-add {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 22px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
 }
 
 
@@ -1571,7 +1692,7 @@ const flowCss = `
 .bf-editor-toolbar {
   position:absolute;
   z-index:200000;
-  top:16px;
+  top:72px;
   left:16px;
   display:flex;
   align-items:center;
@@ -1822,7 +1943,7 @@ function Menu({
   onPick: (value: string) => void;
 }) {
   return (
-    <div className={`bf-menu ${align === "right" ? "bf-menu-right" : ""}`}>
+    <div className={`bf-menu nodrag nopan nowheel ${align === "right" ? "bf-menu-right" : ""}`}>
       <div className="bf-menu-title">{label}</div>
       {items.map((item) => (
         <button
@@ -1861,7 +1982,7 @@ function SelectChip({
   onPick: (id: string, value: string) => void;
 }) {
   return (
-    <span className="bf-select-wrap" data-flow-ui>
+    <span className="bf-select-wrap nodrag nopan" data-flow-ui>
       <button
         type="button"
         className={`bf-select ${open ? "bf-select-open" : ""}`}
@@ -1953,7 +2074,7 @@ function AddStepMenu({
 
   return (
     <div
-      className={`bf-add-menu ${
+      className={`bf-add-menu nodrag nopan nowheel ${
         placement === "up" ? "bf-add-menu-up" : ""
       }`}
       data-flow-ui
@@ -2066,7 +2187,7 @@ function MessagePicker({
 
   return (
     <div
-      className={`bf-message-picker ${
+      className={`bf-message-picker nodrag nopan nowheel ${
         placement === "up" ? "bf-message-picker-up" : ""
       }`}
       data-flow-ui
@@ -2165,6 +2286,443 @@ function StepBody({
   );
 }
 
+type FlowBranchLabel = "Yes" | "No";
+
+type BanticoNodeRendererData = {
+  step: StepNode;
+  active: boolean;
+  isLeaf: boolean;
+  missingBranches: FlowBranchLabel[];
+  messagePickerOpen: boolean;
+  messagePickerPlacement: "down" | "up";
+  waitUnitOpen: boolean;
+  leafMenuOpen: boolean;
+  branchMenuOpen: Record<FlowBranchLabel, boolean>;
+  savedMessages: SavedMessage[];
+  selectedMessage?: SavedMessage;
+  selectedMessageId?: string;
+  messageSearch: string;
+  onSelect: (nodeId: string) => void;
+  onDelete: (nodeId: string) => void;
+  onConditionChange: (nodeId: string, value: string) => void;
+  onWaitValueChange: (nodeId: string, value: number) => void;
+  onToggleWaitUnit: (nodeId: string) => void;
+  onPickWaitUnit: (
+    nodeId: string,
+    unit: NonNullable<StepNode["waitUnit"]>,
+  ) => void;
+  onToggleMessagePicker: (nodeId: string) => void;
+  onMessageSearchChange: (value: string) => void;
+  onPickMessage: (nodeId: string, message: SavedMessage) => void;
+  onToggleLeafMenu: (nodeId: string) => void;
+  onToggleBranchMenu: (nodeId: string, label: FlowBranchLabel) => void;
+  onAddStep: (kind: AddStepKind) => void;
+  setNodeElement: (nodeId: string, element: HTMLDivElement | null) => void;
+};
+
+function BanticoFlowNodeRenderer(props: NodeProps) {
+  const data = props.data as unknown as BanticoNodeRendererData;
+  const node = data.step;
+  const active = data.active;
+
+  return (
+    <div
+      ref={(element) => data.setNodeElement(node.id, element)}
+      className="bf-node-wrap"
+      data-message-picker-open={
+        data.messagePickerOpen ? "true" : "false"
+      }
+    >
+      <FlowHandle
+        type="target"
+        position={Position.Top}
+        id="target"
+        className="bf-flow-handle"
+        isConnectable={false}
+      />
+
+      {node.id !== "trigger" ? (
+        <button
+          type="button"
+          className="bf-node-delete nodrag nopan"
+          data-flow-ui
+          aria-label={`Delete ${node.title ?? node.kind?.label ?? "step"}`}
+          title="Delete step"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            data.onDelete(node.id);
+          }}
+        >
+          <Trash2 size={14} strokeWidth={1.7} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      {node.kind ? (
+        <span
+          className="bf-kind-pill"
+          style={{
+            background: mix(
+              node.kind.hue,
+              14,
+              "var(--bf-page)",
+            ),
+            color: mix(
+              node.kind.hue,
+              80,
+              "var(--bf-fg-4)",
+            ),
+          }}
+        >
+          {node.kind.label}
+        </span>
+      ) : null}
+
+      {node.condition ? (
+        <div className="bf-condition bf-node-drag-handle">
+          <ConditionBody
+            value={node.conditionValue ?? "has replied"}
+            onChange={(conditionValue) =>
+              data.onConditionChange(node.id, conditionValue)
+            }
+          />
+        </div>
+      ) : (
+        <>
+          <div
+            className={`bf-card bf-node-drag-handle ${
+              active ? "bf-card-selected" : ""
+            }`}
+            role="button"
+            tabIndex={0}
+            aria-pressed={active}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                data.onSelect(node.id);
+              }
+            }}
+          >
+            <StepBody node={node} />
+
+            {node.icon === "wait" ? (
+              <div
+                className="bf-wait-config nodrag nopan nowheel"
+                data-flow-ui
+              >
+                <input
+                  className="bf-wait-input"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={node.waitValue ?? 2}
+                  aria-label="Wait duration"
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={(event) => {
+                    const nextValue = Math.max(
+                      1,
+                      Number.parseInt(event.target.value || "1", 10) || 1,
+                    );
+                    data.onWaitValueChange(node.id, nextValue);
+                  }}
+                />
+
+                <div className="bf-wait-unit-wrap">
+                  <button
+                    type="button"
+                    className="bf-wait-unit-button nodrag nopan"
+                    aria-label="Wait unit"
+                    aria-expanded={data.waitUnitOpen}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      data.onToggleWaitUnit(node.id);
+                    }}
+                  >
+                    <span>
+                      {(node.waitUnit ?? "days") === "minutes"
+                        ? "Minutes"
+                        : (node.waitUnit ?? "days") === "hours"
+                          ? "Hours"
+                          : "Days"}
+                    </span>
+                    <Chevron />
+                  </button>
+
+                  {data.waitUnitOpen ? (
+                    <div
+                      className="bf-wait-unit-menu nodrag nopan nowheel"
+                      data-flow-ui
+                    >
+                      {(
+                        [
+                          ["minutes", "Minutes"],
+                          ["hours", "Hours"],
+                          ["days", "Days"],
+                        ] as const
+                      ).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          className="bf-wait-unit-option"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            data.onPickWaitUnit(node.id, value);
+                          }}
+                        >
+                          <span>{label}</span>
+                          {(node.waitUnit ?? "days") === value ? (
+                            <CheckIcon />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {node.icon === "message" ? (
+              <div
+                className="bf-message-select-area nodrag nopan nowheel"
+                data-flow-ui
+              >
+                <button
+                  type="button"
+                  className="bf-message-select-button"
+                  aria-expanded={data.messagePickerOpen}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    data.onToggleMessagePicker(node.id);
+                  }}
+                >
+                  <span className="bf-message-select-left">
+                    <MessageSquare
+                      size={14}
+                      strokeWidth={1.6}
+                      aria-hidden="true"
+                    />
+                    <span className="bf-message-select-label">
+                      {data.selectedMessage?.name ?? "Select message"}
+                    </span>
+                  </span>
+
+                  <ChevronDown
+                    size={14}
+                    strokeWidth={1.6}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {node.icon === "message" && data.messagePickerOpen ? (
+            <MessagePicker
+              messages={data.savedMessages}
+              selectedId={data.selectedMessageId}
+              query={data.messageSearch}
+              placement={data.messagePickerPlacement}
+              onQueryChange={data.onMessageSearchChange}
+              onPick={(message) => data.onPickMessage(node.id, message)}
+            />
+          ) : null}
+        </>
+      )}
+
+      {node.condition
+        ? data.missingBranches.map((label) => {
+            const open = data.branchMenuOpen[label];
+
+            return (
+              <div
+                key={`${node.id}-${label}`}
+                className="bf-rf-branch-add nodrag nopan"
+                style={{ left: label === "Yes" ? "30%" : "70%" }}
+                data-flow-ui
+              >
+                <span className="bf-branch-label">{label}</span>
+                <button
+                  type="button"
+                  className="bf-add-button"
+                  data-open={open}
+                  aria-label={`Add ${label} branch step`}
+                  aria-expanded={open}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    data.onToggleBranchMenu(node.id, label);
+                  }}
+                >
+                  <PlusIcon />
+                </button>
+
+                {open ? <AddStepMenu onPick={data.onAddStep} /> : null}
+              </div>
+            );
+          })
+        : null}
+
+      {data.isLeaf ? (
+        <div
+          className="bf-rf-leaf-add nodrag nopan"
+          data-flow-ui
+        >
+          <button
+            type="button"
+            className="bf-add-button"
+            data-open={data.leafMenuOpen}
+            aria-label="Add next workflow step"
+            aria-expanded={data.leafMenuOpen}
+            onClick={(event) => {
+              event.stopPropagation();
+              data.onToggleLeafMenu(node.id);
+            }}
+          >
+            <PlusIcon />
+          </button>
+
+          {data.leafMenuOpen ? (
+            <AddStepMenu onPick={data.onAddStep} />
+          ) : null}
+        </div>
+      ) : null}
+
+      {node.condition ? (
+        <>
+          <FlowHandle
+            type="source"
+            position={Position.Bottom}
+            id="yes"
+            className="bf-flow-handle"
+            style={{ left: "30%" }}
+            isConnectable={false}
+          />
+          <FlowHandle
+            type="source"
+            position={Position.Bottom}
+            id="no"
+            className="bf-flow-handle"
+            style={{ left: "70%" }}
+            isConnectable={false}
+          />
+        </>
+      ) : (
+        <FlowHandle
+          type="source"
+          position={Position.Bottom}
+          id="source"
+          className="bf-flow-handle"
+          isConnectable={false}
+        />
+      )}
+    </div>
+  );
+}
+
+type BanticoEdgeRendererData = {
+  edge: Edge;
+  lit: boolean;
+  menuOpen: boolean;
+  onToggleMenu: () => void;
+  onAddStep: (kind: AddStepKind) => void;
+};
+
+function BanticoFlowEdgeRenderer(props: EdgeProps) {
+  const data = props.data as unknown as BanticoEdgeRendererData;
+  const [edgePath, labelX, labelY] = getBezierPath({
+    sourceX: props.sourceX,
+    sourceY: props.sourceY,
+    sourcePosition: props.sourcePosition,
+    targetX: props.targetX,
+    targetY: props.targetY,
+    targetPosition: props.targetPosition,
+  });
+
+  return (
+    <>
+      <BaseEdge
+        id={props.id}
+        path={edgePath}
+        markerEnd={props.markerEnd}
+        style={{
+          stroke: data.lit ? "var(--bf-purple)" : "var(--bf-line-strong)",
+          strokeWidth: 1.25,
+        }}
+      />
+
+      <EdgeLabelRenderer>
+        <div
+          className="bf-rf-edge-control nodrag nopan"
+          data-flow-ui
+          style={{
+            transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+          }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {data.edge.label ? (
+            <span className="bf-edge-label">{data.edge.label}</span>
+          ) : null}
+
+          <button
+            type="button"
+            className="bf-add-button"
+            data-open={data.menuOpen}
+            aria-label="Add workflow step"
+            aria-expanded={data.menuOpen}
+            onClick={data.onToggleMenu}
+          >
+            <PlusIcon />
+          </button>
+
+          {data.menuOpen ? (
+            <AddStepMenu onPick={data.onAddStep} />
+          ) : null}
+        </div>
+      </EdgeLabelRenderer>
+    </>
+  );
+}
+
+function BanticoFlowZoomControls() {
+  const { zoomIn, zoomOut } = useReactFlow();
+  const { zoom } = useViewport();
+
+  return (
+    <div className="bf-zoom-controls nodrag nopan" data-flow-ui>
+      <button
+        type="button"
+        className="bf-zoom-button"
+        aria-label="Zoom in"
+        disabled={zoom >= 1.8}
+        onClick={() => void zoomIn({ duration: 160 })}
+      >
+        <Plus size={18} strokeWidth={1.8} />
+      </button>
+
+      <button
+        type="button"
+        className="bf-zoom-button"
+        aria-label="Zoom out"
+        disabled={zoom <= 0.35}
+        onClick={() => void zoomOut({ duration: 160 })}
+      >
+        <Minus size={18} strokeWidth={1.8} />
+      </button>
+    </div>
+  );
+}
+
+const BANTICO_NODE_TYPES = {
+  banticoNode: BanticoFlowNodeRenderer,
+};
+
+const BANTICO_EDGE_TYPES = {
+  banticoEdge: BanticoFlowEdgeRenderer,
+};
+
 export default function BanticoAutomationFlowPage() {
   const router = useRouter();
   const params = useParams<{ id: string }>();
@@ -2176,102 +2734,54 @@ export default function BanticoAutomationFlowPage() {
     workspaceId,
   } = useWorkspace();
 
-  const workspaceContext =
-    useMemo<BanticoWorkspaceContext | null>(() => {
-      const resolvedOrganisationId =
-        cleanWorkspaceId(organisationId);
+  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
+    const resolvedOrganisationId = cleanWorkspaceId(organisationId);
+    const resolvedWorkspaceId = cleanWorkspaceId(workspaceId);
 
-      const resolvedWorkspaceId =
-        cleanWorkspaceId(workspaceId);
+    if (!resolvedOrganisationId || !resolvedWorkspaceId) return null;
 
-      if (
-        !resolvedOrganisationId ||
-        !resolvedWorkspaceId
-      ) {
-        return null;
-      }
-
-      return {
-        organisationId:
-          resolvedOrganisationId,
-        workspaceId:
-          resolvedWorkspaceId,
-      };
-    }, [
-      organisationId,
-      workspaceId,
-    ]);
+    return {
+      organisationId: resolvedOrganisationId,
+      workspaceId: resolvedWorkspaceId,
+    };
+  }, [organisationId, workspaceId]);
 
   const flowId =
     typeof params?.id === "string" ? decodeURIComponent(params.id) : "";
 
-  const initialSteps = DEFAULT_STEPS;
-  const initialEdges = DEFAULT_EDGES;
-
-  const canvasRef = useRef<HTMLDivElement>(null);
-  const nodeRefs = useRef(new Map<string, HTMLElement>());
   const skipNextFlowAutosave = useRef(false);
-
   const [flowHydrated, setFlowHydrated] = useState(false);
   const [flowName, setFlowName] = useState("Automation");
   const [flowStatus, setFlowStatus] =
     useState<AutomationFlowRecord["status"]>("draft");
-
-  const [steps, setSteps] = useState<StepNode[]>(() =>
-    cloneSteps(initialSteps),
-  );
-  const [edges, setEdges] = useState<Edge[]>(() =>
-    cloneEdges(initialEdges),
-  );
+  const [steps, setSteps] = useState<StepNode[]>(() => cloneSteps(DEFAULT_STEPS));
+  const [edges, setEdges] = useState<Edge[]>(() => cloneEdges(DEFAULT_EDGES));
+  const [selected, setSelected] = useState<string | null>(null);
+  const [savedMessages, setSavedMessages] = useState<SavedMessage[]>([]);
+  const [messageSelections, setMessageSelections] = useState<Record<string, string>>({});
+  const [messagePickerNodeId, setMessagePickerNodeId] = useState<string | null>(null);
+  const [messageSearch, setMessageSearch] = useState("");
+  const [openWaitUnitNodeId, setOpenWaitUnitNodeId] = useState<string | null>(null);
   const [addMenu, setAddMenu] = useState<
     | { type: "edge"; from: string; to: string }
     | { type: "leaf"; from: string }
-    | { type: "branch"; from: string; label: "Yes" | "No" }
+    | { type: "branch"; from: string; label: FlowBranchLabel }
     | null
   >(null);
-  const [openWaitUnitNodeId, setOpenWaitUnitNodeId] = useState<string | null>(null);
 
-  const [zoom, setZoom] = useState(1);
-  const [width, setWidth] = useState(0);
-  const [heights, setHeights] =
-    useState<Record<string, number>>(EST_H);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [savedMessages, setSavedMessages] = useState<SavedMessage[]>([]);
-  const [messageSelections, setMessageSelections] = useState<
-    Record<string, string>
-  >({});
-  const [messagePickerNodeId, setMessagePickerNodeId] =
-    useState<string | null>(null);
-  const [messageSearch, setMessageSearch] = useState("");
-
-  const [offsets, setOffsets] = useState<
-    Record<string, { dx: number; dy: number }>
-  >({});
-
-  const drag = useRef<{
-    id: string;
-    startX: number;
-    startY: number;
-    baseDx: number;
-    baseDy: number;
-    moved: boolean;
-  } | null>(null);
+  const closeOverlays = () => {
+    setAddMenu(null);
+    setMessagePickerNodeId(null);
+    setMessageSearch("");
+    setOpenWaitUnitNodeId(null);
+  };
 
   useEffect(() => {
     let cancelled = false;
 
-    /*
-     * WorkspaceContext is the single source of truth.
-     *
-     * The authenticated user only proves there is a valid session.
-     * The flow itself always loads from the currently selected customer
-     * Organisation/WorkSpace (Kevin, Omar, etc.).
-     */
     setFlowHydrated(false);
     setSavedMessages([]);
-    setMessagePickerNodeId(null);
-    setMessageSearch("");
-    setAddMenu(null);
+    closeOverlays();
     setSelected(null);
 
     if (workspaceLoading) {
@@ -2282,7 +2792,6 @@ export default function BanticoAutomationFlowPage() {
 
     if (!user || !flowId || !workspaceContext) {
       router.replace("/automation");
-
       return () => {
         cancelled = true;
       };
@@ -2302,12 +2811,6 @@ export default function BanticoAutomationFlowPage() {
       .then((snapshot) => {
         if (cancelled) return;
 
-        /*
-         * Do NOT migrate a browser-local flow into a customer workspace.
-         * If this flow does not exist for the selected customer, return to
-         * that customer's Automation library instead of copying another
-         * account's local data into it.
-         */
         if (!snapshot.exists()) {
           router.replace("/automation");
           return;
@@ -2328,20 +2831,13 @@ export default function BanticoAutomationFlowPage() {
         setFlowStatus(flow.status);
         setSteps(cloneSteps(flow.steps));
         setEdges(cloneEdges(flow.edges));
-        setMessageSelections({
-          ...flow.messageSelections,
-        });
-        setOffsets({});
+        setMessageSelections({ ...flow.messageSelections });
         setSelected(null);
-        setAddMenu(null);
-        setMessagePickerNodeId(null);
-        setMessageSearch("");
-        setZoom(1);
+        closeOverlays();
         setFlowHydrated(true);
       })
       .catch((error) => {
         if (cancelled) return;
-
         console.error(
           "[Bantico Flow] Could not load selected customer flow from Firebase:",
           error,
@@ -2383,9 +2879,7 @@ export default function BanticoAutomationFlowPage() {
       (snapshot) => {
         const nextMessages = snapshot.docs
           .map((messageDocument) => {
-            const data =
-              messageDocument.data() as Record<string, unknown>;
-
+            const data = messageDocument.data() as Record<string, unknown>;
             const name =
               (typeof data.name === "string" && data.name.trim()) ||
               (typeof data.title === "string" && data.title.trim()) ||
@@ -2397,8 +2891,7 @@ export default function BanticoAutomationFlowPage() {
               data.text,
               data.content,
             ].find(
-              (value) =>
-                typeof value === "string" && value.trim().length > 0,
+              (value) => typeof value === "string" && value.trim().length > 0,
             );
 
             const rawContext =
@@ -2406,11 +2899,7 @@ export default function BanticoAutomationFlowPage() {
                 ? data.context.trim().toLowerCase()
                 : "";
 
-            const context:
-              | "post"
-              | "comment"
-              | "reply"
-              | "follow-up" =
+            const context: "post" | "comment" | "reply" | "follow-up" =
               rawContext === "comment" ||
               rawContext === "reply" ||
               rawContext === "follow-up"
@@ -2433,20 +2922,15 @@ export default function BanticoAutomationFlowPage() {
               id: messageDocument.id,
               name,
               body:
-                typeof bodyCandidate === "string"
-                  ? bodyCandidate.trim()
-                  : "",
+                typeof bodyCandidate === "string" ? bodyCandidate.trim() : "",
               type,
               context,
               updatedAt:
-                firestoreMillis(data.updatedAt) ||
-                firestoreMillis(data.createdAt),
+                firestoreMillis(data.updatedAt) || firestoreMillis(data.createdAt),
             } satisfies SavedMessage;
           })
           .filter((message) => Boolean(message.body))
-          .sort((first, second) =>
-            first.name.localeCompare(second.name),
-          );
+          .sort((first, second) => first.name.localeCompare(second.name));
 
         setSavedMessages(nextMessages);
       },
@@ -2465,71 +2949,20 @@ export default function BanticoAutomationFlowPage() {
   ]);
 
   useEffect(() => {
-    if (!messagePickerNodeId) return;
+    if (!messagePickerNodeId && !openWaitUnitNodeId && !addMenu) return;
 
-    const closePicker = (event: PointerEvent) => {
+    const close = (event: PointerEvent) => {
       if (!(event.target as Element).closest("[data-flow-ui]")) {
-        setMessagePickerNodeId(null);
-        setMessageSearch("");
+        closeOverlays();
       }
     };
 
-    document.addEventListener("pointerdown", closePicker);
-    return () => document.removeEventListener("pointerdown", closePicker);
-  }, [messagePickerNodeId]);
-
-  useLayoutEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const measure = () => {
-      setWidth(canvas.clientWidth);
-
-      setHeights((previous) => {
-        const next = { ...previous };
-        let changed = false;
-
-        nodeRefs.current.forEach((element, id) => {
-          const height = element.offsetHeight;
-
-          if (
-            height &&
-            Math.abs(height - (next[id] ?? 0)) > 0.5
-          ) {
-            next[id] = height;
-            changed = true;
-          }
-        });
-
-        return changed ? next : previous;
-      });
-    };
-
-    measure();
-
-    const observer = new ResizeObserver(measure);
-    observer.observe(canvas);
-    nodeRefs.current.forEach((element) => observer.observe(element));
-
-    return () => observer.disconnect();
-  }, [flowHydrated]);
-
-  const goBackToAutomations = () => {
-    setMessagePickerNodeId(null);
-    setMessageSearch("");
-    setAddMenu(null);
-    setSelected(null);
-    router.push("/automation");
-  };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [messagePickerNodeId, openWaitUnitNodeId, addMenu]);
 
   useEffect(() => {
-    if (
-      !flowHydrated ||
-      !flowId ||
-      !workspaceContext
-    ) {
-      return;
-    }
+    if (!flowHydrated || !flowId || !workspaceContext) return;
 
     if (skipNextFlowAutosave.current) {
       skipNextFlowAutosave.current = false;
@@ -2556,24 +2989,17 @@ export default function BanticoAutomationFlowPage() {
           active: flowStatus === "active",
           steps: cloneSteps(steps),
           edges: cloneEdges(edges),
-          messageSelections: {
-            ...messageSelections,
-          },
+          messageSelections: { ...messageSelections },
           updatedAtMs: Date.now(),
           updatedAt: serverTimestamp(),
         },
         { merge: true },
       ).catch((error) => {
-        console.error(
-          "[Bantico Flow] Could not autosave flow to Firebase:",
-          error,
-        );
+        console.error("[Bantico Flow] Could not autosave flow to Firebase:", error);
       });
     }, 350);
 
-    return () => {
-      window.clearTimeout(timeout);
-    };
+    return () => window.clearTimeout(timeout);
   }, [
     steps,
     edges,
@@ -2586,185 +3012,18 @@ export default function BanticoAutomationFlowPage() {
     workspaceContext?.workspaceId,
   ]);
 
-  const rows = [...new Set(steps.map((node) => node.row))].sort(
-    (a, b) => a - b,
-  );
+  const goBackToAutomations = () => {
+    closeOverlays();
+    setSelected(null);
+    router.push("/automation");
+  };
 
-  const rowHeights = rows.map((row) =>
-    Math.max(
-      ...steps
-        .filter((node) => node.row === row)
-        .map((node) => heights[node.id] ?? 90),
-    ),
-  );
-
-  const rowY: number[] = [];
-
-  rows.forEach((_, index) => {
-    rowY[index] =
-      index === 0
-        ? PAD_Y
-        : rowY[index - 1] + rowHeights[index - 1] + ROW_GAP;
+  const layoutPosition = (step: StepNode) => ({
+    x: step.x * 1000 - step.w / 2,
+    y: 80 + step.row * 170,
   });
 
-  const canvasHeight =
-    rowY[rows.length - 1] +
-    rowHeights[rows.length - 1] +
-    PAD_Y;
-
-  // Extra workspace below the last node keeps leaf + menus fully reachable.
-  const stageHeight = Math.max(canvasHeight + 260, 760);
-  const canvasWidth = width || 760;
-
-  const place = (node: StepNode) => {
-    const nodeWidth = Math.min(node.w, canvasWidth * 0.9);
-    const offset = offsets[node.id];
-
-    return {
-      w: nodeWidth,
-      cx: node.x * canvasWidth + (offset?.dx ?? 0),
-      top:
-        rowY[rows.indexOf(node.row)] +
-        (offset?.dy ?? 0),
-    };
-  };
-
-  const anchors = (node: StepNode) => {
-    const { cx, top } = place(node);
-
-    return {
-      top: {
-        x: cx,
-        y: top + (node.kind ? PILL_OFFSET : 0),
-      },
-      bottom: {
-        x: cx,
-        y: top + (heights[node.id] ?? 90),
-      },
-    };
-  };
-
-  const bezier = (edge: Edge) => {
-    const fromNode = steps.find((node) => node.id === edge.from);
-    const toNode = steps.find((node) => node.id === edge.to);
-
-    if (!fromNode || !toNode) return "";
-
-    const from = anchors(fromNode).bottom;
-    const to = anchors(toNode).top;
-
-    const vertical = Math.abs(to.y - from.y);
-    const control = Math.min(Math.max(vertical * 0.52, 26), 88);
-
-    return `M ${from.x} ${from.y}
-      C ${from.x} ${from.y + control},
-        ${to.x} ${to.y - control},
-        ${to.x} ${to.y}`;
-  };
-
-  const edgeLabelPosition = (edge: Edge) => {
-    const fromNode = steps.find((node) => node.id === edge.from);
-    const toNode = steps.find((node) => node.id === edge.to);
-
-    if (!fromNode || !toNode) return { left: 0, top: 0 };
-
-    const from = anchors(fromNode).bottom;
-    const to = anchors(toNode).top;
-
-    return {
-      left: (from.x + to.x) / 2,
-      top: (from.y + to.y) / 2 - 10,
-    };
-  };
-
-  const isLit = (edge: Edge) =>
-    selected === edge.from || selected === edge.to;
-
-  const onPointerDown =
-    (node: StepNode) =>
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if ((event.target as Element).closest("[data-flow-ui]")) return;
-
-      const offset = offsets[node.id];
-
-      drag.current = {
-        id: node.id,
-        startX: event.clientX,
-        startY: event.clientY,
-        baseDx: offset?.dx ?? 0,
-        baseDy: offset?.dy ?? 0,
-        moved: false,
-      };
-
-      event.currentTarget.setPointerCapture(event.pointerId);
-    };
-
-  const onPointerMove =
-    (node: StepNode) =>
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const current = drag.current;
-
-      if (!current || current.id !== node.id) return;
-
-      const dx =
-        current.baseDx +
-        (event.clientX - current.startX) / zoom;
-      const dy =
-        current.baseDy +
-        (event.clientY - current.startY) / zoom;
-
-      if (
-        !current.moved &&
-        Math.hypot(
-          dx - current.baseDx,
-          dy - current.baseDy,
-        ) < 3
-      ) {
-        return;
-      }
-
-      current.moved = true;
-
-      const { w } = place(node);
-      const h = heights[node.id] ?? 90;
-      const baseCx = node.x * canvasWidth;
-      const baseTop = rowY[rows.indexOf(node.row)];
-
-      const cx = Math.min(
-        Math.max(baseCx + dx, w / 2 + 8),
-        canvasWidth - w / 2 - 8,
-      );
-
-      const top = Math.min(
-        Math.max(baseTop + dy, 8),
-        stageHeight - h - 8,
-      );
-
-      setOffsets((previous) => ({
-        ...previous,
-        [node.id]: {
-          dx: cx - baseCx,
-          dy: top - baseTop,
-        },
-      }));
-    };
-
-  const onPointerUp =
-    (node: StepNode) => () => {
-      const current = drag.current;
-
-      if (current?.id === node.id) {
-        if (current.moved) {
-          setTimeout(() => {
-            drag.current = null;
-          }, 0);
-        } else {
-          drag.current = null;
-        }
-      }
-    };
-
-  const wasDragged = () => drag.current?.moved === true;
+  const positionForStep = (step: StepNode) => step.position ?? layoutPosition(step);
 
   const selectedMessageForNode = (nodeId: string) => {
     const messageId = messageSelections[nodeId];
@@ -2773,20 +3032,16 @@ export default function BanticoAutomationFlowPage() {
 
   const toggleMessagePicker = (nodeId: string) => {
     setMessageSearch("");
-    setMessagePickerNodeId((current) =>
-      current === nodeId ? null : nodeId,
-    );
+    setOpenWaitUnitNodeId(null);
+    setAddMenu(null);
+    setMessagePickerNodeId((current) => (current === nodeId ? null : nodeId));
   };
 
-  const pickMessageForNode = (
-    nodeId: string,
-    message: SavedMessage,
-  ) => {
+  const pickMessageForNode = (nodeId: string, message: SavedMessage) => {
     setMessageSelections((current) => ({
       ...current,
       [nodeId]: message.id,
     }));
-
     setMessagePickerNodeId(null);
     setMessageSearch("");
   };
@@ -2795,10 +3050,9 @@ export default function BanticoAutomationFlowPage() {
     kind: AddStepKind,
     row: number,
     x: number,
+    position?: { x: number; y: number },
   ): StepNode => {
-    const id = `${kind}-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 7)}`;
+    const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     if (kind === "condition") {
       return {
@@ -2809,6 +3063,7 @@ export default function BanticoAutomationFlowPage() {
         kind: { label: "If / Else", hue: AMBER },
         condition: true,
         conditionValue: "has replied",
+        position,
       };
     }
 
@@ -2825,6 +3080,7 @@ export default function BanticoAutomationFlowPage() {
         caption: "Choose how long to pause",
         waitValue: 2,
         waitUnit: "days",
+        position,
       };
     }
 
@@ -2839,6 +3095,7 @@ export default function BanticoAutomationFlowPage() {
         icon: "stop",
         title: "Stop automation",
         caption: "End this branch",
+        position,
       };
     }
 
@@ -2852,6 +3109,7 @@ export default function BanticoAutomationFlowPage() {
       icon: "message",
       title: "Send message",
       caption: "AI, template, or your exact message",
+      position,
     };
   };
 
@@ -2859,110 +3117,95 @@ export default function BanticoAutomationFlowPage() {
     if (!addMenu) return;
 
     if (addMenu.type === "edge") {
-      const fromNode = steps.find(
-        (node) => node.id === addMenu.from,
-      );
-      const toNode = steps.find(
-        (node) => node.id === addMenu.to,
-      );
-
+      const fromNode = steps.find((node) => node.id === addMenu.from);
+      const toNode = steps.find((node) => node.id === addMenu.to);
       if (!fromNode || !toNode) return;
 
       const originalEdge = edges.find(
-        (edge) =>
-          edge.from === addMenu.from &&
-          edge.to === addMenu.to,
+        (edge) => edge.from === addMenu.from && edge.to === addMenu.to,
+      );
+      const insertRow = toNode.row;
+      const fromPosition = positionForStep(fromNode);
+      const toPosition = positionForStep(toNode);
+      const insertedWidth = kind === "condition" ? 390 : kind === "stop" ? 300 : 318;
+      const insertedPosition = {
+        x:
+          (fromPosition.x + fromNode.w / 2 + toPosition.x + toNode.w / 2) / 2 -
+          insertedWidth / 2,
+        y: fromPosition.y + Math.max(150, (toPosition.y - fromPosition.y) / 2),
+      };
+      const inserted = makeNode(
+        kind,
+        insertRow,
+        (fromNode.x + toNode.x) / 2,
+        insertedPosition,
       );
 
-      const insertRow = toNode.row;
-      const newX = (fromNode.x + toNode.x) / 2;
-      const inserted = makeNode(kind, insertRow, newX);
-
-      // Shift everything at/below the destination down one row,
-      // then insert the new step between the two connected nodes.
       setSteps((current) => [
-        ...current.map((node) =>
-          node.row >= insertRow
-            ? { ...node, row: node.row + 1 }
-            : node,
-        ),
+        ...current.map((node) => {
+          if (node.row < insertRow) return node;
+          const currentPosition = positionForStep(node);
+          return {
+            ...node,
+            row: node.row + 1,
+            position: { x: currentPosition.x, y: currentPosition.y + 170 },
+          };
+        }),
         inserted,
       ]);
 
       setEdges((current) => [
         ...current.filter(
-          (edge) =>
-            !(
-              edge.from === addMenu.from &&
-              edge.to === addMenu.to
-            ),
+          (edge) => !(edge.from === addMenu.from && edge.to === addMenu.to),
         ),
-        {
-          from: addMenu.from,
-          to: inserted.id,
-          // Keep Yes/No on the segment leaving the If/Else node.
-          label: originalEdge?.label,
-        },
+        { from: addMenu.from, to: inserted.id, label: originalEdge?.label },
         { from: inserted.id, to: addMenu.to },
       ]);
     } else if (addMenu.type === "branch") {
-      const fromNode = steps.find(
-        (node) => node.id === addMenu.from,
-      );
-
+      const fromNode = steps.find((node) => node.id === addMenu.from);
       if (!fromNode) return;
 
-      const nextRow =
-        Math.max(
-          fromNode.row + 1,
-          ...steps.map((node) => node.row),
-        );
-
-      // Yes goes left, No goes right. If one side already exists, keep
-      // both branches visually separated and aligned on the same row.
+      const fromPosition = positionForStep(fromNode);
+      const nextRow = Math.max(fromNode.row + 1, ...steps.map((node) => node.row));
       const branchX =
         addMenu.label === "Yes"
-          ? Math.max(0.22, fromNode.x - 0.2)
-          : Math.min(0.78, fromNode.x + 0.2);
-
-      const inserted = makeNode(kind, nextRow, branchX);
+          ? Math.max(0.18, fromNode.x - 0.22)
+          : Math.min(0.82, fromNode.x + 0.22);
+      const insertedWidth = kind === "condition" ? 390 : kind === "stop" ? 300 : 318;
+      const inserted = makeNode(kind, nextRow, branchX, {
+        x:
+          fromPosition.x +
+          fromNode.w / 2 +
+          (addMenu.label === "Yes" ? -220 : 220) -
+          insertedWidth / 2,
+        y: fromPosition.y + 190,
+      });
 
       setSteps((current) => [...current, inserted]);
       setEdges((current) => [
         ...current,
-        {
-          from: addMenu.from,
-          to: inserted.id,
-          label: addMenu.label,
-        },
+        { from: addMenu.from, to: inserted.id, label: addMenu.label },
       ]);
     } else {
-      const fromNode = steps.find(
-        (node) => node.id === addMenu.from,
-      );
-
+      const fromNode = steps.find((node) => node.id === addMenu.from);
       if (!fromNode) return;
 
-      const nextRow =
-        Math.max(...steps.map((node) => node.row)) + 1;
-      const inserted = makeNode(
-        kind,
-        nextRow,
-        fromNode.x,
-      );
+      const fromPosition = positionForStep(fromNode);
+      const nextRow = Math.max(...steps.map((node) => node.row)) + 1;
+      const insertedWidth = kind === "condition" ? 390 : kind === "stop" ? 300 : 318;
+      const inserted = makeNode(kind, nextRow, fromNode.x, {
+        x: fromPosition.x + fromNode.w / 2 - insertedWidth / 2,
+        y: fromPosition.y + 190,
+      });
 
       setSteps((current) => [...current, inserted]);
-      setEdges((current) => [
-        ...current,
-        { from: addMenu.from, to: inserted.id },
-      ]);
+      setEdges((current) => [...current, { from: addMenu.from, to: inserted.id }]);
     }
 
     setAddMenu(null);
   };
 
   const deleteStep = (nodeId: string) => {
-    // The trigger is the root of the workflow and should always remain.
     if (nodeId === "trigger") return;
 
     const nodeToDelete = steps.find((node) => node.id === nodeId);
@@ -2970,24 +3213,11 @@ export default function BanticoAutomationFlowPage() {
 
     const incomingEdges = edges.filter((edge) => edge.to === nodeId);
     const outgoingEdges = edges.filter((edge) => edge.from === nodeId);
-
-    /*
-     * Reconnect the workflow around the deleted node.
-     *
-     * Example:
-     * A -> Wait -> B
-     * becomes:
-     * A -> B
-     *
-     * For an If / Else node, its outgoing branch labels are preserved so
-     * deleting the condition does not silently destroy both branches.
-     */
     const bridgedEdges: Edge[] = [];
 
     for (const incoming of incomingEdges) {
       for (const outgoing of outgoingEdges) {
         if (incoming.from === outgoing.to) continue;
-
         bridgedEdges.push({
           from: incoming.from,
           to: outgoing.to,
@@ -2997,134 +3227,253 @@ export default function BanticoAutomationFlowPage() {
     }
 
     setEdges((current) => {
-      const remaining = current.filter(
+      const next = current.filter(
         (edge) => edge.from !== nodeId && edge.to !== nodeId,
       );
-
-      const next = [...remaining];
-
       for (const edge of bridgedEdges) {
-        const duplicate = next.some(
-          (candidate) =>
-            candidate.from === edge.from &&
-            candidate.to === edge.to &&
-            candidate.label === edge.label,
-        );
-
-        if (!duplicate) {
+        if (
+          !next.some(
+            (candidate) =>
+              candidate.from === edge.from &&
+              candidate.to === edge.to &&
+              candidate.label === edge.label,
+          )
+        ) {
           next.push(edge);
         }
       }
-
       return next;
     });
 
-    setSteps((current) => {
-      const remaining = current.filter((node) => node.id !== nodeId);
-
-      // Close the visual gap only when the deleted node was the final node
-      // occupying its row. This keeps parallel branches aligned.
-      const rowStillUsed = remaining.some(
-        (node) => node.row === nodeToDelete.row,
-      );
-
-      if (rowStillUsed) {
-        return remaining;
-      }
-
-      return remaining.map((node) =>
-        node.row > nodeToDelete.row
-          ? { ...node, row: node.row - 1 }
-          : node,
-      );
-    });
-
+    setSteps((current) => current.filter((node) => node.id !== nodeId));
     setMessageSelections((current) => {
-      if (!(nodeId in current)) return current;
-
       const next = { ...current };
       delete next[nodeId];
       return next;
     });
-
-    setOffsets((current) => {
-      if (!(nodeId in current)) return current;
-
-      const next = { ...current };
-      delete next[nodeId];
-      return next;
-    });
-
-    setHeights((current) => {
-      if (!(nodeId in current)) return current;
-
-      const next = { ...current };
-      delete next[nodeId];
-      return next;
-    });
-
-    nodeRefs.current.delete(nodeId);
-
-    setSelected((current) =>
-      current === nodeId ? null : current,
-    );
-
-    setMessagePickerNodeId((current) =>
-      current === nodeId ? null : current,
-    );
-
+    setSelected((current) => (current === nodeId ? null : current));
+    setMessagePickerNodeId((current) => (current === nodeId ? null : current));
+    setOpenWaitUnitNodeId((current) => (current === nodeId ? null : current));
     setMessageSearch("");
     setAddMenu(null);
   };
 
-  const edgePlusPosition = (edge: Edge) => {
-    const fromNode = steps.find(
-      (node) => node.id === edge.from,
-    );
-    const toNode = steps.find(
-      (node) => node.id === edge.to,
-    );
+  const derivedFlowNodes = useMemo<ReactFlowNode[]>(() => {
+    return steps.map((step) => {
+      const outgoing = edges.filter((edge) => edge.from === step.id);
+      const existingLabels = new Set(outgoing.map((edge) => edge.label));
+      const missingBranches = step.condition
+        ? (["Yes", "No"] as FlowBranchLabel[]).filter(
+            (label) => !existingLabels.has(label),
+          )
+        : [];
+      const isLeaf =
+        !step.condition && outgoing.length === 0 && step.icon !== "stop";
+      const hasOpenNodeMenu =
+        messagePickerNodeId === step.id ||
+        openWaitUnitNodeId === step.id ||
+        (addMenu?.type === "leaf" && addMenu.from === step.id) ||
+        (addMenu?.type === "branch" && addMenu.from === step.id);
 
-    if (!fromNode || !toNode) return null;
+      return {
+        id: step.id,
+        type: "banticoNode",
+        position: positionForStep(step),
+        draggable: true,
+        selectable: false,
+        deletable: false,
+        dragHandle: ".bf-node-drag-handle",
+        style: {
+          width: step.w,
+          overflow: "visible",
+          zIndex: hasOpenNodeMenu ? 100000 : selected === step.id ? 20 : 1,
+        },
+        data: {
+          step,
+          active: selected === step.id,
+          isLeaf,
+          missingBranches,
+          messagePickerOpen: messagePickerNodeId === step.id,
+          messagePickerPlacement: step.id === "follow-up" ? "up" : "down",
+          waitUnitOpen: openWaitUnitNodeId === step.id,
+          leafMenuOpen: addMenu?.type === "leaf" && addMenu.from === step.id,
+          branchMenuOpen: {
+            Yes:
+              addMenu?.type === "branch" &&
+              addMenu.from === step.id &&
+              addMenu.label === "Yes",
+            No:
+              addMenu?.type === "branch" &&
+              addMenu.from === step.id &&
+              addMenu.label === "No",
+          },
+          savedMessages,
+          selectedMessage: selectedMessageForNode(step.id),
+          selectedMessageId: messageSelections[step.id],
+          messageSearch,
+          onSelect: (nodeId: string) => setSelected(nodeId),
+          onDelete: deleteStep,
+          onConditionChange: (nodeId: string, value: string) =>
+            setSteps((current) =>
+              current.map((node) =>
+                node.id === nodeId ? { ...node, conditionValue: value } : node,
+              ),
+            ),
+          onWaitValueChange: (nodeId: string, value: number) =>
+            setSteps((current) =>
+              current.map((node) =>
+                node.id === nodeId
+                  ? {
+                      ...node,
+                      waitValue: value,
+                      title: formatWaitTitle(value, node.waitUnit),
+                    }
+                  : node,
+              ),
+            ),
+          onToggleWaitUnit: (nodeId: string) => {
+            setMessagePickerNodeId(null);
+            setAddMenu(null);
+            setOpenWaitUnitNodeId((current) =>
+              current === nodeId ? null : nodeId,
+            );
+          },
+          onPickWaitUnit: (
+            nodeId: string,
+            unit: NonNullable<StepNode["waitUnit"]>,
+          ) => {
+            setSteps((current) =>
+              current.map((node) =>
+                node.id === nodeId
+                  ? {
+                      ...node,
+                      waitUnit: unit,
+                      title: formatWaitTitle(node.waitValue ?? 2, unit),
+                    }
+                  : node,
+              ),
+            );
+            setOpenWaitUnitNodeId(null);
+          },
+          onToggleMessagePicker: toggleMessagePicker,
+          onMessageSearchChange: setMessageSearch,
+          onPickMessage: pickMessageForNode,
+          onToggleLeafMenu: (nodeId: string) => {
+            setMessagePickerNodeId(null);
+            setOpenWaitUnitNodeId(null);
+            setAddMenu((current) =>
+              current?.type === "leaf" && current.from === nodeId
+                ? null
+                : { type: "leaf", from: nodeId },
+            );
+          },
+          onToggleBranchMenu: (nodeId: string, label: FlowBranchLabel) => {
+            setMessagePickerNodeId(null);
+            setOpenWaitUnitNodeId(null);
+            setAddMenu((current) =>
+              current?.type === "branch" &&
+              current.from === nodeId &&
+              current.label === label
+                ? null
+                : { type: "branch", from: nodeId, label },
+            );
+          },
+          onAddStep: addStep,
+          setNodeElement: () => {},
+        } satisfies BanticoNodeRendererData,
+      };
+    });
+  }, [
+    steps,
+    edges,
+    selected,
+    savedMessages,
+    messageSelections,
+    messagePickerNodeId,
+    messageSearch,
+    openWaitUnitNodeId,
+    addMenu,
+  ]);
 
-    const from = anchors(fromNode).bottom;
-    const to = anchors(toNode).top;
+  /*
+   * Keep React Flow's live node positions in React Flow state.
+   *
+   * The old version passed freshly derived `nodes` on every render. When a
+   * pointer-down caused React Flow to mark/select a node, the parent could
+   * immediately hand the old position back to React Flow. That tiny tug of war
+   * is what produced the visible flicker as soon as a node was grabbed.
+   *
+   * We still derive all Bantico node data from `steps`, but merge it into the
+   * live React Flow nodes while preserving the current canvas position. The
+   * final position is persisted to `steps` only on drag stop.
+   */
+  const [flowNodes, setFlowNodes, onFlowNodesChange] =
+    useNodesState<ReactFlowNode>([]);
 
-    return {
-      left: (from.x + to.x) / 2,
-      top: (from.y + to.y) / 2,
-    };
-  };
-
-  const leafNodes = steps.filter(
-    (node) =>
-      !node.condition &&
-      !edges.some((edge) => edge.from === node.id) &&
-      node.icon !== "stop",
-  );
-
-  const conditionBranches = steps
-    .filter((node) => node.condition)
-    .flatMap((node) => {
-      const existingLabels = new Set(
-        edges
-          .filter((edge) => edge.from === node.id)
-          .map((edge) => edge.label),
+  useEffect(() => {
+    setFlowNodes((currentNodes) => {
+      const currentById = new Map(
+        currentNodes.map((node) => [node.id, node]),
       );
 
-      return (["Yes", "No"] as const)
-        .filter((label) => !existingLabels.has(label))
-        .map((label) => ({ node, label }));
+      return derivedFlowNodes.map((nextNode) => {
+        const currentNode = currentById.get(nextNode.id);
+
+        if (!currentNode) {
+          return nextNode;
+        }
+
+        return {
+          ...nextNode,
+          // Never overwrite React Flow's live drag position during a normal
+          // Bantico state update (selection, dropdowns, message picker, etc.).
+          position: currentNode.position,
+          dragging: currentNode.dragging,
+          // Bantico handles its own selected styling, so React Flow selection
+          // does not need to mutate the node on pointer-down.
+          selected: false,
+        };
+      });
     });
+  }, [derivedFlowNodes, setFlowNodes]);
+
+  const flowEdges = useMemo<ReactFlowEdge[]>(() => {
+    return edges.map((edge) => ({
+      id: `${edge.from}-${edge.to}-${edge.label ?? "edge"}`,
+      source: edge.from,
+      target: edge.to,
+      sourceHandle:
+        edge.label === "Yes" ? "yes" : edge.label === "No" ? "no" : "source",
+      targetHandle: "target",
+      type: "banticoEdge",
+      data: {
+        edge,
+        lit: selected === edge.from || selected === edge.to,
+        menuOpen:
+          addMenu?.type === "edge" &&
+          addMenu.from === edge.from &&
+          addMenu.to === edge.to,
+        onToggleMenu: () => {
+          setMessagePickerNodeId(null);
+          setOpenWaitUnitNodeId(null);
+          setAddMenu((current) =>
+            current?.type === "edge" &&
+            current.from === edge.from &&
+            current.to === edge.to
+              ? null
+              : { type: "edge", from: edge.from, to: edge.to },
+          );
+        },
+        onAddStep: addStep,
+      } satisfies BanticoEdgeRendererData,
+    }));
+  }, [edges, selected, addMenu]);
 
   if (!flowHydrated) {
     return (
       <>
         <style dangerouslySetInnerHTML={{ __html: flowCss }} />
-        <div
-          className="bf-root"
-          style={{ minHeight: "100dvh", background: "#fff" }}
-        />
+        <div className="bf-root" style={{ minHeight: "100dvh", background: "#fff" }} />
       </>
     );
   }
@@ -3144,520 +3493,78 @@ export default function BanticoAutomationFlowPage() {
             Flows
           </button>
 
-          <span className="bf-editor-flow-name">
-            {flowName}
-          </span>
+          <span className="bf-editor-flow-name">{flowName}</span>
         </div>
 
-        <div
-          ref={canvasRef}
-          className="bf-canvas"
-        >
-          <div className="bf-zoom-controls" data-flow-ui>
-            <button
-              type="button"
-              className="bf-zoom-button"
-              aria-label="Zoom in"
-              disabled={zoom >= 1.5}
-              onClick={() =>
-                setZoom((current) =>
-                  Math.min(1.5, Number((current + 0.1).toFixed(2))),
-                )
-              }
+        <div className="bf-canvas">
+          <ReactFlowProvider>
+            <ReactFlow
+              className="bf-react-flow"
+              nodes={flowNodes}
+              edges={flowEdges}
+              nodeTypes={BANTICO_NODE_TYPES}
+              edgeTypes={BANTICO_EDGE_TYPES}
+              minZoom={0.35}
+              maxZoom={1.8}
+              fitView
+              fitViewOptions={{ padding: 0.24, minZoom: 0.55, maxZoom: 1 }}
+              nodesDraggable
+              nodesConnectable={false}
+              elementsSelectable={false}
+              onNodesChange={onFlowNodesChange}
+              panOnDrag
+              panOnScroll
+              zoomOnScroll={false}
+              zoomOnPinch
+              zoomOnDoubleClick={false}
+              preventScrolling
+              onPaneClick={() => {
+                setSelected(null);
+                closeOverlays();
+              }}
+              onNodeClick={(_, node) => {
+                setSelected(node.id);
+              }}
+              onNodeDragStop={(_, node) => {
+                setSteps((current) =>
+                  current.map((step) =>
+                    step.id === node.id
+                      ? {
+                          ...step,
+                          position: { x: node.position.x, y: node.position.y },
+                        }
+                      : step,
+                  ),
+                );
+              }}
+              proOptions={{ hideAttribution: true }}
             >
-              <Plus size={18} strokeWidth={1.8} />
-            </button>
-
-            <button
-              type="button"
-              className="bf-zoom-button"
-              aria-label="Zoom out"
-              disabled={zoom <= 0.6}
-              onClick={() =>
-                setZoom((current) =>
-                  Math.max(0.6, Number((current - 0.1).toFixed(2))),
-                )
-              }
-            >
-              <Minus size={18} strokeWidth={1.8} />
-            </button>
-          </div>
-
-          <div
-            className="bf-stage"
-            style={{
-              width: canvasWidth,
-              height: stageHeight,
-              zoom,
-            }}
-          >
-          <svg
-            width={canvasWidth}
-            height={stageHeight}
-            style={{
-              position: "absolute",
-              inset: 0,
-              pointerEvents: "none",
-            }}
-          >
-            {edges.map((edge) => (
-              <path
-                key={`${edge.from}-${edge.to}`}
-                d={bezier(edge)}
-                fill="none"
-                stroke={
-                  isLit(edge)
-                    ? "var(--bf-purple)"
-                    : "var(--bf-line-strong)"
-                }
-                strokeWidth="1.25"
-                style={{ transition: "stroke .15s ease" }}
+              <Background
+                variant={BackgroundVariant.Dots}
+                gap={22}
+                size={1}
+                color="#d8d8d8"
               />
-            ))}
-          </svg>
-
-          {edges
-            .filter((edge) => edge.label)
-            .map((edge) => {
-              const position = edgeLabelPosition(edge);
-
-              return (
-                <span
-                  key={`label-${edge.from}-${edge.to}`}
-                  className="bf-edge-label"
-                  style={{
-                    left: position.left,
-                    top: position.top,
-                    transform: "translateX(-50%)",
-                  }}
-                >
-                  {edge.label}
-                </span>
-              );
-            })}
-
-          {edges.map((edge) => {
-            const position = edgePlusPosition(edge);
-
-            if (!position) return null;
-
-            const isOpen =
-              addMenu?.type === "edge" &&
-              addMenu.from === edge.from &&
-              addMenu.to === edge.to;
-
-            return (
-              <div
-                key={`add-${edge.from}-${edge.to}`}
-                className="bf-add-wrap"
-                style={{
-                  left: position.left,
-                  top: position.top,
+              <MiniMap
+                className="bf-minimap"
+                position="bottom-right"
+                pannable
+                zoomable
+                nodeColor={(node) => {
+                  const data = node.data as unknown as BanticoNodeRendererData;
+                  return (
+                    data?.step?.hue ??
+                    data?.step?.kind?.hue ??
+                    "#918df6"
+                  );
                 }}
-                data-flow-ui
-              >
-                <button
-                  type="button"
-                  className="bf-add-button"
-                  data-open={isOpen}
-                  aria-label="Add workflow step"
-                  aria-expanded={isOpen}
-                  onClick={() =>
-                    setAddMenu(
-                      isOpen
-                        ? null
-                        : {
-                            type: "edge",
-                            from: edge.from,
-                            to: edge.to,
-                          },
-                    )
-                  }
-                >
-                  <PlusIcon />
-                </button>
-
-                {isOpen ? (
-                  <AddStepMenu onPick={addStep} />
-                ) : null}
-              </div>
-            );
-          })}
-
-          {conditionBranches.map(({ node, label }) => {
-            const anchor = anchors(node).bottom;
-            const branchOffset = label === "Yes" ? -92 : 92;
-            const isOpen =
-              addMenu?.type === "branch" &&
-              addMenu.from === node.id &&
-              addMenu.label === label;
-
-            return (
-              <div
-                key={`branch-add-${node.id}-${label}`}
-                className="bf-branch-add"
-                style={{
-                  left: anchor.x + branchOffset,
-                  top: anchor.y + 28,
-                }}
-                data-flow-ui
-              >
-                <span className="bf-branch-label">{label}</span>
-
-                <button
-                  type="button"
-                  className="bf-add-button"
-                  data-open={isOpen}
-                  aria-label={`Add ${label} branch step`}
-                  aria-expanded={isOpen}
-                  onClick={() =>
-                    setAddMenu(
-                      isOpen
-                        ? null
-                        : {
-                            type: "branch",
-                            from: node.id,
-                            label,
-                          },
-                    )
-                  }
-                >
-                  <PlusIcon />
-                </button>
-
-                {isOpen ? (
-                  <AddStepMenu onPick={addStep} />
-                ) : null}
-              </div>
-            );
-          })}
-
-          {leafNodes.map((node) => {
-            const anchor = anchors(node).bottom;
-            const isOpen =
-              addMenu?.type === "leaf" &&
-              addMenu.from === node.id;
-
-            return (
-              <div
-                key={`leaf-add-${node.id}`}
-                className="bf-leaf-add"
-                style={{
-                  left: anchor.x,
-                  top: anchor.y + 28,
-                }}
-                data-flow-ui
-              >
-                <button
-                  type="button"
-                  className="bf-add-button"
-                  data-open={isOpen}
-                  aria-label="Add next workflow step"
-                  aria-expanded={isOpen}
-                  onClick={() =>
-                    setAddMenu(
-                      isOpen
-                        ? null
-                        : {
-                            type: "leaf",
-                            from: node.id,
-                          },
-                    )
-                  }
-                >
-                  <PlusIcon />
-                </button>
-
-                {isOpen ? (
-                  <AddStepMenu onPick={addStep} placement="up" />
-                ) : null}
-              </div>
-            );
-          })}
-
-          {steps.map((node) => {
-            const { w, cx, top } = place(node);
-            const active = selected === node.id;
-
-            return (
-              <div
-                key={node.id}
-                ref={(element) => {
-                  if (element) {
-                    nodeRefs.current.set(node.id, element);
-                  } else {
-                    nodeRefs.current.delete(node.id);
-                  }
-                }}
-                className="bf-node-wrap"
-                data-message-picker-open={
-                  messagePickerNodeId === node.id ? "true" : "false"
-                }
-                onPointerDown={onPointerDown(node)}
-                onPointerMove={onPointerMove(node)}
-                onPointerUp={onPointerUp(node)}
-                style={{
-                  left: cx,
-                  top,
-                  width: w,
-                  zIndex:
-                    messagePickerNodeId === node.id
-                      ? 100000
-                      : drag.current?.id === node.id
-                        ? 1000
-                        : 3,
-                }}
-              >
-                {node.id !== "trigger" ? (
-                  <button
-                    type="button"
-                    className="bf-node-delete"
-                    data-flow-ui
-                    aria-label={`Delete ${node.title ?? node.kind?.label ?? "step"}`}
-                    title="Delete step"
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      deleteStep(node.id);
-                    }}
-                  >
-                    <Trash2
-                      size={14}
-                      strokeWidth={1.7}
-                      aria-hidden="true"
-                    />
-                  </button>
-                ) : null}
-
-                {node.kind ? (
-                  <span
-                    className="bf-kind-pill"
-                    style={{
-                      background: mix(
-                        node.kind.hue,
-                        14,
-                        "var(--bf-page)",
-                      ),
-                      color: mix(
-                        node.kind.hue,
-                        80,
-                        "var(--bf-fg-4)",
-                      ),
-                    }}
-                  >
-                    {node.kind.label}
-                  </span>
-                ) : null}
-
-                {node.condition ? (
-                  <div className="bf-condition">
-                    <ConditionBody
-                      value={node.conditionValue ?? "has replied"}
-                      onChange={(conditionValue) => {
-                        setSteps((current) =>
-                          current.map((step) =>
-                            step.id === node.id
-                              ? { ...step, conditionValue }
-                              : step,
-                          ),
-                        );
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <>
-                    <div
-                      className={`bf-card ${
-                        active ? "bf-card-selected" : ""
-                      }`}
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={active}
-                      onClick={(event) => {
-                        if (
-                          (event.target as Element).closest("[data-flow-ui]")
-                        ) {
-                          return;
-                        }
-
-                        if (wasDragged()) return;
-                        setSelected(active ? null : node.id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setSelected(active ? null : node.id);
-                        }
-                      }}
-                    >
-                      <StepBody node={node} />
-
-                      {node.icon === "wait" ? (
-                        <div className="bf-wait-config" data-flow-ui>
-                          <input
-                            className="bf-wait-input"
-                            type="number"
-                            min={1}
-                            step={1}
-                            value={node.waitValue ?? 2}
-                            aria-label="Wait duration"
-                            onPointerDown={(event) => event.stopPropagation()}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={(event) => {
-                              const nextValue = Math.max(
-                                1,
-                                Number.parseInt(event.target.value || "1", 10) || 1,
-                              );
-
-                              setSteps((current) =>
-                                current.map((step) =>
-                                  step.id === node.id
-                                    ? {
-                                        ...step,
-                                        waitValue: nextValue,
-                                        waitUnit: step.waitUnit ?? "days",
-                                        title: formatWaitTitle(
-                                          nextValue,
-                                          step.waitUnit ?? "days",
-                                        ),
-                                      }
-                                    : step,
-                                ),
-                              );
-                            }}
-                          />
-
-                          <div className="bf-wait-unit-wrap">
-                            <button
-                              type="button"
-                              className="bf-wait-unit-button"
-                              aria-label="Wait unit"
-                              aria-expanded={openWaitUnitNodeId === node.id}
-                              onPointerDown={(event) => event.stopPropagation()}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                setOpenWaitUnitNodeId((current) =>
-                                  current === node.id ? null : node.id,
-                                );
-                              }}
-                            >
-                              <span>
-                                {(node.waitUnit ?? "days") === "minutes"
-                                  ? "Minutes"
-                                  : (node.waitUnit ?? "days") === "hours"
-                                    ? "Hours"
-                                    : "Days"}
-                              </span>
-                              <Chevron />
-                            </button>
-
-                            {openWaitUnitNodeId === node.id ? (
-                              <div className="bf-wait-unit-menu" data-flow-ui>
-                                {(
-                                  [
-                                    ["minutes", "Minutes"],
-                                    ["hours", "Hours"],
-                                    ["days", "Days"],
-                                  ] as const
-                                ).map(([value, label]) => (
-                                  <button
-                                    key={value}
-                                    type="button"
-                                    className="bf-wait-unit-option"
-                                    onPointerDown={(event) => event.stopPropagation()}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-
-                                      setSteps((current) =>
-                                        current.map((step) =>
-                                          step.id === node.id
-                                            ? {
-                                                ...step,
-                                                waitValue: step.waitValue ?? 2,
-                                                waitUnit: value,
-                                                title: formatWaitTitle(
-                                                  step.waitValue ?? 2,
-                                                  value,
-                                                ),
-                                              }
-                                            : step,
-                                        ),
-                                      );
-
-                                      setOpenWaitUnitNodeId(null);
-                                    }}
-                                  >
-                                    <span>{label}</span>
-                                    {(node.waitUnit ?? "days") === value ? (
-                                      <CheckIcon />
-                                    ) : null}
-                                  </button>
-                                ))}
-                              </div>
-                            ) : null}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {node.icon === "message" ? (
-                        <div
-                          className="bf-message-select-area"
-                          data-flow-ui
-                        >
-                          <button
-                            type="button"
-                            className="bf-message-select-button"
-                            aria-expanded={messagePickerNodeId === node.id}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              toggleMessagePicker(node.id);
-                            }}
-                          >
-                            <span className="bf-message-select-left">
-                              <MessageSquare
-                                size={14}
-                                strokeWidth={1.6}
-                                aria-hidden="true"
-                              />
-                              <span className="bf-message-select-label">
-                                {selectedMessageForNode(node.id)?.name ??
-                                  "Select message"}
-                              </span>
-                            </span>
-
-                            <ChevronDown
-                              size={14}
-                              strokeWidth={1.6}
-                              aria-hidden="true"
-                            />
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-
-                    {node.icon === "message" &&
-                    messagePickerNodeId === node.id ? (
-                      <MessagePicker
-                        messages={savedMessages}
-                        selectedId={messageSelections[node.id]}
-                        query={messageSearch}
-                        placement={
-                          node.id === "follow-up" ? "up" : "down"
-                        }
-                        onQueryChange={setMessageSearch}
-                        onPick={(message) =>
-                          pickMessageForNode(node.id, message)
-                        }
-                      />
-                    ) : null}
-                  </>
-                )}
-              </div>
-            );
-          })}
-          </div>
+                nodeStrokeWidth={0}
+                maskColor="rgba(255,255,255,.72)"
+                style={{ width: 220, height: 145, right: 22, bottom: 22 }}
+              />
+              <BanticoFlowZoomControls />
+            </ReactFlow>
+          </ReactFlowProvider>
         </div>
       </div>
     </>

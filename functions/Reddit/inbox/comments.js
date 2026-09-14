@@ -66,40 +66,14 @@ function readString(value) {
     : "";
 }
 
-function hasInternalAdminClaim(authContext) {
-  const token =
-    authContext &&
-    typeof authContext === "object" &&
-    authContext.token &&
-    typeof authContext.token === "object"
-      ? authContext.token
-      : {};
+const BANTICO_INTERNAL_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
 
-  return (
-    token.internalAdmin === true ||
-    token.internalAccess === true ||
-    token.admin === true
-  );
-}
+const BANTICO_INTERNAL_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
 
-function hasInternalAccessFlag(data) {
-  const source =
-    data &&
-    typeof data === "object"
-      ? data
-      : {};
-
-  const billing =
-    source.billing &&
-    typeof source.billing === "object"
-      ? source.billing
-      : {};
-
-  return (
-    source.internalAccess === true ||
-    billing.internalAccess === true
-  );
-}
+const BANTICO_INTERNAL_ADMIN_EMAIL =
+  "elisabeth97bangoura@gmail.com";
 
 async function isInternalBanticoAdmin(authContext) {
   const uid =
@@ -111,270 +85,144 @@ async function isInternalBanticoAdmin(authContext) {
     return false;
   }
 
-  /*
-   * Prefer a verified Firebase custom claim when present.
-   * Never trust a client request-body flag for internal access.
-   */
-  if (hasInternalAdminClaim(authContext)) {
-    return true;
-  }
+  const token =
+    authContext &&
+    typeof authContext === "object" &&
+    authContext.token &&
+    typeof authContext.token === "object"
+      ? authContext.token
+      : {};
+
+  const email =
+    readString(
+      token.email
+    ).toLowerCase();
 
   /*
-   * Owner fallback for Bantico's own internal Organisation.
+   * Match Bantico's actual Firestore internal-admin rule:
+   * authenticated email + active People/{uid} record in Bantico's
+   * internal workspace.
+   *
+   * No internalAccess fields and no collectionGroup("People") query.
    */
-  const ownedOrganisations =
+  if (
+    email !==
+    BANTICO_INTERNAL_ADMIN_EMAIL
+  ) {
+    return false;
+  }
+
+  const personSnapshot =
     await db
       .collection("Organisation")
-      .where(
-        "ownerUid",
-        "==",
-        uid
+      .doc(
+        BANTICO_INTERNAL_ORGANISATION_ID
       )
-      .limit(10)
+      .collection("WorkSpace")
+      .doc(
+        BANTICO_INTERNAL_WORKSPACE_ID
+      )
+      .collection("People")
+      .doc(uid)
       .get();
 
-  for (
-    const organisationDocument
-    of ownedOrganisations.docs
-  ) {
-    const organisationData =
-      organisationDocument.data() || {};
-
-    if (
-      hasInternalAccessFlag(
-        organisationData
-      )
-    ) {
-      return true;
-    }
-
-    const workspacesSnapshot =
-      await organisationDocument.ref
-        .collection("WorkSpace")
-        .get();
-
-    for (
-      const workspaceDocument
-      of workspacesSnapshot.docs
-    ) {
-      if (
-        hasInternalAccessFlag(
-          workspaceDocument.data() || {}
-        )
-      ) {
-        return true;
-      }
-    }
+  if (!personSnapshot.exists) {
+    return false;
   }
 
-  /*
-   * Membership fallback matching Bantico's internal admin model:
-   * active People membership inside an Organisation/WorkSpace carrying
-   * internalAccess.
-   */
-  const memberships =
-    await db
-      .collectionGroup("People")
-      .where(
-        "uid",
-        "==",
-        uid
-      )
-      .limit(20)
-      .get();
+  const personData =
+    personSnapshot.data() || {};
 
-  for (
-    const personDocument
-    of memberships.docs
-  ) {
-    const personData =
-      personDocument.data() || {};
-
-    const status =
-      readString(
-        personData.status
-      ).toLowerCase();
-
-    if (
-      personData.active === false ||
-      [
-        "disabled",
-        "inactive",
-        "removed",
-      ].includes(status)
-    ) {
-      continue;
-    }
-
-    const workspaceRef =
-      personDocument.ref.parent.parent;
-
-    const organisationRef =
-      workspaceRef?.parent.parent;
-
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !== "WorkSpace" ||
-      organisationRef.parent.id !== "Organisation"
-    ) {
-      continue;
-    }
-
-    const [
-      workspaceSnapshot,
-      organisationSnapshot,
-    ] = await Promise.all([
-      workspaceRef.get(),
-      organisationRef.get(),
-    ]);
-
-    if (
-      !workspaceSnapshot.exists ||
-      !organisationSnapshot.exists
-    ) {
-      continue;
-    }
-
-    if (
-      hasInternalAccessFlag(
-        workspaceSnapshot.data() || {}
-      ) ||
-      hasInternalAccessFlag(
-        organisationSnapshot.data() || {}
-      )
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-
-function getWorkspaceContextFromIntegrationSnapshot(
-  integrationSnapshot
-) {
-  if (!integrationSnapshot?.exists) {
-    return null;
-  }
-
-  const pathParts =
-    integrationSnapshot.ref.path.split("/");
-
-  if (
-    pathParts.length !== 6 ||
-    pathParts[0] !== "Organisation" ||
-    pathParts[2] !== "WorkSpace" ||
-    pathParts[4] !== "Integrations"
-  ) {
-    return null;
-  }
-
-  const integrationData =
-    integrationSnapshot.data() || {};
-
-  const platform =
+  const status =
     readString(
-      integrationData.platform
+      personData.status
     ).toLowerCase();
 
-  const provider =
-    readString(
-      integrationData.provider
-    ).toLowerCase();
-
-  const connectionStatus =
-    readString(
-      integrationData.connectionStatus
-    ).toLowerCase();
-
-  if (
-    integrationSnapshot.id !== "reddit" &&
-    platform !== "reddit"
-  ) {
-    return null;
-  }
-
-  if (
-    provider &&
-    provider !== "zernio"
-  ) {
-    return null;
-  }
-
-  if (
-    integrationData.connected === false ||
-    [
-      "disconnected",
+  return (
+    personData.active !== false &&
+    ![
       "disabled",
       "inactive",
-    ].includes(connectionStatus)
+      "removed",
+    ].includes(status)
+  );
+}
+
+function getWorkspaceRedditContext({
+  organisationRef,
+  workspaceSnapshot,
+}) {
+  if (
+    !organisationRef ||
+    !workspaceSnapshot?.exists
   ) {
+    return null;
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  if (
+    workspaceData.redditConnected !==
+    true
+  ) {
+    return null;
+  }
+
+  const accountId =
+    readString(
+      workspaceData.redditAccountId
+    );
+
+  if (!accountId) {
     return null;
   }
 
   const organisationId =
-    readString(pathParts[1]);
+    readString(
+      organisationRef.id
+    );
 
   const workspaceId =
-    readString(pathParts[3]);
-
-  const connectedByUid =
     readString(
-      integrationData.connectedByUid
-    ) ||
-    readString(
-      integrationData.oauthStartedByUid
-    );
-
-  const accountId =
-    readString(
-      integrationData.zernioAccountId
-    ) ||
-    readString(
-      integrationData.accountId
-    );
-
-  const profileId =
-    readString(
-      integrationData.zernioProfileId
-    ) ||
-    readString(
-      integrationData.profileId
+      workspaceSnapshot.id
     );
 
   if (
     !organisationId ||
-    !workspaceId ||
-    !accountId
+    !workspaceId
   ) {
     return null;
   }
 
-  const organisationRef =
-    db
-      .collection("Organisation")
-      .doc(organisationId);
-
-  const workspaceRef =
-    organisationRef
-      .collection("WorkSpace")
-      .doc(workspaceId);
-
   return {
     organisationId,
     workspaceId,
-    connectedByUid,
+
+    connectedByUid:
+      readString(
+        workspaceData.ownerUid
+      ) || null,
+
     accountId,
-    profileId,
+
+    profileId:
+      null,
+
+    redditUsername:
+      readString(
+        workspaceData.redditUsername
+      ) || null,
+
     organisationRef,
-    workspaceRef,
-    integrationRef:
-      integrationSnapshot.ref,
-    integrationData,
+
+    workspaceRef:
+      workspaceSnapshot.ref,
+
+    workspaceData,
   };
 }
+
 
 async function validateWorkspaceAccess({
   uid,
@@ -384,7 +232,6 @@ async function validateWorkspaceAccess({
   const {
     organisationRef,
     workspaceRef,
-    connectedByUid,
   } = context;
 
   const personRef =
@@ -442,15 +289,12 @@ async function validateWorkspaceAccess({
     ![
       "disabled",
       "inactive",
+      "removed",
     ].includes(personStatus);
-
-  const isConnectedUser =
-    connectedByUid === uid;
 
   if (
     !isOwner &&
     !isActiveWorkspacePerson &&
-    !isConnectedUser &&
     !allowInternalAdmin
   ) {
     throw new HttpsError(
@@ -462,7 +306,8 @@ async function validateWorkspaceAccess({
   return context;
 }
 
-async function loadWorkspaceRedditIntegration({
+
+async function loadWorkspaceRedditConnection({
   uid,
   organisationId,
   workspaceId,
@@ -481,34 +326,60 @@ async function loadWorkspaceRedditIntegration({
     return null;
   }
 
-  const integrationRef =
+  const organisationRef =
     db
       .collection("Organisation")
-      .doc(cleanOrganisationId)
+      .doc(cleanOrganisationId);
+
+  const workspaceRef =
+    organisationRef
       .collection("WorkSpace")
-      .doc(cleanWorkspaceId)
-      .collection("Integrations")
-      .doc("reddit");
+      .doc(cleanWorkspaceId);
 
-  const integrationSnapshot =
-    await integrationRef.get();
+  const workspaceSnapshot =
+    await workspaceRef.get();
 
-  if (!integrationSnapshot.exists) {
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "The selected customer workspace could not be found."
+    );
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  if (
+    workspaceData.redditConnected !==
+    true
+  ) {
     throw new HttpsError(
       "failed-precondition",
-      "The Reddit integration is not connected for this workspace."
+      "Reddit is not connected for this customer base."
+    );
+  }
+
+  if (
+    !readString(
+      workspaceData.redditAccountId
+    )
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "This customer base is marked as Reddit connected but redditAccountId is missing."
     );
   }
 
   const context =
-    getWorkspaceContextFromIntegrationSnapshot(
-      integrationSnapshot
-    );
+    getWorkspaceRedditContext({
+      organisationRef,
+      workspaceSnapshot,
+    });
 
   if (!context) {
     throw new HttpsError(
       "failed-precondition",
-      "The Reddit integration does not contain a valid Zernio account."
+      "The selected customer base does not have a usable Reddit connection."
     );
   }
 
@@ -519,213 +390,68 @@ async function loadWorkspaceRedditIntegration({
   });
 }
 
-async function findWorkspaceFromConnectedRedditIntegration(
-  uid
-) {
-  const snapshots =
-    await Promise.allSettled([
-      db
-        .collectionGroup("Integrations")
-        .where(
-          "connectedByUid",
-          "==",
-          uid
-        )
-        .limit(20)
-        .get(),
-
-      db
-        .collectionGroup("Integrations")
-        .where(
-          "oauthStartedByUid",
-          "==",
-          uid
-        )
-        .limit(20)
-        .get(),
-    ]);
-
-  const candidates =
-    new Map();
-
-  for (const result of snapshots) {
-    if (result.status !== "fulfilled") {
-      continue;
-    }
-
-    for (const document of result.value.docs) {
-      candidates.set(
-        document.ref.path,
-        document
-      );
-    }
-  }
-
-  for (const document of candidates.values()) {
-    const context =
-      getWorkspaceContextFromIntegrationSnapshot(
-        document
-      );
-
-    if (
-      !context ||
-      context.connectedByUid !== uid
-    ) {
-      continue;
-    }
-
-    return validateWorkspaceAccess({
-      uid,
-      context,
-    });
-  }
-
-  return null;
-}
 
 async function findWorkspaceFromPeopleMembership(
   uid
 ) {
-  const peopleSnapshot =
-    await db
-      .collectionGroup("People")
-      .where(
-        "uid",
-        "==",
-        uid
-      )
-      .limit(20)
-      .get();
-
-  for (
-    const personDocument
-    of peopleSnapshot.docs
-  ) {
-    const personData =
-      personDocument.data() || {};
-
-    const status =
-      readString(
-        personData.status
-      ).toLowerCase();
-
-    if (
-      personData.active === false ||
-      [
-        "disabled",
-        "inactive",
-      ].includes(status)
-    ) {
-      continue;
-    }
-
-    const workspaceRef =
-      personDocument.ref.parent.parent;
-
-    const organisationRef =
-      workspaceRef?.parent.parent;
-
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !== "WorkSpace" ||
-      organisationRef.parent.id !== "Organisation"
-    ) {
-      continue;
-    }
-
-    const integrationSnapshot =
-      await workspaceRef
-        .collection("Integrations")
-        .doc("reddit")
-        .get();
-
-    const context =
-      getWorkspaceContextFromIntegrationSnapshot(
-        integrationSnapshot
-      );
-
-    if (!context) {
-      continue;
-    }
-
-    return validateWorkspaceAccess({
-      uid,
-      context,
-    });
-  }
-
-  return null;
-}
-
-async function findWorkspaceFromOrganisationOwnership(
-  uid
-) {
+  /*
+   * Use the existing People/{uid} documents directly.
+   * No collection-group index is required.
+   */
   const organisationsSnapshot =
     await db
       .collection("Organisation")
-      .where(
-        "ownerUid",
-        "==",
-        uid
-      )
-      .limit(10)
       .get();
 
   for (
     const organisationDocument
     of organisationsSnapshot.docs
   ) {
-    const organisationData =
-      organisationDocument.data() || {};
-
-    const currentWorkspaceId =
-      readString(
-        organisationData.currentWorkspaceId
-      );
-
-    if (currentWorkspaceId) {
-      const integrationSnapshot =
-        await organisationDocument.ref
-          .collection("WorkSpace")
-          .doc(currentWorkspaceId)
-          .collection("Integrations")
-          .doc("reddit")
-          .get();
-
-      const context =
-        getWorkspaceContextFromIntegrationSnapshot(
-          integrationSnapshot
-        );
-
-      if (context) {
-        return validateWorkspaceAccess({
-          uid,
-          context,
-        });
-      }
-    }
-
     const workspacesSnapshot =
       await organisationDocument.ref
         .collection("WorkSpace")
-        .limit(20)
         .get();
 
     for (
       const workspaceDocument
       of workspacesSnapshot.docs
     ) {
-      const integrationSnapshot =
+      const personSnapshot =
         await workspaceDocument.ref
-          .collection("Integrations")
-          .doc("reddit")
+          .collection("People")
+          .doc(uid)
           .get();
 
+      if (!personSnapshot.exists) {
+        continue;
+      }
+
+      const personData =
+        personSnapshot.data() || {};
+
+      const status =
+        readString(
+          personData.status
+        ).toLowerCase();
+
+      if (
+        personData.active === false ||
+        [
+          "disabled",
+          "inactive",
+          "removed",
+        ].includes(status)
+      ) {
+        continue;
+      }
+
       const context =
-        getWorkspaceContextFromIntegrationSnapshot(
-          integrationSnapshot
-        );
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot:
+            workspaceDocument,
+        });
 
       if (!context) {
         continue;
@@ -741,6 +467,87 @@ async function findWorkspaceFromOrganisationOwnership(
   return null;
 }
 
+
+async function findWorkspaceFromOrganisationOwnership(
+  uid
+) {
+  const organisationsSnapshot =
+    await db
+      .collection("Organisation")
+      .where(
+        "ownerUid",
+        "==",
+        uid
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const organisationDocument
+    of organisationsSnapshot.docs
+  ) {
+    const organisationData =
+      organisationDocument.data() || {};
+
+    const currentWorkspaceId =
+      readString(
+        organisationData.currentWorkspaceId
+      );
+
+    if (currentWorkspaceId) {
+      const workspaceSnapshot =
+        await organisationDocument.ref
+          .collection("WorkSpace")
+          .doc(currentWorkspaceId)
+          .get();
+
+      const context =
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot,
+        });
+
+      if (context) {
+        return validateWorkspaceAccess({
+          uid,
+          context,
+        });
+      }
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection("WorkSpace")
+        .get();
+
+    for (
+      const workspaceDocument
+      of workspacesSnapshot.docs
+    ) {
+      const context =
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot:
+            workspaceDocument,
+        });
+
+      if (!context) {
+        continue;
+      }
+
+      return validateWorkspaceAccess({
+        uid,
+        context,
+      });
+    }
+  }
+
+  return null;
+}
+
+
 async function resolveWorkspaceRedditContext({
   uid,
   organisationId,
@@ -753,6 +560,10 @@ async function resolveWorkspaceRedditContext({
   const cleanWorkspaceId =
     readString(workspaceId);
 
+  /*
+   * Internal-admin customer mode is always explicit.
+   * Never fall back to the Bantico admin's own Reddit account.
+   */
   if (
     allowInternalAdmin &&
     (
@@ -762,12 +573,12 @@ async function resolveWorkspaceRedditContext({
   ) {
     throw new HttpsError(
       "invalid-argument",
-      "organisationId and workspaceId are required when an internal admin operates a customer workspace."
+      "organisationId and workspaceId are required when Bantico admin operates a customer base."
     );
   }
 
   const explicitContext =
-    await loadWorkspaceRedditIntegration({
+    await loadWorkspaceRedditConnection({
       uid,
       organisationId:
         cleanOrganisationId,
@@ -780,25 +591,11 @@ async function resolveWorkspaceRedditContext({
     return explicitContext;
   }
 
-  /*
-   * Internal-admin customer mode is explicit-only.
-   * Never fall back to the admin user's own Reddit connection, People
-   * membership, or Organisation ownership.
-   */
   if (allowInternalAdmin) {
     throw new HttpsError(
       "failed-precondition",
-      "The selected customer workspace does not have a valid connected Reddit integration."
+      "The selected customer base does not have Reddit connected."
     );
-  }
-
-  const connectedContext =
-    await findWorkspaceFromConnectedRedditIntegration(
-      uid
-    );
-
-  if (connectedContext) {
-    return connectedContext;
   }
 
   const membershipContext =
@@ -821,10 +618,9 @@ async function resolveWorkspaceRedditContext({
 
   throw new HttpsError(
     "failed-precondition",
-    "No connected Reddit integration was found in your Bantico Organisation/WorkSpace."
+    "No connected Reddit account was found for the current Bantico workspace."
   );
 }
-
 
 function createDocumentId(...parts) {
   return createHash("sha256")
@@ -2709,9 +2505,9 @@ const syncRedditCommentsFromZernio =
         connectedByUid,
       } = workspaceContext;
 
-      // Canonical source of truth for the Reddit account. Never let a caller
-      // select a different Zernio account than the one connected to this
-      // Organisation/WorkSpace.
+      // Canonical source of truth for the Reddit account is the selected
+      // WorkSpace.redditAccountId. Never let a caller switch to another base's
+      // Reddit account.
       const accountId =
         workspaceContext.accountId;
 

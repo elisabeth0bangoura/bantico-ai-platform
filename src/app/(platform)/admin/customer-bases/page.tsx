@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Building2, Check, ChevronRight, Mail, Plus, Search } from "lucide-react";
+import { Building2, Check, ChevronRight, EllipsisVertical, Mail, Plus, Search } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { collection, getDocs } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
@@ -344,6 +344,9 @@ export default function CustomerBasesPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingBase, setEditingBase] = useState<CustomerBaseWithInvite | null>(
+    null,
+  );
   const [sendingInviteId, setSendingInviteId] = useState("");
   const [inviteNotice, setInviteNotice] = useState<{
     type: "success" | "error";
@@ -578,6 +581,19 @@ export default function CustomerBasesPage() {
     }
   }
 
+  function handleUpdatedBase(base: CustomerBase) {
+    setBases((current) =>
+      current.map((item) =>
+        item.id === base.id
+          ? {
+              ...item,
+              ...base,
+            }
+          : item,
+      ),
+    );
+  }
+
   function handleCreatedBase(base: CustomerBase) {
     const baseWithInvite:
       CustomerBaseWithInvite = {
@@ -621,7 +637,10 @@ export default function CustomerBasesPage() {
             <button
               type="button"
               className="create-base-button"
-              onClick={() => setCreateOpen(true)}
+              onClick={() => {
+                setEditingBase(null);
+                setCreateOpen(true);
+              }}
             >
               <Plus size={14} strokeWidth={1.8} />
               <span>Create base</span>
@@ -769,6 +788,19 @@ export default function CustomerBasesPage() {
                           <span>Open</span>
                           <ChevronRight size={14} strokeWidth={1.7} />
                         </button>
+
+                        <button
+                          type="button"
+                          className="edit-base-button"
+                          aria-label={`Edit ${base.companyName}`}
+                          title="Edit base"
+                          onClick={() => {
+                            setEditingBase(base);
+                            setCreateOpen(true);
+                          }}
+                        >
+                          <EllipsisVertical size={15} strokeWidth={1.7} />
+                        </button>
                       </div>
                     </div>
                   </article>
@@ -789,8 +821,13 @@ export default function CustomerBasesPage() {
 
       <CreateCustomerBasePanel
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        editBase={editingBase}
+        onClose={() => {
+          setCreateOpen(false);
+          setEditingBase(null);
+        }}
         onCreated={handleCreatedBase}
+        onUpdated={handleUpdatedBase}
       />
 
       <style jsx>{styles}</style>
@@ -1174,6 +1211,26 @@ const styles = `
 
   .open-base:hover {
     background: #f5f5f5;
+  }
+
+  .edit-base-button {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--b-fg-2);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .edit-base-button:hover {
+    background: #f5f5f5;
+    color: var(--b-fg-3);
   }
 
   .empty-state {

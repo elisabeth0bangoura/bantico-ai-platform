@@ -76,40 +76,806 @@ function readString(value) {
     : "";
 }
 
-function hasInternalAdminClaim(authContext) {
-  const token =
-    authContext &&
-    typeof authContext === "object" &&
-    authContext.token &&
-    typeof authContext.token === "object"
-      ? authContext.token
-      : {};
-
+function readObject(value) {
   return (
-    token.internalAdmin === true ||
-    token.internalAccess === true ||
-    token.admin === true
-  );
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  )
+    ? value
+    : {};
 }
 
-function hasInternalAccessFlag(data) {
+function normalizeTrackingWebsite(value) {
+  const raw =
+    readString(value);
+
+  if (!raw) {
+    return {
+      website: "",
+      domain: "",
+    };
+  }
+
+  /*
+   * Support both plain URLs and strings that may have been copied from
+   * markdown-rendered Firestore/UI output, e.g.
+   * [https://example.com/](https://example.com/).
+   */
+  const markdownUrlMatch =
+    raw.match(
+      /\]\((https?:\/\/[^)]+)\)/i
+    );
+
+  const candidate =
+    markdownUrlMatch?.[1] ||
+    raw;
+
+  try {
+    const url =
+      new URL(
+        /^https?:\/\//i.test(
+          candidate
+        )
+          ? candidate
+          : `https://${candidate}`
+      );
+
+    return {
+      website:
+        url.toString(),
+      domain:
+        url.hostname
+          .replace(/^www\./i, "")
+          .toLowerCase(),
+    };
+  } catch {
+    const domain =
+      candidate
+        .replace(
+          /^https?:\/\//i,
+          ""
+        )
+        .replace(
+          /^www\./i,
+          ""
+        )
+        .split(/[/?#]/)[0]
+        .trim()
+        .toLowerCase();
+
+    return {
+      website:
+        candidate,
+      domain,
+    };
+  }
+}
+
+function escapeRegex(value) {
+  return String(value)
+    .replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&"
+    );
+}
+
+function loadDirectOutreachTrackingFromWorkspaceData(
+  workspaceData
+) {
   const source =
-    data &&
-    typeof data === "object"
-      ? data
-      : {};
+    readObject(
+      workspaceData
+    );
 
-  const billing =
-    source.billing &&
-    typeof source.billing === "object"
-      ? source.billing
-      : {};
+  const offering =
+    readObject(
+      source.offering
+    );
 
-  return (
-    source.internalAccess === true ||
-    billing.internalAccess === true
+  const businessProfile =
+    readObject(
+      source.businessProfile
+    );
+
+  /*
+   * Canonical priority:
+   * 1. Root businessName/companyWebsite from the selected customer workspace.
+   * 2. Nested analyzed profile/offering values only as compatibility fallbacks.
+   *
+   * This keeps tenant attribution based on the selected customer workspace,
+   * never the signed-in internal admin account.
+   */
+  const brandName =
+    readString(
+      source.businessName
+    ) ||
+    readString(
+      source.companyName
+    ) ||
+    readString(
+      offering.name
+    ) ||
+    readString(
+      businessProfile.offering
+    ) ||
+    readString(
+      businessProfile.businessName
+    ) ||
+    readString(
+      source.name
+    );
+
+  const rawWebsite =
+    readString(
+      source.companyWebsite
+    ) ||
+    readString(
+      source.websiteUrl
+    ) ||
+    readString(
+      businessProfile.websiteUrl
+    ) ||
+    readString(
+      offering.websiteUrl
+    );
+
+  const {
+    website,
+    domain,
+  } =
+    normalizeTrackingWebsite(
+      rawWebsite
+    );
+
+  return {
+    enabled:
+      Boolean(
+        brandName ||
+        domain
+      ),
+    brandName,
+    brandNameNormalized:
+      brandName
+        .toLowerCase(),
+    website,
+    websiteDomain:
+      domain,
+    brandSource:
+      readString(
+        source.businessName
+      )
+        ? "businessName"
+        : readString(
+            source.companyName
+          )
+          ? "companyName"
+          : readString(
+              offering.name
+            )
+            ? "offering.name"
+            : readString(
+                businessProfile.offering
+              )
+              ? "businessProfile.offering"
+              : readString(
+                  businessProfile.businessName
+                )
+                ? "businessProfile.businessName"
+                : "name",
+    websiteSource:
+      readString(
+        source.companyWebsite
+      )
+        ? "companyWebsite"
+        : readString(
+            source.websiteUrl
+          )
+          ? "websiteUrl"
+          : readString(
+              businessProfile.websiteUrl
+            )
+            ? "businessProfile.websiteUrl"
+            : readString(
+                offering.websiteUrl
+              )
+              ? "offering.websiteUrl"
+              : "",
+  };
+}
+
+async function loadDirectOutreachTracking(
+  workspaceRef
+) {
+  const workspaceSnapshot =
+    await workspaceRef.get();
+
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "The selected Bantico WorkSpace was not found."
+    );
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  const tracking =
+    loadDirectOutreachTrackingFromWorkspaceData(
+      workspaceData
+    );
+
+  const fingerprint =
+    createHash("sha256")
+      .update(
+        [
+          "v1",
+          tracking.brandNameNormalized,
+          tracking.websiteDomain,
+        ].join("|")
+      )
+      .digest("hex");
+
+  const existingTracking =
+    readObject(
+      workspaceData.directOutreachTracking
+    );
+
+  const backfillFingerprint =
+    readString(
+      existingTracking.backfillFingerprint
+    );
+
+  const needsBackfill =
+    backfillFingerprint !==
+    fingerprint;
+
+  await workspaceRef.set(
+    {
+      directOutreachTracking: {
+        enabled:
+          tracking.enabled,
+        brandName:
+          tracking.brandName ||
+          null,
+        website:
+          tracking.website ||
+          null,
+        websiteDomain:
+          tracking.websiteDomain ||
+          null,
+        brandSource:
+          tracking.brandSource ||
+          null,
+        websiteSource:
+          tracking.websiteSource ||
+          null,
+        fingerprint,
+        needsBackfill,
+        version: 1,
+        updatedAt:
+          FieldValue
+            .serverTimestamp(),
+      },
+    },
+    {
+      merge: true,
+    }
+  );
+
+  return {
+    ...tracking,
+    fingerprint,
+    needsBackfill,
+  };
+}
+
+async function backfillStoredDirectOutreachTracking({
+  workspaceRef,
+  tracking,
+  force = false,
+}) {
+  if (
+    !force &&
+    !tracking.needsBackfill
+  ) {
+    return {
+      skipped: true,
+      reason:
+        "already_backfilled",
+      chatsScanned: 0,
+      messagesScanned: 0,
+      outgoingMessagesScanned: 0,
+      qualifyingMessages: 0,
+      conversationsTracked: 0,
+    };
+  }
+
+  const chatsSnapshot =
+    await workspaceRef
+      .collection("redditChats")
+      .get();
+
+  const writer =
+    db.bulkWriter();
+
+  writer.onWriteError(
+    (error) => {
+      logger.error(
+        "Direct outreach backfill write failed",
+        {
+          documentPath:
+            error.documentRef.path,
+          code:
+            error.code,
+          message:
+            error.message,
+          failedAttempts:
+            error.failedAttempts,
+        }
+      );
+
+      return (
+        error.failedAttempts < 3
+      );
+    }
+  );
+
+  let messagesScanned = 0;
+  let outgoingMessagesScanned = 0;
+  let qualifyingMessages = 0;
+  let conversationsTracked = 0;
+
+  try {
+    for (
+      const chatDocument
+      of chatsSnapshot.docs
+    ) {
+      const messagesSnapshot =
+        await chatDocument.ref
+          .collection("messages")
+          .get();
+
+      const matches = [];
+
+      for (
+        const messageDocument
+        of messagesSnapshot.docs
+      ) {
+        messagesScanned += 1;
+
+        const messageData =
+          messageDocument.data() || {};
+
+        const outgoing =
+          isOutgoingZernioMessage(
+            messageData
+          );
+
+        if (outgoing) {
+          outgoingMessagesScanned +=
+            1;
+        }
+
+        const mention =
+          outgoing
+            ? getDirectOutreachMention(
+                getZernioMessageText(
+                  messageData
+                ),
+                tracking
+              )
+            : {
+                matched: false,
+                types: [],
+                terms: [],
+              };
+
+        const atMs =
+          getZernioMessageAtMs(
+            messageData
+          );
+
+        if (mention.matched) {
+          qualifyingMessages += 1;
+
+          matches.push({
+            atMs,
+            mention,
+          });
+        }
+
+        writer.set(
+          messageDocument.ref,
+          {
+            directOutreachMention:
+              mention.matched,
+            directOutreachMentionTypes:
+              mention.types,
+            directOutreachMatchedTerms:
+              mention.terms,
+            directOutreachTrackingVersion:
+              1,
+            directOutreachBrandName:
+              tracking.brandName ||
+              null,
+            directOutreachWebsiteDomain:
+              tracking.websiteDomain ||
+              null,
+            directOutreachTrackingFingerprint:
+              tracking.fingerprint,
+            directOutreachTrackedAt:
+              FieldValue
+                .serverTimestamp(),
+          },
+          {
+            merge: true,
+          }
+        );
+      }
+
+      matches.sort(
+        (first, second) =>
+          first.atMs -
+          second.atMs
+      );
+
+      const firstMatch =
+        matches[0] || null;
+
+      const lastMatch =
+        matches[
+          matches.length - 1
+        ] || null;
+
+      if (matches.length > 0) {
+        conversationsTracked += 1;
+      }
+
+      writer.set(
+        chatDocument.ref,
+        matches.length > 0
+          ? {
+              directOutreachTracked:
+                true,
+              directOutreachMentionCount:
+                matches.length,
+              directOutreachFirstMentionAtMs:
+                firstMatch?.atMs || 0,
+              directOutreachFirstMentionAt:
+                firstMatch?.atMs
+                  ? new Date(
+                      firstMatch.atMs
+                    ).toISOString()
+                  : null,
+              directOutreachLastMentionAtMs:
+                lastMatch?.atMs || 0,
+              directOutreachLastMentionAt:
+                lastMatch?.atMs
+                  ? new Date(
+                      lastMatch.atMs
+                    ).toISOString()
+                  : null,
+              directOutreachBrandName:
+                tracking.brandName ||
+                null,
+              directOutreachWebsiteDomain:
+                tracking.websiteDomain ||
+                null,
+              directOutreachTrackingVersion:
+                1,
+              directOutreachTrackingFingerprint:
+                tracking.fingerprint,
+              directOutreachTrackedAt:
+                FieldValue
+                  .serverTimestamp(),
+            }
+          : {
+              directOutreachTracked:
+                false,
+              directOutreachMentionCount:
+                0,
+              directOutreachFirstMentionAtMs:
+                FieldValue.delete(),
+              directOutreachFirstMentionAt:
+                FieldValue.delete(),
+              directOutreachLastMentionAtMs:
+                FieldValue.delete(),
+              directOutreachLastMentionAt:
+                FieldValue.delete(),
+              directOutreachBrandName:
+                tracking.brandName ||
+                null,
+              directOutreachWebsiteDomain:
+                tracking.websiteDomain ||
+                null,
+              directOutreachTrackingVersion:
+                1,
+              directOutreachTrackingFingerprint:
+                tracking.fingerprint,
+              directOutreachTrackedAt:
+                FieldValue
+                  .serverTimestamp(),
+            },
+        {
+          merge: true,
+        }
+      );
+    }
+
+    await writer.close();
+  } catch (error) {
+    try {
+      await writer.close();
+    } catch {
+      // Preserve the original error.
+    }
+
+    throw error;
+  }
+
+  const result = {
+    skipped: false,
+    reason: "",
+    chatsScanned:
+      chatsSnapshot.size,
+    messagesScanned,
+    outgoingMessagesScanned,
+    qualifyingMessages,
+    conversationsTracked,
+  };
+
+  await workspaceRef.set(
+    {
+      directOutreachTracking: {
+        enabled:
+          tracking.enabled,
+        brandName:
+          tracking.brandName ||
+          null,
+        website:
+          tracking.website ||
+          null,
+        websiteDomain:
+          tracking.websiteDomain ||
+          null,
+        brandSource:
+          tracking.brandSource ||
+          null,
+        websiteSource:
+          tracking.websiteSource ||
+          null,
+        fingerprint:
+          tracking.fingerprint,
+        backfillFingerprint:
+          tracking.fingerprint,
+        needsBackfill:
+          false,
+        backfilledAt:
+          FieldValue
+            .serverTimestamp(),
+        ...result,
+        version: 1,
+        updatedAt:
+          FieldValue
+            .serverTimestamp(),
+      },
+    },
+    {
+      merge: true,
+    }
+  );
+
+  logger.info(
+    "Rebuilt Bantico direct outreach tracking",
+    {
+      workspacePath:
+        workspaceRef.path,
+      brandName:
+        tracking.brandName ||
+        null,
+      websiteDomain:
+        tracking.websiteDomain ||
+        null,
+      ...result,
+    }
+  );
+
+  return result;
+}
+
+function getZernioMessageText(
+  message
+) {
+  if (
+    !message ||
+    typeof message !== "object"
+  ) {
+    return "";
+  }
+
+  return readString(
+    message.message ||
+    message.text ||
+    message.body ||
+    message.content
   );
 }
+
+function isOutgoingZernioMessage(
+  message
+) {
+  if (
+    !message ||
+    typeof message !== "object"
+  ) {
+    return false;
+  }
+
+  const direction =
+    readString(
+      message.direction
+    ).toLowerCase();
+
+  if (
+    direction === "incoming" ||
+    direction === "received" ||
+    message.isIncoming === true ||
+    message.incoming === true
+  ) {
+    return false;
+  }
+
+  return (
+    direction === "outgoing" ||
+    direction === "sent" ||
+    message.isIncoming === false ||
+    message.incoming === false ||
+    message.isMine === true ||
+    message.fromMe === true
+  );
+}
+
+function getDirectOutreachMention(
+  messageText,
+  tracking
+) {
+  const text =
+    readString(
+      messageText
+    );
+
+  if (
+    !text ||
+    !tracking?.enabled
+  ) {
+    return {
+      matched: false,
+      types: [],
+      terms: [],
+    };
+  }
+
+  const normalizedText =
+    text.toLowerCase();
+
+  const types = [];
+  const terms = [];
+
+  const brand =
+    readString(
+      tracking.brandName
+    );
+
+  if (
+    brand.length >= 3
+  ) {
+    const brandPattern =
+      new RegExp(
+        `(^|[^a-z0-9])${escapeRegex(
+          brand.toLowerCase()
+        )}([^a-z0-9]|$)`,
+        "i"
+      );
+
+    if (
+      brandPattern.test(
+        normalizedText
+      )
+    ) {
+      types.push(
+        "brand"
+      );
+
+      terms.push(
+        brand
+      );
+    }
+  }
+
+  const domain =
+    readString(
+      tracking.websiteDomain
+    ).toLowerCase();
+
+  if (domain) {
+    const normalizedForWebsite =
+      normalizedText
+        .replace(
+          /https?:\/\/www\./g,
+          ""
+        )
+        .replace(
+          /https?:\/\//g,
+          ""
+        );
+
+    if (
+      normalizedForWebsite.includes(
+        domain
+      )
+    ) {
+      types.push(
+        "website"
+      );
+
+      terms.push(
+        domain
+      );
+    }
+  }
+
+  return {
+    matched:
+      types.length > 0,
+    types:
+      Array.from(
+        new Set(types)
+      ),
+    terms:
+      Array.from(
+        new Set(terms)
+      ),
+  };
+}
+
+function getZernioMessageAtMs(
+  message
+) {
+  if (
+    !message ||
+    typeof message !== "object"
+  ) {
+    return 0;
+  }
+
+  return Math.max(
+    toTimestampMillis(
+      message.sentAt
+    ),
+    toTimestampMillis(
+      message.createdAt
+    ),
+    toTimestampMillis(
+      message.timestamp
+    ),
+    toTimestampMillis(
+      message.createdTime
+    ),
+    toTimestampMillis(
+      message.updatedAt
+    )
+  );
+}
+
+const BANTICO_INTERNAL_ORGANISATION_ID =
+  "LuUuaL9YM31ZVwrbyWpj";
+
+const BANTICO_INTERNAL_WORKSPACE_ID =
+  "SqHlkmTgPE0LHIvFOgeB";
+
+const BANTICO_INTERNAL_ADMIN_EMAIL =
+  "elisabeth97bangoura@gmail.com";
 
 async function isInternalBanticoAdmin(authContext) {
   const uid =
@@ -121,144 +887,67 @@ async function isInternalBanticoAdmin(authContext) {
     return false;
   }
 
-  /*
-   * Prefer a verified Firebase custom claim when present.
-   * Never trust a client request-body flag for internal access.
-   */
-  if (hasInternalAdminClaim(authContext)) {
-    return true;
-  }
+  const token =
+    authContext &&
+    typeof authContext === "object" &&
+    authContext.token &&
+    typeof authContext.token === "object"
+      ? authContext.token
+      : {};
+
+  const email =
+    readString(
+      token.email
+    ).toLowerCase();
 
   /*
-   * Owner fallback for Bantico's own internal Organisation.
+   * Match Bantico's actual Firestore internal-admin rule:
+   * authenticated email + active People/{uid} record in Bantico's
+   * internal workspace.
+   *
+   * No internalAccess fields and no collectionGroup("People") query.
    */
-  const ownedOrganisations =
+  if (
+    email !==
+    BANTICO_INTERNAL_ADMIN_EMAIL
+  ) {
+    return false;
+  }
+
+  const personSnapshot =
     await db
       .collection("Organisation")
-      .where(
-        "ownerUid",
-        "==",
-        uid
+      .doc(
+        BANTICO_INTERNAL_ORGANISATION_ID
       )
-      .limit(10)
+      .collection("WorkSpace")
+      .doc(
+        BANTICO_INTERNAL_WORKSPACE_ID
+      )
+      .collection("People")
+      .doc(uid)
       .get();
 
-  for (
-    const organisationDocument
-    of ownedOrganisations.docs
-  ) {
-    const organisationData =
-      organisationDocument.data() || {};
-
-    if (
-      hasInternalAccessFlag(
-        organisationData
-      )
-    ) {
-      return true;
-    }
-
-    const workspacesSnapshot =
-      await organisationDocument.ref
-        .collection("WorkSpace")
-        .get();
-
-    for (
-      const workspaceDocument
-      of workspacesSnapshot.docs
-    ) {
-      if (
-        hasInternalAccessFlag(
-          workspaceDocument.data() || {}
-        )
-      ) {
-        return true;
-      }
-    }
+  if (!personSnapshot.exists) {
+    return false;
   }
 
-  /*
-   * Membership fallback matching Bantico's internal admin model:
-   * active People membership inside an Organisation/WorkSpace carrying
-   * internalAccess.
-   */
-  const memberships =
-    await db
-      .collectionGroup("People")
-      .where(
-        "uid",
-        "==",
-        uid
-      )
-      .limit(20)
-      .get();
+  const personData =
+    personSnapshot.data() || {};
 
-  for (
-    const personDocument
-    of memberships.docs
-  ) {
-    const personData =
-      personDocument.data() || {};
+  const status =
+    readString(
+      personData.status
+    ).toLowerCase();
 
-    const status =
-      readString(
-        personData.status
-      ).toLowerCase();
-
-    if (
-      personData.active === false ||
-      [
-        "disabled",
-        "inactive",
-        "removed",
-      ].includes(status)
-    ) {
-      continue;
-    }
-
-    const workspaceRef =
-      personDocument.ref.parent.parent;
-
-    const organisationRef =
-      workspaceRef?.parent.parent;
-
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !== "WorkSpace" ||
-      organisationRef.parent.id !== "Organisation"
-    ) {
-      continue;
-    }
-
-    const [
-      workspaceSnapshot,
-      organisationSnapshot,
-    ] = await Promise.all([
-      workspaceRef.get(),
-      organisationRef.get(),
-    ]);
-
-    if (
-      !workspaceSnapshot.exists ||
-      !organisationSnapshot.exists
-    ) {
-      continue;
-    }
-
-    if (
-      hasInternalAccessFlag(
-        workspaceSnapshot.data() || {}
-      ) ||
-      hasInternalAccessFlag(
-        organisationSnapshot.data() || {}
-      )
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+  return (
+    personData.active !== false &&
+    ![
+      "disabled",
+      "inactive",
+      "removed",
+    ].includes(status)
+  );
 }
 
 function toTimestampMillis(value) {
@@ -565,129 +1254,81 @@ async function loadStoredConversationData(
 }
 
 
-function getWorkspaceContextFromIntegrationSnapshot(
-  integrationSnapshot
-) {
-  if (!integrationSnapshot?.exists) {
-    return null;
-  }
-
-  const pathParts =
-    integrationSnapshot.ref.path.split("/");
-
+function getWorkspaceRedditContext({
+  organisationRef,
+  workspaceSnapshot,
+}) {
   if (
-    pathParts.length !== 6 ||
-    pathParts[0] !== "Organisation" ||
-    pathParts[2] !== "WorkSpace" ||
-    pathParts[4] !== "Integrations"
+    !organisationRef ||
+    !workspaceSnapshot?.exists
   ) {
     return null;
   }
 
-  const integrationData =
-    integrationSnapshot.data() || {};
+  const workspaceData =
+    workspaceSnapshot.data() || {};
 
-  const platform =
+  if (
+    workspaceData.redditConnected !==
+    true
+  ) {
+    return null;
+  }
+
+  const accountId =
     readString(
-      integrationData.platform
-    ).toLowerCase();
+      workspaceData.redditAccountId
+    );
 
-  const provider =
-    readString(
-      integrationData.provider
-    ).toLowerCase();
-
-  const connectionStatus =
-    readString(
-      integrationData.connectionStatus
-    ).toLowerCase();
-
-  if (
-    integrationSnapshot.id !== "reddit" &&
-    platform !== "reddit"
-  ) {
-    return null;
-  }
-
-  if (
-    provider &&
-    provider !== "zernio"
-  ) {
-    return null;
-  }
-
-  if (
-    integrationData.connected === false ||
-    [
-      "disconnected",
-      "disabled",
-      "inactive",
-    ].includes(connectionStatus)
-  ) {
+  if (!accountId) {
     return null;
   }
 
   const organisationId =
-    readString(pathParts[1]);
+    readString(
+      organisationRef.id
+    );
 
   const workspaceId =
-    readString(pathParts[3]);
-
-  const connectedByUid =
     readString(
-      integrationData.connectedByUid
-    ) ||
-    readString(
-      integrationData.oauthStartedByUid
-    );
-
-  const accountId =
-    readString(
-      integrationData.zernioAccountId
-    ) ||
-    readString(
-      integrationData.accountId
-    );
-
-  const profileId =
-    readString(
-      integrationData.zernioProfileId
-    ) ||
-    readString(
-      integrationData.profileId
+      workspaceSnapshot.id
     );
 
   if (
     !organisationId ||
-    !workspaceId ||
-    !accountId
+    !workspaceId
   ) {
     return null;
   }
 
-  const organisationRef =
-    db
-      .collection("Organisation")
-      .doc(organisationId);
-
-  const workspaceRef =
-    organisationRef
-      .collection("WorkSpace")
-      .doc(workspaceId);
-
   return {
     organisationId,
     workspaceId,
-    connectedByUid,
+
+    connectedByUid:
+      readString(
+        workspaceData.ownerUid
+      ) || null,
+
     accountId,
-    profileId,
+
+    profileId:
+      null,
+
+    redditUsername:
+      readString(
+        workspaceData.redditUsername
+      ) || null,
+
     organisationRef,
-    workspaceRef,
-    integrationRef:
-      integrationSnapshot.ref,
-    integrationData,
+
+    workspaceRef:
+      workspaceSnapshot.ref,
+
+    workspaceData,
   };
 }
+
 
 async function validateWorkspaceAccess({
   uid,
@@ -697,7 +1338,6 @@ async function validateWorkspaceAccess({
   const {
     organisationRef,
     workspaceRef,
-    connectedByUid,
   } = context;
 
   const personRef =
@@ -755,15 +1395,12 @@ async function validateWorkspaceAccess({
     ![
       "disabled",
       "inactive",
+      "removed",
     ].includes(personStatus);
-
-  const isConnectedUser =
-    connectedByUid === uid;
 
   if (
     !isOwner &&
     !isActiveWorkspacePerson &&
-    !isConnectedUser &&
     !allowInternalAdmin
   ) {
     throw new HttpsError(
@@ -775,7 +1412,8 @@ async function validateWorkspaceAccess({
   return context;
 }
 
-async function loadWorkspaceRedditIntegration({
+
+async function loadWorkspaceRedditConnection({
   uid,
   organisationId,
   workspaceId,
@@ -794,34 +1432,60 @@ async function loadWorkspaceRedditIntegration({
     return null;
   }
 
-  const integrationRef =
+  const organisationRef =
     db
       .collection("Organisation")
-      .doc(cleanOrganisationId)
+      .doc(cleanOrganisationId);
+
+  const workspaceRef =
+    organisationRef
       .collection("WorkSpace")
-      .doc(cleanWorkspaceId)
-      .collection("Integrations")
-      .doc("reddit");
+      .doc(cleanWorkspaceId);
 
-  const integrationSnapshot =
-    await integrationRef.get();
+  const workspaceSnapshot =
+    await workspaceRef.get();
 
-  if (!integrationSnapshot.exists) {
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "The selected customer workspace could not be found."
+    );
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  if (
+    workspaceData.redditConnected !==
+    true
+  ) {
     throw new HttpsError(
       "failed-precondition",
-      "The Reddit integration is not connected for this workspace."
+      "Reddit is not connected for this customer base."
+    );
+  }
+
+  if (
+    !readString(
+      workspaceData.redditAccountId
+    )
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "This customer base is marked as Reddit connected but redditAccountId is missing."
     );
   }
 
   const context =
-    getWorkspaceContextFromIntegrationSnapshot(
-      integrationSnapshot
-    );
+    getWorkspaceRedditContext({
+      organisationRef,
+      workspaceSnapshot,
+    });
 
   if (!context) {
     throw new HttpsError(
       "failed-precondition",
-      "The Reddit integration does not contain a valid Zernio account."
+      "The selected customer base does not have a usable Reddit connection."
     );
   }
 
@@ -832,213 +1496,68 @@ async function loadWorkspaceRedditIntegration({
   });
 }
 
-async function findWorkspaceFromConnectedRedditIntegration(
-  uid
-) {
-  const snapshots =
-    await Promise.allSettled([
-      db
-        .collectionGroup("Integrations")
-        .where(
-          "connectedByUid",
-          "==",
-          uid
-        )
-        .limit(20)
-        .get(),
-
-      db
-        .collectionGroup("Integrations")
-        .where(
-          "oauthStartedByUid",
-          "==",
-          uid
-        )
-        .limit(20)
-        .get(),
-    ]);
-
-  const candidates =
-    new Map();
-
-  for (const result of snapshots) {
-    if (result.status !== "fulfilled") {
-      continue;
-    }
-
-    for (const document of result.value.docs) {
-      candidates.set(
-        document.ref.path,
-        document
-      );
-    }
-  }
-
-  for (const document of candidates.values()) {
-    const context =
-      getWorkspaceContextFromIntegrationSnapshot(
-        document
-      );
-
-    if (
-      !context ||
-      context.connectedByUid !== uid
-    ) {
-      continue;
-    }
-
-    return validateWorkspaceAccess({
-      uid,
-      context,
-    });
-  }
-
-  return null;
-}
 
 async function findWorkspaceFromPeopleMembership(
   uid
 ) {
-  const peopleSnapshot =
-    await db
-      .collectionGroup("People")
-      .where(
-        "uid",
-        "==",
-        uid
-      )
-      .limit(20)
-      .get();
-
-  for (
-    const personDocument
-    of peopleSnapshot.docs
-  ) {
-    const personData =
-      personDocument.data() || {};
-
-    const status =
-      readString(
-        personData.status
-      ).toLowerCase();
-
-    if (
-      personData.active === false ||
-      [
-        "disabled",
-        "inactive",
-      ].includes(status)
-    ) {
-      continue;
-    }
-
-    const workspaceRef =
-      personDocument.ref.parent.parent;
-
-    const organisationRef =
-      workspaceRef?.parent.parent;
-
-    if (
-      !workspaceRef ||
-      !organisationRef ||
-      workspaceRef.parent.id !== "WorkSpace" ||
-      organisationRef.parent.id !== "Organisation"
-    ) {
-      continue;
-    }
-
-    const integrationSnapshot =
-      await workspaceRef
-        .collection("Integrations")
-        .doc("reddit")
-        .get();
-
-    const context =
-      getWorkspaceContextFromIntegrationSnapshot(
-        integrationSnapshot
-      );
-
-    if (!context) {
-      continue;
-    }
-
-    return validateWorkspaceAccess({
-      uid,
-      context,
-    });
-  }
-
-  return null;
-}
-
-async function findWorkspaceFromOrganisationOwnership(
-  uid
-) {
+  /*
+   * Use the existing People/{uid} documents directly.
+   * No collection-group index is required.
+   */
   const organisationsSnapshot =
     await db
       .collection("Organisation")
-      .where(
-        "ownerUid",
-        "==",
-        uid
-      )
-      .limit(10)
       .get();
 
   for (
     const organisationDocument
     of organisationsSnapshot.docs
   ) {
-    const organisationData =
-      organisationDocument.data() || {};
-
-    const currentWorkspaceId =
-      readString(
-        organisationData.currentWorkspaceId
-      );
-
-    if (currentWorkspaceId) {
-      const integrationSnapshot =
-        await organisationDocument.ref
-          .collection("WorkSpace")
-          .doc(currentWorkspaceId)
-          .collection("Integrations")
-          .doc("reddit")
-          .get();
-
-      const context =
-        getWorkspaceContextFromIntegrationSnapshot(
-          integrationSnapshot
-        );
-
-      if (context) {
-        return validateWorkspaceAccess({
-          uid,
-          context,
-        });
-      }
-    }
-
     const workspacesSnapshot =
       await organisationDocument.ref
         .collection("WorkSpace")
-        .limit(20)
         .get();
 
     for (
       const workspaceDocument
       of workspacesSnapshot.docs
     ) {
-      const integrationSnapshot =
+      const personSnapshot =
         await workspaceDocument.ref
-          .collection("Integrations")
-          .doc("reddit")
+          .collection("People")
+          .doc(uid)
           .get();
 
+      if (!personSnapshot.exists) {
+        continue;
+      }
+
+      const personData =
+        personSnapshot.data() || {};
+
+      const status =
+        readString(
+          personData.status
+        ).toLowerCase();
+
+      if (
+        personData.active === false ||
+        [
+          "disabled",
+          "inactive",
+          "removed",
+        ].includes(status)
+      ) {
+        continue;
+      }
+
       const context =
-        getWorkspaceContextFromIntegrationSnapshot(
-          integrationSnapshot
-        );
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot:
+            workspaceDocument,
+        });
 
       if (!context) {
         continue;
@@ -1054,6 +1573,87 @@ async function findWorkspaceFromOrganisationOwnership(
   return null;
 }
 
+
+async function findWorkspaceFromOrganisationOwnership(
+  uid
+) {
+  const organisationsSnapshot =
+    await db
+      .collection("Organisation")
+      .where(
+        "ownerUid",
+        "==",
+        uid
+      )
+      .limit(20)
+      .get();
+
+  for (
+    const organisationDocument
+    of organisationsSnapshot.docs
+  ) {
+    const organisationData =
+      organisationDocument.data() || {};
+
+    const currentWorkspaceId =
+      readString(
+        organisationData.currentWorkspaceId
+      );
+
+    if (currentWorkspaceId) {
+      const workspaceSnapshot =
+        await organisationDocument.ref
+          .collection("WorkSpace")
+          .doc(currentWorkspaceId)
+          .get();
+
+      const context =
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot,
+        });
+
+      if (context) {
+        return validateWorkspaceAccess({
+          uid,
+          context,
+        });
+      }
+    }
+
+    const workspacesSnapshot =
+      await organisationDocument.ref
+        .collection("WorkSpace")
+        .get();
+
+    for (
+      const workspaceDocument
+      of workspacesSnapshot.docs
+    ) {
+      const context =
+        getWorkspaceRedditContext({
+          organisationRef:
+            organisationDocument.ref,
+          workspaceSnapshot:
+            workspaceDocument,
+        });
+
+      if (!context) {
+        continue;
+      }
+
+      return validateWorkspaceAccess({
+        uid,
+        context,
+      });
+    }
+  }
+
+  return null;
+}
+
+
 async function resolveWorkspaceRedditContext({
   uid,
   organisationId,
@@ -1066,6 +1666,10 @@ async function resolveWorkspaceRedditContext({
   const cleanWorkspaceId =
     readString(workspaceId);
 
+  /*
+   * Internal-admin customer mode is always explicit.
+   * Never fall back to the Bantico admin's own Reddit account.
+   */
   if (
     allowInternalAdmin &&
     (
@@ -1075,12 +1679,12 @@ async function resolveWorkspaceRedditContext({
   ) {
     throw new HttpsError(
       "invalid-argument",
-      "organisationId and workspaceId are required when an internal admin operates a customer workspace."
+      "organisationId and workspaceId are required when Bantico admin operates a customer base."
     );
   }
 
   const explicitContext =
-    await loadWorkspaceRedditIntegration({
+    await loadWorkspaceRedditConnection({
       uid,
       organisationId:
         cleanOrganisationId,
@@ -1093,25 +1697,11 @@ async function resolveWorkspaceRedditContext({
     return explicitContext;
   }
 
-  /*
-   * Internal-admin customer mode is explicit-only.
-   * Never fall back to the admin user's own Reddit connection, People
-   * membership, or Organisation ownership.
-   */
   if (allowInternalAdmin) {
     throw new HttpsError(
       "failed-precondition",
-      "The selected customer workspace does not have a valid connected Reddit integration."
+      "The selected customer base does not have Reddit connected."
     );
-  }
-
-  const connectedContext =
-    await findWorkspaceFromConnectedRedditIntegration(
-      uid
-    );
-
-  if (connectedContext) {
-    return connectedContext;
   }
 
   const membershipContext =
@@ -1134,10 +1724,9 @@ async function resolveWorkspaceRedditContext({
 
   throw new HttpsError(
     "failed-precondition",
-    "No connected Reddit integration was found in your Bantico Organisation/WorkSpace."
+    "No connected Reddit account was found for the current Bantico workspace."
   );
 }
-
 
 function normalizeZernioParticipantPicture(value) {
   const picture = readString(value)
@@ -1646,6 +2235,7 @@ async function sendRedditConversationMessage({
   apiKey,
   conversationId,
   message,
+  directOutreachTracking,
 }) {
   const {
     chatRef,
@@ -1696,6 +2286,12 @@ async function sendRedditConversationMessage({
       responseData?.createdAt
     ) ||
     new Date().toISOString();
+
+  const directOutreachMention =
+    getDirectOutreachMention(
+      message,
+      directOutreachTracking
+    );
 
   const messageRef =
     chatRef
@@ -1759,6 +2355,31 @@ async function sendRedditConversationMessage({
       createdAt:
         sentAt,
 
+      directOutreachMention:
+        directOutreachMention
+          .matched,
+
+      directOutreachMentionTypes:
+        directOutreachMention
+          .types,
+
+      directOutreachMatchedTerms:
+        directOutreachMention
+          .terms,
+
+      directOutreachTrackingVersion:
+        1,
+
+      directOutreachBrandName:
+        directOutreachTracking
+          ?.brandName ||
+        null,
+
+      directOutreachWebsiteDomain:
+        directOutreachTracking
+          ?.websiteDomain ||
+        null,
+
       syncedAt:
         FieldValue
           .serverTimestamp(),
@@ -1795,6 +2416,32 @@ async function sendRedditConversationMessage({
       needsReply:
         false,
 
+      ...(
+        directOutreachMention
+          .matched
+          ? {
+              directOutreachTracked:
+                true,
+              directOutreachBrandName:
+                directOutreachTracking
+                  ?.brandName ||
+                null,
+              directOutreachWebsiteDomain:
+                directOutreachTracking
+                  ?.websiteDomain ||
+                null,
+              directOutreachLastMentionAt:
+                sentAt,
+              directOutreachLastMentionAtMs:
+                toTimestampMillis(
+                  sentAt
+                ),
+              directOutreachTrackingVersion:
+                1,
+            }
+          : {}
+      ),
+
       syncedAt:
         FieldValue
           .serverTimestamp(),
@@ -1825,6 +2472,12 @@ async function sendRedditConversationMessage({
     messageId:
       zernioMessageId,
     sentAt,
+    directOutreachMention:
+      directOutreachMention
+        .matched,
+    directOutreachMentionTypes:
+      directOutreachMention
+        .types,
   };
 }
 
@@ -2427,6 +3080,7 @@ function saveConversationAndMessages({
   conversation,
   messages,
   bulkWriter,
+  directOutreachTracking,
 }) {
   const chatId =
     createDocumentId(
@@ -2445,6 +3099,44 @@ function saveConversationAndMessages({
     getConversationReportedMessageCount(
       conversation
     );
+
+  const directOutreachMatches =
+    messages
+      .filter(
+        (message) =>
+          isOutgoingZernioMessage(
+            message
+          )
+      )
+      .map(
+        (message) => ({
+          message,
+          match:
+            getDirectOutreachMention(
+              getZernioMessageText(
+                message
+              ),
+              directOutreachTracking
+            ),
+          atMs:
+            getZernioMessageAtMs(
+              message
+            ),
+        })
+      )
+      .filter(
+        (entry) =>
+          entry.match.matched
+      );
+
+  const latestDirectOutreachMatch =
+    [...directOutreachMatches]
+      .sort(
+        (first, second) =>
+          second.atMs -
+          first.atMs
+      )[0] ||
+    null;
 
   /*
    * Background sync only downloads the newest message page. Never replace the
@@ -2474,6 +3166,37 @@ function saveConversationAndMessages({
 
     connectedByUid:
       connectedByUid || null,
+
+    ...(
+      latestDirectOutreachMatch
+        ? {
+            directOutreachTracked:
+              true,
+            directOutreachBrandName:
+              directOutreachTracking
+                ?.brandName ||
+              null,
+            directOutreachWebsiteDomain:
+              directOutreachTracking
+                ?.websiteDomain ||
+              null,
+            directOutreachLastMentionAtMs:
+              latestDirectOutreachMatch
+                .atMs ||
+              0,
+            directOutreachLastMentionAt:
+              latestDirectOutreachMatch
+                .atMs
+                ? new Date(
+                    latestDirectOutreachMatch
+                      .atMs
+                  ).toISOString()
+                : null,
+            directOutreachTrackingVersion:
+              1,
+          }
+        : {}
+    ),
   };
 
   if (reportedMessageCount >= 0) {
@@ -2493,6 +3216,22 @@ function saveConversationAndMessages({
     const message
     of messages
   ) {
+    const directOutreachMention =
+      isOutgoingZernioMessage(
+        message
+      )
+        ? getDirectOutreachMention(
+            getZernioMessageText(
+              message
+            ),
+            directOutreachTracking
+          )
+        : {
+            matched: false,
+            types: [],
+            terms: [],
+          };
+
     const messageId =
       createDocumentId(
         conversation.accountId,
@@ -2540,6 +3279,31 @@ function saveConversationAndMessages({
             message.id
           ),
 
+        directOutreachMention:
+          directOutreachMention
+            .matched,
+
+        directOutreachMentionTypes:
+          directOutreachMention
+            .types,
+
+        directOutreachMatchedTerms:
+          directOutreachMention
+            .terms,
+
+        directOutreachTrackingVersion:
+          1,
+
+        directOutreachBrandName:
+          directOutreachTracking
+            ?.brandName ||
+          null,
+
+        directOutreachWebsiteDomain:
+          directOutreachTracking
+            ?.websiteDomain ||
+          null,
+
         syncedAt:
           FieldValue
             .serverTimestamp(),
@@ -2560,6 +3324,7 @@ async function processConversation({
   apiKey,
   bulkWriter,
   fetchMessages,
+  directOutreachTracking,
 }) {
   // Always refresh metadata from the cheap conversation-list response.
   saveConversationMetadata({
@@ -2594,6 +3359,7 @@ async function processConversation({
     conversation,
     messages,
     bulkWriter,
+    directOutreachTracking,
   });
 
   return messages.length;
@@ -2682,15 +3448,68 @@ const syncRedditChatsFromZernio =
         profileId,
       } = workspaceContext;
 
-      // Source of truth for the Zernio Reddit account:
-      // Organisation/{organisationId}/WorkSpace/{workspaceId}/Integrations/reddit
+      // Source of truth for this customer base's Reddit account:
+      // WorkSpace.redditConnected / redditAccountId / redditUsername
       const accountId =
         workspaceContext.accountId;
+
+      const directOutreachTracking =
+        await loadDirectOutreachTracking(
+          workspaceRef
+        );
 
       const action =
         readString(
           data.action
         ).toLowerCase();
+
+      if (
+        action ===
+        "rebuild_direct_outreach_tracking"
+      ) {
+        const backfill =
+          await backfillStoredDirectOutreachTracking({
+            workspaceRef,
+            tracking:
+              directOutreachTracking,
+            force: true,
+          });
+
+        return {
+          success: true,
+          organisationId,
+          workspaceId,
+          accountId,
+          directOutreachTracking: {
+            enabled:
+              directOutreachTracking
+                .enabled,
+            brandName:
+              directOutreachTracking
+                .brandName ||
+              null,
+            websiteDomain:
+              directOutreachTracking
+                .websiteDomain ||
+              null,
+            fingerprint:
+              directOutreachTracking
+                .fingerprint,
+          },
+          backfill,
+        };
+      }
+
+      if (
+        directOutreachTracking
+          .needsBackfill
+      ) {
+        await backfillStoredDirectOutreachTracking({
+          workspaceRef,
+          tracking:
+            directOutreachTracking,
+        });
+      }
 
       if (
         action ===
@@ -2718,6 +3537,7 @@ const syncRedditChatsFromZernio =
             apiKey,
             conversationId,
             message,
+            directOutreachTracking,
           });
         } catch (error) {
           logger.error(
@@ -2962,6 +3782,7 @@ const syncRedditChatsFromZernio =
                         messageThreadCandidateKeys.has(
                           `${conversation.accountId}:${conversation.id}`
                         ),
+                      directOutreachTracking,
                     }
                   )
               )
@@ -3041,6 +3862,29 @@ const syncRedditChatsFromZernio =
 
             requestedAccountId:
               accountId,
+
+            directOutreachTracking: {
+              enabled:
+                directOutreachTracking
+                  .enabled,
+              brandName:
+                directOutreachTracking
+                  .brandName ||
+                null,
+              websiteDomain:
+                directOutreachTracking
+                  .websiteDomain ||
+                null,
+              brandSource:
+                directOutreachTracking
+                  .brandSource ||
+                null,
+              websiteSource:
+                directOutreachTracking
+                  .websiteSource ||
+                null,
+              version: 1,
+            },
 
             sourceBreakdown:
               statusResults,
@@ -3124,6 +3968,20 @@ const syncRedditChatsFromZernio =
           workspaceId,
 
           accountId,
+
+          directOutreachTracking: {
+            enabled:
+              directOutreachTracking
+                .enabled,
+            brandName:
+              directOutreachTracking
+                .brandName ||
+              null,
+            websiteDomain:
+              directOutreachTracking
+                .websiteDomain ||
+              null,
+          },
 
           sourceBreakdown:
             statusResults,

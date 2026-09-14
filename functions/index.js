@@ -27,12 +27,10 @@ const {
   acceptTeamInvite,
 } = require("./Onboarding/acceptTeamInvite");
 
-
 // Website / Offering AI Agent
 const {
   analyzeOfferingWebsite,
 } = require("./Reddit/Relationship/website_Offering");
-
 
 // Reddit / Zernio OAuth connection
 const {
@@ -41,20 +39,10 @@ const {
   disconnectMyZernioReddit,
 } = require("./Onboarding/zernioRedditConnect");
 
-
-// Reddit / Zernio inbox sync + campaign outreach
-const {
-  syncRedditChatsFromZernio,
-  runRedditCampaignOutreach,
-  runRedditCampaignOutreachNow,
-} = require("./Reddit/redditOutreach/runCampaignOutreach");
-
-
 // Reddit comments
 const {
   syncRedditCommentsFromZernio,
 } = require("./Reddit/inbox/comments");
-
 
 // Reddit notifications
 const {
@@ -64,12 +52,13 @@ const {
   refreshMyZernioRedditNotifications,
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
-
 // Bantico lead discovery
 const {
   findLeadsAutomatically,
+  setLeadDiscoveryEnabled,
+  searchRedditPostsFromZernio,
+  enrichRedditProfiles,
 } = require("./Reddit/search/searchRedditPosts");
-
 
 // Stripe
 const {
@@ -101,7 +90,6 @@ const {
   createStripeSandboxPortalSession,
 } = require("./Billing/createStripeSandboxPortalSession");
 
-
 // Dodo
 const {
   connectDodo,
@@ -111,7 +99,6 @@ const {
   syncDodoHttp,
   syncDodoScheduled,
 } = require("./Integrations/dodo/syncDodo");
-
 
 // Polar
 const {
@@ -123,7 +110,6 @@ const {
   syncPolarScheduled,
 } = require("./Integrations/polar/syncPolar");
 
-
 // Gmail OAuth onboarding
 const {
   startGmailOAuth,
@@ -131,7 +117,6 @@ const {
   getGmailConnection,
   disconnectGmail,
 } = require("./Onboarding/gmailOAuth");
-
 
 // Gmail
 const {
@@ -147,7 +132,6 @@ const {
   sendGmail,
 } = require("./Integrations/gmail/ai/Sendgmail");
 
-
 // Slack
 const {
   connectSlackV2,
@@ -158,7 +142,6 @@ const {
   sendSlackLeadActivityNotification,
   onTargetVisited,
 } = require("./Integrations/slack/sendSlackLeadActivityNotification");
-
 
 // Lifecycle emails
 const {
@@ -184,51 +167,53 @@ const {
   getInactiveMixpanelProfiles,
 } = require("./Emails/inactiveEmail");
 
-
 // Overview
 const {
   generateOverviewVisibility,
 } = require("./Overview/generateOverviewVisibility");
 
-
-// automation
+// Reddit inbox + campaign outreach
 const {
-automationOutreach_runAutomationFlows,
-automationOutreach_runAutomationFlowsNow
+  syncRedditChatsFromZernio,
+  runRedditCampaignOutreach,
+  runRedditCampaignOutreachNow,
+} = require("./Reddit/redditOutreach/runCampaignOutreach");
+
+// Automation
+const {
+  automationOutreach_runAutomationFlows,
+  automationOutreach_runAutomationFlowsNow,
 } = require("./Reddit/automation_outreach/automation");
 
+// Post outreach
+const {
+  findPostOutreachCommunities,
+} = require("./Reddit/post-outreach/communities");
 
-
-
-  // post-outreach
-const { findPostOutreachCommunities } = require("./Reddit/post-outreach/communities");
 const {
   generatePostOutreachDraft,
   savePostOutreachDraft,
 } = require("./Reddit/post-outreach/posts");
+
 const {
   schedulePostOutreachPost,
   publishPostOutreachPostNow,
   refreshPostOutreachStatus,
 } = require("./Reddit/post-outreach/scheduling");
 
-  // Invite customer to their bases
+// Invite customer to their base
 const {
   sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,
 } = require("./Onboarding/customerBaseInvites");
 
-
-
-
 // Exports
 module.exports = {
-
-  // Invite customer to their bases
+  // Invite customer to their base
   sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,
 
-  // post-outreach
+  // Post outreach
   findPostOutreachCommunities,
   generatePostOutreachDraft,
   savePostOutreachDraft,
@@ -236,13 +221,21 @@ module.exports = {
   publishPostOutreachPostNow,
   refreshPostOutreachStatus,
 
+  // Reddit inbox / campaign outreach
+  syncRedditChatsFromZernio,
+  runRedditCampaignOutreach,
+  runRedditCampaignOutreachNow,
 
-// automation
+  // Automation
   automationOutreach_runAutomationFlows,
-automationOutreach_runAutomationFlowsNow,
+  automationOutreach_runAutomationFlowsNow,
+
   // Bantico
   analyzeOfferingWebsite,
   findLeadsAutomatically,
+  setLeadDiscoveryEnabled,
+  searchRedditPostsFromZernio,
+  enrichRedditProfiles,
 
   // Reddit connection
   startZernioRedditConnect,
@@ -250,12 +243,7 @@ automationOutreach_runAutomationFlowsNow,
   disconnectMyZernioReddit,
 
   // Reddit inbox / comments
-  syncRedditChatsFromZernio,
   syncRedditCommentsFromZernio,
-
-  // Reddit campaign outreach
-  runRedditCampaignOutreach,
-  runRedditCampaignOutreachNow,
 
   // Reddit notifications
   refreshMyZernioRedditNotifications,

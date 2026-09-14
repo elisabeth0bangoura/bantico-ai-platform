@@ -12,7 +12,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  arrayUnion,
   collection,
   collectionGroup,
   doc,
@@ -31,11 +30,6 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
-import {
-  identifyMixpanelUser,
-  trackMixpanel,
-} from "@/components/analytics/MixpanelAnalytics";
-import { useWorkspace } from "../WorkspaceContext";
 
 
 const NOTIFICATION_REFRESH_INTERVAL_MS = 60_000; // refresh every 1 minute
@@ -129,109 +123,6 @@ type BanticoWorkspaceContext = {
 const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
 const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
 const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
-const NOTIFICATION_READ_IDS_STORAGE_PREFIX =
-  "bantico.notifications.readIds";
-
-function getNotificationReadIdsStorageKey(
-  userId: string,
-  workspaceContext: BanticoWorkspaceContext | null,
-) {
-  if (
-    !userId ||
-    !workspaceContext
-  ) {
-    return "";
-  }
-
-  return [
-    NOTIFICATION_READ_IDS_STORAGE_PREFIX,
-    workspaceContext.organisationId,
-    workspaceContext.workspaceId,
-    userId,
-  ].join(":");
-}
-
-function readLocalNotificationReadIds(
-  userId: string,
-  workspaceContext: BanticoWorkspaceContext | null,
-) {
-  if (
-    typeof window === "undefined"
-  ) {
-    return new Set<string>();
-  }
-
-  const storageKey =
-    getNotificationReadIdsStorageKey(
-      userId,
-      workspaceContext,
-    );
-
-  if (!storageKey) {
-    return new Set<string>();
-  }
-
-  try {
-    const raw =
-      window.localStorage.getItem(
-        storageKey,
-      );
-
-    if (!raw) {
-      return new Set<string>();
-    }
-
-    const parsed =
-      JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return new Set<string>();
-    }
-
-    return new Set<string>(
-      parsed
-        .map(cleanId)
-        .filter(Boolean),
-    );
-  } catch {
-    return new Set<string>();
-  }
-}
-
-function persistLocalNotificationReadIds(
-  userId: string,
-  workspaceContext: BanticoWorkspaceContext | null,
-  readIds: ReadonlySet<string>,
-) {
-  if (
-    typeof window === "undefined"
-  ) {
-    return;
-  }
-
-  const storageKey =
-    getNotificationReadIdsStorageKey(
-      userId,
-      workspaceContext,
-    );
-
-  if (!storageKey) {
-    return;
-  }
-
-  try {
-    window.localStorage.setItem(
-      storageKey,
-      JSON.stringify(
-        Array.from(readIds).slice(
-          -500,
-        ),
-      ),
-    );
-  } catch {
-    // Local persistence must never block notification navigation.
-  }
-}
 
 function cleanStoredId(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -845,26 +736,7 @@ function getTimestampMilliseconds(value: unknown) {
 function isNotificationUnread(
   notification: NotificationDoc,
   notificationsReadThroughAtMs = 0,
-  notificationReadIds:
-    ReadonlySet<string> = new Set(),
 ) {
-  if (
-    notificationReadIds.has(
-      notification.id,
-    )
-  ) {
-    return false;
-  }
-
-  const notificationReadAtMs =
-    getTimestampMilliseconds(
-      notification.readAt,
-    );
-
-  if (notificationReadAtMs > 0) {
-    return false;
-  }
-
   const notificationCreatedAtMs =
     getTimestampMilliseconds(notification.createdAt) ||
     getTimestampMilliseconds(notification.updatedAt);
@@ -895,90 +767,6 @@ function getNotificationKind(notification: NotificationDoc) {
       notification.category ||
       notification.event,
   );
-}
-
-function getMixpanelNotificationCategory(
-  notification: NotificationDoc,
-) {
-  const kind =
-    getNotificationKind(
-      notification,
-    );
-
-  if (
-    kind ===
-      "reddit_dm_reply" ||
-    kind ===
-      "message_received" ||
-    kind.includes(
-      "dm",
-    )
-  ) {
-    return "dm_reply";
-  }
-
-  if (
-    kind ===
-      "reddit_comment_reply" ||
-    kind.includes(
-      "comment_reply",
-    ) ||
-    kind.includes(
-      "reply",
-    )
-  ) {
-    return "comment_reply";
-  }
-
-  if (
-    kind ===
-      "reddit_new_comment" ||
-    kind ===
-      "comment_received" ||
-    kind.includes(
-      "comment",
-    )
-  ) {
-    return "new_comment";
-  }
-
-  if (
-    kind.includes(
-      "upvote",
-    ) ||
-    kind.includes(
-      "reaction",
-    ) ||
-    kind.includes(
-      "like",
-    )
-  ) {
-    return "upvote";
-  }
-
-  if (
-    kind.includes(
-      "opportunity",
-    ) ||
-    kind.includes(
-      "lead",
-    )
-  ) {
-    return "opportunity";
-  }
-
-  if (
-    kind.includes(
-      "follow",
-    ) ||
-    kind.includes(
-      "task",
-    )
-  ) {
-    return "task";
-  }
-
-  return "other";
 }
 
 function getNotificationActor(notification: NotificationDoc) {
@@ -1049,59 +837,17 @@ function getNotificationPreview(notification: NotificationDoc) {
 function getNotificationDetailHref(
   notification: NotificationDoc,
   avatarUrl = "",
-  workspaceContext:
-    BanticoWorkspaceContext | null = null,
-  userId = "",
 ) {
-  const pathname =
-    `/SidebarNotifications/${encodeURIComponent(
-      notification.id,
-    )}`;
-  const searchParams =
-    new URLSearchParams();
-  const cleanAvatarUrl =
-    avatarUrl.trim();
-  const cleanUserId =
-    userId.trim();
+  const pathname = `/SidebarNotifications/${encodeURIComponent(notification.id)}`;
+  const cleanAvatarUrl = avatarUrl.trim();
 
-  if (
-    workspaceContext?.organisationId
-  ) {
-    searchParams.set(
-      "organisationId",
-      workspaceContext.organisationId,
-    );
-  }
+  if (!cleanAvatarUrl) return pathname;
 
-  if (
-    workspaceContext?.workspaceId
-  ) {
-    searchParams.set(
-      "workspaceId",
-      workspaceContext.workspaceId,
-    );
-  }
+  const searchParams = new URLSearchParams({
+    avatar: cleanAvatarUrl,
+  });
 
-  if (cleanUserId) {
-    searchParams.set(
-      "userId",
-      cleanUserId,
-    );
-  }
-
-  if (cleanAvatarUrl) {
-    searchParams.set(
-      "avatar",
-      cleanAvatarUrl,
-    );
-  }
-
-  const queryString =
-    searchParams.toString();
-
-  return queryString
-    ? `${pathname}?${queryString}`
-    : pathname;
+  return `${pathname}?${searchParams.toString()}`;
 }
 
 function formatNotificationTime(notification: NotificationDoc) {
@@ -1157,23 +903,22 @@ function NotificationsPopover({
   open,
   onClose,
   top,
+  left,
   notifications,
   avatarLookup,
   loading,
   notificationsReadThroughAtMs,
-  notificationReadIds,
   onOpenNotification,
   onMarkAllAsRead,
 }: {
   open: boolean;
   onClose: () => void;
   top: number;
+  left: number;
   notifications: NotificationDoc[];
   avatarLookup: RedditAvatarLookup;
   loading: boolean;
   notificationsReadThroughAtMs: number;
-  notificationReadIds:
-    ReadonlySet<string>;
   onOpenNotification: (
     notification: NotificationDoc,
     avatarUrl: string,
@@ -1186,7 +931,6 @@ function NotificationsPopover({
     isNotificationUnread(
       notification,
       notificationsReadThroughAtMs,
-      notificationReadIds,
     ),
   ).length;
 
@@ -1197,7 +941,7 @@ function NotificationsPopover({
       aria-label="Notifications"
       className="fixed z-[2147483646] w-[400px] overflow-hidden rounded-[8px] bg-white text-[#262626] shadow-[0_0_0_0.5px_rgba(0,0,0,0.12),0_6px_18px_rgba(0,0,0,0.06)]"
       style={{
-        left: "252px",
+        left,
         top,
         transformOrigin: "0px 0%",
         animation: "bantico-notifications-in 150ms ease both",
@@ -1255,7 +999,6 @@ function NotificationsPopover({
               const unread = isNotificationUnread(
                 notification,
                 notificationsReadThroughAtMs,
-                notificationReadIds,
               );
               const title = getNotificationTitle(notification);
               const preview = getNotificationPreview(notification);
@@ -1385,38 +1128,24 @@ export default function SidebarNotifications({
 
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationsTop, setNotificationsTop] = useState(76);
+  const [notificationsLeft, setNotificationsLeft] = useState(56);
   const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [
     notificationsReadThroughAtMs,
     setNotificationsReadThroughAtMs,
   ] = useState(0);
-  const [
-    notificationReadIds,
-    setNotificationReadIds,
-  ] = useState<Set<string>>(
-    new Set(),
-  );
   const [redditAvatarLookup, setRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
     useState<RedditAvatarLookup>({});
   const [redditAvatarsLoading, setRedditAvatarsLoading] = useState(true);
-  const {
-    user: workspaceUser,
-    loading: workspaceProviderLoading,
-    organisationId: activeOrganisationId,
-    workspaceId: activeWorkspaceId,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
   const [authUserId, setAuthUserId] = useState<string | null>(
     () => auth.currentUser?.uid ?? null,
   );
-  const [notificationTargetUserId, setNotificationTargetUserId] =
-    useState("");
-  const [notificationTargetLoading, setNotificationTargetLoading] =
-    useState(true);
+  const [workspaceContext, setWorkspaceContext] =
+    useState<BanticoWorkspaceContext | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
 
   const combinedRedditAvatarLookup = useMemo(
     () => ({ ...redditAvatarLookup, ...remoteRedditAvatarLookup }),
@@ -1424,26 +1153,7 @@ export default function SidebarNotifications({
   );
 
   const cleanUserId = cleanId(userId);
-  const authenticatedUserId =
-    cleanId(workspaceUser?.uid) || cleanId(authUserId) || cleanUserId;
-
-  /*
-   * IMPORTANT:
-   * WorkspaceContext is the single source of truth for the active Bantico
-   * workspace. In admin customer mode this is Kevin/Omar/etc. — not the
-   * internal Bantico workspace belonging to the signed-in admin.
-   */
-  const workspaceContext = useMemo<BanticoWorkspaceContext | null>(() => {
-    const organisationId = cleanId(activeOrganisationId);
-    const workspaceId = cleanId(activeWorkspaceId);
-
-    if (!organisationId || !workspaceId) return null;
-
-    return {
-      organisationId,
-      workspaceId,
-    };
-  }, [activeOrganisationId, activeWorkspaceId]);
+  const activeUserId = cleanId(authUserId) || cleanUserId;
 
   const workspaceRef = useMemo(() => {
     if (!workspaceContext) return null;
@@ -1453,88 +1163,6 @@ export default function SidebarNotifications({
       workspaceContext.workspaceId,
     );
   }, [workspaceContext]);
-
-  /*
-   * Normal users read their own People/{uid}/notifications.
-   * When the internal admin enters a customer base, notifications belong to
-   * the customer who connected that workspace's Reddit integration, not to the
-   * admin's Firebase uid. Resolve that customer uid from THIS workspace only.
-   */
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!workspaceRef || !workspaceContext) {
-      setNotificationTargetUserId("");
-      setNotificationTargetLoading(false);
-      return;
-    }
-
-    if (!isAdminCustomerMode) {
-      setNotificationTargetUserId(authenticatedUserId);
-      setNotificationTargetLoading(false);
-      return;
-    }
-
-    setNotificationTargetLoading(true);
-
-    void Promise.all([
-      getDoc(doc(workspaceRef, "Integrations", "reddit")),
-      getDoc(workspaceRef),
-      getDoc(doc(db, "Organisation", workspaceContext.organisationId)),
-    ])
-      .then(([integrationSnapshot, workspaceSnapshot, organisationSnapshot]) => {
-        if (cancelled) return;
-
-        const integrationData = integrationSnapshot.exists()
-          ? (integrationSnapshot.data() as DocumentData)
-          : {};
-        const workspaceData = workspaceSnapshot.exists()
-          ? (workspaceSnapshot.data() as DocumentData)
-          : {};
-        const organisationData = organisationSnapshot.exists()
-          ? (organisationSnapshot.data() as DocumentData)
-          : {};
-
-        const targetUserId =
-          cleanId(integrationData.connectedByUid) ||
-          cleanId(integrationData.oauthStartedByUid) ||
-          cleanId(workspaceData.ownerUid) ||
-          cleanId(organisationData.ownerUid);
-
-        setNotificationTargetUserId(targetUserId);
-      })
-      .catch((error) => {
-        console.error(
-          "Failed to resolve the customer notification owner for the active workspace:",
-          error,
-        );
-
-        if (!cancelled) {
-          setNotificationTargetUserId("");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setNotificationTargetLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    workspaceRef,
-    workspaceContext,
-    isAdminCustomerMode,
-    authenticatedUserId,
-  ]);
-
-  const activeUserId = isAdminCustomerMode
-    ? cleanId(notificationTargetUserId)
-    : authenticatedUserId;
-
-  const workspaceLoading =
-    workspaceProviderLoading || notificationTargetLoading;
 
   const personRef = useMemo(() => {
     if (!workspaceRef || !activeUserId) return null;
@@ -1546,6 +1174,44 @@ export default function SidebarNotifications({
       setAuthUserId(user?.uid ?? null);
     });
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const currentUser = auth.currentUser;
+
+    if (!activeUserId || !currentUser || currentUser.uid !== activeUserId) {
+      setWorkspaceContext(null);
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setWorkspaceLoading(true);
+
+    void resolveBanticoWorkspaceContext(currentUser)
+      .then((context) => {
+        if (cancelled) return;
+        setWorkspaceContext(context);
+      })
+      .catch((error) => {
+        console.error(
+          "Failed to resolve Organisation WorkSpace for notifications:",
+          error,
+        );
+
+        if (!cancelled) {
+          setWorkspaceContext(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorkspaceLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUserId]);
 
   const refreshRedditNotifications = useCallback(async (force = false) => {
     const user = auth.currentUser;
@@ -1588,10 +1254,7 @@ export default function SidebarNotifications({
       lastNotificationRefreshAtRef.current = Date.now();
 
       console.log("[SidebarNotifications] Reddit notification refresh:", {
-        authenticatedUid: user.uid,
-        notificationTargetUid: activeUserId || null,
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
+        uid: user.uid,
         success: result.data?.success,
         accountsProcessed: result.data?.accountsProcessed,
         notificationsCreated: result.data?.notificationsCreated,
@@ -1602,7 +1265,7 @@ export default function SidebarNotifications({
     } finally {
       notificationRefreshInFlightRef.current = false;
     }
-  }, [workspaceContext, activeUserId]);
+  }, [workspaceContext]);
 
   useEffect(() => {
     if (!activeUserId || !workspaceContext) return;
@@ -1636,16 +1299,6 @@ export default function SidebarNotifications({
   useEffect(() => {
     setNotificationsReadThroughAtMs(0);
 
-    const localReadIds =
-      readLocalNotificationReadIds(
-        activeUserId,
-        workspaceContext,
-      );
-
-    setNotificationReadIds(
-      localReadIds,
-    );
-
     if (!personRef) return;
 
     const unsubscribe = onSnapshot(
@@ -1659,41 +1312,9 @@ export default function SidebarNotifications({
           getTimestampMilliseconds(data.notificationsReadAt) ||
           getTimestampMilliseconds(data.notificationsReadThroughAt) ||
           0;
-        const firestoreReadIds =
-          Array.isArray(
-            data.notificationReadIds,
-          )
-            ? data.notificationReadIds
-                .map(cleanId)
-                .filter(Boolean)
-            : [];
 
         setNotificationsReadThroughAtMs((current) =>
           Math.max(current, readThroughAtMs),
-        );
-
-        setNotificationReadIds(
-          (current: Set<string>) => {
-            const next =
-              new Set<string>(
-                current,
-              );
-
-            firestoreReadIds.forEach(
-              (notificationId) =>
-                next.add(
-                  notificationId,
-                ),
-            );
-
-            persistLocalNotificationReadIds(
-              activeUserId,
-              workspaceContext,
-              next,
-            );
-
-            return next;
-          },
         );
       },
       (error) => {
@@ -1705,11 +1326,7 @@ export default function SidebarNotifications({
     );
 
     return () => unsubscribe();
-  }, [
-    personRef,
-    activeUserId,
-    workspaceContext,
-  ]);
+  }, [personRef]);
 
   useEffect(() => {
     if (!personRef) {
@@ -1977,12 +1594,24 @@ export default function SidebarNotifications({
       isNotificationUnread(
         notification,
         notificationsReadThroughAtMs,
-        notificationReadIds,
       ),
   ).length;
 
   function toggleNotifications() {
     const rect = notificationsTriggerRef.current?.getBoundingClientRect();
+    const panelWidth = 400;
+    const viewportGap = 8;
+    const desiredLeft = (rect?.right ?? 48) + viewportGap;
+
+    setNotificationsLeft(
+      Math.max(
+        viewportGap,
+        Math.min(
+          window.innerWidth - panelWidth - viewportGap,
+          desiredLeft,
+        ),
+      ),
+    );
 
     setNotificationsTop(
       Math.max(
@@ -2000,27 +1629,6 @@ export default function SidebarNotifications({
     onTriggerClick?.();
 
     if (nextOpen) {
-      const currentUser =
-        auth.currentUser;
-
-      if (currentUser) {
-        identifyMixpanelUser(
-          currentUser.uid,
-        );
-
-        trackMixpanel(
-          "Notifications Viewed",
-          {
-            source:
-              "sidebar_notifications",
-            notificationCount:
-              notifications.length,
-            unreadCount:
-              unreadNotificationCount,
-          },
-        );
-      }
-
       void refreshRedditNotifications(true);
     }
   }
@@ -2032,134 +1640,36 @@ export default function SidebarNotifications({
     const wasUnread = isNotificationUnread(
       notification,
       notificationsReadThroughAtMs,
-      notificationReadIds,
     );
 
-    setNotificationReadIds(
-      (current: Set<string>) => {
-        const next =
-          new Set<string>(
-            current,
+    if (wasUnread) {
+      setNotifications((current) =>
+        current.map((item) =>
+          item.id === notification.id
+            ? { ...item, unread: false, read: true }
+            : item,
+        ),
+      );
+
+      if (personRef) {
+        try {
+          await updateDoc(
+            doc(personRef, "notifications", notification.id),
+            {
+              unread: false,
+              read: true,
+              readAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
           );
-
-        next.add(
-          notification.id,
-        );
-
-        persistLocalNotificationReadIds(
-          activeUserId,
-          workspaceContext,
-          next,
-        );
-
-        return next;
-      },
-    );
-
-    setNotifications((current) =>
-      current.map((item) =>
-        item.id === notification.id
-          ? {
-              ...item,
-              unread: false,
-              read: true,
-              readAt:
-                new Date(),
-            }
-          : item,
-      ),
-    );
-
-    if (personRef) {
-      const results =
-        await Promise.allSettled([
-          updateDoc(
-            personRef,
-            {
-              notificationReadIds:
-                arrayUnion(
-                  notification.id,
-                ),
-              updatedAt:
-                serverTimestamp(),
-            },
-          ),
-          updateDoc(
-            doc(
-              personRef,
-              "notifications",
-              notification.id,
-            ),
-            {
-              unread: false,
-              read: true,
-              readAt:
-                serverTimestamp(),
-              updatedAt:
-                serverTimestamp(),
-            },
-          ),
-        ]);
-
-      const failedWrites =
-        results.filter(
-          (result) =>
-            result.status ===
-            "rejected",
-        );
-
-      if (
-        failedWrites.length > 0
-      ) {
-        console.warn(
-          "Notification read state completed with failed Firestore write(s):",
-          failedWrites,
-        );
+        } catch (error) {
+          console.error("Failed to mark notification as read:", error);
+        }
       }
     }
 
-    const currentUser =
-      auth.currentUser;
-
-    if (currentUser) {
-      identifyMixpanelUser(
-        currentUser.uid,
-      );
-
-      trackMixpanel(
-        "Notification Opened",
-        {
-          source:
-            "sidebar_notifications",
-          category:
-            getMixpanelNotificationCategory(
-              notification,
-            ),
-          platform:
-            safeString(
-              notification.platform,
-            ).toLowerCase() ===
-            "reddit"
-              ? "reddit"
-              : "unknown",
-          wasUnread,
-          hasAvatar:
-            Boolean(
-              avatarUrl,
-            ),
-        },
-      );
-    }
-
     setNotificationsOpen(false);
-    router.push(
-      getNotificationDetailHref(
-        notification,
-        avatarUrl,
-        workspaceContext,
-        activeUserId,
-      ),
-    );
+    router.push(getNotificationDetailHref(notification, avatarUrl));
   }
 
   async function markAllNotificationsAsRead() {
@@ -2171,7 +1681,6 @@ export default function SidebarNotifications({
         isNotificationUnread(
           notification,
           notificationsReadThroughAtMs,
-          notificationReadIds,
         ),
     );
 
@@ -2233,32 +1742,6 @@ export default function SidebarNotifications({
       console.error(
         "Failed to persist Mark all as read. Check Firestore rules for the People document and notification documents.",
       );
-
-      return;
-    }
-
-    const currentUser =
-      auth.currentUser;
-
-    if (currentUser) {
-      identifyMixpanelUser(
-        currentUser.uid,
-      );
-
-      trackMixpanel(
-        "Notifications Marked All Read",
-        {
-          source:
-            "sidebar_notifications",
-          notificationCount:
-            unreadNotifications.length,
-          failedWriteCount:
-            failedWrites.length,
-          fullyPersisted:
-            failedWrites.length ===
-            0,
-        },
-      );
     }
   }
 
@@ -2309,13 +1792,13 @@ export default function SidebarNotifications({
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
         top={notificationsTop}
+        left={notificationsLeft}
         notifications={notifications}
         avatarLookup={combinedRedditAvatarLookup}
         loading={
           workspaceLoading || notificationsLoading || redditAvatarsLoading
         }
         notificationsReadThroughAtMs={notificationsReadThroughAtMs}
-        notificationReadIds={notificationReadIds}
         onOpenNotification={(notification, avatarUrl) =>
           void openNotification(notification, avatarUrl)
         }

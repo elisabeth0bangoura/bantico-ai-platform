@@ -11,10 +11,7 @@ import {
   collection,
   doc,
   getDoc,
-  limit,
   onSnapshot,
-  orderBy,
-  query,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -222,6 +219,9 @@ type DashboardChatMessage = {
   source: string;
   campaignId: string;
   leadId: string;
+  directOutreachMention: boolean;
+  directOutreachMentionTypes: string[];
+  directOutreachTrackingFingerprint: string;
 };
 
 type DashboardChatActivity = {
@@ -231,6 +231,7 @@ type DashboardChatActivity = {
   campaignId: string;
   leadId: string;
   intent: string;
+  status: string;
   messages: DashboardChatMessage[];
 };
 
@@ -835,19 +836,38 @@ function toDashboardChatMessage(
       ),
     leadId:
       cleanDashboardString(raw.leadId),
+    directOutreachMention:
+      raw.directOutreachMention ===
+        true,
+    directOutreachMentionTypes:
+      Array.isArray(
+        raw.directOutreachMentionTypes,
+      )
+        ? raw.directOutreachMentionTypes
+            .map((value) =>
+              cleanDashboardString(
+                value,
+              ),
+            )
+            .filter(Boolean)
+        : [],
+    directOutreachTrackingFingerprint:
+      cleanDashboardString(
+        raw.directOutreachTrackingFingerprint,
+      ),
   };
 }
 
 function dashboardReplyStatus(
-  lead: DashboardLead,
+  lead: DashboardLead | null,
   chat: DashboardChatActivity,
   replyText = "",
 ) {
   const combined =
     [
-      lead.outreachStatus,
-      lead.status,
-      lead.lastReplyStatus,
+      lead?.outreachStatus,
+      lead?.status,
+      lead?.lastReplyStatus,
       chat.intent,
     ]
       .filter(Boolean)
@@ -3262,18 +3282,99 @@ svg {
 }
 
 .sb-metric-bar-slot {
+  position: relative;
   height: 100%;
   flex: 1;
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  border-radius: 3px;
+  outline: none;
+  cursor: crosshair;
+}
+
+.sb-metric-bar-slot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  background: transparent;
+  pointer-events: none;
+}
+
+.sb-metric-bar-slot:hover::before,
+.sb-metric-bar-slot.hovered::before,
+.sb-metric-bar-slot:focus-visible::before {
+  background: rgba(24,25,37,.035);
 }
 
 .sb-metric-bar {
+  position: relative;
+  z-index: 1;
   width: min(20px, 72%);
   min-width: 6px;
   border-radius: 1px 1px 0 0;
   background: #45ca92;
+  transition: filter .12s ease, opacity .12s ease;
+  pointer-events: none;
+}
+
+.sb-metric-bar-slot:hover .sb-metric-bar,
+.sb-metric-bar-slot.hovered .sb-metric-bar,
+.sb-metric-bar-slot:focus-visible .sb-metric-bar {
+  filter: brightness(.94);
+}
+
+.sb-metric-tooltip {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  width: 148px;
+  padding: 9px 10px;
+  border: 1px solid rgba(24,25,37,.08);
+  border-radius: 7px;
+  background: rgba(255,255,255,.98);
+  box-shadow: 0 8px 24px rgba(24,25,37,.12), 0 1px 3px rgba(24,25,37,.08);
+  transform: translate(-50%, -8px);
+  color: var(--fg-3);
+  pointer-events: none;
+}
+
+.sb-metric-tooltip-date {
+  margin-bottom: 7px;
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+}
+
+.sb-metric-tooltip-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.sb-metric-tooltip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 1px;
+  background: #45ca92;
+}
+
+.sb-metric-tooltip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+
+.sb-metric-tooltip-row strong {
+  color: var(--fg-4);
+  font-weight: 600;
 }
 
 .sb-metric-empty {
@@ -3456,7 +3557,7 @@ svg {
 .sb-reports .card {
   width: 100%;
   min-width: 0;
-  height: 100%;
+  height: 128px;
   scroll-snap-align: start;
   border: 1px solid rgba(24,25,37,.12);
   border-radius: 8px;
@@ -3472,6 +3573,13 @@ svg {
 .sb-reports .card-title {
   font-size: 14px;
   line-height: 20px;
+}
+
+.sb-reports-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .sb-reports .section-summary,
@@ -3688,13 +3796,30 @@ type SupabaseMetricEvent = {
   value?: number;
 };
 
+type SupabaseMetricBucket = {
+  value: number;
+  startMs: number;
+  endMs: number;
+};
+
 function buildSupabaseMetricBuckets(
   events: SupabaseMetricEvent[],
   range: { start: number; end: number },
   bucketCount = 9,
-) {
-  const buckets = Array.from({ length: bucketCount }, () => 0);
+): SupabaseMetricBucket[] {
   const span = Math.max(1, range.end - range.start);
+  const bucketSpan = span / bucketCount;
+  const buckets = Array.from(
+    { length: bucketCount },
+    (_, index): SupabaseMetricBucket => ({
+      value: 0,
+      startMs: range.start + bucketSpan * index,
+      endMs:
+        index === bucketCount - 1
+          ? range.end
+          : range.start + bucketSpan * (index + 1),
+    }),
+  );
 
   events.forEach((event) => {
     if (!event.atMs || event.atMs < range.start || event.atMs >= range.end) {
@@ -3706,7 +3831,7 @@ function buildSupabaseMetricBuckets(
       Math.max(0, (event.atMs - range.start) / span),
     );
     const index = Math.floor(ratio * bucketCount);
-    buckets[index] += Number.isFinite(event.value) ? Number(event.value) : 1;
+    buckets[index].value += Number.isFinite(event.value) ? Number(event.value) : 1;
   });
 
   return buckets;
@@ -3727,22 +3852,45 @@ function formatSupabaseMetricDate(value: number) {
   }
 }
 
+function formatSupabaseMetricBucketDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    return new Intl.DateTimeFormat("en", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(value));
+  } catch {
+    return "—";
+  }
+}
+
 function SupabaseMetricCard({
   label,
   value,
   events,
   range,
   meta,
+  tooltipLabel,
 }: {
   label: string;
   value: string;
   events: SupabaseMetricEvent[];
   range: { start: number; end: number };
   meta?: string;
+  tooltipLabel?: string;
 }) {
+  const [hoveredBucketIndex, setHoveredBucketIndex] = useState<number | null>(null);
   const buckets = buildSupabaseMetricBuckets(events, range);
-  const max = Math.max(...buckets, 1);
-  const hasActivity = buckets.some((bucket) => bucket > 0);
+  const max = Math.max(...buckets.map((bucket) => bucket.value), 1);
+  const hasActivity = buckets.some((bucket) => bucket.value > 0);
+  const hoveredBucket =
+    hoveredBucketIndex === null
+      ? null
+      : buckets[hoveredBucketIndex] || null;
+  const resolvedTooltipLabel = tooltipLabel || label;
 
   return (
     <div className="sb-metric-card">
@@ -3755,25 +3903,56 @@ function SupabaseMetricCard({
         {meta ? <span className="sb-metric-meta">{meta}</span> : null}
       </div>
 
-      <div className="sb-metric-chart" aria-hidden="true">
+      <div className="sb-metric-chart">
         <div className="sb-metric-bars">
           {buckets.map((bucket, index) => (
             <span
               key={`${label}-${index}`}
-              className="sb-metric-bar-slot"
+              className={`sb-metric-bar-slot ${
+                hoveredBucketIndex === index ? "hovered" : ""
+              }`}
+              onMouseEnter={() => setHoveredBucketIndex(index)}
+              onMouseLeave={() => setHoveredBucketIndex(null)}
+              onFocus={() => setHoveredBucketIndex(index)}
+              onBlur={() => setHoveredBucketIndex(null)}
+              tabIndex={0}
+              aria-label={`${formatSupabaseMetricBucketDate(bucket.startMs)}: ${
+                bucket.value
+              } ${resolvedTooltipLabel}`}
             >
               <span
                 className="sb-metric-bar"
                 style={{
                   height:
-                    bucket > 0
-                      ? `${Math.max(12, (bucket / max) * 100)}%`
+                    bucket.value > 0
+                      ? `${Math.max(12, (bucket.value / max) * 100)}%`
                       : "0%",
                 }}
               />
             </span>
           ))}
         </div>
+
+        {hoveredBucket && hoveredBucketIndex !== null ? (
+          <div
+            className="sb-metric-tooltip"
+            style={{
+              left: `${((hoveredBucketIndex + 0.5) / buckets.length) * 100}%`,
+            }}
+            role="tooltip"
+          >
+            <div className="sb-metric-tooltip-date">
+              {formatSupabaseMetricBucketDate(hoveredBucket.startMs)}
+            </div>
+            <div className="sb-metric-tooltip-row">
+              <span className="sb-metric-tooltip-dot" aria-hidden="true" />
+              <span className="sb-metric-tooltip-label">
+                {resolvedTooltipLabel}
+              </span>
+              <strong>{hoveredBucket.value}</strong>
+            </div>
+          </div>
+        ) : null}
 
         {!hasActivity ? (
           <div className="sb-metric-empty">No activity</div>
@@ -4152,31 +4331,28 @@ function AcquisitionStatusCard({
 }
 
 function ActiveConversationsCard({
-  replies,
-  outreachSent,
+  activeConversations,
+  repliedToday,
 }: {
-  replies: number;
-  outreachSent: number;
+  activeConversations: number;
+  repliedToday: number;
 }) {
-  const replyRate =
-    outreachSent > 0
-      ? (replies / outreachSent) * 100
-      : 0;
-
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">Active conversations</div>
         <span className="visitors-stat-header-badge">
-          {replyRate.toFixed(replyRate % 1 === 0 ? 0 : 1)}% RR
+          Current
         </span>
       </div>
 
       <div className="visitors-sales-content">
         <div className="visitors-sales-row">
-          <span className="visitors-sales-value">{replies}</span>
+          <span className="visitors-sales-value">
+            {activeConversations}
+          </span>
           <span className="visitors-sales-copy">
-            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} outreach {outreachSent === 1 ? "message" : "messages"} sent
+            {repliedToday} {repliedToday === 1 ? "person replied" : "people replied"} today
           </span>
         </div>
       </div>
@@ -4984,16 +5160,40 @@ function InterestedLeadsCard({
   canRun: boolean;
   onRun: () => void;
 }) {
-  const priorityLeads = leads.slice(0, 3);
+  const rankedLeads =
+    [...leads]
+      .sort(
+        (first, second) =>
+          second.matchScore - first.matchScore ||
+          second.foundAtMs - first.foundAtMs,
+      );
+
+  const priorityLeads =
+    rankedLeads.slice(0, 1);
+
+  const hiddenPriorityCount =
+    Math.max(
+      0,
+      rankedLeads.length -
+        priorityLeads.length,
+    );
 
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">Priority prospects</div>
 
-        <Link href="/view-leads" className="mini-action">
-          View leads <ArrowRight/>
-        </Link>
+        <div className="sb-reports-card-actions">
+          {hiddenPriorityCount > 0 ? (
+            <span className="badge">
+              +{hiddenPriorityCount}
+            </span>
+          ) : null}
+
+          <Link href="/view-leads" className="mini-action">
+            View leads <ArrowRight/>
+          </Link>
+        </div>
       </div>
 
       <div className="section-summary">
@@ -5059,13 +5259,32 @@ function LatestRepliesCard({
 }: {
   replies: DashboardReply[];
 }) {
+  const visibleReplies =
+    replies.slice(0, 1);
+
+  const hiddenReplyCount =
+    Math.max(
+      0,
+      replies.length -
+        visibleReplies.length,
+    );
+
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">Recent responses</div>
-        <Link href="/inbox/chats" className="mini-action">
-          Open inbox <ArrowRight/>
-        </Link>
+
+        <div className="sb-reports-card-actions">
+          {hiddenReplyCount > 0 ? (
+            <span className="badge">
+              +{hiddenReplyCount}
+            </span>
+          ) : null}
+
+          <Link href="/inbox/chats" className="mini-action">
+            Open inbox <ArrowRight/>
+          </Link>
+        </div>
       </div>
 
       <div className="section-summary">
@@ -5078,7 +5297,7 @@ function LatestRepliesCard({
             No prospect replies yet.
           </div>
         ) : (
-          replies.slice(0, 3).map((reply, index) => (
+          visibleReplies.map((reply, index) => (
             <Link
               href="/inbox/chats"
               className="reddit-profile-row"
@@ -6091,25 +6310,18 @@ export default function BanticoVisitorsFull() {
     setDashboardLeadsLoading(true);
     setDashboardLeadsError("");
 
-    const leadsQuery =
-      query(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-          "Leads",
-        ),
-        orderBy(
-          "lastFoundAt",
-          "desc",
-        ),
-        limit(50),
+    const leadsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Leads",
       );
 
     return onSnapshot(
-      leadsQuery,
+      leadsRef,
       (snapshot) => {
         const leads =
           snapshot.docs
@@ -6128,6 +6340,11 @@ export default function BanticoVisitorsFull() {
                   lead.redditUsername,
                 ) &&
                 lead.matchScore >= 80,
+            )
+            .sort(
+              (first, second) =>
+                second.matchScore - first.matchScore ||
+                second.foundAtMs - first.foundAtMs,
             );
 
         setDashboardLeads(
@@ -6765,6 +6982,13 @@ export default function BanticoVisitorsFull() {
                       data.classification ||
                       data.status,
                   ),
+                status:
+                  cleanDashboardString(
+                    data.status ||
+                      data.state ||
+                      data.conversationStatus ||
+                      data.chatStatus,
+                  ),
               };
 
               chatMeta.set(
@@ -6984,11 +7208,47 @@ export default function BanticoVisitorsFull() {
         : [];
 
       if (returnedLeads.length > 0) {
-        // Replace the visible list immediately with the leads returned by this run.
-        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
-        // so the newest qualified leads remain at the top instead of old high scores.
         setDashboardLeads(
-          returnedLeads.slice(0, 50),
+          (current) => {
+            const byUsername =
+              new Map<string, DashboardLead>();
+
+            [...current, ...returnedLeads].forEach(
+              (lead) => {
+                const key =
+                  normalizeDashboardRedditUsername(
+                    lead.redditUsername,
+                  ).toLowerCase();
+
+                if (!key) return;
+
+                const existing =
+                  byUsername.get(key);
+
+                if (
+                  !existing ||
+                  lead.matchScore > existing.matchScore ||
+                  (
+                    lead.matchScore === existing.matchScore &&
+                    lead.foundAtMs > existing.foundAtMs
+                  )
+                ) {
+                  byUsername.set(
+                    key,
+                    lead,
+                  );
+                }
+              },
+            );
+
+            return Array.from(
+              byUsername.values(),
+            ).sort(
+              (first, second) =>
+                second.matchScore - first.matchScore ||
+                second.foundAtMs - first.foundAtMs,
+            );
+          },
         );
       }
 
@@ -7246,6 +7506,201 @@ export default function BanticoVisitorsFull() {
         first.atMs,
     );
 
+  /*
+   * Pipeline & conversations uses the real Reddit inbox, not campaign-only
+   * outreach records. A conversation is active when the thread has received
+   * at least one inbound message and is not explicitly closed/archived/resolved.
+   */
+  const todayRange =
+    getDashboardPeriodRange(
+      "Today",
+    );
+
+  const activeConversationUsers =
+    new Set<string>();
+
+  const repliedTodayUsers =
+    new Set<string>();
+
+  const latestInboxReplyByUser =
+    new Map<
+      string,
+      DashboardReply
+    >();
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      );
+
+    const usernameKey =
+      username.toLowerCase();
+
+    if (!usernameKey) return;
+
+    const incomingMessages =
+      chat.messages
+        .filter(
+          (message) =>
+            message.direction ===
+            "incoming",
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        );
+
+    if (
+      incomingMessages.length === 0
+    ) {
+      return;
+    }
+
+    const normalizedStatus =
+      chat.status
+        .trim()
+        .toLowerCase();
+
+    const isClosed =
+      normalizedStatus === "closed" ||
+      normalizedStatus === "archived" ||
+      normalizedStatus === "resolved" ||
+      normalizedStatus === "done";
+
+    if (!isClosed) {
+      activeConversationUsers.add(
+        usernameKey,
+      );
+    }
+
+    if (
+      incomingMessages.some(
+        (message) =>
+          inDashboardPeriod(
+            message.atMs,
+            todayRange,
+          ),
+      )
+    ) {
+      repliedTodayUsers.add(
+        usernameKey,
+      );
+    }
+
+    const latestIncoming =
+      incomingMessages[
+        incomingMessages.length - 1
+      ];
+
+    const lead =
+      leadByUsername.get(
+        usernameKey,
+      ) || null;
+
+    const status =
+      dashboardReplyStatus(
+        lead,
+        chat,
+        latestIncoming.text,
+      );
+
+    const reply: DashboardReply = {
+      id:
+        `${chat.chatId}:${latestIncoming.id}`,
+      username,
+      copy:
+        latestIncoming.text,
+      status,
+      tone:
+        replyTone(status),
+      avatarUrl:
+        chat.avatarUrl ||
+        lead?.avatarUrl ||
+        null,
+      atMs:
+        latestIncoming.atMs,
+    };
+
+    const current =
+      latestInboxReplyByUser.get(
+        usernameKey,
+      );
+
+    if (
+      !current ||
+      reply.atMs >
+        current.atMs
+    ) {
+      latestInboxReplyByUser.set(
+        usernameKey,
+        reply,
+      );
+    }
+  });
+
+  const dashboardInboxReplies =
+    Array.from(
+      latestInboxReplyByUser.values(),
+    ).sort(
+      (first, second) =>
+        second.atMs -
+        first.atMs,
+    );
+
+  const currentHighIntentLeadByUser =
+    new Map<
+      string,
+      DashboardLead
+    >();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.redditUsername,
+        ).toLowerCase();
+
+      if (!username) return;
+
+      const current =
+        currentHighIntentLeadByUser.get(
+          username,
+        );
+
+      if (
+        !current ||
+        lead.matchScore >
+          current.matchScore ||
+        (
+          lead.matchScore ===
+            current.matchScore &&
+          lead.foundAtMs >
+            current.foundAtMs
+        )
+      ) {
+        currentHighIntentLeadByUser.set(
+          username,
+          lead,
+        );
+      }
+    },
+  );
+
+  const currentHighIntentLeads =
+    Array.from(
+      currentHighIntentLeadByUser.values(),
+    ).sort(
+      (first, second) =>
+        second.matchScore -
+          first.matchScore ||
+        second.foundAtMs -
+          first.foundAtMs,
+    );
+
   const interestedLeadIds =
     new Set<string>();
 
@@ -7477,6 +7932,247 @@ export default function BanticoVisitorsFull() {
       period,
       earliestDashboardEventMs,
     );
+
+  /*
+   * Direct outreach attribution
+   * ---------------------------
+   * A Reddit conversation counts as Bantico direct outreach when the first
+   * outgoing DM in the selected period clearly mentions the workspace's
+   * brand/product or company website/domain.
+   *
+   * This intentionally does NOT depend on campaign metadata, so manual DMs
+   * sent through the inbox are measured too.
+   */
+  const genericBrandTerms =
+    new Set([
+      "app",
+      "business",
+      "company",
+      "platform",
+      "product",
+      "saas",
+      "service",
+      "services",
+      "software",
+      "tool",
+    ]);
+
+  const companyWebsiteHost = (() => {
+    const raw =
+      cleanDashboardString(
+        companySpace.websiteUrl,
+      );
+
+    if (!raw) return "";
+
+    try {
+      return new URL(
+        /^https?:\/\//i.test(raw)
+          ? raw
+          : `https://${raw}`,
+      ).hostname
+        .replace(/^www\./i, "")
+        .toLowerCase();
+    } catch {
+      return raw
+        .replace(/^https?:\/\//i, "")
+        .replace(/^www\./i, "")
+        .split("/")[0]
+        .toLowerCase();
+    }
+  })();
+
+  const websiteBrandLabel =
+    companyWebsiteHost
+      .split(".")
+      .filter(Boolean)[0] || "";
+
+  const directOutreachBrandTerms =
+    Array.from(
+      new Set(
+        [
+          cleanDashboardString(
+            companySpace.name,
+          ),
+          cleanDashboardString(
+            companySpace.offering,
+          ),
+          companyWebsiteHost,
+          websiteBrandLabel,
+        ]
+          .map((value) =>
+            value
+              .trim()
+              .toLowerCase(),
+          )
+          .filter(
+            (value) =>
+              value.length >= 3 &&
+              !genericBrandTerms.has(
+                value,
+              ),
+          ),
+      ),
+    );
+
+  const isDirectOutreachMessage =
+    (
+      message:
+        DashboardChatMessage,
+    ) => {
+      if (
+        message.direction !==
+        "outgoing"
+      ) {
+        return false;
+      }
+
+      /*
+       * Canonical source is the backend Zernio inbox sync. The fallback keeps
+       * historical Firestore messages measurable until they have been fetched
+       * and tagged by the new sync logic.
+       */
+      if (
+        message.directOutreachMention
+      ) {
+        return true;
+      }
+
+      const normalizedText =
+        message.text
+          .toLowerCase()
+          .replace(
+            /https?:\/\/www\./g,
+            "",
+          )
+          .replace(
+            /https?:\/\//g,
+            "",
+          );
+
+      return directOutreachBrandTerms.some(
+        (term) =>
+          normalizedText.includes(
+            term,
+          ),
+      );
+    };
+
+  const directOutreachProspectByUser =
+    new Map<
+      string,
+      {
+        sentAtMs: number;
+        replyAtMs: number;
+        interested: boolean;
+      }
+    >();
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      ).toLowerCase();
+
+    if (!username) return;
+
+    const firstBrandedMessage =
+      chat.messages
+        .filter(
+          (message) =>
+            isDirectOutreachMessage(
+              message,
+            ) &&
+            inDashboardPeriod(
+              message.atMs,
+              dashboardPeriodRange,
+            ),
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        )[0];
+
+    if (!firstBrandedMessage) {
+      return;
+    }
+
+    const firstReplyAfterOutreach =
+      chat.messages
+        .filter(
+          (message) =>
+            message.direction ===
+              "incoming" &&
+            message.atMs >=
+              firstBrandedMessage.atMs,
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        )[0];
+
+    const lead =
+      leadByUsername.get(
+        username,
+      ) || null;
+
+    const replyStatus =
+      firstReplyAfterOutreach
+        ? dashboardReplyStatus(
+            lead,
+            chat,
+            firstReplyAfterOutreach.text,
+          )
+        : "";
+
+    directOutreachProspectByUser.set(
+      username,
+      {
+        sentAtMs:
+          firstBrandedMessage.atMs,
+        replyAtMs:
+          firstReplyAfterOutreach?.atMs ||
+          0,
+        interested:
+          replyStatus ===
+            "Interested" ||
+          replyStatus ===
+            "Meeting",
+      },
+    );
+  });
+
+  const directOutreachProspects =
+    Array.from(
+      directOutreachProspectByUser.values(),
+    );
+
+  const directOutreachSent =
+    directOutreachProspects.length;
+
+  const directOutreachReplies =
+    directOutreachProspects.filter(
+      (prospect) =>
+        prospect.replyAtMs > 0,
+    ).length;
+
+  const directOutreachInterested =
+    directOutreachProspects.filter(
+      (prospect) =>
+        prospect.interested,
+    ).length;
+
+  const directOutreachReplyRate =
+    directOutreachSent > 0
+      ? (
+          directOutreachReplies /
+          directOutreachSent
+        ) * 100
+      : 0;
 
   const periodLeads =
     dashboardLeads.filter(
@@ -8281,7 +8977,7 @@ export default function BanticoVisitorsFull() {
 
               <div className="sb-metric-strip">
                 <SupabaseMetricCard
-                  label="Opportunities found"
+                  label="Leads found"
                   value={String(
                     dashboardStats.leadsFound,
                   )}
@@ -8338,6 +9034,7 @@ export default function BanticoVisitorsFull() {
                   meta={`${dashboardStats.replies}/${dashboardStats.prospectsContacted} responded`}
                   events={periodResponseEvents}
                   range={dashboardPeriodRange}
+                  tooltipLabel="Responses"
                 />
               </div>
             </section>
@@ -8464,27 +9161,27 @@ export default function BanticoVisitorsFull() {
               <div className="sb-channel-grid">
                 <ChannelPerformanceCard
                   title="Direct outreach"
-                  description="Performance from one-to-one Reddit outreach."
-                  href="/campaigns"
-                  actionLabel="View campaigns"
+                  description="One-to-one Reddit outreach that mentions your brand, product or website."
+                  href="/inbox/chats"
+                  actionLabel="Open inbox"
                   metrics={[
                     {
                       label: "DMs sent",
                       value: String(
-                        dashboardStats.dmsSent,
+                        directOutreachSent,
                       ),
                     },
                     {
                       label: "Replies",
                       value: String(
-                        dashboardStats.replies,
+                        directOutreachReplies,
                       ),
                     },
                     {
                       label: "Reply rate",
                       value: `${
-                        dashboardStats.replyRate.toFixed(
-                          dashboardStats.replyRate % 1 === 0
+                        directOutreachReplyRate.toFixed(
+                          directOutreachReplyRate % 1 === 0
                             ? 0
                             : 1,
                         )
@@ -8493,7 +9190,7 @@ export default function BanticoVisitorsFull() {
                     {
                       label: "Interested",
                       value: String(
-                        dashboardStats.interested,
+                        directOutreachInterested,
                       ),
                     },
                   ]}
@@ -8602,21 +9299,25 @@ export default function BanticoVisitorsFull() {
 
               <div className="cards">
                 <ActiveConversationsCard
-                  replies={dashboardStats.replies}
-                  outreachSent={dashboardStats.dmsSent}
+                  activeConversations={
+                    activeConversationUsers.size
+                  }
+                  repliedToday={
+                    repliedTodayUsers.size
+                  }
                 />
 
                 <PerformanceStatCard
                   title="High-intent prospects"
                   value={String(
-                    periodLeads.length,
+                    currentHighIntentLeads.length,
                   )}
-                  detail="People Bantico found with strong buying signals"
-                  period={period}
+                  detail="Unique qualified prospects currently scoring 80%+ match"
+                  period="Current"
                 />
 
                 <InterestedLeadsCard
-                  leads={dashboardLeads}
+                  leads={currentHighIntentLeads}
                   loading={dashboardLeadsLoading}
                   running={dashboardLeadDiscoveryRunning}
                   error={dashboardLeadsError}
@@ -8626,7 +9327,7 @@ export default function BanticoVisitorsFull() {
                 />
 
                 <LatestRepliesCard
-                  replies={periodReplies}
+                  replies={dashboardInboxReplies}
                 />
               </div>
             </section>

@@ -664,8 +664,8 @@ function ProjectDropdownRow({
   icon?: LucideIcon;
 }) {
   const className = [
-    "flex h-[34px] w-full items-center gap-[9px] rounded-[5px] px-[8px] text-[13px] font-[450] text-[#303236] transition-colors duration-100 hover:bg-black/[0.045]",
-    active ? "bg-black/[0.045]" : "",
+    "flex h-8 w-full items-center gap-2 overflow-hidden rounded-md px-1.5 text-[13px] font-[450] text-[#5f6368] outline-none transition-colors duration-100 hover:bg-[#f5f5f5] hover:text-[#262626]",
+    active ? "bg-[#f1f1f1] font-medium text-[#262626]" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -674,7 +674,7 @@ function ProjectDropdownRow({
     <>
       {Icon ? (
         <Icon
-          className="h-[15px] w-[15px] shrink-0 text-[#5f6165]"
+          className="h-5 w-5 shrink-0 text-[#6b6f76]"
           strokeWidth={1.75}
         />
       ) : null}
@@ -734,15 +734,15 @@ function SimpleSidebarItem({
   const hasMenu = Boolean(onToggleMenu);
 
   const rowClassName = [
-    "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
+    "group flex h-8 w-full items-center gap-2 overflow-hidden rounded-md text-[13px] font-[450] outline-none transition-colors duration-100",
     collapsed
       ? "justify-center px-0"
       : hasMenu
-        ? "justify-between py-0 pl-2 pr-[34px]"
-        : "justify-between px-2",
+        ? "justify-between py-0 pl-1.5 pr-[34px]"
+        : "justify-between px-1.5",
     active
-      ? "bg-[#f1f1f1] text-[#272727]"
-      : "text-[#404040] hover:bg-[#f7f7f7]",
+      ? "bg-[#f1f1f1] font-medium text-[#262626]"
+      : "text-[#686b70] hover:bg-[#f5f5f5] hover:text-[#303236]",
   ].join(" ");
 
   if (editing) {
@@ -750,12 +750,12 @@ function SimpleSidebarItem({
       <div className="relative" data-discover-search-renaming>
         <div
           className={[
-            "flex h-[30px] w-full items-center gap-2 rounded-[6px] bg-white px-2 shadow-[0_0_0_1px_rgba(0,0,0,0.13),0_1px_2px_rgba(0,0,0,0.04)]",
+            "flex h-8 w-full items-center gap-2 rounded-md bg-white px-1.5 shadow-[0_0_0_1px_rgba(0,0,0,0.14),0_1px_2px_rgba(0,0,0,0.04)]",
             renameError ? "shadow-[0_0_0_1px_#d92d20]" : "",
           ].join(" ")}
         >
           <Icon
-            className="h-[16px] w-[16px] shrink-0 text-[#555555]"
+            className="h-5 w-5 shrink-0 text-[#6b6f76]"
             strokeWidth={1.75}
           />
 
@@ -782,7 +782,7 @@ function SimpleSidebarItem({
             onBlur={() => {
               if (!renaming) onCommitRename?.();
             }}
-            className="min-w-0 flex-1 bg-transparent text-[13px] font-[450] text-[#272727] outline-none placeholder:text-[#9a9a9a] disabled:cursor-wait disabled:opacity-60"
+            className="min-w-0 flex-1 bg-transparent text-[13px] font-[450] text-[#262626] outline-none placeholder:text-[#9a9a9a] disabled:cursor-wait disabled:opacity-60"
           />
         </div>
 
@@ -818,8 +818,8 @@ function SimpleSidebarItem({
         >
           <Icon
             className={[
-              "h-[16px] w-[16px] shrink-0",
-              active ? "text-[#303030]" : "text-[#555555]",
+              "h-5 w-5 shrink-0",
+              active ? "text-[#303236]" : "text-[#70747a]",
             ].join(" ")}
             strokeWidth={1.75}
           />
@@ -828,7 +828,7 @@ function SimpleSidebarItem({
         </span>
 
         {!collapsed && item.count ? (
-          <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]">
+          <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#ececec] px-1 text-[10.5px] font-medium text-[#666a70]">
             {item.count}
           </span>
         ) : null}
@@ -845,20 +845,20 @@ function SimpleSidebarItem({
             onToggleMenu?.();
           }}
           className={[
-            "absolute right-[4px] top-[3px] flex h-[24px] w-[24px] items-center justify-center rounded-[5px] text-[#777777] transition-[opacity,background-color,color] hover:bg-black/[0.055] hover:text-[#3f3f3f]",
+            "absolute right-[4px] top-[4px] flex h-6 w-6 items-center justify-center rounded-md text-[#86898e] transition-[opacity,background-color,color] hover:bg-[#e9e9e9] hover:text-[#3f3f3f]",
             menuOpen
-              ? "bg-black/[0.055] opacity-100"
+              ? "bg-[#e9e9e9] opacity-100"
               : "opacity-0 group-hover/sidebar-item:opacity-100",
           ].join(" ")}
         >
-          <MoreHorizontal className="h-[15px] w-[15px]" strokeWidth={1.8} />
+          <MoreHorizontal className="h-[18px] w-[18px]" strokeWidth={1.6} />
         </button>
       ) : null}
 
       {!collapsed && hasMenu && menuOpen ? (
         <div
           role="menu"
-          className="absolute right-[2px] top-[31px] z-[140] w-[184px] rounded-[9px] border border-black/[0.08] bg-white p-[5px] shadow-[0_12px_30px_rgba(28,40,64,0.16)]"
+          className="absolute right-[2px] top-[34px] z-[140] w-[184px] rounded-lg border border-[#dedede] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
         >
           {onRename ? (
             <button
@@ -870,7 +870,7 @@ function SimpleSidebarItem({
                 event.stopPropagation();
                 onRename();
               }}
-              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.04] disabled:cursor-wait disabled:opacity-55"
+              className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5] disabled:cursor-wait disabled:opacity-55"
             >
               <SquarePen className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
               <span>{renaming ? "RenamingÃ¢â‚¬Â¦" : "Rename"}</span>
@@ -887,7 +887,7 @@ function SimpleSidebarItem({
                 event.stopPropagation();
                 onDelete();
               }}
-              className="flex h-[34px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
+              className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#b42318] transition-colors hover:bg-[#fff3f2] disabled:cursor-wait disabled:opacity-55"
             >
               <Trash2 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} />
               <span>{deleting ? "DeletingÃ¢â‚¬Â¦" : "Delete"}</span>
@@ -917,13 +917,13 @@ function LightfieldSectionHeader({
   }
 
   return (
-    <div className="mb-[5px] mt-[16px] flex h-[20px] w-full items-center justify-between gap-1 px-1 text-left text-[11px] font-medium text-[#777777]">
+    <div className="mt-2 flex h-[29px] w-full items-end justify-between gap-1 border-t border-[#e9e9e9] px-0 pb-[3px] pt-[5px] text-left text-[11px] font-medium text-[#8b8e93]">
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={!sectionCollapsed}
         aria-label={`${sectionCollapsed ? "Expand" : "Collapse"} ${label} section`}
-        className="flex h-[20px] min-w-0 flex-1 items-center gap-[4px] rounded-[5px] px-1 text-left transition-colors hover:bg-black/[0.035] hover:text-[#555555]"
+        className="flex h-5 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-left transition-colors hover:bg-[#f5f5f5] hover:text-[#55585d]"
       >
         <ChevronDown
           className={[
@@ -965,6 +965,7 @@ function isSidebarItemActive(pathname: string, item: SidebarItem) {
 }
 
 
+// Supabase-inspired desktop sidebar styling. Navigation, icons, data, and interactions are unchanged.
 function DesktopSidebar() {
   const router = useRouter();
   const pathname = usePathname() || "/overflow";
@@ -1006,6 +1007,7 @@ function DesktopSidebar() {
   const [roadmapOpen, setRoadmapOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(true);
   const [hoverExpanded, setHoverExpanded] = useState(false);
+  const [sidebarPinnedOpen, setSidebarPinnedOpen] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
     if (typeof window === "undefined") return new Set();
 
@@ -1019,6 +1021,23 @@ function DesktopSidebar() {
   });
   const [currentMemberProfile, setCurrentMemberProfile] =
     useState<DocumentData | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    try {
+      const pinnedOpen =
+        window.localStorage.getItem("bantico:sidebar-pinned-open") === "true";
+
+      if (pinnedOpen) {
+        setSidebarPinnedOpen(true);
+        setHoverExpanded(false);
+        setCollapsed(false);
+      }
+    } catch {
+      // Sidebar preference should never block navigation.
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1109,58 +1128,74 @@ function DesktopSidebar() {
   }
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
+    /*
+     * Bantico team routing:
+     *
+     * - Internal admin + NO customer base selected => always stay inside /admin/*
+     * - Internal admin + customer base selected => use the normal customer/base routes
+     * - Normal customer => use the normal customer/base routes
+     *
+     * isAdminCustomerMode is the explicit switch that tells us an internal
+     * Bantico operator has entered a customer base.
+     */
+    const useAdminRoutes =
+      isInternalAdmin &&
+      !isAdminCustomerMode;
+
+    const route = (normalHref: string) =>
+      useAdminRoutes
+        ? `/admin${normalHref}`
+        : normalHref;
+
     const baseItems: SidebarItem[] = [
       {
         label: "Overview",
-        href: "/dashboard",
+        href: route("/dashboard"),
         icon: MusicDashboard2,
         exact: true,
       },
       {
         label: "Campaigns",
-        href: "/campaigns",
+        href: route("/campaigns"),
         icon: Send,
       },
       {
         label: "DM Outreach",
-        href: "/dm-outreach",
+        href: route("/dm-outreach"),
         icon: MessagesSquare,
       },
       {
         label: "Post Outreach",
-        href: "/post-outreach",
+        href: route("/post-outreach"),
         icon: SquarePen,
       },
       {
         label: "Prospects",
-        href: "/view-leads",
+        href: route("/view-leads"),
         icon: Users,
       },
       {
         label: "Inbox",
-        href: "/inbox/chats",
+        href: route("/inbox/chats"),
         icon: Inbox,
       },
       {
         label: "Communities",
-        href: "/communities",
+        href: route("/communities"),
         icon: MessagesSquare,
       },
       {
         label: "Automation",
-        href: "/automation",
+        href: route("/automation"),
         icon: Plug,
       },
     ];
 
-    const showInternalAdminNavigation =
-      isInternalAdmin &&
-      activeOrganisationId ===
-        INTERNAL_ADMIN_ORGANISATION_ID &&
-      activeWorkspaceId ===
-        INTERNAL_ADMIN_WORKSPACE_ID;
-
-    if (showInternalAdminNavigation) {
+    /*
+     * Customer Bases is an operator-level page. It should only be shown while
+     * the Bantico team is in the admin shell, not while viewing a customer base.
+     */
+    if (useAdminRoutes) {
       baseItems.push({
         label: "Customer Bases",
         href: "/admin/customer-bases",
@@ -1170,14 +1205,13 @@ function DesktopSidebar() {
 
     return [
       {
-        label: "Base",
+        label: useAdminRoutes ? "Admin" : "Base",
         items: baseItems,
       },
     ];
   }, [
     isInternalAdmin,
-    activeOrganisationId,
-    activeWorkspaceId,
+    isAdminCustomerMode,
   ]);
 
   useEffect(() => {
@@ -2520,24 +2554,44 @@ function DesktopSidebar() {
     }
   }
 
+  function persistSidebarPinnedOpen(nextPinnedOpen: boolean) {
+    if (typeof window === "undefined") return;
+
+    try {
+      window.localStorage.setItem(
+        "bantico:sidebar-pinned-open",
+        nextPinnedOpen ? "true" : "false",
+      );
+    } catch {
+      // Sidebar preference should never block navigation.
+    }
+  }
+
   function expandSidebarFromHover() {
+    if (sidebarPinnedOpen) return;
+
     setHoverExpanded(true);
     setCollapsed(false);
   }
 
   function expandSidebarPinned() {
+    setSidebarPinnedOpen(true);
     setHoverExpanded(false);
     setCollapsed(false);
+    persistSidebarPinnedOpen(true);
   }
 
   function collapseSidebar() {
+    setSidebarPinnedOpen(false);
     setHoverExpanded(false);
     setAccountMenuOpen(false);
     setCollapsed(true);
+    persistSidebarPinnedOpen(false);
   }
 
   function collapseSidebarAfterHover() {
     if (
+      sidebarPinnedOpen ||
       !hoverExpanded ||
       accountMenuOpen ||
       roadmapOpen ||
@@ -2552,77 +2606,91 @@ function DesktopSidebar() {
   }
 
   if (collapsed) {
+    const collapsedItems = sidebarSections.flatMap((section) => section.items);
+
     return (
       <aside
         style={{
           top: `${shellTopPx}px`,
           bottom: 0,
-          width: "48px",
+          width: "3rem",
         }}
-        className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-white md:flex"
+        className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white md:flex"
         data-bantico-desktop-sidebar="true"
       >
-        <div className="flex h-[44px] shrink-0 items-center justify-center">
+        <div className="flex h-12 shrink-0 items-center justify-center border-b border-[#e5e5e5]">
           <button
             type="button"
             onClick={expandSidebarPinned}
-            onMouseEnter={expandSidebarFromHover}
             aria-label="Expand sidebar"
             title="Expand sidebar"
-            className="flex h-[28px] w-[28px] items-center justify-center rounded-[6px] text-[#444444] transition-colors hover:bg-black/[0.045]"
+            className="flex h-8 w-8 items-center justify-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f4f4f4] hover:text-[#252525]"
           >
-            <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.7} />
+            <PanelLeft className="h-5 w-5" strokeWidth={1.6} />
           </button>
         </div>
 
         <nav
-          className="flex min-h-0 flex-1 flex-col items-center gap-[3px] overflow-y-auto px-[6px] py-[4px]"
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto py-2"
           aria-label="Base navigation"
         >
-          {sidebarSections.flatMap((section) =>
-            section.items.map((item) => {
-              const Icon = item.icon;
-              const active = isSidebarHrefActive(
-                pathname,
-                item.href,
-                item.exact,
-              );
+          {collapsedItems.map((item, index) => {
+            const Icon = item.icon;
+            const active = isSidebarHrefActive(
+              pathname,
+              item.href,
+              item.exact,
+            );
 
-              return (
-                <Link
-                  key={`${section.label}-${item.label}-${item.href}`}
-                  href={item.href}
-                  aria-current={active ? "page" : undefined}
-                  aria-label={item.label}
-                  title={item.label}
-                  onMouseEnter={expandSidebarFromHover}
-                  className={[
-                    "flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[6px] transition-colors duration-100",
-                    active
-                      ? "bg-[#f1f1f1] text-[#303030]"
-                      : "text-[#5b5b5b] hover:bg-[#f7f7f7] hover:text-[#303030]",
-                  ].join(" ")}
-                >
-                  <Icon
-                    className="h-[17px] w-[17px]"
-                    strokeWidth={1.75}
+            const showDividerAfter =
+              item.label === "DM Outreach" ||
+              item.label === "Inbox";
+
+            return (
+              <React.Fragment key={`${item.label}-${item.href}`}>
+                <div className="px-2">
+                  <Link
+                    href={item.href}
+                    aria-current={active ? "page" : undefined}
+                    aria-label={item.label}
+                    title={item.label}
+                    onMouseEnter={expandSidebarFromHover}
+                    className={[
+                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors duration-100",
+                      active
+                        ? "bg-[#f1f1f1] text-[#252525]"
+                        : "text-[#6b6e72] hover:bg-[#f5f5f5] hover:text-[#252525]",
+                    ].join(" ")}
+                  >
+                    <Icon className="h-5 w-5" strokeWidth={1.6} />
+                  </Link>
+                </div>
+
+                {showDividerAfter && index < collapsedItems.length - 1 ? (
+                  <div
+                    aria-hidden="true"
+                    className="mx-2 my-2 h-px shrink-0 bg-[#e5e5e5]"
                   />
-                </Link>
-              );
-            }),
-          )}
+                ) : index < collapsedItems.length - 1 ? (
+                  <div className="h-1" aria-hidden="true" />
+                ) : null}
+              </React.Fragment>
+            );
+          })}
         </nav>
 
-        <div className="flex shrink-0 flex-col items-center gap-[3px] border-t border-[#f3f3f3] px-[6px] py-[7px]">
+        <div className="mx-2 h-px shrink-0 bg-[#e5e5e5]" />
+
+        <div className="flex shrink-0 flex-col items-center px-2 py-2">
           <button
             type="button"
             onClick={() => setRoadmapOpen(true)}
             onMouseEnter={expandSidebarFromHover}
             aria-label="Roadmap & ideas"
             title="Roadmap & ideas"
-            className="flex h-[32px] w-[32px] items-center justify-center rounded-[6px] text-[#5b5b5b] transition-colors hover:bg-[#f7f7f7] hover:text-[#303030]"
+            className="flex h-8 w-8 items-center justify-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f5f5f5] hover:text-[#252525]"
           >
-            <Lightbulb className="h-[17px] w-[17px]" strokeWidth={1.75} />
+            <Lightbulb className="h-5 w-5" strokeWidth={1.6} />
           </button>
         </div>
       </aside>
@@ -2635,30 +2703,35 @@ function DesktopSidebar() {
         style={{
         top: `${shellTopPx}px`,
         bottom: 0,
-        width: "250px",
+        width: "13rem",
+      }}
+      onMouseDownCapture={() => {
+        if (hoverExpanded && !sidebarPinnedOpen) {
+          expandSidebarPinned();
+        }
       }}
       onMouseLeave={collapseSidebarAfterHover}
-      className="fixed left-0 z-[60] hidden flex-col border-r border-[#f3f3f3] bg-white transition-[width] duration-150 md:flex"
+      className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white transition-[width] duration-150 md:flex"
     >
       <div
         ref={accountMenuRef}
         className={[
-          "relative flex h-[44px] mt-1 shrink-0 items-center",
-          collapsed ? "justify-center px-[6px]" : "gap-[7px] px-[7px]",
+          "relative flex h-12 shrink-0 items-center border-b border-[#e5e5e5]",
+          collapsed ? "justify-center px-2" : "gap-1.5 px-2",
         ].join(" ")}
       >
         <button
           ref={(node) => {
-            node?.style.setProperty("border-radius", "30px", "important");
+            node?.style.setProperty("border-radius", "6px", "important");
           }}
           type="button"
           onClick={() => setAccountMenuOpen((previous) => !previous)}
           title={collapsed ? profileName : undefined}
           className={[
-            "flex h-[26px] min-w-0 items-center transition-colors hover:bg-black/[0.045]",
+            "flex h-8 min-w-0 items-center rounded-md transition-colors hover:bg-[#f1f1f1]",
             collapsed
-              ? "w-[28px] justify-center"
-              : "flex-1 gap-[6px] px-[3px] pr-[6px]",
+              ? "w-8 justify-center"
+              : "flex-1 gap-2 px-1.5",
           ].join(" ")}
           aria-expanded={accountMenuOpen}
           aria-haspopup="menu"
@@ -2668,7 +2741,7 @@ function DesktopSidebar() {
               node?.style.setProperty("border-radius", "4px", "important");
               node?.style.setProperty("overflow", "hidden", "important");
             }}
-            className="flex h-[20px] w-[20px] shrink-0 items-center justify-center overflow-hidden"
+            className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden"
             style={{
               borderRadius: "4px",
             }}
@@ -2678,12 +2751,12 @@ function DesktopSidebar() {
 
           {!collapsed ? (
             <>
-              <span className="min-w-0 flex-1 truncate text-left text-[12px] font-medium text-[#444444]">
+              <span className="min-w-0 flex-1 truncate text-left text-[13px] font-medium text-[#3f4247]">
                 {profileName}
               </span>
 
               <ChevronsUpDown
-                className="h-[13px] w-[13px] shrink-0 text-[#8b8b8b]"
+                className="h-3.5 w-3.5 shrink-0 text-[#8b8e93]"
                 strokeWidth={1.6}
               />
             </>
@@ -2691,15 +2764,15 @@ function DesktopSidebar() {
         </button>
 
         {!collapsed ? (
-          <div className="ml-auto flex shrink-0 items-center gap-[2px]">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={goToDiscover}
               aria-label="Search"
               title="Search"
-              className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#3f3f3f] hover:bg-black/[0.05]"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[#686c72] hover:bg-[#f1f1f1] hover:text-[#303236]"
             >
-              <Search className="h-[15px] w-[15px]" strokeWidth={1.8} />
+              <Search className="h-[18px] w-[18px]" strokeWidth={1.6} />
             </button>
 
             <button
@@ -2709,9 +2782,9 @@ function DesktopSidebar() {
               }}
               aria-label="Collapse sidebar"
               title="Collapse sidebar"
-              className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#3f3f3f] hover:bg-black/[0.05]"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[#686c72] hover:bg-[#f1f1f1] hover:text-[#303236]"
             >
-              <ChevronLeft className="h-[16px] w-[16px]" strokeWidth={1.8} />
+              <ChevronLeft className="h-[18px] w-[18px]" strokeWidth={1.6} />
             </button>
           </div>
         ) : (
@@ -2720,9 +2793,9 @@ function DesktopSidebar() {
             onClick={expandSidebarPinned}
             aria-label="Expand sidebar"
             title="Expand sidebar"
-            className="absolute -right-[13px] top-[9px] flex h-[26px] w-[26px] items-center justify-center rounded-full border border-[#dedede] bg-[#f5f5f5] text-[#555555] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-white"
+            className="absolute -right-[13px] top-[10px] flex h-7 w-7 items-center justify-center rounded-full border border-[#dddddd] bg-white text-[#686c72] shadow-[0_1px_2px_rgba(0,0,0,0.06)] hover:bg-[#f7f7f7]"
           >
-            <ChevronRight className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            <ChevronRight className="h-4 w-4" strokeWidth={1.6} />
           </button>
         )}
 
@@ -2730,7 +2803,7 @@ function DesktopSidebar() {
           role="menu"
           aria-label="Account menu"
           className={[
-            "absolute top-[38px] z-[100] w-[220px] overflow-hidden rounded-[7px] border border-black/[0.10] bg-white p-[5px] shadow-[0_5px_18px_rgba(0,0,0,0.12),0_1px_2px_rgba(0,0,0,0.04)]",
+            "absolute top-[42px] z-[100] w-[220px] overflow-hidden rounded-lg border border-[#dedede] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]",
             collapsed ? "left-[48px]" : "left-[7px]",
           ].join(" ")}
           style={{
@@ -2757,7 +2830,11 @@ function DesktopSidebar() {
 
           <ProjectDropdownRow
             label="Settings"
-            href="/settings/account"
+            href={
+              isInternalAdmin && !isAdminCustomerMode
+                ? "/admin/settings/account"
+                : "/settings/account"
+            }
             icon={Settings}
             onClick={() => setAccountMenuOpen(false)}
           />
@@ -2766,10 +2843,10 @@ function DesktopSidebar() {
             type="button"
             role="menuitem"
             onClick={handleLogout}
-            className="flex h-[34px] w-full items-center gap-[9px] rounded-[5px] px-[8px] text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-black/[0.045]"
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
           >
             <LogOut
-              className="h-[15px] w-[15px] shrink-0 text-[#5f6165]"
+              className="h-5 w-5 shrink-0 text-[#6b6f76]"
               strokeWidth={1.75}
             />
             <span className="min-w-0 flex-1">Log out</span>
@@ -2785,7 +2862,7 @@ function DesktopSidebar() {
       />
 
       {isAdminCustomerMode ? (
-        <div className="mx-[8px] mb-[4px] mt-[5px] rounded-[8px] bg-[#f6f6f6] p-[7px]">
+        <div className="mx-2 mb-1 mt-2 rounded-md border border-[#e9e9e9] bg-[#f7f7f7] p-2">
           <div className="flex items-center gap-[7px]">
             {business?.logo?.url || business?.logoUrl ? (
               <img
@@ -2826,25 +2903,26 @@ function DesktopSidebar() {
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-[8px] pb-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
         {sidebarSections.map((section) => {
           const sectionCollapsed = collapsedSections.has(section.label);
 
           return (
           <React.Fragment key={section.label}>
-            <LightfieldSectionHeader
-              label={section.label}
-              collapsed={collapsed}
-              sectionCollapsed={sectionCollapsed}
-              onToggle={() => toggleSidebarSection(section.label)}
-              action={
+            {section.label !== "Base" ? (
+              <LightfieldSectionHeader
+                label={section.label}
+                collapsed={collapsed}
+                sectionCollapsed={sectionCollapsed}
+                onToggle={() => toggleSidebarSection(section.label)}
+                action={
                 section.label === "Find" ? (
                   <button
                     type="button"
                     onClick={createNewDiscover}
                     aria-label="Create new Discover search"
                     title="New Discover"
-                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                    className="flex h-5 w-5 items-center justify-center rounded-md text-[#8a8d92] transition-colors hover:bg-[#f1f1f1] hover:text-[#4f5257]"
                   >
                     <SquarePen
                       className="h-[13px] w-[13px]"
@@ -2861,7 +2939,7 @@ function DesktopSidebar() {
                       event.stopPropagation();
                       setPipelineCreateModalOpen(true);
                     }}
-                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                    className="flex h-5 w-5 items-center justify-center rounded-md text-[#8a8d92] transition-colors hover:bg-[#f1f1f1] hover:text-[#4f5257]"
                   >
                     <Plus
                       className="h-[13px] w-[13px]"
@@ -2878,7 +2956,7 @@ function DesktopSidebar() {
                       event.stopPropagation();
                       openRelationshipListCreator("relationships");
                     }}
-                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                    className="flex h-5 w-5 items-center justify-center rounded-md text-[#8a8d92] transition-colors hover:bg-[#f1f1f1] hover:text-[#4f5257]"
                   >
                     <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
                   </button>
@@ -2892,16 +2970,17 @@ function DesktopSidebar() {
                       event.stopPropagation();
                       openRelationshipListCreator("watchlist");
                     }}
-                    className="flex h-[20px] w-[20px] items-center justify-center rounded-[5px] text-[#8a8a8a] transition-colors hover:bg-black/[0.045] hover:text-[#4f4f4f]"
+                    className="flex h-5 w-5 items-center justify-center rounded-md text-[#8a8d92] transition-colors hover:bg-[#f1f1f1] hover:text-[#4f5257]"
                   >
                     <Plus className="h-[13px] w-[13px]" strokeWidth={1.8} />
                   </button>
                 ) : undefined
-              }
-            />
+                }
+              />
+            ) : null}
 
             {!sectionCollapsed ? (
-            <nav className="space-y-[1px]" aria-label={section.label}>
+            <nav className="space-y-1 px-0" aria-label={section.label}>
               {section.items.map((item) => {
                 const discoverSearchId = cleanId(item.discoverSearchId);
                 const trackedSearchDocumentId = cleanId(
@@ -3038,8 +3117,16 @@ function DesktopSidebar() {
                       }
                     />
 
+                    {section.label === "Base" &&
+                    (item.label === "DM Outreach" || item.label === "Inbox") ? (
+                      <div
+                        aria-hidden="true"
+                        className="my-2 h-px w-full bg-[#e5e5e5]"
+                      />
+                    ) : null}
+
                     {!collapsed && item.children?.length ? (
-                      <div className="mt-[1px] space-y-[1px]">
+                      <div className="mt-1 space-y-1">
                         {item.children.map((child) => {
                           const ChildIcon = child.icon;
                           const childTrackedSearchId = cleanId(
@@ -3065,15 +3152,15 @@ function DesktopSidebar() {
                               href={child.href}
                               aria-current={childActive ? "page" : undefined}
                               className={[
-                                "flex h-[28px] w-full items-center gap-[7px] rounded-[6px] py-0 pl-[7px] pr-[7px] text-[12.5px] font-[430] transition-colors duration-100",
+                                "flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-[12.5px] font-[430] transition-colors duration-100",
                                 childActive
-                                  ? "bg-black/[0.05] text-[#303030]"
-                                  : "text-[#686868] hover:bg-black/[0.04] hover:text-[#3f3f3f]",
+                                  ? "bg-[#f1f1f1] font-medium text-[#303236]"
+                                  : "text-[#73767b] hover:bg-[#f5f5f5] hover:text-[#3f4247]",
                               ].join(" ")}
                             >
                               {ChildIcon ? (
                                 <ChildIcon
-                                  className="h-[14px] w-[14px] shrink-0 text-[#777777]"
+                                  className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
                                   strokeWidth={1.7}
                                 />
                               ) : (
@@ -3085,7 +3172,7 @@ function DesktopSidebar() {
                               </span>
 
                               {child.count ? (
-                                <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[10px] font-medium text-[#4b8fe6]">
+                                <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#ececec] px-1 text-[10px] font-medium text-[#666a70]">
                                   {child.count}
                                 </span>
                               ) : null}
@@ -3104,7 +3191,7 @@ function DesktopSidebar() {
         })}
       </div>
 
-      <div className="shrink-0 border-t border-[#e8e8e8] px-[7px] pt-[6px]">
+      <div className="shrink-0 border-t border-[#e9e9e9] px-2 py-2">
         <button
           type="button"
           onClick={() => {
@@ -3119,13 +3206,13 @@ function DesktopSidebar() {
           aria-label="Roadmap and ideas"
           title={collapsed ? "Roadmap & ideas" : undefined}
           className={[
-            "flex h-[32px] w-full items-center rounded-[7px] text-[13px] font-[450] text-[#55575b] transition-colors hover:bg-black/[0.045]",
-            collapsed ? "justify-center px-0" : "gap-[8px] px-[7px]",
-            roadmapOpen ? "bg-black/[0.045] text-[#303236]" : "",
+            "flex h-8 w-full items-center rounded-md text-[13px] font-[450] text-[#686c72] transition-colors hover:bg-[#f5f5f5] hover:text-[#303236]",
+            collapsed ? "justify-center px-0" : "gap-2 px-1.5",
+            roadmapOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
           ].join(" ")}
         >
           <Lightbulb
-            className="h-[15px] w-[15px] shrink-0 text-[#77797d]"
+            className="h-5 w-5 shrink-0 text-[#777b81]"
             strokeWidth={1.8}
           />
           {!collapsed ? <span>Roadmap & ideas</span> : null}
@@ -3134,8 +3221,8 @@ function DesktopSidebar() {
 
       <div
         className={[
-          "flex h-[43px] shrink-0 items-center",
-          collapsed ? "justify-center px-0" : "justify-between px-[13px]",
+          "flex h-10 shrink-0 items-center border-t border-[#efefef]",
+          collapsed ? "justify-center px-0" : "justify-between px-3",
         ].join(" ")}
       >
     
@@ -3419,6 +3506,19 @@ function getPlatformHeaderSection(
   const routes: Array<
     [string, string]
   > = [
+    // Admin routes must come first so /admin/* keeps the operator context.
+    ["/admin/dashboard", "Dashboard"],
+    ["/admin/campaigns", "Campaigns"],
+    ["/admin/dm-outreach", "DM outreach"],
+    ["/admin/post-outreach", "Post outreach"],
+    ["/admin/view-leads", "Prospects"],
+    ["/admin/inbox", "Inbox"],
+    ["/admin/communities", "Communities"],
+    ["/admin/automation", "Automation"],
+    ["/admin/customer-bases", "Customer bases"],
+    ["/admin/settings", "Settings"],
+
+    // Customer/base routes.
     ["/dashboard", "Dashboard"],
     ["/discover", "Discover"],
     ["/campaigns", "Campaigns"],
@@ -3430,7 +3530,6 @@ function getPlatformHeaderSection(
     ["/people", "People"],
     ["/relationships", "Relationships"],
     ["/tasks", "Tasks"],
-    ["/admin/customer-bases", "Customer bases"],
     ["/settings", "Settings"],
   ];
 

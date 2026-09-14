@@ -2581,6 +2581,183 @@ svg {
   padding-bottom:8px;
 }
 
+/* Posts-style campaign table */
+.campaign-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.campaign-table-head,
+.campaign-table .campaign-row-inner {
+  width:100%;
+  display:grid;
+  grid-template-columns:minmax(0,2.25fr) minmax(110px,.72fr) 90px 128px 32px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 14px;
+}
+
+.campaign-table-head {
+  min-height:38px;
+  border-bottom:1px solid rgba(24,25,37,.08);
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.campaign-table-head > :nth-last-child(2),
+.campaign-table-head > :last-child {
+  text-align:right;
+}
+
+.campaign-table .campaign-row {
+  width:100%;
+  min-height:46px;
+  height:auto;
+  display:block;
+  border-bottom:1px solid rgba(24,25,37,.06);
+  background:#fff;
+  cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.campaign-table .campaign-row:last-of-type {
+  border-bottom:0;
+}
+
+.campaign-table .campaign-row:hover,
+.campaign-table .campaign-row:focus-visible {
+  background:#fafafa;
+  outline:none;
+}
+
+.campaign-table .campaign-row:hover .campaign-row-inner,
+.campaign-table .campaign-row:focus-visible .campaign-row-inner {
+  background:transparent;
+}
+
+.campaign-table .campaign-row-inner {
+  position:relative;
+  z-index:1;
+  min-height:46px;
+  height:auto;
+  max-width:none;
+  margin:0;
+  overflow:visible;
+}
+
+.campaign-table .campaign-primary {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:9px;
+  overflow:hidden;
+}
+
+.campaign-table .campaign-name-wrap {
+  min-width:0;
+  flex:1;
+}
+
+.campaign-table .campaign-name {
+  margin:0;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+}
+
+.campaign-table .campaign-status-col {
+  min-width:0;
+  display:flex;
+  align-items:center;
+}
+
+.campaign-table .status-pill {
+  height:24px;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+}
+
+.campaign-table .status-dot {
+  width:7px;
+  height:7px;
+}
+
+.campaign-table .campaign-leads {
+  width:auto;
+  min-width:0;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  font-weight:400;
+  white-space:nowrap;
+}
+
+.campaign-table .campaign-time {
+  width:auto;
+  min-width:0;
+  text-align:right;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+  white-space:nowrap;
+}
+
+.campaign-table .campaign-menu-wrap {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  min-width:0;
+}
+
+.campaign-table .campaign-menu-button {
+  width:26px;
+  height:26px;
+}
+
+.campaign-table-empty {
+  padding:44px 20px;
+  color:var(--fg-2);
+  text-align:center;
+  font-size:13px;
+  line-height:20px;
+}
+
+@media (max-width:900px) {
+  .campaign-table-head,
+  .campaign-table .campaign-row-inner {
+    grid-template-columns:minmax(0,1.8fr) 110px 80px 84px 32px;
+  }
+}
+
+@media (max-width:720px) {
+  .campaign-table-head,
+  .campaign-table .campaign-row-inner {
+    grid-template-columns:minmax(0,1fr) 88px 68px 32px;
+  }
+
+  .campaign-table-head > :nth-child(4),
+  .campaign-table .campaign-row-inner > :nth-child(4) {
+    display:none;
+  }
+}
+
 @media (max-width:900px) {
   .page-body {
     padding-left:18px;
@@ -2833,7 +3010,7 @@ const STATIC_PERFORMANCE_FILTERS: Array<{
   },
   {
     key: "Outcome",
-    options: ["All outcomes", "Interested", "Not interested", "Meeting booked"],
+    options: ["All outcomes", "Interested", "Not interested"],
   },
 ];
 
@@ -2955,11 +3132,6 @@ function CampaignPerformanceTop({
     0,
   );
 
-  const totalMeetings = campaigns.reduce(
-    (sum, campaign) => sum + campaign.meetings,
-    0,
-  );
-
   /*
    * Revenue still belongs to the overall Bantico dashboard.
    * Campaigns stays focused on the direct-outreach conversion funnel.
@@ -3001,10 +3173,12 @@ function CampaignPerformanceTop({
       ),
     },
     {
-      label: "Meetings booked",
-      value: String(totalMeetings),
-      values: campaigns.map(
-        (campaign) => campaign.meetings,
+      label: "Reply rate",
+      value: `${Math.round(replyRate * 10) / 10}%`,
+      values: campaigns.map((campaign) =>
+        campaign.sent > 0
+          ? (campaign.replies / campaign.sent) * 100
+          : 0,
       ),
     },
   ];
@@ -4861,12 +5035,6 @@ export default function CampaignsPage() {
           ? 3
           : 0;
 
-  const active = visibleCampaigns.filter((campaign) => campaign.status === "active");
-  const paused = visibleCampaigns.filter((campaign) => campaign.status === "paused");
-  const completed = visibleCampaigns.filter(
-    (campaign) => campaign.status === "completed",
-  );
-
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />
@@ -5105,79 +5273,30 @@ export default function CampaignsPage() {
               </div>
             </div>
 
-            <div className="list-stack">
-              {active.length > 0 && (
-                <section className="list-section">
-                  <div className="section-heading">
-                    <div className="section-heading-inner">
-                      <span>Recently active</span>
-                    </div>
-                  </div>
+            <div className="campaign-table">
+              <div className="campaign-table-head">
+                <span>Campaign</span>
+                <span>Status</span>
+                <span>Leads</span>
+                <span>When</span>
+                <span />
+              </div>
 
-                  {active.map((campaign, index) => (
-                    <CampaignRow
-                      key={campaign.id}
-                      campaign={campaign}
-                      profiles={profilesForCampaign(campaign.id)}
-                      workspaceContext={workspaceContext!}
-                      openMenuAbove={
-                        paused.length === 0 &&
-                        completed.length === 0 &&
-                        index === active.length - 1
-                      }
-                    />
-                  ))}
-                </section>
-              )}
+              {visibleCampaigns.map((campaign, index) => (
+                <CampaignRow
+                  key={campaign.id}
+                  campaign={campaign}
+                  profiles={profilesForCampaign(campaign.id)}
+                  workspaceContext={workspaceContext!}
+                  openMenuAbove={index === visibleCampaigns.length - 1}
+                />
+              ))}
 
-              {paused.length > 0 && (
-                <section className="list-section">
-                  <div className="section-heading">
-                    <div className="section-heading-inner">
-                      <span>Paused</span>
-                    </div>
-                  </div>
-
-                  {paused.map((campaign, index) => (
-                    <CampaignRow
-                      key={campaign.id}
-                      campaign={campaign}
-                      profiles={profilesForCampaign(campaign.id)}
-                      workspaceContext={workspaceContext!}
-                      openMenuAbove={
-                        completed.length === 0 &&
-                        index === paused.length - 1
-                      }
-                    />
-                  ))}
-                </section>
-              )}
-
-              {completed.length > 0 && (
-                <section className="list-section">
-                  <div className="section-heading">
-                    <div className="section-heading-inner">
-                      <span>Completed</span>
-                    </div>
-                  </div>
-
-                  {completed.map((campaign, index) => (
-                    <CampaignRow
-                      key={campaign.id}
-                      campaign={campaign}
-                      profiles={profilesForCampaign(campaign.id)}
-                      workspaceContext={workspaceContext!}
-                      openMenuAbove={index === completed.length - 1}
-                    />
-                  ))}
-                </section>
-              )}
-
-              {visibleCampaigns.length === 0 && (
-                <div className="empty-state">
-                  No campaigns found
+              {visibleCampaigns.length === 0 ? (
+                <div className="campaign-table-empty">
+                  {workspaceReady ? "No campaigns found" : "Loading campaigns…"}
                 </div>
-              )}
+              ) : null}
             </div>
           </main>
         </div>

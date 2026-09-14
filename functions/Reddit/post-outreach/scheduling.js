@@ -169,8 +169,8 @@ async function scheduleOrPublish(request, publishNow) {
     organisationId,
     workspaceId,
     uid: request.auth.uid,
-  authData: request.auth,
-    });
+    authData: request.auth,
+  });
 
   const postRef = workspaceRef.collection("PostOutreachPosts").doc(postId);
   const snapshot = await postRef.get();
@@ -341,7 +341,7 @@ const refreshPostOutreachStatus = onCall(
       organisationId,
       workspaceId,
       uid: request.auth.uid,
-    authData: request.auth,
+      authData: request.auth,
     });
 
     const ref = workspaceRef

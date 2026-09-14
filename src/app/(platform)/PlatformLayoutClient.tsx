@@ -15,7 +15,7 @@ import MainSidebar from "./MainSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
-const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 250;
+const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
 
 function findDesktopSidebar(): HTMLElement | null {
   if (typeof document === "undefined") return null;
@@ -110,16 +110,16 @@ function PlatformShell({
     let sidebarResizeObserver: ResizeObserver | null = null;
     let bodyMutationObserver: MutationObserver | null = null;
 
-    const setMeasuredWidth = (nextWidth: number) => {
+    const setMeasuredWidth = (_nextWidth: number) => {
+      /*
+       * Always reserve only the 48px collapsed rail.
+       * The expanded sidebar is a fixed overlay and must never resize/move
+       * the page content.
+       */
       const safeWidth =
         window.innerWidth < DESKTOP_BREAKPOINT
           ? 0
-          : Math.max(
-              0,
-              Math.round(
-                nextWidth || DEFAULT_DESKTOP_SIDEBAR_WIDTH,
-              ),
-            );
+          : DEFAULT_DESKTOP_SIDEBAR_WIDTH;
 
       setSidebarWidth((currentWidth) =>
         currentWidth === safeWidth ? currentWidth : safeWidth,
@@ -244,7 +244,6 @@ function PlatformShell({
         className={[
           "bantico-platform-main",
           "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px]",
-          "transition-[margin-left,width] duration-[220ms] ease-[cubic-bezier(0.16,1,0.3,1)]",
         ].join(" ")}
         style={
           {

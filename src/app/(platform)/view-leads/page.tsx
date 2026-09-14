@@ -1000,7 +1000,23 @@ img {
   width:7px;
   height:7px;
   border-radius:999px;
+  background:var(--gray-3);
+}
+
+.leads-sync-status.is-live .leads-sync-dot {
   background:var(--green-4);
+}
+
+.leads-sync-status.is-ready .leads-sync-dot {
+  background:#f0b429;
+}
+
+.leads-sync-status.is-disconnected .leads-sync-dot {
+  background:var(--gray-3);
+}
+
+.leads-sync-status.is-loading .leads-sync-dot {
+  background:var(--gray-3);
 }
 
 .leads-metrics-scroll {
@@ -2304,12 +2320,14 @@ type LeadMetricChartProps = {
   values: number[];
   labels: string[];
   seriesLabel: string;
+  emptyText?: string;
 };
 
 function LeadMetricChart({
   values,
   labels,
   seriesLabel,
+  emptyText = "No activity yet",
 }: LeadMetricChartProps) {
   const [activeIndex, setActiveIndex] =
     useState<number | null>(null);
@@ -2322,7 +2340,7 @@ function LeadMetricChart({
   if (maxValue <= 0) {
     return (
       <div className="leads-no-data">
-        No activity yet
+        {emptyText}
       </div>
     );
   }
@@ -2524,6 +2542,10 @@ export default function LeadsPage() {
     useState<Record<string, string>>({});
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
+  const [redditConnected, setRedditConnected] =
+    useState<boolean | null>(null);
+  const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] =
+    useState<boolean | null>(null);
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
   >({});
@@ -2562,7 +2584,49 @@ export default function LeadsPage() {
     setLeadChatActivity({});
     setCampaignNames({});
     setSelectedLeadId(null);
+    setRedditConnected(null);
+    setLeadDiscoveryEnabled(null);
   }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!currentUserId || !workspaceContext) {
+      setRedditConnected(null);
+      setLeadDiscoveryEnabled(null);
+      return;
+    }
+
+    return onSnapshot(
+      getWorkspaceRef(workspaceContext),
+      (snapshot) => {
+        const data = snapshot.data() || {};
+
+        const discoveryState =
+          readString(data.leadDiscoveryState).toLowerCase();
+
+        setRedditConnected(
+          data.redditConnected === true,
+        );
+
+        setLeadDiscoveryEnabled(
+          data.leadDiscoveryEnabled === true ||
+            discoveryState === "running" ||
+            discoveryState === "scanning",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not load lead discovery workspace status:",
+          error,
+        );
+        setRedditConnected(false);
+        setLeadDiscoveryEnabled(false);
+      },
+    );
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!currentUserId || !workspaceContext) return;
@@ -3660,6 +3724,54 @@ export default function LeadsPage() {
         ) / 10
       : 0;
 
+  const leadDiscoveryRunning =
+    redditConnected === true &&
+    leadDiscoveryEnabled === true;
+
+  const leadDiscoveryStatus =
+    redditConnected === null ||
+    leadDiscoveryEnabled === null
+      ? {
+          className: "is-loading",
+          label: "Checking",
+        }
+      : !redditConnected
+        ? {
+            className: "is-disconnected",
+            label: "Reddit not connected",
+          }
+        : leadDiscoveryRunning
+          ? {
+              className: "is-live",
+              label: "Live",
+            }
+          : {
+              className: "is-ready",
+              label: "Ready",
+            };
+
+  const leadMetricEmptyText =
+    redditConnected === null ||
+    leadDiscoveryEnabled === null
+      ? "Checking activity…"
+      : !redditConnected
+        ? "Connect Reddit to start"
+        : leadDiscoveryRunning
+          ? "Waiting for activity"
+          : "Lead discovery is stopped";
+
+  const leadsEmptyText =
+    enrichedLeads.length === 0
+      ? redditConnected === null ||
+        leadDiscoveryEnabled === null
+        ? "Checking for prospects…"
+        : !redditConnected
+          ? "Connect Reddit to start finding prospects."
+          : leadDiscoveryRunning
+            ? "Bantico is searching Reddit for matching prospects. New prospects will appear here."
+            : "No prospects yet. Start lead discovery to begin sourcing."
+      : "No prospects match these filters.";
+
   const formatLeadAxis = (
     timestamp: number,
   ) => {
@@ -3755,12 +3867,14 @@ export default function LeadsPage() {
                   </span>
                 </div>
 
-                <div className="leads-sync-status">
+                <div
+                  className={`leads-sync-status ${leadDiscoveryStatus.className}`}
+                >
                   <span
                     className="leads-sync-dot"
                     aria-hidden="true"
                   />
-                  Live
+                  {leadDiscoveryStatus.label}
                 </div>
               </div>
 
@@ -3792,6 +3906,12 @@ export default function LeadsPage() {
                             }
                             seriesLabel={
                               metric.label
+                            }
+                            emptyText={
+                              metric.label === "Leads found" &&
+                              leadDiscoveryRunning
+                                ? "Searching for prospects"
+                                : leadMetricEmptyText
                             }
                           />
                         </div>
@@ -4117,7 +4237,7 @@ export default function LeadsPage() {
                 {filteredLeads.length ===
                 0 ? (
                   <div className="empty-state">
-                    No leads found
+                    {leadsEmptyText}
                   </div>
                 ) : null}
               </div>

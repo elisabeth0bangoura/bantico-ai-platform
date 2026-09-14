@@ -22,7 +22,7 @@ import {
 } from "firebase/firestore";
 
 import { db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../WorkspaceContext";
+import { useWorkspace } from "../../WorkspaceContext";
 import Charts from "./Charts";
 
 type CampaignStatus = "active" | "paused";

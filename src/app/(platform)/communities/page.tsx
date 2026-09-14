@@ -211,7 +211,19 @@ a {
   width: 7px;
   height: 7px;
   border-radius: 999px;
+  background: var(--fg-1);
+}
+
+.summary-dot.is-connected {
   background: var(--green-4);
+}
+
+.summary-dot.is-disconnected {
+  background: var(--fg-1);
+}
+
+.summary-dot.is-loading {
+  background: var(--fg-1);
 }
 
 .toolbar {
@@ -921,6 +933,11 @@ export default function CommunitiesPage() {
     setLastDiscoveryAtMs,
   ] = useState(0);
 
+  const [
+    redditConnected,
+    setRedditConnected,
+  ] = useState<boolean | null>(null);
+
   useEffect(() => {
     /*
      * WorkspaceContext is the single source of truth.
@@ -931,10 +948,56 @@ export default function CommunitiesPage() {
     setCurrentDiscovery([]);
     setSelectedCommunity(null);
     setLastDiscoveryAtMs(0);
+    setRedditConnected(null);
     setError("");
   }, [
     organisationId,
     workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !workspaceContext
+    ) {
+      setRedditConnected(null);
+      return;
+    }
+
+    const workspaceRef =
+      doc(
+        db,
+        "Organisation",
+        workspaceContext.organisationId,
+        "WorkSpace",
+        workspaceContext.workspaceId,
+      );
+
+    return onSnapshot(
+      workspaceRef,
+      (snapshot) => {
+        const data =
+          snapshot.data() as
+            | Record<string, unknown>
+            | undefined;
+
+        setRedditConnected(
+          data?.redditConnected === true,
+        );
+      },
+      (snapshotError) => {
+        console.error(
+          "[Bantico Communities] Could not load Reddit connection status:",
+          snapshotError,
+        );
+
+        setRedditConnected(false);
+      },
+    );
+  }, [
+    workspaceReady,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
   ]);
 
   useEffect(() => {
@@ -1275,6 +1338,13 @@ export default function CommunitiesPage() {
         return;
       }
 
+      if (redditConnected !== true) {
+        setError(
+          "Connect Reddit before finding communities.",
+        );
+        return;
+      }
+
       setFetching(true);
       setError("");
 
@@ -1431,7 +1501,13 @@ export default function CommunitiesPage() {
               }}
               disabled={
                 !workspaceReady ||
+                redditConnected !== true ||
                 fetching
+              }
+              title={
+                redditConnected === false
+                  ? "Connect Reddit to find communities"
+                  : undefined
               }
             >
               {fetching ? (
@@ -1473,7 +1549,13 @@ export default function CommunitiesPage() {
 
               <div className="summary-meta">
                 <span
-                  className="summary-dot"
+                  className={`summary-dot ${
+                    redditConnected === true
+                      ? "is-connected"
+                      : redditConnected === false
+                        ? "is-disconnected"
+                        : "is-loading"
+                  }`}
                   aria-hidden="true"
                 />
 
@@ -1481,9 +1563,11 @@ export default function CommunitiesPage() {
                   ? `Last fetched ${formatLastSeen(
                       lastDiscoveryAtMs,
                     )}`
-                  : workspaceReady
-                    ? "Firebase connected"
-                    : "Connecting…"}
+                  : redditConnected === true
+                    ? "Reddit connected"
+                    : redditConnected === false
+                      ? "Reddit not connected"
+                      : "Checking Reddit connection…"}
               </div>
             </div>
 
@@ -1741,13 +1825,19 @@ export default function CommunitiesPage() {
                   <div className="empty-title">
                     {search
                       ? "No communities match your search"
-                      : "No communities found yet"}
+                      : redditConnected === false
+                        ? "Connect Reddit to discover communities"
+                        : "No communities found yet"}
                   </div>
 
                   <div className="empty-copy">
                     {search
                       ? "Try a different community name, topic, or keyword."
-                      : "Click “Find communities” to discover Reddit communities that match the business profile saved for this workspace."}
+                      : redditConnected === false
+                        ? "Once Reddit is connected, Bantico can find communities that match this business and use them for Post Outreach."
+                        : redditConnected === null
+                          ? "Checking the Reddit connection for this workspace…"
+                          : "Click “Find communities” to discover Reddit communities that match the business profile saved for this workspace."}
                   </div>
                 </div>
               )}

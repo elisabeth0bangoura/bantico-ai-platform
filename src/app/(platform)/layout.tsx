@@ -13,6 +13,7 @@ import { usePathname } from "next/navigation";
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import { WorkspaceProvider } from "./WorkspaceContext";
 import MainSidebar from "./MainSidebar";
+import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
@@ -33,7 +34,7 @@ function findDesktopSidebar(): HTMLElement | null {
     return markedSidebar;
   }
 
-  // Fallback for older sidebar versions.
+  // Fallback for older sidebar versions and the settings sidebar.
   const sidebars = Array.from(
     document.querySelectorAll<HTMLElement>(
       "aside",
@@ -70,6 +71,12 @@ function PlatformShell({
   const pathname =
     usePathname();
 
+  const isSettingsRoute =
+    pathname === "/settings" ||
+    pathname?.startsWith(
+      "/settings/",
+    );
+
   const mainRef =
     useRef<HTMLElement | null>(
       null,
@@ -87,7 +94,7 @@ function PlatformShell({
     DEFAULT_DESKTOP_SIDEBAR_WIDTH,
   );
 
-  /*
+  /**
    * Reset the main page scroll
    * whenever the route changes.
    */
@@ -154,7 +161,7 @@ function PlatformShell({
     };
   }, [pathname]);
 
-  /*
+  /**
    * Measure the real sidebar width
    * so the platform content always
    * sits directly beside it.
@@ -211,7 +218,6 @@ function PlatformShell({
         setMeasuredWidth(
           DEFAULT_DESKTOP_SIDEBAR_WIDTH,
         );
-
         return;
       }
 
@@ -246,6 +252,7 @@ function PlatformShell({
         sidebarResizeObserver
       ) {
         measure();
+
         return true;
       }
 
@@ -277,6 +284,7 @@ function PlatformShell({
           !activeSidebar.isConnected
         ) {
           attachToSidebar();
+
           return;
         }
 
@@ -336,7 +344,6 @@ function PlatformShell({
       );
 
       sidebarResizeObserver?.disconnect();
-
       bodyMutationObserver?.disconnect();
     };
   }, [pathname]);
@@ -371,7 +378,11 @@ function PlatformShell({
       `}</style>
 
       <Suspense fallback={null}>
-        <MainSidebar />
+        {isSettingsRoute ? (
+          <SettingsSidebar />
+        ) : (
+          <MainSidebar />
+        )}
       </Suspense>
 
       <main

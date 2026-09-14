@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { type User } from "firebase/auth";
 import {
   collection,
+  doc,
   onSnapshot,
 } from "firebase/firestore";
 
@@ -215,6 +216,13 @@ button {
 .icon-button:hover {
   background: var(--bg-a1);
   color: var(--fg-4);
+}
+
+.icon-button:disabled {
+  opacity: .45;
+  cursor: default;
+  background: var(--background);
+  color: var(--fg-2);
 }
 
 .inbox-tabs {
@@ -921,6 +929,11 @@ button {
 }
 
 .composer textarea::placeholder {
+  color: var(--fg-2);
+}
+
+.composer textarea:disabled {
+  cursor: default;
   color: var(--fg-2);
 }
 
@@ -1679,6 +1692,8 @@ export default function BanticoInboxPage() {
     useState<Record<string, Message[]>>({});
   const [inboxLoading, setInboxLoading] = useState(true);
   const [inboxError, setInboxError] = useState("");
+  const [redditConnected, setRedditConnected] =
+    useState<boolean | null>(null);
   const [sendingMessage, setSendingMessage] = useState(false);
   const [sendError, setSendError] = useState("");
 
@@ -1687,6 +1702,44 @@ export default function BanticoInboxPage() {
     "😍", "🥰", "😎", "🤝", "👍", "🙏", "🔥", "🚀",
     "💯", "✨", "🎉", "👀", "💬", "❤️", "✅", "🙌",
   ];
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setRedditConnected(null);
+      return;
+    }
+
+    const workspaceRef = doc(
+      db,
+      "Organisation",
+      workspaceContext.organisationId,
+      "WorkSpace",
+      workspaceContext.workspaceId
+    );
+
+    return onSnapshot(
+      workspaceRef,
+      (snapshot) => {
+        const data = snapshot.data() as
+          | Record<string, unknown>
+          | undefined;
+
+        setRedditConnected(
+          data?.redditConnected === true
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Inbox] Could not load Reddit connection status:",
+          error
+        );
+        setRedditConnected(false);
+      }
+    );
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     /*
@@ -1729,7 +1782,11 @@ export default function BanticoInboxPage() {
   ]);
 
   useEffect(() => {
-    if (!workspaceContext || !user) {
+    if (
+      !workspaceContext ||
+      !user ||
+      redditConnected !== true
+    ) {
       return;
     }
 
@@ -1849,6 +1906,7 @@ export default function BanticoInboxPage() {
     };
   }, [
     user?.uid,
+    redditConnected,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -2355,6 +2413,13 @@ export default function BanticoInboxPage() {
       return;
     }
 
+    if (redditConnected !== true) {
+      setSendError(
+        "Connect Reddit before sending messages."
+      );
+      return;
+    }
+
     const conversationId =
       cleanId(selected.zernioConversationId);
 
@@ -2399,6 +2464,31 @@ export default function BanticoInboxPage() {
     }
   };
 
+  const primaryEmptyText =
+    redditConnected === null
+      ? "Checking Reddit connection…"
+      : redditConnected === false
+        ? "Connect Reddit to sync conversations."
+        : "No Reddit conversations yet.";
+
+  const emptyChatTitle =
+    redditConnected === null
+      ? "Checking your inbox"
+      : redditConnected === false
+        ? "Connect Reddit"
+        : conversations.length === 0
+          ? "No conversations yet"
+          : "Your messages";
+
+  const emptyChatCopy =
+    redditConnected === null
+      ? "Bantico is checking this workspace."
+      : redditConnected === false
+        ? "Connect a Reddit account to sync outreach conversations and replies into Bantico."
+        : conversations.length === 0
+          ? "Replies from your Reddit outreach will appear here as soon as prospects respond."
+          : "Select a conversation to view and reply.";
+
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
@@ -2416,6 +2506,14 @@ export default function BanticoInboxPage() {
                 className="icon-button"
                 type="button"
                 aria-label="New message"
+                title={
+                  redditConnected === false
+                    ? "Connect Reddit first"
+                    : "New message"
+                }
+                disabled={
+                  redditConnected !== true
+                }
               >
                 <ComposeIcon />
               </button>
@@ -2498,7 +2596,7 @@ export default function BanticoInboxPage() {
                   }}
                 >
                   {tab === "primary"
-                    ? "No Reddit conversations yet."
+                    ? primaryEmptyText
                     : `No ${tab} conversations.`}
                 </div>
               ) : null}
@@ -2709,6 +2807,7 @@ export default function BanticoInboxPage() {
                       }}
                       placeholder={`Message ${selected.name}`}
                       rows={1}
+                      disabled={redditConnected !== true}
                     />
 
                     <button
@@ -2720,6 +2819,7 @@ export default function BanticoInboxPage() {
                       }}
                       disabled={
                         sendingMessage ||
+                        redditConnected !== true ||
                         !draft.trim()
                       }
                     >
@@ -2734,9 +2834,11 @@ export default function BanticoInboxPage() {
                   <div className="empty-chat-icon">
                     <ComposeIcon />
                   </div>
-                  <div className="empty-chat-title">Your messages</div>
+                  <div className="empty-chat-title">
+                    {emptyChatTitle}
+                  </div>
                   <div className="empty-chat-copy">
-                    Select a conversation or start a new message.
+                    {emptyChatCopy}
                   </div>
                 </div>
               </div>

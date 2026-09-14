@@ -3112,6 +3112,10 @@ svg {
   background:#fff;
 }
 
+.post-best-card.empty {
+  min-height:150px;
+}
+
 .post-best-empty {
   min-height:260px;
   display:flex;
@@ -3121,6 +3125,11 @@ svg {
   gap:6px;
   color:var(--fg-2);
   text-align:center;
+}
+
+.post-best-card.empty .post-best-empty {
+  min-height:150px;
+  padding:24px;
 }
 
 .post-best-empty-icon {
@@ -4918,12 +4927,14 @@ function PostMetricCard({
   values,
   range,
   period,
+  emptyText = "No activity in this period",
 }: {
   label: string;
   value: number;
   values: number[];
   range: { start: number; end: number };
   period: CampaignPeriod;
+  emptyText?: string;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const maxValue = Math.max(...values, 0);
@@ -5065,7 +5076,7 @@ function PostMetricCard({
           </div>
         ) : (
           <div className="post-metric-empty">
-            No activity yet
+            {emptyText}
           </div>
         )}
 
@@ -5183,6 +5194,15 @@ function PostOutreachDashboard({
     .filter((post) => post.listStatus === "published" && getPostEngagement(post) > 0)
     .sort((a, b) => getPostEngagement(b) - getPostEngagement(a))
     .slice(0, 5);
+
+  const hasAnyPosts = posts.length > 0;
+  const hasPublishedPosts = posts.some(
+    (post) => post.listStatus === "published",
+  );
+
+  const metricEmptyText = hasAnyPosts
+    ? "No activity in this period"
+    : "Create a draft to start";
 
   return (
     <div className="post-dashboard">
@@ -5363,6 +5383,7 @@ function PostOutreachDashboard({
               )}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
@@ -5375,6 +5396,7 @@ function PostOutreachDashboard({
               )}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
@@ -5387,6 +5409,7 @@ function PostOutreachDashboard({
               )}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
@@ -5399,6 +5422,7 @@ function PostOutreachDashboard({
               )}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
@@ -5411,6 +5435,7 @@ function PostOutreachDashboard({
               )}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
           </div>
         </div>
@@ -5420,12 +5445,24 @@ function PostOutreachDashboard({
         <div className="post-section-heading-row">
           <h2>Best performing</h2>
         </div>
-        <div className="post-best-card">
+        <div
+          className={`post-best-card ${
+            bestPerforming.length === 0 ? "empty" : ""
+          }`}
+        >
           {bestPerforming.length === 0 ? (
             <div className="post-best-empty">
               <div className="post-best-empty-icon">↗</div>
-              <strong>No performance data yet</strong>
-              <span>Published posts will appear here once engagement data is available.</span>
+              <strong>
+                {hasPublishedPosts
+                  ? "Waiting for engagement"
+                  : "No published posts yet"}
+              </strong>
+              <span>
+                {hasPublishedPosts
+                  ? "Performance will appear here once published posts receive engagement."
+                  : "Create and publish your first Reddit post to start tracking performance."}
+              </span>
             </div>
           ) : (
             <div className="post-best-list">
@@ -7599,7 +7636,11 @@ export default function DraftsPage() {
 
                 {visiblePosts.length === 0 ? (
                   <div className="post-table-empty">
-                    {workspaceReady ? "No posts found" : "Loading posts…"}
+                    {workspaceReady
+                      ? postOutreachPosts.length === 0
+                        ? "No posts yet. Create a draft to start Post Outreach."
+                        : "No posts match these filters."
+                      : "Loading posts…"}
                   </div>
                 ) : null}
               </div>

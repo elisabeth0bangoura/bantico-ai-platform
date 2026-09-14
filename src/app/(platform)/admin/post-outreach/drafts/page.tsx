@@ -27,7 +27,7 @@ import {
 } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../WorkspaceContext";
+import { useWorkspace } from "../../../WorkspaceContext";
 import DraftPostPanel, { type DraftPost } from "./panel";
 
 type CampaignStatus = "active" | "paused" | "completed";

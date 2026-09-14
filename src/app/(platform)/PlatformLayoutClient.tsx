@@ -8,14 +8,15 @@ import React, {
   useState,
 } from "react";
 import { usePathname } from "next/navigation";
-
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import { WorkspaceProvider } from "./WorkspaceContext";
 import MainSidebar from "./MainSidebar";
+import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
+const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
 function findDesktopSidebar(): HTMLElement | null {
   if (typeof document === "undefined") return null;
@@ -54,12 +55,17 @@ function PlatformShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-
   const mainRef = useRef<HTMLElement | null>(null);
   const previousPathnameRef = useRef<string | null>(null);
 
+  const isSettingsRoute =
+    pathname === "/settings" ||
+    pathname?.startsWith("/settings/");
+
   const [sidebarWidth, setSidebarWidth] = useState(
-    DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+    isSettingsRoute
+      ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
+      : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
   );
 
   useEffect(() => {
@@ -106,12 +112,39 @@ function PlatformShell({
   }, [pathname]);
 
   useLayoutEffect(() => {
+    /*
+     * Settings uses its own dedicated 250px fixed sidebar.
+     * Do not run the normal 48px rail measurement there.
+     */
+    if (isSettingsRoute) {
+      const updateSettingsWidth = () => {
+        setSidebarWidth(
+          window.innerWidth < DESKTOP_BREAKPOINT
+            ? 0
+            : SETTINGS_DESKTOP_SIDEBAR_WIDTH,
+        );
+      };
+
+      updateSettingsWidth();
+
+      window.addEventListener("resize", updateSettingsWidth, {
+        passive: true,
+      });
+
+      return () => {
+        window.removeEventListener(
+          "resize",
+          updateSettingsWidth,
+        );
+      };
+    }
+
     let activeSidebar: HTMLElement | null = null;
     let sidebarResizeObserver: ResizeObserver | null = null;
     let bodyMutationObserver: MutationObserver | null = null;
 
     const setMeasuredWidth = (_nextWidth: number) => {
-      /*
+      /**
        * Always reserve only the 48px collapsed rail.
        * The expanded sidebar is a fixed overlay and must never resize/move
        * the page content.
@@ -164,11 +197,10 @@ function PlatformShell({
 
       activeSidebar = nextSidebar;
       sidebarResizeObserver?.disconnect();
-
       sidebarResizeObserver = new ResizeObserver(measure);
       sidebarResizeObserver.observe(nextSidebar);
-
       measure();
+
       return true;
     };
 
@@ -211,7 +243,7 @@ function PlatformShell({
       sidebarResizeObserver?.disconnect();
       bodyMutationObserver?.disconnect();
     };
-  }, [pathname]);
+  }, [pathname, isSettingsRoute]);
 
   return (
     <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-white text-[#252525]">
@@ -235,7 +267,11 @@ function PlatformShell({
       `}</style>
 
       <Suspense fallback={null}>
-        <MainSidebar />
+        {isSettingsRoute ? (
+          <SettingsSidebar />
+        ) : (
+          <MainSidebar />
+        )}
       </Suspense>
 
       <main
@@ -249,7 +285,8 @@ function PlatformShell({
           {
             WebkitOverflowScrolling: "touch",
             backgroundColor: "#ffffff",
-            ["--bantico-sidebar-width" as string]: `${sidebarWidth}px`,
+            ["--bantico-sidebar-width" as string]:
+              `${sidebarWidth}px`,
           } as React.CSSProperties
         }
       >

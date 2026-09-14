@@ -386,6 +386,10 @@ svg {
   width: 7px;
   height: 7px;
   border-radius: 999px;
+  background: var(--fg-1);
+}
+
+.automation-summary-dot.active {
   background: var(--green-4);
 }
 
@@ -559,6 +563,16 @@ svg {
 .flow-row:hover,
 .message-row:hover {
   background: #fafafa;
+}
+
+.flow-row.read-only,
+.message-row.read-only {
+  cursor: default;
+}
+
+.flow-row.read-only:hover,
+.message-row.read-only:hover {
+  background: #fff;
 }
 
 .row-primary {
@@ -820,6 +834,7 @@ export default function AutomationPage() {
     loading: workspaceLoading,
     organisationId,
     workspaceId,
+    isInternalAdmin,
   } = useWorkspace();
 
   const workspaceContext =
@@ -994,7 +1009,11 @@ export default function AutomationPage() {
 
   const draftFlowCount = flows.length - activeFlowCount;
 
+  const canManageAutomation = Boolean(isInternalAdmin);
+
   const openFlow = (flow: AutomationFlowRecord) => {
+    if (!canManageAutomation) return;
+
     router.push(`/automation/flow/${encodeURIComponent(flow.id)}`);
   };
 
@@ -1079,29 +1098,33 @@ export default function AutomationPage() {
               </h1>
 
               <p className="automation-subtitle">
-                Create outreach flows and manage the messages used inside them.
+                {canManageAutomation
+                  ? "Create outreach flows and manage the messages used inside them."
+                  : "View the outreach flows and messages Bantico manages for your workspace."}
               </p>
             </div>
 
-            <button
-              type="button"
-              className="new-flow-button"
-              onClick={() => {
-                if (activeTab === "messages") {
-                  router.push("/automation/messages");
-                  return;
-                }
+            {canManageAutomation ? (
+              <button
+                type="button"
+                className="new-flow-button"
+                onClick={() => {
+                  if (activeTab === "messages") {
+                    router.push("/automation/messages");
+                    return;
+                  }
 
-                setCreateFlowOpen(true);
-              }}
-              disabled={!workspaceContext}
-            >
-              <Plus
-                size={14}
-                strokeWidth={1.5}
-              />
-              {activeTab === "messages" ? "New message" : "New flow"}
-            </button>
+                  setCreateFlowOpen(true);
+                }}
+                disabled={!workspaceContext}
+              >
+                <Plus
+                  size={14}
+                  strokeWidth={1.5}
+                />
+                {activeTab === "messages" ? "New message" : "New flow"}
+              </button>
+            ) : null}
           </header>
 
           <section>
@@ -1124,7 +1147,9 @@ export default function AutomationPage() {
 
               <div className="automation-summary-meta">
                 <span
-                  className="automation-summary-dot"
+                  className={`automation-summary-dot ${
+                    activeFlowCount > 0 ? "active" : ""
+                  }`}
                   aria-hidden="true"
                 />
                 {activeFlowCount} active
@@ -1192,7 +1217,13 @@ export default function AutomationPage() {
                   }`}
                   onClick={() => {
                     setQuery("");
-                    router.push("/automation/messages");
+
+                    if (canManageAutomation) {
+                      router.push("/automation/messages");
+                      return;
+                    }
+
+                    setActiveTab("messages");
                   }}
                 >
                   <MessageSquareText
@@ -1229,19 +1260,29 @@ export default function AutomationPage() {
                     filteredFlows.map((flow) => (
                       <div
                         key={flow.id}
-                        role="button"
-                        tabIndex={0}
-                        className="flow-row"
-                        onClick={() => openFlow(flow)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "Enter" ||
-                            event.key === " "
-                          ) {
-                            event.preventDefault();
-                            openFlow(flow);
-                          }
-                        }}
+                        role={canManageAutomation ? "button" : undefined}
+                        tabIndex={canManageAutomation ? 0 : -1}
+                        className={`flow-row ${
+                          canManageAutomation ? "" : "read-only"
+                        }`}
+                        onClick={
+                          canManageAutomation
+                            ? () => openFlow(flow)
+                            : undefined
+                        }
+                        onKeyDown={
+                          canManageAutomation
+                            ? (event) => {
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  openFlow(flow);
+                                }
+                              }
+                            : undefined
+                        }
                       >
                         <div className="row-primary">
                           <span
@@ -1289,29 +1330,33 @@ export default function AutomationPage() {
                           )}
                         </span>
 
-                        <div
-                          onClick={(event) =>
-                            event.stopPropagation()
-                          }
-                          onPointerDown={(event) =>
-                            event.stopPropagation()
-                          }
-                        >
-                          <button
-                            type="button"
-                            className="more-button"
-                            aria-label={`Delete ${flow.name}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setFlowToDelete(flow);
-                            }}
+                        {canManageAutomation ? (
+                          <div
+                            onClick={(event) =>
+                              event.stopPropagation()
+                            }
+                            onPointerDown={(event) =>
+                              event.stopPropagation()
+                            }
                           >
-                            <EllipsisVertical
-                              size={16}
-                              strokeWidth={1.8}
-                            />
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              className="more-button"
+                              aria-label={`Delete ${flow.name}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setFlowToDelete(flow);
+                              }}
+                            >
+                              <EllipsisVertical
+                                size={16}
+                                strokeWidth={1.8}
+                              />
+                            </button>
+                          </div>
+                        ) : (
+                          <span aria-hidden="true" />
+                        )}
                       </div>
                     ))
                   ) : (
@@ -1332,7 +1377,9 @@ export default function AutomationPage() {
                       <div className="empty-copy">
                         {query
                           ? "Try another flow name."
-                          : "Create your first automation flow."}
+                          : canManageAutomation
+                            ? "Create your first automation flow."
+                            : "No automation flows have been set up yet. Bantico-managed outreach automations will appear here."}
                       </div>
                     </div>
                   )}
@@ -1363,40 +1410,50 @@ export default function AutomationPage() {
                       (message) => (
                         <div
                           key={message.id}
-                          role="button"
-                          tabIndex={0}
-                          className="message-row"
-                          onClick={() => {
-                            const flow = flows.find(
-                              (item) =>
-                                item.id ===
-                                message.flowId,
-                            );
+                          role={canManageAutomation ? "button" : undefined}
+                          tabIndex={canManageAutomation ? 0 : -1}
+                          className={`message-row ${
+                            canManageAutomation ? "" : "read-only"
+                          }`}
+                          onClick={
+                            canManageAutomation
+                              ? () => {
+                                  const flow = flows.find(
+                                    (item) =>
+                                      item.id ===
+                                      message.flowId,
+                                  );
 
-                            if (flow) {
-                              openFlow(flow);
-                            }
-                          }}
-                          onKeyDown={(event) => {
-                            if (
-                              event.key !== "Enter" &&
-                              event.key !== " "
-                            ) {
-                              return;
-                            }
+                                  if (flow) {
+                                    openFlow(flow);
+                                  }
+                                }
+                              : undefined
+                          }
+                          onKeyDown={
+                            canManageAutomation
+                              ? (event) => {
+                                  if (
+                                    event.key !== "Enter" &&
+                                    event.key !== " "
+                                  ) {
+                                    return;
+                                  }
 
-                            event.preventDefault();
+                                  event.preventDefault();
 
-                            const flow = flows.find(
-                              (item) =>
-                                item.id ===
-                                message.flowId,
-                            );
+                                  const flow = flows.find(
+                                    (item) =>
+                                      item.id ===
+                                      message.flowId,
+                                  );
 
-                            if (flow) {
-                              openFlow(flow);
-                            }
-                          }}
+                                  if (flow) {
+                                    openFlow(flow);
+                                  }
+                                }
+                              : undefined
+                          }
                         >
                           <div className="row-primary">
                             <span
@@ -1464,7 +1521,9 @@ export default function AutomationPage() {
                       <div className="empty-copy">
                         {query
                           ? "Try another message or flow name."
-                          : "Message steps from your flows will appear here."}
+                          : canManageAutomation
+                            ? "Message steps from your flows will appear here."
+                            : "Messages used by Bantico-managed automation flows will appear here."}
                       </div>
                     </div>
                   )}
@@ -1475,25 +1534,29 @@ export default function AutomationPage() {
         </main>
       </div>
 
-      <DeleteFlowModal
-        open={Boolean(flowToDelete)}
-        flowName={flowToDelete?.name}
-        loading={deleteFlowLoading}
-        onClose={() => {
-          if (deleteFlowLoading) return;
-          setFlowToDelete(null);
-        }}
-        onDelete={() => {
-          if (!flowToDelete) return;
-          return deleteFlow(flowToDelete.id);
-        }}
-      />
+      {canManageAutomation ? (
+        <>
+          <DeleteFlowModal
+            open={Boolean(flowToDelete)}
+            flowName={flowToDelete?.name}
+            loading={deleteFlowLoading}
+            onClose={() => {
+              if (deleteFlowLoading) return;
+              setFlowToDelete(null);
+            }}
+            onDelete={() => {
+              if (!flowToDelete) return;
+              return deleteFlow(flowToDelete.id);
+            }}
+          />
 
-      <CreateFlowModal
-        open={createFlowOpen}
-        onClose={() => setCreateFlowOpen(false)}
-        onCreate={createFlow}
-      />
+          <CreateFlowModal
+            open={createFlowOpen}
+            onClose={() => setCreateFlowOpen(false)}
+            onCreate={createFlow}
+          />
+        </>
+      ) : null}
     </>
   );
 }

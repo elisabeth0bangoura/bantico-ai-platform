@@ -3069,6 +3069,37 @@ svg {
   margin:0;
 }
 
+.dm-performance-empty {
+  width:100%;
+  min-height:150px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:28px;
+  border:1px solid rgba(24,25,37,.105);
+  border-radius:8px;
+  background:#fff;
+  text-align:center;
+}
+
+.dm-performance-empty-copy {
+  max-width:430px;
+}
+
+.dm-performance-empty-title {
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.dm-performance-empty-text {
+  margin-top:4px;
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+}
+
 .dm-reports-scroll {
   width:100%;
   overflow-x:auto;
@@ -3559,14 +3590,29 @@ function AcquisitionStatusCard({
   activeCampaigns: number;
   leadDiscoveryRunning: boolean;
 }) {
+  const outreachRunning =
+    activeCampaigns > 0 ||
+    leadDiscoveryRunning;
+
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">
           DM outreach
-          <span className="card-title-muted">running</span>
+          <span className="card-title-muted">
+            {outreachRunning ? "running" : "ready"}
+          </span>
         </div>
-        <span className="visitors-stat-header-badge">Live</span>
+
+        <span
+          className={
+            outreachRunning
+              ? "visitors-stat-header-badge"
+              : "badge"
+          }
+        >
+          {outreachRunning ? "Live" : "Ready"}
+        </span>
       </div>
 
       <div
@@ -3589,7 +3635,9 @@ function AcquisitionStatusCard({
           <span className="action-copy">
             {leadDiscoveryRunning
               ? "Finding new prospects now"
-              : "Finding and monitoring relevant prospects"}
+              : activeCampaigns > 0
+                ? "Monitoring relevant prospects"
+                : "No active campaign yet"}
           </span>
         </div>
 
@@ -3619,7 +3667,9 @@ function AcquisitionStatusCard({
         >
           <span className="action-dot" />
           <span className="action-copy">
-            Post outreach · Ready for scheduled publishing
+            {activeCampaigns > 0
+              ? "Replies and campaign activity will appear here automatically"
+              : "Start a campaign to begin Reddit outreach"}
           </span>
         </div>
       </div>
@@ -4595,6 +4645,7 @@ type DmMetricCardProps = {
   rangeStartMs: number;
   rangeEndMs: number;
   period: string;
+  emptyText?: string;
 };
 
 function formatDmMetricTime(timestamp: number, period: string) {
@@ -4621,6 +4672,7 @@ function DmMetricCard({
   rangeStartMs,
   rangeEndMs,
   period,
+  emptyText = "No activity in this period",
 }: DmMetricCardProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const maxValue = Math.max(...values, 0);
@@ -4761,7 +4813,7 @@ function DmMetricCard({
           </div>
         ) : (
           <div className="dm-no-data">
-            No data for selected period
+            {emptyText}
           </div>
         )}
 
@@ -6543,6 +6595,19 @@ export default function BanticoVisitorsFull() {
         : 0,
   };
 
+  const hasDmOutreachActivity =
+    dashboardStats.leadsFound > 0 ||
+    dashboardStats.dmsSent > 0 ||
+    dashboardStats.replies > 0 ||
+    dashboardStats.interested > 0;
+
+  const dmMetricEmptyText =
+    dashboardCampaigns.some(
+      (campaign) => campaign.active,
+    )
+      ? "Waiting for activity"
+      : "Start a campaign to begin";
+
   const openCampaignModal = () => {
     setCampaignModalResetKey((current) => current + 1);
     setCampaignModalOpen(true);
@@ -6978,6 +7043,7 @@ export default function BanticoVisitorsFull() {
                         rangeStartMs={bucketStart}
                         rangeEndMs={bucketEnd}
                         period={period}
+                        emptyText={dmMetricEmptyText}
                       />
                     ),
                   )}
@@ -6991,25 +7057,41 @@ export default function BanticoVisitorsFull() {
                 <span>{period}</span>
               </div>
 
-              <div className="dm-chart-frame">
-                <Charts
-                  key={period}
-                  timeline="today"
-                  rangeStartMs={
-                    dashboardPeriodRange.start
-                  }
-                  rangeEndMs={
-                    dashboardPeriodRange.end
-                  }
-                  rangeLabel={period}
-                  organisationId={
-                    organisationId
-                  }
-                  workspaceId={
-                    workspaceId
-                  }
-                />
-              </div>
+              {hasDmOutreachActivity ? (
+                <div className="dm-chart-frame">
+                  <Charts
+                    key={period}
+                    timeline="today"
+                    rangeStartMs={
+                      dashboardPeriodRange.start
+                    }
+                    rangeEndMs={
+                      dashboardPeriodRange.end
+                    }
+                    rangeLabel={period}
+                    organisationId={
+                      organisationId
+                    }
+                    workspaceId={
+                      workspaceId
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="dm-performance-empty">
+                  <div className="dm-performance-empty-copy">
+                    <div className="dm-performance-empty-title">
+                      No DM outreach activity yet
+                    </div>
+
+                    <div className="dm-performance-empty-text">
+                      {activeCampaignCount > 0
+                        ? "This campaign is ready. Performance will appear here as outreach is sent and prospects reply."
+                        : "Start a campaign to begin Reddit outreach. Performance will appear here once messages are sent."}
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             <section className="dm-reports-section">

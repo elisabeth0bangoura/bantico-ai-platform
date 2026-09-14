@@ -2533,6 +2533,37 @@ svg {
   margin:0;
 }
 
+.sb-campaign-empty-performance {
+  width:100%;
+  min-height:150px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:28px;
+  border:1px solid rgba(24,25,37,.105);
+  border-radius:8px;
+  background:#fff;
+  text-align:center;
+}
+
+.sb-campaign-empty-performance-copy {
+  max-width:430px;
+}
+
+.sb-campaign-empty-performance-title {
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.sb-campaign-empty-performance-text {
+  margin-top:4px;
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+}
+
 .sb-campaign-list-heading {
   width:100%;
   display:flex;
@@ -3010,7 +3041,7 @@ const STATIC_PERFORMANCE_FILTERS: Array<{
   },
   {
     key: "Outcome",
-    options: ["All outcomes", "Interested", "Not interested"],
+    options: ["All outcomes", "Interested", "Not interested", "Meeting booked"],
   },
 ];
 
@@ -3132,6 +3163,11 @@ function CampaignPerformanceTop({
     0,
   );
 
+  const totalMeetings = campaigns.reduce(
+    (sum, campaign) => sum + campaign.meetings,
+    0,
+  );
+
   /*
    * Revenue still belongs to the overall Bantico dashboard.
    * Campaigns stays focused on the direct-outreach conversion funnel.
@@ -3173,12 +3209,10 @@ function CampaignPerformanceTop({
       ),
     },
     {
-      label: "Reply rate",
-      value: `${Math.round(replyRate * 10) / 10}%`,
-      values: campaigns.map((campaign) =>
-        campaign.sent > 0
-          ? (campaign.replies / campaign.sent) * 100
-          : 0,
+      label: "Meetings booked",
+      value: String(totalMeetings),
+      values: campaigns.map(
+        (campaign) => campaign.meetings,
       ),
     },
   ];
@@ -5057,15 +5091,28 @@ export default function CampaignsPage() {
                 <span>{period}</span>
               </div>
 
-              <div className="sb-campaign-chart-frame">
-                <Charts
-                  key={period}
-                  timeline={campaignPeriodToTimeline(period)}
-                  rangeStartMs={campaignChartRange.start}
-                  rangeEndMs={campaignChartRange.end}
-                  rangeLabel={period}
-                />
-              </div>
+              {campaignsWithRealOutcomes.length > 0 ? (
+                <div className="sb-campaign-chart-frame">
+                  <Charts
+                    key={period}
+                    timeline={campaignPeriodToTimeline(period)}
+                    rangeStartMs={campaignChartRange.start}
+                    rangeEndMs={campaignChartRange.end}
+                    rangeLabel={period}
+                  />
+                </div>
+              ) : (
+                <div className="sb-campaign-empty-performance">
+                  <div className="sb-campaign-empty-performance-copy">
+                    <div className="sb-campaign-empty-performance-title">
+                      No campaign activity yet
+                    </div>
+                    <div className="sb-campaign-empty-performance-text">
+                      Performance will appear here after your first Reddit outreach campaign starts.
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             <div className="sb-campaign-list-heading">
@@ -5294,7 +5341,9 @@ export default function CampaignsPage() {
 
               {visibleCampaigns.length === 0 ? (
                 <div className="campaign-table-empty">
-                  {workspaceReady ? "No campaigns found" : "Loading campaigns…"}
+                  {workspaceReady
+                    ? "No campaigns yet. Start a campaign to begin Reddit outreach."
+                    : "Loading campaigns…"}
                 </div>
               ) : null}
             </div>

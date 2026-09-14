@@ -2015,7 +2015,7 @@ export function VisitorsChartView({
             "linear-gradient(to left, var(--background, #fff) 0%, rgba(255,255,255,0) 100%)",
         }}
       />
-    </div>
+     </div>
   );
 }
 

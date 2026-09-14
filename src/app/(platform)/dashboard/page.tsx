@@ -114,6 +114,8 @@ type CompanySpaceProfile = {
   logoUrl: string;
 };
 
+type RedditConnectionState = "loading" | "connected" | "disconnected";
+
 type DashboardPostOutreachPost = {
   id: string;
   status: string;
@@ -3099,6 +3101,134 @@ svg {
   .sb-company-map { min-height:240px; }
 }
 
+/* Customer-facing acquisition status */
+.sb-customer-status-wrap {
+  width: 100%;
+  padding: 0 28px;
+}
+
+.sb-customer-status {
+  width: 100%;
+  min-height: 66px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px 16px;
+  border: 1px solid rgba(24,25,37,.10);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sb-customer-status.connected {
+  background: #fbfefc;
+  border-color: rgba(34,197,94,.18);
+}
+
+.sb-customer-status.disconnected {
+  background: #fffdf8;
+  border-color: rgba(245,158,11,.22);
+}
+
+.sb-customer-status-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sb-customer-status-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.10);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--fg-3);
+}
+
+.sb-customer-status.connected .sb-customer-status-icon {
+  color: #16a34a;
+}
+
+.sb-customer-status.disconnected .sb-customer-status-icon {
+  color: #d97706;
+}
+
+.sb-customer-status-copy {
+  min-width: 0;
+}
+
+.sb-customer-status-title {
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.sb-customer-status-description {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.sb-customer-status-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.sb-customer-status-badge i {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--gray-3);
+}
+
+.sb-customer-status.connected .sb-customer-status-badge i {
+  background: var(--green-4);
+}
+
+.sb-customer-status.disconnected .sb-customer-status-badge i {
+  background: #f59e0b;
+}
+
+.sb-chart-empty {
+  width: 100%;
+  min-height: 150px;
+  padding: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+}
+
+@media (max-width: 680px) {
+  .sb-customer-status-wrap {
+    padding: 0 18px;
+  }
+
+  .sb-customer-status {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
 /* Supabase-style dashboard refresh */
 .v-container {
   width: 100%;
@@ -3874,6 +4004,7 @@ function SupabaseMetricCard({
   range,
   meta,
   tooltipLabel,
+  emptyText = "No activity",
 }: {
   label: string;
   value: string;
@@ -3881,6 +4012,7 @@ function SupabaseMetricCard({
   range: { start: number; end: number };
   meta?: string;
   tooltipLabel?: string;
+  emptyText?: string;
 }) {
   const [hoveredBucketIndex, setHoveredBucketIndex] = useState<number | null>(null);
   const buckets = buildSupabaseMetricBuckets(events, range);
@@ -3955,7 +4087,7 @@ function SupabaseMetricCard({
         ) : null}
 
         {!hasActivity ? (
-          <div className="sb-metric-empty">No activity</div>
+          <div className="sb-metric-empty">{emptyText}</div>
         ) : null}
 
         <div className="sb-metric-axis">
@@ -5431,6 +5563,9 @@ export default function BanticoVisitorsFull() {
     logoUrl: "",
   });
 
+  const [redditConnectionState, setRedditConnectionState] =
+    useState<RedditConnectionState>("loading");
+
   const {
     organisationId,
     workspaceId,
@@ -5459,6 +5594,61 @@ export default function BanticoVisitorsFull() {
       organisationId &&
       workspaceId
   );
+
+  useEffect(() => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setRedditConnectionState("loading");
+      return;
+    }
+
+    const redditIntegrationRef = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+      "Integrations",
+      "reddit",
+    );
+
+    const unsubscribe = onSnapshot(
+      redditIntegrationRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setRedditConnectionState("disconnected");
+          return;
+        }
+
+        const data = snapshot.data() as Record<string, unknown>;
+        const connected =
+          data.connected === true ||
+          String(data.connectionStatus || "")
+            .trim()
+            .toLowerCase() === "connected";
+
+        setRedditConnectionState(
+          connected ? "connected" : "disconnected",
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not read Reddit integration:",
+          error,
+        );
+        setRedditConnectionState("disconnected");
+      },
+    );
+
+    return unsubscribe;
+  }, [
+    user?.uid,
+    organisationId,
+    workspaceId,
+  ]);
 
   useEffect(() => {
     if (
@@ -8563,6 +8753,22 @@ export default function BanticoVisitorsFull() {
         : 0,
   };
 
+  const redditConnected =
+    redditConnectionState === "connected";
+
+  const dashboardHasAcquisitionActivity =
+    dashboardStats.leadsFound > 0 ||
+    dashboardStats.prospectsContacted > 0 ||
+    dashboardStats.replies > 0 ||
+    dashboardStats.interested > 0;
+
+  const dashboardMetricEmptyText =
+    redditConnectionState === "loading"
+      ? "Checking activity…"
+      : redditConnected
+        ? "Waiting for activity"
+        : "Connect Reddit to start";
+
   const openCampaignModal = () => {
     setCampaignModalResetKey((current) => current + 1);
     setCampaignModalOpen(true);
@@ -8766,6 +8972,67 @@ export default function BanticoVisitorsFull() {
                     </span>
                   </div>
                 </div>
+              </div>
+            </section>
+
+            <section
+              className="sb-customer-status-wrap"
+              aria-label="Bantico workspace status"
+            >
+              <div
+                className={`sb-customer-status ${
+                  redditConnectionState === "connected"
+                    ? "connected"
+                    : redditConnectionState === "disconnected"
+                      ? "disconnected"
+                      : ""
+                }`}
+              >
+                <div className="sb-customer-status-main">
+                  <span
+                    className="sb-customer-status-icon"
+                    aria-hidden="true"
+                  >
+                    {redditConnected ? (
+                      <CheckCircle2
+                        size={18}
+                        strokeWidth={1.6}
+                      />
+                    ) : (
+                      <Globe2
+                        size={18}
+                        strokeWidth={1.6}
+                      />
+                    )}
+                  </span>
+
+                  <div className="sb-customer-status-copy">
+                    <div className="sb-customer-status-title">
+                      {redditConnectionState === "loading"
+                        ? "Checking Reddit connection"
+                        : redditConnected
+                          ? "Reddit connected"
+                          : "Connect Reddit to start customer acquisition"}
+                    </div>
+
+                    <div className="sb-customer-status-description">
+                      {redditConnectionState === "loading"
+                        ? "Bantico is checking this workspace connection."
+                        : redditConnected
+                          ? "Bantico can source prospects, run Reddit outreach and sync replies for this workspace."
+                          : "Use Connect in the top bar to connect the Reddit account this company wants Bantico to use."}
+                    </div>
+                  </div>
+                </div>
+
+                <span className="sb-customer-status-badge">
+                  <i aria-hidden="true" />
+                  {redditConnectionState === "loading"
+                    ? "Checking"
+                    : redditConnected
+                      ? "Ready"
+                      : "Action required"}
+                </span>
               </div>
             </section>
 
@@ -8985,6 +9252,7 @@ export default function BanticoVisitorsFull() {
                     atMs: lead.foundAtMs,
                   }))}
                   range={dashboardPeriodRange}
+                  emptyText={dashboardMetricEmptyText}
                 />
 
                 <SupabaseMetricCard
@@ -8995,6 +9263,7 @@ export default function BanticoVisitorsFull() {
                   meta="Unique prospects"
                   events={periodContactedProspectEvents}
                   range={dashboardPeriodRange}
+                  emptyText={dashboardMetricEmptyText}
                 />
 
                 <SupabaseMetricCard
@@ -9005,6 +9274,7 @@ export default function BanticoVisitorsFull() {
                   meta="Unique prospects"
                   events={periodResponseEvents}
                   range={dashboardPeriodRange}
+                  emptyText={dashboardMetricEmptyText}
                 />
 
                 <SupabaseMetricCard
@@ -9022,6 +9292,7 @@ export default function BanticoVisitorsFull() {
                       atMs: reply.atMs,
                     }))}
                   range={dashboardPeriodRange}
+                  emptyText={dashboardMetricEmptyText}
                 />
 
                 <SupabaseMetricCard
@@ -9035,6 +9306,7 @@ export default function BanticoVisitorsFull() {
                   events={periodResponseEvents}
                   range={dashboardPeriodRange}
                   tooltipLabel="Responses"
+                  emptyText={dashboardMetricEmptyText}
                 />
               </div>
             </section>
@@ -9092,17 +9364,27 @@ export default function BanticoVisitorsFull() {
                 <div className="sb-section-action">{period}</div>
               </div>
 
-              <div className="sb-chart-panel">
-                <Charts
-                  key={period}
-                  timeline="today"
-                  rangeStartMs={dashboardPeriodRange.start}
-                  rangeEndMs={dashboardPeriodRange.end}
-                  rangeLabel={period}
-                  organisationId={organisationId}
-                  workspaceId={workspaceId}
-                />
-              </div>
+              {dashboardHasAcquisitionActivity ? (
+                <div className="sb-chart-panel">
+                  <Charts
+                    key={period}
+                    timeline="today"
+                    rangeStartMs={dashboardPeriodRange.start}
+                    rangeEndMs={dashboardPeriodRange.end}
+                    rangeLabel={period}
+                    organisationId={organisationId}
+                    workspaceId={workspaceId}
+                  />
+                </div>
+              ) : (
+                <div className="sb-chart-empty">
+                  {redditConnectionState === "loading"
+                    ? "Checking acquisition activity…"
+                    : redditConnected
+                      ? "No acquisition activity in this period yet. Results will appear here as Bantico finds and contacts prospects."
+                      : "Connect Reddit to start acquisition reporting for this workspace."}
+                </div>
+              )}
             </section>
 
             <section
@@ -9308,7 +9590,7 @@ export default function BanticoVisitorsFull() {
                 />
 
                 <PerformanceStatCard
-                  title="High-intent prospects"
+                  title="Qualified prospects"
                   value={String(
                     currentHighIntentLeads.length,
                   )}

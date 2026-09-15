@@ -33,6 +33,8 @@ export type DraftPost = {
   status: string;
   createdAtMs: number;
   updatedAtMs: number;
+  scheduledForMs?: number;
+  timezone?: string;
 };
 
 type WorkspaceContext = {

@@ -33,6 +33,10 @@ export type DraftPost = {
   status: string;
   createdAtMs: number;
   updatedAtMs: number;
+  scheduledForMs?: number;
+  timezone?: string;
+  redditUrl?: string;
+  zernioPostId?: string;
 };
 
 type WorkspaceContext = {
@@ -498,6 +502,9 @@ export default function DraftPostPanel({
       cleanString(draft.subreddit).replace(/^r\//i, "") === selectedCommunity &&
       draft.communityRulesAvailable === true);
 
+  const isScheduledDraft =
+    cleanString(draft?.status).toLowerCase() === "scheduled";
+
   const selectedPostTypeLabel = useMemo(
     () =>
       POST_TYPES.find((type) => type.value === selectedPostType)?.label ||
@@ -669,6 +676,13 @@ export default function DraftPostPanel({
       return;
     }
 
+    if (isScheduledDraft) {
+      setError(
+        "This post is already scheduled. Use Update schedule to save the changes with a new schedule.",
+      );
+      return;
+    }
+
     setSaving(true);
     setError("");
 
@@ -768,15 +782,17 @@ export default function DraftPostPanel({
                         {generating ? "Generating…" : "Regenerate"}
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={saveDraft}
-                        disabled={saving}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F5] px-3.5 text-[13px] font-medium text-[#575757] transition hover:bg-[#ECECEE] disabled:opacity-50"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        {saving ? "Saving…" : "Save draft"}
-                      </button>
+                      {!isScheduledDraft ? (
+                        <button
+                          type="button"
+                          onClick={saveDraft}
+                          disabled={saving}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F5] px-3.5 text-[13px] font-medium text-[#575757] transition hover:bg-[#ECECEE] disabled:opacity-50"
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          {saving ? "Saving…" : "Save draft"}
+                        </button>
+                      ) : null}
 
                     </>
                   ) : (
@@ -798,7 +814,7 @@ export default function DraftPostPanel({
                     className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F5] px-3.5 text-[13px] font-medium text-[#575757] transition hover:bg-[#ECECEE] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <CalendarDays className="h-3.5 w-3.5" />
-                    Schedule
+                    {isScheduledDraft ? "Update schedule" : "Schedule"}
                   </button>
 
                   <button

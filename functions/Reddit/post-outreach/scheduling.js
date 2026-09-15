@@ -15,6 +15,7 @@ const {
   nowTimestamp,
 } = require("./shared");
 
+
 const POST_PROVIDER_API_BASE_URL = "https://zernio.com/api/v1";
 
 function composeRedditContent(title, body) {
@@ -135,6 +136,1229 @@ async function deleteRemoteScheduledPost(apiKey, providerPostId) {
   }
 }
 
+
+async function unpublishRemotePublishedPost(apiKey, providerPostId) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60000);
+
+  try {
+    const response = await fetch(
+      `${POST_PROVIDER_API_BASE_URL}/posts/${encodeURIComponent(providerPostId)}/unpublish`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          platform: "reddit",
+        }),
+        signal: controller.signal,
+      },
+    );
+
+    const raw = await response.text();
+
+    let body = null;
+    try {
+      body = raw ? JSON.parse(raw) : null;
+    } catch {
+      body = null;
+    }
+
+    if (!response.ok) {
+      const error = new Error(
+        providerDeleteErrorMessage(body, raw, response.status),
+      );
+      error.status = response.status;
+      error.body = body;
+      throw error;
+    }
+
+    return body;
+  } catch (error) {
+    if (
+      error?.name === "AbortError" ||
+      /aborted|aborterror/i.test(error?.message || "")
+    ) {
+      const timeoutError = new Error(
+        "The published Reddit post deletion request timed out.",
+      );
+      timeoutError.status = 408;
+      throw timeoutError;
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getRedditPlatformResult(providerPost) {
+  return Array.isArray(providerPost?.platforms)
+    ? providerPost.platforms.find(
+        (item) => item?.platform === "reddit",
+      ) || null
+    : null;
+}
+
+
+async function refreshStoredPostFromProvider({
+  ref,
+  existing,
+  apiKey,
+}) {
+  const zernioPostId = cleanString(existing.zernioPostId);
+
+  if (!zernioPostId) {
+    return {
+      success: false,
+      skipped: true,
+      errorCode: "missing-remote-id",
+      error: "This post is missing its Zernio post ID.",
+    };
+  }
+
+  const payload = await zernioGet(
+    `/posts/${encodeURIComponent(zernioPostId)}`,
+    apiKey,
+  );
+
+  const providerPost = extractZernioPost(payload);
+  const platformResult = getRedditPlatformResult(providerPost);
+
+  const update = {
+    status:
+      cleanString(providerPost?.status) ||
+      cleanString(existing.status) ||
+      "unknown",
+    updatedAt: nowTimestamp(),
+    lastError: null,
+  };
+
+  if (platformResult?.status) {
+    update.redditPlatformStatus = cleanString(
+      platformResult.status,
+    );
+  }
+
+  if (platformResult?.platformPostId) {
+    update.redditPlatformPostId = cleanString(
+      platformResult.platformPostId,
+    );
+  }
+
+  if (platformResult?.platformPostUrl) {
+    update.redditUrl = platformResult.platformPostUrl;
+  }
+
+  if (platformResult?.publishedAt) {
+    update.publishedAt = platformResult.publishedAt;
+  }
+
+  const providerError =
+    cleanString(platformResult?.errorMessage) ||
+    cleanString(providerPost?.errorMessage);
+
+  if (providerError) {
+    update.lastError = providerError;
+  }
+
+  await ref.set(update, { merge: true });
+
+  return {
+    success: true,
+    zernioPostId,
+    ...update,
+    providerPost,
+  };
+}
+
+
+function redditPlatformEntry(post) {
+  return Array.isArray(post?.platforms)
+    ? post.platforms.find(
+        (item) =>
+          cleanString(item?.platform).toLowerCase() === "reddit",
+      ) || null
+    : null;
+}
+
+function platformAccountId(platform) {
+  const value = platform?.accountId;
+
+  if (typeof value === "string") {
+    return cleanString(value);
+  }
+
+  if (value && typeof value === "object") {
+    return cleanString(value._id || value.id);
+  }
+
+  return "";
+}
+
+function splitStoredRedditContent(post) {
+  const explicitTitle = cleanString(post?.title);
+  const content = cleanString(post?.content);
+
+  if (explicitTitle) {
+    return {
+      title: explicitTitle,
+      body: content,
+    };
+  }
+
+  if (!content) {
+    return {
+      title: "Reddit post",
+      body: "",
+    };
+  }
+
+  const parts = content.split(/\n\s*\n/);
+  const title = cleanString(parts.shift()).slice(0, 300);
+  const body = parts.join("\n\n").trim();
+
+  return {
+    title: title || "Reddit post",
+    body,
+  };
+}
+
+function subredditFromZernioPost(post, platform) {
+  const candidates = [
+    platform?.platformSpecificData?.subreddit,
+    platform?.platform_specific_data?.subreddit,
+    post?.platformSpecificData?.subreddit,
+    post?.platform_specific_data?.subreddit,
+    post?.subreddit,
+  ];
+
+  for (const candidate of candidates) {
+    const value = cleanString(candidate).replace(/^r\//i, "");
+    if (value) return value;
+  }
+
+  const url = cleanString(platform?.platformPostUrl);
+
+  const match = url.match(/reddit\.com\/r\/([^/]+)/i);
+  return match?.[1] ? decodeURIComponent(match[1]) : "";
+}
+
+async function listZernioRedditPostsForAccount({
+  apiKey,
+  accountId,
+}) {
+  const posts = [];
+  const seen = new Set();
+
+  let page = 1;
+  let pages = 1;
+
+  do {
+    const query = new URLSearchParams({
+      source: "zernio",
+      platform: "reddit",
+      accountId,
+      page: String(page),
+      limit: "500",
+      sortBy: "created-desc",
+    });
+
+    const payload = await zernioGet(
+      `/posts?${query.toString()}`,
+      apiKey,
+    );
+
+    const pagePosts =
+      Array.isArray(payload?.posts)
+        ? payload.posts
+        : Array.isArray(payload?.data?.posts)
+          ? payload.data.posts
+          : [];
+
+    for (const post of pagePosts) {
+      const id = cleanString(post?._id || post?.id);
+
+      if (!id || seen.has(id)) continue;
+
+      const platform = redditPlatformEntry(post);
+      const rowAccountId = platformAccountId(platform);
+
+      if (
+        !platform ||
+        (rowAccountId && rowAccountId !== accountId)
+      ) {
+        continue;
+      }
+
+      seen.add(id);
+      posts.push(post);
+    }
+
+    const pagination =
+      payload?.pagination ||
+      payload?.data?.pagination ||
+      {};
+
+    const parsedPages = Number(pagination.pages);
+    pages =
+      Number.isFinite(parsedPages) && parsedPages > 0
+        ? parsedPages
+        : 1;
+
+    page += 1;
+  } while (page <= pages);
+
+  return posts;
+}
+
+async function backfillZernioPostsIntoWorkspace({
+  workspaceRef,
+  apiKey,
+  accountId,
+}) {
+  const remotePosts =
+    await listZernioRedditPostsForAccount({
+      apiKey,
+      accountId,
+    });
+
+  if (!remotePosts.length) {
+    return {
+      found: 0,
+      created: 0,
+      skipped: 0,
+    };
+  }
+
+  const localSnapshot =
+    await workspaceRef
+      .collection("PostOutreachPosts")
+      .get();
+
+  const localRemoteIds = new Set(
+    localSnapshot.docs
+      .map((document) =>
+        cleanString(
+          document.data()?.zernioPostId,
+        ),
+      )
+      .filter(Boolean),
+  );
+
+  let created = 0;
+  let skipped = 0;
+
+  for (const remotePost of remotePosts) {
+    const providerPostId =
+      cleanString(
+        remotePost?._id ||
+        remotePost?.id,
+      );
+
+    if (!providerPostId) {
+      skipped += 1;
+      continue;
+    }
+
+    if (localRemoteIds.has(providerPostId)) {
+      skipped += 1;
+      continue;
+    }
+
+    const status =
+      cleanString(remotePost?.status)
+        .toLowerCase();
+
+    /*
+     * Only reconstruct rows that belong in the Post Outreach execution list.
+     * Zernio drafts are not Bantico draft-editor records, so do not import them.
+     */
+    if (
+      ![
+        "scheduled",
+        "publishing",
+        "published",
+        "failed",
+        "partial",
+      ].includes(status)
+    ) {
+      skipped += 1;
+      continue;
+    }
+
+    const platform =
+      redditPlatformEntry(remotePost);
+
+    if (!platform) {
+      skipped += 1;
+      continue;
+    }
+
+    const content =
+      splitStoredRedditContent(remotePost);
+
+    const subreddit =
+      subredditFromZernioPost(
+        remotePost,
+        platform,
+      );
+
+    const documentId =
+      `zernio_${providerPostId}`;
+
+    await workspaceRef
+      .collection("PostOutreachPosts")
+      .doc(documentId)
+      .set(
+        {
+          title: content.title,
+          body: content.body,
+          subreddit,
+          postType: "recovered",
+          postTypeLabel: "Recovered",
+          status:
+            status === "partial"
+              ? "failed"
+              : status,
+          provider: "zernio",
+          source: "zernio_recovery",
+          zernioPostId: providerPostId,
+          redditAccountId: accountId,
+          redditPlatformPostId:
+            cleanString(
+              platform?.platformPostId,
+            ) || null,
+          redditUrl:
+            cleanString(
+              platform?.platformPostUrl,
+            ) || null,
+          scheduledFor:
+            remotePost?.scheduledFor ||
+            null,
+          timezone:
+            cleanString(
+              remotePost?.timezone,
+            ) || null,
+          publishedAt:
+            platform?.publishedAt ||
+            remotePost?.publishedAt ||
+            null,
+          createdAt:
+            remotePost?.createdAt ||
+            nowTimestamp(),
+          updatedAt:
+            remotePost?.updatedAt ||
+            nowTimestamp(),
+          recoveredAt:
+            nowTimestamp(),
+          lastError:
+            cleanString(
+              platform?.errorMessage ||
+              remotePost?.errorMessage,
+            ) || null,
+        },
+        { merge: true },
+      );
+
+    localRemoteIds.add(providerPostId);
+    created += 1;
+  }
+
+  return {
+    found: remotePosts.length,
+    created,
+    skipped,
+  };
+}
+
+
+function analyticsPostRows(payload) {
+  if (Array.isArray(payload?.posts)) {
+    return payload.posts;
+  }
+
+  if (Array.isArray(payload?.data?.posts)) {
+    return payload.data.posts;
+  }
+
+  if (Array.isArray(payload?.data)) {
+    return payload.data;
+  }
+
+  return [];
+}
+
+function analyticsPagination(payload) {
+  return payload?.pagination ||
+    payload?.data?.pagination ||
+    {};
+}
+
+function analyticsRedditPlatform(row) {
+  return Array.isArray(row?.platformAnalytics)
+    ? row.platformAnalytics.find(
+        (item) =>
+          cleanString(item?.platform).toLowerCase() === "reddit",
+      ) || null
+    : null;
+}
+
+function analyticsNumber(value) {
+  const parsed = Number(value);
+
+  return Number.isFinite(parsed) && parsed >= 0
+    ? parsed
+    : 0;
+}
+
+function analyticsContentParts(content) {
+  const text = cleanString(content);
+
+  if (!text) {
+    return {
+      title: "Reddit post",
+      body: "",
+    };
+  }
+
+  const parts = text.split(/\n\s*\n/);
+  const title = cleanString(parts.shift()).slice(0, 300);
+  const body = parts.join("\n\n").trim();
+
+  return {
+    title: title || "Reddit post",
+    body,
+  };
+}
+
+function subredditFromRedditUrl(value) {
+  const url = cleanString(value);
+
+  if (!url) return "";
+
+  const match = url.match(/reddit\.com\/r\/([^/?#]+)/i);
+
+  if (!match?.[1]) return "";
+
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function analyticsProviderId(row) {
+  return cleanString(
+    row?.latePostId ||
+    row?._id ||
+    row?.id ||
+    row?.postId,
+  );
+}
+
+async function fetchZernioRedditAnalyticsPosts({
+  apiKey,
+  accountId,
+}) {
+  const posts = [];
+  const seen = new Set();
+
+  const today = new Date();
+  const from = new Date(
+    today.getTime() -
+    365 * 24 * 60 * 60 * 1000,
+  );
+
+  const fromDate =
+    from.toISOString().slice(0, 10);
+
+  const toDate =
+    today.toISOString().slice(0, 10);
+
+  let page = 1;
+  let totalPages = 1;
+
+  do {
+    const query =
+      new URLSearchParams({
+        platform: "reddit",
+        accountId,
+        source: "late",
+        fromDate,
+        toDate,
+        limit: "100",
+        page: String(page),
+        sortBy: "date",
+        order: "desc",
+      });
+
+    const payload =
+      await zernioGet(
+        `/analytics?${query.toString()}`,
+        apiKey,
+      );
+
+    const rows =
+      analyticsPostRows(payload);
+
+    for (const row of rows) {
+      const platform =
+        analyticsRedditPlatform(row);
+
+      const providerId =
+        analyticsProviderId(row);
+
+      const platformPostId =
+        cleanString(
+          platform?.platformPostId,
+        );
+
+      const platformPostUrl =
+        cleanString(
+          platform?.platformPostUrl ||
+          row?.platformPostUrl,
+        );
+
+      const key =
+        providerId ||
+        platformPostId ||
+        platformPostUrl;
+
+      if (!key || seen.has(key)) {
+        continue;
+      }
+
+      seen.add(key);
+      posts.push(row);
+    }
+
+    const pagination =
+      analyticsPagination(payload);
+
+    const explicitPages =
+      Number(
+        pagination.pages ??
+        pagination.totalPages,
+      );
+
+    if (
+      Number.isFinite(explicitPages) &&
+      explicitPages > 0
+    ) {
+      totalPages =
+        explicitPages;
+    } else {
+      totalPages =
+        rows.length === 100
+          ? page + 1
+          : page;
+    }
+
+    page += 1;
+  } while (
+    page <= totalPages &&
+    page <= 50
+  );
+
+  return posts;
+}
+
+
+async function fetchSingleZernioPostAnalytics({
+  apiKey,
+  postId,
+  accountId,
+}) {
+  const query = new URLSearchParams({
+    postId,
+    platform: "reddit",
+    accountId,
+  });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    60000,
+  );
+
+  try {
+    const response = await fetch(
+      `${POST_PROVIDER_API_BASE_URL}/analytics?${query.toString()}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      },
+    );
+
+    const raw = await response.text();
+
+    let payload = null;
+
+    try {
+      payload = raw
+        ? JSON.parse(raw)
+        : {};
+    } catch {
+      payload = {};
+    }
+
+    /*
+     * Zernio documents 202 for single-post analytics while a metrics sync is
+     * still pending. That is NOT "zero engagement". Preserve the previous
+     * Firestore values and retry on the next manual sync.
+     */
+    if (response.status === 202) {
+      return {
+        pending: true,
+        httpStatus: 202,
+        status:
+          cleanString(payload?.status),
+        syncStatus:
+          cleanString(
+            payload?.syncStatus,
+          ) || "pending",
+        publishedAt:
+          payload?.publishedAt ||
+          null,
+        platformPostId: "",
+        platformPostUrl:
+          cleanString(
+            payload?.platformPostUrl,
+          ),
+        likes: null,
+        comments: null,
+        analytics: null,
+      };
+    }
+
+    if (!response.ok) {
+      const message =
+        cleanString(payload?.error) ||
+        cleanString(
+          payload?.message,
+        ) ||
+        cleanString(raw) ||
+        `Zernio analytics request failed with status ${response.status}.`;
+
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+
+    const reddit =
+      Array.isArray(
+        payload?.platformAnalytics,
+      )
+        ? payload.platformAnalytics.find(
+            (item) =>
+              cleanString(
+                item?.platform,
+              ).toLowerCase() ===
+              "reddit",
+          ) || null
+        : null;
+
+    const analytics =
+      reddit?.analytics &&
+      typeof reddit.analytics === "object"
+        ? reddit.analytics
+        : payload?.analytics &&
+            typeof payload.analytics === "object"
+          ? payload.analytics
+          : null;
+
+    const readMetric = (value) => {
+      if (
+        value === undefined ||
+        value === null ||
+        value === ""
+      ) {
+        return null;
+      }
+
+      const parsed = Number(value);
+
+      return Number.isFinite(parsed) &&
+        parsed >= 0
+        ? parsed
+        : null;
+    };
+
+    return {
+      pending: false,
+      httpStatus:
+        response.status,
+      status:
+        cleanString(payload?.status),
+      publishedAt:
+        payload?.publishedAt ||
+        reddit?.publishedAt ||
+        null,
+      platformPostId:
+        cleanString(
+          reddit?.platformPostId,
+        ),
+      platformPostUrl:
+        cleanString(
+          reddit?.platformPostUrl ||
+          payload?.platformPostUrl,
+        ),
+      syncStatus:
+        cleanString(
+          reddit?.syncStatus ||
+          payload?.syncStatus,
+        ),
+      likes:
+        readMetric(
+          analytics?.likes,
+        ),
+      comments:
+        readMetric(
+          analytics?.comments,
+        ),
+      analytics,
+    };
+  } catch (error) {
+    if (
+      error?.name === "AbortError" ||
+      /aborted|aborterror/i.test(
+        error?.message || "",
+      )
+    ) {
+      const timeoutError =
+        new Error(
+          "Zernio analytics request timed out.",
+        );
+
+      timeoutError.status = 408;
+      throw timeoutError;
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function syncZernioAnalyticsPostsIntoWorkspace({
+  workspaceRef,
+  apiKey,
+  accountId,
+}) {
+  const remotePosts =
+    await fetchZernioRedditAnalyticsPosts({
+      apiKey,
+      accountId,
+    });
+
+  const localSnapshot =
+    await workspaceRef
+      .collection("PostOutreachPosts")
+      .get();
+
+  const localByProviderId =
+    new Map();
+
+  const localByPlatformId =
+    new Map();
+
+  const localByUrl =
+    new Map();
+
+  for (const document of localSnapshot.docs) {
+    const data = document.data() || {};
+
+    const providerId =
+      cleanString(data.zernioPostId);
+
+    const platformId =
+      cleanString(
+        data.redditPlatformPostId,
+      );
+
+    const url =
+      cleanString(data.redditUrl);
+
+    if (providerId) {
+      localByProviderId.set(
+        providerId,
+        document,
+      );
+    }
+
+    if (platformId) {
+      localByPlatformId.set(
+        platformId,
+        document,
+      );
+    }
+
+    if (url) {
+      localByUrl.set(
+        url,
+        document,
+      );
+    }
+  }
+
+  let created = 0;
+  let updated = 0;
+  let totalLikes = 0;
+  let totalComments = 0;
+
+  for (const row of remotePosts) {
+    const reddit =
+      analyticsRedditPlatform(row);
+
+    const providerId =
+      analyticsProviderId(row);
+
+    const rowAccountId =
+      cleanString(
+        reddit?.accountId,
+      );
+
+    if (
+      rowAccountId &&
+      rowAccountId !== accountId
+    ) {
+      continue;
+    }
+
+    /*
+     * The list endpoint discovers posts. Then fetch the exact analytics for
+     * each post. Do this BEFORE reading any exactAnalytics fields.
+     */
+    let exactAnalytics = null;
+    let analyticsLookupError = "";
+
+    if (providerId) {
+      try {
+        exactAnalytics =
+          await fetchSingleZernioPostAnalytics({
+            apiKey,
+            postId: providerId,
+            accountId,
+          });
+      } catch (error) {
+        analyticsLookupError =
+          cleanString(error?.message) ||
+          String(error);
+
+        logger.warn(
+          "Post Outreach single-post analytics lookup failed",
+          {
+            providerPostId: providerId,
+            accountId,
+            error:
+              analyticsLookupError,
+          },
+        );
+      }
+    }
+
+    const platformPostId =
+      cleanString(
+        exactAnalytics?.platformPostId ||
+        reddit?.platformPostId,
+      );
+
+    const redditUrl =
+      cleanString(
+        exactAnalytics?.platformPostUrl ||
+        reddit?.platformPostUrl ||
+        row?.platformPostUrl,
+      );
+
+    const fallbackAnalytics =
+      reddit?.analytics &&
+      typeof reddit.analytics === "object"
+        ? reddit.analytics
+        : row?.analytics &&
+            typeof row.analytics === "object"
+          ? row.analytics
+          : {};
+
+    const fallbackLikesRaw =
+      fallbackAnalytics.likes;
+
+    const fallbackCommentsRaw =
+      fallbackAnalytics.comments;
+
+    const fallbackLikes =
+      fallbackLikesRaw === undefined ||
+      fallbackLikesRaw === null ||
+      fallbackLikesRaw === ""
+        ? null
+        : analyticsNumber(
+            fallbackLikesRaw,
+          );
+
+    const fallbackComments =
+      fallbackCommentsRaw === undefined ||
+      fallbackCommentsRaw === null ||
+      fallbackCommentsRaw === ""
+        ? null
+        : analyticsNumber(
+            fallbackCommentsRaw,
+          );
+
+    const likes =
+      exactAnalytics?.likes ??
+      fallbackLikes;
+
+    const comments =
+      exactAnalytics?.comments ??
+      fallbackComments;
+
+    if (likes !== null) {
+      totalLikes += likes;
+    }
+
+    if (comments !== null) {
+      totalComments += comments;
+    }
+
+    const existing =
+      (providerId
+        ? localByProviderId.get(
+            providerId,
+          )
+        : null) ||
+      (platformPostId
+        ? localByPlatformId.get(
+            platformPostId,
+          )
+        : null) ||
+      (redditUrl
+        ? localByUrl.get(
+            redditUrl,
+          )
+        : null) ||
+      null;
+
+    const reference =
+      existing?.ref ||
+      workspaceRef
+        .collection(
+          "PostOutreachPosts",
+        )
+        .doc(
+          `zernio_${(
+            providerId ||
+            platformPostId ||
+            Buffer.from(
+              redditUrl || String(Date.now()),
+            ).toString("base64url")
+          )
+            .replace(
+              /[^A-Za-z0-9_-]/g,
+              "_",
+            )
+            .slice(0, 300)}`,
+        );
+
+    const content =
+      analyticsContentParts(
+        row?.content,
+      );
+
+    const status =
+      cleanString(
+        row?.status,
+      ).toLowerCase() ||
+      "published";
+
+    const publishedAt =
+      exactAnalytics?.publishedAt ||
+      row?.publishedAt ||
+      reddit?.publishedAt ||
+      null;
+
+    const scheduledFor =
+      row?.scheduledFor ||
+      null;
+
+    const subreddit =
+      subredditFromRedditUrl(
+        redditUrl,
+      );
+
+    const update = {
+      title:
+        content.title,
+      body:
+        content.body,
+      subreddit,
+      postType:
+        existing?.data()?.postType ||
+        "synced",
+      postTypeLabel:
+        existing?.data()?.postTypeLabel ||
+        "Synced",
+      status:
+        status === "partial"
+          ? "failed"
+          : status,
+      provider:
+        "zernio",
+      source:
+        existing
+          ? existing.data()?.source ||
+            "bantico_post_outreach"
+          : "zernio_sync",
+      zernioPostId:
+        providerId || null,
+      redditAccountId:
+        accountId,
+      redditPlatformPostId:
+        platformPostId || null,
+      redditUrl:
+        redditUrl || null,
+      scheduledFor,
+      publishedAt,
+      analyticsSyncStatus:
+        exactAnalytics?.pending === true
+          ? "pending"
+          : cleanString(
+              exactAnalytics?.syncStatus ||
+              reddit?.syncStatus ||
+              row?.syncStatus,
+            ) ||
+            (analyticsLookupError
+              ? "failed"
+              : "synced"),
+      analyticsSyncedAt:
+        nowTimestamp(),
+      analyticsSyncError:
+        analyticsLookupError ||
+        null,
+      updatedAt:
+        nowTimestamp(),
+      lastError:
+        cleanString(
+          reddit?.errorMessage ||
+          row?.message,
+        ) || null,
+    };
+
+    /*
+     * Only write metrics when Zernio actually returned them. A 202/pending
+     * response must never reset real metrics to zero.
+     */
+    if (likes !== null) {
+      update.upvotes = likes;
+      update.redditScore = likes;
+    }
+
+    if (comments !== null) {
+      update.comments = comments;
+      update.commentCount = comments;
+    }
+
+    if (
+      likes !== null ||
+      comments !== null
+    ) {
+      update.metrics = {
+        ...(existing?.data()?.metrics &&
+        typeof existing.data().metrics ===
+          "object"
+          ? existing.data().metrics
+          : {}),
+        ...(likes !== null
+          ? { upvotes: likes }
+          : {}),
+        ...(comments !== null
+          ? { comments }
+          : {}),
+      };
+
+      /*
+       * These errors came from the old /inbox/comments implementation. Once
+       * Analytics succeeds, clear them so Firestore does not keep showing a
+       * stale Reddit 429 as the current engagement state.
+       */
+      update.commentsSyncError = null;
+      update.engagementSyncError = null;
+      update.engagementSyncStatus =
+        "success";
+      update.engagementSyncedAt =
+        nowTimestamp();
+    }
+
+    if (!existing) {
+      update.createdAt =
+        row?.createdAt ||
+        scheduledFor ||
+        publishedAt ||
+        nowTimestamp();
+    }
+
+    await reference.set(
+      update,
+      { merge: true },
+    );
+
+    if (existing) {
+      updated += 1;
+    } else {
+      created += 1;
+    }
+
+    if (providerId) {
+      localByProviderId.set(
+        providerId,
+        {
+          ref: reference,
+          data: () => update,
+        },
+      );
+    }
+
+    if (platformPostId) {
+      localByPlatformId.set(
+        platformPostId,
+        {
+          ref: reference,
+          data: () => update,
+        },
+      );
+    }
+
+    if (redditUrl) {
+      localByUrl.set(
+        redditUrl,
+        {
+          ref: reference,
+          data: () => update,
+        },
+      );
+    }
+  }
+
+  return {
+    success: true,
+    found: remotePosts.length,
+    synced:
+      created + updated,
+    created,
+    updated,
+    upvotes:
+      totalLikes,
+    comments:
+      totalComments,
+  };
+}
+
 async function sendPostToZernio({ apiKey, accountId, subreddit, title, body, data, publishNow }) {
   const requestBody = {
     content: composeRedditContent(title, body),
@@ -180,8 +1404,132 @@ async function scheduleOrPublish(request, publishNow) {
   if (post.status === "published") {
     throw new HttpsError("failed-precondition", "This post has already been published.");
   }
+  /*
+   * Scheduled posts can be rescheduled.
+   *
+   * Zernio creates a separate remote scheduled post, so changing the time
+   * means safely cancelling the old remote schedule first and then creating
+   * the replacement schedule below with the new date/time.
+   */
   if (post.status === "scheduled" && !publishNow) {
-    throw new HttpsError("failed-precondition", "This post is already scheduled.");
+    // Validate the replacement schedule BEFORE touching the existing one.
+    normalizeIsoDate(data.scheduledFor);
+    getRequiredString(data.timezone, "timezone", 100);
+
+    const existingProviderPostId = cleanString(post.zernioPostId);
+
+    if (!existingProviderPostId) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This scheduled post is missing its remote schedule ID, so Bantico cannot safely change the schedule.",
+      );
+    }
+
+    const apiKey = ZERNIO_API_KEY.value();
+    if (!apiKey) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Post scheduling is temporarily unavailable.",
+      );
+    }
+
+    let remoteAlreadyGone = false;
+
+    try {
+      const remotePayload = await zernioGet(
+        `/posts/${encodeURIComponent(existingProviderPostId)}`,
+        apiKey,
+      );
+
+      const remotePost = extractZernioPost(remotePayload);
+      const remoteStatus = cleanString(remotePost?.status).toLowerCase();
+
+      if (
+        remoteStatus === "published" ||
+        remoteStatus === "publishing"
+      ) {
+        await postRef.set(
+          {
+            status: remoteStatus,
+            updatedAt: nowTimestamp(),
+          },
+          { merge: true },
+        );
+
+        throw new HttpsError(
+          "failed-precondition",
+          "This post has already started publishing and can no longer be rescheduled.",
+        );
+      }
+
+      if (
+        remoteStatus === "cancelled" ||
+        remoteStatus === "deleted"
+      ) {
+        remoteAlreadyGone = true;
+      }
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+
+      const statusCode = Number(error?.status || 0);
+
+      if (statusCode === 404) {
+        remoteAlreadyGone = true;
+      } else {
+        logger.error(
+          "Post Outreach reschedule status check failed",
+          {
+            organisationId,
+            workspaceId,
+            postId,
+            providerPostId: existingProviderPostId,
+            statusCode: statusCode || null,
+            error: error?.message || String(error),
+          },
+        );
+
+        throw new HttpsError(
+          "internal",
+          "Bantico could not verify the existing scheduled post before changing its schedule.",
+          {
+            originalError: error?.message || String(error),
+          },
+        );
+      }
+    }
+
+    if (!remoteAlreadyGone) {
+      try {
+        await deleteRemoteScheduledPost(
+          apiKey,
+          existingProviderPostId,
+        );
+      } catch (error) {
+        const statusCode = Number(error?.status || 0);
+
+        if (statusCode !== 404) {
+          logger.error(
+            "Post Outreach existing schedule cancellation failed",
+            {
+              organisationId,
+              workspaceId,
+              postId,
+              providerPostId: existingProviderPostId,
+              statusCode: statusCode || null,
+              error: error?.message || String(error),
+            },
+          );
+
+          throw new HttpsError(
+            "internal",
+            "The existing scheduled post could not be replaced.",
+            {
+              originalError: error?.message || String(error),
+            },
+          );
+        }
+      }
+    }
   }
 
   const subreddit = cleanString(data.subreddit || post.subreddit).replace(/^r\//i, "");
@@ -224,6 +1572,7 @@ async function scheduleOrPublish(request, publishNow) {
       redditUsername: redditAccount.username || null,
       zernioPostId: providerPostId || null,
       provider: "zernio",
+      lastError: null,
       updatedAt: nowTimestamp(),
       updatedBy: request.auth.uid,
     };
@@ -330,11 +1679,6 @@ const refreshPostOutreachStatus = onCall(
       "workspaceId",
       200,
     );
-    const postId = getRequiredString(
-      data.postId,
-      "postId",
-      200,
-    );
     const action = cleanString(data.action).toLowerCase();
 
     const { workspaceRef } = await assertWorkspaceAccess({
@@ -343,6 +1687,210 @@ const refreshPostOutreachStatus = onCall(
       uid: request.auth.uid,
       authData: request.auth,
     });
+
+    const apiKey = ZERNIO_API_KEY.value();
+
+    if (!apiKey) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Post scheduling is temporarily unavailable.",
+      );
+    }
+
+    /*
+     * Manual "Sync posts" action.
+     *
+     * This is the authoritative import path for Post Outreach. It queries
+     * Zernio's Analytics API for Reddit posts published through Zernio and
+     * writes/rebuilds those posts in Firestore together with likes/comments.
+     */
+    if (action === "sync_posts") {
+      const redditAccount =
+        await resolveCurrentZernioRedditAccount({
+          workspaceRef,
+        });
+
+      try {
+        const sync =
+          await syncZernioAnalyticsPostsIntoWorkspace({
+            workspaceRef,
+            apiKey,
+            accountId:
+              redditAccount.accountId,
+          });
+
+        return {
+          success: true,
+          action: "sync_posts",
+          accountId:
+            redditAccount.accountId,
+          metricsSource: "zernio_analytics",
+          ...sync,
+        };
+      } catch (error) {
+        logger.error(
+          "Post Outreach manual Zernio sync failed",
+          {
+            organisationId,
+            workspaceId,
+            error:
+              cleanString(error?.message) ||
+              String(error),
+          },
+        );
+
+        throw new HttpsError(
+          "internal",
+          "Could not sync Post Outreach posts from Zernio.",
+          {
+            originalError:
+              cleanString(error?.message) ||
+              String(error),
+          },
+        );
+      }
+    }
+
+    /*
+     * Bulk status sync for the dashboard.
+     *
+     * Every scheduled/publishing Bantico post is re-read from Zernio so rows
+     * cannot stay stuck on "Scheduled" after the provider has already moved
+     * them to published or failed.
+     */
+    if (action === "refresh_all") {
+      /*
+       * Firestore is the dashboard cache, but Zernio is the publishing source
+       * of truth. If a local PostOutreachPosts document was deleted, rebuild
+       * it from the connected Reddit account before doing the normal refresh.
+       */
+      const redditAccount =
+        await resolveCurrentZernioRedditAccount({
+          workspaceRef,
+        });
+
+      let backfill = {
+        found: 0,
+        created: 0,
+        skipped: 0,
+      };
+
+      try {
+        backfill =
+          await syncZernioAnalyticsPostsIntoWorkspace({
+            workspaceRef,
+            apiKey,
+            accountId:
+              redditAccount.accountId,
+          });
+      } catch (error) {
+        logger.warn(
+          "Post Outreach Zernio backfill failed",
+          {
+            organisationId,
+            workspaceId,
+            accountId:
+              redditAccount.accountId,
+            error:
+              cleanString(error?.message) ||
+              String(error),
+          },
+        );
+      }
+
+      const candidatesSnapshot = await workspaceRef
+        .collection("PostOutreachPosts")
+        .where(
+          "status",
+          "in",
+          ["scheduled", "publishing", "published"],
+        )
+        .get();
+
+      const results = [];
+
+      // Keep provider traffic controlled instead of firing an unlimited burst.
+      const documents = candidatesSnapshot.docs;
+      const concurrency = 5;
+
+      for (let index = 0; index < documents.length; index += concurrency) {
+        const batch = documents.slice(index, index + concurrency);
+
+        const settled = await Promise.allSettled(
+          batch.map(async (document) => {
+            const existingPost = document.data() || {};
+
+            try {
+              const result = await refreshStoredPostFromProvider({
+                ref: document.ref,
+                existing: existingPost,
+                apiKey,
+              });
+
+              return {
+                postId: document.id,
+                ...result,
+              };
+            } catch (error) {
+              const message = cleanString(error?.message);
+
+              logger.warn(
+                "Post Outreach status refresh failed for one post",
+                {
+                  organisationId,
+                  workspaceId,
+                  postId: document.id,
+                  zernioPostId:
+                    cleanString(existingPost.zernioPostId) || null,
+                  error: message || String(error),
+                },
+              );
+
+              return {
+                postId: document.id,
+                success: false,
+                error:
+                  message ||
+                  "Could not refresh this post status.",
+              };
+            }
+          }),
+        );
+
+        results.push(
+          ...settled.map((item) =>
+            item.status === "fulfilled"
+              ? item.value
+              : {
+                  success: false,
+                  error:
+                    item.reason?.message ||
+                    String(item.reason),
+                },
+          ),
+        );
+      }
+
+      return {
+        success: true,
+        action: "refresh_all",
+        checked: results.length,
+        updated: results.filter(
+          (item) => item?.success === true,
+        ).length,
+        failed: results.filter(
+          (item) => item?.success !== true,
+        ).length,
+        backfill,
+        results,
+      };
+    }
+
+    const postId = getRequiredString(
+      data.postId,
+      "postId",
+      200,
+    );
 
     const ref = workspaceRef
       .collection("PostOutreachPosts")
@@ -358,6 +1906,145 @@ const refreshPostOutreachStatus = onCall(
     }
 
     const existing = snapshot.data() || {};
+
+    /*
+     * Delete a post that is already live on Reddit.
+     *
+     * Zernio's normal DELETE endpoint is only for drafts/scheduled posts.
+     * Published Reddit posts use POST /posts/{postId}/unpublish.
+     */
+    if (action === "delete_published") {
+      const providerPostId = cleanString(
+        existing.zernioPostId,
+      );
+
+      if (!providerPostId) {
+        return {
+          success: false,
+          action: "delete_published",
+          postId,
+          errorCode: "missing-remote-id",
+          error:
+            "This published post is missing its remote post ID, so Bantico cannot safely delete it from Reddit.",
+        };
+      }
+
+      let remoteStatus = "";
+
+      try {
+        const remotePayload = await zernioGet(
+          `/posts/${encodeURIComponent(providerPostId)}`,
+          apiKey,
+        );
+        const remotePost = extractZernioPost(remotePayload);
+        remoteStatus = cleanString(
+          remotePost?.status,
+        ).toLowerCase();
+
+        if (
+          remoteStatus === "scheduled" ||
+          remoteStatus === "publishing"
+        ) {
+          await ref.set(
+            {
+              status: remoteStatus,
+              updatedAt: nowTimestamp(),
+            },
+            { merge: true },
+          );
+
+          return {
+            success: false,
+            action: "delete_published",
+            postId,
+            errorCode: "not-yet-published",
+            error:
+              "This post has not finished publishing yet. Refresh its status and try again.",
+          };
+        }
+      } catch (error) {
+        const statusCode = Number(error?.status || 0);
+
+        if (statusCode === 404) {
+          await ref.delete();
+
+          return {
+            success: true,
+            action: "delete_published",
+            postId,
+            deletedRemotePost: false,
+            remoteAlreadyGone: true,
+            deleted: true,
+          };
+        }
+
+        return {
+          success: false,
+          action: "delete_published",
+          postId,
+          errorCode: "remote-status-check-failed",
+          error:
+            cleanString(error?.message) ||
+            "Bantico could not verify the published Reddit post before deleting it.",
+          providerStatus: statusCode || null,
+        };
+      }
+
+      if (remoteStatus !== "published") {
+        return {
+          success: false,
+          action: "delete_published",
+          postId,
+          errorCode: "not-published",
+          error:
+            `This post is currently ${remoteStatus || "in an unknown state"} and cannot be deleted as a published Reddit post.`,
+        };
+      }
+
+      try {
+        await unpublishRemotePublishedPost(
+          apiKey,
+          providerPostId,
+        );
+      } catch (error) {
+        const statusCode = Number(error?.status || 0);
+
+        if (statusCode !== 404) {
+          logger.error(
+            "Post Outreach published Reddit deletion failed",
+            {
+              organisationId,
+              workspaceId,
+              postId,
+              providerPostId,
+              statusCode: statusCode || null,
+              error: error?.message || String(error),
+            },
+          );
+
+          return {
+            success: false,
+            action: "delete_published",
+            postId,
+            errorCode: "remote-unpublish-failed",
+            error:
+              cleanString(error?.message) ||
+              "The published Reddit post could not be deleted.",
+            providerStatus: statusCode || null,
+          };
+        }
+      }
+
+      await ref.delete();
+
+      return {
+        success: true,
+        action: "delete_published",
+        postId,
+        deletedRemotePost: true,
+        deleted: true,
+      };
+    }
 
     /*
      * IMPORTANT: cancellation uses this already-existing callable instead of
@@ -411,19 +2098,6 @@ const refreshPostOutreachStatus = onCall(
           errorCode: "missing-remote-id",
           error:
             "This scheduled post is missing its remote schedule ID, so Bantico will not remove it while it may still publish.",
-        };
-      }
-
-      const apiKey = ZERNIO_API_KEY.value();
-
-      if (!apiKey) {
-        return {
-          success: false,
-          action: "cancel",
-          postId,
-          errorCode: "scheduler-unavailable",
-          error:
-            "Post scheduling is temporarily unavailable. The scheduled post was not deleted.",
         };
       }
 
@@ -557,55 +2231,16 @@ const refreshPostOutreachStatus = onCall(
       };
     }
 
-    /* Normal status refresh path. */
-    const zernioPostId = getRequiredString(
-      existing.zernioPostId,
-      "zernioPostId",
-      300,
-    );
-    const apiKey = ZERNIO_API_KEY.value();
-
-    if (!apiKey) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Post scheduling is temporarily unavailable.",
-      );
-    }
-
-    const payload = await zernioGet(
-      `/posts/${encodeURIComponent(zernioPostId)}`,
+    /* Normal single-post status refresh path. */
+    const refreshed = await refreshStoredPostFromProvider({
+      ref,
+      existing,
       apiKey,
-    );
-    const providerPost = extractZernioPost(payload);
-    const platformResult = Array.isArray(providerPost?.platforms)
-      ? providerPost.platforms.find(
-          (item) => item?.platform === "reddit",
-        )
-      : null;
-
-    const update = {
-      status:
-        cleanString(providerPost?.status) ||
-        existing.status ||
-        "unknown",
-      updatedAt: nowTimestamp(),
-    };
-
-    if (platformResult?.platformPostUrl) {
-      update.redditUrl = platformResult.platformPostUrl;
-    }
-
-    if (platformResult?.publishedAt) {
-      update.publishedAt = platformResult.publishedAt;
-    }
-
-    await ref.set(update, { merge: true });
+    });
 
     return {
-      success: true,
       postId,
-      ...update,
-      providerPost,
+      ...refreshed,
     };
   },
 );

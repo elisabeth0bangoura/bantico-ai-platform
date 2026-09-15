@@ -3,12 +3,14 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Play, Square } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Play, Search, Square } from "lucide-react";
 import { type User } from "firebase/auth";
 import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -23,8 +25,8 @@ import {
 } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../WorkspaceContext";
-import CreateCampaignModal from "./CreateCampaignModal";
+import { useWorkspace } from "../../WorkspaceContext";
+import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
 import Charts from "./Charts";
 
 /**
@@ -161,6 +163,18 @@ type CallableHttpResponse<T> = {
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL =
+  "https://runredditcampaignoutreachnow-d75swaux4a-ew.a.run.app";
+
+type RunRedditCampaignOutreachNowResult = {
+  sent?: boolean;
+  failed?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  campaignId?: string;
+  leadId?: string;
+};
 
 const DASHBOARD_SYNC_INTERVAL_MS = 2 * 60_000;
 
@@ -922,6 +936,54 @@ async function syncDashboardRedditChats(
     throw new Error(
       payload.error?.message ||
         `Reddit sync failed with status ${response.status}.`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+async function callAdminRunRedditCampaignOutreachNow(
+  user: User,
+  organisationId: string,
+  workspaceId: string,
+  campaignId: string,
+): Promise<RunRedditCampaignOutreachNowResult> {
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(
+    RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: {
+          organisationId,
+          workspaceId,
+          campaignId,
+        },
+      }),
+    },
+  );
+
+  const payload =
+    (await response
+      .json()
+      .catch(
+        () => ({}),
+      )) as CallableHttpResponse<
+      RunRedditCampaignOutreachNowResult
+    >;
+
+  if (
+    !response.ok ||
+    payload.error
+  ) {
+    throw new Error(
+      payload.error?.message ||
+        `Could not start Reddit campaign outreach (${response.status}).`,
     );
   }
 
@@ -2763,6 +2825,7 @@ svg {
   cursor:pointer;
   box-shadow:0 1px 2px rgba(0,0,0,.025);
   transition:background .15s ease,border-color .15s ease;
+  cursor:pointer;
 }
 
 .dm-create-button:hover {
@@ -3067,37 +3130,6 @@ svg {
   width:100%;
   height:390px;
   margin:0;
-}
-
-.dm-performance-empty {
-  width:100%;
-  min-height:150px;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  padding:28px;
-  border:1px solid rgba(24,25,37,.105);
-  border-radius:8px;
-  background:#fff;
-  text-align:center;
-}
-
-.dm-performance-empty-copy {
-  max-width:430px;
-}
-
-.dm-performance-empty-title {
-  color:var(--fg-4);
-  font-size:14px;
-  line-height:20px;
-  font-weight:500;
-}
-
-.dm-performance-empty-text {
-  margin-top:4px;
-  color:var(--fg-2);
-  font-size:12px;
-  line-height:18px;
 }
 
 .dm-reports-scroll {
@@ -3590,29 +3622,14 @@ function AcquisitionStatusCard({
   activeCampaigns: number;
   leadDiscoveryRunning: boolean;
 }) {
-  const outreachRunning =
-    activeCampaigns > 0 ||
-    leadDiscoveryRunning;
-
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">
           DM outreach
-          <span className="card-title-muted">
-            {outreachRunning ? "running" : "ready"}
-          </span>
+          <span className="card-title-muted">running</span>
         </div>
-
-        <span
-          className={
-            outreachRunning
-              ? "visitors-stat-header-badge"
-              : "badge"
-          }
-        >
-          {outreachRunning ? "Live" : "Ready"}
-        </span>
+        <span className="visitors-stat-header-badge">Live</span>
       </div>
 
       <div
@@ -3635,9 +3652,7 @@ function AcquisitionStatusCard({
           <span className="action-copy">
             {leadDiscoveryRunning
               ? "Finding new prospects now"
-              : activeCampaigns > 0
-                ? "Monitoring relevant prospects"
-                : "No active campaign yet"}
+              : "Finding and monitoring relevant prospects"}
           </span>
         </div>
 
@@ -3667,9 +3682,7 @@ function AcquisitionStatusCard({
         >
           <span className="action-dot" />
           <span className="action-copy">
-            {activeCampaigns > 0
-              ? "Replies and campaign activity will appear here automatically"
-              : "Start a campaign to begin Reddit outreach"}
+            Post outreach · Ready for scheduled publishing
           </span>
         </div>
       </div>
@@ -4645,7 +4658,6 @@ type DmMetricCardProps = {
   rangeStartMs: number;
   rangeEndMs: number;
   period: string;
-  emptyText?: string;
 };
 
 function formatDmMetricTime(timestamp: number, period: string) {
@@ -4672,7 +4684,6 @@ function DmMetricCard({
   rangeStartMs,
   rangeEndMs,
   period,
-  emptyText = "No activity in this period",
 }: DmMetricCardProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const maxValue = Math.max(...values, 0);
@@ -4813,7 +4824,7 @@ function DmMetricCard({
           </div>
         ) : (
           <div className="dm-no-data">
-            {emptyText}
+            No data for selected period
           </div>
         )}
 
@@ -4836,1780 +4847,1763 @@ function DmMetricCard({
   );
 }
 
-export default function BanticoVisitorsFull() {
+
+type AdminDmOutreachRow = {
+  id: string;
+  organisationId: string;
+  workspaceId: string;
+  companyName: string;
+  campaignId: string;
+  campaignName: string;
+  status: string;
+  active: boolean;
+  sent: number;
+  replies: number;
+  interested: number;
+  updatedAtMs: number;
+};
+
+type AdminDmOutreachBaseRow = {
+  id: string;
+  organisationId: string;
+  workspaceId: string;
+  companyName: string;
+  campaigns: AdminDmOutreachRow[];
+  campaignCount: number;
+  activeCampaignCount: number;
+  sent: number;
+  replies: number;
+  interested: number;
+  updatedAtMs: number;
+  running: boolean;
+};
+
+function adminDmCompanyName(
+  workspaceData: Record<string, unknown>,
+  organisationData: Record<string, unknown>,
+  workspaceId: string,
+) {
+  return (
+    cleanDashboardString(workspaceData.companyName) ||
+    cleanDashboardString(workspaceData.businessName) ||
+    cleanDashboardString(workspaceData.name) ||
+    cleanDashboardString(organisationData.companyName) ||
+    cleanDashboardString(organisationData.businessName) ||
+    cleanDashboardString(organisationData.name) ||
+    workspaceId
+  );
+}
+
+function formatAdminDmAge(timestampMs: number) {
+  if (!timestampMs) return "—";
+
+  const diff = Math.max(0, Date.now() - timestampMs);
+  const minutes = Math.floor(diff / 60_000);
+
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+
+  return `${Math.floor(days / 30)}mo`;
+}
+
+
+function AdminDmMetricCard({
+  label,
+  value,
+  values,
+  valueSuffix = "",
+  emptyText = "No activity in this period",
+}: {
+  label: string;
+  value: string | number;
+  values: number[];
+  valueSuffix?: string;
+  emptyText?: string;
+}) {
+  const [hoveredIndex, setHoveredIndex] =
+    useState<number | null>(null);
+
+  const safeValues =
+    values.length > 0
+      ? values
+      : [0];
+
+  const maxValue = Math.max(
+    0,
+    ...safeValues,
+  );
+
+  const activeIndex =
+    hoveredIndex !== null &&
+    (safeValues[hoveredIndex] ?? 0) > 0
+      ? hoveredIndex
+      : null;
+
+  const formatMetricValue = (
+    metricValue: number,
+  ) => {
+    const normalized =
+      Number.isFinite(metricValue)
+        ? metricValue
+        : 0;
+
+    const text =
+      Number.isInteger(normalized)
+        ? new Intl.NumberFormat(
+            "en-US",
+            {
+              maximumFractionDigits: 0,
+            },
+          ).format(normalized)
+        : normalized.toFixed(1);
+
+    return `${text}${valueSuffix}`;
+  };
+
+  return (
+    <div className="admin-dm-metric-card">
+      <div className="admin-dm-metric-card-header">
+        <div>
+          <div className="admin-dm-metric-label">
+            {label}
+          </div>
+
+          <div className="admin-dm-metric-value">
+            {value}
+          </div>
+        </div>
+      </div>
+
+      <div className="admin-dm-metric-chart">
+        {maxValue <= 0 ? (
+          <div className="admin-dm-metric-empty">
+            {emptyText}
+          </div>
+        ) : null}
+
+        <div className="admin-dm-metric-bars">
+          {safeValues.map(
+            (
+              metricValue,
+              index,
+            ) => {
+              const isEmpty =
+                metricValue <= 0;
+
+              const height =
+                maxValue > 0 &&
+                metricValue > 0
+                  ? Math.max(
+                      8,
+                      (metricValue /
+                        maxValue) *
+                        100,
+                    )
+                  : 0;
+
+              return (
+                <button
+                  type="button"
+                  key={`${label}-${index}`}
+                  className="admin-dm-metric-bar-hitbox"
+                  onMouseEnter={() =>
+                    setHoveredIndex(
+                      index,
+                    )
+                  }
+                  onMouseLeave={() =>
+                    setHoveredIndex(
+                      null,
+                    )
+                  }
+                  onFocus={() =>
+                    setHoveredIndex(
+                      index,
+                    )
+                  }
+                  onBlur={() =>
+                    setHoveredIndex(
+                      null,
+                    )
+                  }
+                  aria-label={`${label}: ${formatMetricValue(
+                    metricValue,
+                  )}`}
+                >
+                  <span
+                    className={`admin-dm-metric-bar ${
+                      isEmpty
+                        ? "empty"
+                        : ""
+                    } ${
+                      activeIndex ===
+                      index
+                        ? "active"
+                        : ""
+                    }`}
+                    style={
+                      isEmpty
+                        ? undefined
+                        : {
+                            height: `${height}%`,
+                          }
+                    }
+                  />
+                </button>
+              );
+            },
+          )}
+        </div>
+
+        {activeIndex !== null ? (
+          <div
+            className="admin-dm-metric-tooltip"
+            style={{
+              left: `${
+                ((activeIndex + 0.5) /
+                  safeValues.length) *
+                100
+              }%`,
+            }}
+          >
+            <div className="admin-dm-metric-tooltip-time">
+              Customer base{" "}
+              {activeIndex + 1}
+            </div>
+
+            <div className="admin-dm-metric-tooltip-row">
+              <span className="admin-dm-metric-tooltip-key">
+                <span className="admin-dm-metric-tooltip-dot" />
+                {label}
+              </span>
+
+              <strong>
+                {formatMetricValue(
+                  safeValues[
+                    activeIndex
+                  ] ?? 0,
+                )}
+              </strong>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="admin-dm-metric-axis">
+          <span>All bases</span>
+          <span>
+            {safeValues.length}{" "}
+            {safeValues.length === 1
+              ? "base"
+              : "bases"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+const adminDmCss = `
+.admin-dm-page {
+  width:100%;
+  min-height:100dvh;
+  padding:34px 28px 96px;
+  background:#fff;
+  color:#181925;
+}
+
+.admin-dm-header {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+  margin-bottom:34px;
+}
+
+.admin-dm-title {
+  margin:0;
+  color:#181925;
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.admin-dm-subtitle {
+  margin:4px 0 0;
+  color:#999;
+  font-size:14px;
+  line-height:20px;
+}
+
+.admin-dm-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
+.admin-dm-header-link {
+  height:32px;
+  padding:0 11px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:#181925;
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  box-shadow:0 1px 2px rgba(0,0,0,.025);
+  cursor:pointer;
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
+}
+
+.admin-dm-header-link:hover:not(:disabled) {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.18);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+
+.admin-dm-header-link:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.admin-dm-dashboard-section {
+  width:100%;
+}
+
+.admin-dm-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.admin-dm-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:#666;
+  font-size:16px;
+  line-height:22px;
+}
+
+.admin-dm-summary-copy strong {
+  color:#181925;
+  font-weight:500;
+}
+
+.admin-dm-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.admin-dm-live-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
+}
+
+.admin-dm-live-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:#ccc;
+}
+
+.admin-dm-live-dot.live {
+  background:#33c758;
+}
+
+.admin-dm-control-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:rgba(0,0,0,.03);
+  width:max-content;
+}
+
+.admin-dm-control-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:#999;
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.admin-dm-control-switch-button:hover,
+.admin-dm-control-switch-button.active {
+  color:#181925;
+}
+
+.admin-dm-control-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.admin-dm-control-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:#fff;
+  box-shadow:
+    0 1px 1px rgba(0,0,0,.08),
+    0 0 0 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
+}
+
+.admin-dm-control-switch-pill.run {
+  right:35px;
+}
+
+.admin-dm-control-switch-pill.stop {
+  right:1px;
+}
+
+.admin-dm-period-pill {
+  height:32px;
+  display:flex;
+  align-items:center;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  white-space:nowrap;
+}
+
+.admin-dm-metric-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.admin-dm-metric-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.admin-dm-metric-grid {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+  gap:0;
+}
+
+.admin-dm-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  border-radius:0;
+  background:#fff;
+  box-shadow:none;
+}
+
+.admin-dm-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.admin-dm-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.admin-dm-metric-card-header {
+  display:block;
+}
+
+.admin-dm-metric-label {
+  color:#666;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.admin-dm-metric-value {
+  margin-top:4px;
+  color:#181925;
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.admin-dm-metric-chart {
+  position:relative;
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  overflow:hidden;
+  display:flex;
+  align-items:flex-end;
+}
+
+.admin-dm-metric-bars {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.admin-dm-metric-bar-hitbox {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.admin-dm-metric-bar-hitbox::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.admin-dm-metric-bar-hitbox:hover::before,
+.admin-dm-metric-bar-hitbox:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.admin-dm-metric-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  border-radius:1px 1px 0 0;
+  background:#45cf93;
+  opacity:1;
+  transition:
+    height .16s ease,
+    filter .12s ease;
+  pointer-events:none;
+}
+
+.admin-dm-metric-bar-hitbox:hover .admin-dm-metric-bar,
+.admin-dm-metric-bar-hitbox:focus-visible .admin-dm-metric-bar,
+.admin-dm-metric-bar.active {
+  filter:saturate(1.18) brightness(.93);
+}
+
+.admin-dm-metric-bar.empty {
+  height:2px !important;
+  min-height:2px;
+  background:#dff7ec;
+}
+
+.admin-dm-metric-empty {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:#b3b3b3;
+  font-size:11px;
+  line-height:16px;
+  pointer-events:none;
+}
+
+.admin-dm-metric-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.97);
+  box-shadow:0 8px 24px rgba(0,0,0,.08);
+  pointer-events:none;
+}
+
+.admin-dm-metric-tooltip-time {
+  color:#999;
+  font-size:10px;
+  line-height:14px;
+  white-space:nowrap;
+}
+
+.admin-dm-metric-tooltip-row {
+  margin-top:5px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  color:#181925;
+  font-size:11px;
+  line-height:15px;
+  font-weight:500;
+}
+
+.admin-dm-metric-tooltip-key {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+
+.admin-dm-metric-tooltip-dot {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.admin-dm-metric-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:#b3b3b3;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:9px;
+  line-height:13px;
+}
+
+.admin-dm-section {
+  margin-top:34px;
+}
+
+.admin-dm-section-heading {
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.admin-dm-section-title {
+  margin:0;
+  color:#181925;
+  font-size:19px;
+  line-height:28px;
+  font-weight:500;
+  letter-spacing:-.025em;
+}
+
+.admin-dm-count {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-dm-best-card {
+  width:100%;
+  min-height:230px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.admin-dm-best-list {
+  width:100%;
+}
+
+.admin-dm-best-head,
+.admin-dm-best-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:
+    minmax(0,2.2fr)
+    minmax(100px,.7fr)
+    78px
+    78px
+    84px
+    92px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 16px;
+}
+
+.admin-dm-best-head {
+  min-height:42px;
+  background:#fff;
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-dm-best-row {
+  min-height:46px;
+  border-top:1px solid rgba(24,25,37,.055);
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  transition:background .12s ease;
+}
+
+.admin-dm-best-row:hover {
+  background:#fafafa;
+}
+
+.admin-dm-best-title {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  overflow:hidden;
+  color:#181925;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-best-title b {
+  width:20px;
+  height:20px;
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:#f5f5f5;
+  color:#999;
+  font-size:10px;
+  font-weight:500;
+}
+
+.admin-dm-best-empty {
+  min-height:230px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  color:#999;
+  text-align:center;
+}
+
+.admin-dm-best-empty-icon {
+  width:28px;
+  height:28px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  color:#999;
+  font-size:14px;
+}
+
+.admin-dm-best-empty strong {
+  margin-top:4px;
+  color:#181925;
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+}
+
+.admin-dm-best-empty span {
+  max-width:430px;
+  color:#999;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-dm-bases-heading {
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-dm-toolbar {
+  margin:14px 0 12px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-dm-search-wrap {
+  position:relative;
+  width:256px;
+}
+
+.admin-dm-search-icon {
+  position:absolute;
+  left:10px;
+  top:50%;
+  width:14px;
+  height:14px;
+  transform:translateY(-50%);
+  color:#999;
+  pointer-events:none;
+}
+
+.admin-dm-search {
+  width:100%;
+  height:30px;
+  padding:0 10px 0 31px;
+  border:0;
+  border-radius:7px;
+  outline:none;
+  background:#f5f5f5;
+  color:#181925;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-dm-search::placeholder {
+  color:#b3b3b3;
+}
+
+.admin-dm-search:focus {
+  box-shadow:0 0 0 1px rgba(24,25,37,.10);
+}
+
+.admin-dm-global-controls {
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.admin-dm-global-label {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+  white-space:nowrap;
+}
+
+.admin-dm-control-error {
+  margin:-4px 0 12px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-dm-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.admin-dm-table-head,
+.admin-dm-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:
+    minmax(190px,1.55fr)
+    minmax(105px,.7fr)
+    minmax(92px,.6fr)
+    64px
+    64px
+    78px
+    82px
+    82px
+    76px;
+  align-items:center;
+  column-gap:14px;
+  padding:0 14px;
+}
+
+.admin-dm-table-head {
+  min-height:38px;
+  background:#fafafa;
+  color:#999;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-dm-row {
+  min-height:46px;
+  border:0;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  outline:none;
+  transition:background .12s ease;
+}
+
+.admin-dm-row:hover,
+.admin-dm-row:focus-visible {
+  background:#fafafa;
+}
+
+.admin-dm-name {
+  min-width:0;
+  overflow:hidden;
+  color:#181925;
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-muted {
+  min-width:0;
+  overflow:hidden;
+  color:#999;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-status {
+  width:max-content;
+  max-width:100%;
+  min-height:24px;
+  padding:0 8px 0 5px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:#666;
+  font-size:11px;
+  line-height:16px;
+  text-transform:capitalize;
+}
+
+.admin-dm-status-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:#b3b3b3;
+}
+
+.admin-dm-status-dot.live {
+  background:#33c758;
+}
+
+.admin-dm-number {
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  font-variant-numeric:tabular-nums;
+}
+
+.admin-dm-last-active {
+  color:#999;
+  text-align:right;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:10px;
+  line-height:16px;
+}
+
+.admin-dm-row-control {
+  display:flex;
+  justify-content:flex-end;
+}
+
+.admin-dm-empty {
+  padding:44px 20px;
+  color:#999;
+  font-size:13px;
+  line-height:20px;
+  text-align:center;
+}
+
+@media (max-width:1120px) {
+  .admin-dm-page {
+    padding-left:22px;
+    padding-right:22px;
+  }
+
+  .admin-dm-table {
+    overflow-x:auto;
+  }
+
+  .admin-dm-table-head,
+  .admin-dm-row {
+    min-width:980px;
+  }
+
+  .admin-dm-best-head,
+  .admin-dm-best-row {
+    min-width:760px;
+  }
+
+  .admin-dm-best-card {
+    overflow-x:auto;
+  }
+}
+
+@media (max-width:767px) {
+  .admin-dm-page {
+    padding-inline:16px;
+  }
+
+  .admin-dm-header {
+    flex-direction:column;
+  }
+
+  .admin-dm-header-actions {
+    width:100%;
+    justify-content:flex-start;
+  }
+
+  .admin-dm-summary-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-dm-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+
+  .admin-dm-summary-actions {
+    width:100%;
+    justify-content:space-between;
+  }
+
+  .admin-dm-toolbar {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-dm-search-wrap {
+    width:100%;
+  }
+}
+`;
+
+function AdminDmOutreachOverview() {
+  const router = useRouter();
   const {
     user,
-    loading: workspaceContextLoading,
-    organisationId,
-    workspaceId,
     isInternalAdmin,
-    isAdminCustomerMode,
+    enterCustomerBase,
   } = useWorkspace();
 
-  const [period, setPeriod] = useState("Today");
-  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
-  const [periodOpen, setPeriodOpen] = useState(false);
-  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
-  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
-
-  const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
-  const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
-  const [dashboardLeadsError, setDashboardLeadsError] = useState("");
-  const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
-  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
-    useState(false);
-
-  const [dashboardCampaigns, setDashboardCampaigns] =
-    useState<DashboardCampaign[]>([]);
-  const [dashboardCampaignsLoading, setDashboardCampaignsLoading] =
-    useState(false);
-  const [dashboardCampaignsError, setDashboardCampaignsError] =
+  const [rows, setRows] =
+    useState<AdminDmOutreachRow[]>([]);
+  const [loading, setLoading] =
+    useState(true);
+  const [error, setError] =
     useState("");
-
-  const [
-    dashboardCampaignAudienceByCampaign,
-    setDashboardCampaignAudienceByCampaign,
-  ] = useState<
-    Record<string, CampaignAudienceProfile[]>
-  >({});
-
-  const [
-    dashboardCampaignOutreachByCampaign,
-    setDashboardCampaignOutreachByCampaign,
-  ] = useState<
-    Record<string, DashboardCampaignOutreach[]>
-  >({});
-
-  const [
-    dashboardPayments,
-    setDashboardPayments,
-  ] = useState<
-    DashboardPayment[]
-  >([]);
-
-  const [
-    dashboardChatActivity,
-    setDashboardChatActivity,
-  ] = useState<
-    Record<string, DashboardChatActivity>
-  >({});
-
-  const [role, setRole] = useState("");
+  const [search, setSearch] =
+    useState("");
+  const [savingCampaignId, setSavingCampaignId] =
+    useState("");
+  const [controlError, setControlError] =
+    useState("");
+  const [campaignModalOpen, setCampaignModalOpen] =
+    useState(false);
+  const [campaignModalResetKey, setCampaignModalResetKey] =
+    useState(0);
+  const [adminRefreshKey, setAdminRefreshKey] =
+    useState(0);
+  const [adminBaseOptions, setAdminBaseOptions] =
+    useState<CampaignBaseOption[]>([]);
 
   useEffect(() => {
     let cancelled = false;
 
-    if (
-      workspaceContextLoading ||
-      !user ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setRole("");
-      return () => {
-        cancelled = true;
-      };
+    if (!isInternalAdmin) {
+      setRows([]);
+      setAdminBaseOptions([]);
+      setLoading(false);
+      return;
     }
 
-    /*
-     * The selected Organisation/WorkSpace comes ONLY from WorkspaceContext.
-     * In internal-admin customer mode, the admin is allowed to operate the
-     * selected customer base without becoming its owner/member.
-     */
-    if (
-      isInternalAdmin &&
-      isAdminCustomerMode
-    ) {
-      setRole("admin");
-      return () => {
-        cancelled = true;
-      };
-    }
+    const loadAllDmOutreach = async () => {
+      setLoading(true);
+      setError("");
 
-    const resolveSelectedWorkspaceRole = async () => {
       try {
-        const workspaceRef = doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-        );
-
-        const workspaceSnap =
-          await getDoc(workspaceRef);
-
-        if (!workspaceSnap.exists()) {
-          throw new Error(
-            "WorkSpace does not exist.",
+        const organisationSnapshot =
+          await getDocs(
+            collection(
+              db,
+              "Organisation",
+            ),
           );
-        }
 
-        const workspaceData =
-          workspaceSnap.data() as Record<
-            string,
-            unknown
-          >;
+        const nextRows: AdminDmOutreachRow[] = [];
+        const nextBaseOptions: CampaignBaseOption[] = [];
 
-        let resolvedRole = "";
-
-        if (
-          String(
-            workspaceData.ownerUid || "",
-          ) === user.uid
+        for (
+          const organisationDocument of
+            organisationSnapshot.docs
         ) {
-          resolvedRole = "owner";
-        } else {
-          const personRef = doc(
-            db,
-            "Organisation",
-            organisationId,
-            "WorkSpace",
-            workspaceId,
-            "People",
-            user.uid,
-          );
+          const nextOrganisationId =
+            organisationDocument.id;
 
-          const personSnap =
-            await getDoc(personRef);
+          const organisationData =
+            organisationDocument.data() as Record<
+              string,
+              unknown
+            >;
 
-          if (personSnap.exists()) {
-            const personData =
-              personSnap.data() as Record<
+          const workspaceSnapshot =
+            await getDocs(
+              collection(
+                db,
+                "Organisation",
+                nextOrganisationId,
+                "WorkSpace",
+              ),
+            );
+
+          for (
+            const workspaceDocument of
+              workspaceSnapshot.docs
+          ) {
+            const nextWorkspaceId =
+              workspaceDocument.id;
+
+            const workspaceData =
+              workspaceDocument.data() as Record<
                 string,
                 unknown
               >;
 
-            const active =
-              personData.active !== false &&
-              String(
-                personData.status || "",
-              ) !== "disabled";
+            const companyName =
+              adminDmCompanyName(
+                workspaceData,
+                organisationData,
+                nextWorkspaceId,
+              );
 
-            if (active) {
-              resolvedRole =
-                String(
-                  personData.role ||
-                    "member",
-                );
-            }
+            nextBaseOptions.push({
+              organisationId:
+                nextOrganisationId,
+              workspaceId:
+                nextWorkspaceId,
+              name:
+                companyName,
+              email:
+                cleanDashboardString(
+                  workspaceData.ownerEmail,
+                ) ||
+                cleanDashboardString(
+                  workspaceData.pendingOwnerEmail,
+                ) ||
+                cleanDashboardString(
+                  organisationData.ownerEmail,
+                ),
+              country:
+                cleanDashboardString(
+                  workspaceData.country,
+                ) ||
+                cleanDashboardString(
+                  organisationData.country,
+                ),
+            });
+
+            const campaignsSnapshot =
+              await getDocs(
+                collection(
+                  db,
+                  "Organisation",
+                  nextOrganisationId,
+                  "WorkSpace",
+                  nextWorkspaceId,
+                  "Campaigns",
+                ),
+              );
+
+            campaignsSnapshot.docs.forEach(
+              (campaignDocument) => {
+                const campaign =
+                  toDashboardCampaign(
+                    campaignDocument.id,
+                    campaignDocument.data() as Record<
+                      string,
+                      unknown
+                    >,
+                  );
+
+                nextRows.push({
+                  id:
+                    `${nextOrganisationId}:${nextWorkspaceId}:${campaign.id}`,
+                  organisationId:
+                    nextOrganisationId,
+                  workspaceId:
+                    nextWorkspaceId,
+                  companyName,
+                  campaignId:
+                    campaign.id,
+                  campaignName:
+                    campaign.name,
+                  status:
+                    campaign.status,
+                  active:
+                    campaign.active,
+                  sent:
+                    campaign.dmsSent,
+                  replies:
+                    campaign.replies,
+                  interested:
+                    campaign.interested,
+                  updatedAtMs:
+                    campaign.updatedAtMs,
+                });
+              },
+            );
           }
         }
 
-        if (!cancelled) {
-          setRole(resolvedRole);
-        }
-      } catch (error) {
-        console.error(
-          "Failed to resolve selected Bantico workspace role:",
-          {
-            error,
-            organisationId,
-            workspaceId,
-            userUid: user.uid,
-          },
+        nextRows.sort(
+          (first, second) =>
+            second.updatedAtMs -
+              first.updatedAtMs ||
+            first.companyName.localeCompare(
+              second.companyName,
+            ),
+        );
+
+        nextBaseOptions.sort(
+          (first, second) =>
+            first.name.localeCompare(
+              second.name,
+            ),
         );
 
         if (!cancelled) {
-          setRole("");
+          setRows(nextRows);
+          setAdminBaseOptions(
+            nextBaseOptions,
+          );
+        }
+      } catch (loadError) {
+        console.error(
+          "[Bantico Admin DM Outreach] Could not load all customer outreach:",
+          loadError,
+        );
+
+        if (!cancelled) {
+          setRows([]);
+          setAdminBaseOptions([]);
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load DM outreach.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
         }
       }
     };
 
-    void resolveSelectedWorkspaceRole();
+    void loadAllDmOutreach();
 
     return () => {
       cancelled = true;
     };
   }, [
-    user?.uid,
-    workspaceContextLoading,
-    organisationId,
-    workspaceId,
     isInternalAdmin,
-    isAdminCustomerMode,
+    adminRefreshKey,
   ]);
 
-  const canEdit =
-    role === "owner" ||
-    role === "admin" ||
-    role === "member";
+  const baseRows =
+    useMemo(() => {
+      const groups =
+        new Map<
+          string,
+          AdminDmOutreachBaseRow
+        >();
 
-  const workspaceReady = Boolean(
-    !workspaceContextLoading &&
-      user &&
-      organisationId &&
-      workspaceId &&
-      canEdit
-  );
+      rows.forEach((row) => {
+        const baseId =
+          `${row.organisationId}:${row.workspaceId}`;
 
-  const leadDiscoveryReady = Boolean(
-    !workspaceContextLoading &&
-      user &&
-      organisationId &&
-      workspaceId
-  );
+        const current =
+          groups.get(baseId);
 
-  /*
-   * Never leave one customer's data visible while WorkspaceContext switches
-   * to another customer base.
-   */
-  useEffect(() => {
-    setDashboardLeads([]);
-    setDashboardLeadsError("");
-    setDashboardLeadsStatus("");
-    setDashboardCampaigns([]);
-    setDashboardCampaignsError("");
-    setDashboardCampaignAudienceByCampaign({});
-    setDashboardCampaignOutreachByCampaign({});
-    setDashboardPayments([]);
-    setDashboardChatActivity({});
-  }, [
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardLeads([]);
-      setDashboardLeadsLoading(false);
-      return;
-    }
-
-    setDashboardLeadsLoading(true);
-    setDashboardLeadsError("");
-
-    const leadsQuery =
-      query(
-        collection(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-          "Leads",
-        ),
-        orderBy(
-          "lastFoundAt",
-          "desc",
-        ),
-        limit(50),
-      );
-
-    return onSnapshot(
-      leadsQuery,
-      (snapshot) => {
-        const leads =
-          snapshot.docs
-            .map((leadDoc) =>
-              toDashboardLead(
-                leadDoc.id,
-                leadDoc.data() as Record<
-                  string,
-                  unknown
-                >,
-              ),
-            )
-            .filter(
-              (lead) =>
-                Boolean(
-                  lead.redditUsername,
-                ) &&
-                lead.matchScore >= 80,
-            );
-
-        setDashboardLeads(
-          leads,
-        );
-        setDashboardLeadsLoading(
-          false,
-        );
-        setDashboardLeadsError(
-          "",
-        );
-      },
-      (error) => {
-        console.error(
-          "Could not listen to Bantico Leads:",
-          error,
-        );
-
-        setDashboardLeads([]);
-        setDashboardLeadsLoading(
-          false,
-        );
-        setDashboardLeadsError(
-          error instanceof Error
-            ? error.message
-            : "Could not load Bantico leads.",
-        );
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardCampaigns([]);
-      setDashboardCampaignsLoading(
-        false,
-      );
-      return;
-    }
-
-    setDashboardCampaignsLoading(
-      true,
-    );
-    setDashboardCampaignsError(
-      "",
-    );
-
-    const campaignsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Campaigns",
-      );
-
-    return onSnapshot(
-      campaignsRef,
-      (snapshot) => {
-        const campaigns =
-          snapshot.docs
-            .map((campaignDoc) =>
-              toDashboardCampaign(
-                campaignDoc.id,
-                campaignDoc.data() as Record<
-                  string,
-                  unknown
-                >,
-              ),
-            )
-            .sort(
-              (first, second) =>
-                second.updatedAtMs -
-                first.updatedAtMs,
-            );
-
-        setDashboardCampaigns(
-          campaigns,
-        );
-        setDashboardCampaignsLoading(
-          false,
-        );
-        setDashboardCampaignsError(
-          "",
-        );
-      },
-      (error) => {
-        console.error(
-          "Could not listen to Bantico Campaigns:",
-          error,
-        );
-
-        setDashboardCampaigns([]);
-        setDashboardCampaignsLoading(
-          false,
-        );
-        setDashboardCampaignsError(
-          error instanceof Error
-            ? error.message
-            : "Could not load campaigns.",
-        );
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardCampaigns.length === 0
-    ) {
-      setDashboardCampaignAudienceByCampaign(
-        {},
-      );
-      return;
-    }
-
-    const unsubscribers =
-      dashboardCampaigns.map(
-        (campaign) =>
-          onSnapshot(
-            collection(
-              db,
-              "Organisation",
-              organisationId,
-              "WorkSpace",
-              workspaceId,
-              "Campaigns",
-              campaign.id,
-              "Leads",
-            ),
-            (snapshot) => {
-              const audience =
-                snapshot.docs
-                  .map((leadDoc) => {
-                    const data =
-                      leadDoc.data() as
-                        Record<
-                          string,
-                          unknown
-                        >;
-
-                    const username =
-                      normalizeDashboardRedditUsername(
-                        data.redditUsername ||
-                          data.username ||
-                          data.displayName,
-                      );
-
-                    if (!username) {
-                      return null;
-                    }
-
-                    return {
-                      id: leadDoc.id,
-                      username,
-                      avatarUrl:
-                        cleanDashboardString(
-                          data.avatarUrl ||
-                            data.participantPicture ||
-                            data.profilePicture ||
-                            data.iconImg ||
-                            data.snoovatarImg,
-                        ) || null,
-                      outreachStatus:
-                        cleanDashboardString(
-                          data.outreachStatus,
-                        ).toLowerCase() ||
-                        "not_started",
-                      outreachSentAtMs:
-                        dashboardToMillis(
-                          data.outreachSentAt ||
-                            data.sentAt ||
-                            data.lastOutreachAt,
-                        ),
-                    };
-                  })
-                  .filter(
-                    (
-                      person,
-                    ): person is CampaignAudienceProfile =>
-                      person !== null,
-                  );
-
-              setDashboardCampaignAudienceByCampaign(
-                (current) => ({
-                  ...current,
-                  [campaign.id]:
-                    audience,
-                }),
-              );
+        if (!current) {
+          groups.set(
+            baseId,
+            {
+              id: baseId,
+              organisationId:
+                row.organisationId,
+              workspaceId:
+                row.workspaceId,
+              companyName:
+                row.companyName,
+              campaigns: [row],
+              campaignCount: 1,
+              activeCampaignCount:
+                row.active ? 1 : 0,
+              sent: row.sent,
+              replies: row.replies,
+              interested:
+                row.interested,
+              updatedAtMs:
+                row.updatedAtMs,
+              running: row.active,
             },
-            (error) => {
-              console.error(
-                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
-                error,
-              );
-            },
-          ),
-      );
+          );
 
-    return () => {
-      unsubscribers.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-    };
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-    dashboardCampaigns,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardCampaigns.length === 0
-    ) {
-      setDashboardCampaignOutreachByCampaign(
-        {},
-      );
-      return;
-    }
-
-    const liveCampaignIds =
-      new Set(
-        dashboardCampaigns.map(
-          (campaign) =>
-            campaign.id,
-        ),
-      );
-
-    setDashboardCampaignOutreachByCampaign(
-      (current) =>
-        Object.fromEntries(
-          Object.entries(
-            current,
-          ).filter(
-            ([campaignId]) =>
-              liveCampaignIds.has(
-                campaignId,
-              ),
-          ),
-        ),
-    );
-
-    const unsubscribers =
-      dashboardCampaigns.map(
-        (campaign) =>
-          onSnapshot(
-            collection(
-              db,
-              "Organisation",
-              organisationId,
-              "WorkSpace",
-              workspaceId,
-              "Campaigns",
-              campaign.id,
-              "Outreach",
-            ),
-            (snapshot) => {
-              const outreach =
-                snapshot.docs
-                  .map((outreachDoc) => {
-                    const data =
-                      outreachDoc.data() as
-                        Record<
-                          string,
-                          unknown
-                        >;
-
-                    const status =
-                      cleanDashboardString(
-                        data.status,
-                      ).toLowerCase();
-
-                    const sentAtMs =
-                      dashboardToMillis(
-                        data.sentAt ||
-                          data.outreachSentAt ||
-                          data.createdAt ||
-                          data.updatedAt,
-                      );
-
-                    return {
-                      id: outreachDoc.id,
-                      campaignId:
-                        cleanDashboardString(
-                          data.campaignId,
-                        ) ||
-                        campaign.id,
-                      leadId:
-                        cleanDashboardString(
-                          data.leadId,
-                        ) ||
-                        outreachDoc.id,
-                      status,
-                      sentAtMs,
-                    };
-                  })
-                  .filter(
-                    (item) =>
-                      item.status ===
-                        "sent" &&
-                      item.sentAtMs > 0,
-                  );
-
-              setDashboardCampaignOutreachByCampaign(
-                (current) => ({
-                  ...current,
-                  [campaign.id]:
-                    outreach,
-                }),
-              );
-            },
-            (error) => {
-              console.error(
-                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
-                error,
-              );
-            },
-          ),
-      );
-
-    return () => {
-      unsubscribers.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-    };
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-    dashboardCampaigns,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardPayments([]);
-      return;
-    }
-
-    const paymentsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Payments",
-      );
-
-    return onSnapshot(
-      paymentsRef,
-      (snapshot) => {
-        const payments =
-          snapshot.docs
-            .map(
-              (paymentDoc) =>
-                toDashboardPayment(
-                  paymentDoc.id,
-                  paymentDoc.data() as Record<
-                    string,
-                    unknown
-                  >,
-                ),
-            )
-            .filter(
-              (
-                payment,
-              ): payment is DashboardPayment =>
-                payment !== null,
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                first.paidAtMs -
-                second.paidAtMs,
-            );
-
-        setDashboardPayments(
-          payments,
-        );
-      },
-      (error) => {
-        console.debug(
-          "[Bantico Dashboard] Payments are not available yet:",
-          error,
-        );
-        setDashboardPayments([]);
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !user ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
-
-    let disposed = false;
-    let syncInFlight = false;
-    let lastSyncStartedAtMs = 0;
-
-    const runSync = async () => {
-      const nowMs = Date.now();
-
-      if (
-        disposed ||
-        syncInFlight ||
-        document.visibilityState ===
-          "hidden" ||
-        (
-          lastSyncStartedAtMs > 0 &&
-          nowMs - lastSyncStartedAtMs <
-            DASHBOARD_SYNC_INTERVAL_MS
-        )
-      ) {
-        return;
-      }
-
-      lastSyncStartedAtMs = nowMs;
-      syncInFlight = true;
-
-      try {
-        await syncDashboardRedditChats(
-          user,
-          organisationId,
-          workspaceId,
-        );
-      } catch (error) {
-        /*
-         * Do not blank the Dashboard if a background Zernio refresh fails.
-         * Existing Firestore data remains visible; the next interval/focus
-         * will retry.
-         */
-        console.error(
-          "[Bantico Dashboard] Reddit chat sync failed:",
-          error,
-        );
-      } finally {
-        syncInFlight = false;
-      }
-    };
-
-    const handleFocus = () => {
-      void runSync();
-    };
-
-    const handleVisibilityChange =
-      () => {
-        if (
-          document.visibilityState ===
-          "visible"
-        ) {
-          void runSync();
+          return;
         }
-      };
 
-    void runSync();
-
-    const intervalId =
-      window.setInterval(
-        () => {
-          void runSync();
-        },
-        DASHBOARD_SYNC_INTERVAL_MS,
-      );
-
-    window.addEventListener(
-      "focus",
-      handleFocus,
-    );
-
-    document.addEventListener(
-      "visibilitychange",
-      handleVisibilityChange,
-    );
-
-    return () => {
-      disposed = true;
-
-      window.clearInterval(
-        intervalId,
-      );
-
-      window.removeEventListener(
-        "focus",
-        handleFocus,
-      );
-
-      document.removeEventListener(
-        "visibilitychange",
-        handleVisibilityChange,
-      );
-    };
-  }, [
-    workspaceReady,
-    user,
-    organisationId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setDashboardChatActivity({});
-      return;
-    }
-
-    const chatsRef =
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "redditChats",
-      );
-
-    const messageUnsubscribes =
-      new Map<
-        string,
-        () => void
-      >();
-
-    const clearMessageListeners =
-      () => {
-        messageUnsubscribes.forEach(
-          (unsubscribe) =>
-            unsubscribe(),
-        );
-
-        messageUnsubscribes.clear();
-      };
-
-    const unsubscribeChats =
-      onSnapshot(
-        chatsRef,
-        (snapshot) => {
-          clearMessageListeners();
-
-          const chatMeta =
-            new Map<
-              string,
-              Omit<
-                DashboardChatActivity,
-                "messages"
-              >
-            >();
-
-          snapshot.docs.forEach(
-            (chatDoc) => {
-              const data =
-                chatDoc.data() as
-                  Record<
-                    string,
-                    unknown
-                  >;
-
-              const username =
-                normalizeDashboardRedditUsername(
-                  data.participantUsername ||
-                    data.redditUsername ||
-                    data.username ||
-                    data.participantName,
-                );
-
-              if (!username) {
-                return;
-              }
-
-              const meta = {
-                chatId:
-                  chatDoc.id,
-                username,
-                avatarUrl:
-                  cleanDashboardString(
-                    data.participantPicture ||
-                      data.avatarUrl ||
-                      data.profilePicture ||
-                      data.iconImg ||
-                      data.snoovatarImg,
-                  ) || null,
-                campaignId:
-                  cleanDashboardString(
-                    data.campaignId,
-                  ),
-                leadId:
-                  cleanDashboardString(
-                    data.leadId,
-                  ),
-                intent:
-                  cleanDashboardString(
-                    data.intent ||
-                      data.intentLabel ||
-                      data.replyIntent ||
-                      data.classification ||
-                      data.status,
-                  ),
-              };
-
-              chatMeta.set(
-                chatDoc.id,
-                meta,
-              );
-
-              setDashboardChatActivity(
-                (current) => ({
-                  ...current,
-                  [chatDoc.id]: {
-                    ...meta,
-                    messages:
-                      current[
-                        chatDoc.id
-                      ]?.messages ||
-                      [],
-                  },
-                }),
-              );
-
-              const unsubscribeMessages =
-                onSnapshot(
-                  collection(
-                    chatDoc.ref,
-                    "messages",
-                  ),
-                  (
-                    messagesSnapshot,
-                  ) => {
-                    const messages =
-                      messagesSnapshot.docs
-                        .map(
-                          (
-                            messageDoc,
-                          ) =>
-                            toDashboardChatMessage(
-                              messageDoc.id,
-                              messageDoc.data() as
-                                Record<
-                                  string,
-                                  unknown
-                                >,
-                            ),
-                        )
-                        .filter(
-                          (
-                            message,
-                          ): message is DashboardChatMessage =>
-                            message !==
-                            null,
-                        )
-                        .sort(
-                          (
-                            first,
-                            second,
-                          ) =>
-                            first.atMs -
-                            second.atMs,
-                        );
-
-                    setDashboardChatActivity(
-                      (current) => ({
-                        ...current,
-                        [chatDoc.id]: {
-                          ...meta,
-                          messages,
-                        },
-                      }),
-                    );
-                  },
-                  (error) => {
-                    console.error(
-                      `[Bantico Dashboard] Could not load Reddit messages for u/${username}:`,
-                      error,
-                    );
-                  },
-                );
-
-              messageUnsubscribes.set(
-                chatDoc.id,
-                unsubscribeMessages,
-              );
-            },
+        current.campaigns.push(row);
+        current.campaignCount += 1;
+        current.activeCampaignCount +=
+          row.active ? 1 : 0;
+        current.sent += row.sent;
+        current.replies += row.replies;
+        current.interested +=
+          row.interested;
+        current.updatedAtMs =
+          Math.max(
+            current.updatedAtMs,
+            row.updatedAtMs,
           );
-
-          const liveChatIds =
-            new Set(
-              snapshot.docs.map(
-                (document) =>
-                  document.id,
-              ),
-            );
-
-          setDashboardChatActivity(
-            (current) =>
-              Object.fromEntries(
-                Object.entries(
-                  current,
-                ).filter(
-                  ([chatId]) =>
-                    liveChatIds.has(
-                      chatId,
-                    ),
-                ),
-              ),
-          );
-        },
-        (error) => {
-          console.error(
-            "[Bantico Dashboard] Could not listen to redditChats:",
-            error,
-          );
-        },
-      );
-
-    return () => {
-      unsubscribeChats();
-      clearMessageListeners();
-    };
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
-  const runLeadDiscovery = async () => {
-    if (
-      !leadDiscoveryReady ||
-      !user ||
-      !organisationId ||
-      !workspaceId ||
-      dashboardLeadDiscoveryRunning
-    ) {
-      return;
-    }
-
-    setDashboardLeadDiscoveryRunning(true);
-    setDashboardLeadsError("");
-    setDashboardLeadsStatus(
-      "Scanning Reddit posts and comments for 80%+ matches…",
-    );
-
-    try {
-      // Use the exact Firebase app that owns the current Auth session.
-      // This avoids accidentally invoking Functions from a different/default app.
-      const functions = getFunctions(
-        auth.app,
-        "europe-west1",
-      );
-
-      const findLeads = httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-        },
-        FindLeadsAutomaticallyResponse
-      >(
-        functions,
-        "findLeadsAutomatically",
-        {
-          // The backend lead-discovery function can run for up to 300 seconds.
-          // Firebase callable clients otherwise time out much earlier by default.
-          timeout: 330_000,
-        },
-      );
-
-      const response = await findLeads({
-        organisationId,
-        workspaceId,
+        current.running =
+          current.running ||
+          row.active;
       });
 
-      const backendData = response.data || {};
-
-      if (backendData.skipped) {
-        const reason = String(
-          backendData.reason || "",
-        );
-
-        const message =
-          reason === "reddit_not_connected"
-            ? "Reddit is not connected. Connect Reddit before running lead discovery."
-            : reason === "business_profile_missing"
-              ? "Complete your Business Profile in Settings before running."
-              : reason === "no_search_signals"
-                ? "Bantico could not create search signals from your Business Profile."
-                : reason === "workspace_not_found"
-                  ? "The Bantico workspace could not be found."
-                  : "Lead discovery was skipped.";
-
-        setDashboardLeadsError(message);
-        setDashboardLeadsStatus("");
-        return;
-      }
-
-      // Show returned leads immediately. The Firestore listener will keep this
-      // list authoritative as the backend finishes persisting the same leads.
-      const returnedLeads = Array.isArray(backendData.leads)
-        ? backendData.leads
-            .map((raw, index) => {
-              const username = normalizeDashboardRedditUsername(
-                raw.redditUsername ?? raw.username,
-              );
-
-              return toDashboardLead(
-                cleanDashboardString(raw.id ?? raw.leadId) ||
-                  username ||
-                  `backend-${index}`,
-                raw,
-              );
-            })
-            .filter(
-              (lead) =>
-                Boolean(lead.redditUsername) &&
-                lead.matchScore >= 80,
-            )
-        : [];
-
-      if (returnedLeads.length > 0) {
-        // Replace the visible list immediately with the leads returned by this run.
-        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
-        // so the newest qualified leads remain at the top instead of old high scores.
-        setDashboardLeads(
-          returnedLeads.slice(0, 50),
-        );
-      }
-
-      const newLeadCount = Number(
-        backendData.resultCount ?? returnedLeads.length ?? 0,
-      );
-
-      const scannedEvidence =
-        Number(backendData.postCandidateCount || 0) +
-        Number(backendData.commentCandidateCount || 0);
-
-      const creditCopy = backendData.aiCreditsBypassed
-        ? "Admin run — no credit used."
-        : `${Number(
-            backendData.creditsCharged ?? 1,
-          )} credit used.`;
-
-      if (newLeadCount > 0) {
-        setDashboardLeadsStatus(
-          `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
-        );
-      } else if (scannedEvidence > 0) {
-        setDashboardLeadsStatus(
-          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
-        );
-      } else {
-        setDashboardLeadsStatus(
-          `Run finished. No qualifying Reddit candidates were found. ${creditCopy}`,
-        );
-      }
-    } catch (error) {
-      console.error(
-        "Lead discovery Run failed:",
-        error,
-      );
-
-      const errorCode =
-        error &&
-        typeof error === "object" &&
-        "code" in error
-          ? String((error as { code?: unknown }).code || "")
-          : "";
-
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Lead discovery failed. The Run credit was not charged.";
-
-      setDashboardLeadsError(
-        errorCode
-          ? `${message} (${errorCode})`
-          : message,
-      );
-      setDashboardLeadsStatus("");
-    } finally {
-      setDashboardLeadDiscoveryRunning(false);
-    }
-  };
-
-  const campaignDmCount =
-    dashboardCampaigns.reduce(
-      (total, campaign) =>
-        total +
-        campaign.dmsSent,
-      0,
-    );
-
-  const leadByUsername =
-    new Map(
-      dashboardLeads.map(
-        (lead) => [
-          lead.redditUsername.toLowerCase(),
-          lead,
-        ],
-      ),
-    );
-
-  const realCampaignReplies =
-    Object.values(
-      dashboardChatActivity,
-    )
-      .map((chat) => {
-        const usernameKey =
-          chat.username.toLowerCase();
-
-        const lead =
-          (
-            chat.leadId
-              ? dashboardLeads.find(
-                  (candidate) =>
-                    candidate.id ===
-                    chat.leadId,
-                )
-              : undefined
-          ) ||
-          leadByUsername.get(
-            usernameKey,
-          );
-
-        if (
-          !lead ||
-          !lead.campaignId
-        ) {
-          return null;
-        }
-
-        /*
-         * The campaign sender writes campaignId/leadId onto redditChats.
-         * Prefer those exact links; username is only a compatibility
-         * fallback for chats created before those fields existed.
-         */
-        if (
-          chat.leadId &&
-          chat.leadId !==
-            lead.id
-        ) {
-          return null;
-        }
-
-        if (
-          chat.campaignId &&
-          chat.campaignId !==
-            lead.campaignId
-        ) {
-          return null;
-        }
-
-        const campaignSendAtMs =
-          chat.messages
-            .filter(
-              (message) =>
-                message.direction ===
-                  "outgoing" &&
-                (
-                  message.source ===
-                    "campaign_outreach" ||
-                  message.campaignId ===
-                    lead.campaignId ||
-                  message.leadId ===
-                    lead.id
-                ),
-            )
-            .map(
-              (message) =>
-                message.atMs,
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                first -
-                second,
-            )[0] ||
-          lead.outreachSentAtMs ||
-          0;
-
-        const incomingAfterSend =
-          chat.messages
-            .filter(
-              (message) =>
-                message.direction ===
-                  "incoming" &&
-                (
-                  !campaignSendAtMs ||
-                  message.atMs >=
-                    campaignSendAtMs
-                ),
-            )
-            .sort(
-              (
-                first,
-                second,
-              ) =>
-                second.atMs -
-                first.atMs,
-            )[0];
-
-        if (!incomingAfterSend) {
-          return null;
-        }
-
-        const status =
-          dashboardReplyStatus(
-            lead,
-            chat,
-            incomingAfterSend.text,
-          );
-
-        return {
-          id:
-            `${chat.chatId}:${incomingAfterSend.id}`,
-          leadId:
-            lead.id,
-          username:
-            lead.redditUsername,
-          copy:
-            incomingAfterSend.text,
-          status,
-          tone:
-            replyTone(status),
-          avatarUrl:
-            chat.avatarUrl ||
-            lead.avatarUrl,
-          atMs:
-            incomingAfterSend.atMs,
-        };
-      })
-      .filter(
-        (
-          reply,
-        ): reply is DashboardReply & {
-          leadId: string;
-        } =>
-          reply !== null,
-      );
-
-  /*
-   * One prospect counts once in Dashboard reply metrics even if they send
-   * several inbound messages. Recent responses still shows the latest
-   * inbound message from that person.
-   */
-  const latestReplyByLead =
-    new Map<
-      string,
-      DashboardReply
-    >();
-
-  realCampaignReplies.forEach(
-    (reply) => {
-      const current =
-        latestReplyByLead.get(
-          reply.leadId,
-        );
-
-      if (
-        !current ||
-        reply.atMs >
-          current.atMs
-      ) {
-        latestReplyByLead.set(
-          reply.leadId,
-          reply,
-        );
-      }
-    },
-  );
-
-  const dashboardReplies: DashboardReply[] =
-    Array.from(
-      latestReplyByLead.values(),
-    ).sort(
-      (first, second) =>
-        second.atMs -
-        first.atMs,
-    );
-
-  const interestedLeadIds =
-    new Set<string>();
-
-  const meetingLeadIds =
-    new Set<string>();
-
-  dashboardLeads.forEach(
-    (lead) => {
-      const matchingChats =
-        Object.values(
-          dashboardChatActivity,
-        ).filter(
-          (chat) =>
-            (
-              chat.leadId &&
-              chat.leadId ===
-                lead.id
-            ) ||
-            chat.username.toLowerCase() ===
-              lead.redditUsername.toLowerCase(),
-        );
-
-      const combined =
-        [
-          lead.outreachStatus,
-          lead.status,
-          lead.lastReplyStatus,
-          ...matchingChats.map(
-            (chat) =>
-              chat.intent,
+      return Array.from(
+        groups.values(),
+      ).sort(
+        (first, second) =>
+          second.updatedAtMs -
+            first.updatedAtMs ||
+          first.companyName.localeCompare(
+            second.companyName,
           ),
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
+      );
+    }, [rows]);
 
-      if (
-        combined.includes(
-          "meeting",
-        ) ||
-        combined.includes(
-          "booked",
-        )
-      ) {
-        meetingLeadIds.add(
-          lead.id,
-        );
-        interestedLeadIds.add(
-          lead.id,
-        );
-        return;
+  const filteredBaseRows =
+    useMemo(() => {
+      const normalized =
+        search.trim().toLowerCase();
+
+      if (!normalized) {
+        return baseRows;
       }
 
-      if (
-        combined.includes(
-          "interested",
-        ) ||
-        combined.includes(
-          "positive",
-        ) ||
-        combined.includes(
-          "qualified",
-        ) ||
-        combined.includes(
-          "pricing",
-        ) ||
-        combined.includes(
-          "demo",
-        )
-      ) {
-        interestedLeadIds.add(
-          lead.id,
+      return baseRows.filter(
+        (base) =>
+          base.companyName
+            .toLowerCase()
+            .includes(normalized),
+      );
+    }, [baseRows, search]);
+
+  const totals =
+    useMemo(() => {
+      const sent =
+        baseRows.reduce(
+          (total, base) =>
+            total + base.sent,
+          0,
         );
-      }
-    },
-  );
 
-  /*
-   * Canonical first-outreach source:
-   * Campaigns/{campaignId}/Outreach/{leadId}
-   *
-   * markOutreachSuccess writes one successful send record here immediately,
-   * so the Dashboard does not have to wait for redditChats to sync before the
-   * "Outreach sent" / "DMs sent" number updates.
-   */
-  const canonicalSendByKey = new Map<string, number>();
-
-  Object.values(
-    dashboardCampaignOutreachByCampaign,
-  )
-    .flat()
-    .forEach((outreach) => {
-      if (
-        outreach.status !== "sent" ||
-        !outreach.sentAtMs
-      ) {
-        return;
-      }
-
-      const key =
-        outreach.leadId
-          ? `lead:${outreach.leadId}`
-          : `outreach:${outreach.campaignId}:${outreach.id}`;
-
-      if (!canonicalSendByKey.has(key)) {
-        canonicalSendByKey.set(
-          key,
-          outreach.sentAtMs,
+      const replies =
+        baseRows.reduce(
+          (total, base) =>
+            total + base.replies,
+          0,
         );
-      }
-    });
 
-  /*
-   * Compatibility fallback #1: canonical redditChats/messages.
-   * New campaign sends contain the same leadId, so this deduplicates against
-   * the Outreach document instead of counting the same DM twice.
-   */
-  const campaignOutreachSendEvents =
-    Object.values(dashboardChatActivity)
-      .flatMap((chat) =>
-        chat.messages
-          .filter(
-            (message) =>
-              message.direction === "outgoing" &&
-              (
-                message.source === "campaign_outreach" ||
-                Boolean(message.campaignId) ||
-                Boolean(message.leadId)
+      const interested =
+        baseRows.reduce(
+          (total, base) =>
+            total +
+            base.interested,
+          0,
+        );
+
+      const activeCampaigns =
+        baseRows.reduce(
+          (total, base) =>
+            total +
+            base.activeCampaignCount,
+          0,
+        );
+
+      const activeBases =
+        baseRows.filter(
+          (base) =>
+            base.running ||
+            base.sent > 0 ||
+            base.replies > 0 ||
+            base.interested > 0,
+        ).length;
+
+      const replyRate =
+        sent > 0
+          ? (replies / sent) * 100
+          : 0;
+
+      return {
+        sent,
+        replies,
+        interested,
+        activeCampaigns,
+        activeBases,
+        replyRate,
+      };
+    }, [baseRows]);
+
+  const setBaseOutreach = async (
+    event: React.MouseEvent<HTMLButtonElement>,
+    base: AdminDmOutreachBaseRow,
+    nextActive: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (savingCampaignId) {
+      return;
+    }
+
+    setSavingCampaignId(base.id);
+    setControlError("");
+
+    try {
+      const campaignsToUpdate =
+        base.campaigns.filter(
+          (campaign) =>
+            nextActive
+              ? campaign.status !==
+                  "completed" &&
+                !campaign.active
+              : campaign.active,
+        );
+
+      await Promise.all(
+        campaignsToUpdate.map(
+          (campaign) =>
+            updateDoc(
+              doc(
+                db,
+                "Organisation",
+                campaign.organisationId,
+                "WorkSpace",
+                campaign.workspaceId,
+                "Campaigns",
+                campaign.campaignId,
               ),
-          )
-          .map((message) => ({
-            key:
-              message.leadId
-                ? `lead:${message.leadId}`
-                : message.campaignId
-                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
-                  : `chat:${chat.chatId}:message:${message.id}`,
-            atMs: message.atMs,
-          })),
+              {
+                status:
+                  nextActive
+                    ? "active"
+                    : "paused",
+                active:
+                  nextActive,
+                automationEnabled:
+                  nextActive,
+                outreachEnabled:
+                  nextActive,
+                updatedAt:
+                  serverTimestamp(),
+              },
+            ),
+        ),
       );
 
-  campaignOutreachSendEvents.forEach((event) => {
-    if (!canonicalSendByKey.has(event.key)) {
-      canonicalSendByKey.set(
-        event.key,
-        event.atMs,
+      setRows(
+        (current) =>
+          current.map(
+            (campaign) => {
+              if (
+                campaign.organisationId !==
+                  base.organisationId ||
+                campaign.workspaceId !==
+                  base.workspaceId
+              ) {
+                return campaign;
+              }
+
+              if (
+                nextActive &&
+                campaign.status ===
+                  "completed"
+              ) {
+                return campaign;
+              }
+
+              if (
+                !nextActive &&
+                !campaign.active
+              ) {
+                return campaign;
+              }
+
+              return {
+                ...campaign,
+                status:
+                  nextActive
+                    ? "active"
+                    : "paused",
+                active:
+                  nextActive,
+                updatedAtMs:
+                  Date.now(),
+              };
+            },
+          ),
       );
+
+      if (nextActive) {
+        const currentUser =
+          auth.currentUser;
+
+        if (currentUser) {
+          const startedCampaigns =
+            campaignsToUpdate.filter(
+              (campaign) =>
+                campaign.status !==
+                "completed",
+            );
+
+          await Promise.allSettled(
+            startedCampaigns.map(
+              (campaign) =>
+                callAdminRunRedditCampaignOutreachNow(
+                  currentUser,
+                  campaign.organisationId,
+                  campaign.workspaceId,
+                  campaign.campaignId,
+                ),
+            ),
+          );
+        }
+      }
+    } catch (saveError) {
+      console.error(
+        "[Bantico Admin DM Outreach] Could not update base outreach:",
+        saveError,
+      );
+
+      setControlError(
+        saveError instanceof Error
+          ? saveError.message
+          : "Could not update base outreach.",
+      );
+    } finally {
+      setSavingCampaignId("");
     }
-  });
-
-  /*
-   * Compatibility fallback #2: Campaign-local Leads.
-   * Keep this for older campaigns that predate Outreach audit documents.
-   */
-  Object.values(
-    dashboardCampaignAudienceByCampaign,
-  )
-    .flat()
-    .forEach((lead) => {
-      if (
-        !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
-      ) {
-        return;
-      }
-
-      if (!lead.outreachSentAtMs) {
-        return;
-      }
-
-      const key =
-        `lead:${lead.id}`;
-
-      if (!canonicalSendByKey.has(key)) {
-        canonicalSendByKey.set(
-          key,
-          lead.outreachSentAtMs,
-        );
-      }
-    });
-
-  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
-  dashboardLeads.forEach((lead) => {
-    if (!lead.outreachSentAtMs) return;
-
-    const key = `lead:${lead.id}`;
-    if (!canonicalSendByKey.has(key)) {
-      canonicalSendByKey.set(key, lead.outreachSentAtMs);
-    }
-  });
-
-  const canonicalCampaignSendTimes =
-    Array.from(canonicalSendByKey.values());
-
-  const earliestDashboardEventMs =
-    [
-      ...dashboardLeads.flatMap(
-        (lead) => [
-          lead.foundAtMs,
-          lead.outreachSentAtMs,
-          lead.lastReplyAtMs,
-        ],
-      ),
-      ...canonicalCampaignSendTimes,
-      ...dashboardReplies.map(
-        (reply) =>
-          reply.atMs,
-      ),
-      ...dashboardPayments.map(
-        (payment) =>
-          payment.paidAtMs,
-      ),
-    ]
-      .filter(
-        (value) =>
-          Number.isFinite(
-            value,
-          ) &&
-          value > 0,
-      )
-      .sort(
-        (
-          first,
-          second,
-        ) =>
-          first -
-          second,
-      )[0] ||
-    Date.now();
-
-  const dashboardPeriodRange =
-    getDashboardPeriodRange(
-      period,
-      earliestDashboardEventMs,
-    );
-
-  const periodLeads =
-    dashboardLeads.filter(
-      (lead) =>
-        inDashboardPeriod(
-          lead.foundAtMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodReplies =
-    dashboardReplies.filter(
-      (reply) =>
-        inDashboardPeriod(
-          reply.atMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodInterestedUsers =
-    new Set(
-      periodReplies
-        .filter(
-          (reply) =>
-            reply.status ===
-              "Interested" ||
-            reply.status ===
-              "Meeting",
-        )
-        .map(
-          (reply) =>
-            reply.username
-              .toLowerCase(),
-        ),
-    );
-
-  const periodPayments =
-    dashboardPayments.filter(
-      (payment) =>
-        inDashboardPeriod(
-          payment.paidAtMs,
-          dashboardPeriodRange,
-        ),
-    );
-
-  const periodRevenue =
-    periodPayments.reduce(
-      (
-        total,
-        payment,
-      ) =>
-        total +
-        payment.amount,
-      0,
-    );
-
-  const revenueCurrency =
-    periodPayments[0]
-      ?.currency ||
-    "USD";
-
-  const periodDmCount =
-    canonicalCampaignSendTimes.filter((sentAtMs) =>
-      inDashboardPeriod(
-        sentAtMs,
-        dashboardPeriodRange,
-      ),
-    ).length;
-
-  /*
-   * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
-   * period metric. A prospect who became interested yesterday is still
-   * part of today's pipeline until they are closed/disqualified.
-   *
-   * Keep the top KPI row period-filtered, but the pipeline card uses the
-   * full current Interested/Meeting set.
-   */
-  const currentPipelineReplies =
-    dashboardReplies.filter(
-      (reply) =>
-        reply.status ===
-          "Interested" ||
-        reply.status ===
-          "Meeting",
-    );
-
-  const currentPipelineUsers =
-    new Set(
-      currentPipelineReplies.map(
-        (reply) =>
-          reply.username
-            .toLowerCase(),
-      ),
-    );
-
-  const currentPipelineInterestedAtMs =
-    currentPipelineReplies.map(
-      (reply) =>
-        reply.atMs,
-    );
-
-  const dashboardStats: DashboardStats = {
-    leadsFound:
-      periodLeads.length,
-    dmsSent:
-      periodDmCount,
-    postsPublished: 0,
-    commentsPosted: 0,
-    replies:
-      periodReplies.length,
-    interested:
-      periodInterestedUsers.size,
-    revenue:
-      periodRevenue,
-    revenueCurrency,
-    replyRate:
-      periodDmCount > 0
-        ? (
-            periodReplies.length /
-            periodDmCount
-          ) * 100
-        : 0,
   };
 
-  const hasDmOutreachActivity =
-    dashboardStats.leadsFound > 0 ||
-    dashboardStats.dmsSent > 0 ||
-    dashboardStats.replies > 0 ||
-    dashboardStats.interested > 0;
+  const allOutreachRunning =
+    baseRows.length > 0 &&
+    baseRows.some(
+      (base) => base.running,
+    );
 
-  const dmMetricEmptyText =
-    dashboardCampaigns.some(
-      (campaign) => campaign.active,
-    )
-      ? "Waiting for activity"
-      : "Start a campaign to begin";
+  const setAllOutreach = async (
+    event: React.MouseEvent<HTMLButtonElement>,
+    nextActive: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (
+      savingCampaignId ||
+      baseRows.length === 0
+    ) {
+      return;
+    }
+
+    setSavingCampaignId(
+      "__all__",
+    );
+    setControlError("");
+
+    try {
+      const campaignsToUpdate =
+        rows.filter(
+          (campaign) =>
+            nextActive
+              ? campaign.status !==
+                  "completed" &&
+                !campaign.active
+              : campaign.active,
+        );
+
+      await Promise.all(
+        campaignsToUpdate.map(
+          (campaign) =>
+            updateDoc(
+              doc(
+                db,
+                "Organisation",
+                campaign.organisationId,
+                "WorkSpace",
+                campaign.workspaceId,
+                "Campaigns",
+                campaign.campaignId,
+              ),
+              {
+                status:
+                  nextActive
+                    ? "active"
+                    : "paused",
+                active:
+                  nextActive,
+                automationEnabled:
+                  nextActive,
+                outreachEnabled:
+                  nextActive,
+                updatedAt:
+                  serverTimestamp(),
+              },
+            ),
+        ),
+      );
+
+      setRows(
+        (current) =>
+          current.map(
+            (campaign) => {
+              if (
+                nextActive &&
+                campaign.status ===
+                  "completed"
+              ) {
+                return campaign;
+              }
+
+              if (
+                !nextActive &&
+                !campaign.active
+              ) {
+                return campaign;
+              }
+
+              return {
+                ...campaign,
+                status:
+                  nextActive
+                    ? "active"
+                    : "paused",
+                active:
+                  nextActive,
+                updatedAtMs:
+                  Date.now(),
+              };
+            },
+          ),
+      );
+
+      if (nextActive) {
+        const currentUser =
+          auth.currentUser;
+
+        if (currentUser) {
+          await Promise.allSettled(
+            campaignsToUpdate.map(
+              (campaign) =>
+                callAdminRunRedditCampaignOutreachNow(
+                  currentUser,
+                  campaign.organisationId,
+                  campaign.workspaceId,
+                  campaign.campaignId,
+                ),
+            ),
+          );
+        }
+      }
+    } catch (saveError) {
+      console.error(
+        "[Bantico Admin DM Outreach] Could not update all outreach:",
+        saveError,
+      );
+
+      setControlError(
+        saveError instanceof Error
+          ? saveError.message
+          : "Could not update all outreach.",
+      );
+    } finally {
+      setSavingCampaignId("");
+    }
+  };
 
   const openCampaignModal = () => {
-    setCampaignModalResetKey((current) => current + 1);
+    setCampaignModalResetKey(
+      (current) => current + 1,
+    );
     setCampaignModalOpen(true);
   };
 
@@ -6617,604 +6611,769 @@ export default function BanticoVisitorsFull() {
     setCampaignModalOpen(false);
   };
 
-  const periodGroups = [
-    ["Today", "Yesterday", "This week", "This month", "This year"],
-    ["7 days", "30 days", "6 months", "12 months"],
-    ["All time"],
-  ];
+  const openBase =
+    (base: AdminDmOutreachBaseRow) => {
+      const entered =
+        enterCustomerBase({
+          organisationId:
+            base.organisationId,
+          workspaceId:
+            base.workspaceId,
+          companyName:
+            base.companyName,
+        });
 
-  const activeCampaignCount =
-    dashboardCampaigns.filter((campaign) => campaign.active).length;
-
-  const periodInterestedReplies =
-    periodReplies.filter(
-      (reply) =>
-        reply.status === "Interested" ||
-        reply.status === "Meeting",
-    );
-
-  const bucketStart =
-    dashboardPeriodRange.start > 0
-      ? dashboardPeriodRange.start
-      : earliestDashboardEventMs;
-
-  const bucketEnd =
-    Math.max(
-      dashboardPeriodRange.end,
-      bucketStart + 1,
-    );
-
-  const buildBuckets = (
-    events: Array<{ atMs: number; value?: number }>,
-    bucketCount = 12,
-  ) => {
-    const buckets =
-      Array.from(
-        { length: bucketCount },
-        () => 0,
-      );
-
-    const duration =
-      Math.max(
-        1,
-        bucketEnd - bucketStart,
-      );
-
-    events.forEach((event) => {
-      if (
-        !event.atMs ||
-        event.atMs < bucketStart ||
-        event.atMs >= bucketEnd
-      ) {
+      if (!entered) {
         return;
       }
 
-      const position =
-        (event.atMs - bucketStart) /
-        duration;
+      router.push("/dm-outreach");
+    };
 
-      const bucketIndex =
-        Math.min(
-          bucketCount - 1,
-          Math.max(
-            0,
-            Math.floor(
-              position * bucketCount,
-            ),
-          ),
-        );
 
-      buckets[bucketIndex] +=
-        Number.isFinite(event.value)
-          ? Number(event.value)
-          : 1;
-    });
+  const bestPerformingBases =
+    useMemo(
+      () =>
+        [...baseRows]
+          .filter(
+            (base) =>
+              base.sent > 0 ||
+              base.replies > 0 ||
+              base.interested > 0,
+          )
+          .sort(
+            (first, second) => {
+              const firstRate =
+                first.sent > 0
+                  ? first.replies /
+                    first.sent
+                  : 0;
 
-    return buckets;
-  };
+              const secondRate =
+                second.sent > 0
+                  ? second.replies /
+                    second.sent
+                  : 0;
 
-  const leadBuckets =
-    buildBuckets(
-      periodLeads.map((lead) => ({
-        atMs: lead.foundAtMs,
-      })),
+              return (
+                second.interested -
+                  first.interested ||
+                second.replies -
+                  first.replies ||
+                secondRate -
+                  firstRate ||
+                second.sent -
+                  first.sent
+              );
+            },
+          )
+          .slice(0, 5),
+      [baseRows],
     );
 
-  const dmBuckets =
-    buildBuckets(
-      canonicalCampaignSendTimes.map(
-        (atMs) => ({ atMs }),
-      ),
-    );
+  const replyRateLabel =
+    `${totals.replyRate.toFixed(
+      totals.replyRate % 1 === 0
+        ? 0
+        : 1,
+    )}%`;
 
-  const replyBuckets =
-    buildBuckets(
-      periodReplies.map((reply) => ({
-        atMs: reply.atMs,
-      })),
-    );
-
-  const interestedBuckets =
-    buildBuckets(
-      periodInterestedReplies.map(
-        (reply) => ({
-          atMs: reply.atMs,
-        }),
-      ),
-    );
-
-  const revenueBuckets =
-    buildBuckets(
-      periodPayments.map((payment) => ({
-        atMs: payment.paidAtMs,
-        value: payment.amount,
-      })),
-    );
-
-  const metricCards = [
-    {
-      label: "Leads found",
-      value: String(dashboardStats.leadsFound),
-      values: leadBuckets,
-    },
-    {
-      label: "DMs sent",
-      value: String(dashboardStats.dmsSent),
-      values: dmBuckets,
-    },
-    {
-      label: "Replies",
-      value: String(dashboardStats.replies),
-      values: replyBuckets,
-    },
-    {
-      label: "Interested",
-      value: String(dashboardStats.interested),
-      values: interestedBuckets,
-    },
-    {
-      label: "Reply rate",
-      value: `${dashboardStats.replyRate.toFixed(
-        dashboardStats.replyRate % 1 === 0
-          ? 0
-          : 1,
-      )}%`,
-      values: replyBuckets,
-    },
-    {
-      label: "Revenue",
-      value: new Intl.NumberFormat(
-        "en-US",
-        {
-          style: "currency",
-          currency:
-            dashboardStats.revenueCurrency ||
-            "USD",
-          maximumFractionDigits: 0,
-        },
-      ).format(
-        dashboardStats.revenue,
-      ),
-      values: revenueBuckets,
-    },
-  ];
 
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+      <style
+        dangerouslySetInnerHTML={{
+          __html: adminDmCss,
+        }}
+      />
 
-      <div className="v-page">
-        <div className="v-root">
-          <main className="dm-page-shell">
-            <header className="dm-page-header">
-              <div>
-                <h1 className="dm-page-title">
-                  DM Outreach
-                </h1>
+      <main className="admin-dm-page">
+        <header className="admin-dm-header">
+          <div>
+            <h1 className="admin-dm-title">
+              DM Outreach
+            </h1>
 
-                <p className="dm-page-subtitle">
-                  Run Reddit outreach, monitor conversations, and see what converts.
-                </p>
-              </div>
+            <p className="admin-dm-subtitle">
+              Run Reddit DM campaigns and see what is performing.
+            </p>
+          </div>
 
-              <button
-                type="button"
-                className="dm-create-button"
-                onClick={openCampaignModal}
-                disabled={!canEdit}
+          <div className="admin-dm-header-actions">
+            <button
+              type="button"
+              className="admin-dm-header-link"
+              onClick={openCampaignModal}
+              disabled={
+                !user ||
+                !isInternalAdmin ||
+                adminBaseOptions.length === 0
+              }
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 14 14"
+                fill="none"
+                aria-hidden="true"
+                style={{
+                  marginRight: 6,
+                }}
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 14 14"
-                  fill="none"
+                <path
+                  d="M7 2.5V11.5M2.5 7H11.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+              Create campaign
+            </button>
+          </div>
+        </header>
+
+        <section className="admin-dm-dashboard-section">
+          <div className="admin-dm-summary-row">
+            <div className="admin-dm-summary-copy">
+              <span>
+                <strong>
+                  {baseRows.length}
+                </strong>{" "}
+                Customer bases
+              </span>
+
+              <span>
+                <strong>
+                  {replyRateLabel}
+                </strong>{" "}
+                Reply rate
+              </span>
+            </div>
+
+            <div className="admin-dm-summary-actions">
+              <div className="admin-dm-live-status">
+                <span
+                  className={`admin-dm-live-dot ${
+                    allOutreachRunning
+                      ? "live"
+                      : ""
+                  }`}
                   aria-hidden="true"
+                />
+                {allOutreachRunning
+                  ? "Running"
+                  : "Stopped"}
+              </div>
+
+              <div
+                className="admin-dm-control-switch"
+                role="group"
+                aria-label="All company outreach control"
+              >
+                <span
+                  className={`admin-dm-control-switch-pill ${
+                    allOutreachRunning
+                      ? "run"
+                      : "stop"
+                  }`}
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      true,
+                    )
+                  }
+                  aria-pressed={
+                    allOutreachRunning
+                  }
+                  aria-label="Start outreach for all companies"
+                  title="Start outreach for all companies"
                 >
-                  <path
-                    d="M7 2.5V11.5M2.5 7H11.5"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
+                  <Play
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
                   />
-                </svg>
-                Start campaign
-              </button>
-            </header>
+                </button>
 
-            <section>
-              <div className="dm-summary-row">
-                <div className="dm-summary-copy">
-                  <span>
-                    <strong>
-                      {dashboardStats.dmsSent}
-                    </strong>{" "}
-                    Outreach sent
-                  </span>
-
-                  <span>
-                    <strong>
-                      {dashboardStats.replyRate.toFixed(
-                        dashboardStats.replyRate % 1 === 0
-                          ? 0
-                          : 1,
-                      )}%
-                    </strong>{" "}
-                    Reply rate
-                  </span>
-                </div>
-
-                <div className="dm-summary-actions">
-                  <div className="dm-running-status">
-                    <span
-                      className={`dm-running-dot ${
-                        acquisitionRunning
-                          ? "live"
-                          : ""
-                      }`}
-                    />
-                    {acquisitionRunning
-                      ? "Running"
-                      : "Stopped"}
-                  </div>
-
-                  <div
-                    className="acquisition-switch"
-                    role="group"
-                    aria-label="DM outreach control"
-                  >
-                    <span
-                      className={`acquisition-switch-pill ${
-                        acquisitionRunning
-                          ? "run"
-                          : "stop"
-                      }`}
-                      aria-hidden="true"
-                    />
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        setAcquisitionRunning(
-                          true,
-                        )
-                      }
-                      aria-pressed={
-                        acquisitionRunning
-                      }
-                      aria-label="Run DM outreach"
-                      title="Run DM outreach"
-                    >
-                      <Play
-                        className="h-[14px] w-[14px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        !acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        setAcquisitionRunning(
-                          false,
-                        )
-                      }
-                      aria-pressed={
-                        !acquisitionRunning
-                      }
-                      aria-label="Stop DM outreach"
-                      title="Stop DM outreach"
-                    >
-                      <Square
-                        className="h-[13px] w-[13px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </div>
-
-                  <div
-                    className="dm-period-wrap"
-                    onBlur={(event) => {
-                      if (
-                        !event.currentTarget.contains(
-                          event.relatedTarget as
-                            | Node
-                            | null,
-                        )
-                      ) {
-                        setPeriodOpen(false);
-                      }
-                    }}
-                  >
-                    <button
-                      className="dm-period-button"
-                      type="button"
-                      aria-haspopup="menu"
-                      aria-expanded={periodOpen}
-                      onClick={() =>
-                        setPeriodOpen(
-                          (open) => !open,
-                        )
-                      }
-                    >
-                      {period} <Chevron />
-                    </button>
-
-                    {periodOpen ? (
-                      <div
-                        className="period-menu"
-                        role="menu"
-                        aria-label="Period"
-                      >
-                        {periodGroups.map(
-                          (
-                            group,
-                            groupIndex,
-                          ) => (
-                            <React.Fragment
-                              key={groupIndex}
-                            >
-                              <div
-                                className="period-menu-group"
-                                role="group"
-                              >
-                                {groupIndex ===
-                                0 ? (
-                                  <div className="period-menu-label">
-                                    Period
-                                  </div>
-                                ) : null}
-
-                                {group.map(
-                                  (option) => (
-                                    <button
-                                      key={
-                                        option
-                                      }
-                                      type="button"
-                                      className="period-menu-item"
-                                      role="menuitem"
-                                      onClick={() => {
-                                        setPeriod(
-                                          option,
-                                        );
-                                        setPeriodOpen(
-                                          false,
-                                        );
-                                      }}
-                                    >
-                                      <span className="period-menu-item-inner">
-                                        <span>
-                                          {
-                                            option
-                                          }
-                                        </span>
-
-                                        {period ===
-                                        option ? (
-                                          <span
-                                            className="period-menu-selected-dot"
-                                            aria-hidden="true"
-                                          />
-                                        ) : null}
-                                      </span>
-                                    </button>
-                                  ),
-                                )}
-                              </div>
-
-                              {groupIndex <
-                              periodGroups.length -
-                                1 ? (
-                                <div
-                                  className="period-menu-separator"
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                            </React.Fragment>
-                          ),
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-
-              <div className="dm-metrics-scroll">
-                <div className="dm-metrics-row">
-                  {metricCards.map(
-                    (metric) => (
-                      <DmMetricCard
-                        key={metric.label}
-                        label={metric.label}
-                        value={metric.value}
-                        values={metric.values}
-                        rangeStartMs={bucketStart}
-                        rangeEndMs={bucketEnd}
-                        period={period}
-                        emptyText={dmMetricEmptyText}
-                      />
-                    ),
-                  )}
-                </div>
-              </div>
-            </section>
-
-            <section className="dm-performance-section">
-              <div className="dm-section-heading">
-                <h2>Performance</h2>
-                <span>{period}</span>
-              </div>
-
-              {hasDmOutreachActivity ? (
-                <div className="dm-chart-frame">
-                  <Charts
-                    key={period}
-                    timeline="today"
-                    rangeStartMs={
-                      dashboardPeriodRange.start
-                    }
-                    rangeEndMs={
-                      dashboardPeriodRange.end
-                    }
-                    rangeLabel={period}
-                    organisationId={
-                      organisationId
-                    }
-                    workspaceId={
-                      workspaceId
-                    }
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    !allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      false,
+                    )
+                  }
+                  aria-pressed={
+                    !allOutreachRunning
+                  }
+                  aria-label="Stop outreach for all companies"
+                  title="Stop outreach for all companies"
+                >
+                  <Square
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
                   />
-                </div>
-              ) : (
-                <div className="dm-performance-empty">
-                  <div className="dm-performance-empty-copy">
-                    <div className="dm-performance-empty-title">
-                      No DM outreach activity yet
-                    </div>
+                </button>
+              </div>
 
-                    <div className="dm-performance-empty-text">
-                      {activeCampaignCount > 0
-                        ? "This campaign is ready. Performance will appear here as outreach is sent and prospects reply."
-                        : "Start a campaign to begin Reddit outreach. Performance will appear here once messages are sent."}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </section>
+              <div className="admin-dm-period-pill">
+                All time
+              </div>
+            </div>
+          </div>
 
-            <section className="dm-reports-section">
-              <div className="dm-section-heading">
-                <h2>Reports</h2>
+          <div className="admin-dm-metric-scroll">
+            <div className="admin-dm-metric-grid">
+              <AdminDmMetricCard
+                label="ACTIVE CAMPAIGNS"
+                value={totals.activeCampaigns}
+                values={baseRows.map(
+                  (base) =>
+                    base.activeCampaignCount,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="OUTREACH SENT"
+                value={totals.sent}
+                values={baseRows.map(
+                  (base) => base.sent,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="REPLIES"
+                value={totals.replies}
+                values={baseRows.map(
+                  (base) => base.replies,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="INTERESTED"
+                value={totals.interested}
+                values={baseRows.map(
+                  (base) =>
+                    base.interested,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="REPLY RATE"
+                value={replyRateLabel}
+                valueSuffix="%"
+                values={baseRows.map(
+                  (base) =>
+                    base.sent > 0
+                      ? (base.replies /
+                          base.sent) *
+                        100
+                      : 0,
+                )}
+              />
+            </div>
+          </div>
+        </section>
+
+        <section className="admin-dm-section">
+          <div className="admin-dm-section-heading">
+            <h2 className="admin-dm-section-title">
+              Best performing
+            </h2>
+          </div>
+
+          <div className="admin-dm-best-card">
+            {bestPerformingBases.length === 0 ? (
+              <div className="admin-dm-best-empty">
+                <div className="admin-dm-best-empty-icon">
+                  ↗
+                </div>
+
+                <strong>
+                  Waiting for engagement
+                </strong>
+
                 <span>
-                  {activeCampaignCount}{" "}
-                  {activeCampaignCount === 1
-                    ? "campaign running"
-                    : "campaigns running"}
+                  Performance will appear here once DM campaigns send outreach and receive replies.
                 </span>
               </div>
-
-              <div className="dm-reports-scroll">
-                <div className="dm-reports-row">
-                  <ActiveCampaignsCard
-                    campaigns={
-                      dashboardCampaigns
-                    }
-                    leads={dashboardLeads}
-                    audienceByCampaign={
-                      dashboardCampaignAudienceByCampaign
-                    }
-                    loading={
-                      dashboardCampaignsLoading
-                    }
-                    error={
-                      dashboardCampaignsError
-                    }
-                  />
-
-                  <AcquisitionStatusCard
-                    activeCampaigns={
-                      activeCampaignCount
-                    }
-                    leadDiscoveryRunning={
-                      dashboardLeadDiscoveryRunning
-                    }
-                  />
-
-                  <SentActivityCard
-                    postsPublished={
-                      dashboardStats.dmsSent
-                    }
-                    commentsPosted={0}
-                  />
-
-                  <OutreachSentCard
-                    value={
-                      dashboardStats.dmsSent
-                    }
-                  />
-
-                  <ActiveConversationsCard
-                    replies={
-                      dashboardStats.replies
-                    }
-                    outreachSent={
-                      dashboardStats.dmsSent
-                    }
-                  />
-
-                  <PerformanceStatCard
-                    title="Queue"
-                    value={String(
-                      dashboardLeads.length,
-                    )}
-                    detail="Prospects selected for upcoming DM outreach"
-                  />
-
-                  <InterestedLeadsCard
-                    leads={dashboardLeads}
-                    loading={
-                      dashboardLeadsLoading
-                    }
-                    running={
-                      dashboardLeadDiscoveryRunning
-                    }
-                    error={
-                      dashboardLeadsError
-                    }
-                    status={
-                      dashboardLeadsStatus
-                    }
-                    canRun={
-                      leadDiscoveryReady
-                    }
-                    onRun={
-                      runLeadDiscovery
-                    }
-                  />
-
-                  <LatestRepliesCard
-                    replies={dashboardReplies}
-                  />
+            ) : (
+              <div className="admin-dm-best-list">
+                <div className="admin-dm-best-head">
+                  <span>Base</span>
+                  <span>Campaigns</span>
+                  <span>Sent</span>
+                  <span>Replies</span>
+                  <span>Interested</span>
+                  <span>Reply rate</span>
                 </div>
+
+                {bestPerformingBases.map(
+                  (base, index) => {
+                    const baseReplyRate =
+                      base.sent > 0
+                        ? (base.replies /
+                            base.sent) *
+                          100
+                        : 0;
+
+                    return (
+                      <button
+                        type="button"
+                        key={base.id}
+                        className="admin-dm-best-row"
+                        onClick={() =>
+                          openBase(base)
+                        }
+                      >
+                        <span className="admin-dm-best-title">
+                          <b>{index + 1}</b>
+                          {base.companyName}
+                        </span>
+
+                        <span>
+                          {base.campaignCount}
+                        </span>
+
+                        <span>
+                          {base.sent}
+                        </span>
+
+                        <span>
+                          {base.replies}
+                        </span>
+
+                        <span>
+                          {base.interested}
+                        </span>
+
+                        <span>
+                          {baseReplyRate.toFixed(
+                            baseReplyRate %
+                              1 ===
+                            0
+                              ? 0
+                              : 1,
+                          )}
+                          %
+                        </span>
+                      </button>
+                    );
+                  },
+                )}
               </div>
-            </section>
-          </main>
-        </div>
-      </div>
+            )}
+          </div>
+        </section>
+
+        <section className="admin-dm-section">
+          <div className="admin-dm-bases-heading">
+            <h2 className="admin-dm-section-title">
+              Customer bases
+            </h2>
+
+            <span className="admin-dm-count">
+              {filteredBaseRows.length}{" "}
+              {filteredBaseRows.length === 1
+                ? "base"
+                : "bases"}
+            </span>
+          </div>
+
+          <div className="admin-dm-toolbar">
+            <div className="admin-dm-search-wrap">
+              <Search
+                className="admin-dm-search-icon"
+                aria-hidden="true"
+              />
+
+              <input
+                className="admin-dm-search"
+                value={search}
+                onChange={(event) =>
+                  setSearch(
+                    event.target.value,
+                  )
+                }
+                placeholder=""
+                aria-label="Search DM outreach"
+              />
+            </div>
+
+            <div className="admin-dm-global-controls">
+              <span className="admin-dm-global-label">
+                All companies
+              </span>
+
+              <div
+                className="admin-dm-control-switch"
+                role="group"
+                aria-label="All company outreach control"
+              >
+                <span
+                  className={`admin-dm-control-switch-pill ${
+                    allOutreachRunning
+                      ? "run"
+                      : "stop"
+                  }`}
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      true,
+                    )
+                  }
+                  aria-pressed={
+                    allOutreachRunning
+                  }
+                  aria-label="Start outreach for all companies"
+                  title="Start outreach for all companies"
+                >
+                  <Play
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    !allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      false,
+                    )
+                  }
+                  aria-pressed={
+                    !allOutreachRunning
+                  }
+                  aria-label="Stop outreach for all companies"
+                  title="Stop outreach for all companies"
+                >
+                  <Square
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {controlError ? (
+            <div className="admin-dm-control-error">
+              {controlError}
+            </div>
+          ) : null}
+
+          <div className="admin-dm-table">
+            <div className="admin-dm-table-head">
+              <span>Base</span>
+              <span>Campaigns</span>
+              <span>Status</span>
+              <span>Sent</span>
+              <span>Replies</span>
+              <span>Interested</span>
+              <span>Reply rate</span>
+              <span>Last active</span>
+              <span>Control</span>
+            </div>
+
+            {loading ? (
+              <div className="admin-dm-empty">
+                Loading DM outreach…
+              </div>
+            ) : error ? (
+              <div className="admin-dm-empty">
+                {error}
+              </div>
+            ) : filteredBaseRows.length ===
+              0 ? (
+              <div className="admin-dm-empty">
+                No customer bases with DM outreach found.
+              </div>
+            ) : (
+              filteredBaseRows.map(
+                (base) => {
+                  const baseReplyRate =
+                    base.sent > 0
+                      ? (base.replies /
+                          base.sent) *
+                        100
+                      : 0;
+
+                  return (
+                    <div
+                      className="admin-dm-row"
+                      key={base.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        openBase(base)
+                      }
+                      onKeyDown={(event) => {
+                        if (
+                          event.key ===
+                            "Enter" ||
+                          event.key ===
+                            " "
+                        ) {
+                          event.preventDefault();
+                          openBase(base);
+                        }
+                      }}
+                    >
+                      <span className="admin-dm-name">
+                        {base.companyName}
+                      </span>
+
+                      <span className="admin-dm-muted">
+                        {base.campaignCount}{" "}
+                        {base.campaignCount ===
+                        1
+                          ? "campaign"
+                          : "campaigns"}
+                      </span>
+
+                      <span className="admin-dm-status">
+                        <span
+                          className={`admin-dm-status-dot ${
+                            base.running
+                              ? "live"
+                              : ""
+                          }`}
+                        />
+                        {base.running
+                          ? "Running"
+                          : "Stopped"}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {base.sent}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {base.replies}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {base.interested}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {baseReplyRate.toFixed(
+                          baseReplyRate %
+                            1 ===
+                          0
+                            ? 0
+                            : 1,
+                        )}
+                        %
+                      </span>
+
+                      <span className="admin-dm-last-active">
+                        {formatAdminDmAge(
+                          base.updatedAtMs,
+                        )}
+                      </span>
+
+                      <div
+                        className="admin-dm-row-control"
+                        onClick={(event) =>
+                          event.stopPropagation()
+                        }
+                      >
+                        <div
+                          className="admin-dm-control-switch"
+                          role="group"
+                          aria-label={`${base.companyName} outreach control`}
+                        >
+                          <span
+                            className={`admin-dm-control-switch-pill ${
+                              base.running
+                                ? "run"
+                                : "stop"
+                            }`}
+                            aria-hidden="true"
+                          />
+
+                          <button
+                            type="button"
+                            className={`admin-dm-control-switch-button ${
+                              base.running
+                                ? "active"
+                                : ""
+                            }`}
+                            disabled={
+                              savingCampaignId ===
+                              base.id
+                            }
+                            onClick={(event) =>
+                              void setBaseOutreach(
+                                event,
+                                base,
+                                true,
+                              )
+                            }
+                            aria-pressed={
+                              base.running
+                            }
+                            aria-label={`Start outreach for ${base.companyName}`}
+                            title={`Start outreach for ${base.companyName}`}
+                          >
+                            <Play
+                              className="h-[14px] w-[14px]"
+                              strokeWidth={1.8}
+                              aria-hidden="true"
+                            />
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`admin-dm-control-switch-button ${
+                              !base.running
+                                ? "active"
+                                : ""
+                            }`}
+                            disabled={
+                              savingCampaignId ===
+                              base.id
+                            }
+                            onClick={(event) =>
+                              void setBaseOutreach(
+                                event,
+                                base,
+                                false,
+                              )
+                            }
+                            aria-pressed={
+                              !base.running
+                            }
+                            aria-label={`Stop outreach for ${base.companyName}`}
+                            title={`Stop outreach for ${base.companyName}`}
+                          >
+                            <Square
+                              className="h-[13px] w-[13px]"
+                              strokeWidth={1.8}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                },
+              )
+            )}
+          </div>
+        </section>
+      </main>
 
       <CreateCampaignModal
-        key={`dashboard-create-campaign-${campaignModalResetKey}`}
         open={campaignModalOpen}
         hasCampaigns={
-          dashboardCampaigns.length > 0
+          rows.length > 0
         }
-        canEdit={canEdit}
-        user={user}
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        role={role}
-        workspaceReady={workspaceReady}
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
+        canEdit={
+          Boolean(user) &&
+          isInternalAdmin
+        }
+        user={
+          user || null
+        }
+        organisationId=""
+        workspaceId=""
+        workspaceReady={
+          adminBaseOptions.length > 0
+        }
+        allowBaseSelection
+        baseOptions={
+          adminBaseOptions
+        }
+        resetKey={
+          campaignModalResetKey
+        }
+        onClose={
+          closeCampaignModal
+        }
         onCreated={() => {
-          setCampaignModalOpen(false);
+          closeCampaignModal();
+          setAdminRefreshKey(
+            (current) =>
+              current + 1,
+          );
           setCampaignModalResetKey(
-            (current) => current + 1,
+            (current) =>
+              current + 1,
           );
         }}
       />
     </>
   );
+
 }
+
+
+export default function BanticoVisitorsFull() {
+  const {
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
+  if (
+    isInternalAdmin &&
+    !isAdminCustomerMode
+  ) {
+    return <AdminDmOutreachOverview />;
+  }
+
+  return <CustomerDmOutreachPage />;
+}
+

@@ -21,10 +21,13 @@ const {
   nowTimestamp,
 } = require("./shared");
 
-const MAX_SEARCH_QUERIES = 8;
-const MAX_COMMUNITY_CANDIDATES = 40;
-const MAX_RANKING_CANDIDATES = 24;
-const MAX_RETURNED_COMMUNITIES = 12;
+const MAX_SEARCH_QUERIES = 12;
+const MAX_COMMUNITY_CANDIDATES = 80;
+const MAX_RANKING_CANDIDATES = 32;
+const MAX_RETURNED_COMMUNITIES = 20;
+const TARGET_COMMUNITY_COUNT = 20;
+const MAX_DISCOVERY_ROUNDS = 2;
+const MIN_COMMUNITY_FIT = 50;
 
 function buildSearchQuerySchema() {
   return {
@@ -33,7 +36,7 @@ function buildSearchQuerySchema() {
     properties: {
       queries: {
         type: "array",
-        minItems: 4,
+        minItems: 8,
         maxItems: MAX_SEARCH_QUERIES,
         items: { type: "string" },
       },
@@ -49,7 +52,7 @@ function buildCommunityRankingSchema() {
     properties: {
       communities: {
         type: "array",
-        maxItems: MAX_RETURNED_COMMUNITIES,
+        maxItems: MAX_RANKING_CANDIDATES,
         items: {
           type: "object",
           additionalProperties: false,
@@ -96,7 +99,7 @@ async function generateDynamicSearchQueries(profile, openAiApiKey, excludedCommu
       "Create short search queries that are likely to surface posts authored inside those communities.",
       "Mix audience-role/category terms, problem/workflow terms, and market-specific terms when present.",
       "Do not hardcode agencies, SaaS founders, developers, automotive businesses, or any other vertical unless the profile itself indicates it.",
-      "Return 4 to 8 concise queries.",
+      "Return 8 to 12 concise, diverse queries. Cover multiple angles from the saved profile so the search can discover a broad set of relevant communities.",
       "When excluded communities are supplied, intentionally vary the search language so the searches can uncover other relevant communities instead of repeatedly surfacing the same subreddits.",
       "Do not lower audience quality just to avoid an excluded community.",
     ].join(" "),
@@ -105,7 +108,7 @@ async function generateDynamicSearchQueries(profile, openAiApiKey, excludedCommu
       excludedCommunities: (Array.isArray(excludedCommunities) ? excludedCommunities : [])
         .map(cleanString)
         .filter(Boolean)
-        .slice(0, 30),
+        .slice(0, 80),
     },
   });
 
@@ -510,7 +513,7 @@ async function rankCommunities(profile, candidates, openAiApiKey) {
       "If eligible=false, explain the mismatch briefly in rejectionReason.",
       "Rules matter. If the supplied rules prohibit promotion, links, surveys, research requests, or automated posting, reflect that in riskNotes and lower fit when it materially limits the intended strategy.",
       "Never suggest deceptive astroturfing or pretending to be an unrelated customer. Promotional content must be transparent about affiliation when relevant.",
-      "Return judgments for the supplied candidates; the application will discard ineligible communities.",
+      "Return a judgment for every supplied candidate. The application will discard ineligible communities and keep the strongest usable matches.",
     ].join(" "),
     input: {
       businessProfile: businessProfileToPrompt(profile),
@@ -597,54 +600,109 @@ const findPostOutreachCommunities = onCall(
         accountId: redditAccount.accountId,
       });
 
-      const excludedCommunityNames = [...previouslyFound];
+      /*
+       * Discover enough unique communities to bring the workspace toward the
+       * target count. A second round is only used when the first round does not
+       * surface enough usable communities.
+       */
+      const queries = [];
+      const excludedCommunityNames = new Set(previouslyFound);
+      const discoveredByName = new Map();
 
-      const queries = await generateDynamicSearchQueries(
-        profile,
-        openAiApiKey,
-        excludedCommunityNames,
+      const neededCommunityCount = Math.max(
+        0,
+        TARGET_COMMUNITY_COUNT - refreshedSavedCommunities.length,
       );
 
-      const settled = await Promise.allSettled(
-        queries.map(async (query, index) => ({
-          query,
-          payload: await searchZernioPosts({
-            apiKey,
-            accountId: redditAccount.accountId,
-            query,
-            limit: 60,
-            sort: index % 2 === 0 ? "relevance" : "new",
-          }),
-        })),
-      );
+      for (
+        let round = 0;
+        round < MAX_DISCOVERY_ROUNDS &&
+        discoveredByName.size < neededCommunityCount;
+        round += 1
+      ) {
+        const roundQueries = await generateDynamicSearchQueries(
+          profile,
+          openAiApiKey,
+          [...excludedCommunityNames],
+        );
 
-      const successfulSearches = settled
-        .filter((result) => result.status === "fulfilled")
-        .map((result) => result.value);
-
-      if (!successfulSearches.length) {
-        throw new Error("The community search returned no successful results.");
-      }
-
-      const rawCandidates = collectCommunityCandidates(successfulSearches)
-        .filter((candidate) => {
-          const name = cleanString(candidate?.name).replace(/^r\//i, "").toLowerCase();
-          return name && !previouslyFound.has(name);
+        roundQueries.forEach((query) => {
+          if (query && !queries.includes(query)) {
+            queries.push(query);
+          }
         });
 
-      let newCommunities = [];
+        const settled = await Promise.allSettled(
+          roundQueries.map(async (query, index) => ({
+            query,
+            payload: await searchZernioPosts({
+              apiKey,
+              accountId: redditAccount.accountId,
+              query,
+              limit: 75,
+              sort: (index + round) % 2 === 0 ? "relevance" : "new",
+            }),
+          })),
+        );
 
-      if (rawCandidates.length > 0) {
+        const successfulSearches = settled
+          .filter((result) => result.status === "fulfilled")
+          .map((result) => result.value);
+
+        if (!successfulSearches.length) {
+          if (round === 0 && refreshedSavedCommunities.length === 0) {
+            throw new Error("The community search returned no successful results.");
+          }
+          break;
+        }
+
+        const rawCandidates = collectCommunityCandidates(successfulSearches)
+          .filter((candidate) => {
+            const name = cleanString(candidate?.name)
+              .replace(/^r\//i, "")
+              .toLowerCase();
+
+            return name && !excludedCommunityNames.has(name);
+          })
+          .slice(0, MAX_RANKING_CANDIDATES);
+
+        if (!rawCandidates.length) {
+          continue;
+        }
+
         const enrichedCandidates = await mapWithConcurrency(
           rawCandidates,
           6,
-          async (candidate) => ({
-            ...candidate,
-            community: await fetchRedditCommunityContext(candidate.name, {
-              apiKey,
-              accountId: redditAccount.accountId,
-            }),
-          }),
+          async (candidate) => {
+            try {
+              return {
+                ...candidate,
+                community: await fetchRedditCommunityContext(candidate.name, {
+                  apiKey,
+                  accountId: redditAccount.accountId,
+                }),
+              };
+            } catch (metadataError) {
+              logger.warn("Could not fetch community context during discovery", {
+                subreddit: candidate.name,
+                error: metadataError?.message || String(metadataError),
+              });
+
+              return {
+                ...candidate,
+                community: {
+                  name: candidate.name,
+                  title: "",
+                  description: "",
+                  subscribers: 0,
+                  submissionType: "",
+                  rules: [],
+                  rulesAvailable: false,
+                  rulesSource: "unavailable",
+                },
+              };
+            }
+          },
         );
 
         const ranked = await rankCommunities(
@@ -655,23 +713,23 @@ const findPostOutreachCommunities = onCall(
 
         const byName = new Map(
           enrichedCandidates.map((candidate) => [
-            candidate.name.toLowerCase(),
+            cleanString(candidate.name).replace(/^r\//i, "").toLowerCase(),
             candidate,
           ]),
         );
 
-        newCommunities = ranked
+        const roundCommunities = ranked
           .filter((ranking) => ranking?.eligible === true)
           .map((ranking) => {
-            const source = byName.get(
-              cleanString(ranking.name).replace(/^r\//i, "").toLowerCase(),
-            );
+            const rankingName = cleanString(ranking.name)
+              .replace(/^r\//i, "")
+              .toLowerCase();
 
+            const source = byName.get(rankingName);
             if (!source) return null;
 
             const fitScore = Number(ranking.fitScore || 0);
-
-            if (fitScore < 65) return null;
+            if (fitScore < MIN_COMMUNITY_FIT) return null;
 
             return {
               name: source.name,
@@ -695,9 +753,41 @@ const findPostOutreachCommunities = onCall(
             };
           })
           .filter(Boolean)
-          .sort((a, b) => b.fitScore - a.fitScore)
-          .slice(0, MAX_RETURNED_COMMUNITIES);
+          .sort((a, b) => b.fitScore - a.fitScore);
+
+        roundCommunities.forEach((community) => {
+          const key = cleanString(community.name)
+            .replace(/^r\//i, "")
+            .toLowerCase();
+
+          if (!key || discoveredByName.has(key)) return;
+
+          discoveredByName.set(key, community);
+          excludedCommunityNames.add(key);
+        });
+
+        /*
+         * Also exclude candidates already evaluated in this round so a second
+         * round explores different subreddits instead of repeating the same pool.
+         */
+        rawCandidates.forEach((candidate) => {
+          const key = cleanString(candidate?.name)
+            .replace(/^r\//i, "")
+            .toLowerCase();
+
+          if (key) excludedCommunityNames.add(key);
+        });
       }
+
+      const newCommunities = [...discoveredByName.values()]
+        .sort((a, b) => b.fitScore - a.fitScore)
+        .slice(
+          0,
+          Math.min(
+            MAX_RETURNED_COMMUNITIES,
+            neededCommunityCount || MAX_RETURNED_COMMUNITIES,
+          ),
+        );
 
       const combinedByName = new Map();
 

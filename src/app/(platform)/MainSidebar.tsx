@@ -1131,16 +1131,14 @@ function DesktopSidebar() {
     /*
      * Bantico team routing:
      *
-     * - Internal admin + NO customer base selected => always stay inside /admin/*
-     * - Internal admin + customer base selected => use the normal customer/base routes
+     * - Internal admin => always stay inside /admin/*, including while a customer base is selected
      * - Normal customer => use the normal customer/base routes
      *
-     * isAdminCustomerMode is the explicit switch that tells us an internal
-     * Bantico operator has entered a customer base.
+     * Customer-base selection can still provide context, but it must not switch
+     * an internal Bantico operator onto customer-facing routes.
      */
     const useAdminRoutes =
-      isInternalAdmin &&
-      !isAdminCustomerMode;
+      isInternalAdmin;
 
     const route = (normalHref: string) =>
       useAdminRoutes
@@ -1195,7 +1193,7 @@ function DesktopSidebar() {
      * Customer Bases is an operator-level page. It should only be shown while
      * the Bantico team is in the admin shell, not while viewing a customer base.
      */
-    if (useAdminRoutes) {
+    if (isInternalAdmin) {
       baseItems.push({
         label: "Customer Bases",
         href: "/admin/customer-bases",
@@ -1205,13 +1203,12 @@ function DesktopSidebar() {
 
     return [
       {
-        label: useAdminRoutes ? "Admin" : "Base",
+        label: isInternalAdmin ? "Admin" : "Base",
         items: baseItems,
       },
     ];
   }, [
     isInternalAdmin,
-    isAdminCustomerMode,
   ]);
 
   useEffect(() => {
@@ -2831,7 +2828,7 @@ function DesktopSidebar() {
           <ProjectDropdownRow
             label="Settings"
             href={
-              isInternalAdmin && !isAdminCustomerMode
+              isInternalAdmin
                 ? "/admin/settings/account"
                 : "/settings/account"
             }

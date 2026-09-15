@@ -149,6 +149,38 @@ type CancelPostOutreachPostResult = {
   providerStatus?: number | null;
 };
 
+type RefreshAllPostOutreachStatusesResult = {
+  success?: boolean;
+  action?: string;
+  checked?: number;
+  updated?: number;
+  failed?: number;
+};
+
+type SyncPostOutreachPostsResult = {
+  success?: boolean;
+  action?: string;
+  accountId?: string;
+  found?: number;
+  synced?: number;
+  created?: number;
+  updated?: number;
+  upvotes?: number;
+  comments?: number;
+};
+
+type DeletePublishedPostOutreachResult = {
+  success?: boolean;
+  action?: string;
+  postId?: string;
+  deletedRemotePost?: boolean;
+  remoteAlreadyGone?: boolean;
+  deleted?: boolean;
+  errorCode?: string;
+  error?: string;
+  providerStatus?: number | null;
+};
+
 type FirebaseCallableErrorLike = {
   code?: string;
   message?: string;
@@ -385,6 +417,7 @@ function normalizePostOutreachListStatus(
 
   if (
     status === "failed" ||
+    status === "partial" ||
     status === "error" ||
     status === "rejected"
   ) {
@@ -678,6 +711,101 @@ async function callCancelPostOutreachPost(
     workspaceId: workspaceContext.workspaceId,
     postId,
     action: "cancel",
+  });
+
+  return response.data ?? {};
+}
+
+async function callRefreshAllPostOutreachStatuses(
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<RefreshAllPostOutreachStatusesResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const refreshPosts = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      action: "refresh_all";
+    },
+    RefreshAllPostOutreachStatusesResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await refreshPosts({
+    organisationId: workspaceContext.organisationId,
+    workspaceId: workspaceContext.workspaceId,
+    action: "refresh_all",
+  });
+
+  return response.data ?? {};
+}
+
+async function callSyncPostOutreachPosts(
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<SyncPostOutreachPostsResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const syncPosts = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      action: "sync_posts";
+    },
+    SyncPostOutreachPostsResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await syncPosts({
+    organisationId:
+      workspaceContext.organisationId,
+    workspaceId:
+      workspaceContext.workspaceId,
+    action: "sync_posts",
+  });
+
+  return response.data ?? {};
+}
+
+async function callDeletePublishedPostOutreachPost(
+  workspaceContext: BanticoWorkspaceContext,
+  postId: string,
+): Promise<DeletePublishedPostOutreachResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const deletePost = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      postId: string;
+      action: "delete_published";
+    },
+    DeletePublishedPostOutreachResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await deletePost({
+    organisationId: workspaceContext.organisationId,
+    workspaceId: workspaceContext.workspaceId,
+    postId,
+    action: "delete_published",
   });
 
   return response.data ?? {};
@@ -2621,6 +2749,26 @@ svg {
   line-height:20px;
 }
 
+.post-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
+.post-sync-spinner {
+  width:13px;
+  height:13px;
+  animation:postSyncSpin .8s linear infinite;
+}
+
+@keyframes postSyncSpin {
+  to {
+    transform:rotate(360deg);
+  }
+}
+
 .post-create-button {
   height:32px;
   display:inline-flex;
@@ -2642,6 +2790,12 @@ svg {
     background-color .12s ease,
     border-color .12s ease,
     box-shadow .12s ease;
+}
+
+.post-create-button:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+  background:#fff;
 }
 
 .post-create-button:hover {
@@ -4693,6 +4847,7 @@ type DeletePostModalProps = {
   open: boolean;
   title?: string | null;
   scheduled?: boolean;
+  published?: boolean;
   loading?: boolean;
   onClose: () => void;
   onDelete: () => void | Promise<void>;
@@ -4702,6 +4857,7 @@ function DeletePostModal({
   open,
   title,
   scheduled = false,
+  published = false,
   loading = false,
   onClose,
   onDelete,
@@ -4761,7 +4917,11 @@ function DeletePostModal({
           >
             <div className="flex flex-col items-center gap-2.5 px-6 pb-0 pt-6 text-center">
               <span className="flex h-6 items-center justify-center rounded-full bg-black/[0.04] px-2 text-sm font-medium text-[#999999]">
-                {scheduled ? "Cancel scheduled post" : "Delete post"}
+                {scheduled
+                  ? "Cancel scheduled post"
+                  : published
+                    ? "Delete published post"
+                    : "Delete post"}
               </span>
 
               <h2
@@ -4770,13 +4930,19 @@ function DeletePostModal({
               >
                 {scheduled
                   ? "Cancel this scheduled Reddit post?"
-                  : "Delete this post?"}
+                  : published
+                    ? "Delete this published Reddit post?"
+                    : "Delete this post?"}
               </h2>
 
               <p className="max-w-xs text-center text-[15px] leading-snug text-[#666666]">
                 {scheduled ? (
                   <>
                     Bantico will cancel the scheduled post first, then remove it from this workspace. It will not publish at the scheduled time.
+                  </>
+                ) : published ? (
+                  <>
+                    Bantico will delete the live Reddit post first, then remove it from this workspace.
                   </>
                 ) : (
                   <>
@@ -4814,10 +4980,14 @@ function DeletePostModal({
                 {loading
                   ? scheduled
                     ? "Cancelling..."
-                    : "Deleting..."
+                    : published
+                      ? "Deleting from Reddit..."
+                      : "Deleting..."
                   : scheduled
                     ? "Cancel & delete"
-                    : "Delete post"}
+                    : published
+                      ? "Delete from Reddit"
+                      : "Delete post"}
               </button>
             </div>
           </div>
@@ -4882,8 +5052,10 @@ function buildPostMetricBuckets(
     | "engagement"
     | "upvotes"
     | "comments",
+  rangeOverride?: { start: number; end: number },
 ) {
-  const range = getCampaignPeriodRange(period);
+  const range =
+    rangeOverride || getCampaignPeriodRange(period);
   const bucketCount = period === "24 hours" ? 12 : period === "7 days" ? 7 : period === "30 days" ? 10 : 12;
   const span = Math.max(1, range.end - range.start);
   const values = Array.from({ length: bucketCount }, () => 0);
@@ -4943,13 +5115,11 @@ function PostMetricCard({
   const duration = Math.max(1, range.end - range.start);
   const bucketDuration = duration / bucketCount;
 
-  const fallbackIndex = values.findIndex((item) => item > 0);
   const activeIndex =
-    hoveredIndex !== null
+    hoveredIndex !== null &&
+    (values[hoveredIndex] ?? 0) > 0
       ? hoveredIndex
-      : fallbackIndex >= 0
-        ? fallbackIndex
-        : null;
+      : null;
 
   const activeValue =
     activeIndex !== null
@@ -5105,6 +5275,9 @@ function PostOutreachDashboard({
   period,
   setPeriod,
   onCreateDraft,
+  onSyncPosts,
+  syncingPosts,
+  syncPostsLabel,
   onOpenPost,
   acquisitionRunning,
   acquisitionLoading,
@@ -5116,6 +5289,9 @@ function PostOutreachDashboard({
   period: CampaignPeriod;
   setPeriod: React.Dispatch<React.SetStateAction<CampaignPeriod>>;
   onCreateDraft: () => void;
+  onSyncPosts: () => void;
+  syncingPosts: boolean;
+  syncPostsLabel: string;
   onOpenPost: (post: PostOutreachListItem) => void;
   acquisitionRunning: boolean;
   acquisitionLoading: boolean;
@@ -5136,57 +5312,73 @@ function PostOutreachDashboard({
     return () => document.removeEventListener("mousedown", close);
   }, [periodOpen]);
 
-  const postsInPeriod = useMemo(
-    () =>
-      posts.filter((post) => {
-        const timestamp = getPostOutreachActivityMs(post);
-        return timestamp >= range.start && timestamp <= range.end;
-      }),
-    [posts, range],
+  const metricBuckets = useMemo(
+    () => ({
+      generated: buildPostMetricBuckets(
+        posts,
+        period,
+        "generated",
+        range,
+      ),
+      scheduled: buildPostMetricBuckets(
+        posts,
+        period,
+        "scheduled",
+        range,
+      ),
+      published: buildPostMetricBuckets(
+        posts,
+        period,
+        "published",
+        range,
+      ),
+      upvotes: buildPostMetricBuckets(
+        posts,
+        period,
+        "upvotes",
+        range,
+      ),
+      comments: buildPostMetricBuckets(
+        posts,
+        period,
+        "comments",
+        range,
+      ),
+    }),
+    [posts, period, range],
   );
 
-  const generated = posts.filter(
-    (post) => post.createdAtMs >= range.start && post.createdAtMs <= range.end,
-  ).length;
-  const scheduled = posts.filter(
-    (post) =>
-      post.listStatus === "scheduled" &&
-      (post.scheduledForMs || post.updatedAtMs) >= range.start &&
-      (post.scheduledForMs || post.updatedAtMs) <= range.end,
-  ).length;
-  const published = posts.filter(
-    (post) =>
-      post.listStatus === "published" &&
-      (post.publishedAtMs || post.updatedAtMs) >= range.start &&
-      (post.publishedAtMs || post.updatedAtMs) <= range.end,
-  ).length;
-  const publishedPostsInPeriod =
-    postsInPeriod.filter(
-      (post) =>
-        post.listStatus ===
-          "published",
-    );
-
-  const upvotes =
-    publishedPostsInPeriod.reduce(
-      (total, post) =>
-        total + post.upvotes,
+  const sumBuckets = (values: number[]) =>
+    values.reduce(
+      (total, value) => total + value,
       0,
     );
 
-  const comments =
-    publishedPostsInPeriod.reduce(
-      (total, post) =>
-        total + post.comments,
-      0,
-    );
+  const generated = sumBuckets(
+    metricBuckets.generated,
+  );
+  const scheduled = sumBuckets(
+    metricBuckets.scheduled,
+  );
+  const published = sumBuckets(
+    metricBuckets.published,
+  );
+  const upvotes = sumBuckets(
+    metricBuckets.upvotes,
+  );
+  const comments = sumBuckets(
+    metricBuckets.comments,
+  );
+
+  // "Total posts" means posts created in the selected reporting period.
+  // Using the generated bucket count keeps the summary consistent with the
+  // Generated Posts card instead of mixing in a different activity timestamp.
+  const totalPosts = generated;
 
   const publishRate =
     generated > 0
       ? Math.round(
-          (published /
-            generated) *
-            100,
+          (published / generated) * 100,
         )
       : 0;
 
@@ -5211,10 +5403,33 @@ function PostOutreachDashboard({
           <h1>Post Outreach</h1>
           <p>Schedule Reddit posts and see what is performing.</p>
         </div>
-        <button type="button" className="post-create-button" onClick={onCreateDraft}>
-          <span aria-hidden="true">+</span>
-          Create draft
-        </button>
+        <div className="post-header-actions">
+          <button
+            type="button"
+            className="post-create-button"
+            onClick={onSyncPosts}
+            disabled={syncingPosts}
+          >
+            {syncingPosts ? (
+              <Loader2
+                className="post-sync-spinner"
+                aria-hidden="true"
+              />
+            ) : null}
+            {syncingPosts
+              ? "Syncing..."
+              : syncPostsLabel}
+          </button>
+
+          <button
+            type="button"
+            className="post-create-button"
+            onClick={onCreateDraft}
+          >
+            <span aria-hidden="true">+</span>
+            Create draft
+          </button>
+        </div>
       </div>
 
       <section className="post-dashboard-section">
@@ -5222,7 +5437,7 @@ function PostOutreachDashboard({
           <div className="post-summary-copy">
             <span>
               <strong>
-                {postsInPeriod.length}
+                {totalPosts}
               </strong>{" "}
               Total posts
             </span>
@@ -5376,11 +5591,7 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="GENERATED POSTS"
               value={generated}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "generated",
-              )}
+              values={metricBuckets.generated}
               range={range}
               period={period}
               emptyText={metricEmptyText}
@@ -5389,11 +5600,7 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="SCHEDULED"
               value={scheduled}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "scheduled",
-              )}
+              values={metricBuckets.scheduled}
               range={range}
               period={period}
               emptyText={metricEmptyText}
@@ -5402,11 +5609,7 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="PUBLISHED"
               value={published}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "published",
-              )}
+              values={metricBuckets.published}
               range={range}
               period={period}
               emptyText={metricEmptyText}
@@ -5415,11 +5618,7 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="UPVOTES"
               value={upvotes}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "upvotes",
-              )}
+              values={metricBuckets.upvotes}
               range={range}
               period={period}
               emptyText={metricEmptyText}
@@ -5428,11 +5627,7 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="COMMENTS"
               value={comments}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "comments",
-              )}
+              values={metricBuckets.comments}
               range={range}
               period={period}
               emptyText={metricEmptyText}
@@ -5501,8 +5696,10 @@ function PostOutreachRow({
   const canDelete =
     post.listStatus === "draft" ||
     post.listStatus === "scheduled" ||
+    post.listStatus === "published" ||
     post.listStatus === "failed";
   const isScheduled = post.listStatus === "scheduled";
+  const isPublished = post.listStatus === "published";
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
@@ -5579,15 +5776,22 @@ function PostOutreachRow({
     setDeleteError("");
 
     try {
-      const result = await callCancelPostOutreachPost(
-        workspaceContext,
-        post.id,
-      );
+      const result = isPublished
+        ? await callDeletePublishedPostOutreachPost(
+            workspaceContext,
+            post.id,
+          )
+        : await callCancelPostOutreachPost(
+            workspaceContext,
+            post.id,
+          );
 
       if (result.success !== true) {
         throw new Error(
           readString(result.error) ||
-            "Could not cancel this scheduled post. It was not deleted.",
+            (isPublished
+              ? "Could not delete the published Reddit post."
+              : "Could not cancel this scheduled post. It was not deleted."),
         );
       }
 
@@ -5686,9 +5890,11 @@ function PostOutreachRow({
                   <span>
                     {isScheduled
                       ? "Cancel scheduled post"
-                      : post.listStatus === "draft"
-                        ? "Delete draft"
-                        : "Delete post"}
+                      : isPublished
+                        ? "Delete published post"
+                        : post.listStatus === "draft"
+                          ? "Delete draft"
+                          : "Delete post"}
                   </span>
                 </button>
               </div>
@@ -5701,6 +5907,7 @@ function PostOutreachRow({
         open={deleteModalOpen}
         title={title}
         scheduled={isScheduled}
+        published={isPublished}
         loading={deleting}
         onClose={() => {
           if (!deleting) {
@@ -6164,6 +6371,10 @@ export default function DraftsPage() {
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
   const [selectedDraft, setSelectedDraft] = useState<DraftPost | null>(null);
   const [postOutreachPosts, setPostOutreachPosts] = useState<PostOutreachListItem[]>([]);
+  const [syncingPostOutreachPosts, setSyncingPostOutreachPosts] =
+    useState(false);
+  const [syncPostOutreachLabel, setSyncPostOutreachLabel] =
+    useState("Sync posts");
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [payments, setPayments] =
@@ -6285,6 +6496,88 @@ export default function DraftsPage() {
       },
     );
   }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUser ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let refreshInFlight = false;
+
+    const refreshPostOutreach = async () => {
+      if (
+        disposed ||
+        refreshInFlight ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+
+      refreshInFlight = true;
+
+      try {
+        await callRefreshAllPostOutreachStatuses(
+          workspaceContext,
+        );
+      } catch (error) {
+        console.error(
+          "Could not refresh Post Outreach statuses/metrics:",
+          error,
+        );
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void refreshPostOutreach();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshPostOutreach();
+      }
+    };
+
+    void refreshPostOutreach();
+
+    const intervalId = window.setInterval(
+      () => {
+        void refreshPostOutreach();
+      },
+      5 * 60_000,
+    );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    currentUserId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -7290,6 +7583,44 @@ export default function DraftsPage() {
     }
   };
 
+  const syncPostOutreachPostsFromZernio = async () => {
+    if (
+      !workspaceContext ||
+      syncingPostOutreachPosts
+    ) {
+      return;
+    }
+
+    setSyncingPostOutreachPosts(true);
+    setSyncPostOutreachLabel("Sync posts");
+
+    try {
+      const result =
+        await callSyncPostOutreachPosts(
+          workspaceContext,
+        );
+
+      if (result.success !== true) {
+        throw new Error(
+          "Zernio did not complete the post sync.",
+        );
+      }
+
+      setSyncPostOutreachLabel(
+        `Synced ${result.synced ?? result.found ?? 0}`,
+      );
+    } catch (error) {
+      console.error(
+        "Could not sync Post Outreach posts from Zernio:",
+        error,
+      );
+
+      setSyncPostOutreachLabel("Sync failed");
+    } finally {
+      setSyncingPostOutreachPosts(false);
+    }
+  };
+
   const campaignChartRange =
     useMemo(
       () =>
@@ -7373,6 +7704,11 @@ export default function DraftsPage() {
               period={period}
               setPeriod={setPeriod}
               onCreateDraft={openCampaignModal}
+              onSyncPosts={() => {
+                void syncPostOutreachPostsFromZernio();
+              }}
+              syncingPosts={syncingPostOutreachPosts}
+              syncPostsLabel={syncPostOutreachLabel}
               onOpenPost={setSelectedDraft}
               acquisitionRunning={acquisitionRunning}
               acquisitionLoading={postOutreachCommunitiesLoading}

@@ -40,7 +40,6 @@ import {
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 import DraftPostPanel, { type DraftPost } from "./drafts/panel";
-import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
 
 type CampaignStatus = "active" | "paused" | "completed";
 
@@ -144,6 +143,38 @@ type CancelPostOutreachPostResult = {
   postId?: string;
   action?: string;
   cancelledRemoteSchedule?: boolean;
+  deleted?: boolean;
+  errorCode?: string;
+  error?: string;
+  providerStatus?: number | null;
+};
+
+type RefreshAllPostOutreachStatusesResult = {
+  success?: boolean;
+  action?: string;
+  checked?: number;
+  updated?: number;
+  failed?: number;
+};
+
+type SyncPostOutreachPostsResult = {
+  success?: boolean;
+  action?: string;
+  accountId?: string;
+  found?: number;
+  synced?: number;
+  created?: number;
+  updated?: number;
+  upvotes?: number;
+  comments?: number;
+};
+
+type DeletePublishedPostOutreachResult = {
+  success?: boolean;
+  action?: string;
+  postId?: string;
+  deletedRemotePost?: boolean;
+  remoteAlreadyGone?: boolean;
   deleted?: boolean;
   errorCode?: string;
   error?: string;
@@ -386,6 +417,7 @@ function normalizePostOutreachListStatus(
 
   if (
     status === "failed" ||
+    status === "partial" ||
     status === "error" ||
     status === "rejected"
   ) {
@@ -679,6 +711,101 @@ async function callCancelPostOutreachPost(
     workspaceId: workspaceContext.workspaceId,
     postId,
     action: "cancel",
+  });
+
+  return response.data ?? {};
+}
+
+async function callRefreshAllPostOutreachStatuses(
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<RefreshAllPostOutreachStatusesResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const refreshPosts = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      action: "refresh_all";
+    },
+    RefreshAllPostOutreachStatusesResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await refreshPosts({
+    organisationId: workspaceContext.organisationId,
+    workspaceId: workspaceContext.workspaceId,
+    action: "refresh_all",
+  });
+
+  return response.data ?? {};
+}
+
+async function callSyncPostOutreachPosts(
+  workspaceContext: BanticoWorkspaceContext,
+): Promise<SyncPostOutreachPostsResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const syncPosts = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      action: "sync_posts";
+    },
+    SyncPostOutreachPostsResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await syncPosts({
+    organisationId:
+      workspaceContext.organisationId,
+    workspaceId:
+      workspaceContext.workspaceId,
+    action: "sync_posts",
+  });
+
+  return response.data ?? {};
+}
+
+async function callDeletePublishedPostOutreachPost(
+  workspaceContext: BanticoWorkspaceContext,
+  postId: string,
+): Promise<DeletePublishedPostOutreachResult> {
+  const functions = getFunctions(
+    auth.app,
+    "europe-west1",
+  );
+
+  const deletePost = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      postId: string;
+      action: "delete_published";
+    },
+    DeletePublishedPostOutreachResult
+  >(
+    functions,
+    "refreshPostOutreachStatus",
+    { timeout: 90_000 },
+  );
+
+  const response = await deletePost({
+    organisationId: workspaceContext.organisationId,
+    workspaceId: workspaceContext.workspaceId,
+    postId,
+    action: "delete_published",
   });
 
   return response.data ?? {};
@@ -2622,6 +2749,26 @@ svg {
   line-height:20px;
 }
 
+.post-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
+.post-sync-spinner {
+  width:13px;
+  height:13px;
+  animation:postSyncSpin .8s linear infinite;
+}
+
+@keyframes postSyncSpin {
+  to {
+    transform:rotate(360deg);
+  }
+}
+
 .post-create-button {
   height:32px;
   display:inline-flex;
@@ -2643,6 +2790,12 @@ svg {
     background-color .12s ease,
     border-color .12s ease,
     box-shadow .12s ease;
+}
+
+.post-create-button:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+  background:#fff;
 }
 
 .post-create-button:hover {
@@ -3113,6 +3266,10 @@ svg {
   background:#fff;
 }
 
+.post-best-card.empty {
+  min-height:150px;
+}
+
 .post-best-empty {
   min-height:260px;
   display:flex;
@@ -3122,6 +3279,11 @@ svg {
   gap:6px;
   color:var(--fg-2);
   text-align:center;
+}
+
+.post-best-card.empty .post-best-empty {
+  min-height:150px;
+  padding:24px;
 }
 
 .post-best-empty-icon {
@@ -4685,6 +4847,7 @@ type DeletePostModalProps = {
   open: boolean;
   title?: string | null;
   scheduled?: boolean;
+  published?: boolean;
   loading?: boolean;
   onClose: () => void;
   onDelete: () => void | Promise<void>;
@@ -4694,6 +4857,7 @@ function DeletePostModal({
   open,
   title,
   scheduled = false,
+  published = false,
   loading = false,
   onClose,
   onDelete,
@@ -4753,7 +4917,11 @@ function DeletePostModal({
           >
             <div className="flex flex-col items-center gap-2.5 px-6 pb-0 pt-6 text-center">
               <span className="flex h-6 items-center justify-center rounded-full bg-black/[0.04] px-2 text-sm font-medium text-[#999999]">
-                {scheduled ? "Cancel scheduled post" : "Delete post"}
+                {scheduled
+                  ? "Cancel scheduled post"
+                  : published
+                    ? "Delete published post"
+                    : "Delete post"}
               </span>
 
               <h2
@@ -4762,13 +4930,19 @@ function DeletePostModal({
               >
                 {scheduled
                   ? "Cancel this scheduled Reddit post?"
-                  : "Delete this post?"}
+                  : published
+                    ? "Delete this published Reddit post?"
+                    : "Delete this post?"}
               </h2>
 
               <p className="max-w-xs text-center text-[15px] leading-snug text-[#666666]">
                 {scheduled ? (
                   <>
                     Bantico will cancel the scheduled post first, then remove it from this workspace. It will not publish at the scheduled time.
+                  </>
+                ) : published ? (
+                  <>
+                    Bantico will delete the live Reddit post first, then remove it from this workspace.
                   </>
                 ) : (
                   <>
@@ -4806,10 +4980,14 @@ function DeletePostModal({
                 {loading
                   ? scheduled
                     ? "Cancelling..."
-                    : "Deleting..."
+                    : published
+                      ? "Deleting from Reddit..."
+                      : "Deleting..."
                   : scheduled
                     ? "Cancel & delete"
-                    : "Delete post"}
+                    : published
+                      ? "Delete from Reddit"
+                      : "Delete post"}
               </button>
             </div>
           </div>
@@ -4874,8 +5052,10 @@ function buildPostMetricBuckets(
     | "engagement"
     | "upvotes"
     | "comments",
+  rangeOverride?: { start: number; end: number },
 ) {
-  const range = getCampaignPeriodRange(period);
+  const range =
+    rangeOverride || getCampaignPeriodRange(period);
   const bucketCount = period === "24 hours" ? 12 : period === "7 days" ? 7 : period === "30 days" ? 10 : 12;
   const span = Math.max(1, range.end - range.start);
   const values = Array.from({ length: bucketCount }, () => 0);
@@ -4919,12 +5099,14 @@ function PostMetricCard({
   values,
   range,
   period,
+  emptyText = "No activity in this period",
 }: {
   label: string;
   value: number;
   values: number[];
   range: { start: number; end: number };
   period: CampaignPeriod;
+  emptyText?: string;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const maxValue = Math.max(...values, 0);
@@ -4933,13 +5115,11 @@ function PostMetricCard({
   const duration = Math.max(1, range.end - range.start);
   const bucketDuration = duration / bucketCount;
 
-  const fallbackIndex = values.findIndex((item) => item > 0);
   const activeIndex =
-    hoveredIndex !== null
+    hoveredIndex !== null &&
+    (values[hoveredIndex] ?? 0) > 0
       ? hoveredIndex
-      : fallbackIndex >= 0
-        ? fallbackIndex
-        : null;
+      : null;
 
   const activeValue =
     activeIndex !== null
@@ -5066,7 +5246,7 @@ function PostMetricCard({
           </div>
         ) : (
           <div className="post-metric-empty">
-            No activity yet
+            {emptyText}
           </div>
         )}
 
@@ -5095,6 +5275,9 @@ function PostOutreachDashboard({
   period,
   setPeriod,
   onCreateDraft,
+  onSyncPosts,
+  syncingPosts,
+  syncPostsLabel,
   onOpenPost,
   acquisitionRunning,
   acquisitionLoading,
@@ -5106,6 +5289,9 @@ function PostOutreachDashboard({
   period: CampaignPeriod;
   setPeriod: React.Dispatch<React.SetStateAction<CampaignPeriod>>;
   onCreateDraft: () => void;
+  onSyncPosts: () => void;
+  syncingPosts: boolean;
+  syncPostsLabel: string;
   onOpenPost: (post: PostOutreachListItem) => void;
   acquisitionRunning: boolean;
   acquisitionLoading: boolean;
@@ -5126,57 +5312,73 @@ function PostOutreachDashboard({
     return () => document.removeEventListener("mousedown", close);
   }, [periodOpen]);
 
-  const postsInPeriod = useMemo(
-    () =>
-      posts.filter((post) => {
-        const timestamp = getPostOutreachActivityMs(post);
-        return timestamp >= range.start && timestamp <= range.end;
-      }),
-    [posts, range],
+  const metricBuckets = useMemo(
+    () => ({
+      generated: buildPostMetricBuckets(
+        posts,
+        period,
+        "generated",
+        range,
+      ),
+      scheduled: buildPostMetricBuckets(
+        posts,
+        period,
+        "scheduled",
+        range,
+      ),
+      published: buildPostMetricBuckets(
+        posts,
+        period,
+        "published",
+        range,
+      ),
+      upvotes: buildPostMetricBuckets(
+        posts,
+        period,
+        "upvotes",
+        range,
+      ),
+      comments: buildPostMetricBuckets(
+        posts,
+        period,
+        "comments",
+        range,
+      ),
+    }),
+    [posts, period, range],
   );
 
-  const generated = posts.filter(
-    (post) => post.createdAtMs >= range.start && post.createdAtMs <= range.end,
-  ).length;
-  const scheduled = posts.filter(
-    (post) =>
-      post.listStatus === "scheduled" &&
-      (post.scheduledForMs || post.updatedAtMs) >= range.start &&
-      (post.scheduledForMs || post.updatedAtMs) <= range.end,
-  ).length;
-  const published = posts.filter(
-    (post) =>
-      post.listStatus === "published" &&
-      (post.publishedAtMs || post.updatedAtMs) >= range.start &&
-      (post.publishedAtMs || post.updatedAtMs) <= range.end,
-  ).length;
-  const publishedPostsInPeriod =
-    postsInPeriod.filter(
-      (post) =>
-        post.listStatus ===
-          "published",
-    );
-
-  const upvotes =
-    publishedPostsInPeriod.reduce(
-      (total, post) =>
-        total + post.upvotes,
+  const sumBuckets = (values: number[]) =>
+    values.reduce(
+      (total, value) => total + value,
       0,
     );
 
-  const comments =
-    publishedPostsInPeriod.reduce(
-      (total, post) =>
-        total + post.comments,
-      0,
-    );
+  const generated = sumBuckets(
+    metricBuckets.generated,
+  );
+  const scheduled = sumBuckets(
+    metricBuckets.scheduled,
+  );
+  const published = sumBuckets(
+    metricBuckets.published,
+  );
+  const upvotes = sumBuckets(
+    metricBuckets.upvotes,
+  );
+  const comments = sumBuckets(
+    metricBuckets.comments,
+  );
+
+  // "Total posts" means posts created in the selected reporting period.
+  // Using the generated bucket count keeps the summary consistent with the
+  // Generated Posts card instead of mixing in a different activity timestamp.
+  const totalPosts = generated;
 
   const publishRate =
     generated > 0
       ? Math.round(
-          (published /
-            generated) *
-            100,
+          (published / generated) * 100,
         )
       : 0;
 
@@ -5185,6 +5387,15 @@ function PostOutreachDashboard({
     .sort((a, b) => getPostEngagement(b) - getPostEngagement(a))
     .slice(0, 5);
 
+  const hasAnyPosts = posts.length > 0;
+  const hasPublishedPosts = posts.some(
+    (post) => post.listStatus === "published",
+  );
+
+  const metricEmptyText = hasAnyPosts
+    ? "No activity in this period"
+    : "Create a draft to start";
+
   return (
     <div className="post-dashboard">
       <div className="post-dashboard-header">
@@ -5192,10 +5403,33 @@ function PostOutreachDashboard({
           <h1>Post Outreach</h1>
           <p>Schedule Reddit posts and see what is performing.</p>
         </div>
-        <button type="button" className="post-create-button" onClick={onCreateDraft}>
-          <span aria-hidden="true">+</span>
-          Create draft
-        </button>
+        <div className="post-header-actions">
+          <button
+            type="button"
+            className="post-create-button"
+            onClick={onSyncPosts}
+            disabled={syncingPosts}
+          >
+            {syncingPosts ? (
+              <Loader2
+                className="post-sync-spinner"
+                aria-hidden="true"
+              />
+            ) : null}
+            {syncingPosts
+              ? "Syncing..."
+              : syncPostsLabel}
+          </button>
+
+          <button
+            type="button"
+            className="post-create-button"
+            onClick={onCreateDraft}
+          >
+            <span aria-hidden="true">+</span>
+            Create draft
+          </button>
+        </div>
       </div>
 
       <section className="post-dashboard-section">
@@ -5203,7 +5437,7 @@ function PostOutreachDashboard({
           <div className="post-summary-copy">
             <span>
               <strong>
-                {postsInPeriod.length}
+                {totalPosts}
               </strong>{" "}
               Total posts
             </span>
@@ -5357,61 +5591,46 @@ function PostOutreachDashboard({
             <PostMetricCard
               label="GENERATED POSTS"
               value={generated}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "generated",
-              )}
+              values={metricBuckets.generated}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
               label="SCHEDULED"
               value={scheduled}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "scheduled",
-              )}
+              values={metricBuckets.scheduled}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
               label="PUBLISHED"
               value={published}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "published",
-              )}
+              values={metricBuckets.published}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
               label="UPVOTES"
               value={upvotes}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "upvotes",
-              )}
+              values={metricBuckets.upvotes}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
 
             <PostMetricCard
               label="COMMENTS"
               value={comments}
-              values={buildPostMetricBuckets(
-                posts,
-                period,
-                "comments",
-              )}
+              values={metricBuckets.comments}
               range={range}
               period={period}
+              emptyText={metricEmptyText}
             />
           </div>
         </div>
@@ -5421,12 +5640,24 @@ function PostOutreachDashboard({
         <div className="post-section-heading-row">
           <h2>Best performing</h2>
         </div>
-        <div className="post-best-card">
+        <div
+          className={`post-best-card ${
+            bestPerforming.length === 0 ? "empty" : ""
+          }`}
+        >
           {bestPerforming.length === 0 ? (
             <div className="post-best-empty">
               <div className="post-best-empty-icon">↗</div>
-              <strong>No performance data yet</strong>
-              <span>Published posts will appear here once engagement data is available.</span>
+              <strong>
+                {hasPublishedPosts
+                  ? "Waiting for engagement"
+                  : "No published posts yet"}
+              </strong>
+              <span>
+                {hasPublishedPosts
+                  ? "Performance will appear here once published posts receive engagement."
+                  : "Create and publish your first Reddit post to start tracking performance."}
+              </span>
             </div>
           ) : (
             <div className="post-best-list">
@@ -5465,8 +5696,10 @@ function PostOutreachRow({
   const canDelete =
     post.listStatus === "draft" ||
     post.listStatus === "scheduled" ||
+    post.listStatus === "published" ||
     post.listStatus === "failed";
   const isScheduled = post.listStatus === "scheduled";
+  const isPublished = post.listStatus === "published";
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
@@ -5543,15 +5776,22 @@ function PostOutreachRow({
     setDeleteError("");
 
     try {
-      const result = await callCancelPostOutreachPost(
-        workspaceContext,
-        post.id,
-      );
+      const result = isPublished
+        ? await callDeletePublishedPostOutreachPost(
+            workspaceContext,
+            post.id,
+          )
+        : await callCancelPostOutreachPost(
+            workspaceContext,
+            post.id,
+          );
 
       if (result.success !== true) {
         throw new Error(
           readString(result.error) ||
-            "Could not cancel this scheduled post. It was not deleted.",
+            (isPublished
+              ? "Could not delete the published Reddit post."
+              : "Could not cancel this scheduled post. It was not deleted."),
         );
       }
 
@@ -5650,9 +5890,11 @@ function PostOutreachRow({
                   <span>
                     {isScheduled
                       ? "Cancel scheduled post"
-                      : post.listStatus === "draft"
-                        ? "Delete draft"
-                        : "Delete post"}
+                      : isPublished
+                        ? "Delete published post"
+                        : post.listStatus === "draft"
+                          ? "Delete draft"
+                          : "Delete post"}
                   </span>
                 </button>
               </div>
@@ -5665,6 +5907,7 @@ function PostOutreachRow({
         open={deleteModalOpen}
         title={title}
         scheduled={isScheduled}
+        published={isPublished}
         loading={deleting}
         onClose={() => {
           if (!deleting) {
@@ -6070,1582 +6313,7 @@ function campaignPeriodToTimeline(
   }
 }
 
-
-type AdminPostOutreachBase = {
-  id: string;
-  organisationId: string;
-  workspaceId: string;
-  companyName: string;
-  running: boolean;
-  posts: number;
-  drafts: number;
-  scheduled: number;
-  published: number;
-  failed: number;
-  upvotes: number;
-  comments: number;
-  updatedAtMs: number;
-};
-
-function adminPostCompanyName(
-  workspaceData: Record<string, unknown>,
-  organisationData: Record<string, unknown>,
-  workspaceId: string,
-) {
-  return (
-    readString(workspaceData.companyName) ||
-    readString(workspaceData.businessName) ||
-    readString(workspaceData.name) ||
-    readString(organisationData.companyName) ||
-    readString(organisationData.businessName) ||
-    readString(organisationData.name) ||
-    workspaceId
-  );
-}
-
-function adminPostAge(timestampMs: number) {
-  if (!timestampMs) return "—";
-
-  const diff = Math.max(
-    0,
-    Date.now() - timestampMs,
-  );
-  const minutes = Math.floor(
-    diff / 60_000,
-  );
-
-  if (minutes < 1) return "now";
-  if (minutes < 60) {
-    return `${minutes}m`;
-  }
-
-  const hours = Math.floor(
-    minutes / 60,
-  );
-  if (hours < 24) {
-    return `${hours}h`;
-  }
-
-  const days = Math.floor(
-    hours / 24,
-  );
-  if (days < 30) {
-    return `${days}d`;
-  }
-
-  return `${Math.floor(
-    days / 30,
-  )}mo`;
-}
-
-async function ensureAdminPostOutreachStarted(
-  organisationId: string,
-  workspaceId: string,
-) {
-  const currentUser =
-    auth.currentUser;
-
-  if (!currentUser) {
-    throw new Error(
-      "You are signed out.",
-    );
-  }
-
-  const workspaceContext: BanticoWorkspaceContext =
-    {
-      organisationId,
-      workspaceId,
-    };
-
-  const communityDiscoveryRef =
-    doc(
-      db,
-      "Organisation",
-      organisationId,
-      "WorkSpace",
-      workspaceId,
-      "PostOutreach",
-      "communityDiscovery",
-    );
-
-  const cachedSnapshot =
-    await getDoc(
-      communityDiscoveryRef,
-    );
-
-  const cached =
-    cachedSnapshot.exists()
-      ? (cachedSnapshot.data() as Record<
-          string,
-          unknown
-        >)
-      : {};
-
-  if (
-    !Array.isArray(
-      cached.communities,
-    ) ||
-    cached.communities.length === 0
-  ) {
-    const functions =
-      getFunctions(
-        auth.app,
-        "europe-west1",
-      );
-
-    const findCommunities =
-      httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-        },
-        {
-          success?: boolean;
-          communities?: unknown[];
-        }
-      >(
-        functions,
-        "findPostOutreachCommunities",
-        {
-          timeout: 330_000,
-        },
-      );
-
-    await findCommunities({
-      organisationId,
-      workspaceId,
-    });
-  }
-
-  await updateDoc(
-    getWorkspaceRef(
-      workspaceContext,
-    ),
-    {
-      postOutreachEnabled: true,
-      updatedAt:
-        serverTimestamp(),
-    },
-  );
-}
-
-const adminPostOutreachCss = `
-.admin-post-page {
-  width:100%;
-  min-height:100dvh;
-  padding:58px 28px 96px;
-  background:#fff;
-  color:#181925;
-}
-
-.admin-post-header {
-  display:flex;
-  align-items:flex-start;
-  justify-content:space-between;
-  gap:24px;
-}
-
-.admin-post-title {
-  margin:0;
-  color:#181925;
-  font-size:30px;
-  line-height:38px;
-  font-weight:500;
-  letter-spacing:-.04em;
-}
-
-.admin-post-subtitle {
-  margin:4px 0 0;
-  color:#999;
-  font-size:14px;
-  line-height:20px;
-}
-
-.admin-post-create-button {
-  height:32px;
-  display:inline-flex;
-  align-items:center;
-  justify-content:center;
-  gap:7px;
-  flex:0 0 auto;
-  padding:0 11px;
-  border:1px solid rgba(24,25,37,.12);
-  border-radius:7px;
-  background:#fff;
-  color:#181925;
-  font-size:12px;
-  line-height:18px;
-  font-weight:500;
-  cursor:pointer;
-  box-shadow:0 1px 1px rgba(0,0,0,.02);
-  transition:
-    background-color .12s ease,
-    border-color .12s ease,
-    box-shadow .12s ease;
-}
-
-.admin-post-create-button:hover {
-  background:#fafafa;
-  border-color:rgba(24,25,37,.18);
-  box-shadow:0 1px 2px rgba(0,0,0,.04);
-}
-
-.admin-post-create-button:disabled {
-  cursor:default;
-  opacity:.45;
-}
-
-.admin-post-summary-copy {
-  margin-top:44px;
-  display:flex;
-  align-items:center;
-  flex-wrap:wrap;
-  gap:26px;
-  color:#666;
-  font-size:14px;
-  line-height:20px;
-}
-
-.admin-post-summary-copy strong {
-  color:#181925;
-  font-weight:500;
-}
-
-.admin-post-cards {
-  margin-top:22px;
-  display:grid;
-  grid-template-columns:repeat(6,minmax(0,1fr));
-  gap:8px;
-}
-
-.admin-post-card {
-  min-height:100px;
-  padding:14px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-post-card-label {
-  color:#999;
-  font-family:var(--font-mono,SF Mono,Menlo,monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-post-card-value {
-  margin-top:18px;
-  color:#181925;
-  font-size:20px;
-  line-height:26px;
-  font-weight:500;
-}
-
-.admin-post-section {
-  margin-top:38px;
-}
-
-.admin-post-section-heading {
-  display:flex;
-  align-items:flex-end;
-  justify-content:space-between;
-  gap:20px;
-}
-
-.admin-post-section-title {
-  margin:0;
-  color:#181925;
-  font-size:15px;
-  line-height:22px;
-  font-weight:500;
-}
-
-.admin-post-section-copy {
-  margin:2px 0 0;
-  color:#999;
-  font-size:12px;
-  line-height:18px;
-}
-
-.admin-post-count {
-  color:#999;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-post-toolbar {
-  margin-top:16px;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:16px;
-}
-
-.admin-post-search {
-  width:230px;
-  height:32px;
-  padding:0 10px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:7px;
-  outline:none;
-  background:#fff;
-  color:#181925;
-  font-size:12px;
-}
-
-.admin-post-search::placeholder {
-  color:#b3b3b3;
-}
-
-.admin-post-global {
-  display:flex;
-  align-items:center;
-  gap:10px;
-}
-
-.admin-post-global-label {
-  color:#999;
-  font-size:11px;
-  line-height:16px;
-  white-space:nowrap;
-}
-
-.admin-post-switch {
-  position:relative;
-  display:inline-flex;
-  height:32px;
-  align-items:stretch;
-  justify-content:center;
-  gap:2px;
-  padding:1px;
-  border-radius:999px;
-  background:rgba(0,0,0,.03);
-  width:max-content;
-}
-
-.admin-post-switch-button {
-  position:relative;
-  z-index:2;
-  width:32px;
-  height:30px;
-  padding:0;
-  border-radius:999px;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  background:transparent;
-  color:#999;
-  cursor:pointer;
-  transition:color .15s;
-}
-
-.admin-post-switch-button:hover,
-.admin-post-switch-button.active {
-  color:#181925;
-}
-
-.admin-post-switch-button:disabled {
-  cursor:default;
-  opacity:.45;
-}
-
-.admin-post-switch-pill {
-  position:absolute;
-  z-index:1;
-  top:1px;
-  width:32px;
-  height:30px;
-  border-radius:999px;
-  background:#fff;
-  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
-  transition:left .2s ease,right .2s ease;
-}
-
-.admin-post-switch-pill.run {
-  right:35px;
-}
-
-.admin-post-switch-pill.stop {
-  right:1px;
-}
-
-.admin-post-error {
-  margin-top:10px;
-  color:#c84a4a;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-post-table {
-  margin-top:16px;
-  width:100%;
-  overflow:hidden;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-post-head,
-.admin-post-row {
-  display:grid;
-  grid-template-columns:minmax(210px,1.4fr) 76px 88px 88px 70px 74px 82px 92px 90px;
-  align-items:center;
-  gap:14px;
-  padding:0 13px;
-}
-
-.admin-post-head {
-  min-height:36px;
-  border-bottom:1px solid rgba(24,25,37,.08);
-  background:#fafafa;
-  color:#999;
-  font-family:var(--font-mono,SF Mono,Menlo,monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-post-row {
-  min-height:46px;
-  border-bottom:1px solid rgba(24,25,37,.06);
-  outline:none;
-  background:#fff;
-  color:#666;
-  font-size:12px;
-  line-height:18px;
-  cursor:pointer;
-  transition:background .12s ease;
-}
-
-.admin-post-row:last-child {
-  border-bottom:0;
-}
-
-.admin-post-row:hover {
-  background:#fafafa;
-}
-
-.admin-post-name {
-  min-width:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-  color:#181925;
-  font-weight:500;
-}
-
-.admin-post-number {
-  color:#181925;
-  font-variant-numeric:tabular-nums;
-}
-
-.admin-post-status {
-  width:max-content;
-  min-height:22px;
-  padding:0 7px;
-  display:inline-flex;
-  align-items:center;
-  gap:5px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:6px;
-  background:#fff;
-  color:#666;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-post-dot {
-  width:6px;
-  height:6px;
-  border-radius:999px;
-  background:#b3b3b3;
-}
-
-.admin-post-dot.live {
-  background:#33c758;
-}
-
-.admin-post-muted {
-  color:#666;
-}
-
-.admin-post-empty {
-  padding:44px 20px;
-  color:#999;
-  font-size:13px;
-  line-height:20px;
-  text-align:center;
-}
-
-@media (max-width:1100px) {
-  .admin-post-cards {
-    grid-template-columns:repeat(3,minmax(0,1fr));
-  }
-
-  .admin-post-table {
-    overflow-x:auto;
-  }
-
-  .admin-post-head,
-  .admin-post-row {
-    min-width:1000px;
-  }
-}
-
-@media (max-width:767px) {
-  .admin-post-page {
-    padding-inline:16px;
-  }
-
-  .admin-post-cards {
-    grid-template-columns:repeat(2,minmax(0,1fr));
-  }
-
-  .admin-post-toolbar {
-    align-items:flex-start;
-    flex-direction:column;
-  }
-
-  .admin-post-search {
-    width:100%;
-  }
-
-  .admin-post-global {
-    width:100%;
-    justify-content:flex-end;
-  }
-}
-`;
-
-function AdminPostOutreachOverview() {
-  const router = useRouter();
-  const {
-    user: currentUser,
-    isInternalAdmin,
-    enterCustomerBase,
-  } = useWorkspace();
-
-  const [
-    bases,
-    setBases,
-  ] =
-    useState<
-      AdminPostOutreachBase[]
-    >([]);
-
-  const [loading, setLoading] =
-    useState(true);
-  const [error, setError] =
-    useState("");
-  const [search, setSearch] =
-    useState("");
-  const [savingId, setSavingId] =
-    useState("");
-  const [campaignModalOpen, setCampaignModalOpen] =
-    useState(false);
-  const [campaignModalResetKey, setCampaignModalResetKey] =
-    useState(0);
-  const [adminRefreshKey, setAdminRefreshKey] =
-    useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!isInternalAdmin) {
-      setBases([]);
-      setLoading(false);
-      return;
-    }
-
-    const loadAllPostOutreach =
-      async () => {
-        setLoading(true);
-        setError("");
-
-        try {
-          const organisations =
-            await getDocs(
-              collection(
-                db,
-                "Organisation",
-              ),
-            );
-
-          const nextBases:
-            AdminPostOutreachBase[] =
-            [];
-
-          for (
-            const organisationDocument of
-              organisations.docs
-          ) {
-            const nextOrganisationId =
-              organisationDocument.id;
-
-            const organisationData =
-              organisationDocument.data() as Record<
-                string,
-                unknown
-              >;
-
-            const workspaces =
-              await getDocs(
-                collection(
-                  db,
-                  "Organisation",
-                  nextOrganisationId,
-                  "WorkSpace",
-                ),
-              );
-
-            for (
-              const workspaceDocument of
-                workspaces.docs
-            ) {
-              const nextWorkspaceId =
-                workspaceDocument.id;
-
-              const workspaceData =
-                workspaceDocument.data() as Record<
-                  string,
-                  unknown
-                >;
-
-              const postsSnapshot =
-                await getDocs(
-                  collection(
-                    db,
-                    "Organisation",
-                    nextOrganisationId,
-                    "WorkSpace",
-                    nextWorkspaceId,
-                    "PostOutreachPosts",
-                  ),
-                );
-
-              const posts =
-                postsSnapshot.docs.map(
-                  (postDocument) =>
-                    mapPostOutreachDocument(
-                      postDocument,
-                    ),
-                );
-
-              const drafts =
-                posts.filter(
-                  (post) =>
-                    post.listStatus ===
-                    "draft",
-                ).length;
-
-              const scheduled =
-                posts.filter(
-                  (post) =>
-                    post.listStatus ===
-                    "scheduled",
-                ).length;
-
-              const published =
-                posts.filter(
-                  (post) =>
-                    post.listStatus ===
-                    "published",
-                ).length;
-
-              const failed =
-                posts.filter(
-                  (post) =>
-                    post.listStatus ===
-                    "failed",
-                ).length;
-
-              const updatedAtMs =
-                Math.max(
-                  toMillis(
-                    workspaceData.updatedAt,
-                  ),
-                  ...posts.map(
-                    (post) =>
-                      getPostOutreachActivityMs(
-                        post,
-                      ),
-                  ),
-                  0,
-                );
-
-              const explicitRunning =
-                typeof workspaceData.postOutreachEnabled ===
-                "boolean"
-                  ? workspaceData.postOutreachEnabled
-                  : null;
-
-              nextBases.push({
-                id:
-                  `${nextOrganisationId}:${nextWorkspaceId}`,
-                organisationId:
-                  nextOrganisationId,
-                workspaceId:
-                  nextWorkspaceId,
-                companyName:
-                  adminPostCompanyName(
-                    workspaceData,
-                    organisationData,
-                    nextWorkspaceId,
-                  ),
-                running:
-                  explicitRunning ??
-                  scheduled > 0,
-                posts:
-                  posts.length,
-                drafts,
-                scheduled,
-                published,
-                failed,
-                upvotes:
-                  posts.reduce(
-                    (total, post) =>
-                      total +
-                      post.upvotes,
-                    0,
-                  ),
-                comments:
-                  posts.reduce(
-                    (total, post) =>
-                      total +
-                      post.comments,
-                    0,
-                  ),
-                updatedAtMs,
-              });
-            }
-          }
-
-          nextBases.sort(
-            (first, second) =>
-              second.updatedAtMs -
-                first.updatedAtMs ||
-              first.companyName.localeCompare(
-                second.companyName,
-              ),
-          );
-
-          if (!cancelled) {
-            setBases(nextBases);
-          }
-        } catch (loadError) {
-          console.error(
-            "[Bantico Admin Post Outreach] Could not load all bases:",
-            loadError,
-          );
-
-          if (!cancelled) {
-            setBases([]);
-            setError(
-              loadError instanceof Error
-                ? loadError.message
-                : "Could not load Post Outreach.",
-            );
-          }
-        } finally {
-          if (!cancelled) {
-            setLoading(false);
-          }
-        }
-      };
-
-    void loadAllPostOutreach();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    isInternalAdmin,
-    adminRefreshKey,
-  ]);
-
-  const campaignBaseOptions =
-    useMemo<CampaignBaseOption[]>(
-      () =>
-        bases.map((base) => ({
-          organisationId:
-            base.organisationId,
-          workspaceId:
-            base.workspaceId,
-          name:
-            base.companyName,
-        })),
-      [bases],
-    );
-
-  const visibleBases =
-    useMemo(() => {
-      const normalized =
-        search
-          .trim()
-          .toLowerCase();
-
-      if (!normalized) {
-        return bases;
-      }
-
-      return bases.filter(
-        (base) =>
-          base.companyName
-            .toLowerCase()
-            .includes(normalized),
-      );
-    }, [bases, search]);
-
-  const totals =
-    useMemo(() => {
-      const totalPosts =
-        bases.reduce(
-          (total, base) =>
-            total +
-            base.posts,
-          0,
-        );
-
-      const scheduled =
-        bases.reduce(
-          (total, base) =>
-            total +
-            base.scheduled,
-          0,
-        );
-
-      const published =
-        bases.reduce(
-          (total, base) =>
-            total +
-            base.published,
-          0,
-        );
-
-      const failed =
-        bases.reduce(
-          (total, base) =>
-            total +
-            base.failed,
-          0,
-        );
-
-      const activeBases =
-        bases.filter(
-          (base) =>
-            base.running,
-        ).length;
-
-      const publishRate =
-        totalPosts > 0
-          ? (
-              published /
-              totalPosts
-            ) * 100
-          : 0;
-
-      return {
-        totalPosts,
-        scheduled,
-        published,
-        failed,
-        activeBases,
-        publishRate,
-      };
-    }, [bases]);
-
-  const allRunning =
-    bases.length > 0 &&
-    bases.every(
-      (base) => base.running,
-    );
-
-  const setBaseRunning =
-    async (
-      event:
-        React.MouseEvent<HTMLButtonElement>,
-      base:
-        AdminPostOutreachBase,
-      nextRunning: boolean,
-    ) => {
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (savingId) {
-        return;
-      }
-
-      setSavingId(base.id);
-      setError("");
-
-      try {
-        if (nextRunning) {
-          await ensureAdminPostOutreachStarted(
-            base.organisationId,
-            base.workspaceId,
-          );
-        } else {
-          await updateDoc(
-            doc(
-              db,
-              "Organisation",
-              base.organisationId,
-              "WorkSpace",
-              base.workspaceId,
-            ),
-            {
-              postOutreachEnabled:
-                false,
-              updatedAt:
-                serverTimestamp(),
-            },
-          );
-        }
-
-        setBases(
-          (current) =>
-            current.map(
-              (candidate) =>
-                candidate.id ===
-                base.id
-                  ? {
-                      ...candidate,
-                      running:
-                        nextRunning,
-                      updatedAtMs:
-                        Date.now(),
-                    }
-                  : candidate,
-            ),
-        );
-      } catch (saveError) {
-        console.error(
-          "[Bantico Admin Post Outreach] Could not update base:",
-          saveError,
-        );
-
-        setError(
-          saveError instanceof Error
-            ? saveError.message
-            : "Could not update Post Outreach.",
-        );
-      } finally {
-        setSavingId("");
-      }
-    };
-
-  const setAllRunning =
-    async (
-      event:
-        React.MouseEvent<HTMLButtonElement>,
-      nextRunning: boolean,
-    ) => {
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (
-        savingId ||
-        bases.length === 0
-      ) {
-        return;
-      }
-
-      setSavingId("__all__");
-      setError("");
-
-      const results =
-        await Promise.allSettled(
-          bases.map(
-            async (base) => {
-              if (nextRunning) {
-                await ensureAdminPostOutreachStarted(
-                  base.organisationId,
-                  base.workspaceId,
-                );
-              } else {
-                await updateDoc(
-                  doc(
-                    db,
-                    "Organisation",
-                    base.organisationId,
-                    "WorkSpace",
-                    base.workspaceId,
-                  ),
-                  {
-                    postOutreachEnabled:
-                      false,
-                    updatedAt:
-                      serverTimestamp(),
-                  },
-                );
-              }
-
-              return base.id;
-            },
-          ),
-        );
-
-      const successfulIds =
-        new Set(
-          results
-            .filter(
-              (
-                result,
-              ): result is PromiseFulfilledResult<string> =>
-                result.status ===
-                "fulfilled",
-            )
-            .map(
-              (result) =>
-                result.value,
-            ),
-        );
-
-      setBases(
-        (current) =>
-          current.map(
-            (base) =>
-              successfulIds.has(
-                base.id,
-              )
-                ? {
-                    ...base,
-                    running:
-                      nextRunning,
-                    updatedAtMs:
-                      Date.now(),
-                  }
-                : base,
-          ),
-      );
-
-      const failures =
-        results.filter(
-          (result) =>
-            result.status ===
-            "rejected",
-        );
-
-      if (
-        failures.length > 0
-      ) {
-        setError(
-          `Could not update ${failures.length} ${
-            failures.length === 1
-              ? "base"
-              : "bases"
-          }.`,
-        );
-      }
-
-      setSavingId("");
-    };
-
-  const openCampaignModal = () => {
-    setCampaignModalResetKey(
-      (current) => current + 1,
-    );
-    setCampaignModalOpen(true);
-  };
-
-  const closeCampaignModal = () => {
-    setCampaignModalOpen(false);
-  };
-
-  const openBase =
-    (
-      base:
-        AdminPostOutreachBase,
-    ) => {
-      const entered =
-        enterCustomerBase({
-          organisationId:
-            base.organisationId,
-          workspaceId:
-            base.workspaceId,
-          companyName:
-            base.companyName,
-        });
-
-      if (!entered) {
-        return;
-      }
-
-      router.push(
-        "/post-outreach",
-      );
-    };
-
-  return (
-    <>
-      <style
-        dangerouslySetInnerHTML={{
-          __html:
-            adminPostOutreachCss,
-        }}
-      />
-
-      <main className="admin-post-page">
-        <header className="admin-post-header">
-          <div>
-            <h1 className="admin-post-title">
-              Post Outreach
-            </h1>
-
-            <p className="admin-post-subtitle">
-              Monitor Reddit post outreach across all customer bases.
-            </p>
-          </div>
-
-          <button
-            type="button"
-            className="admin-post-create-button"
-            onClick={openCampaignModal}
-            disabled={
-              !currentUser ||
-              !isInternalAdmin ||
-              campaignBaseOptions.length === 0
-            }
-          >
-            <span aria-hidden="true">+</span>
-            Create campaign
-          </button>
-        </header>
-
-        <div className="admin-post-summary-copy">
-          <span>
-            <strong>
-              {totals.activeBases}
-            </strong>{" "}
-            active bases
-          </span>
-
-          <span>
-            <strong>
-              {totals.totalPosts}
-            </strong>{" "}
-            posts
-          </span>
-
-          <span>
-            <strong>
-              {totals.scheduled}
-            </strong>{" "}
-            scheduled
-          </span>
-
-          <span>
-            <strong>
-              {totals.published}
-            </strong>{" "}
-            published
-          </span>
-
-          <span>
-            <strong>
-              {totals.publishRate.toFixed(
-                totals.publishRate %
-                    1 ===
-                  0
-                  ? 0
-                  : 1,
-              )}%
-            </strong>{" "}
-            publish rate
-          </span>
-        </div>
-
-        <section className="admin-post-cards">
-          {[
-            {
-              label:
-                "Active bases",
-              value:
-                totals.activeBases,
-            },
-            {
-              label:
-                "Total posts",
-              value:
-                totals.totalPosts,
-            },
-            {
-              label:
-                "Scheduled",
-              value:
-                totals.scheduled,
-            },
-            {
-              label:
-                "Published",
-              value:
-                totals.published,
-            },
-            {
-              label:
-                "Failed",
-              value:
-                totals.failed,
-            },
-            {
-              label:
-                "Publish rate",
-              value:
-                `${totals.publishRate.toFixed(
-                  totals.publishRate %
-                      1 ===
-                    0
-                    ? 0
-                    : 1,
-                )}%`,
-            },
-          ].map((card) => (
-            <div
-              className="admin-post-card"
-              key={card.label}
-            >
-              <div className="admin-post-card-label">
-                {card.label}
-              </div>
-
-              <div className="admin-post-card-value">
-                {card.value}
-              </div>
-            </div>
-          ))}
-        </section>
-
-        <section className="admin-post-section">
-          <div className="admin-post-section-heading">
-            <div>
-              <h2 className="admin-post-section-title">
-                All post outreach
-              </h2>
-
-              <p className="admin-post-section-copy">
-                Post activity grouped by customer base.
-              </p>
-            </div>
-
-            <span className="admin-post-count">
-              {visibleBases.length}{" "}
-              {visibleBases.length === 1
-                ? "base"
-                : "bases"}
-            </span>
-          </div>
-
-          <div className="admin-post-toolbar">
-            <input
-              className="admin-post-search"
-              value={search}
-              onChange={(event) =>
-                setSearch(
-                  event.target.value,
-                )
-              }
-              placeholder="Search customer base"
-              aria-label="Search Post Outreach"
-            />
-
-            <div className="admin-post-global">
-              <span className="admin-post-global-label">
-                All companies
-              </span>
-
-              <div
-                className="admin-post-switch"
-                role="group"
-                aria-label="All company Post Outreach control"
-              >
-                <span
-                  className={`admin-post-switch-pill ${
-                    allRunning
-                      ? "run"
-                      : "stop"
-                  }`}
-                  aria-hidden="true"
-                />
-
-                <button
-                  type="button"
-                  className={`admin-post-switch-button ${
-                    allRunning
-                      ? "active"
-                      : ""
-                  }`}
-                  disabled={
-                    savingId ===
-                    "__all__"
-                  }
-                  onClick={(event) =>
-                    void setAllRunning(
-                      event,
-                      true,
-                    )
-                  }
-                  aria-pressed={
-                    allRunning
-                  }
-                  aria-label="Start Post Outreach for all companies"
-                  title="Start Post Outreach for all companies"
-                >
-                  <Play
-                    className="h-[14px] w-[14px]"
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
-
-                <button
-                  type="button"
-                  className={`admin-post-switch-button ${
-                    !allRunning
-                      ? "active"
-                      : ""
-                  }`}
-                  disabled={
-                    savingId ===
-                    "__all__"
-                  }
-                  onClick={(event) =>
-                    void setAllRunning(
-                      event,
-                      false,
-                    )
-                  }
-                  aria-pressed={
-                    !allRunning
-                  }
-                  aria-label="Stop Post Outreach for all companies"
-                  title="Stop Post Outreach for all companies"
-                >
-                  <Square
-                    className="h-[13px] w-[13px]"
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {error ? (
-            <div className="admin-post-error">
-              {error}
-            </div>
-          ) : null}
-
-          <div className="admin-post-table">
-            <div className="admin-post-head">
-              <span>Base</span>
-              <span>Posts</span>
-              <span>Scheduled</span>
-              <span>Published</span>
-              <span>Failed</span>
-              <span>Upvotes</span>
-              <span>Comments</span>
-              <span>Last active</span>
-              <span>Control</span>
-            </div>
-
-            {loading ? (
-              <div className="admin-post-empty">
-                Loading Post Outreach…
-              </div>
-            ) : visibleBases.length ===
-              0 ? (
-              <div className="admin-post-empty">
-                No customer bases found.
-              </div>
-            ) : (
-              visibleBases.map(
-                (base) => (
-                  <div
-                    className="admin-post-row"
-                    key={base.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() =>
-                      openBase(base)
-                    }
-                    onKeyDown={(event) => {
-                      if (
-                        event.key ===
-                          "Enter" ||
-                        event.key === " "
-                      ) {
-                        event.preventDefault();
-                        openBase(base);
-                      }
-                    }}
-                  >
-                    <span className="admin-post-name">
-                      {base.companyName}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.posts}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.scheduled}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.published}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.failed}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.upvotes}
-                    </span>
-
-                    <span className="admin-post-number">
-                      {base.comments}
-                    </span>
-
-                    <span className="admin-post-muted">
-                      {adminPostAge(
-                        base.updatedAtMs,
-                      )}
-                    </span>
-
-                    <div
-                      className="admin-post-switch"
-                      role="group"
-                      aria-label={`${base.companyName} Post Outreach control`}
-                      onClick={(event) =>
-                        event.stopPropagation()
-                      }
-                    >
-                      <span
-                        className={`admin-post-switch-pill ${
-                          base.running
-                            ? "run"
-                            : "stop"
-                        }`}
-                        aria-hidden="true"
-                      />
-
-                      <button
-                        type="button"
-                        className={`admin-post-switch-button ${
-                          base.running
-                            ? "active"
-                            : ""
-                        }`}
-                        disabled={
-                          savingId ===
-                            base.id ||
-                          savingId ===
-                            "__all__"
-                        }
-                        onClick={(event) =>
-                          void setBaseRunning(
-                            event,
-                            base,
-                            true,
-                          )
-                        }
-                        aria-pressed={
-                          base.running
-                        }
-                        aria-label={`Start Post Outreach for ${base.companyName}`}
-                        title={`Start Post Outreach for ${base.companyName}`}
-                      >
-                        <Play
-                          className="h-[14px] w-[14px]"
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`admin-post-switch-button ${
-                          !base.running
-                            ? "active"
-                            : ""
-                        }`}
-                        disabled={
-                          savingId ===
-                            base.id ||
-                          savingId ===
-                            "__all__"
-                        }
-                        onClick={(event) =>
-                          void setBaseRunning(
-                            event,
-                            base,
-                            false,
-                          )
-                        }
-                        aria-pressed={
-                          !base.running
-                        }
-                        aria-label={`Stop Post Outreach for ${base.companyName}`}
-                        title={`Stop Post Outreach for ${base.companyName}`}
-                      >
-                        <Square
-                          className="h-[13px] w-[13px]"
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </div>
-                  </div>
-                ),
-              )
-            )}
-          </div>
-        </section>
-      </main>
-
-      <CreateCampaignModal
-        key={`admin-post-create-campaign-${campaignModalResetKey}`}
-        open={campaignModalOpen}
-        hasCampaigns={false}
-        canEdit={
-          Boolean(
-            currentUser &&
-            isInternalAdmin,
-          )
-        }
-        user={currentUser}
-        organisationId=""
-        workspaceId=""
-        workspaceReady={true}
-        allowBaseSelection={true}
-        baseOptions={campaignBaseOptions}
-        initialBaseKey=""
-        role="admin"
-        accessScope="workspace"
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
-        onCreated={() => {
-          setCampaignModalOpen(false);
-          setCampaignModalResetKey(
-            (current) => current + 1,
-          );
-          setAdminRefreshKey(
-            (current) => current + 1,
-          );
-        }}
-      />
-    </>
-  );
-}
-
-function CustomerPostOutreachPage() {
+export default function DraftsPage() {
   const {
     user: currentUser,
     loading: workspaceLoading,
@@ -7703,6 +6371,10 @@ function CustomerPostOutreachPage() {
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
   const [selectedDraft, setSelectedDraft] = useState<DraftPost | null>(null);
   const [postOutreachPosts, setPostOutreachPosts] = useState<PostOutreachListItem[]>([]);
+  const [syncingPostOutreachPosts, setSyncingPostOutreachPosts] =
+    useState(false);
+  const [syncPostOutreachLabel, setSyncPostOutreachLabel] =
+    useState("Sync posts");
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [payments, setPayments] =
@@ -7824,6 +6496,88 @@ function CustomerPostOutreachPage() {
       },
     );
   }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUser ||
+      !workspaceContext
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let refreshInFlight = false;
+
+    const refreshPostOutreach = async () => {
+      if (
+        disposed ||
+        refreshInFlight ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+
+      refreshInFlight = true;
+
+      try {
+        await callRefreshAllPostOutreachStatuses(
+          workspaceContext,
+        );
+      } catch (error) {
+        console.error(
+          "Could not refresh Post Outreach statuses/metrics:",
+          error,
+        );
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void refreshPostOutreach();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshPostOutreach();
+      }
+    };
+
+    void refreshPostOutreach();
+
+    const intervalId = window.setInterval(
+      () => {
+        void refreshPostOutreach();
+      },
+      5 * 60_000,
+    );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    currentUserId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -8829,6 +7583,44 @@ function CustomerPostOutreachPage() {
     }
   };
 
+  const syncPostOutreachPostsFromZernio = async () => {
+    if (
+      !workspaceContext ||
+      syncingPostOutreachPosts
+    ) {
+      return;
+    }
+
+    setSyncingPostOutreachPosts(true);
+    setSyncPostOutreachLabel("Sync posts");
+
+    try {
+      const result =
+        await callSyncPostOutreachPosts(
+          workspaceContext,
+        );
+
+      if (result.success !== true) {
+        throw new Error(
+          "Zernio did not complete the post sync.",
+        );
+      }
+
+      setSyncPostOutreachLabel(
+        `Synced ${result.synced ?? result.found ?? 0}`,
+      );
+    } catch (error) {
+      console.error(
+        "Could not sync Post Outreach posts from Zernio:",
+        error,
+      );
+
+      setSyncPostOutreachLabel("Sync failed");
+    } finally {
+      setSyncingPostOutreachPosts(false);
+    }
+  };
+
   const campaignChartRange =
     useMemo(
       () =>
@@ -8912,6 +7704,11 @@ function CustomerPostOutreachPage() {
               period={period}
               setPeriod={setPeriod}
               onCreateDraft={openCampaignModal}
+              onSyncPosts={() => {
+                void syncPostOutreachPostsFromZernio();
+              }}
+              syncingPosts={syncingPostOutreachPosts}
+              syncPostsLabel={syncPostOutreachLabel}
               onOpenPost={setSelectedDraft}
               acquisitionRunning={acquisitionRunning}
               acquisitionLoading={postOutreachCommunitiesLoading}
@@ -9175,7 +7972,11 @@ function CustomerPostOutreachPage() {
 
                 {visiblePosts.length === 0 ? (
                   <div className="post-table-empty">
-                    {workspaceReady ? "No posts found" : "Loading posts…"}
+                    {workspaceReady
+                      ? postOutreachPosts.length === 0
+                        ? "No posts yet. Create a draft to start Post Outreach."
+                        : "No posts match these filters."
+                      : "Loading posts…"}
                   </div>
                 ) : null}
               </div>
@@ -9203,25 +8004,3 @@ function CustomerPostOutreachPage() {
     </>
   );
 }
-
-
-export default function DraftsPage() {
-  const {
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  if (
-    isInternalAdmin &&
-    !isAdminCustomerMode
-  ) {
-    return (
-      <AdminPostOutreachOverview />
-    );
-  }
-
-  return (
-    <CustomerPostOutreachPage />
-  );
-}
-

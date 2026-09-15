@@ -15,6 +15,7 @@ import {
   Search,
   Square,
   Users,
+  X,
 } from "lucide-react";
 import {
   collection,
@@ -55,6 +56,12 @@ type Community = {
   redditUrl: string;
   source: string;
   lastSeenAtMs: number;
+  excluded: boolean;
+};
+
+type FindCommunitiesRequest = {
+  organisationId: string;
+  workspaceId: string;
 };
 
 type FindCommunitiesResponse = {
@@ -62,6 +69,7 @@ type FindCommunitiesResponse = {
   queries?: string[];
   communities?: Array<Record<string, unknown>>;
 };
+
 
 type AdminCommunityBase = {
   id: string;
@@ -357,7 +365,7 @@ a {
 .community-row {
   min-width: 980px;
   display: grid;
-  grid-template-columns: minmax(260px, 1.5fr) 90px 110px minmax(320px, 1.5fr) 110px;
+  grid-template-columns: minmax(260px, 1.5fr) 90px 110px minmax(320px, 1.5fr) 190px;
   align-items: center;
   gap: 18px;
 }
@@ -504,6 +512,33 @@ a {
 .icon-button:hover {
   background: var(--bg-2);
   color: var(--fg-4);
+}
+
+.exclude-button {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 9px;
+  border: 1px solid rgba(229,72,77,.16);
+  border-radius: 7px;
+  background: #fff;
+  color: #b33a40;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.exclude-button:hover {
+  background: var(--red-1);
+  border-color: rgba(229,72,77,.24);
+}
+
+.exclude-button:disabled {
+  cursor: not-allowed;
+  opacity: .5;
 }
 
 .empty-state {
@@ -1191,6 +1226,8 @@ function normalizeCommunity(
         raw.generatedAt ??
         raw.updatedAt,
       ),
+    excluded:
+      raw.excluded === true,
   };
 }
 
@@ -1316,6 +1353,9 @@ function mergeAdminCommunities(
         {
           ...existing,
           ...community,
+          excluded:
+            existing?.excluded === true ||
+            community.excluded === true,
         },
       );
     }
@@ -1323,7 +1363,10 @@ function mergeAdminCommunities(
 
   return [
     ...byName.values(),
-  ];
+  ].filter(
+    (community) =>
+      community.excluded !== true,
+  );
 }
 
 function AdminCommunitiesOverview() {
@@ -1944,12 +1987,7 @@ function AdminCommunitiesOverview() {
 
         const findCommunities =
           httpsCallable<
-            {
-              organisationId:
-                string;
-              workspaceId:
-                string;
-            },
+            FindCommunitiesRequest,
             FindCommunitiesResponse
           >(
             functions,
@@ -2538,6 +2576,13 @@ function CustomerCommunitiesPage() {
     setFetching,
   ] = useState(false);
 
+  const [
+    excludingNames,
+    setExcludingNames,
+  ] = useState<Set<string>>(
+    () => new Set(),
+  );
+
   const [error, setError] =
     useState("");
 
@@ -2564,6 +2609,7 @@ function CustomerCommunitiesPage() {
     setCurrentDiscovery([]);
     setSelectedCommunity(null);
     setLastDiscoveryAtMs(0);
+    setExcludingNames(new Set());
     setError("");
   }, [
     organisationId,
@@ -2813,6 +2859,9 @@ function CustomerCommunitiesPage() {
                 community.source ||
                 existing?.source ||
                 "firebase",
+              excluded:
+                existing?.excluded === true ||
+                community.excluded === true,
             },
           );
         }
@@ -2820,7 +2869,10 @@ function CustomerCommunitiesPage() {
 
       return [
         ...byName.values(),
-      ];
+      ].filter(
+        (community) =>
+          community.excluded !== true,
+      );
     }, [
       archiveCommunities,
       currentDiscovery,
@@ -2898,6 +2950,120 @@ function CustomerCommunitiesPage() {
         )
       : 0;
 
+  const excludeCommunity =
+    async (
+      community: Community,
+    ) => {
+      if (
+        !user ||
+        !workspaceContext
+      ) {
+        return;
+      }
+
+      const communityName =
+        cleanString(
+          community.name,
+        ).replace(/^r\//i, "");
+
+      if (!communityName) {
+        return;
+      }
+
+      const key =
+        communityName.toLowerCase();
+
+      if (
+        excludingNames.has(key)
+      ) {
+        return;
+      }
+
+      const confirmed =
+        window.confirm(
+          `Exclude r/${communityName} from this workspace? Bantico will hide it and avoid suggesting it again.`,
+        );
+
+      if (!confirmed) {
+        return;
+      }
+
+      setError("");
+      setExcludingNames(
+        (current) => {
+          const next =
+            new Set(current);
+          next.add(key);
+          return next;
+        },
+      );
+
+      try {
+        const batch =
+          writeBatch(db);
+
+        batch.set(
+          doc(
+            db,
+            "Organisation",
+            workspaceContext.organisationId,
+            "WorkSpace",
+            workspaceContext.workspaceId,
+            "Communities",
+            key,
+          ),
+          {
+            name:
+              communityName,
+            excluded: true,
+            excludedAt:
+              serverTimestamp(),
+            excludedBy:
+              user.uid,
+            exclusionSource:
+              "communities-page",
+          },
+          {
+            merge: true,
+          },
+        );
+
+        await batch.commit();
+
+        if (
+          selectedCommunity?.name
+            .toLowerCase() === key
+        ) {
+          setSelectedCommunity(
+            null,
+          );
+        }
+      } catch (
+        excludeError
+      ) {
+        console.error(
+          "[Bantico Communities] Could not exclude community:",
+          excludeError,
+        );
+
+        setError(
+          excludeError instanceof
+          Error
+            ? excludeError.message
+            : "Could not exclude this community.",
+        );
+      } finally {
+        setExcludingNames(
+          (current) => {
+            const next =
+              new Set(current);
+            next.delete(key);
+            return next;
+          },
+        );
+      }
+    };
+
   const findCommunities =
     async () => {
       if (
@@ -2920,10 +3086,7 @@ function CustomerCommunitiesPage() {
 
         const findCommunities =
           httpsCallable<
-            {
-              organisationId: string;
-              workspaceId: string;
-            },
+            FindCommunitiesRequest,
             FindCommunitiesResponse
           >(
             functions,
@@ -3344,6 +3507,37 @@ function CustomerCommunitiesPage() {
                           />
                           Saved
                         </span>
+
+                        <button
+                          type="button"
+                          className="exclude-button"
+                          onClick={() => {
+                            void excludeCommunity(
+                              community,
+                            );
+                          }}
+                          disabled={
+                            excludingNames.has(
+                              community.name.toLowerCase(),
+                            )
+                          }
+                          aria-label={`Exclude r/${community.name}`}
+                          title="Exclude from this workspace"
+                        >
+                          {excludingNames.has(
+                            community.name.toLowerCase(),
+                          ) ? (
+                            <Loader2
+                              size={12}
+                              className="spin"
+                            />
+                          ) : (
+                            <X
+                              size={12}
+                            />
+                          )}
+                          Exclude
+                        </button>
 
                         <a
                           className="icon-button"

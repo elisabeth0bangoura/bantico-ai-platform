@@ -925,6 +925,10 @@ img {
     gap:10px;
   }
 
+  .leads-summary-actions {
+    gap:8px;
+  }
+
   .source-column {
     display:none;
   }
@@ -992,6 +996,12 @@ img {
   font-weight:500;
 }
 
+.leads-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
 .leads-sync-status {
   display:inline-flex;
   align-items:center;
@@ -1005,7 +1015,77 @@ img {
   width:7px;
   height:7px;
   border-radius:999px;
+  background:var(--fg-1);
+}
+
+.leads-sync-dot.live {
   background:var(--green-4);
+}
+
+.leads-discovery-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.leads-discovery-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s ease,opacity .15s ease;
+}
+
+.leads-discovery-switch-button:hover,
+.leads-discovery-switch-button.active {
+  color:var(--fg-4);
+}
+
+.leads-discovery-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.leads-discovery-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
+}
+
+.leads-discovery-switch-pill.run {
+  right:35px;
+}
+
+.leads-discovery-switch-pill.stop {
+  right:1px;
+}
+
+.leads-discovery-error {
+  margin-top:10px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
 }
 
 .leads-metrics-scroll {
@@ -4222,6 +4302,12 @@ function CustomerLeadsPage() {
     useState<string | null>(null);
   const [campaignNames, setCampaignNames] =
     useState<Record<string, string>>({});
+  const [leadDiscoveryRunning, setLeadDiscoveryRunning] =
+    useState(false);
+  const [leadDiscoverySaving, setLeadDiscoverySaving] =
+    useState(false);
+  const [leadDiscoveryError, setLeadDiscoveryError] =
+    useState("");
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [relationshipStages, setRelationshipStages] = useState<
@@ -4262,6 +4348,9 @@ function CustomerLeadsPage() {
     setLeadChatActivity({});
     setCampaignNames({});
     setSelectedLeadId(null);
+    setLeadDiscoveryRunning(false);
+    setLeadDiscoverySaving(false);
+    setLeadDiscoveryError("");
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
@@ -5398,6 +5487,110 @@ function CustomerLeadsPage() {
     );
   };
 
+  const setCustomerLeadDiscoveryRunning =
+    async (
+      nextRunning: boolean,
+    ) => {
+      if (
+        !workspaceContext ||
+        leadDiscoverySaving
+      ) {
+        return;
+      }
+
+      setLeadDiscoveryError("");
+
+      if (!nextRunning) {
+        setLeadDiscoveryRunning(false);
+        setLeadDiscoverySaving(true);
+
+        try {
+          await setAdminLeadDiscoveryEnabled({
+            organisationId:
+              workspaceContext.organisationId,
+            workspaceId:
+              workspaceContext.workspaceId,
+            enabled: false,
+            runNow: false,
+          });
+        } catch (error) {
+          console.error(
+            "[Bantico Leads] Could not stop lead discovery:",
+            error,
+          );
+
+          setLeadDiscoveryError(
+            error instanceof Error
+              ? error.message
+              : "Could not stop lead discovery.",
+          );
+        } finally {
+          setLeadDiscoveryRunning(false);
+          setLeadDiscoverySaving(false);
+        }
+
+        return;
+      }
+
+      /*
+       * One-shot mode:
+       * - show Running immediately
+       * - trigger one discovery run
+       * - ALWAYS disable the persistent backend flag afterwards, even when
+       *   the discovery callable throws after having already saved leads
+       * - return the UI to Stopped
+       */
+      setLeadDiscoveryRunning(true);
+      setLeadDiscoverySaving(true);
+
+      let runError: unknown = null;
+
+      try {
+        await setAdminLeadDiscoveryEnabled({
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          enabled: true,
+          runNow: true,
+        });
+      } catch (error) {
+        runError = error;
+
+        console.error(
+          "[Bantico Leads] Lead discovery run returned an error:",
+          error,
+        );
+      } finally {
+        try {
+          await setAdminLeadDiscoveryEnabled({
+            organisationId:
+              workspaceContext.organisationId,
+            workspaceId:
+              workspaceContext.workspaceId,
+            enabled: false,
+            runNow: false,
+          });
+        } catch (stopError) {
+          console.error(
+            "[Bantico Leads] Could not clear lead discovery enabled state:",
+            stopError,
+          );
+        }
+
+        setLeadDiscoveryRunning(false);
+        setLeadDiscoverySaving(false);
+      }
+
+      if (runError) {
+        setLeadDiscoveryError(
+          runError instanceof Error
+            ? runError.message
+            : "Lead discovery finished with an error.",
+        );
+      }
+    };
+
   const searchInput = (
     <div className="search-wrap">
       <span className="search-icon">
@@ -5455,14 +5648,103 @@ function CustomerLeadsPage() {
                   </span>
                 </div>
 
-                <div className="leads-sync-status">
-                  <span
-                    className="leads-sync-dot"
-                    aria-hidden="true"
-                  />
-                  Live
+                <div className="leads-summary-actions">
+                  <div className="leads-sync-status">
+                    <span
+                      className={`leads-sync-dot ${
+                        leadDiscoverySaving &&
+                        leadDiscoveryRunning
+                          ? "live"
+                          : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {leadDiscoverySaving &&
+                    leadDiscoveryRunning
+                      ? "Running…"
+                      : "Stopped"}
+                  </div>
+
+                  <div
+                    className="leads-discovery-switch"
+                    role="group"
+                    aria-label="Lead discovery control"
+                  >
+                    <span
+                      className={`leads-discovery-switch-pill ${
+                        leadDiscoveryRunning
+                          ? "run"
+                          : "stop"
+                      }`}
+                      aria-hidden="true"
+                    />
+
+                    <button
+                      type="button"
+                      className={`leads-discovery-switch-button ${
+                        leadDiscoveryRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      disabled={
+                        leadDiscoverySaving ||
+                        !workspaceContext
+                      }
+                      onClick={() =>
+                        void setCustomerLeadDiscoveryRunning(
+                          true,
+                        )
+                      }
+                      aria-pressed={
+                        leadDiscoveryRunning
+                      }
+                      aria-label="Run lead discovery"
+                      title="Run lead discovery once"
+                    >
+                      <Play
+                        className="h-[14px] w-[14px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`leads-discovery-switch-button ${
+                        !leadDiscoveryRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      disabled={
+                        leadDiscoverySaving ||
+                        !workspaceContext
+                      }
+                      onClick={() =>
+                        void setCustomerLeadDiscoveryRunning(
+                          false,
+                        )
+                      }
+                      aria-pressed={
+                        !leadDiscoveryRunning
+                      }
+                      aria-label="Stop lead discovery"
+                      title="Stop lead discovery"
+                    >
+                      <Square
+                        className="h-[13px] w-[13px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {leadDiscoveryError ? (
+                <div className="leads-discovery-error">
+                  {leadDiscoveryError}
+                </div>
+              ) : null}
 
               <div className="leads-metrics-scroll">
                 <div className="leads-metrics-row">

@@ -12,6 +12,9 @@ import { auth } from "@/lib/firebaseClient";
 export type ScheduleDraftPost = {
   id: string;
   subreddit: string;
+  status?: string;
+  scheduledForMs?: number;
+  timezone?: string;
 };
 
 export type ScheduleWorkspaceContext = {
@@ -580,6 +583,33 @@ function getTimeZoneOffsetMs(date: Date, timeZone: string) {
   return asUtc - date.getTime();
 }
 
+function getZonedWallClockParts(
+  date: Date,
+  timeZone: string,
+) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+
+  const values: Record<string, string> = {};
+
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type !== "literal") values[part.type] = part.value;
+  }
+
+  return {
+    dateKey: `${values.year}-${values.month}-${values.day}`,
+    hour: values.hour,
+    minute: values.minute,
+  };
+}
+
 function zonedDateTimeToIso(
   dateKey: string,
   hour: string,
@@ -911,22 +941,61 @@ export default function CreateScheduleModal({
   useEffect(() => {
     if (!open) return;
 
-    const next = new Date(Date.now() + 60 * 60 * 1000);
-    const roundedMinute = Math.ceil(next.getMinutes() / 5) * 5;
+    const currentTimezone =
+      draft?.timezone ||
+      Intl.DateTimeFormat().resolvedOptions().timeZone ||
+      "Europe/Berlin";
 
-    if (roundedMinute === 60) {
-      next.setHours(next.getHours() + 1, 0, 0, 0);
+    setTimezone(currentTimezone);
+
+    const existingScheduledForMs =
+      Number(draft?.scheduledForMs || 0);
+
+    if (
+      existingScheduledForMs > Date.now() + 60 * 1000
+    ) {
+      const existing = new Date(existingScheduledForMs);
+      const wallClock = getZonedWallClockParts(
+        existing,
+        currentTimezone,
+      );
+
+      setScheduleDate(wallClock.dateKey);
+      setScheduleHour(wallClock.hour);
+      setScheduleMinute(wallClock.minute);
+      setCalendarMonth(
+        new Date(
+          Number(wallClock.dateKey.slice(0, 4)),
+          Number(wallClock.dateKey.slice(5, 7)) - 1,
+          1,
+        ),
+      );
     } else {
-      next.setMinutes(roundedMinute, 0, 0);
+      const next = new Date(Date.now() + 60 * 60 * 1000);
+      const roundedMinute = Math.ceil(next.getMinutes() / 5) * 5;
+
+      if (roundedMinute === 60) {
+        next.setHours(next.getHours() + 1, 0, 0, 0);
+      } else {
+        next.setMinutes(roundedMinute, 0, 0);
+      }
+
+      setScheduleDate(toDateKey(next));
+      setScheduleHour(pad2(next.getHours()));
+      setScheduleMinute(pad2(next.getMinutes()));
+      setCalendarMonth(
+        new Date(next.getFullYear(), next.getMonth(), 1),
+      );
     }
 
-    setScheduleDate(toDateKey(next));
-    setScheduleHour(pad2(next.getHours()));
-    setScheduleMinute(pad2(next.getMinutes()));
-    setCalendarMonth(new Date(next.getFullYear(), next.getMonth(), 1));
     setRepeatEveryDays("0");
     setError("");
-  }, [open, draft?.id]);
+  }, [
+    open,
+    draft?.id,
+    draft?.scheduledForMs,
+    draft?.timezone,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -1057,24 +1126,33 @@ export default function CreateScheduleModal({
 
       const functions = getFunctions(auth.app, "europe-west1");
 
-      const save = httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-          postId: string;
-          title: string;
-          body: string;
-        },
-        { success?: boolean; postId?: string }
-      >(functions, "savePostOutreachDraft");
+      /*
+       * A scheduled post cannot be saved through savePostOutreachDraft because
+       * that callable intentionally blocks scheduled posts. When rescheduling,
+       * skip the draft-save call and let schedulePostOutreachPost replace the
+       * remote Zernio schedule and persist the current title/body together with
+       * the new schedule.
+       */
+      if (draft.status !== "scheduled") {
+        const save = httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+            postId: string;
+            title: string;
+            body: string;
+          },
+          { success?: boolean; postId?: string }
+        >(functions, "savePostOutreachDraft");
 
-      await save({
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        postId: draft.id,
-        title: title.trim(),
-        body,
-      });
+        await save({
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          postId: draft.id,
+          title: title.trim(),
+          body,
+        });
+      }
 
       const schedule = httpsCallable<
         {
@@ -1364,7 +1442,11 @@ export default function CreateScheduleModal({
                 disabled={scheduling || !scheduleDate}
                 className="inline-flex h-8 items-center justify-center rounded-[8px] bg-[#6C63E8] px-3.5 text-[12px] font-medium text-white transition hover:bg-[#5F57DB] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                {scheduling ? "Scheduling…" : "Schedule post"}
+                {scheduling
+                      ? "Saving…"
+                      : draft?.status === "scheduled"
+                        ? "Update schedule"
+                        : "Schedule post"}
               </button>
             </div>
           </motion.div>

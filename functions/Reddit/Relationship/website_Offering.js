@@ -1788,9 +1788,13 @@ async function fetchPublicHomepage(
           signal: controller.signal,
           headers: {
             "User-Agent":
-              "BanticoOfferingResearch/1.0",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
             Accept:
-              "text/html,text/plain;q=0.9,*/*;q=0.1",
+              "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7",
+            "Accept-Language":
+              "en-US,en;q=0.9",
+            "Cache-Control":
+              "no-cache",
           },
         },
       );
@@ -2017,7 +2021,8 @@ async function analyzeOfferingWithAgent({
         "You research a company's own website for Bantico onboarding.",
         "Your job is to understand what the company actually sells, who it is for, and the core problems it solves.",
         "The user has supplied their own website, so prioritize first-party evidence.",
-        "You receive a backend-fetched homepage snapshot. Read it first.",
+        "You may receive a backend-fetched homepage snapshot. Read it first when content is available.",
+        "If the homepage snapshot is empty or says the direct fetch was blocked, continue the research using web search on the same allowed domain instead of failing the analysis.",
         "Use web search when useful to inspect additional pages on the same allowed domain, especially product, features, solutions, services, about, pricing, use-cases, and customer pages.",
         "Do not use unrelated domains to infer the offering.",
         "Do not invent features, customers, industries, pricing, capabilities, or claims that are not supported by the website.",
@@ -2054,7 +2059,7 @@ async function analyzeOfferingWithAgent({
       "",
       `Website: ${websiteUrl.toString()}`,
       "",
-      "Backend-fetched homepage snapshot:",
+      "Backend-fetched homepage snapshot (this may be empty when the website blocks direct server-side fetching; if so, use the allowed same-domain web search tool):",
       JSON.stringify(
         homepage,
       ),
@@ -2267,13 +2272,50 @@ const analyzeOfferingWebsite =
       }
 
       try {
-        const homepage =
-          await fetchPublicHomepage(
-            websiteUrl,
+        let homepage;
+
+        try {
+          homepage =
+            await fetchPublicHomepage(
+              websiteUrl,
+            );
+        } catch (homepageError) {
+          /*
+           * Some perfectly valid public websites return 401/403/429 to
+           * server-side fetches or cloud-provider IPs. That should not stop
+           * Bantico's research agent, because the agent already has a
+           * same-domain web-search tool.
+           *
+           * Keep the direct fetch as the preferred source, but fall back to
+           * domain-restricted web research when the site blocks it.
+           */
+          logger.warn(
+            "Direct offering homepage fetch failed; continuing with same-domain web research",
+            {
+              hostname:
+                websiteUrl.hostname,
+              error:
+                getErrorMessage(
+                  homepageError,
+                ),
+            },
           );
 
-        // Use the final URL after redirects. This matters when a site
-        // redirects example.com -> www.example.com or to a canonical host.
+          homepage = {
+            url:
+              websiteUrl.toString(),
+            title: "",
+            metaDescription: "",
+            text: "",
+            fetchError:
+              getErrorMessage(
+                homepageError,
+              ),
+          };
+        }
+
+        // Use the final URL after redirects when the direct fetch succeeded.
+        // When it was blocked, homepage.url remains the original public URL.
         const resolvedWebsiteUrl =
           normalizeWebsiteForOffering(
             homepage.url,

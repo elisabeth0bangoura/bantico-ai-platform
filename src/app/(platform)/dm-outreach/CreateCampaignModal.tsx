@@ -140,6 +140,14 @@ function isLeadAvailableForCampaign(lead: CampaignLeadOption) {
   return !["sent", "replied", "interested"].includes(status);
 }
 
+export type CampaignBaseOption = {
+  organisationId: string;
+  workspaceId: string;
+  name: string;
+  email?: string;
+  country?: string;
+};
+
 type CreateCampaignModalProps = {
   open: boolean;
   hasCampaigns: boolean;
@@ -149,6 +157,14 @@ type CreateCampaignModalProps = {
   organisationId?: string;
   workspaceId?: string;
   workspaceReady?: boolean;
+
+  /**
+   * Admin-only base selector.
+   * Normal customer mode keeps using organisationId + workspaceId directly.
+   */
+  allowBaseSelection?: boolean;
+  baseOptions?: CampaignBaseOption[];
+  initialBaseKey?: string;
 
   ownerUidForReads?: string;
   workspaceIdForReads?: string;
@@ -838,6 +854,9 @@ export default function CreateCampaignModal({
   organisationId: organisationIdProp = "",
   workspaceId: workspaceIdProp = "",
   workspaceReady: workspaceReadyProp,
+  allowBaseSelection = false,
+  baseOptions = [],
+  initialBaseKey = "",
   ownerUidForReads: ownerUidForReadsProp = "",
   workspaceIdForReads: workspaceIdForReadsProp = "",
   role: roleProp = "",
@@ -851,15 +870,106 @@ export default function CreateCampaignModal({
 }: CreateCampaignModalProps) {
   const router = useRouter();
 
-  const organisationId = useMemo(
+  const defaultOrganisationId = useMemo(
     () => normalizeWorkspaceId(organisationIdProp),
     [organisationIdProp]
   );
 
-  const workspaceId = useMemo(
+  const defaultWorkspaceId = useMemo(
     () => normalizeWorkspaceId(workspaceIdProp),
     [workspaceIdProp]
   );
+
+  const normalizedBaseOptions = useMemo(
+    () =>
+      baseOptions
+        .map((base) => ({
+          ...base,
+          organisationId: normalizeWorkspaceId(base.organisationId),
+          workspaceId: normalizeWorkspaceId(base.workspaceId),
+          name: String(base.name || "").trim() || "Untitled base",
+          email: String(base.email || "").trim(),
+          country: String(base.country || "").trim(),
+        }))
+        .filter((base) => base.organisationId && base.workspaceId),
+    [baseOptions]
+  );
+
+  const defaultBaseKey = useMemo(() => {
+    if (initialBaseKey) {
+      return initialBaseKey;
+    }
+
+    if (defaultOrganisationId && defaultWorkspaceId) {
+      return `${defaultOrganisationId}:${defaultWorkspaceId}`;
+    }
+
+    return "";
+  }, [
+    defaultOrganisationId,
+    defaultWorkspaceId,
+    initialBaseKey,
+  ]);
+
+  const [selectedBaseKey, setSelectedBaseKey] =
+    useState(defaultBaseKey);
+  const [baseSearch, setBaseSearch] =
+    useState("");
+
+  useEffect(() => {
+    if (!open) return;
+
+    setBaseSearch("");
+    setSelectedBaseKey(
+      defaultBaseKey
+    );
+  }, [
+    allowBaseSelection,
+    defaultBaseKey,
+    open,
+    resetKey,
+  ]);
+
+  const selectedBase = useMemo(
+    () =>
+      normalizedBaseOptions.find(
+        (base) =>
+          `${base.organisationId}:${base.workspaceId}` === selectedBaseKey
+      ) ?? null,
+    [
+      normalizedBaseOptions,
+      selectedBaseKey,
+    ]
+  );
+
+  const filteredBaseOptions = useMemo(() => {
+    const normalized =
+      baseSearch.trim().toLowerCase();
+
+    if (!normalized) {
+      return normalizedBaseOptions;
+    }
+
+    return normalizedBaseOptions.filter(
+      (base) =>
+        base.name.toLowerCase().includes(normalized) ||
+        String(base.email || "").toLowerCase().includes(normalized) ||
+        String(base.country || "").toLowerCase().includes(normalized)
+    );
+  }, [
+    baseSearch,
+    normalizedBaseOptions,
+  ]);
+
+  const organisationId =
+    allowBaseSelection
+      ? selectedBase?.organisationId || ""
+      : defaultOrganisationId;
+
+  const workspaceId =
+    allowBaseSelection
+      ? selectedBase?.workspaceId || ""
+      : defaultWorkspaceId;
 
   const role = String(roleProp || "");
   const accessScope = String(accessScopeProp || "workspace");
@@ -934,6 +1044,7 @@ export default function CreateCampaignModal({
     setProspects([]);
     setSelectedLeadIds(new Set());
     setLeadSearch("");
+    setBaseSearch("");
     setLeadsLoading(false);
     setLeadsError("");
     leadSelectionInitializedRef.current = false;
@@ -1580,6 +1691,11 @@ export default function CreateCampaignModal({
         description: normalizedEventSearch,
       }
     : null;
+
+  const canContinueFromIntro =
+    !allowBaseSelection ||
+    Boolean(selectedBase);
+
   const canContinueFromName = campaignName.trim().length > 0;
 
   const canContinueFromDetails = selectedLeadIds.size > 0;
@@ -1733,6 +1849,13 @@ export default function CreateCampaignModal({
     }
 
     if (wizardStep === "intro") {
+      if (!canContinueFromIntro) {
+        setWizardError(
+          "Select a customer base before creating the campaign."
+        );
+        return;
+      }
+
       goToStep("name", 1);
       return;
     }
@@ -2250,6 +2373,99 @@ export default function CreateCampaignModal({
                           posts, replies, email, DMs, and shared links. Measure
                           what happened after the click.
                         </p>
+
+                        {allowBaseSelection ? (
+                          <div className="mt-2 w-full max-w-sm text-left">
+                            <FieldLabel>Customer base</FieldLabel>
+
+                            <div className="relative">
+                              <span
+                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400"
+                                aria-hidden="true"
+                              >
+                                <SearchIcon />
+                              </span>
+
+                              <input
+                                type="text"
+                                value={baseSearch}
+                                onChange={(event) =>
+                                  setBaseSearch(event.target.value)
+                                }
+                                placeholder="Search customer bases..."
+                                className="h-10 w-full rounded-[14px] border border-zinc-200 bg-white pl-9 pr-3 text-[13px] text-zinc-900 outline-none transition focus:border-zinc-300"
+                                aria-label="Search customer bases"
+                              />
+                            </div>
+
+                            <div className="mt-2 max-h-[190px] space-y-1.5 overflow-y-auto pr-1 [scrollbar-width:thin]">
+                              {normalizedBaseOptions.length === 0 ? (
+                                <div className="rounded-[14px] border border-zinc-200 bg-white px-3.5 py-4 text-center text-[12px] text-zinc-400">
+                                  No customer bases available.
+                                </div>
+                              ) : filteredBaseOptions.length === 0 ? (
+                                <div className="rounded-[14px] border border-zinc-200 bg-white px-3.5 py-4 text-center text-[12px] text-zinc-400">
+                                  No matching customer bases.
+                                </div>
+                              ) : (
+                                filteredBaseOptions.map((base) => {
+                                  const key =
+                                    `${base.organisationId}:${base.workspaceId}`;
+                                  const selected =
+                                    key === selectedBaseKey;
+
+                                  return (
+                                    <button
+                                      key={key}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedBaseKey(key);
+                                        setWizardError("");
+                                        setProspects([]);
+                                        setSelectedLeadIds(new Set());
+                                        leadSelectionInitializedRef.current = false;
+                                        setSelectedCampaignFlowId("");
+                                        setSelectedCampaignMessageId("");
+                                      }}
+                                      className={`flex w-full items-center justify-between gap-3 rounded-[14px] border bg-white px-3 py-2.5 text-left transition ${
+                                        selected
+                                          ? "border-zinc-400 shadow-[0_0_0_1px_rgba(0,0,0,0.02)]"
+                                          : "border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50"
+                                      }`}
+                                      aria-pressed={selected}
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate text-[13px] font-medium text-zinc-900">
+                                          {base.name}
+                                        </span>
+
+                                        <span className="mt-0.5 block truncate text-[11px] text-zinc-400">
+                                          {[base.email, base.country]
+                                            .filter(Boolean)
+                                            .join(" · ") ||
+                                            "Customer base"}
+                                        </span>
+                                      </span>
+
+                                      <span
+                                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                                          selected
+                                            ? "border-zinc-400 bg-zinc-50 text-zinc-700"
+                                            : "border-zinc-200 text-transparent"
+                                        }`}
+                                        aria-hidden="true"
+                                      >
+                                        {selected ? (
+                                          <CheckIcon />
+                                        ) : null}
+                                      </span>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </div>
+                        ) : null}
                       </motion.div>
                     )}
 
@@ -2264,7 +2480,11 @@ export default function CreateCampaignModal({
                         transition={CONTENT_TRANSITION}
                         className="flex w-full flex-col items-center gap-2.5"
                       >
-                        <WizardPill>Create campaign</WizardPill>
+                        <WizardPill>
+                          {allowBaseSelection && selectedBase
+                            ? `Create for ${selectedBase.name}`
+                            : "Create campaign"}
+                        </WizardPill>
 
                         <h2 className="text-xl mt-1 text-center text-zinc-950 leading-tight font-normal text-balance">
                           Name your campaign
@@ -2319,7 +2539,11 @@ export default function CreateCampaignModal({
                               transition={CONTENT_TRANSITION}
                               className="flex w-full flex-col items-center gap-2.5"
                             >
-                              <WizardPill>Create campaign</WizardPill>
+                              <WizardPill>
+                                {allowBaseSelection && selectedBase
+                                  ? `Create for ${selectedBase.name}`
+                                  : "Create campaign"}
+                              </WizardPill>
 
                               <h2 className="text-xl text-center text-zinc-950 leading-tight font-medium text-balance">
                                 Campaign setup
@@ -2949,11 +3173,13 @@ export default function CreateCampaignModal({
                             void handlePrimaryAction();
                           }}
                           disabled={
-                            wizardStep === "name"
-                              ? !canContinueFromName
-                              : wizardStep === "details"
-                                ? !canCreateCampaign
-                                : false
+                            wizardStep === "intro"
+                              ? !canContinueFromIntro
+                              : wizardStep === "name"
+                                ? !canContinueFromName
+                                : wizardStep === "details"
+                                  ? !canCreateCampaign
+                                  : false
                           }
                         />
                       </motion.div>

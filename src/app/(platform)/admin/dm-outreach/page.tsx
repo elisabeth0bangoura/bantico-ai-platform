@@ -4,7 +4,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Play, Square } from "lucide-react";
+import { Play, Search, Square } from "lucide-react";
 import { type User } from "firebase/auth";
 import {
   collection,
@@ -27,17 +27,13 @@ import {
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
-import Charts from "./Charts";
 
 /**
- * Visitors-style Bantico DM Outreach page.
+ * Bantico DM Outreach dashboard.
  *
- * The chart is NOT hardcoded here anymore.
- * It renders ./Charts, which renders ./VisitorsChartView and uses
- * ./ChartDashboardTooltips for the interactive tooltips.
- *
- * Keep Charts.tsx, VisitorsChartView.tsx, and ChartDashboardTooltips.tsx
- * next to this page.tsx, or update the import paths to match your project.
+ * The old standalone performance line chart has been removed.
+ * DM Outreach now uses the same dashboard layout and compact metric
+ * charts as Post Outreach.
  */
 
 
@@ -3248,6 +3244,1220 @@ svg {
   }
 }
 
+
+.post-dashboard {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:78px 28px 0;
+  display:flex;
+  flex-direction:column;
+  gap:34px;
+}
+
+.post-dashboard-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+  padding:0;
+}
+
+.post-dashboard-header h1 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.post-dashboard-header p {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.post-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
+.post-sync-spinner {
+  width:13px;
+  height:13px;
+  animation:postSyncSpin .8s linear infinite;
+}
+
+@keyframes postSyncSpin {
+  to {
+    transform:rotate(360deg);
+  }
+}
+
+.post-create-button {
+  height:32px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  flex:0 0 auto;
+  padding:0 11px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-4);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  cursor:pointer;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
+}
+
+.post-create-button:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+  background:#fff;
+}
+
+.post-create-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.18);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+
+.post-create-button span {
+  margin-top:-1px;
+  font-size:17px;
+  line-height:1;
+  font-weight:400;
+}
+
+.post-dashboard-section {
+  width:100%;
+}
+
+.post-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.post-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.post-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.post-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.post-live-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
+}
+
+
+.post-live-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--gray-3);
+}
+
+.post-live-dot.live {
+  background:var(--green-4);
+}
+
+/* Visitors.now-style run / stop switch */
+.acquisition-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.acquisition-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.acquisition-switch-button:hover,
+.acquisition-switch-button.active {
+  color:var(--fg-4);
+}
+
+.acquisition-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.acquisition-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
+}
+
+.acquisition-switch-pill.run { right:35px; }
+.acquisition-switch-pill.stop { right:1px; }
+
+.post-section-heading-row {
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.post-section-heading-row h2 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:19px;
+  line-height:28px;
+  font-weight:500;
+  letter-spacing:-.025em;
+}
+
+.post-period-select {
+  position:relative;
+  flex:0 0 auto;
+}
+
+.post-period-select > button {
+  height:32px;
+  display:flex;
+  align-items:center;
+  gap:7px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  cursor:pointer;
+}
+
+.post-period-select > button:hover {
+  background:#fafafa;
+}
+
+.post-period-menu {
+  position:absolute;
+  z-index:500;
+  top:calc(100% + 6px);
+  right:0;
+  width:170px;
+  padding:5px;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:10px;
+  background:#fff;
+  box-shadow:0 10px 28px rgba(0,0,0,.10);
+}
+
+.post-period-menu button {
+  width:100%;
+  min-height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-period-menu button:hover {
+  background:var(--bg-a1);
+}
+
+.post-period-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+.post-metric-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.post-metric-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.post-metric-grid {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+  gap:0;
+}
+
+.post-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  border-radius:0;
+  background:#fff;
+  box-shadow:none;
+}
+
+.post-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.post-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.post-metric-card-header {
+  display:block;
+}
+
+.post-metric-label {
+  color:var(--fg-3);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.post-metric-value {
+  margin-top:4px;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.post-metric-meta {
+  display:none;
+}
+
+.post-metric-chart {
+  position:relative;
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  overflow:hidden;
+  display:flex;
+  align-items:flex-end;
+}
+
+.post-metric-chart-grid {
+  display:none;
+}
+
+.post-metric-bars {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.post-metric-bar-hitbox {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.post-metric-bar-hitbox::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px 0;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.post-metric-bar-hitbox:hover::before,
+.post-metric-bar-hitbox:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.post-metric-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  border-radius:1px 1px 0 0;
+  background:#45cf93;
+  opacity:1;
+  transition:
+    height .16s ease,
+    filter .12s ease;
+  pointer-events:none;
+}
+
+.post-metric-bar-hitbox:hover .post-metric-bar,
+.post-metric-bar-hitbox:focus-visible .post-metric-bar,
+.post-metric-bar.active {
+  filter:saturate(1.18) brightness(.93);
+  transform:none;
+}
+
+.post-metric-bar.empty {
+  height:2px !important;
+  min-height:2px;
+  background:#dff7ec;
+  opacity:1;
+}
+
+.post-metric-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.97);
+  box-shadow:0 8px 24px rgba(0,0,0,.08);
+  pointer-events:none;
+}
+
+.post-metric-tooltip-time {
+  color:var(--fg-2);
+  font-size:10px;
+  line-height:14px;
+  white-space:nowrap;
+}
+
+.post-metric-tooltip-row {
+  margin-top:5px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  color:var(--fg-4);
+  font-size:11px;
+  line-height:15px;
+  font-weight:500;
+}
+
+.post-metric-tooltip-key {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+
+.post-metric-tooltip-dot {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.post-metric-empty {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:var(--fg-1);
+  font-size:11px;
+  line-height:16px;
+  pointer-events:none;
+}
+
+.post-metric-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
+}
+
+@media (max-width:720px) {
+  .post-dashboard {
+    padding-top:78px;
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard-header {
+    flex-direction:column;
+  }
+
+  .post-summary-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+
+  .post-summary-actions {
+    width:100%;
+    justify-content:space-between;
+  }
+}
+
+.post-best-card {
+  min-height:260px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:9px;
+  background:#fff;
+}
+
+.post-best-card.empty {
+  min-height:150px;
+}
+
+.post-best-empty {
+  min-height:260px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  color:var(--fg-2);
+  text-align:center;
+}
+
+.post-best-card.empty .post-best-empty {
+  min-height:150px;
+  padding:24px;
+}
+
+.post-best-empty-icon {
+  width:32px;
+  height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  margin-bottom:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  color:var(--fg-2);
+}
+
+.post-best-empty strong {
+  color:var(--fg-4);
+  font-size:13px;
+  font-weight:500;
+}
+
+.post-best-empty span {
+  max-width:390px;
+  font-size:12px;
+  line-height:1.5;
+}
+
+.post-best-list {
+  width:100%;
+}
+
+.post-best-head,
+.post-best-row {
+  display:grid;
+  grid-template-columns:minmax(0,2fr) minmax(130px,.75fr) 84px 88px 98px;
+  align-items:center;
+  column-gap:18px;
+  min-height:48px;
+  padding:0 18px;
+}
+
+.post-best-head {
+  color:var(--fg-2);
+  font-size:11px;
+  font-weight:500;
+  border-bottom:1px solid var(--bg-a1);
+}
+
+.post-best-row {
+  width:100%;
+  border-bottom:1px solid var(--bg-a1);
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-best-row:last-child {
+  border-bottom:0;
+}
+
+.post-best-row:hover {
+  background:#fafafa;
+}
+
+.post-best-title {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  overflow:hidden;
+  color:var(--fg-4);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-best-title b {
+  width:20px;
+  height:20px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 0 20px;
+  border-radius:5px;
+  background:var(--bg-2);
+  color:var(--fg-2);
+  font-size:10px;
+  font-weight:500;
+}
+
+.post-posts-section {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px 100px;
+}
+
+.post-posts-toolbar {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:12px;
+}
+
+.post-posts-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+  letter-spacing:-.02em;
+}
+
+.post-posts-count {
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
+}
+
+.post-posts-tools {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  margin-bottom:18px;
+}
+
+.post-posts-tools .search-wrap {
+  position:relative;
+  width:100%;
+  max-width:288px;
+}
+
+.post-posts-tools .search-input {
+  width:100%;
+  height:32px;
+  max-width:none;
+  padding:0 12px 0 32px;
+  border:0;
+  border-radius:8px;
+  outline:2px solid transparent;
+  background:var(--bg-2);
+  color:var(--fg-4);
+  box-shadow:none;
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  transition:all .15s ease;
+}
+
+.post-posts-tools .search-input::placeholder {
+  color:var(--fg-1);
+}
+
+.post-posts-tools .search-input:focus {
+  outline-color:var(--purple-4);
+  box-shadow:0 0 0 2px var(--purple-2);
+}
+
+.post-posts-controls {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:16px;
+}
+
+.post-status-segment {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.post-status-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s ease;
+}
+
+.post-status-button:hover,
+.post-status-button.active {
+  color:var(--fg-4);
+}
+
+.post-status-button svg {
+  width:15px;
+  height:15px;
+  stroke-width:1.55;
+}
+
+.post-status-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.post-status-three .post-status-pill.pos-0 { left:1px; }
+.post-status-three .post-status-pill.pos-1 { left:35px; }
+.post-status-three .post-status-pill.pos-2 { left:69px; }
+
+.post-status-two .post-status-pill.pos-0 { left:1px; }
+.post-status-two .post-status-pill.pos-1 { left:35px; }
+
+.post-filter-wrap {
+  position:relative;
+}
+
+.post-filter-button {
+  width:30px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  cursor:pointer;
+  transition:all .15s ease;
+}
+
+.post-filter-button:hover,
+.post-filter-button.active {
+  color:var(--fg-4);
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.post-filter-menu {
+  position:absolute;
+  z-index:100;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  animation:periodMenuIn .15s ease both;
+}
+
+.post-filter-menu-group {
+  padding:5px;
+}
+
+.post-filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.post-filter-menu-item {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-filter-menu-item:hover {
+  background:var(--bg-a1);
+}
+
+.post-filter-selected-dot {
+  width:8px;
+  height:8px;
+  flex:0 0 auto;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+@media (max-width:720px) {
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .post-posts-tools .search-wrap {
+    max-width:none;
+  }
+
+  .post-posts-controls {
+    width:100%;
+    justify-content:flex-start;
+    gap:10px;
+    overflow-x:auto;
+    padding-bottom:2px;
+  }
+}
+
+.post-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.post-table-head,
+.post-table-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:minmax(0,2.25fr) minmax(115px,.72fr) minmax(110px,.68fr) 78px 84px 128px 32px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 14px;
+}
+
+.post-table-head {
+  min-height:38px;
+  border-bottom:0;
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.post-table-head > :nth-last-child(2),
+.post-table-head > :last-child {
+  text-align:right;
+}
+
+.post-table-row {
+  min-height:46px;
+  border-bottom:0;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.post-table-row:hover,
+.post-table-row:focus-visible {
+  background:#fafafa;
+  outline:none;
+}
+
+.post-table-primary {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:9px;
+}
+
+.post-platform-icon {
+  width:22px;
+  height:22px;
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:var(--bg-a1);
+  color:var(--fg-2);
+}
+
+.post-platform-icon svg {
+  width:14px;
+  height:14px;
+  stroke-width:1.5;
+}
+
+.post-table-title {
+  overflow:hidden;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community,
+.post-table-time {
+  overflow:hidden;
+  color:var(--fg-2);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community {
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-number {
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-time {
+  text-align:right;
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+}
+
+.post-table .status-pill {
+  height:24px;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+}
+
+.post-table .status-dot {
+  width:7px;
+  height:7px;
+}
+
+.post-table-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  min-width:0;
+}
+
+.post-table-menu-button {
+  width:26px;
+  height:26px;
+  padding:0;
+  border-radius:6px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:
+    background-color .12s ease,
+    color .12s ease;
+}
+
+.post-table-menu-button:hover,
+.post-table-menu-button[aria-expanded="true"] {
+  background:var(--bg-a1);
+  color:var(--fg-4);
+}
+
+.post-table-empty {
+  padding:44px 20px;
+  color:var(--fg-2);
+  text-align:center;
+  font-size:13px;
+  line-height:20px;
+}
+
+@media (max-width:1120px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:22px;
+    padding-right:22px;
+  }
+
+  .post-posts-tools {
+    align-items:flex-start;
+    flex-wrap:wrap;
+  }
+
+  .post-table-head,
+  .post-table-row {
+    grid-template-columns:minmax(0,1.8fr) 120px 110px 96px 32px;
+  }
+
+  .post-table-head > :nth-child(4),
+  .post-table-row > :nth-child(4),
+  .post-table-head > :nth-child(5),
+  .post-table-row > :nth-child(5) {
+    display:none;
+  }
+}
+
+@media (max-width:720px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard {
+    gap:34px;
+  }
+
+  .post-dashboard-header {
+    flex-direction:column;
+  }
+
+  .post-section-heading-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .post-posts-tools,
+  .post-posts-tools .search-wrap {
+    width:100%;
+    max-width:none;
+  }
+
+  .post-posts-tools .segment {
+    max-width:100%;
+    overflow-x:auto;
+  }
+}
+
+
+/* DM Outreach campaign-table adaptations on top of the Post Outreach UI */
+.dm-campaign-table {
+  overflow-x:auto;
+}
+
+.dm-campaign-table .post-table-head,
+.dm-campaign-table .post-table-row {
+  min-width:860px;
+  grid-template-columns:
+    minmax(220px,2fr)
+    minmax(110px,.72fr)
+    76px
+    76px
+    82px
+    88px
+    96px;
+}
+
+.dm-status-pill {
+  width:max-content;
+  min-height:24px;
+  padding:0 8px 0 5px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  text-transform:capitalize;
+}
+
+.dm-status-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--gray-3);
+}
+
+.dm-status-dot.live {
+  background:var(--green-4);
+}
+
+.dm-campaign-search-icon {
+  position:absolute;
+  z-index:2;
+  left:10px;
+  top:50%;
+  width:14px;
+  height:14px;
+  transform:translateY(-50%);
+  color:var(--fg-2);
+  pointer-events:none;
+}
+
+.dm-best-status {
+  color:var(--fg-2);
+  text-transform:capitalize;
+}
+
+@media (max-width:1120px) {
+  .dm-campaign-table .post-table-head,
+  .dm-campaign-table .post-table-row {
+    min-width:860px;
+    grid-template-columns:
+      minmax(220px,2fr)
+      minmax(110px,.72fr)
+      76px
+      76px
+      82px
+      88px
+      96px;
+  }
+
+  .dm-campaign-table .post-table-head > *,
+  .dm-campaign-table .post-table-row > * {
+    display:block;
+  }
+}
+
 `;
 
 const Chevron = () => (
@@ -4685,20 +5895,24 @@ function DmMetricCard({
   rangeEndMs,
   period,
 }: DmMetricCardProps) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [hoveredIndex, setHoveredIndex] =
+    useState<number | null>(null);
+
   const maxValue = Math.max(...values, 0);
   const hasData = maxValue > 0;
   const bucketCount = Math.max(values.length, 1);
-  const duration = Math.max(1, rangeEndMs - rangeStartMs);
-  const bucketDuration = duration / bucketCount;
+  const duration = Math.max(
+    1,
+    rangeEndMs - rangeStartMs,
+  );
+  const bucketDuration =
+    duration / bucketCount;
 
-  const fallbackIndex = values.findIndex((item) => item > 0);
   const activeIndex =
-    hoveredIndex !== null
+    hoveredIndex !== null &&
+    (values[hoveredIndex] ?? 0) > 0
       ? hoveredIndex
-      : fallbackIndex >= 0
-        ? fallbackIndex
-        : null;
+      : null;
 
   const activeValue =
     activeIndex !== null
@@ -4707,30 +5921,32 @@ function DmMetricCard({
 
   const activeBucketStart =
     activeIndex !== null
-      ? rangeStartMs + activeIndex * bucketDuration
+      ? rangeStartMs +
+        activeIndex *
+          bucketDuration
       : 0;
 
   return (
-    <div className="dm-metric-card">
-      <div className="dm-metric-card-header">
+    <div className="post-metric-card">
+      <div className="post-metric-card-header">
         <div>
-          <div className="dm-metric-label">
+          <div className="post-metric-label">
             {label}
           </div>
 
-          <div className="dm-metric-value">
+          <div className="post-metric-value">
             {value}
           </div>
         </div>
 
-        <div className="dm-metric-meta">
+        <div className="post-metric-meta">
           {period}
         </div>
       </div>
 
-      <div className="dm-mini-chart">
+      <div className="post-metric-chart">
         <div
-          className="dm-mini-chart-grid"
+          className="post-metric-chart-grid"
           aria-hidden="true"
         >
           <span />
@@ -4738,9 +5954,10 @@ function DmMetricCard({
           <span />
         </div>
 
-        {activeIndex !== null && hasData ? (
+        {activeIndex !== null &&
+        hasData ? (
           <div
-            className="dm-chart-tooltip"
+            className="post-metric-tooltip"
             style={{
               left: `${Math.min(
                 88,
@@ -4753,88 +5970,111 @@ function DmMetricCard({
               )}%`,
             }}
           >
-            <div className="dm-chart-tooltip-time">
+            <div className="post-metric-tooltip-time">
               {formatDmMetricTime(
                 activeBucketStart,
                 period,
               )}
             </div>
 
-            <div className="dm-chart-tooltip-row">
-              <span className="dm-chart-tooltip-key">
+            <div className="post-metric-tooltip-row">
+              <span className="post-metric-tooltip-key">
                 <span
-                  className="dm-chart-tooltip-dot"
+                  className="post-metric-tooltip-dot"
                   aria-hidden="true"
                 />
                 {label}
               </span>
-              <span>{activeValue}</span>
+
+              <span>
+                {activeValue}
+              </span>
             </div>
           </div>
         ) : null}
 
         {hasData ? (
-          <div className="dm-mini-bars">
-            {values.map((barValue, index) => {
-              const height = Math.max(
-                8,
-                Math.round(
-                  (barValue / maxValue) * 100,
-                ),
-              );
+          <div className="post-metric-bars">
+            {values.map(
+              (
+                barValue,
+                index,
+              ) => {
+                const height =
+                  Math.max(
+                    8,
+                    Math.round(
+                      (barValue /
+                        maxValue) *
+                        100,
+                    ),
+                  );
 
-              return (
-                <button
-                  key={`${label}-${index}`}
-                  type="button"
-                  className="dm-mini-bar-hitbox"
-                  onMouseEnter={() =>
-                    setHoveredIndex(index)
-                  }
-                  onMouseLeave={() =>
-                    setHoveredIndex(null)
-                  }
-                  onFocus={() =>
-                    setHoveredIndex(index)
-                  }
-                  onBlur={() =>
-                    setHoveredIndex(null)
-                  }
-                  aria-label={`${label}: ${barValue}`}
-                >
-                  <span
-                    className={`dm-mini-bar ${
-                      barValue <= 0
-                        ? "empty"
-                        : ""
-                    } ${
-                      activeIndex === index
-                        ? "active"
-                        : ""
-                    }`}
-                    style={{
-                      height: `${
-                        barValue > 0 ? height : 4
-                      }%`,
-                    }}
-                  />
-                </button>
-              );
-            })}
+                return (
+                  <button
+                    key={`${label}-${index}`}
+                    type="button"
+                    className="post-metric-bar-hitbox"
+                    onMouseEnter={() =>
+                      setHoveredIndex(
+                        index,
+                      )
+                    }
+                    onMouseLeave={() =>
+                      setHoveredIndex(
+                        null,
+                      )
+                    }
+                    onFocus={() =>
+                      setHoveredIndex(
+                        index,
+                      )
+                    }
+                    onBlur={() =>
+                      setHoveredIndex(
+                        null,
+                      )
+                    }
+                    aria-label={`${label}: ${barValue}`}
+                  >
+                    <span
+                      className={`post-metric-bar ${
+                        barValue <= 0
+                          ? "empty"
+                          : ""
+                      } ${
+                        activeIndex ===
+                        index
+                          ? "active"
+                          : ""
+                      }`}
+                      style={{
+                        height: `${
+                          barValue > 0
+                            ? height
+                            : 4
+                        }%`,
+                      }}
+                    />
+                  </button>
+                );
+              },
+            )}
           </div>
         ) : (
-          <div className="dm-no-data">
-            No data for selected period
+          <div className="post-metric-empty">
+            No activity in this period
           </div>
         )}
 
-        <div className="dm-card-axis">
+        <div className="post-metric-axis">
           <span>
             {formatDmMetricTime(
               rangeStartMs,
               period,
             )}
           </span>
+
           <span>
             {formatDmMetricTime(
               rangeEndMs,
@@ -4912,11 +6152,208 @@ function formatAdminDmAge(timestampMs: number) {
   return `${Math.floor(days / 30)}mo`;
 }
 
+
+function AdminDmMetricCard({
+  label,
+  value,
+  values,
+  valueSuffix = "",
+  emptyText = "No activity in this period",
+}: {
+  label: string;
+  value: string | number;
+  values: number[];
+  valueSuffix?: string;
+  emptyText?: string;
+}) {
+  const [hoveredIndex, setHoveredIndex] =
+    useState<number | null>(null);
+
+  const safeValues =
+    values.length > 0
+      ? values
+      : [0];
+
+  const maxValue = Math.max(
+    0,
+    ...safeValues,
+  );
+
+  const activeIndex =
+    hoveredIndex !== null &&
+    (safeValues[hoveredIndex] ?? 0) > 0
+      ? hoveredIndex
+      : null;
+
+  const formatMetricValue = (
+    metricValue: number,
+  ) => {
+    const normalized =
+      Number.isFinite(metricValue)
+        ? metricValue
+        : 0;
+
+    const text =
+      Number.isInteger(normalized)
+        ? new Intl.NumberFormat(
+            "en-US",
+            {
+              maximumFractionDigits: 0,
+            },
+          ).format(normalized)
+        : normalized.toFixed(1);
+
+    return `${text}${valueSuffix}`;
+  };
+
+  return (
+    <div className="admin-dm-metric-card">
+      <div className="admin-dm-metric-card-header">
+        <div>
+          <div className="admin-dm-metric-label">
+            {label}
+          </div>
+
+          <div className="admin-dm-metric-value">
+            {value}
+          </div>
+        </div>
+      </div>
+
+      <div className="admin-dm-metric-chart">
+        {maxValue <= 0 ? (
+          <div className="admin-dm-metric-empty">
+            {emptyText}
+          </div>
+        ) : null}
+
+        <div className="admin-dm-metric-bars">
+          {safeValues.map(
+            (
+              metricValue,
+              index,
+            ) => {
+              const isEmpty =
+                metricValue <= 0;
+
+              const height =
+                maxValue > 0 &&
+                metricValue > 0
+                  ? Math.max(
+                      8,
+                      (metricValue /
+                        maxValue) *
+                        100,
+                    )
+                  : 0;
+
+              return (
+                <button
+                  type="button"
+                  key={`${label}-${index}`}
+                  className="admin-dm-metric-bar-hitbox"
+                  onMouseEnter={() =>
+                    setHoveredIndex(
+                      index,
+                    )
+                  }
+                  onMouseLeave={() =>
+                    setHoveredIndex(
+                      null,
+                    )
+                  }
+                  onFocus={() =>
+                    setHoveredIndex(
+                      index,
+                    )
+                  }
+                  onBlur={() =>
+                    setHoveredIndex(
+                      null,
+                    )
+                  }
+                  aria-label={`${label}: ${formatMetricValue(
+                    metricValue,
+                  )}`}
+                >
+                  <span
+                    className={`admin-dm-metric-bar ${
+                      isEmpty
+                        ? "empty"
+                        : ""
+                    } ${
+                      activeIndex ===
+                      index
+                        ? "active"
+                        : ""
+                    }`}
+                    style={
+                      isEmpty
+                        ? undefined
+                        : {
+                            height: `${height}%`,
+                          }
+                    }
+                  />
+                </button>
+              );
+            },
+          )}
+        </div>
+
+        {activeIndex !== null ? (
+          <div
+            className="admin-dm-metric-tooltip"
+            style={{
+              left: `${
+                ((activeIndex + 0.5) /
+                  safeValues.length) *
+                100
+              }%`,
+            }}
+          >
+            <div className="admin-dm-metric-tooltip-time">
+              Customer base{" "}
+              {activeIndex + 1}
+            </div>
+
+            <div className="admin-dm-metric-tooltip-row">
+              <span className="admin-dm-metric-tooltip-key">
+                <span className="admin-dm-metric-tooltip-dot" />
+                {label}
+              </span>
+
+              <strong>
+                {formatMetricValue(
+                  safeValues[
+                    activeIndex
+                  ] ?? 0,
+                )}
+              </strong>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="admin-dm-metric-axis">
+          <span>All bases</span>
+          <span>
+            {safeValues.length}{" "}
+            {safeValues.length === 1
+              ? "base"
+              : "bases"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
 const adminDmCss = `
 .admin-dm-page {
   width:100%;
   min-height:100dvh;
-  padding:58px 28px 96px;
+  padding:34px 28px 96px;
   background:#fff;
   color:#181925;
 }
@@ -4926,6 +6363,7 @@ const adminDmCss = `
   align-items:flex-start;
   justify-content:space-between;
   gap:24px;
+  margin-bottom:34px;
 }
 
 .admin-dm-title {
@@ -4944,9 +6382,17 @@ const adminDmCss = `
   line-height:20px;
 }
 
+.admin-dm-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
 .admin-dm-header-link {
-  height:34px;
-  padding:0 12px;
+  height:32px;
+  padding:0 11px;
   display:inline-flex;
   align-items:center;
   justify-content:center;
@@ -4954,32 +6400,49 @@ const adminDmCss = `
   border-radius:7px;
   background:#fff;
   color:#181925;
-  font-size:13px;
-  line-height:20px;
+  font-size:12px;
+  line-height:18px;
   font-weight:500;
   box-shadow:0 1px 2px rgba(0,0,0,.025);
-  transition:background .15s ease,border-color .15s ease;
+  cursor:pointer;
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
 }
 
-.admin-dm-header-link:hover {
+.admin-dm-header-link:hover:not(:disabled) {
   background:#fafafa;
   border-color:rgba(24,25,37,.18);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
 }
 
 .admin-dm-header-link:disabled {
-  cursor:default;
+  cursor:not-allowed;
   opacity:.45;
 }
 
-.admin-dm-summary-copy {
-  margin-top:44px;
+.admin-dm-dashboard-section {
+  width:100%;
+}
+
+.admin-dm-summary-row {
+  width:100%;
+  min-height:38px;
   display:flex;
   align-items:center;
-  flex-wrap:wrap;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.admin-dm-summary-copy {
+  display:flex;
+  align-items:center;
   gap:26px;
   color:#666;
-  font-size:14px;
-  line-height:20px;
+  font-size:16px;
+  line-height:22px;
 }
 
 .admin-dm-summary-copy strong {
@@ -4987,201 +6450,31 @@ const adminDmCss = `
   font-weight:500;
 }
 
-.admin-dm-cards {
-  margin-top:22px;
-  display:grid;
-  grid-template-columns:repeat(6,minmax(0,1fr));
-  gap:8px;
-}
-
-.admin-dm-card {
-  min-height:100px;
-  padding:14px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-dm-card-label {
-  color:#999;
-  font-family:var(--font-mono, SF Mono, Menlo, monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-dm-card-value {
-  margin-top:18px;
-  color:#181925;
-  font-size:20px;
-  line-height:26px;
-  font-weight:500;
-}
-
-.admin-dm-section {
-  margin-top:38px;
-}
-
-.admin-dm-section-heading {
-  display:flex;
-  align-items:flex-end;
-  justify-content:space-between;
-  gap:20px;
-}
-
-.admin-dm-section-title {
-  margin:0;
-  color:#181925;
-  font-size:15px;
-  line-height:22px;
-  font-weight:500;
-}
-
-.admin-dm-section-copy {
-  margin:2px 0 0;
-  color:#999;
-  font-size:12px;
-  line-height:18px;
-}
-
-.admin-dm-count {
-  color:#999;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-dm-toolbar {
-  margin-top:16px;
+.admin-dm-summary-actions {
   display:flex;
   align-items:center;
-  justify-content:space-between;
-  gap:16px;
+  gap:12px;
 }
 
-.admin-dm-search {
-  width:260px;
-  height:32px;
-  padding:0 10px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:7px;
-  outline:none;
-  background:#fff;
-  color:#181925;
-  font-size:12px;
-  line-height:18px;
-}
-
-.admin-dm-search::placeholder {
-  color:#b3b3b3;
-}
-
-.admin-dm-search:focus {
-  border-color:rgba(24,25,37,.20);
-}
-
-.admin-dm-table {
-  margin-top:16px;
-  width:100%;
-  overflow:hidden;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-dm-table-head,
-.admin-dm-row {
-  display:grid;
-  grid-template-columns:minmax(220px,1.4fr) minmax(150px,1fr) 110px 74px 74px 86px 92px 92px 90px;
-  align-items:center;
-  gap:14px;
-  padding:0 13px;
-}
-
-.admin-dm-table-head {
-  min-height:36px;
-  border-bottom:1px solid rgba(24,25,37,.08);
-  background:#fafafa;
-  color:#999;
-  font-family:var(--font-mono, SF Mono, Menlo, monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-dm-row {
-  min-height:46px;
-  width:100%;
-  border-bottom:1px solid rgba(24,25,37,.06);
-  outline:none;
-  background:#fff;
-  color:#666;
-  font-size:12px;
-  line-height:18px;
-  text-align:left;
-  cursor:pointer;
-  transition:background .12s ease;
-}
-
-.admin-dm-row:last-child {
-  border-bottom:0;
-}
-
-.admin-dm-row:hover {
-  background:#fafafa;
-}
-
-.admin-dm-name {
-  min-width:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-  color:#181925;
-  font-weight:500;
-}
-
-.admin-dm-muted {
-  min-width:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-  color:#666;
-}
-
-.admin-dm-status {
-  width:max-content;
-  max-width:100%;
-  min-height:22px;
-  padding:0 7px;
+.admin-dm-live-status {
   display:inline-flex;
   align-items:center;
-  gap:5px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:6px;
-  background:#fff;
+  gap:7px;
   color:#666;
-  font-size:11px;
-  line-height:16px;
-  text-transform:capitalize;
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
 }
 
-.admin-dm-status-dot {
-  width:6px;
-  height:6px;
+.admin-dm-live-dot {
+  width:7px;
+  height:7px;
   border-radius:999px;
-  background:#b3b3b3;
+  background:#ccc;
 }
 
-.admin-dm-status-dot.live {
+.admin-dm-live-dot.live {
   background:#33c758;
-}
-
-.admin-dm-number {
-  color:#181925;
-  font-variant-numeric:tabular-nums;
 }
 
 .admin-dm-control-switch {
@@ -5219,7 +6512,7 @@ const adminDmCss = `
 }
 
 .admin-dm-control-switch-button:disabled {
-  cursor:default;
+  cursor:not-allowed;
   opacity:.45;
 }
 
@@ -5231,8 +6524,10 @@ const adminDmCss = `
   height:30px;
   border-radius:999px;
   background:#fff;
-  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
-  transition:left .2s ease,right .2s ease;
+  box-shadow:
+    0 1px 1px rgba(0,0,0,.08),
+    0 0 0 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
 }
 
 .admin-dm-control-switch-pill.run {
@@ -5241,6 +6536,436 @@ const adminDmCss = `
 
 .admin-dm-control-switch-pill.stop {
   right:1px;
+}
+
+.admin-dm-period-pill {
+  height:32px;
+  display:flex;
+  align-items:center;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  white-space:nowrap;
+}
+
+.admin-dm-metric-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.admin-dm-metric-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.admin-dm-metric-grid {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+  gap:0;
+}
+
+.admin-dm-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  border-radius:0;
+  background:#fff;
+  box-shadow:none;
+}
+
+.admin-dm-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.admin-dm-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.admin-dm-metric-card-header {
+  display:block;
+}
+
+.admin-dm-metric-label {
+  color:#666;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.admin-dm-metric-value {
+  margin-top:4px;
+  color:#181925;
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.admin-dm-metric-chart {
+  position:relative;
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  overflow:hidden;
+  display:flex;
+  align-items:flex-end;
+}
+
+.admin-dm-metric-bars {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.admin-dm-metric-bar-hitbox {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.admin-dm-metric-bar-hitbox::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.admin-dm-metric-bar-hitbox:hover::before,
+.admin-dm-metric-bar-hitbox:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.admin-dm-metric-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  border-radius:1px 1px 0 0;
+  background:#45cf93;
+  opacity:1;
+  transition:
+    height .16s ease,
+    filter .12s ease;
+  pointer-events:none;
+}
+
+.admin-dm-metric-bar-hitbox:hover .admin-dm-metric-bar,
+.admin-dm-metric-bar-hitbox:focus-visible .admin-dm-metric-bar,
+.admin-dm-metric-bar.active {
+  filter:saturate(1.18) brightness(.93);
+}
+
+.admin-dm-metric-bar.empty {
+  height:2px !important;
+  min-height:2px;
+  background:#dff7ec;
+}
+
+.admin-dm-metric-empty {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:#b3b3b3;
+  font-size:11px;
+  line-height:16px;
+  pointer-events:none;
+}
+
+.admin-dm-metric-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.97);
+  box-shadow:0 8px 24px rgba(0,0,0,.08);
+  pointer-events:none;
+}
+
+.admin-dm-metric-tooltip-time {
+  color:#999;
+  font-size:10px;
+  line-height:14px;
+  white-space:nowrap;
+}
+
+.admin-dm-metric-tooltip-row {
+  margin-top:5px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  color:#181925;
+  font-size:11px;
+  line-height:15px;
+  font-weight:500;
+}
+
+.admin-dm-metric-tooltip-key {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+
+.admin-dm-metric-tooltip-dot {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.admin-dm-metric-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:#b3b3b3;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:9px;
+  line-height:13px;
+}
+
+.admin-dm-section {
+  margin-top:34px;
+}
+
+.admin-dm-section-heading {
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.admin-dm-section-title {
+  margin:0;
+  color:#181925;
+  font-size:19px;
+  line-height:28px;
+  font-weight:500;
+  letter-spacing:-.025em;
+}
+
+.admin-dm-count {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-dm-best-card {
+  width:100%;
+  min-height:230px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.admin-dm-best-list {
+  width:100%;
+}
+
+.admin-dm-best-head,
+.admin-dm-best-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:
+    minmax(0,2.2fr)
+    minmax(100px,.7fr)
+    78px
+    78px
+    84px
+    92px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 16px;
+}
+
+.admin-dm-best-head {
+  min-height:42px;
+  background:#fff;
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-dm-best-row {
+  min-height:46px;
+  border-top:1px solid rgba(24,25,37,.055);
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  transition:background .12s ease;
+}
+
+.admin-dm-best-row:hover {
+  background:#fafafa;
+}
+
+.admin-dm-best-title {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  overflow:hidden;
+  color:#181925;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-best-title b {
+  width:20px;
+  height:20px;
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:#f5f5f5;
+  color:#999;
+  font-size:10px;
+  font-weight:500;
+}
+
+.admin-dm-best-empty {
+  min-height:230px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  color:#999;
+  text-align:center;
+}
+
+.admin-dm-best-empty-icon {
+  width:28px;
+  height:28px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  color:#999;
+  font-size:14px;
+}
+
+.admin-dm-best-empty strong {
+  margin-top:4px;
+  color:#181925;
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+}
+
+.admin-dm-best-empty span {
+  max-width:430px;
+  color:#999;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-dm-bases-heading {
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-dm-toolbar {
+  margin:14px 0 12px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-dm-search-wrap {
+  position:relative;
+  width:256px;
+}
+
+.admin-dm-search-icon {
+  position:absolute;
+  left:10px;
+  top:50%;
+  width:14px;
+  height:14px;
+  transform:translateY(-50%);
+  color:#999;
+  pointer-events:none;
+}
+
+.admin-dm-search {
+  width:100%;
+  height:30px;
+  padding:0 10px 0 31px;
+  border:0;
+  border-radius:7px;
+  outline:none;
+  background:#f5f5f5;
+  color:#181925;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-dm-search::placeholder {
+  color:#b3b3b3;
+}
+
+.admin-dm-search:focus {
+  box-shadow:0 0 0 1px rgba(24,25,37,.10);
 }
 
 .admin-dm-global-controls {
@@ -5257,10 +6982,135 @@ const adminDmCss = `
 }
 
 .admin-dm-control-error {
-  margin-top:10px;
+  margin:-4px 0 12px;
   color:#c84a4a;
   font-size:11px;
   line-height:16px;
+}
+
+.admin-dm-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.admin-dm-table-head,
+.admin-dm-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:
+    minmax(190px,1.55fr)
+    minmax(105px,.7fr)
+    minmax(92px,.6fr)
+    64px
+    64px
+    78px
+    82px
+    82px
+    76px;
+  align-items:center;
+  column-gap:14px;
+  padding:0 14px;
+}
+
+.admin-dm-table-head {
+  min-height:38px;
+  background:#fafafa;
+  color:#999;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-dm-row {
+  min-height:46px;
+  border:0;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  outline:none;
+  transition:background .12s ease;
+}
+
+.admin-dm-row:hover,
+.admin-dm-row:focus-visible {
+  background:#fafafa;
+}
+
+.admin-dm-name {
+  min-width:0;
+  overflow:hidden;
+  color:#181925;
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-muted {
+  min-width:0;
+  overflow:hidden;
+  color:#999;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.admin-dm-status {
+  width:max-content;
+  max-width:100%;
+  min-height:24px;
+  padding:0 8px 0 5px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:#666;
+  font-size:11px;
+  line-height:16px;
+  text-transform:capitalize;
+}
+
+.admin-dm-status-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:#b3b3b3;
+}
+
+.admin-dm-status-dot.live {
+  background:#33c758;
+}
+
+.admin-dm-number {
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  font-variant-numeric:tabular-nums;
+}
+
+.admin-dm-last-active {
+  color:#999;
+  text-align:right;
+  font-family:var(--font-mono, SF Mono, Menlo, monospace);
+  font-size:10px;
+  line-height:16px;
+}
+
+.admin-dm-row-control {
+  display:flex;
+  justify-content:flex-end;
 }
 
 .admin-dm-empty {
@@ -5271,9 +7121,10 @@ const adminDmCss = `
   text-align:center;
 }
 
-@media (max-width:1100px) {
-  .admin-dm-cards {
-    grid-template-columns:repeat(3,minmax(0,1fr));
+@media (max-width:1120px) {
+  .admin-dm-page {
+    padding-left:22px;
+    padding-right:22px;
   }
 
   .admin-dm-table {
@@ -5283,6 +7134,15 @@ const adminDmCss = `
   .admin-dm-table-head,
   .admin-dm-row {
     min-width:980px;
+  }
+
+  .admin-dm-best-head,
+  .admin-dm-best-row {
+    min-width:760px;
+  }
+
+  .admin-dm-best-card {
+    overflow-x:auto;
   }
 }
 
@@ -5295,11 +7155,33 @@ const adminDmCss = `
     flex-direction:column;
   }
 
-  .admin-dm-cards {
-    grid-template-columns:repeat(2,minmax(0,1fr));
+  .admin-dm-header-actions {
+    width:100%;
+    justify-content:flex-start;
   }
 
-  .admin-dm-search {
+  .admin-dm-summary-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-dm-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+
+  .admin-dm-summary-actions {
+    width:100%;
+    justify-content:space-between;
+  }
+
+  .admin-dm-toolbar {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-dm-search-wrap {
     width:100%;
   }
 }
@@ -5989,6 +7871,55 @@ function AdminDmOutreachOverview() {
     };
 
 
+  const bestPerformingBases =
+    useMemo(
+      () =>
+        [...baseRows]
+          .filter(
+            (base) =>
+              base.sent > 0 ||
+              base.replies > 0 ||
+              base.interested > 0,
+          )
+          .sort(
+            (first, second) => {
+              const firstRate =
+                first.sent > 0
+                  ? first.replies /
+                    first.sent
+                  : 0;
+
+              const secondRate =
+                second.sent > 0
+                  ? second.replies /
+                    second.sent
+                  : 0;
+
+              return (
+                second.interested -
+                  first.interested ||
+                second.replies -
+                  first.replies ||
+                secondRate -
+                  firstRate ||
+                second.sent -
+                  first.sent
+              );
+            },
+          )
+          .slice(0, 5),
+      [baseRows],
+    );
+
+  const replyRateLabel =
+    `${totals.replyRate.toFixed(
+      totals.replyRate % 1 === 0
+        ? 0
+        : 1,
+    )}%`;
+
+
+
   return (
     <>
       <style
@@ -6005,142 +7936,306 @@ function AdminDmOutreachOverview() {
             </h1>
 
             <p className="admin-dm-subtitle">
-              Monitor Reddit outreach across all customer bases.
+              Run Reddit DM campaigns and see what is performing.
             </p>
           </div>
 
-          <button
-            type="button"
-            className="admin-dm-header-link"
-            onClick={openCampaignModal}
-            disabled={
-              !user ||
-              !isInternalAdmin ||
-              adminBaseOptions.length === 0
-            }
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 14 14"
-              fill="none"
-              aria-hidden="true"
-              style={{
-                marginRight: 6,
-              }}
+          <div className="admin-dm-header-actions">
+            <button
+              type="button"
+              className="admin-dm-header-link"
+              onClick={openCampaignModal}
+              disabled={
+                !user ||
+                !isInternalAdmin ||
+                adminBaseOptions.length === 0
+              }
             >
-              <path
-                d="M7 2.5V11.5M2.5 7H11.5"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
-            Create campaign
-          </button>
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 14 14"
+                fill="none"
+                aria-hidden="true"
+                style={{
+                  marginRight: 6,
+                }}
+              >
+                <path
+                  d="M7 2.5V11.5M2.5 7H11.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+              Create campaign
+            </button>
+          </div>
         </header>
 
-        <div className="admin-dm-summary-copy">
-          <span>
-            <strong>
-              {totals.activeCampaigns}
-            </strong>{" "}
-            active campaigns
-          </span>
+        <section className="admin-dm-dashboard-section">
+          <div className="admin-dm-summary-row">
+            <div className="admin-dm-summary-copy">
+              <span>
+                <strong>
+                  {baseRows.length}
+                </strong>{" "}
+                Customer bases
+              </span>
 
-          <span>
-            <strong>
-              {totals.sent}
-            </strong>{" "}
-            outreach sent
-          </span>
+              <span>
+                <strong>
+                  {replyRateLabel}
+                </strong>{" "}
+                Reply rate
+              </span>
+            </div>
 
-          <span>
-            <strong>
-              {totals.replies}
-            </strong>{" "}
-            replies
-          </span>
-
-          <span>
-            <strong>
-              {totals.interested}
-            </strong>{" "}
-            interested
-          </span>
-
-          <span>
-            <strong>
-              {totals.replyRate.toFixed(
-                totals.replyRate % 1 === 0
-                  ? 0
-                  : 1,
-              )}%
-            </strong>{" "}
-            reply rate
-          </span>
-        </div>
-
-        <section className="admin-dm-cards">
-          {[
-            {
-              label: "Active campaigns",
-              value:
-                totals.activeCampaigns,
-            },
-            {
-              label: "Outreach sent",
-              value: totals.sent,
-            },
-            {
-              label: "Replies",
-              value: totals.replies,
-            },
-            {
-              label: "Interested",
-              value: totals.interested,
-            },
-            {
-              label: "Reply rate",
-              value:
-                `${totals.replyRate.toFixed(
-                  totals.replyRate % 1 ===
-                    0
-                    ? 0
-                    : 1,
-                )}%`,
-            },
-            {
-              label: "Bases with activity",
-              value: totals.activeBases,
-            },
-          ].map((card) => (
-            <div
-              className="admin-dm-card"
-              key={card.label}
-            >
-              <div className="admin-dm-card-label">
-                {card.label}
+            <div className="admin-dm-summary-actions">
+              <div className="admin-dm-live-status">
+                <span
+                  className={`admin-dm-live-dot ${
+                    allOutreachRunning
+                      ? "live"
+                      : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                {allOutreachRunning
+                  ? "Running"
+                  : "Stopped"}
               </div>
 
-              <div className="admin-dm-card-value">
-                {card.value}
+              <div
+                className="admin-dm-control-switch"
+                role="group"
+                aria-label="All company outreach control"
+              >
+                <span
+                  className={`admin-dm-control-switch-pill ${
+                    allOutreachRunning
+                      ? "run"
+                      : "stop"
+                  }`}
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      true,
+                    )
+                  }
+                  aria-pressed={
+                    allOutreachRunning
+                  }
+                  aria-label="Start outreach for all companies"
+                  title="Start outreach for all companies"
+                >
+                  <Play
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  className={`admin-dm-control-switch-button ${
+                    !allOutreachRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingCampaignId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllOutreach(
+                      event,
+                      false,
+                    )
+                  }
+                  aria-pressed={
+                    !allOutreachRunning
+                  }
+                  aria-label="Stop outreach for all companies"
+                  title="Stop outreach for all companies"
+                >
+                  <Square
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+
+              <div className="admin-dm-period-pill">
+                All time
               </div>
             </div>
-          ))}
+          </div>
+
+          <div className="admin-dm-metric-scroll">
+            <div className="admin-dm-metric-grid">
+              <AdminDmMetricCard
+                label="ACTIVE CAMPAIGNS"
+                value={totals.activeCampaigns}
+                values={baseRows.map(
+                  (base) =>
+                    base.activeCampaignCount,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="OUTREACH SENT"
+                value={totals.sent}
+                values={baseRows.map(
+                  (base) => base.sent,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="REPLIES"
+                value={totals.replies}
+                values={baseRows.map(
+                  (base) => base.replies,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="INTERESTED"
+                value={totals.interested}
+                values={baseRows.map(
+                  (base) =>
+                    base.interested,
+                )}
+              />
+
+              <AdminDmMetricCard
+                label="REPLY RATE"
+                value={replyRateLabel}
+                valueSuffix="%"
+                values={baseRows.map(
+                  (base) =>
+                    base.sent > 0
+                      ? (base.replies /
+                          base.sent) *
+                        100
+                      : 0,
+                )}
+              />
+            </div>
+          </div>
         </section>
 
         <section className="admin-dm-section">
           <div className="admin-dm-section-heading">
-            <div>
-              <h2 className="admin-dm-section-title">
-                All outreach
-              </h2>
+            <h2 className="admin-dm-section-title">
+              Best performing
+            </h2>
+          </div>
 
-              <p className="admin-dm-section-copy">
-                DM outreach activity grouped by customer base.
-              </p>
-            </div>
+          <div className="admin-dm-best-card">
+            {bestPerformingBases.length === 0 ? (
+              <div className="admin-dm-best-empty">
+                <div className="admin-dm-best-empty-icon">
+                  ↗
+                </div>
+
+                <strong>
+                  Waiting for engagement
+                </strong>
+
+                <span>
+                  Performance will appear here once DM campaigns send outreach and receive replies.
+                </span>
+              </div>
+            ) : (
+              <div className="admin-dm-best-list">
+                <div className="admin-dm-best-head">
+                  <span>Base</span>
+                  <span>Campaigns</span>
+                  <span>Sent</span>
+                  <span>Replies</span>
+                  <span>Interested</span>
+                  <span>Reply rate</span>
+                </div>
+
+                {bestPerformingBases.map(
+                  (base, index) => {
+                    const baseReplyRate =
+                      base.sent > 0
+                        ? (base.replies /
+                            base.sent) *
+                          100
+                        : 0;
+
+                    return (
+                      <button
+                        type="button"
+                        key={base.id}
+                        className="admin-dm-best-row"
+                        onClick={() =>
+                          openBase(base)
+                        }
+                      >
+                        <span className="admin-dm-best-title">
+                          <b>{index + 1}</b>
+                          {base.companyName}
+                        </span>
+
+                        <span>
+                          {base.campaignCount}
+                        </span>
+
+                        <span>
+                          {base.sent}
+                        </span>
+
+                        <span>
+                          {base.replies}
+                        </span>
+
+                        <span>
+                          {base.interested}
+                        </span>
+
+                        <span>
+                          {baseReplyRate.toFixed(
+                            baseReplyRate %
+                              1 ===
+                            0
+                              ? 0
+                              : 1,
+                          )}
+                          %
+                        </span>
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="admin-dm-section">
+          <div className="admin-dm-bases-heading">
+            <h2 className="admin-dm-section-title">
+              Customer bases
+            </h2>
 
             <span className="admin-dm-count">
               {filteredBaseRows.length}{" "}
@@ -6151,17 +8246,24 @@ function AdminDmOutreachOverview() {
           </div>
 
           <div className="admin-dm-toolbar">
-            <input
-              className="admin-dm-search"
-              value={search}
-              onChange={(event) =>
-                setSearch(
-                  event.target.value,
-                )
-              }
-              placeholder="Search customer base"
-              aria-label="Search DM outreach"
-            />
+            <div className="admin-dm-search-wrap">
+              <Search
+                className="admin-dm-search-icon"
+                aria-hidden="true"
+              />
+
+              <input
+                className="admin-dm-search"
+                value={search}
+                onChange={(event) =>
+                  setSearch(
+                    event.target.value,
+                  )
+                }
+                placeholder=""
+                aria-label="Search DM outreach"
+              />
+            </div>
 
             <div className="admin-dm-global-controls">
               <span className="admin-dm-global-label">
@@ -6280,13 +8382,11 @@ function AdminDmOutreachOverview() {
             ) : (
               filteredBaseRows.map(
                 (base) => {
-                  const replyRate =
+                  const baseReplyRate =
                     base.sent > 0
-                      ? (
-                          (base.replies /
-                            base.sent) *
-                          100
-                        )
+                      ? (base.replies /
+                          base.sent) *
+                        100
                       : 0;
 
                   return (
@@ -6300,8 +8400,10 @@ function AdminDmOutreachOverview() {
                       }
                       onKeyDown={(event) => {
                         if (
-                          event.key === "Enter" ||
-                          event.key === " "
+                          event.key ===
+                            "Enter" ||
+                          event.key ===
+                            " "
                         ) {
                           event.preventDefault();
                           openBase(base);
@@ -6314,7 +8416,8 @@ function AdminDmOutreachOverview() {
 
                       <span className="admin-dm-muted">
                         {base.campaignCount}{" "}
-                        {base.campaignCount === 1
+                        {base.campaignCount ===
+                        1
                           ? "campaign"
                           : "campaigns"}
                       </span>
@@ -6345,98 +8448,104 @@ function AdminDmOutreachOverview() {
                       </span>
 
                       <span className="admin-dm-number">
-                        {replyRate.toFixed(
-                          replyRate % 1 ===
-                            0
+                        {baseReplyRate.toFixed(
+                          baseReplyRate %
+                            1 ===
+                          0
                             ? 0
                             : 1,
-                        )}%
+                        )}
+                        %
                       </span>
 
-                      <span className="admin-dm-muted">
+                      <span className="admin-dm-last-active">
                         {formatAdminDmAge(
                           base.updatedAtMs,
                         )}
                       </span>
 
                       <div
-                        className="admin-dm-control-switch"
-                        role="group"
-                        aria-label={`${base.companyName} outreach control`}
+                        className="admin-dm-row-control"
                         onClick={(event) =>
                           event.stopPropagation()
                         }
                       >
-                        <span
-                          className={`admin-dm-control-switch-pill ${
-                            base.running
-                              ? "run"
-                              : "stop"
-                          }`}
-                          aria-hidden="true"
-                        />
-
-                        <button
-                          type="button"
-                          className={`admin-dm-control-switch-button ${
-                            base.running
-                              ? "active"
-                              : ""
-                          }`}
-                          disabled={
-                            savingCampaignId ===
-                            base.id
-                          }
-                          onClick={(event) =>
-                            void setBaseOutreach(
-                              event,
-                              base,
-                              true,
-                            )
-                          }
-                          aria-pressed={
-                            base.running
-                          }
-                          aria-label={`Start outreach for ${base.companyName}`}
-                          title={`Start outreach for ${base.companyName}`}
+                        <div
+                          className="admin-dm-control-switch"
+                          role="group"
+                          aria-label={`${base.companyName} outreach control`}
                         >
-                          <Play
-                            className="h-[14px] w-[14px]"
-                            strokeWidth={1.8}
+                          <span
+                            className={`admin-dm-control-switch-pill ${
+                              base.running
+                                ? "run"
+                                : "stop"
+                            }`}
                             aria-hidden="true"
                           />
-                        </button>
 
-                        <button
-                          type="button"
-                          className={`admin-dm-control-switch-button ${
-                            !base.running
-                              ? "active"
-                              : ""
-                          }`}
-                          disabled={
-                            savingCampaignId ===
-                            base.id
-                          }
-                          onClick={(event) =>
-                            void setBaseOutreach(
-                              event,
-                              base,
-                              false,
-                            )
-                          }
-                          aria-pressed={
-                            !base.running
-                          }
-                          aria-label={`Stop outreach for ${base.companyName}`}
-                          title={`Stop outreach for ${base.companyName}`}
-                        >
-                          <Square
-                            className="h-[13px] w-[13px]"
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                          />
-                        </button>
+                          <button
+                            type="button"
+                            className={`admin-dm-control-switch-button ${
+                              base.running
+                                ? "active"
+                                : ""
+                            }`}
+                            disabled={
+                              savingCampaignId ===
+                              base.id
+                            }
+                            onClick={(event) =>
+                              void setBaseOutreach(
+                                event,
+                                base,
+                                true,
+                              )
+                            }
+                            aria-pressed={
+                              base.running
+                            }
+                            aria-label={`Start outreach for ${base.companyName}`}
+                            title={`Start outreach for ${base.companyName}`}
+                          >
+                            <Play
+                              className="h-[14px] w-[14px]"
+                              strokeWidth={1.8}
+                              aria-hidden="true"
+                            />
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`admin-dm-control-switch-button ${
+                              !base.running
+                                ? "active"
+                                : ""
+                            }`}
+                            disabled={
+                              savingCampaignId ===
+                              base.id
+                            }
+                            onClick={(event) =>
+                              void setBaseOutreach(
+                                event,
+                                base,
+                                false,
+                              )
+                            }
+                            aria-pressed={
+                              !base.running
+                            }
+                            aria-label={`Stop outreach for ${base.companyName}`}
+                            title={`Stop outreach for ${base.companyName}`}
+                          >
+                            <Square
+                              className="h-[13px] w-[13px]"
+                              strokeWidth={1.8}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -6448,39 +8557,49 @@ function AdminDmOutreachOverview() {
       </main>
 
       <CreateCampaignModal
-        key={`admin-dm-create-campaign-${campaignModalResetKey}`}
         open={campaignModalOpen}
-        hasCampaigns={rows.length > 0}
-        canEdit={
-          Boolean(
-            user &&
-            isInternalAdmin,
-          )
+        hasCampaigns={
+          rows.length > 0
         }
-        user={user}
+        canEdit={
+          Boolean(user) &&
+          isInternalAdmin
+        }
+        user={
+          user || null
+        }
         organisationId=""
         workspaceId=""
-        workspaceReady={true}
-        allowBaseSelection={true}
-        baseOptions={adminBaseOptions}
-        initialBaseKey=""
-        role="admin"
-        accessScope="workspace"
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
+        workspaceReady={
+          adminBaseOptions.length > 0
+        }
+        allowBaseSelection
+        baseOptions={
+          adminBaseOptions
+        }
+        resetKey={
+          campaignModalResetKey
+        }
+        onClose={
+          closeCampaignModal
+        }
         onCreated={() => {
-          setCampaignModalOpen(false);
-          setCampaignModalResetKey(
-            (current) => current + 1,
-          );
+          closeCampaignModal();
           setAdminRefreshKey(
-            (current) => current + 1,
+            (current) =>
+              current + 1,
+          );
+          setCampaignModalResetKey(
+            (current) =>
+              current + 1,
           );
         }}
       />
     </>
   );
+
 }
+
 
 function CustomerDmOutreachPage() {
   const {
@@ -6497,6 +8616,7 @@ function CustomerDmOutreachPage() {
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+  const [campaignSearch, setCampaignSearch] = useState("");
 
   const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
   const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
@@ -8364,446 +10484,668 @@ function CustomerDmOutreachPage() {
       })),
     );
 
+  const replyRateBuckets =
+    replyBuckets.map(
+      (
+        replyCount,
+        index,
+      ) => {
+        const sentCount =
+          dmBuckets[index] || 0;
+
+        return sentCount > 0
+          ? (replyCount /
+              sentCount) *
+              100
+          : 0;
+      },
+    );
+
   const metricCards = [
     {
-      label: "Leads found",
-      value: String(dashboardStats.leadsFound),
-      values: leadBuckets,
+      label: "LEADS FOUND",
+      value: String(
+        dashboardStats.leadsFound,
+      ),
+      values:
+        leadBuckets,
     },
     {
-      label: "DMs sent",
-      value: String(dashboardStats.dmsSent),
-      values: dmBuckets,
+      label: "DMS SENT",
+      value: String(
+        dashboardStats.dmsSent,
+      ),
+      values:
+        dmBuckets,
     },
     {
-      label: "Replies",
-      value: String(dashboardStats.replies),
-      values: replyBuckets,
+      label: "REPLIES",
+      value: String(
+        dashboardStats.replies,
+      ),
+      values:
+        replyBuckets,
     },
     {
-      label: "Interested",
-      value: String(dashboardStats.interested),
-      values: interestedBuckets,
+      label: "INTERESTED",
+      value: String(
+        dashboardStats.interested,
+      ),
+      values:
+        interestedBuckets,
     },
     {
-      label: "Reply rate",
+      label: "REPLY RATE",
       value: `${dashboardStats.replyRate.toFixed(
-        dashboardStats.replyRate % 1 === 0
+        dashboardStats.replyRate %
+          1 ===
+        0
           ? 0
           : 1,
       )}%`,
-      values: replyBuckets,
-    },
-    {
-      label: "Revenue",
-      value: new Intl.NumberFormat(
-        "en-US",
-        {
-          style: "currency",
-          currency:
-            dashboardStats.revenueCurrency ||
-            "USD",
-          maximumFractionDigits: 0,
-        },
-      ).format(
-        dashboardStats.revenue,
-      ),
-      values: revenueBuckets,
+      values:
+        replyRateBuckets,
     },
   ];
+
+  const bestPerformingCampaigns =
+    [...dashboardCampaigns]
+      .filter(
+        (campaign) =>
+          campaign.dmsSent > 0 ||
+          campaign.replies > 0 ||
+          campaign.interested >
+            0,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) => {
+          const firstRate =
+            first.dmsSent > 0
+              ? first.replies /
+                first.dmsSent
+              : 0;
+
+          const secondRate =
+            second.dmsSent > 0
+              ? second.replies /
+                second.dmsSent
+              : 0;
+
+          return (
+            second.interested -
+              first.interested ||
+            second.replies -
+              first.replies ||
+            secondRate -
+              firstRate ||
+            second.dmsSent -
+              first.dmsSent
+          );
+        },
+      )
+      .slice(0, 5);
+
+  const normalizedCampaignSearch =
+    campaignSearch
+      .trim()
+      .toLowerCase();
+
+  const visibleCampaigns =
+    dashboardCampaigns.filter(
+      (campaign) =>
+        !normalizedCampaignSearch ||
+        campaign.name
+          .toLowerCase()
+          .includes(
+            normalizedCampaignSearch,
+          ) ||
+        campaign.status
+          .toLowerCase()
+          .includes(
+            normalizedCampaignSearch,
+          ),
+    );
+
+  const hasCampaignActivity =
+    dashboardCampaigns.some(
+      (campaign) =>
+        campaign.dmsSent > 0 ||
+        campaign.replies > 0 ||
+        campaign.interested >
+          0,
+    );
 
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+      <style
+        dangerouslySetInnerHTML={{
+          __html:
+            visitorsCss,
+        }}
+      />
 
       <div className="v-page">
         <div className="v-root">
-          <main className="dm-page-shell">
-            <header className="dm-page-header">
-              <div>
-                <h1 className="dm-page-title">
-                  DM Outreach
-                </h1>
+          <main>
+            <div className="post-dashboard">
+              <div className="post-dashboard-header">
+                <div>
+                  <h1>
+                    DM Outreach
+                  </h1>
+                  <p>
+                    Run Reddit DM campaigns and see what is performing.
+                  </p>
+                </div>
 
-                <p className="dm-page-subtitle">
-                  Run Reddit outreach, monitor conversations, and see what converts.
-                </p>
+                <div className="post-header-actions">
+                  <button
+                    type="button"
+                    className="post-create-button"
+                    onClick={
+                      openCampaignModal
+                    }
+                    disabled={
+                      !canEdit
+                    }
+                  >
+                    <span
+                      aria-hidden="true"
+                    >
+                      +
+                    </span>
+                    Create campaign
+                  </button>
+                </div>
               </div>
 
-              <button
-                type="button"
-                className="dm-create-button"
-                onClick={openCampaignModal}
-                disabled={!canEdit}
-              >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 14 14"
-                  fill="none"
-                  aria-hidden="true"
+              <section className="post-dashboard-section">
+                <div className="post-summary-row">
+                  <div className="post-summary-copy">
+                    <span>
+                      <strong>
+                        {
+                          dashboardStats.dmsSent
+                        }
+                      </strong>{" "}
+                      Outreach sent
+                    </span>
+
+                    <span>
+                      <strong>
+                        {dashboardStats.replyRate.toFixed(
+                          dashboardStats.replyRate %
+                            1 ===
+                          0
+                            ? 0
+                            : 1,
+                        )}
+                        %
+                      </strong>{" "}
+                      Reply rate
+                    </span>
+                  </div>
+
+                  <div className="post-summary-actions">
+                    <div className="post-live-status">
+                      <span
+                        className={`post-live-dot ${
+                          acquisitionRunning
+                            ? "live"
+                            : ""
+                        }`}
+                        aria-hidden="true"
+                      />
+
+                      {acquisitionRunning
+                        ? "Running"
+                        : "Stopped"}
+                    </div>
+
+                    <div
+                      className="acquisition-switch"
+                      role="group"
+                      aria-label="DM outreach control"
+                    >
+                      <span
+                        className={`acquisition-switch-pill ${
+                          acquisitionRunning
+                            ? "run"
+                            : "stop"
+                        }`}
+                        aria-hidden="true"
+                      />
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          acquisitionRunning
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setAcquisitionRunning(
+                            true,
+                          )
+                        }
+                        aria-pressed={
+                          acquisitionRunning
+                        }
+                        aria-label="Run DM outreach"
+                        title="Run DM outreach"
+                      >
+                        <Play
+                          className="h-[14px] w-[14px]"
+                          strokeWidth={
+                            1.8
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          !acquisitionRunning
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setAcquisitionRunning(
+                            false,
+                          )
+                        }
+                        aria-pressed={
+                          !acquisitionRunning
+                        }
+                        aria-label="Stop DM outreach"
+                        title="Stop DM outreach"
+                      >
+                        <Square
+                          className="h-[13px] w-[13px]"
+                          strokeWidth={
+                            1.8
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+
+                    <div className="post-period-select">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPeriodOpen(
+                            (
+                              current,
+                            ) =>
+                              !current,
+                          )
+                        }
+                      >
+                        {period}
+                        <Chevron />
+                      </button>
+
+                      {periodOpen ? (
+                        <div className="post-period-menu">
+                          {periodGroups
+                            .flat()
+                            .map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  key={
+                                    option
+                                  }
+                                  className={
+                                    period ===
+                                    option
+                                      ? "selected"
+                                      : ""
+                                  }
+                                  onClick={() => {
+                                    setPeriod(
+                                      option,
+                                    );
+                                    setPeriodOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option
+                                    }
+                                  </span>
+
+                                  {period ===
+                                  option ? (
+                                    <span className="post-period-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="post-metric-scroll">
+                  <div className="post-metric-grid">
+                    {metricCards.map(
+                      (
+                        metric,
+                      ) => (
+                        <DmMetricCard
+                          key={
+                            metric.label
+                          }
+                          label={
+                            metric.label
+                          }
+                          value={
+                            metric.value
+                          }
+                          values={
+                            metric.values
+                          }
+                          rangeStartMs={
+                            bucketStart
+                          }
+                          rangeEndMs={
+                            bucketEnd
+                          }
+                          period={
+                            period
+                          }
+                        />
+                      ),
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              <section className="post-dashboard-section">
+                <div className="post-section-heading-row">
+                  <h2>
+                    Best performing
+                  </h2>
+                </div>
+
+                <div
+                  className={`post-best-card ${
+                    bestPerformingCampaigns.length ===
+                    0
+                      ? "empty"
+                      : ""
+                  }`}
                 >
-                  <path
-                    d="M7 2.5V11.5M2.5 7H11.5"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
+                  {bestPerformingCampaigns.length ===
+                  0 ? (
+                    <div className="post-best-empty">
+                      <div className="post-best-empty-icon">
+                        ↗
+                      </div>
+
+                      <strong>
+                        {hasCampaignActivity
+                          ? "Waiting for more engagement"
+                          : "No campaign activity yet"}
+                      </strong>
+
+                      <span>
+                        {hasCampaignActivity
+                          ? "Performance will appear here as your DM campaigns receive more replies and interested prospects."
+                          : "Start a campaign to begin tracking DM outreach performance."}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="post-best-list">
+                      <div className="post-best-head">
+                        <span>
+                          Campaign
+                        </span>
+                        <span>
+                          Status
+                        </span>
+                        <span>
+                          Sent
+                        </span>
+                        <span>
+                          Replies
+                        </span>
+                        <span>
+                          Interested
+                        </span>
+                      </div>
+
+                      {bestPerformingCampaigns.map(
+                        (
+                          campaign,
+                          index,
+                        ) => (
+                          <Link
+                            href="/campaigns"
+                            key={
+                              campaign.id
+                            }
+                            className="post-best-row"
+                          >
+                            <span className="post-best-title">
+                              <b>
+                                {index +
+                                  1}
+                              </b>
+                              {
+                                campaign.name
+                              }
+                            </span>
+
+                            <span className="dm-best-status">
+                              {campaign.active
+                                ? "Running"
+                                : campaign.status}
+                            </span>
+
+                            <span>
+                              {
+                                campaign.dmsSent
+                              }
+                            </span>
+
+                            <span>
+                              {
+                                campaign.replies
+                              }
+                            </span>
+
+                            <span>
+                              {
+                                campaign.interested
+                              }
+                            </span>
+                          </Link>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            <section className="post-posts-section">
+              <div className="post-posts-toolbar">
+                <h2 className="post-posts-title">
+                  Campaigns
+                </h2>
+
+                <span className="post-posts-count">
+                  {
+                    visibleCampaigns.length
+                  }{" "}
+                  {visibleCampaigns.length ===
+                  1
+                    ? "campaign"
+                    : "campaigns"}
+                </span>
+              </div>
+
+              <div className="post-posts-tools">
+                <div className="search-wrap">
+                  <Search
+                    className="dm-campaign-search-icon"
+                    aria-hidden="true"
                   />
-                </svg>
-                Start campaign
-              </button>
-            </header>
 
-            <section>
-              <div className="dm-summary-row">
-                <div className="dm-summary-copy">
+                  <input
+                    className="search-input"
+                    value={
+                      campaignSearch
+                    }
+                    onChange={(
+                      event,
+                    ) =>
+                      setCampaignSearch(
+                        event.target
+                          .value,
+                      )
+                    }
+                    placeholder=""
+                    aria-label="Search campaigns"
+                  />
+                </div>
+              </div>
+
+              <div className="post-table dm-campaign-table">
+                <div className="post-table-head">
                   <span>
-                    <strong>
-                      {dashboardStats.dmsSent}
-                    </strong>{" "}
-                    Outreach sent
+                    Campaign
                   </span>
-
                   <span>
-                    <strong>
-                      {dashboardStats.replyRate.toFixed(
-                        dashboardStats.replyRate % 1 === 0
-                          ? 0
-                          : 1,
-                      )}%
-                    </strong>{" "}
+                    Status
+                  </span>
+                  <span>
+                    Leads
+                  </span>
+                  <span>
+                    Sent
+                  </span>
+                  <span>
+                    Replies
+                  </span>
+                  <span>
+                    Interested
+                  </span>
+                  <span>
                     Reply rate
                   </span>
                 </div>
 
-                <div className="dm-summary-actions">
-                  <div className="dm-running-status">
-                    <span
-                      className={`dm-running-dot ${
-                        acquisitionRunning
-                          ? "live"
-                          : ""
-                      }`}
-                    />
-                    {acquisitionRunning
-                      ? "Running"
-                      : "Stopped"}
+                {dashboardCampaignsLoading ? (
+                  <div className="post-table-empty">
+                    Loading campaigns…
                   </div>
-
-                  <div
-                    className="acquisition-switch"
-                    role="group"
-                    aria-label="DM outreach control"
-                  >
-                    <span
-                      className={`acquisition-switch-pill ${
-                        acquisitionRunning
-                          ? "run"
-                          : "stop"
-                      }`}
-                      aria-hidden="true"
-                    />
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        setAcquisitionRunning(
-                          true,
-                        )
-                      }
-                      aria-pressed={
-                        acquisitionRunning
-                      }
-                      aria-label="Run DM outreach"
-                      title="Run DM outreach"
-                    >
-                      <Play
-                        className="h-[14px] w-[14px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        !acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        setAcquisitionRunning(
-                          false,
-                        )
-                      }
-                      aria-pressed={
-                        !acquisitionRunning
-                      }
-                      aria-label="Stop DM outreach"
-                      title="Stop DM outreach"
-                    >
-                      <Square
-                        className="h-[13px] w-[13px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </div>
-
-                  <div
-                    className="dm-period-wrap"
-                    onBlur={(event) => {
-                      if (
-                        !event.currentTarget.contains(
-                          event.relatedTarget as
-                            | Node
-                            | null,
-                        )
-                      ) {
-                        setPeriodOpen(false);
-                      }
-                    }}
-                  >
-                    <button
-                      className="dm-period-button"
-                      type="button"
-                      aria-haspopup="menu"
-                      aria-expanded={periodOpen}
-                      onClick={() =>
-                        setPeriodOpen(
-                          (open) => !open,
-                        )
-                      }
-                    >
-                      {period} <Chevron />
-                    </button>
-
-                    {periodOpen ? (
-                      <div
-                        className="period-menu"
-                        role="menu"
-                        aria-label="Period"
-                      >
-                        {periodGroups.map(
-                          (
-                            group,
-                            groupIndex,
-                          ) => (
-                            <React.Fragment
-                              key={groupIndex}
-                            >
-                              <div
-                                className="period-menu-group"
-                                role="group"
-                              >
-                                {groupIndex ===
-                                0 ? (
-                                  <div className="period-menu-label">
-                                    Period
-                                  </div>
-                                ) : null}
-
-                                {group.map(
-                                  (option) => (
-                                    <button
-                                      key={
-                                        option
-                                      }
-                                      type="button"
-                                      className="period-menu-item"
-                                      role="menuitem"
-                                      onClick={() => {
-                                        setPeriod(
-                                          option,
-                                        );
-                                        setPeriodOpen(
-                                          false,
-                                        );
-                                      }}
-                                    >
-                                      <span className="period-menu-item-inner">
-                                        <span>
-                                          {
-                                            option
-                                          }
-                                        </span>
-
-                                        {period ===
-                                        option ? (
-                                          <span
-                                            className="period-menu-selected-dot"
-                                            aria-hidden="true"
-                                          />
-                                        ) : null}
-                                      </span>
-                                    </button>
-                                  ),
-                                )}
-                              </div>
-
-                              {groupIndex <
-                              periodGroups.length -
-                                1 ? (
-                                <div
-                                  className="period-menu-separator"
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                            </React.Fragment>
-                          ),
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-
-              <div className="dm-metrics-scroll">
-                <div className="dm-metrics-row">
-                  {metricCards.map(
-                    (metric) => (
-                      <DmMetricCard
-                        key={metric.label}
-                        label={metric.label}
-                        value={metric.value}
-                        values={metric.values}
-                        rangeStartMs={bucketStart}
-                        rangeEndMs={bucketEnd}
-                        period={period}
-                      />
-                    ),
-                  )}
-                </div>
-              </div>
-            </section>
-
-            <section className="dm-performance-section">
-              <div className="dm-section-heading">
-                <h2>Performance</h2>
-                <span>{period}</span>
-              </div>
-
-              <div className="dm-chart-frame">
-                <Charts
-                  key={period}
-                  timeline="today"
-                  rangeStartMs={
-                    dashboardPeriodRange.start
-                  }
-                  rangeEndMs={
-                    dashboardPeriodRange.end
-                  }
-                  rangeLabel={period}
-                  organisationId={
-                    organisationId
-                  }
-                  workspaceId={
-                    workspaceId
-                  }
-                />
-              </div>
-            </section>
-
-            <section className="dm-reports-section">
-              <div className="dm-section-heading">
-                <h2>Reports</h2>
-                <span>
-                  {activeCampaignCount}{" "}
-                  {activeCampaignCount === 1
-                    ? "campaign running"
-                    : "campaigns running"}
-                </span>
-              </div>
-
-              <div className="dm-reports-scroll">
-                <div className="dm-reports-row">
-                  <ActiveCampaignsCard
-                    campaigns={
-                      dashboardCampaigns
-                    }
-                    leads={dashboardLeads}
-                    audienceByCampaign={
-                      dashboardCampaignAudienceByCampaign
-                    }
-                    loading={
-                      dashboardCampaignsLoading
-                    }
-                    error={
+                ) : dashboardCampaignsError ? (
+                  <div className="post-table-empty">
+                    {
                       dashboardCampaignsError
                     }
-                  />
+                  </div>
+                ) : visibleCampaigns.length ===
+                  0 ? (
+                  <div className="post-table-empty">
+                    No campaigns found.
+                  </div>
+                ) : (
+                  visibleCampaigns.map(
+                    (
+                      campaign,
+                    ) => {
+                      const campaignReplyRate =
+                        campaign.dmsSent >
+                        0
+                          ? (campaign.replies /
+                              campaign.dmsSent) *
+                            100
+                          : 0;
 
-                  <AcquisitionStatusCard
-                    activeCampaigns={
-                      activeCampaignCount
-                    }
-                    leadDiscoveryRunning={
-                      dashboardLeadDiscoveryRunning
-                    }
-                  />
+                      return (
+                        <Link
+                          href="/campaigns"
+                          key={
+                            campaign.id
+                          }
+                          className="post-table-row"
+                        >
+                          <span className="post-table-title">
+                            {
+                              campaign.name
+                            }
+                          </span>
 
-                  <SentActivityCard
-                    postsPublished={
-                      dashboardStats.dmsSent
-                    }
-                    commentsPosted={0}
-                  />
+                          <span>
+                            <span className="dm-status-pill">
+                              <span
+                                className={`dm-status-dot ${
+                                  campaign.active
+                                    ? "live"
+                                    : ""
+                                }`}
+                                aria-hidden="true"
+                              />
+                              {campaign.active
+                                ? "Running"
+                                : campaign.status}
+                            </span>
+                          </span>
 
-                  <OutreachSentCard
-                    value={
-                      dashboardStats.dmsSent
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.leadsFound
+                            }
+                          </span>
 
-                  <ActiveConversationsCard
-                    replies={
-                      dashboardStats.replies
-                    }
-                    outreachSent={
-                      dashboardStats.dmsSent
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.dmsSent
+                            }
+                          </span>
 
-                  <PerformanceStatCard
-                    title="Queue"
-                    value={String(
-                      dashboardLeads.length,
-                    )}
-                    detail="Prospects selected for upcoming DM outreach"
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.replies
+                            }
+                          </span>
 
-                  <InterestedLeadsCard
-                    leads={dashboardLeads}
-                    loading={
-                      dashboardLeadsLoading
-                    }
-                    running={
-                      dashboardLeadDiscoveryRunning
-                    }
-                    error={
-                      dashboardLeadsError
-                    }
-                    status={
-                      dashboardLeadsStatus
-                    }
-                    canRun={
-                      leadDiscoveryReady
-                    }
-                    onRun={
-                      runLeadDiscovery
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.interested
+                            }
+                          </span>
 
-                  <LatestRepliesCard
-                    replies={dashboardReplies}
-                  />
-                </div>
+                          <span className="post-table-number">
+                            {campaignReplyRate.toFixed(
+                              campaignReplyRate %
+                                1 ===
+                              0
+                                ? 0
+                                : 1,
+                            )}
+                            %
+                          </span>
+                        </Link>
+                      );
+                    },
+                  )
+                )}
               </div>
             </section>
           </main>
@@ -8812,29 +11154,53 @@ function CustomerDmOutreachPage() {
 
       <CreateCampaignModal
         key={`dashboard-create-campaign-${campaignModalResetKey}`}
-        open={campaignModalOpen}
-        hasCampaigns={
-          dashboardCampaigns.length > 0
+        open={
+          campaignModalOpen
         }
-        canEdit={canEdit}
-        user={user}
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        role={role}
-        workspaceReady={workspaceReady}
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
+        hasCampaigns={
+          dashboardCampaigns.length >
+          0
+        }
+        canEdit={
+          canEdit
+        }
+        user={
+          user
+        }
+        organisationId={
+          organisationId
+        }
+        workspaceId={
+          workspaceId
+        }
+        role={
+          role
+        }
+        workspaceReady={
+          workspaceReady
+        }
+        resetKey={
+          campaignModalResetKey
+        }
+        onClose={
+          closeCampaignModal
+        }
         onCreated={() => {
-          setCampaignModalOpen(false);
+          setCampaignModalOpen(
+            false,
+          );
           setCampaignModalResetKey(
-            (current) => current + 1,
+            (
+              current,
+            ) =>
+              current +
+              1,
           );
         }}
       />
     </>
   );
 }
-
 
 export default function BanticoVisitorsFull() {
   const {

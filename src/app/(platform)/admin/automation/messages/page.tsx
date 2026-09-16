@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   collection,
@@ -1157,20 +1158,19 @@ const messagesCss = `
 
 
 .bm-variable-menu {
-  position: absolute;
-  z-index: 100060;
-  right: 0;
-  bottom: calc(100% + 7px);
-  left: auto;
-  width: 320px;
+  position: fixed;
+  z-index: 100200;
+  width: min(320px, calc(100vw - 32px));
   max-height: 260px;
   overflow: auto;
   scrollbar-width: none;
-  transform: none;
   padding: 5px;
   border-radius: 12px;
   background: var(--background);
-  box-shadow: var(--shadow-3);
+  box-shadow:
+    0 12px 32px rgba(0,0,0,.14),
+    0 2px 8px rgba(0,0,0,.08),
+    0 0 0 1px rgba(0,0,0,.05);
 }
 
 .bm-variable-menu::-webkit-scrollbar {
@@ -1343,10 +1343,6 @@ const messagesCss = `
 
   .bm-context-grid {
     grid-template-columns: 1fr;
-  }
-
-  .bm-variable-menu {
-    width: min(280px, calc(100vw - 48px));
   }
 
 }
@@ -2313,7 +2309,10 @@ function CustomerMessagesPage() {
   const [selectionRange, setSelectionRange] = useState<SelectionRange | null>(null);
   const [selectionPosition, setSelectionPosition] =
     useState<SelectionToolbarPosition | null>(null);
+  const variableButtonRef = useRef<HTMLButtonElement>(null);
   const [variableMenuOpen, setVariableMenuOpen] = useState(false);
+  const [variableMenuPosition, setVariableMenuPosition] =
+    useState<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -2501,6 +2500,7 @@ function CustomerMessagesPage() {
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
+    setVariableMenuPosition(null);
     setEditorOpen(true);
   }
 
@@ -2515,6 +2515,7 @@ function CustomerMessagesPage() {
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
+    setVariableMenuPosition(null);
     setEditorOpen(true);
   }
 
@@ -2530,6 +2531,7 @@ function CustomerMessagesPage() {
     setSelectionRange(null);
     setSelectionPosition(null);
     setVariableMenuOpen(false);
+    setVariableMenuPosition(null);
   }
 
   function syncMessageSelection() {
@@ -2558,6 +2560,48 @@ function CustomerMessagesPage() {
     setSelectionPosition({ left, top });
   }
 
+  function toggleVariableMenu() {
+    if (variableMenuOpen) {
+      setVariableMenuOpen(false);
+      setVariableMenuPosition(null);
+      return;
+    }
+
+    const button = variableButtonRef.current;
+    if (!button || typeof window === "undefined") return;
+
+    const rect = button.getBoundingClientRect();
+    const viewportPadding = 16;
+    const menuWidth = Math.min(
+      320,
+      window.innerWidth - viewportPadding * 2,
+    );
+    const menuHeight = 260;
+
+    const left = Math.min(
+      window.innerWidth - menuWidth - viewportPadding,
+      Math.max(
+        viewportPadding,
+        rect.left,
+      ),
+    );
+
+    let top = rect.top - menuHeight - 8;
+
+    if (top < viewportPadding) {
+      top = Math.min(
+        window.innerHeight - menuHeight - viewportPadding,
+        rect.bottom + 8,
+      );
+    }
+
+    setVariableMenuPosition({
+      left,
+      top: Math.max(viewportPadding, top),
+    });
+    setVariableMenuOpen(true);
+  }
+
   function insertVariable(variable: MessageVariable) {
     const textarea = textareaRef.current;
     if (!selectionRange) return;
@@ -2568,6 +2612,7 @@ function CustomerMessagesPage() {
 
     setBody(nextBody);
     setVariableMenuOpen(false);
+    setVariableMenuPosition(null);
     setSelectionRange(null);
     setSelectionPosition(null);
 
@@ -2897,23 +2942,31 @@ function CustomerMessagesPage() {
                     >
                       <div className="bm-selection-pill">
                         <button
+                          ref={variableButtonRef}
                           type="button"
                           className="bm-selection-action"
                           aria-expanded={variableMenuOpen}
-                          onClick={() =>
-                            setVariableMenuOpen((current) => !current)
-                          }
+                          onClick={toggleVariableMenu}
                         >
                           <Braces size={14} strokeWidth={1.8} />
                           Variable
                           <ChevronDown size={13} strokeWidth={1.8} />
                         </button>
 
-                        {variableMenuOpen && (
-                          <div
-                            className="bm-variable-menu"
-                            onMouseDown={(event) => event.preventDefault()}
-                          >
+                        {variableMenuOpen &&
+                        variableMenuPosition &&
+                        typeof document !== "undefined"
+                          ? createPortal(
+                              <div
+                                className="bm-variable-menu"
+                                style={{
+                                  left: variableMenuPosition.left,
+                                  top: variableMenuPosition.top,
+                                }}
+                                onMouseDown={(event) =>
+                                  event.preventDefault()
+                                }
+                              >
                             <div className="bm-variable-menu-label">
                               Use variable
                             </div>
@@ -2959,8 +3012,10 @@ function CustomerMessagesPage() {
                                 </button>
                               ),
                             )}
-                          </div>
-                        )}
+                              </div>,
+                              document.body,
+                            )
+                          : null}
                       </div>
                     </div>
                   )}

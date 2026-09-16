@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import {
   collection,
+  deleteField,
   doc,
   getDoc,
   serverTimestamp,
@@ -62,6 +63,23 @@ type OfferingState = {
   analyzed: boolean;
 };
 
+type BillingDraft = {
+  stripeCustomerId: string;
+  stripeSubscriptionId: string;
+  priceId: string;
+};
+
+type CustomerConnectionState = {
+  ownerUid: string;
+  invitedUserUid: string;
+  redditConnected: boolean;
+  redditUsername: string;
+  existingOwnerProfile: Record<string, unknown>;
+  workspaceOnboarding: Record<string, unknown>;
+  organisationOnboarding: Record<string, unknown>;
+  existingBilling: Record<string, unknown>;
+};
+
 type CreateBaseDraft = {
   firstName: string;
   lastName: string;
@@ -73,6 +91,7 @@ type CreateBaseDraft = {
   offering: OfferingState;
   tools: string[];
   workspaceName: string;
+  billing: BillingDraft;
 };
 
 type CreatedBaseResult = {
@@ -130,17 +149,30 @@ const TOOL_OPTIONS = [
   "I don't use any tools",
 ] as const;
 
-const CREATE_STEPS = [
+const BASE_STEPS = [
   { id: "owner", label: "Owner" },
   { id: "business", label: "Business" },
   { id: "team", label: "Team" },
   { id: "offering", label: "Offering" },
   { id: "tools", label: "Tools" },
   { id: "workspace", label: "Workspace" },
+] as const;
+
+const CREATE_STEPS = [
+  ...BASE_STEPS,
   { id: "review", label: "Review" },
 ] as const;
 
-type StepId = (typeof CREATE_STEPS)[number]["id"];
+const EDIT_STEPS = [
+  ...BASE_STEPS,
+  { id: "billing", label: "Billing" },
+  { id: "review", label: "Review" },
+] as const;
+
+type StepId =
+  | (typeof BASE_STEPS)[number]["id"]
+  | "billing"
+  | "review";
 
 function emptyOffering(): OfferingState {
   return {
@@ -161,6 +193,27 @@ function emptyOffering(): OfferingState {
   };
 }
 
+function emptyBilling(): BillingDraft {
+  return {
+    stripeCustomerId: "",
+    stripeSubscriptionId: "",
+    priceId: "",
+  };
+}
+
+function emptyConnectionState(): CustomerConnectionState {
+  return {
+    ownerUid: "",
+    invitedUserUid: "",
+    redditConnected: false,
+    redditUsername: "",
+    existingOwnerProfile: {},
+    workspaceOnboarding: {},
+    organisationOnboarding: {},
+    existingBilling: {},
+  };
+}
+
 function emptyCreateBaseDraft(): CreateBaseDraft {
   return {
     firstName: "",
@@ -173,6 +226,7 @@ function emptyCreateBaseDraft(): CreateBaseDraft {
     offering: emptyOffering(),
     tools: [],
     workspaceName: "",
+    billing: emptyBilling(),
   };
 }
 
@@ -246,6 +300,22 @@ function teamSizeLabel(value: string) {
   return TEAM_SIZES.find((item) => item.value === value)?.label || value;
 }
 
+function hasAnyBillingValue(billing: BillingDraft) {
+  return Boolean(
+    billing.stripeCustomerId.trim() ||
+    billing.stripeSubscriptionId.trim() ||
+    billing.priceId.trim(),
+  );
+}
+
+function hasCompleteBilling(billing: BillingDraft) {
+  return Boolean(
+    billing.stripeCustomerId.trim() &&
+    billing.stripeSubscriptionId.trim() &&
+    billing.priceId.trim(),
+  );
+}
+
 const inputClass =
   "mt-1.5 h-10 w-full rounded-[7px] border border-[#DCDDDF] bg-white px-3 text-[13px] text-[#2C2D31] outline-none transition placeholder:text-[#B1B2B6] focus:border-[#A9A9AE] focus:ring-2 focus:ring-black/[0.035]";
 
@@ -264,6 +334,8 @@ export default function CreateCustomerBasePanel({
 
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<CreateBaseDraft>(emptyCreateBaseDraft);
+  const [connectionState, setConnectionState] =
+    useState<CustomerConnectionState>(emptyConnectionState);
   const [creating, setCreating] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [loadingExisting, setLoadingExisting] = useState(false);
@@ -272,15 +344,17 @@ export default function CreateCustomerBasePanel({
     null,
   );
 
-  const currentStep = CREATE_STEPS[step];
-  const progress = ((step + 1) / CREATE_STEPS.length) * 100;
+  const steps = editBase ? EDIT_STEPS : CREATE_STEPS;
+  const currentStep = steps[step] ?? steps[0];
+  const progress = ((step + 1) / steps.length) * 100;
 
   const stepCopy = useMemo<Record<StepId, { title: string; description: string }>>(
     () => ({
       owner: {
-        title: "Create the customer profile",
-        description:
-          "Add the person who will eventually own and claim this Bantico workspace.",
+        title: editBase ? "Customer profile" : "Create the customer profile",
+        description: editBase
+          ? "Existing Firestore data is loaded automatically. Older customer bases may not have stored a name or role, and you do not need to re-enter those fields just to update billing."
+          : "Add the person who will eventually own and claim this Bantico workspace.",
       },
       business: {
         title: "What is their business called?",
@@ -306,6 +380,11 @@ export default function CreateCustomerBasePanel({
         title: editBase ? "Workspace" : "Create their workspace",
         description:
           "Choose the name that will appear when you or the customer enter this base.",
+      },
+      billing: {
+        title: "Connect the paid Stripe subscription",
+        description:
+          "Paste only the Stripe IDs. Bantico will rebuild the Firebase billing state and clean up stale onboarding flags automatically.",
       },
       review: {
         title: editBase ? "Review changes" : "Review customer setup",
@@ -386,6 +465,15 @@ export default function CreateCustomerBasePanel({
 
         const businessProfile =
           readRecord(workspaceData.businessProfile);
+
+        const workspaceOnboarding =
+          readRecord(workspaceData.customerOnboarding);
+
+        const organisationOnboarding =
+          readRecord(organisationData.customerOnboarding);
+
+        const existingBilling =
+          readRecord(workspaceData.billing);
 
         const rawOffering =
           Object.keys(workspaceOffering).length > 0
@@ -472,11 +560,28 @@ export default function CreateCustomerBasePanel({
             rawOffering.analyzed === true,
         };
 
+        const storedFullName =
+          cleanString(owner.fullName) ||
+          cleanString(owner.name) ||
+          cleanString(workspaceData.ownerName) ||
+          cleanString(organisationData.ownerName);
+
+        const fullNameParts = storedFullName
+          ? storedFullName.split(/\s+/).filter(Boolean)
+          : [];
+
         const firstName =
-          cleanString(owner.firstName);
+          cleanString(owner.firstName) ||
+          cleanString(workspaceData.ownerFirstName) ||
+          cleanString(organisationData.ownerFirstName) ||
+          fullNameParts[0] ||
+          "";
 
         const lastName =
-          cleanString(owner.lastName);
+          cleanString(owner.lastName) ||
+          cleanString(workspaceData.ownerLastName) ||
+          cleanString(organisationData.ownerLastName) ||
+          (fullNameParts.length > 1 ? fullNameParts.slice(1).join(" ") : "");
 
         const ownerEmail =
           cleanString(workspaceData.ownerEmail) ||
@@ -486,7 +591,9 @@ export default function CreateCustomerBasePanel({
           cleanString(owner.email);
 
         const professionalRole =
-          cleanString(owner.professionalRole) as ProfessionalRole | "";
+          (cleanString(owner.professionalRole) ||
+            cleanString(workspaceData.professionalRole) ||
+            cleanString(organisationData.professionalRole)) as ProfessionalRole | "";
 
         const businessName =
           cleanString(workspaceData.businessName) ||
@@ -524,10 +631,39 @@ export default function CreateCustomerBasePanel({
               ? storedWorkspaceName
               : businessName;
           })(),
+          billing: {
+            stripeCustomerId:
+              cleanString(existingBilling.stripeCustomerId),
+            stripeSubscriptionId:
+              cleanString(existingBilling.stripeSubscriptionId),
+            priceId:
+              cleanString(existingBilling.priceId),
+          },
         };
 
         if (!cancelled) {
           setDraft(nextDraft);
+          setConnectionState({
+            ownerUid:
+              cleanString(workspaceData.ownerUid) ||
+              cleanString(organisationData.ownerUid),
+            invitedUserUid:
+              cleanString(workspaceOnboarding.invitedUserUid) ||
+              cleanString(organisationOnboarding.invitedUserUid),
+            redditConnected:
+              workspaceData.redditConnected === true,
+            redditUsername:
+              cleanString(workspaceData.redditUsername),
+            existingOwnerProfile: owner,
+            workspaceOnboarding,
+            organisationOnboarding,
+            existingBilling,
+          });
+
+          // Editing an existing base is primarily an admin maintenance flow.
+          // Jump straight to Billing so legacy bases do not force the admin to
+          // re-enter onboarding fields that were never stored in Firestore.
+          setStep(EDIT_STEPS.findIndex((item) => item.id === "billing"));
         }
       } catch (cause) {
         if (!cancelled) {
@@ -557,6 +693,7 @@ export default function CreateCustomerBasePanel({
     if (creating || analyzing) return;
     setStep(0);
     setDraft(emptyCreateBaseDraft());
+    setConnectionState(emptyConnectionState());
     setError("");
     setCreatedResult(null);
     setLoadingExisting(false);
@@ -572,6 +709,14 @@ export default function CreateCustomerBasePanel({
     setDraft((current) => ({
       ...current,
       offering: { ...current.offering, ...patch },
+    }));
+    if (error) setError("");
+  }
+
+  function patchBilling(patch: Partial<BillingDraft>) {
+    setDraft((current) => ({
+      ...current,
+      billing: { ...current.billing, ...patch },
     }));
     if (error) setError("");
   }
@@ -604,13 +749,22 @@ export default function CreateCustomerBasePanel({
 
     switch (currentStep.id) {
       case "owner": {
-        if (!draft.firstName.trim() || !draft.lastName.trim()) {
-          setError("Enter the customer's first and last name.");
-          return false;
-        }
         const email = draft.ownerEmail.trim().toLowerCase();
+
         if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
           setError("Enter a valid customer email address.");
+          return false;
+        }
+
+        // Existing customer bases can pre-date the owner-profile fields. Do
+        // not force the admin to recreate missing legacy name/role data just
+        // to maintain billing or connection state.
+        if (editBase) {
+          return true;
+        }
+
+        if (!draft.firstName.trim() || !draft.lastName.trim()) {
+          setError("Enter the customer's first and last name.");
           return false;
         }
         if (!draft.professionalRole) {
@@ -667,6 +821,48 @@ export default function CreateCustomerBasePanel({
         }
         return true;
 
+      case "billing": {
+        if (!hasAnyBillingValue(draft.billing)) {
+          return true;
+        }
+
+        if (!hasCompleteBilling(draft.billing)) {
+          setError(
+            "Add the Stripe customer ID, subscription ID and price ID together.",
+          );
+          return false;
+        }
+
+        if (!draft.billing.stripeCustomerId.trim().startsWith("cus_")) {
+          setError("Stripe customer ID must start with cus_.");
+          return false;
+        }
+
+        if (!draft.billing.stripeSubscriptionId.trim().startsWith("sub_")) {
+          setError("Stripe subscription ID must start with sub_.");
+          return false;
+        }
+
+        if (!draft.billing.priceId.trim().startsWith("price_")) {
+          setError("Stripe price ID must start with price_.");
+          return false;
+        }
+
+        const billingUserId =
+          connectionState.ownerUid ||
+          connectionState.invitedUserUid ||
+          cleanString(connectionState.existingBilling.userId);
+
+        if (!billingUserId) {
+          setError(
+            "Bantico cannot find the customer's Firebase user ID yet. Let the customer claim the workspace first.",
+          );
+          return false;
+        }
+
+        return true;
+      }
+
       default:
         return true;
     }
@@ -682,7 +878,7 @@ export default function CreateCustomerBasePanel({
       }));
     }
 
-    setStep((current) => Math.min(current + 1, CREATE_STEPS.length - 1));
+    setStep((current) => Math.min(current + 1, steps.length - 1));
   }
 
   function goBack() {
@@ -1042,16 +1238,132 @@ export default function CreateCustomerBasePanel({
       updatedBy: user.uid,
     };
 
+    const ownerClaimed = Boolean(
+      connectionState.ownerUid ||
+      connectionState.invitedUserUid,
+    );
+
+    const existingOwnerProfile = connectionState.existingOwnerProfile;
+    const effectiveFirstName =
+      safeFirstName || cleanString(existingOwnerProfile.firstName);
+    const effectiveLastName =
+      safeLastName || cleanString(existingOwnerProfile.lastName);
+    const effectiveProfessionalRole =
+      draft.professionalRole ||
+      (cleanString(existingOwnerProfile.professionalRole) as ProfessionalRole | "");
+    const effectiveRoleOption = PROFESSIONAL_ROLE_OPTIONS.find(
+      (option) => option.value === effectiveProfessionalRole,
+    );
+
     const ownerProfile = {
-      firstName: safeFirstName,
-      lastName: safeLastName,
-      fullName: `${safeFirstName} ${safeLastName}`.trim(),
-      email: safeOwnerEmail,
-      role: "owner",
-      professionalRole: draft.professionalRole,
-      professionalRoleLabel: selectedRole?.label || "",
-      status: "pending_claim",
+      ...existingOwnerProfile,
+      ...(effectiveFirstName ? { firstName: effectiveFirstName } : {}),
+      ...(effectiveLastName ? { lastName: effectiveLastName } : {}),
+      ...(effectiveFirstName || effectiveLastName
+        ? {
+            fullName: [effectiveFirstName, effectiveLastName]
+              .filter(Boolean)
+              .join(" "),
+          }
+        : {}),
+      ...(safeOwnerEmail ? { email: safeOwnerEmail } : {}),
+      role: cleanString(existingOwnerProfile.role) || "owner",
+      ...(effectiveProfessionalRole
+        ? {
+            professionalRole: effectiveProfessionalRole,
+            professionalRoleLabel: effectiveRoleOption?.label || "",
+          }
+        : {}),
+      status: ownerClaimed ? "claimed" : "pending_claim",
     };
+
+    const billingConfigured = hasCompleteBilling(draft.billing);
+    const billingUserId =
+      connectionState.ownerUid ||
+      connectionState.invitedUserUid ||
+      cleanString(connectionState.existingBilling.userId);
+
+    const redditConnected = connectionState.redditConnected;
+    const fullyActivated =
+      billingConfigured &&
+      Boolean(billingUserId) &&
+      ownerClaimed &&
+      redditConnected;
+
+    const nextWorkspaceOnboarding = {
+      ...connectionState.workspaceOnboarding,
+      ...(billingConfigured
+        ? {
+            adminCompleted: true,
+            customerAccessStatus: "active",
+          }
+        : {}),
+      ...(ownerClaimed
+        ? {
+            awaitingOwnerClaim: false,
+            inviteStatus: "claimed",
+            invitedUserUid: billingUserId,
+          }
+        : {}),
+      ...(redditConnected
+        ? {
+            awaitingRedditConnection: false,
+            redditConnected: true,
+          }
+        : {}),
+      ...(billingConfigured && redditConnected
+        ? { nextStep: deleteField() }
+        : {}),
+    } as Record<string, unknown>;
+
+    const nextOrganisationOnboarding = {
+      ...connectionState.organisationOnboarding,
+      ...(billingConfigured
+        ? {
+            adminCompleted: true,
+            customerAccessStatus: "active",
+          }
+        : {}),
+      ...(ownerClaimed
+        ? {
+            awaitingOwnerClaim: false,
+            inviteStatus: "claimed",
+            invitedUserUid: billingUserId,
+          }
+        : {}),
+      ...(redditConnected
+        ? {
+            awaitingRedditConnection: false,
+            redditConnected: true,
+          }
+        : {}),
+      ...(billingConfigured && redditConnected
+        ? { nextStep: deleteField() }
+        : {}),
+    } as Record<string, unknown>;
+
+    const nextBilling = billingConfigured
+      ? {
+          ...connectionState.existingBilling,
+          accessAllowed: true,
+          status: "active",
+          interval:
+            cleanString(connectionState.existingBilling.interval) ||
+            "month",
+          stripeCustomerId:
+            draft.billing.stripeCustomerId.trim(),
+          stripeSubscriptionId:
+            draft.billing.stripeSubscriptionId.trim(),
+          priceId: draft.billing.priceId.trim(),
+          userId: billingUserId,
+          cancelAt: null,
+          cancelAtPeriodEnd: false,
+          canceledAt: null,
+          cancellationScheduled: false,
+          endedAt: null,
+          updatedAt: serverTimestamp(),
+        }
+      : null;
 
     setCreating(true);
     setError("");
@@ -1090,6 +1402,15 @@ export default function CreateCustomerBasePanel({
           industry: offering.industry || null,
           tools: draft.tools,
           usesNoTools,
+          ...(billingConfigured
+            ? {
+                customerOnboarding:
+                  nextOrganisationOnboarding,
+              }
+            : {}),
+          ...(fullyActivated
+            ? { status: "active" }
+            : {}),
           updatedAt: serverTimestamp(),
         },
         { merge: true },
@@ -1115,6 +1436,17 @@ export default function CreateCustomerBasePanel({
           industry: offering.industry || null,
           tools: draft.tools,
           usesNoTools,
+          ...(billingConfigured
+            ? {
+                billing: nextBilling,
+                customerOnboarding:
+                  nextWorkspaceOnboarding,
+                active: true,
+              }
+            : {}),
+          ...(fullyActivated
+            ? { status: "active" }
+            : {}),
           updatedAt: serverTimestamp(),
         },
         { merge: true },
@@ -1127,16 +1459,24 @@ export default function CreateCustomerBasePanel({
         companyName: safeBusinessName,
         ownerEmail: safeOwnerEmail,
         country: safeCountry,
+        status: fullyActivated ? "active" : editBase.status,
       };
 
-      onUpdated?.(updatedBase);
-
-      setStep(0);
-      setDraft(emptyCreateBaseDraft());
-      setError("");
-      setCreatedResult(null);
-      setCreating(false);
-      onClose();
+      // Close the panel after Firestore succeeds even if the parent refresh
+      // callback throws. Previously an exception in onUpdated could leave the
+      // modal visibly stuck after the data had already been saved.
+      try {
+        onUpdated?.(updatedBase);
+      } catch (callbackError) {
+        console.error("Customer base saved, but parent refresh failed:", callbackError);
+      } finally {
+        setStep(0);
+        setDraft(emptyCreateBaseDraft());
+        setConnectionState(emptyConnectionState());
+        setError("");
+        setCreatedResult(null);
+        onClose();
+      }
     } catch (cause) {
       console.error("Could not update customer base:", cause);
       setError(
@@ -1144,6 +1484,7 @@ export default function CreateCustomerBasePanel({
           ? cause.message
           : "Could not update the customer base.",
       );
+    } finally {
       setCreating(false);
     }
   }
@@ -1189,7 +1530,7 @@ export default function CreateCustomerBasePanel({
                 </h2>
                 {!createdResult ? (
                   <span className="rounded-[5px] bg-[#F2F2F3] px-2 py-0.5 text-[10.5px] font-[550] text-[#8B8C91]">
-                    {step + 1}/{CREATE_STEPS.length}
+                    {step + 1}/{steps.length}
                   </span>
                 ) : null}
               </div>
@@ -1237,20 +1578,29 @@ export default function CreateCustomerBasePanel({
               <div className="grid h-full min-h-0 grid-cols-[210px_minmax(0,1fr)] max-md:grid-cols-1">
                 <nav className="border-r border-[#EEEEF0] bg-[#FCFCFC] p-4 max-md:hidden">
                   <div className="flex flex-col gap-1">
-                    {CREATE_STEPS.map((item, index) => {
+                    {steps.map((item, index) => {
                       const done = index < step;
                       const active = index === step;
 
                       return (
-                        <div
+                        <button
                           key={item.id}
-                          className={`flex h-9 items-center gap-2 rounded-[7px] px-2.5 text-[12px] ${
+                          type="button"
+                          disabled={!editBase || creating || analyzing || loadingExisting}
+                          onClick={() => {
+                            if (!editBase) return;
+                            setError("");
+                            setStep(index);
+                          }}
+                          className={`flex h-9 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-[12px] transition ${
                             active
                               ? "bg-[#F1F0FF] font-[560] text-[#5C57D6]"
-                              : done
-                                ? "text-[#66676C]"
-                                : "text-[#A0A1A6]"
-                          }`}
+                              : editBase
+                                ? "text-[#66676C] hover:bg-black/[0.035]"
+                                : done
+                                  ? "text-[#66676C]"
+                                  : "text-[#A0A1A6]"
+                          } disabled:cursor-default disabled:hover:bg-transparent`}
                         >
                           <span
                             className={`grid h-5 w-5 place-items-center rounded-full text-[10px] ${
@@ -1264,7 +1614,7 @@ export default function CreateCustomerBasePanel({
                             {done ? <Check className="h-3 w-3" /> : index + 1}
                           </span>
                           {item.label}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -1282,7 +1632,11 @@ export default function CreateCustomerBasePanel({
                     </div>
 
                     {currentStep.id === "owner" ? (
-                      <OwnerStep draft={draft} patchDraft={patchDraft} />
+                      <OwnerStep
+                        draft={draft}
+                        patchDraft={patchDraft}
+                        editing={Boolean(editBase)}
+                      />
                     ) : null}
                     {currentStep.id === "business" ? (
                       <BusinessStep draft={draft} patchDraft={patchDraft} />
@@ -1304,10 +1658,18 @@ export default function CreateCustomerBasePanel({
                     {currentStep.id === "workspace" ? (
                       <WorkspaceStep draft={draft} patchDraft={patchDraft} />
                     ) : null}
+                    {currentStep.id === "billing" ? (
+                      <BillingStep
+                        draft={draft}
+                        patchBilling={patchBilling}
+                        connectionState={connectionState}
+                      />
+                    ) : null}
                     {currentStep.id === "review" ? (
                       <ReviewStep
                         draft={draft}
                         editing={Boolean(editBase)}
+                        connectionState={connectionState}
                       />
                     ) : null}
 
@@ -1565,9 +1927,11 @@ function MultiSelectDropdown({
 function OwnerStep({
   draft,
   patchDraft,
+  editing,
 }: {
   draft: CreateBaseDraft;
   patchDraft: (patch: Partial<CreateBaseDraft>) => void;
+  editing: boolean;
 }) {
   return (
     <div className="flex flex-col gap-5">
@@ -1616,7 +1980,9 @@ function OwnerStep({
       </div>
 
       <div className="rounded-[9px] border border-[#ECECEE] bg-[#FAFAFA] px-3.5 py-3 text-[11.5px] leading-[18px] text-[#85868B]">
-        This only prepares the customer profile. Their Bantico login and invite email will be connected later.
+        {editing
+          ? "This page only shows customer profile data already stored in Firestore. If an older base never stored a name or role, leave it blank — you do not need to recreate it to update Billing."
+          : "This only prepares the customer profile. Their Bantico login and invite email will be connected later."}
       </div>
     </div>
   );
@@ -1898,19 +2264,164 @@ function WorkspaceStep({
   );
 }
 
+function BillingStep({
+  draft,
+  patchBilling,
+  connectionState,
+}: {
+  draft: CreateBaseDraft;
+  patchBilling: (patch: Partial<BillingDraft>) => void;
+  connectionState: CustomerConnectionState;
+}) {
+  const billingConfigured = hasCompleteBilling(draft.billing);
+  const billingUserId =
+    connectionState.ownerUid ||
+    connectionState.invitedUserUid ||
+    cleanString(connectionState.existingBilling.userId);
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="rounded-[10px] border border-[#DDDDF0] bg-[#F8F8FF] p-4">
+        <p className="text-[12.5px] font-[600] text-[#3D3B78]">
+          Only paste the three Stripe IDs
+        </p>
+        <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
+          Bantico will set billing access to active, attach the Firebase user ID,
+          and clean stale customer onboarding flags when you save.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-5">
+        <label>
+          <FieldLabel>Stripe customer ID</FieldLabel>
+          <input
+            className={`${inputClass} font-mono`}
+            value={draft.billing.stripeCustomerId}
+            onChange={(event) =>
+              patchBilling({
+                stripeCustomerId: event.target.value,
+              })
+            }
+            placeholder="cus_..."
+            autoComplete="off"
+          />
+        </label>
+
+        <label>
+          <FieldLabel>Stripe subscription ID</FieldLabel>
+          <input
+            className={`${inputClass} font-mono`}
+            value={draft.billing.stripeSubscriptionId}
+            onChange={(event) =>
+              patchBilling({
+                stripeSubscriptionId: event.target.value,
+              })
+            }
+            placeholder="sub_..."
+            autoComplete="off"
+          />
+        </label>
+
+        <label>
+          <FieldLabel>Stripe price ID</FieldLabel>
+          <input
+            className={`${inputClass} font-mono`}
+            value={draft.billing.priceId}
+            onChange={(event) =>
+              patchBilling({
+                priceId: event.target.value,
+              })
+            }
+            placeholder="price_..."
+            autoComplete="off"
+          />
+        </label>
+      </div>
+
+      <div className="rounded-[10px] border border-[#E8E8EA] bg-[#FAFAFA] p-4">
+        <p className="text-[11px] font-[650] uppercase tracking-[0.07em] text-[#A0A1A6]">
+          Bantico will update automatically
+        </p>
+        <div className="mt-3 flex flex-col gap-2">
+          <StatusRow
+            label="Stripe billing"
+            done={billingConfigured}
+            copy={billingConfigured ? "Ready" : "Add Stripe IDs"}
+          />
+          <StatusRow
+            label="Firebase user"
+            done={Boolean(billingUserId)}
+            copy={
+              billingUserId
+                ? "Detected automatically"
+                : "Customer must claim first"
+            }
+          />
+          <StatusRow
+            label="Customer access"
+            done={billingConfigured && Boolean(billingUserId)}
+            copy={
+              billingConfigured && billingUserId
+                ? "Will activate"
+                : "Waiting"
+            }
+          />
+          <StatusRow
+            label="Reddit connection"
+            done={connectionState.redditConnected}
+            copy={
+              connectionState.redditConnected
+                ? connectionState.redditUsername || "Connected"
+                : "Not connected"
+            }
+          />
+          <StatusRow
+            label="Onboarding cleanup"
+            done={
+              billingConfigured &&
+              Boolean(billingUserId) &&
+              connectionState.redditConnected
+            }
+            copy={
+              billingConfigured &&
+              billingUserId &&
+              connectionState.redditConnected
+                ? "Will clean stale flags"
+                : "Waiting"
+            }
+          />
+        </div>
+      </div>
+
+      <div className="rounded-[9px] border border-[#ECECEE] bg-white px-3.5 py-3 text-[11.5px] leading-[18px] text-[#85868B]">
+        No manual inputs are needed for accessAllowed, billing status, interval,
+        Firebase user ID, customerAccessStatus, awaitingOwnerClaim,
+        awaitingRedditConnection, or workspace status. Those are derived from
+        the customer&apos;s existing Bantico state.
+      </div>
+    </div>
+  );
+}
+
 function ReviewStep({
   draft,
   editing,
+  connectionState,
 }: {
   draft: CreateBaseDraft;
   editing: boolean;
+  connectionState: CustomerConnectionState;
 }) {
   return (
     <div className="flex flex-col gap-5">
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
         <SummaryCard
           label="Customer"
-          value={`${draft.firstName} ${draft.lastName}`.trim()}
+          value={
+            `${draft.firstName} ${draft.lastName}`.trim() ||
+            draft.ownerEmail ||
+            "Existing customer"
+          }
         />
         <SummaryCard label="Email" value={draft.ownerEmail} />
         <SummaryCard label="Business" value={draft.businessName} />
@@ -1920,6 +2431,18 @@ function ReviewStep({
         />
         <SummaryCard label="Role" value={roleLabel(draft.professionalRole)} />
         <SummaryCard label="Team" value={teamSizeLabel(draft.teamSize)} />
+        {editing && hasAnyBillingValue(draft.billing) ? (
+          <>
+            <SummaryCard
+              label="Stripe customer"
+              value={draft.billing.stripeCustomerId}
+            />
+            <SummaryCard
+              label="Stripe subscription"
+              value={draft.billing.stripeSubscriptionId}
+            />
+          </>
+        ) : null}
       </div>
 
       <div className="rounded-[10px] border border-[#DDDDF0] bg-[#F8F8FF] p-4">
@@ -1949,13 +2472,42 @@ function ReviewStep({
         <div className="mt-3 flex flex-col gap-2">
           <StatusRow label="Profile & business data" done />
           <StatusRow label="Workspace created" done />
-          <StatusRow label="Customer access" done={false} copy="Add later" />
+          <StatusRow
+            label="Customer access"
+            done={editing ? hasCompleteBilling(draft.billing) : false}
+            copy={
+              editing && hasCompleteBilling(draft.billing)
+                ? "Will be active"
+                : "Add later"
+            }
+          />
           <StatusRow
             label="Reddit connection"
-            done={false}
-            copy="Customer action later"
+            done={editing ? connectionState.redditConnected : false}
+            copy={
+              editing && connectionState.redditConnected
+                ? connectionState.redditUsername || "Connected"
+                : "Customer action later"
+            }
           />
-          <StatusRow label="Invite email" done={false} copy="Build last" />
+          <StatusRow
+            label="Owner claim"
+            done={
+              editing
+                ? Boolean(
+                    connectionState.ownerUid ||
+                    connectionState.invitedUserUid,
+                  )
+                : false
+            }
+            copy={
+              editing &&
+              (connectionState.ownerUid ||
+                connectionState.invitedUserUid)
+                ? "Claimed"
+                : "Pending"
+            }
+          />
         </div>
       </div>
     </div>

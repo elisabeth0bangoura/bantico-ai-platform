@@ -178,7 +178,7 @@ const QUERY_EXPANSION_CACHE_VERSION = 1;
 // validation fields for automatic buyer discovery.
 // v9 uses simple literal topic searches for automatic discovery and keeps a
 // 60+ customer-facing qualification threshold.
-const RANKING_CACHE_VERSION = 9;
+const RANKING_CACHE_VERSION = 10;
 
 const SECONDS_PER_DAY =
   24 * 60 * 60;
@@ -1528,6 +1528,18 @@ async function loadCachedRedditRankings({
           .settingsMatchValidated ===
           "boolean" &&
         typeof data
+          .countryRequired ===
+          "boolean" &&
+        typeof data
+          .countryMatch ===
+          "boolean" &&
+        typeof data
+          .candidateCountry ===
+          "string" &&
+        typeof data
+          .countryEvidence ===
+          "string" &&
+        typeof data
           .matchedCustomerProblem ===
           "string" &&
         typeof data
@@ -1605,6 +1617,28 @@ async function loadCachedRedditRankings({
             data
               .settingsMatchValidated ===
             true,
+
+          countryRequired:
+            data
+              .countryRequired ===
+            true,
+
+          countryMatch:
+            data
+              .countryMatch ===
+            true,
+
+          candidateCountry:
+            canonicalizeBusinessCountry(
+              data
+                .candidateCountry,
+            ),
+
+          countryEvidence:
+            cleanString(
+              data
+                .countryEvidence,
+            ),
 
           matchedCustomerProblem:
             cleanString(
@@ -1814,6 +1848,28 @@ async function saveRedditRankingCache({
           post
             .settingsMatchValidated ===
           true,
+
+        countryRequired:
+          post
+            .countryRequired ===
+          true,
+
+        countryMatch:
+          post
+            .countryMatch ===
+          true,
+
+        candidateCountry:
+          canonicalizeBusinessCountry(
+            post
+              .candidateCountry,
+          ),
+
+        countryEvidence:
+          cleanString(
+            post
+              .countryEvidence,
+          ),
 
         matchedCustomerProblem:
           cleanString(
@@ -4677,6 +4733,13 @@ function getBusinessProfileContextText(
         ? profile.targetDetails
         : []
     ),
+    ...(
+      Array.isArray(
+        profile.targetCountries,
+      )
+        ? profile.targetCountries
+        : []
+    ),
   ]
     .map(
       normalizeBusinessEvidenceText,
@@ -5066,6 +5129,15 @@ function validateBusinessRankingAgainstSettings({
       ? profile.buyingSignals
       : [];
 
+  const configuredTargetCountries =
+    normalizeBusinessCountryList(
+      profile.targetCountries,
+    );
+
+  const countryRequired =
+    configuredTargetCountries.length >
+    0;
+
   const matchedCustomerProblem =
     findConfiguredBusinessSettingsValue(
       ranking?.matchedCustomerProblem,
@@ -5112,8 +5184,46 @@ function validateBusinessRankingAgainstSettings({
       true &&
     !hardExclusion.excluded;
 
+  const candidateCountry =
+    canonicalizeBusinessCountry(
+      ranking?.candidateCountry,
+    );
+
+  const countryEvidence =
+    cleanString(
+      ranking?.countryEvidence,
+    );
+
+  const candidateCountryMatchesTarget =
+    !countryRequired ||
+    configuredTargetCountries.some(
+      (country) =>
+        canonicalizeBusinessCountry(
+          country,
+        ).toLowerCase() ===
+        candidateCountry.toLowerCase(),
+    );
+
+  const countryMatch =
+    !countryRequired ||
+    (
+      ranking?.countryMatch ===
+        true &&
+      Boolean(candidateCountry) &&
+      Boolean(countryEvidence) &&
+      candidateCountryMatchesTarget
+    );
+
   const contextExclusionReason =
     hardExclusion.reason ||
+    (
+      countryRequired &&
+      !countryMatch
+        ? candidateCountry
+          ? `Candidate country ${candidateCountry} is outside the configured target countries: ${configuredTargetCountries.join(", ")}.`
+          : `Candidate country could not be verified as one of the configured target countries: ${configuredTargetCountries.join(", ")}.`
+        : ""
+    ) ||
     cleanString(
       ranking
         ?.contextExclusionReason,
@@ -5169,14 +5279,20 @@ function validateBusinessRankingAgainstSettings({
     contextExclusionReason,
     problemMatch,
     buyingIntentMatch,
+    countryRequired,
+    countryMatch,
+    candidateCountry,
+    countryEvidence,
 
-    // "settingsMatchValidated" now means that the candidate is grounded in the
-    // saved Business Settings through either a verified problem/buying signal
-    // OR a clear topic + ICP match.
+    // When a country filter is configured, geography is a hard part of the
+    // saved Business Settings. With no country configured, geography is global.
     settingsMatchValidated:
-      problemMatch ||
-      buyingIntentMatch ||
-      topicAndIcpMatch,
+      countryMatch &&
+      (
+        problemMatch ||
+        buyingIntentMatch ||
+        topicAndIcpMatch
+      ),
   };
 }
 
@@ -5229,6 +5345,28 @@ function applyStrictBusinessLeadGate({
       ranking
         ?.settingsMatchValidated ===
       true,
+
+    countryRequired:
+      ranking
+        ?.countryRequired ===
+      true,
+
+    countryMatch:
+      ranking
+        ?.countryMatch ===
+      true,
+
+    candidateCountry:
+      canonicalizeBusinessCountry(
+        ranking
+          ?.candidateCountry,
+      ),
+
+    countryEvidence:
+      cleanString(
+        ranking
+          ?.countryEvidence,
+      ),
 
     matchedCustomerProblem:
       cleanString(
@@ -5305,7 +5443,11 @@ function applyStrictBusinessLeadGate({
   // the person is allowed to appear at all.
   if (
     !base.realWorldBusinessContext ||
-    !base.topicMatch
+    !base.topicMatch ||
+    (
+      base.countryRequired &&
+      !base.countryMatch
+    )
   ) {
     const missing = [];
 
@@ -5321,6 +5463,16 @@ function applyStrictBusinessLeadGate({
     if (!base.topicMatch) {
       missing.push(
         "business/topic relevance",
+      );
+    }
+
+    if (
+      base.countryRequired &&
+      !base.countryMatch
+    ) {
+      missing.push(
+        base.contextExclusionReason ||
+        "target-country match",
       );
     }
 
@@ -5439,6 +5591,17 @@ async function rankRedditPostsByIntent(
       "object"
       ? options.businessProfile
       : null;
+
+  const targetCountries =
+    strictBusinessLeadValidation
+      ? normalizeBusinessCountryList(
+          businessProfile
+            ?.targetCountries,
+        )
+      : [];
+
+  const countryFilterActive =
+    targetCountries.length > 0;
 
   const candidates =
     posts
@@ -5621,6 +5784,22 @@ async function rankRedditPostsByIntent(
       "Keep reasons short and factual. State whether the person is a direct buyer, problem-fit prospect, or broader target-market/topic prospect based on the available evidence.",
       "For every ACCEPTED candidate, write the reason positively: explain the concrete market, operator, problem, or intent evidence that makes the person worth showing. Do not use a negative reason such as 'the post does not show the author asking for help' for a candidate you still accept.",
     );
+
+    if (countryFilterActive) {
+      baseInstructions.push(
+        `A HARD country filter is active. The allowed countries are: ${targetCountries.join(", ")}.`,
+        "For every candidate return countryMatch, candidateCountry, and countryEvidence.",
+        "countryMatch=true only when there is reasonable evidence that the author or their business operates in one of the allowed countries.",
+        "If the candidate explicitly indicates another country, state/province/city that clearly belongs to another country, set countryMatch=false.",
+        "If the candidate's country is genuinely unknown, set countryMatch=false. Do not guess a country from language, writing style, currency alone, or a generic business topic.",
+        "A clearly geographic subreddit (for example r/singapore), the author's own location/business text, or country-specific tax/regulatory/company context may be used as country evidence.",
+        "candidateCountry must be the best-supported canonical country name, or an empty string if unknown. countryEvidence must be a short factual description of the evidence, or an empty string if unknown.",
+      );
+    } else {
+      baseInstructions.push(
+        "No country filter is configured. Set countryMatch=true for every otherwise evaluated candidate, return candidateCountry only when the source supports it, and do not penalize or reject a candidate because their country is unknown.",
+      );
+    }
   }
 
   const resultProperties = {
@@ -5686,6 +5865,21 @@ async function rankRedditPostsByIntent(
         "boolean",
     };
 
+    resultProperties.countryMatch = {
+      type:
+        "boolean",
+    };
+
+    resultProperties.candidateCountry = {
+      type:
+        "string",
+    };
+
+    resultProperties.countryEvidence = {
+      type:
+        "string",
+    };
+
     resultProperties.contextExclusionReason = {
       type:
         "string",
@@ -5717,6 +5911,9 @@ async function rankRedditPostsByIntent(
       "problemMatch",
       "buyingIntentMatch",
       "realWorldBusinessContext",
+      "countryMatch",
+      "candidateCountry",
+      "countryEvidence",
       "contextExclusionReason",
       "matchedCustomerProblem",
       "matchedBuyingSignal",
@@ -5842,6 +6039,15 @@ async function rankRedditPostsByIntent(
                                           )
                                             ? businessProfile
                                                 .targetDetails
+                                            : [],
+
+                                        targetCountries:
+                                          Array.isArray(
+                                            businessProfile
+                                              ?.targetCountries,
+                                          )
+                                            ? businessProfile
+                                                .targetCountries
                                             : [],
                                       }
                                     : null,
@@ -6134,6 +6340,23 @@ async function rankRedditPostsByIntent(
                   .realWorldBusinessContext ===
                 true,
 
+              countryMatch:
+                result
+                  .countryMatch ===
+                true,
+
+              candidateCountry:
+                cleanString(
+                  result
+                    .candidateCountry,
+                ),
+
+              countryEvidence:
+                cleanString(
+                  result
+                    .countryEvidence,
+                ),
+
               contextExclusionReason:
                 cleanString(
                   result
@@ -6218,6 +6441,18 @@ async function rankRedditPostsByIntent(
               buyingIntentMatch:
                 false,
 
+              countryRequired:
+                countryFilterActive,
+
+              countryMatch:
+                !countryFilterActive,
+
+              candidateCountry:
+                "",
+
+              countryEvidence:
+                "",
+
               settingsMatchValidated:
                 false,
             };
@@ -6270,6 +6505,22 @@ async function rankRedditPostsByIntent(
             settingsMatchValidated:
               settingsValidation
                 .settingsMatchValidated,
+
+            countryRequired:
+              settingsValidation
+                .countryRequired,
+
+            countryMatch:
+              settingsValidation
+                .countryMatch,
+
+            candidateCountry:
+              settingsValidation
+                .candidateCountry,
+
+            countryEvidence:
+              settingsValidation
+                .countryEvidence,
 
             realWorldBusinessContext:
               strictBusinessLeadValidation
@@ -6350,6 +6601,22 @@ async function rankRedditPostsByIntent(
         settingsMatchValidated:
           strictGate
             .settingsMatchValidated,
+
+        countryRequired:
+          strictGate
+            .countryRequired,
+
+        countryMatch:
+          strictGate
+            .countryMatch,
+
+        candidateCountry:
+          strictGate
+            .candidateCountry,
+
+        countryEvidence:
+          strictGate
+            .countryEvidence,
 
         realWorldBusinessContext:
           strictGate
@@ -6887,6 +7154,328 @@ function normalizeBusinessProfileStringArray(
   ];
 }
 
+const BUSINESS_COUNTRY_DEFINITIONS =
+  Object.freeze([
+    Object.freeze({
+      country: "Singapore",
+      aliases: [
+        "singapore",
+        "sg",
+      ],
+      inferenceAliases: [
+        "singapore",
+      ],
+    }),
+    Object.freeze({
+      country: "United States",
+      aliases: [
+        "united states",
+        "united states of america",
+        "usa",
+        "us",
+        "u.s.",
+        "u.s.a.",
+      ],
+      inferenceAliases: [
+        "united states",
+        "united states of america",
+        "usa",
+      ],
+    }),
+    Object.freeze({
+      country: "Canada",
+      aliases: ["canada", "ca"],
+      inferenceAliases: ["canada"],
+    }),
+    Object.freeze({
+      country: "United Kingdom",
+      aliases: [
+        "united kingdom",
+        "uk",
+        "u.k.",
+        "great britain",
+        "britain",
+      ],
+      inferenceAliases: [
+        "united kingdom",
+        "great britain",
+        "britain",
+      ],
+    }),
+    Object.freeze({
+      country: "Australia",
+      aliases: ["australia", "au"],
+      inferenceAliases: ["australia"],
+    }),
+    Object.freeze({
+      country: "Germany",
+      aliases: ["germany", "deutschland", "de"],
+      inferenceAliases: ["germany", "deutschland"],
+    }),
+    Object.freeze({
+      country: "France",
+      aliases: ["france", "fr"],
+      inferenceAliases: ["france"],
+    }),
+    Object.freeze({
+      country: "Spain",
+      aliases: ["spain", "españa", "espana", "es"],
+      inferenceAliases: ["spain", "españa", "espana"],
+    }),
+    Object.freeze({
+      country: "Italy",
+      aliases: ["italy", "italia", "it"],
+      inferenceAliases: ["italy", "italia"],
+    }),
+    Object.freeze({
+      country: "Netherlands",
+      aliases: ["netherlands", "the netherlands", "holland", "nl"],
+      inferenceAliases: ["netherlands", "the netherlands", "holland"],
+    }),
+    Object.freeze({
+      country: "Ireland",
+      aliases: ["ireland", "ie"],
+      inferenceAliases: ["ireland"],
+    }),
+    Object.freeze({
+      country: "India",
+      aliases: ["india", "in"],
+      inferenceAliases: ["india"],
+    }),
+    Object.freeze({
+      country: "Malaysia",
+      aliases: ["malaysia", "my"],
+      inferenceAliases: ["malaysia"],
+    }),
+    Object.freeze({
+      country: "Indonesia",
+      aliases: ["indonesia", "id"],
+      inferenceAliases: ["indonesia"],
+    }),
+    Object.freeze({
+      country: "Philippines",
+      aliases: ["philippines", "the philippines", "ph"],
+      inferenceAliases: ["philippines", "the philippines"],
+    }),
+    Object.freeze({
+      country: "Thailand",
+      aliases: ["thailand", "th"],
+      inferenceAliases: ["thailand"],
+    }),
+    Object.freeze({
+      country: "Vietnam",
+      aliases: ["vietnam", "viet nam", "vn"],
+      inferenceAliases: ["vietnam", "viet nam"],
+    }),
+    Object.freeze({
+      country: "Hong Kong",
+      aliases: ["hong kong", "hk"],
+      inferenceAliases: ["hong kong"],
+    }),
+    Object.freeze({
+      country: "Taiwan",
+      aliases: ["taiwan", "tw"],
+      inferenceAliases: ["taiwan"],
+    }),
+    Object.freeze({
+      country: "Japan",
+      aliases: ["japan", "jp"],
+      inferenceAliases: ["japan"],
+    }),
+    Object.freeze({
+      country: "South Korea",
+      aliases: ["south korea", "korea", "republic of korea", "kr"],
+      inferenceAliases: ["south korea", "republic of korea"],
+    }),
+    Object.freeze({
+      country: "United Arab Emirates",
+      aliases: ["united arab emirates", "uae", "u.a.e."],
+      inferenceAliases: ["united arab emirates", "uae"],
+    }),
+    Object.freeze({
+      country: "Saudi Arabia",
+      aliases: ["saudi arabia", "saudi", "sa"],
+      inferenceAliases: ["saudi arabia"],
+    }),
+    Object.freeze({
+      country: "Switzerland",
+      aliases: ["switzerland", "ch"],
+      inferenceAliases: ["switzerland"],
+    }),
+    Object.freeze({
+      country: "Austria",
+      aliases: ["austria", "at"],
+      inferenceAliases: ["austria"],
+    }),
+    Object.freeze({
+      country: "New Zealand",
+      aliases: ["new zealand", "nz"],
+      inferenceAliases: ["new zealand"],
+    }),
+  ]);
+
+function normalizeCountryKey(value) {
+  return cleanString(value)
+    .toLowerCase()
+    .replace(/[._]/g, " ")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function canonicalizeBusinessCountry(value) {
+  const normalized =
+    normalizeCountryKey(value);
+
+  if (!normalized) {
+    return "";
+  }
+
+  for (
+    const definition
+    of BUSINESS_COUNTRY_DEFINITIONS
+  ) {
+    if (
+      definition.country
+        .toLowerCase() ===
+        normalized ||
+      definition.aliases.some(
+        (alias) =>
+          normalizeCountryKey(
+            alias,
+          ) === normalized,
+      )
+    ) {
+      return definition.country;
+    }
+  }
+
+  // Preserve an explicit country value even when it is not in Bantico's
+  // common alias table. The AI ranker can still compare it semantically.
+  return cleanString(value);
+}
+
+function normalizeBusinessCountryList(
+  value,
+) {
+  return [
+    ...new Map(
+      normalizeBusinessProfileStringArray(
+        value,
+      )
+        .map(
+          canonicalizeBusinessCountry,
+        )
+        .filter(Boolean)
+        .map((country) => [
+          country.toLowerCase(),
+          country,
+        ]),
+    ).values(),
+  ];
+}
+
+function escapeCountryRegex(value) {
+  return String(value)
+    .replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&",
+    );
+}
+
+function inferBusinessCountriesFromProfile(
+  raw,
+) {
+  const searchableText = [
+    cleanString(raw?.offering),
+    cleanString(raw?.description),
+    cleanString(raw?.industry),
+    cleanString(raw?.offeringType),
+    ...normalizeBusinessProfileStringArray(
+      raw?.targetCustomers,
+    ),
+    ...normalizeBusinessProfileStringArray(
+      raw?.targetDetails,
+    ),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  if (!searchableText) {
+    return [];
+  }
+
+  const matches = [];
+
+  for (
+    const definition
+    of BUSINESS_COUNTRY_DEFINITIONS
+  ) {
+    const found =
+      definition.inferenceAliases.some(
+        (alias) => {
+          const normalizedAlias =
+            normalizeCountryKey(alias);
+
+          if (!normalizedAlias) {
+            return false;
+          }
+
+          const expression =
+            new RegExp(
+              `(?:^|\\b)${escapeCountryRegex(normalizedAlias)}(?:\\b|$)`,
+              "i",
+            );
+
+          return expression.test(
+            searchableText,
+          );
+        },
+      );
+
+    if (found) {
+      matches.push(
+        definition.country,
+      );
+    }
+  }
+
+  return [
+    ...new Set(matches),
+  ];
+}
+
+function resolveBusinessTargetCountries(
+  raw,
+) {
+  const explicit =
+    normalizeBusinessCountryList(
+      raw?.targetCountries,
+    );
+
+  if (explicit.length > 0) {
+    return {
+      countries: explicit,
+      source:
+        "business_profile_target_countries",
+    };
+  }
+
+  const inferred =
+    inferBusinessCountriesFromProfile(
+      raw,
+    );
+
+  return {
+    countries: inferred,
+    source:
+      inferred.length > 0
+        ? "business_profile_text"
+        : "none",
+  };
+}
+
 function normalizeWorkspaceBusinessProfile(
   workspaceData,
 ) {
@@ -6899,6 +7488,11 @@ function normalizeWorkspaceBusinessProfile(
       ? workspaceData
           .businessProfile
       : {};
+
+  const targetCountryConfig =
+    resolveBusinessTargetCountries(
+      raw,
+    );
 
   return {
     offering:
@@ -6934,6 +7528,19 @@ function normalizeWorkspaceBusinessProfile(
         raw
           .targetDetails,
       ),
+
+    targetCountries:
+      targetCountryConfig
+        .countries,
+
+    targetCountriesSource:
+      targetCountryConfig
+        .source,
+
+    countryFilterActive:
+      targetCountryConfig
+        .countries
+        .length > 0,
 
     industry:
       cleanString(
@@ -7042,6 +7649,25 @@ function buildBusinessLeadIntent(
     );
   }
 
+  if (
+    Array.isArray(
+      profile.targetCountries,
+    ) &&
+    profile.targetCountries.length >
+      0
+  ) {
+    context.push(
+      `Target countries (HARD geography filter): ${profile.targetCountries.join(", ")}`,
+    );
+    context.push(
+      "Only return a prospect when there is reasonable evidence that the person or business operates in one of the configured target countries. Explicit evidence of another country is a hard rejection. If location is genuinely unknown, reject the candidate rather than guessing. A geographic subreddit, the author's own location/business text, or country-specific business/tax/regulatory context may support country evidence. Do not infer country from language alone.",
+    );
+  } else {
+    context.push(
+      "No target country is configured. Geography is unrestricted and must not be used to reject an otherwise relevant prospect.",
+    );
+  }
+
   if (profile.industry) {
     context.push(
       `Industry: ${profile.industry}`,
@@ -7129,6 +7755,18 @@ function buildBusinessLeadRetrievalIntent(
   ) {
     parts.push(
       `Possible intent language: ${profile.buyingSignals.join(", ")}`,
+    );
+  }
+
+  if (
+    Array.isArray(
+      profile.targetCountries,
+    ) &&
+    profile.targetCountries.length >
+      0
+  ) {
+    parts.push(
+      `Target countries: ${profile.targetCountries.join(", ")}. Localize retrieval to these countries.`,
     );
   }
 
@@ -7351,7 +7989,88 @@ function buildBusinessLeadSearchSignals(
     pushSignal,
   );
 
-  return signals.slice(
+  const baseSignals =
+    signals.slice(
+      0,
+      AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS,
+    );
+
+  const targetCountries =
+    normalizeBusinessCountryList(
+      profile.targetCountries,
+    );
+
+  if (targetCountries.length === 0) {
+    return baseSignals;
+  }
+
+  const localizedSignals = [];
+  const localizedSeen =
+    new Set();
+
+  const pushLocalizedSignal =
+    (value) => {
+      const normalized =
+        cleanString(value)
+          .replace(
+            /\s+/g,
+            " ",
+          )
+          .trim();
+
+      if (!normalized) {
+        return;
+      }
+
+      const key =
+        normalized
+          .toLowerCase();
+
+      if (
+        localizedSeen.has(key) ||
+        localizedSignals.length >=
+          AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS
+      ) {
+        return;
+      }
+
+      localizedSeen.add(key);
+      localizedSignals.push(
+        normalized,
+      );
+    };
+
+  // If geography is configured, every provider search carries the country.
+  // Final qualification still performs a hard country check because Reddit
+  // search can return global content for geographically worded queries.
+  for (
+    const country
+    of targetCountries
+  ) {
+    for (
+      const signal
+      of baseSignals
+    ) {
+      const signalKey =
+        normalizeCountryKey(
+          signal,
+        );
+      const countryKey =
+        normalizeCountryKey(
+          country,
+        );
+
+      pushLocalizedSignal(
+        signalKey.includes(
+          countryKey,
+        )
+          ? signal
+          : `${country} ${signal}`,
+      );
+    }
+  }
+
+  return localizedSignals.slice(
     0,
     AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS,
   );
@@ -7837,6 +8556,28 @@ function buildLeadEvidenceItem(
         .settingsMatchValidated ===
       true,
 
+    countryRequired:
+      item
+        .countryRequired ===
+      true,
+
+    countryMatch:
+      item
+        .countryMatch ===
+      true,
+
+    candidateCountry:
+      canonicalizeBusinessCountry(
+        item
+          .candidateCountry,
+      ),
+
+    countryEvidence:
+      cleanString(
+        item
+          .countryEvidence,
+      ),
+
     matchedCustomerProblem:
       cleanString(
         item
@@ -7916,6 +8657,12 @@ function aggregateRankedEvidenceIntoLeads({
         true ||
       item.topicMatch !==
         true ||
+      (
+        item.countryRequired ===
+          true &&
+        item.countryMatch !==
+          true
+      ) ||
       Number(
         item
           .relevanceScore,
@@ -8017,6 +8764,22 @@ function aggregateRankedEvidenceIntoLeads({
                 .relevanceReason,
             ),
 
+          candidateCountry:
+            canonicalizeBusinessCountry(
+              item
+                .candidateCountry,
+            ),
+
+          countryEvidence:
+            cleanString(
+              item
+                .countryEvidence,
+            ),
+
+          countryMatch:
+            item.countryMatch ===
+            true,
+
           bestSourceType:
             item.sourceType ||
             "reddit_post",
@@ -8075,6 +8838,22 @@ function aggregateRankedEvidenceIntoLeads({
           item
             .relevanceReason,
         );
+
+      existing.candidateCountry =
+        canonicalizeBusinessCountry(
+          item
+            .candidateCountry,
+        );
+
+      existing.countryEvidence =
+        cleanString(
+          item
+            .countryEvidence,
+        );
+
+      existing.countryMatch =
+        item.countryMatch ===
+        true;
 
       existing.bestSourceType =
         item.sourceType ||
@@ -8349,6 +9128,22 @@ async function saveDiscoveredRedditLeads({
           lead
             .whyTheyMatch,
 
+        candidateCountry:
+          lead
+            .candidateCountry ||
+          best.candidateCountry ||
+          null,
+
+        countryEvidence:
+          lead
+            .countryEvidence ||
+          best.countryEvidence ||
+          null,
+
+        countryMatch:
+          lead.countryMatch ===
+          true,
+
         bestSourceType:
           lead
             .bestSourceType,
@@ -8426,6 +9221,14 @@ async function saveDiscoveredRedditLeads({
           targeting:
             profile
               .targetDetails,
+
+          targetCountries:
+            profile
+              .targetCountries,
+
+          targetCountriesSource:
+            profile
+              .targetCountriesSource,
         },
 
         lastFoundAt:
@@ -9152,6 +9955,16 @@ async function runAutomaticLeadDiscovery({
 
         searchSignals,
 
+        targetCountries:
+          profile.targetCountries,
+
+        targetCountriesSource:
+          profile.targetCountriesSource,
+
+        countryFilterActive:
+          profile.countryFilterActive ===
+          true,
+
         rawPostCount:
           allPosts.length,
 
@@ -9297,6 +10110,16 @@ async function runAutomaticLeadDiscovery({
             null,
 
       searchSignals,
+
+      targetCountries:
+        profile.targetCountries,
+
+      targetCountriesSource:
+        profile.targetCountriesSource,
+
+      countryFilterActive:
+        profile.countryFilterActive ===
+        true,
 
       leads,
     };

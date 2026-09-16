@@ -371,6 +371,7 @@ type BusinessProfileForm = {
   customerProblems: string[];
   buyingSignals: string[];
   targetDetails: string[];
+  targetCountries: string[];
 };
 
 const INITIAL_FORM: BusinessProfileForm = {
@@ -380,6 +381,7 @@ const INITIAL_FORM: BusinessProfileForm = {
   customerProblems: [],
   buyingSignals: [],
   targetDetails: [],
+  targetCountries: [],
 };
 
 
@@ -499,9 +501,11 @@ function TextArea({
 function TargetingTagsInput({
   value,
   onChange,
+  placeholder = "Add keywords...",
 }: {
   value: string[];
   onChange: (value: string[]) => void;
+  placeholder?: string;
 }) {
   const [inputValue, setInputValue] =
     React.useState("");
@@ -708,7 +712,7 @@ function TargetingTagsInput({
             }}
             placeholder={
               value.length === 0
-                ? "Add keywords..."
+                ? placeholder
                 : "Add another..."
             }
             className="
@@ -855,6 +859,10 @@ export default function BusinessSettingsPage() {
                       normalizeStringArray(
                         profile.targetDetails,
                       ),
+                    targetCountries:
+                      normalizeStringArray(
+                        profile.targetCountries,
+                      ),
                   };
 
                 setForm(loadedForm);
@@ -957,6 +965,10 @@ export default function BusinessSettingsPage() {
           targetDetails:
             normalizeStringArray(
               form.targetDetails,
+            ),
+          targetCountries:
+            normalizeStringArray(
+              form.targetCountries,
             ),
         };
 
@@ -1162,6 +1174,34 @@ export default function BusinessSettingsPage() {
                     }
                   />
                 </div>
+              </FieldCard>
+
+              <FieldCard
+                title="Countries"
+                description="Optionally restrict lead discovery to specific countries."
+                footer="Leave this empty to search globally. When countries are set, Bantico only keeps leads it can reasonably verify in those countries."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.targetCountries.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "targetCountries",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <TargetingTagsInput
+                  value={form.targetCountries}
+                  placeholder="Example: Singapore"
+                  onChange={(value) =>
+                    updateField(
+                      "targetCountries",
+                      value,
+                    )
+                  }
+                />
               </FieldCard>
 
               <FieldCard

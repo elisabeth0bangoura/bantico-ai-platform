@@ -64,6 +64,7 @@ type RedditLead = {
   messageCount: number;
   stage: LeadStage;
   outreachStatus: string;
+  excluded: boolean;
   campaignId?: string;
   outreachSentAtMs: number;
   createdAtMs: number;
@@ -610,7 +611,8 @@ img {
     minmax(220px,1.5fr)
     minmax(150px,1fr)
     110px
-    64px;
+    64px
+    86px;
   align-items:center;
   gap:16px;
   background:#fafafa;
@@ -625,6 +627,50 @@ img {
 
 .leads-table-head > :last-child {
   text-align:right;
+}
+
+.lead-actions {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+}
+
+.lead-exclude-button {
+  height:26px;
+  padding:0 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  font-weight:500;
+  cursor:pointer;
+  transition:background .12s ease,border-color .12s ease,color .12s ease,opacity .12s ease;
+}
+
+.lead-exclude-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.16);
+  color:var(--fg-4);
+}
+
+.lead-exclude-button:focus-visible {
+  outline:2px solid rgba(145,141,246,.32);
+  outline-offset:1px;
+}
+
+.lead-exclude-button:disabled {
+  cursor:not-allowed;
+  opacity:.5;
+}
+
+.leads-exclude-error {
+  margin:-6px 0 14px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
 }
 
 .list-section {
@@ -688,7 +734,8 @@ img {
     minmax(220px,1.5fr)
     minmax(150px,1fr)
     110px
-    64px;
+    64px
+    86px;
   align-items:center;
   gap:16px;
   overflow:hidden;
@@ -826,7 +873,7 @@ img {
 
 @media (max-width:767px) {
   .leads-table-head {
-    grid-template-columns:minmax(180px,1fr) 90px 52px;
+    grid-template-columns:minmax(180px,1fr) 90px 52px 72px;
   }
 
   .leads-table-head .source-head {
@@ -834,7 +881,7 @@ img {
   }
 
   .lead-row-inner {
-    grid-template-columns:minmax(180px,1fr) 90px 52px;
+    grid-template-columns:minmax(180px,1fr) 90px 52px 72px;
   }
 
   .source-column {
@@ -1591,6 +1638,10 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Sending";
   }
 
+  if (outreachStatus === "excluded") {
+    return "Excluded";
+  }
+
   if (
     outreachStatus === "failed" ||
     outreachStatus === "send_blocked" ||
@@ -1719,6 +1770,10 @@ function mapRedditLeadDocument(
     outreachStatus:
       readString(data.outreachStatus).toLowerCase() ||
       "not_started",
+    excluded:
+      data.excluded === true ||
+      data.excludedFromOutreach === true ||
+      readString(data.outreachStatus).toLowerCase() === "excluded",
     campaignId:
       readString(data.campaignId) || undefined,
     outreachSentAtMs:
@@ -2104,6 +2159,7 @@ function displayStage(stage: LeadStage) {
   if (normalized === "replied") return "Replied";
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
+  if (normalized === "excluded") return "Excluded";
   if (normalized === "failed") return "Failed";
   if (
     normalized === "new lead" ||
@@ -2313,15 +2369,26 @@ function RedditAvatar({ lead }: { lead: RedditLead }) {
 function LeadRow({
   lead,
   onOpen,
+  onExclude,
+  excluding,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
+  onExclude: (lead: RedditLead) => void;
+  excluding: boolean;
 }) {
   return (
-    <button
-      type="button"
+    <div
       className="lead-row"
+      role="button"
+      tabIndex={0}
       onClick={() => onOpen(lead)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen(lead);
+        }
+      }}
       aria-label={`Open lead details for u/${lead.username}`}
     >
       <div className="lead-row-inner">
@@ -2351,8 +2418,25 @@ function LeadRow({
         <span className="time-column">
           {formatAge(lead.foundAtMs)}
         </span>
+
+        <div className="lead-actions">
+          <button
+            type="button"
+            className="lead-exclude-button"
+            disabled={excluding}
+            onClick={(event) => {
+              event.stopPropagation();
+              onExclude(lead);
+            }}
+            onKeyDown={(event) => event.stopPropagation()}
+            aria-label={`Exclude u/${lead.username} from outreach`}
+            title="Exclude from outreach"
+          >
+            {excluding ? "Excluding…" : "Exclude"}
+          </button>
+        </div>
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -2360,10 +2444,14 @@ function LeadSection({
   title,
   leads,
   onOpen,
+  onExclude,
+  excludingLeadId,
 }: {
   title: string;
   leads: RedditLead[];
   onOpen: (lead: RedditLead) => void;
+  onExclude: (lead: RedditLead) => void;
+  excludingLeadId: string;
 }) {
   if (!leads.length) return null;
 
@@ -2378,6 +2466,8 @@ function LeadSection({
           key={lead.id}
           lead={lead}
           onOpen={onOpen}
+          onExclude={onExclude}
+          excluding={excludingLeadId === lead.id}
         />
       ))}
     </section>
@@ -2628,7 +2718,7 @@ function summarizeAdminLeadDocuments(
 ) {
   const leads = documents
     .map(mapRedditLeadDocument)
-    .filter((lead) => !isRedditSystemLead(lead));
+    .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded);
 
   const sent = leads.filter(
     (lead) =>
@@ -4308,6 +4398,10 @@ function CustomerLeadsPage() {
     useState(false);
   const [leadDiscoveryError, setLeadDiscoveryError] =
     useState("");
+  const [excludingLeadId, setExcludingLeadId] =
+    useState("");
+  const [excludeLeadError, setExcludeLeadError] =
+    useState("");
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [relationshipStages, setRelationshipStages] = useState<
@@ -4351,6 +4445,8 @@ function CustomerLeadsPage() {
     setLeadDiscoveryRunning(false);
     setLeadDiscoverySaving(false);
     setLeadDiscoveryError("");
+    setExcludingLeadId("");
+    setExcludeLeadError("");
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
@@ -4371,7 +4467,7 @@ function CustomerLeadsPage() {
       (snapshot) => {
         const leads = snapshot.docs
           .map(mapRedditLeadDocument)
-          .filter((lead) => !isRedditSystemLead(lead))
+          .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded)
           .sort(
             (first, second) =>
               second.foundAtMs - first.foundAtMs ||
@@ -5487,6 +5583,57 @@ function CustomerLeadsPage() {
     );
   };
 
+  const excludeLeadFromOutreach = async (lead: RedditLead) => {
+    if (!workspaceContext || excludingLeadId) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Exclude u/${lead.username} from this customer base? They will be removed from the lead list and marked so outreach should not contact them.`,
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setExcludeLeadError("");
+    setExcludingLeadId(lead.id);
+
+    try {
+      await updateDoc(
+        doc(
+          getWorkspaceRef(workspaceContext),
+          "Leads",
+          lead.id,
+        ),
+        {
+          excluded: true,
+          excludedFromOutreach: true,
+          outreachStatus: "excluded",
+          excludedAt: serverTimestamp(),
+          excludedBy: currentUserId || null,
+        },
+      );
+
+      setSelectedLeadId((current) =>
+        current === lead.id ? null : current,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Could not exclude lead:",
+        error,
+      );
+
+      setExcludeLeadError(
+        error instanceof Error
+          ? error.message
+          : "Could not exclude this lead.",
+      );
+    } finally {
+      setExcludingLeadId("");
+    }
+  };
+
   const setCustomerLeadDiscoveryRunning =
     async (
       nextRunning: boolean,
@@ -6066,12 +6213,19 @@ function CustomerLeadsPage() {
                 </div>
               </div>
 
+              {excludeLeadError ? (
+                <div className="leads-exclude-error">
+                  {excludeLeadError}
+                </div>
+              ) : null}
+
               <div className="list-root">
                 <div className="leads-table-head">
                   <span>Prospect</span>
                   <span className="source-head">Source</span>
                   <span>Stage</span>
                   <span>Activity</span>
+                  <span className="action-head">Action</span>
                 </div>
 
                 <LeadSection
@@ -6084,6 +6238,10 @@ function CustomerLeadsPage() {
                       lead.id,
                     )
                   }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
                 />
 
                 <LeadSection
@@ -6094,6 +6252,10 @@ function CustomerLeadsPage() {
                       lead.id,
                     )
                   }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
                 />
 
                 {filteredLeads.length ===

@@ -50,6 +50,12 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         icon: Bell,
       },
 
+       {
+        label: "Integrations",
+        href: "/settings/integrations",
+        icon: Plug,
+      },
+
         {
         label: "Credit Usage",
         href: "/settings/credit-usage",

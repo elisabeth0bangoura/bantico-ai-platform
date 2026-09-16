@@ -3173,7 +3173,7 @@ function CustomerInboxPage() {
        * Exact dedupe alone is therefore not enough. Keep exact-message
        * dedupe for everything, and additionally collapse duplicate outgoing
        * messages when the normalized text matches and the timestamps are
-       * within two minutes of each other.
+       * within five minutes of each other.
        */
       const seenExact =
         new Set<string>();
@@ -3182,15 +3182,33 @@ function CustomerInboxPage() {
         new Map<string, number>();
 
       const OUTGOING_DUPLICATE_WINDOW_MS =
-        2 * 60 * 1000;
+        5 * 60 * 1000;
+
+      /*
+       * The backend can store the same outbound Reddit DM twice with small
+       * formatting differences. One copy may contain a markdown link like
+       * [https://snapbook.ai](https://snapbook.ai), while the synced copy
+       * contains the plain URL. Canonicalize those differences before
+       * comparing messages so the Inbox never renders a fake duplicate.
+       */
+      const normalizeMessageTextForDedupe = (value: string) =>
+        value
+          .replace(
+            /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi,
+            "$2"
+          )
+          .replace(/<((?:https?:\/\/)[^>]+)>/gi, "$1")
+          .replace(/[\u200B-\u200D\uFEFF]/g, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
 
       const deduped =
         merged.filter((message) => {
           const normalizedText =
-            message.text
-              .trim()
-              .replace(/\\s+/g, " ")
-              .toLowerCase();
+            normalizeMessageTextForDedupe(
+              message.text
+            );
 
           const exactKey =
             [

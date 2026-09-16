@@ -2028,8 +2028,25 @@ export default function BanticoInboxPage() {
         merged.filter((message) => {
           const normalizedText =
             message.text
+              // Zernio can return the same URL once as Markdown and once as
+              // plain text. Treat [https://x](https://x) as https://x so the
+              // same sent message is not rendered twice.
+              .replace(
+                /\[(https?:\/\/[^\]]+)\]\((https?:\/\/[^)]+)\)/gi,
+                (_match, label: string, url: string) => {
+                  const cleanUrl = (value: string) =>
+                    value.trim().replace(/\/+$/, "").toLowerCase();
+
+                  return cleanUrl(label) === cleanUrl(url)
+                    ? url
+                    : _match;
+                }
+              )
+              // Remove invisible characters that can make identical messages
+              // compare as different strings.
+              .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
               .trim()
-              .replace(/\\s+/g, " ")
+              .replace(/\s+/g, " ")
               .toLowerCase();
 
           const exactKey =

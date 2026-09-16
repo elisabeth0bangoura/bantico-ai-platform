@@ -848,18 +848,6 @@ export default function CreateCustomerBasePanel({
           return false;
         }
 
-        const billingUserId =
-          connectionState.ownerUid ||
-          connectionState.invitedUserUid ||
-          cleanString(connectionState.existingBilling.userId);
-
-        if (!billingUserId) {
-          setError(
-            "Bantico cannot find the customer's Firebase user ID yet. Let the customer claim the workspace first.",
-          );
-          return false;
-        }
-
         return true;
       }
 
@@ -1355,7 +1343,7 @@ export default function CreateCustomerBasePanel({
           stripeSubscriptionId:
             draft.billing.stripeSubscriptionId.trim(),
           priceId: draft.billing.priceId.trim(),
-          userId: billingUserId,
+          userId: billingUserId || null,
           cancelAt: null,
           cancelAtPeriodEnd: false,
           canceledAt: null,
@@ -2286,8 +2274,9 @@ function BillingStep({
           Only paste the three Stripe IDs
         </p>
         <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
-          Bantico will set billing access to active, attach the Firebase user ID,
-          and clean stale customer onboarding flags when you save.
+          Bantico will save the Stripe billing now. If the customer has already
+          claimed the workspace, their Firebase user ID is attached automatically;
+          otherwise it can be attached after they claim.
         </p>
       </div>
 
@@ -2474,10 +2463,23 @@ function ReviewStep({
           <StatusRow label="Workspace created" done />
           <StatusRow
             label="Customer access"
-            done={editing ? hasCompleteBilling(draft.billing) : false}
+            done={
+              editing
+                ? hasCompleteBilling(draft.billing) &&
+                  Boolean(
+                    connectionState.ownerUid ||
+                    connectionState.invitedUserUid ||
+                    cleanString(connectionState.existingBilling.userId),
+                  )
+                : false
+            }
             copy={
               editing && hasCompleteBilling(draft.billing)
-                ? "Will be active"
+                ? connectionState.ownerUid ||
+                  connectionState.invitedUserUid ||
+                  cleanString(connectionState.existingBilling.userId)
+                  ? "Will be active"
+                  : "Billing saved — owner claim pending"
                 : "Add later"
             }
           />

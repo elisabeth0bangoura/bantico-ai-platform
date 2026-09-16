@@ -135,9 +135,9 @@ button {
 .inbox-page {
   position: relative;
   width: 100%;
-  height: 100dvh;
+  height: calc(100dvh - 44px);
   min-height: 0;
-  padding: 0;
+  padding: 44px 0 0;
   margin: 0;
   overflow: hidden;
   color: var(--fg-3);

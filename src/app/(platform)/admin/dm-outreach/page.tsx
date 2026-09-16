@@ -79,6 +79,7 @@ type CampaignAudienceProfile = {
   username: string;
   avatarUrl: string | null;
   outreachStatus: string;
+  foundAtMs: number;
   outreachSentAtMs: number;
 };
 
@@ -9069,6 +9070,16 @@ function CustomerDmOutreachPage() {
                           data.outreachStatus,
                         ).toLowerCase() ||
                         "not_started",
+                      foundAtMs:
+                        dashboardToMillis(
+                          data.lastFoundAt ||
+                            data.foundAt ||
+                            data.discoveredAt ||
+                            data.assignedAt ||
+                            data.addedAt ||
+                            data.createdAt ||
+                            data.updatedAt,
+                        ),
                       outreachSentAtMs:
                         dashboardToMillis(
                           data.outreachSentAt ||
@@ -10196,11 +10207,68 @@ function CustomerDmOutreachPage() {
   const canonicalCampaignSendTimes =
     Array.from(canonicalSendByKey.values());
 
+  /*
+   * Canonical lead-count source for the DM Outreach dashboard:
+   * Campaigns/{campaignId}/Leads.
+   *
+   * The old dashboard used the workspace-level Leads collection here. That
+   * collection is discovery state and can contain only the newest batch, so a
+   * campaign with 14 assigned leads could incorrectly show "2 Leads found".
+   * Campaign-local Leads are the actual audience for DM outreach. If those
+   * documents have not loaded yet, fall back to the campaign's stored
+   * leadsFound count so the KPI never collapses to the discovery batch size.
+   */
+  const campaignLeadEvents =
+    dashboardCampaigns.flatMap(
+      (campaign) => {
+        const audience =
+          dashboardCampaignAudienceByCampaign[
+            campaign.id
+          ];
+
+        if (audience?.length) {
+          return audience.map((lead) => ({
+            atMs:
+              lead.foundAtMs ||
+              campaign.updatedAtMs ||
+              Date.now(),
+            value: 1,
+          }));
+        }
+
+        if (campaign.leadsFound > 0) {
+          return [
+            {
+              atMs:
+                campaign.updatedAtMs ||
+                Date.now(),
+              value: campaign.leadsFound,
+            },
+          ];
+        }
+
+        return [];
+      },
+    );
+
+  const workspaceLeadEvents =
+    dashboardLeads.map((lead) => ({
+      atMs: lead.foundAtMs,
+      value: 1,
+    }));
+
+  const canonicalLeadEvents =
+    campaignLeadEvents.length > 0
+      ? campaignLeadEvents
+      : workspaceLeadEvents;
+
   const earliestDashboardEventMs =
     [
+      ...canonicalLeadEvents.map(
+        (event) => event.atMs,
+      ),
       ...dashboardLeads.flatMap(
         (lead) => [
-          lead.foundAtMs,
           lead.outreachSentAtMs,
           lead.lastReplyAtMs,
         ],
@@ -10238,13 +10306,20 @@ function CustomerDmOutreachPage() {
       earliestDashboardEventMs,
     );
 
-  const periodLeads =
-    dashboardLeads.filter(
-      (lead) =>
+  const periodLeadEvents =
+    canonicalLeadEvents.filter(
+      (event) =>
         inDashboardPeriod(
-          lead.foundAtMs,
+          event.atMs,
           dashboardPeriodRange,
         ),
+    );
+
+  const periodLeadCount =
+    periodLeadEvents.reduce(
+      (total, event) =>
+        total + event.value,
+      0,
     );
 
   const periodReplies =
@@ -10340,7 +10415,7 @@ function CustomerDmOutreachPage() {
 
   const dashboardStats: DashboardStats = {
     leadsFound:
-      periodLeads.length,
+      periodLeadCount,
     dmsSent:
       periodDmCount,
     postsPublished: 0,
@@ -10448,8 +10523,9 @@ function CustomerDmOutreachPage() {
 
   const leadBuckets =
     buildBuckets(
-      periodLeads.map((lead) => ({
-        atMs: lead.foundAtMs,
+      periodLeadEvents.map((event) => ({
+        atMs: event.atMs,
+        value: event.value,
       })),
     );
 

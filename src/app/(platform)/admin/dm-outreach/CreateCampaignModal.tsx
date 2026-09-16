@@ -57,6 +57,8 @@ type CampaignLeadOption = {
   signal: string;
   campaignId: string;
   outreachStatus: string;
+  excluded: boolean;
+  excludedFromOutreach: boolean;
 };
 
 type CampaignMessageOption = {
@@ -134,10 +136,11 @@ function getRedditFallbackAvatar(username: string) {
 }
 
 function isLeadAvailableForCampaign(lead: CampaignLeadOption) {
+  if (lead.excluded || lead.excludedFromOutreach) return false;
   if (lead.campaignId) return false;
 
   const status = lead.outreachStatus.toLowerCase();
-  return !["sent", "replied", "interested"].includes(status);
+  return !["excluded", "sent", "replied", "interested"].includes(status);
 }
 
 export type CampaignBaseOption = {
@@ -1167,9 +1170,17 @@ export default function CreateCampaignModal({
               campaignId: readLeadString(data.campaignId),
               outreachStatus:
                 readLeadString(data.outreachStatus) || "not_started",
+              excluded: data.excluded === true,
+              excludedFromOutreach: data.excludedFromOutreach === true,
             } satisfies CampaignLeadOption;
           })
-          .filter((lead) => Boolean(lead.redditUsername))
+          .filter(
+            (lead) =>
+              Boolean(lead.redditUsername) &&
+              !lead.excluded &&
+              !lead.excludedFromOutreach &&
+              lead.outreachStatus.toLowerCase() !== "excluded"
+          )
           .sort(
             (first, second) =>
               second.matchScore - first.matchScore ||
@@ -1179,15 +1190,35 @@ export default function CreateCampaignModal({
         setProspects(nextProspects);
         setLeadsLoading(false);
 
+        const availableLeadIds = new Set(
+          nextProspects
+            .filter(isLeadAvailableForCampaign)
+            .map((lead) => lead.id)
+        );
+
         if (!leadSelectionInitializedRef.current) {
-          setSelectedLeadIds(
-            new Set(
-              nextProspects
-                .filter(isLeadAvailableForCampaign)
-                .map((lead) => lead.id)
-            )
-          );
+          setSelectedLeadIds(new Set(availableLeadIds));
           leadSelectionInitializedRef.current = true;
+        } else {
+          // Keep the selection in sync with the Leads collection. If a lead is
+          // excluded from the Leads page while this modal is open, remove it
+          // here immediately so it can never be added to a campaign.
+          setSelectedLeadIds((current) => {
+            const next = new Set(
+              Array.from(current).filter((leadId) =>
+                availableLeadIds.has(leadId)
+              )
+            );
+
+            if (
+              next.size === current.size &&
+              Array.from(next).every((leadId) => current.has(leadId))
+            ) {
+              return current;
+            }
+
+            return next;
+          });
         }
       },
       (error) => {

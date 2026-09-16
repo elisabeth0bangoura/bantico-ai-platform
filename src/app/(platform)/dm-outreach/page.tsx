@@ -84,6 +84,7 @@ type CampaignAudienceProfile = {
   avatarUrl: string | null;
   outreachStatus: string;
   outreachSentAtMs: number;
+  foundAtMs: number;
 };
 
 type DashboardCampaignOutreach = {
@@ -7834,6 +7835,16 @@ function CustomerDmOutreachPage() {
                             data.sentAt ||
                             data.lastOutreachAt,
                         ),
+                      foundAtMs:
+                        dashboardToMillis(
+                          data.lastFoundAt ||
+                            data.foundAt ||
+                            data.discoveredAt ||
+                            data.selectedAt ||
+                            data.addedAt ||
+                            data.createdAt ||
+                            data.updatedAt,
+                        ),
                     };
                   })
                   .filter(
@@ -8955,8 +8966,69 @@ function CustomerDmOutreachPage() {
   const canonicalCampaignSendTimes =
     Array.from(canonicalSendByKey.values());
 
+  /*
+   * Canonical Leads Found source:
+   * Campaigns/{campaignId}/Leads
+   *
+   * The workspace Leads collection is discovery inventory and can contain
+   * people that were never selected for a DM campaign. The customer-facing
+   * "Leads found" KPI must therefore use the actual campaign audience.
+   */
+  const workspaceLeadFoundAtByUsername =
+    new Map<string, number>();
+
+  dashboardLeads.forEach((lead) => {
+    const key = lead.redditUsername
+      .trim()
+      .toLowerCase();
+
+    if (key && lead.foundAtMs > 0) {
+      workspaceLeadFoundAtByUsername.set(
+        key,
+        lead.foundAtMs,
+      );
+    }
+  });
+
+  const campaignUpdatedAtById =
+    new Map(
+      dashboardCampaigns.map((campaign) => [
+        campaign.id,
+        campaign.updatedAtMs,
+      ]),
+    );
+
+  const canonicalCampaignLeadEvents =
+    Object.entries(
+      dashboardCampaignAudienceByCampaign,
+    ).flatMap(([campaignId, audience]) =>
+      audience.map((lead) => {
+        const usernameKey =
+          lead.username
+            .trim()
+            .toLowerCase();
+
+        return {
+          id: `${campaignId}:${lead.id}`,
+          campaignId,
+          foundAtMs:
+            lead.foundAtMs ||
+            workspaceLeadFoundAtByUsername.get(
+              usernameKey,
+            ) ||
+            campaignUpdatedAtById.get(
+              campaignId,
+            ) ||
+            0,
+        };
+      }),
+    );
+
   const earliestDashboardEventMs =
     [
+      ...canonicalCampaignLeadEvents.map(
+        (lead) => lead.foundAtMs,
+      ),
       ...dashboardLeads.flatMap(
         (lead) => [
           lead.foundAtMs,
@@ -8997,8 +9069,8 @@ function CustomerDmOutreachPage() {
       earliestDashboardEventMs,
     );
 
-  const periodLeads =
-    dashboardLeads.filter(
+  const periodCampaignLeads =
+    canonicalCampaignLeadEvents.filter(
       (lead) =>
         inDashboardPeriod(
           lead.foundAtMs,
@@ -9099,7 +9171,7 @@ function CustomerDmOutreachPage() {
 
   const dashboardStats: DashboardStats = {
     leadsFound:
-      periodLeads.length,
+      periodCampaignLeads.length,
     dmsSent:
       periodDmCount,
     postsPublished: 0,
@@ -9207,7 +9279,7 @@ function CustomerDmOutreachPage() {
 
   const leadBuckets =
     buildBuckets(
-      periodLeads.map((lead) => ({
+      periodCampaignLeads.map((lead) => ({
         atMs: lead.foundAtMs,
       })),
     );

@@ -93,7 +93,7 @@ const MAX_LOOKBACK_DAYS = 730;
 
 // Pull more candidates than we display so the ranker has enough evidence to work with.
 const DISCOVER_RETRIEVAL_LIMIT_PER_QUERY = 50;
-const MAX_RANKING_CANDIDATES = 120;
+const MAX_RANKING_CANDIDATES = 300;
 const MAX_GENERATED_SEARCH_QUERIES = 10;
 const RANKING_BATCH_SIZE = 20;
 
@@ -104,18 +104,18 @@ const AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS = 30;
 const AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT = 75;
 const AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT = 25;
 const AUTOMATIC_LEAD_COMMENTS_PER_POST = 30;
-const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 100;
+const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 300;
 const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 50;
 // One Run should return a useful shortlist, not an unbounded feed.
-const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 5;
+const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 10;
 const AUTOMATIC_LEAD_MAX_RESULTS = 10;
 
-// Customer-facing automatic Leads must score at least 60.
-// Lower-scoring evidence may still be retrieved/ranked internally, but it is
-// never persisted as a Lead. Problems and buying intent affect ranking quality.
+// Prefer 60+ customer-facing Leads. If a Run cannot fill all 10 slots with
+// 60+ prospects, allow strictly validated 40-59 target-market prospects to
+// top up the shortlist. Country/topic/business-context hard gates still apply.
 const AUTOMATIC_LEAD_MIN_SCORE = 60;
-const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 50;
-const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = 60;
+const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 40;
+const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = 40;
 
 const AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY = 4;
 
@@ -8068,6 +8068,22 @@ function buildBusinessLeadSearchSignals(
           : `${country} ${signal}`,
       );
     }
+
+    // Country-constrained discovery needs enough recall to fill a 10-person
+    // shortlist. These are broad retrieval fallbacks only; the AI ranker still
+    // enforces topic, ICP, business-context, and country qualification.
+    [
+      "small business",
+      "business owner",
+      "entrepreneur",
+      "SME",
+      "startup",
+    ].forEach(
+      (fallbackSignal) =>
+        pushLocalizedSignal(
+          `${country} ${fallbackSignal}`,
+        ),
+    );
   }
 
   return localizedSignals.slice(
@@ -8641,9 +8657,10 @@ function aggregateRankedEvidenceIntoLeads({
     of rankedItems
   ) {
     // HARD AUTOMATIC LEAD GATE:
-    // Retrieval is broad and post-first, but only 60+ validated business
-    // prospects are allowed onto the customer-facing Leads page. Explicit
-    // buying intent is optional; strong problem/ICP evidence can still qualify.
+    // Retrieval is broad and post-first. Every saved prospect must still pass
+    // real-world business, topic, and configured-country validation. We prefer
+    // 60+ scores, but validated 40-59 prospects may fill remaining slots so one
+    // Run can return a full 10-person shortlist when the retrieval pool allows it.
     if (
       !item ||
       item
@@ -8902,18 +8919,43 @@ function aggregateRankedEvidenceIntoLeads({
         first.matchScore,
     );
 
-  // Return only customer-facing 60+ prospects, ordered by evidence strength.
-  // Lower-scoring retrieved posts remain useful internally but are not Leads.
-  return rankedLeads
-    .filter(
+  // Fill the Run to 10 whenever the retrieved pool contains enough valid people.
+  // 1) Always prefer 60+ prospects.
+  // 2) If fewer than 10 survive, top up with 40-59 prospects that STILL passed
+  //    all hard business/topic/country validation above.
+  const strongLeads =
+    rankedLeads.filter(
       (lead) =>
         lead.matchScore >=
-        AUTOMATIC_LEAD_FALLBACK_MIN_SCORE,
-    )
-    .slice(
+        AUTOMATIC_LEAD_MIN_SCORE,
+    );
+
+  if (
+    strongLeads.length >=
+    AUTOMATIC_LEAD_MAX_RESULTS
+  ) {
+    return strongLeads.slice(
       0,
       AUTOMATIC_LEAD_MAX_RESULTS,
     );
+  }
+
+  const topUpLeads =
+    rankedLeads.filter(
+      (lead) =>
+        lead.matchScore >=
+          AUTOMATIC_LEAD_TOP_UP_MIN_SCORE &&
+        lead.matchScore <
+          AUTOMATIC_LEAD_MIN_SCORE,
+    );
+
+  return [
+    ...strongLeads,
+    ...topUpLeads,
+  ].slice(
+    0,
+    AUTOMATIC_LEAD_MAX_RESULTS,
+  );
 }
 
 function getRedditLeadRef(
@@ -9898,6 +9940,11 @@ async function runAutomaticLeadDiscovery({
         ...newlyRankedEvidence,
       ]);
 
+    const existingRedditUsernames =
+      await loadExistingRedditLeadUsernames(
+        workspaceRef,
+      );
+
     const leads =
       aggregateRankedEvidenceIntoLeads({
         rankedItems:
@@ -9906,10 +9953,10 @@ async function runAutomaticLeadDiscovery({
         connectedRedditUsername:
           redditAccount.username,
 
-        // Re-evaluate previously seen people on every Run. Lead documents are
-        // merged by username, so this does not create duplicate records.
+        // Every manual Run should surface new people.
+        // Existing Lead usernames are excluded from fresh discovery slots.
         excludedRedditUsernames:
-          [],
+          existingRedditUsernames,
       });
 
     const runId =

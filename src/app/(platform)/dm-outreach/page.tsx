@@ -25,7 +25,7 @@ import {
 } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../WorkspaceContext";
+import { useWorkspace } from "../WorkspaceContext";
 import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
 import Charts from "./Charts";
 
@@ -7358,6 +7358,2360 @@ function AdminDmOutreachOverview() {
     </>
   );
 
+}
+
+
+function CustomerDmOutreachPage() {
+  const {
+    user,
+    loading: workspaceContextLoading,
+    organisationId,
+    workspaceId,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
+  const [period, setPeriod] = useState("Today");
+  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
+  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+
+  const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
+  const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
+  const [dashboardLeadsError, setDashboardLeadsError] = useState("");
+  const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
+  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
+    useState(false);
+
+  const [dashboardCampaigns, setDashboardCampaigns] =
+    useState<DashboardCampaign[]>([]);
+  const [dashboardCampaignsLoading, setDashboardCampaignsLoading] =
+    useState(false);
+  const [dashboardCampaignsError, setDashboardCampaignsError] =
+    useState("");
+
+  const [
+    dashboardCampaignAudienceByCampaign,
+    setDashboardCampaignAudienceByCampaign,
+  ] = useState<
+    Record<string, CampaignAudienceProfile[]>
+  >({});
+
+  const [
+    dashboardCampaignOutreachByCampaign,
+    setDashboardCampaignOutreachByCampaign,
+  ] = useState<
+    Record<string, DashboardCampaignOutreach[]>
+  >({});
+
+  const [
+    dashboardPayments,
+    setDashboardPayments,
+  ] = useState<
+    DashboardPayment[]
+  >([]);
+
+  const [
+    dashboardChatActivity,
+    setDashboardChatActivity,
+  ] = useState<
+    Record<string, DashboardChatActivity>
+  >({});
+
+  const [role, setRole] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (
+      workspaceContextLoading ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setRole("");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    /*
+     * The selected Organisation/WorkSpace comes ONLY from WorkspaceContext.
+     * In internal-admin customer mode, the admin is allowed to operate the
+     * selected customer base without becoming its owner/member.
+     */
+    if (
+      isInternalAdmin &&
+      isAdminCustomerMode
+    ) {
+      setRole("admin");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const resolveSelectedWorkspaceRole = async () => {
+      try {
+        const workspaceRef = doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        );
+
+        const workspaceSnap =
+          await getDoc(workspaceRef);
+
+        if (!workspaceSnap.exists()) {
+          throw new Error(
+            "WorkSpace does not exist.",
+          );
+        }
+
+        const workspaceData =
+          workspaceSnap.data() as Record<
+            string,
+            unknown
+          >;
+
+        let resolvedRole = "";
+
+        if (
+          String(
+            workspaceData.ownerUid || "",
+          ) === user.uid
+        ) {
+          resolvedRole = "owner";
+        } else {
+          const personRef = doc(
+            db,
+            "Organisation",
+            organisationId,
+            "WorkSpace",
+            workspaceId,
+            "People",
+            user.uid,
+          );
+
+          const personSnap =
+            await getDoc(personRef);
+
+          if (personSnap.exists()) {
+            const personData =
+              personSnap.data() as Record<
+                string,
+                unknown
+              >;
+
+            const active =
+              personData.active !== false &&
+              String(
+                personData.status || "",
+              ) !== "disabled";
+
+            if (active) {
+              resolvedRole =
+                String(
+                  personData.role ||
+                    "member",
+                );
+            }
+          }
+        }
+
+        if (!cancelled) {
+          setRole(resolvedRole);
+        }
+      } catch (error) {
+        console.error(
+          "Failed to resolve selected Bantico workspace role:",
+          {
+            error,
+            organisationId,
+            workspaceId,
+            userUid: user.uid,
+          },
+        );
+
+        if (!cancelled) {
+          setRole("");
+        }
+      }
+    };
+
+    void resolveSelectedWorkspaceRole();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user?.uid,
+    workspaceContextLoading,
+    organisationId,
+    workspaceId,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  ]);
+
+  const canEdit =
+    role === "owner" ||
+    role === "admin" ||
+    role === "member";
+
+  const workspaceReady = Boolean(
+    !workspaceContextLoading &&
+      user &&
+      organisationId &&
+      workspaceId &&
+      canEdit
+  );
+
+  const leadDiscoveryReady = Boolean(
+    !workspaceContextLoading &&
+      user &&
+      organisationId &&
+      workspaceId
+  );
+
+  /*
+   * Never leave one customer's data visible while WorkspaceContext switches
+   * to another customer base.
+   */
+  useEffect(() => {
+    setDashboardLeads([]);
+    setDashboardLeadsError("");
+    setDashboardLeadsStatus("");
+    setDashboardCampaigns([]);
+    setDashboardCampaignsError("");
+    setDashboardCampaignAudienceByCampaign({});
+    setDashboardCampaignOutreachByCampaign({});
+    setDashboardPayments([]);
+    setDashboardChatActivity({});
+  }, [
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLeads([]);
+      setDashboardLeadsLoading(false);
+      return;
+    }
+
+    setDashboardLeadsLoading(true);
+    setDashboardLeadsError("");
+
+    const leadsQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "Leads",
+        ),
+        orderBy(
+          "lastFoundAt",
+          "desc",
+        ),
+        limit(50),
+      );
+
+    return onSnapshot(
+      leadsQuery,
+      (snapshot) => {
+        const leads =
+          snapshot.docs
+            .map((leadDoc) =>
+              toDashboardLead(
+                leadDoc.id,
+                leadDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .filter(
+              (lead) =>
+                Boolean(
+                  lead.redditUsername,
+                ) &&
+                lead.matchScore >= 80,
+            );
+
+        setDashboardLeads(
+          leads,
+        );
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Leads:",
+          error,
+        );
+
+        setDashboardLeads([]);
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load Bantico leads.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardCampaigns([]);
+      setDashboardCampaignsLoading(
+        false,
+      );
+      return;
+    }
+
+    setDashboardCampaignsLoading(
+      true,
+    );
+    setDashboardCampaignsError(
+      "",
+    );
+
+    const campaignsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Campaigns",
+      );
+
+    return onSnapshot(
+      campaignsRef,
+      (snapshot) => {
+        const campaigns =
+          snapshot.docs
+            .map((campaignDoc) =>
+              toDashboardCampaign(
+                campaignDoc.id,
+                campaignDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .sort(
+              (first, second) =>
+                second.updatedAtMs -
+                first.updatedAtMs,
+            );
+
+        setDashboardCampaigns(
+          campaigns,
+        );
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Campaigns:",
+          error,
+        );
+
+        setDashboardCampaigns([]);
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load campaigns.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignAudienceByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Leads",
+            ),
+            (snapshot) => {
+              const audience =
+                snapshot.docs
+                  .map((leadDoc) => {
+                    const data =
+                      leadDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const username =
+                      normalizeDashboardRedditUsername(
+                        data.redditUsername ||
+                          data.username ||
+                          data.displayName,
+                      );
+
+                    if (!username) {
+                      return null;
+                    }
+
+                    return {
+                      id: leadDoc.id,
+                      username,
+                      avatarUrl:
+                        cleanDashboardString(
+                          data.avatarUrl ||
+                            data.participantPicture ||
+                            data.profilePicture ||
+                            data.iconImg ||
+                            data.snoovatarImg,
+                        ) || null,
+                      outreachStatus:
+                        cleanDashboardString(
+                          data.outreachStatus,
+                        ).toLowerCase() ||
+                        "not_started",
+                      outreachSentAtMs:
+                        dashboardToMillis(
+                          data.outreachSentAt ||
+                            data.sentAt ||
+                            data.lastOutreachAt,
+                        ),
+                    };
+                  })
+                  .filter(
+                    (
+                      person,
+                    ): person is CampaignAudienceProfile =>
+                      person !== null,
+                  );
+
+              setDashboardCampaignAudienceByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    audience,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignOutreachByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const liveCampaignIds =
+      new Set(
+        dashboardCampaigns.map(
+          (campaign) =>
+            campaign.id,
+        ),
+      );
+
+    setDashboardCampaignOutreachByCampaign(
+      (current) =>
+        Object.fromEntries(
+          Object.entries(
+            current,
+          ).filter(
+            ([campaignId]) =>
+              liveCampaignIds.has(
+                campaignId,
+              ),
+          ),
+        ),
+    );
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Outreach",
+            ),
+            (snapshot) => {
+              const outreach =
+                snapshot.docs
+                  .map((outreachDoc) => {
+                    const data =
+                      outreachDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const status =
+                      cleanDashboardString(
+                        data.status,
+                      ).toLowerCase();
+
+                    const sentAtMs =
+                      dashboardToMillis(
+                        data.sentAt ||
+                          data.outreachSentAt ||
+                          data.createdAt ||
+                          data.updatedAt,
+                      );
+
+                    return {
+                      id: outreachDoc.id,
+                      campaignId:
+                        cleanDashboardString(
+                          data.campaignId,
+                        ) ||
+                        campaign.id,
+                      leadId:
+                        cleanDashboardString(
+                          data.leadId,
+                        ) ||
+                        outreachDoc.id,
+                      status,
+                      sentAtMs,
+                    };
+                  })
+                  .filter(
+                    (item) =>
+                      item.status ===
+                        "sent" &&
+                      item.sentAtMs > 0,
+                  );
+
+              setDashboardCampaignOutreachByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    outreach,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardPayments([]);
+      return;
+    }
+
+    const paymentsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Payments",
+      );
+
+    return onSnapshot(
+      paymentsRef,
+      (snapshot) => {
+        const payments =
+          snapshot.docs
+            .map(
+              (paymentDoc) =>
+                toDashboardPayment(
+                  paymentDoc.id,
+                  paymentDoc.data() as Record<
+                    string,
+                    unknown
+                  >,
+                ),
+            )
+            .filter(
+              (
+                payment,
+              ): payment is DashboardPayment =>
+                payment !== null,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first.paidAtMs -
+                second.paidAtMs,
+            );
+
+        setDashboardPayments(
+          payments,
+        );
+      },
+      (error) => {
+        console.debug(
+          "[Bantico Dashboard] Payments are not available yet:",
+          error,
+        );
+        setDashboardPayments([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let syncInFlight = false;
+    let lastSyncStartedAtMs = 0;
+
+    const runSync = async () => {
+      const nowMs = Date.now();
+
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState ===
+          "hidden" ||
+        (
+          lastSyncStartedAtMs > 0 &&
+          nowMs - lastSyncStartedAtMs <
+            DASHBOARD_SYNC_INTERVAL_MS
+        )
+      ) {
+        return;
+      }
+
+      lastSyncStartedAtMs = nowMs;
+      syncInFlight = true;
+
+      try {
+        await syncDashboardRedditChats(
+          user,
+          organisationId,
+          workspaceId,
+        );
+      } catch (error) {
+        /*
+         * Do not blank the Dashboard if a background Zernio refresh fails.
+         * Existing Firestore data remains visible; the next interval/focus
+         * will retry.
+         */
+        console.error(
+          "[Bantico Dashboard] Reddit chat sync failed:",
+          error,
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void runSync();
+    };
+
+    const handleVisibilityChange =
+      () => {
+        if (
+          document.visibilityState ===
+          "visible"
+        ) {
+          void runSync();
+        }
+      };
+
+    void runSync();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runSync();
+        },
+        DASHBOARD_SYNC_INTERVAL_MS,
+      );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+
+      window.clearInterval(
+        intervalId,
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    workspaceReady,
+    user,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardChatActivity({});
+      return;
+    }
+
+    const chatsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "redditChats",
+      );
+
+    const messageUnsubscribes =
+      new Map<
+        string,
+        () => void
+      >();
+
+    const clearMessageListeners =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+
+        messageUnsubscribes.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsRef,
+        (snapshot) => {
+          clearMessageListeners();
+
+          const chatMeta =
+            new Map<
+              string,
+              Omit<
+                DashboardChatActivity,
+                "messages"
+              >
+            >();
+
+          snapshot.docs.forEach(
+            (chatDoc) => {
+              const data =
+                chatDoc.data() as
+                  Record<
+                    string,
+                    unknown
+                  >;
+
+              const username =
+                normalizeDashboardRedditUsername(
+                  data.participantUsername ||
+                    data.redditUsername ||
+                    data.username ||
+                    data.participantName,
+                );
+
+              if (!username) {
+                return;
+              }
+
+              const meta = {
+                chatId:
+                  chatDoc.id,
+                username,
+                avatarUrl:
+                  cleanDashboardString(
+                    data.participantPicture ||
+                      data.avatarUrl ||
+                      data.profilePicture ||
+                      data.iconImg ||
+                      data.snoovatarImg,
+                  ) || null,
+                campaignId:
+                  cleanDashboardString(
+                    data.campaignId,
+                  ),
+                leadId:
+                  cleanDashboardString(
+                    data.leadId,
+                  ),
+                intent:
+                  cleanDashboardString(
+                    data.intent ||
+                      data.intentLabel ||
+                      data.replyIntent ||
+                      data.classification ||
+                      data.status,
+                  ),
+              };
+
+              chatMeta.set(
+                chatDoc.id,
+                meta,
+              );
+
+              setDashboardChatActivity(
+                (current) => ({
+                  ...current,
+                  [chatDoc.id]: {
+                    ...meta,
+                    messages:
+                      current[
+                        chatDoc.id
+                      ]?.messages ||
+                      [],
+                  },
+                }),
+              );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  collection(
+                    chatDoc.ref,
+                    "messages",
+                  ),
+                  (
+                    messagesSnapshot,
+                  ) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (
+                            messageDoc,
+                          ) =>
+                            toDashboardChatMessage(
+                              messageDoc.id,
+                              messageDoc.data() as
+                                Record<
+                                  string,
+                                  unknown
+                                >,
+                            ),
+                        )
+                        .filter(
+                          (
+                            message,
+                          ): message is DashboardChatMessage =>
+                            message !==
+                            null,
+                        )
+                        .sort(
+                          (
+                            first,
+                            second,
+                          ) =>
+                            first.atMs -
+                            second.atMs,
+                        );
+
+                    setDashboardChatActivity(
+                      (current) => ({
+                        ...current,
+                        [chatDoc.id]: {
+                          ...meta,
+                          messages,
+                        },
+                      }),
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Dashboard] Could not load Reddit messages for u/${username}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDoc.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          const liveChatIds =
+            new Set(
+              snapshot.docs.map(
+                (document) =>
+                  document.id,
+              ),
+            );
+
+          setDashboardChatActivity(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(
+                  current,
+                ).filter(
+                  ([chatId]) =>
+                    liveChatIds.has(
+                      chatId,
+                    ),
+                ),
+              ),
+          );
+        },
+        (error) => {
+          console.error(
+            "[Bantico Dashboard] Could not listen to redditChats:",
+            error,
+          );
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessageListeners();
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  const runLeadDiscovery = async () => {
+    if (
+      !leadDiscoveryReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardLeadDiscoveryRunning
+    ) {
+      return;
+    }
+
+    setDashboardLeadDiscoveryRunning(true);
+    setDashboardLeadsError("");
+    setDashboardLeadsStatus(
+      "Scanning Reddit posts and comments for 80%+ matches…",
+    );
+
+    try {
+      // Use the exact Firebase app that owns the current Auth session.
+      // This avoids accidentally invoking Functions from a different/default app.
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const findLeads = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+        },
+        FindLeadsAutomaticallyResponse
+      >(
+        functions,
+        "findLeadsAutomatically",
+        {
+          // The backend lead-discovery function can run for up to 300 seconds.
+          // Firebase callable clients otherwise time out much earlier by default.
+          timeout: 330_000,
+        },
+      );
+
+      const response = await findLeads({
+        organisationId,
+        workspaceId,
+      });
+
+      const backendData = response.data || {};
+
+      if (backendData.skipped) {
+        const reason = String(
+          backendData.reason || "",
+        );
+
+        const message =
+          reason === "reddit_not_connected"
+            ? "Reddit is not connected. Connect Reddit before running lead discovery."
+            : reason === "business_profile_missing"
+              ? "Complete your Business Profile in Settings before running."
+              : reason === "no_search_signals"
+                ? "Bantico could not create search signals from your Business Profile."
+                : reason === "workspace_not_found"
+                  ? "The Bantico workspace could not be found."
+                  : "Lead discovery was skipped.";
+
+        setDashboardLeadsError(message);
+        setDashboardLeadsStatus("");
+        return;
+      }
+
+      // Show returned leads immediately. The Firestore listener will keep this
+      // list authoritative as the backend finishes persisting the same leads.
+      const returnedLeads = Array.isArray(backendData.leads)
+        ? backendData.leads
+            .map((raw, index) => {
+              const username = normalizeDashboardRedditUsername(
+                raw.redditUsername ?? raw.username,
+              );
+
+              return toDashboardLead(
+                cleanDashboardString(raw.id ?? raw.leadId) ||
+                  username ||
+                  `backend-${index}`,
+                raw,
+              );
+            })
+            .filter(
+              (lead) =>
+                Boolean(lead.redditUsername) &&
+                lead.matchScore >= 80,
+            )
+        : [];
+
+      if (returnedLeads.length > 0) {
+        // Replace the visible list immediately with the leads returned by this run.
+        // The Firestore listener then keeps the dashboard ordered by lastFoundAt,
+        // so the newest qualified leads remain at the top instead of old high scores.
+        setDashboardLeads(
+          returnedLeads.slice(0, 50),
+        );
+      }
+
+      const newLeadCount = Number(
+        backendData.resultCount ?? returnedLeads.length ?? 0,
+      );
+
+      const scannedEvidence =
+        Number(backendData.postCandidateCount || 0) +
+        Number(backendData.commentCandidateCount || 0);
+
+      const creditCopy = backendData.aiCreditsBypassed
+        ? "Admin run — no credit used."
+        : `${Number(
+            backendData.creditsCharged ?? 1,
+          )} credit used.`;
+
+      if (newLeadCount > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
+        );
+      } else if (scannedEvidence > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
+        );
+      } else {
+        setDashboardLeadsStatus(
+          `Run finished. No qualifying Reddit candidates were found. ${creditCopy}`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Lead discovery Run failed:",
+        error,
+      );
+
+      const errorCode =
+        error &&
+        typeof error === "object" &&
+        "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Lead discovery failed. The Run credit was not charged.";
+
+      setDashboardLeadsError(
+        errorCode
+          ? `${message} (${errorCode})`
+          : message,
+      );
+      setDashboardLeadsStatus("");
+    } finally {
+      setDashboardLeadDiscoveryRunning(false);
+    }
+  };
+
+  const campaignDmCount =
+    dashboardCampaigns.reduce(
+      (total, campaign) =>
+        total +
+        campaign.dmsSent,
+      0,
+    );
+
+  const leadByUsername =
+    new Map(
+      dashboardLeads.map(
+        (lead) => [
+          lead.redditUsername.toLowerCase(),
+          lead,
+        ],
+      ),
+    );
+
+  const realCampaignReplies =
+    Object.values(
+      dashboardChatActivity,
+    )
+      .map((chat) => {
+        const usernameKey =
+          chat.username.toLowerCase();
+
+        const lead =
+          (
+            chat.leadId
+              ? dashboardLeads.find(
+                  (candidate) =>
+                    candidate.id ===
+                    chat.leadId,
+                )
+              : undefined
+          ) ||
+          leadByUsername.get(
+            usernameKey,
+          );
+
+        if (
+          !lead ||
+          !lead.campaignId
+        ) {
+          return null;
+        }
+
+        /*
+         * The campaign sender writes campaignId/leadId onto redditChats.
+         * Prefer those exact links; username is only a compatibility
+         * fallback for chats created before those fields existed.
+         */
+        if (
+          chat.leadId &&
+          chat.leadId !==
+            lead.id
+        ) {
+          return null;
+        }
+
+        if (
+          chat.campaignId &&
+          chat.campaignId !==
+            lead.campaignId
+        ) {
+          return null;
+        }
+
+        const campaignSendAtMs =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "outgoing" &&
+                (
+                  message.source ===
+                    "campaign_outreach" ||
+                  message.campaignId ===
+                    lead.campaignId ||
+                  message.leadId ===
+                    lead.id
+                ),
+            )
+            .map(
+              (message) =>
+                message.atMs,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first -
+                second,
+            )[0] ||
+          lead.outreachSentAtMs ||
+          0;
+
+        const incomingAfterSend =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "incoming" &&
+                (
+                  !campaignSendAtMs ||
+                  message.atMs >=
+                    campaignSendAtMs
+                ),
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                second.atMs -
+                first.atMs,
+            )[0];
+
+        if (!incomingAfterSend) {
+          return null;
+        }
+
+        const status =
+          dashboardReplyStatus(
+            lead,
+            chat,
+            incomingAfterSend.text,
+          );
+
+        return {
+          id:
+            `${chat.chatId}:${incomingAfterSend.id}`,
+          leadId:
+            lead.id,
+          username:
+            lead.redditUsername,
+          copy:
+            incomingAfterSend.text,
+          status,
+          tone:
+            replyTone(status),
+          avatarUrl:
+            chat.avatarUrl ||
+            lead.avatarUrl,
+          atMs:
+            incomingAfterSend.atMs,
+        };
+      })
+      .filter(
+        (
+          reply,
+        ): reply is DashboardReply & {
+          leadId: string;
+        } =>
+          reply !== null,
+      );
+
+  /*
+   * One prospect counts once in Dashboard reply metrics even if they send
+   * several inbound messages. Recent responses still shows the latest
+   * inbound message from that person.
+   */
+  const latestReplyByLead =
+    new Map<
+      string,
+      DashboardReply
+    >();
+
+  realCampaignReplies.forEach(
+    (reply) => {
+      const current =
+        latestReplyByLead.get(
+          reply.leadId,
+        );
+
+      if (
+        !current ||
+        reply.atMs >
+          current.atMs
+      ) {
+        latestReplyByLead.set(
+          reply.leadId,
+          reply,
+        );
+      }
+    },
+  );
+
+  const dashboardReplies: DashboardReply[] =
+    Array.from(
+      latestReplyByLead.values(),
+    ).sort(
+      (first, second) =>
+        second.atMs -
+        first.atMs,
+    );
+
+  const interestedLeadIds =
+    new Set<string>();
+
+  const meetingLeadIds =
+    new Set<string>();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const matchingChats =
+        Object.values(
+          dashboardChatActivity,
+        ).filter(
+          (chat) =>
+            (
+              chat.leadId &&
+              chat.leadId ===
+                lead.id
+            ) ||
+            chat.username.toLowerCase() ===
+              lead.redditUsername.toLowerCase(),
+        );
+
+      const combined =
+        [
+          lead.outreachStatus,
+          lead.status,
+          lead.lastReplyStatus,
+          ...matchingChats.map(
+            (chat) =>
+              chat.intent,
+          ),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+
+      if (
+        combined.includes(
+          "meeting",
+        ) ||
+        combined.includes(
+          "booked",
+        )
+      ) {
+        meetingLeadIds.add(
+          lead.id,
+        );
+        interestedLeadIds.add(
+          lead.id,
+        );
+        return;
+      }
+
+      if (
+        combined.includes(
+          "interested",
+        ) ||
+        combined.includes(
+          "positive",
+        ) ||
+        combined.includes(
+          "qualified",
+        ) ||
+        combined.includes(
+          "pricing",
+        ) ||
+        combined.includes(
+          "demo",
+        )
+      ) {
+        interestedLeadIds.add(
+          lead.id,
+        );
+      }
+    },
+  );
+
+  /*
+   * Canonical first-outreach source:
+   * Campaigns/{campaignId}/Outreach/{leadId}
+   *
+   * markOutreachSuccess writes one successful send record here immediately,
+   * so the Dashboard does not have to wait for redditChats to sync before the
+   * "Outreach sent" / "DMs sent" number updates.
+   */
+  const canonicalSendByKey = new Map<string, number>();
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        outreach.status !== "sent" ||
+        !outreach.sentAtMs
+      ) {
+        return;
+      }
+
+      const key =
+        outreach.leadId
+          ? `lead:${outreach.leadId}`
+          : `outreach:${outreach.campaignId}:${outreach.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          outreach.sentAtMs,
+        );
+      }
+    });
+
+  /*
+   * Compatibility fallback #1: canonical redditChats/messages.
+   * New campaign sends contain the same leadId, so this deduplicates against
+   * the Outreach document instead of counting the same DM twice.
+   */
+  const campaignOutreachSendEvents =
+    Object.values(dashboardChatActivity)
+      .flatMap((chat) =>
+        chat.messages
+          .filter(
+            (message) =>
+              message.direction === "outgoing" &&
+              (
+                message.source === "campaign_outreach" ||
+                Boolean(message.campaignId) ||
+                Boolean(message.leadId)
+              ),
+          )
+          .map((message) => ({
+            key:
+              message.leadId
+                ? `lead:${message.leadId}`
+                : message.campaignId
+                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
+                  : `chat:${chat.chatId}:message:${message.id}`,
+            atMs: message.atMs,
+          })),
+      );
+
+  campaignOutreachSendEvents.forEach((event) => {
+    if (!canonicalSendByKey.has(event.key)) {
+      canonicalSendByKey.set(
+        event.key,
+        event.atMs,
+      );
+    }
+  });
+
+  /*
+   * Compatibility fallback #2: Campaign-local Leads.
+   * Keep this for older campaigns that predate Outreach audit documents.
+   */
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (
+        !lead.outreachSentAtMs &&
+        lead.outreachStatus !== "sent"
+      ) {
+        return;
+      }
+
+      if (!lead.outreachSentAtMs) {
+        return;
+      }
+
+      const key =
+        `lead:${lead.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          lead.outreachSentAtMs,
+        );
+      }
+    });
+
+  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
+  dashboardLeads.forEach((lead) => {
+    if (!lead.outreachSentAtMs) return;
+
+    const key = `lead:${lead.id}`;
+    if (!canonicalSendByKey.has(key)) {
+      canonicalSendByKey.set(key, lead.outreachSentAtMs);
+    }
+  });
+
+  const canonicalCampaignSendTimes =
+    Array.from(canonicalSendByKey.values());
+
+  const earliestDashboardEventMs =
+    [
+      ...dashboardLeads.flatMap(
+        (lead) => [
+          lead.foundAtMs,
+          lead.outreachSentAtMs,
+          lead.lastReplyAtMs,
+        ],
+      ),
+      ...canonicalCampaignSendTimes,
+      ...dashboardReplies.map(
+        (reply) =>
+          reply.atMs,
+      ),
+      ...dashboardPayments.map(
+        (payment) =>
+          payment.paidAtMs,
+      ),
+    ]
+      .filter(
+        (value) =>
+          Number.isFinite(
+            value,
+          ) &&
+          value > 0,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) =>
+          first -
+          second,
+      )[0] ||
+    Date.now();
+
+  const dashboardPeriodRange =
+    getDashboardPeriodRange(
+      period,
+      earliestDashboardEventMs,
+    );
+
+  const periodLeads =
+    dashboardLeads.filter(
+      (lead) =>
+        inDashboardPeriod(
+          lead.foundAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        inDashboardPeriod(
+          reply.atMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodInterestedUsers =
+    new Set(
+      periodReplies
+        .filter(
+          (reply) =>
+            reply.status ===
+              "Interested" ||
+            reply.status ===
+              "Meeting",
+        )
+        .map(
+          (reply) =>
+            reply.username
+              .toLowerCase(),
+        ),
+    );
+
+  const periodPayments =
+    dashboardPayments.filter(
+      (payment) =>
+        inDashboardPeriod(
+          payment.paidAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodRevenue =
+    periodPayments.reduce(
+      (
+        total,
+        payment,
+      ) =>
+        total +
+        payment.amount,
+      0,
+    );
+
+  const revenueCurrency =
+    periodPayments[0]
+      ?.currency ||
+    "USD";
+
+  const periodDmCount =
+    canonicalCampaignSendTimes.filter((sentAtMs) =>
+      inDashboardPeriod(
+        sentAtMs,
+        dashboardPeriodRange,
+      ),
+    ).length;
+
+  /*
+   * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
+   * period metric. A prospect who became interested yesterday is still
+   * part of today's pipeline until they are closed/disqualified.
+   *
+   * Keep the top KPI row period-filtered, but the pipeline card uses the
+   * full current Interested/Meeting set.
+   */
+  const currentPipelineReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        reply.status ===
+          "Interested" ||
+        reply.status ===
+          "Meeting",
+    );
+
+  const currentPipelineUsers =
+    new Set(
+      currentPipelineReplies.map(
+        (reply) =>
+          reply.username
+            .toLowerCase(),
+      ),
+    );
+
+  const currentPipelineInterestedAtMs =
+    currentPipelineReplies.map(
+      (reply) =>
+        reply.atMs,
+    );
+
+  const dashboardStats: DashboardStats = {
+    leadsFound:
+      periodLeads.length,
+    dmsSent:
+      periodDmCount,
+    postsPublished: 0,
+    commentsPosted: 0,
+    replies:
+      periodReplies.length,
+    interested:
+      periodInterestedUsers.size,
+    revenue:
+      periodRevenue,
+    revenueCurrency,
+    replyRate:
+      periodDmCount > 0
+        ? (
+            periodReplies.length /
+            periodDmCount
+          ) * 100
+        : 0,
+  };
+
+  const openCampaignModal = () => {
+    setCampaignModalResetKey((current) => current + 1);
+    setCampaignModalOpen(true);
+  };
+
+  const closeCampaignModal = () => {
+    setCampaignModalOpen(false);
+  };
+
+  const periodGroups = [
+    ["Today", "Yesterday", "This week", "This month", "This year"],
+    ["7 days", "30 days", "6 months", "12 months"],
+    ["All time"],
+  ];
+
+  const activeCampaignCount =
+    dashboardCampaigns.filter((campaign) => campaign.active).length;
+
+  const periodInterestedReplies =
+    periodReplies.filter(
+      (reply) =>
+        reply.status === "Interested" ||
+        reply.status === "Meeting",
+    );
+
+  const bucketStart =
+    dashboardPeriodRange.start > 0
+      ? dashboardPeriodRange.start
+      : earliestDashboardEventMs;
+
+  const bucketEnd =
+    Math.max(
+      dashboardPeriodRange.end,
+      bucketStart + 1,
+    );
+
+  const buildBuckets = (
+    events: Array<{ atMs: number; value?: number }>,
+    bucketCount = 12,
+  ) => {
+    const buckets =
+      Array.from(
+        { length: bucketCount },
+        () => 0,
+      );
+
+    const duration =
+      Math.max(
+        1,
+        bucketEnd - bucketStart,
+      );
+
+    events.forEach((event) => {
+      if (
+        !event.atMs ||
+        event.atMs < bucketStart ||
+        event.atMs >= bucketEnd
+      ) {
+        return;
+      }
+
+      const position =
+        (event.atMs - bucketStart) /
+        duration;
+
+      const bucketIndex =
+        Math.min(
+          bucketCount - 1,
+          Math.max(
+            0,
+            Math.floor(
+              position * bucketCount,
+            ),
+          ),
+        );
+
+      buckets[bucketIndex] +=
+        Number.isFinite(event.value)
+          ? Number(event.value)
+          : 1;
+    });
+
+    return buckets;
+  };
+
+  const leadBuckets =
+    buildBuckets(
+      periodLeads.map((lead) => ({
+        atMs: lead.foundAtMs,
+      })),
+    );
+
+  const dmBuckets =
+    buildBuckets(
+      canonicalCampaignSendTimes.map(
+        (atMs) => ({ atMs }),
+      ),
+    );
+
+  const replyBuckets =
+    buildBuckets(
+      periodReplies.map((reply) => ({
+        atMs: reply.atMs,
+      })),
+    );
+
+  const interestedBuckets =
+    buildBuckets(
+      periodInterestedReplies.map(
+        (reply) => ({
+          atMs: reply.atMs,
+        }),
+      ),
+    );
+
+  const revenueBuckets =
+    buildBuckets(
+      periodPayments.map((payment) => ({
+        atMs: payment.paidAtMs,
+        value: payment.amount,
+      })),
+    );
+
+  const metricCards = [
+    {
+      label: "Leads found",
+      value: String(dashboardStats.leadsFound),
+      values: leadBuckets,
+    },
+    {
+      label: "DMs sent",
+      value: String(dashboardStats.dmsSent),
+      values: dmBuckets,
+    },
+    {
+      label: "Replies",
+      value: String(dashboardStats.replies),
+      values: replyBuckets,
+    },
+    {
+      label: "Interested",
+      value: String(dashboardStats.interested),
+      values: interestedBuckets,
+    },
+    {
+      label: "Reply rate",
+      value: `${dashboardStats.replyRate.toFixed(
+        dashboardStats.replyRate % 1 === 0
+          ? 0
+          : 1,
+      )}%`,
+      values: replyBuckets,
+    },
+    {
+      label: "Revenue",
+      value: new Intl.NumberFormat(
+        "en-US",
+        {
+          style: "currency",
+          currency:
+            dashboardStats.revenueCurrency ||
+            "USD",
+          maximumFractionDigits: 0,
+        },
+      ).format(
+        dashboardStats.revenue,
+      ),
+      values: revenueBuckets,
+    },
+  ];
+
+
+  return (
+    <>
+      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+
+      <div className="v-page">
+        <div className="v-root">
+          <main className="dm-page-shell">
+            <header className="dm-page-header">
+              <div>
+                <h1 className="dm-page-title">
+                  DM Outreach
+                </h1>
+
+                <p className="dm-page-subtitle">
+                  Run Reddit outreach, monitor conversations, and see what converts.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="dm-create-button"
+                onClick={openCampaignModal}
+                disabled={!canEdit}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M7 2.5V11.5M2.5 7H11.5"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                Start campaign
+              </button>
+            </header>
+
+            <section>
+              <div className="dm-summary-row">
+                <div className="dm-summary-copy">
+                  <span>
+                    <strong>
+                      {dashboardStats.dmsSent}
+                    </strong>{" "}
+                    Outreach sent
+                  </span>
+
+                  <span>
+                    <strong>
+                      {dashboardStats.replyRate.toFixed(
+                        dashboardStats.replyRate % 1 === 0
+                          ? 0
+                          : 1,
+                      )}%
+                    </strong>{" "}
+                    Reply rate
+                  </span>
+                </div>
+
+                <div className="dm-summary-actions">
+                  <div className="dm-running-status">
+                    <span
+                      className={`dm-running-dot ${
+                        acquisitionRunning
+                          ? "live"
+                          : ""
+                      }`}
+                    />
+                    {acquisitionRunning
+                      ? "Running"
+                      : "Stopped"}
+                  </div>
+
+                  <div
+                    className="acquisition-switch"
+                    role="group"
+                    aria-label="DM outreach control"
+                  >
+                    <span
+                      className={`acquisition-switch-pill ${
+                        acquisitionRunning
+                          ? "run"
+                          : "stop"
+                      }`}
+                      aria-hidden="true"
+                    />
+
+                    <button
+                      type="button"
+                      className={`acquisition-switch-button ${
+                        acquisitionRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setAcquisitionRunning(
+                          true,
+                        )
+                      }
+                      aria-pressed={
+                        acquisitionRunning
+                      }
+                      aria-label="Run DM outreach"
+                      title="Run DM outreach"
+                    >
+                      <Play
+                        className="h-[14px] w-[14px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`acquisition-switch-button ${
+                        !acquisitionRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      onClick={() =>
+                        setAcquisitionRunning(
+                          false,
+                        )
+                      }
+                      aria-pressed={
+                        !acquisitionRunning
+                      }
+                      aria-label="Stop DM outreach"
+                      title="Stop DM outreach"
+                    >
+                      <Square
+                        className="h-[13px] w-[13px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
+
+                  <div
+                    className="dm-period-wrap"
+                    onBlur={(event) => {
+                      if (
+                        !event.currentTarget.contains(
+                          event.relatedTarget as
+                            | Node
+                            | null,
+                        )
+                      ) {
+                        setPeriodOpen(false);
+                      }
+                    }}
+                  >
+                    <button
+                      className="dm-period-button"
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={periodOpen}
+                      onClick={() =>
+                        setPeriodOpen(
+                          (open) => !open,
+                        )
+                      }
+                    >
+                      {period} <Chevron />
+                    </button>
+
+                    {periodOpen ? (
+                      <div
+                        className="period-menu"
+                        role="menu"
+                        aria-label="Period"
+                      >
+                        {periodGroups.map(
+                          (
+                            group,
+                            groupIndex,
+                          ) => (
+                            <React.Fragment
+                              key={groupIndex}
+                            >
+                              <div
+                                className="period-menu-group"
+                                role="group"
+                              >
+                                {groupIndex ===
+                                0 ? (
+                                  <div className="period-menu-label">
+                                    Period
+                                  </div>
+                                ) : null}
+
+                                {group.map(
+                                  (option) => (
+                                    <button
+                                      key={
+                                        option
+                                      }
+                                      type="button"
+                                      className="period-menu-item"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setPeriod(
+                                          option,
+                                        );
+                                        setPeriodOpen(
+                                          false,
+                                        );
+                                      }}
+                                    >
+                                      <span className="period-menu-item-inner">
+                                        <span>
+                                          {
+                                            option
+                                          }
+                                        </span>
+
+                                        {period ===
+                                        option ? (
+                                          <span
+                                            className="period-menu-selected-dot"
+                                            aria-hidden="true"
+                                          />
+                                        ) : null}
+                                      </span>
+                                    </button>
+                                  ),
+                                )}
+                              </div>
+
+                              {groupIndex <
+                              periodGroups.length -
+                                1 ? (
+                                <div
+                                  className="period-menu-separator"
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                            </React.Fragment>
+                          ),
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="dm-metrics-scroll">
+                <div className="dm-metrics-row">
+                  {metricCards.map(
+                    (metric) => (
+                      <DmMetricCard
+                        key={metric.label}
+                        label={metric.label}
+                        value={metric.value}
+                        values={metric.values}
+                        rangeStartMs={bucketStart}
+                        rangeEndMs={bucketEnd}
+                        period={period}
+                      />
+                    ),
+                  )}
+                </div>
+              </div>
+            </section>
+
+            <section className="dm-performance-section">
+              <div className="dm-section-heading">
+                <h2>Performance</h2>
+                <span>{period}</span>
+              </div>
+
+              <div className="dm-chart-frame">
+                <Charts
+                  key={period}
+                  timeline="today"
+                  rangeStartMs={
+                    dashboardPeriodRange.start
+                  }
+                  rangeEndMs={
+                    dashboardPeriodRange.end
+                  }
+                  rangeLabel={period}
+                  organisationId={
+                    organisationId
+                  }
+                  workspaceId={
+                    workspaceId
+                  }
+                />
+              </div>
+            </section>
+
+            <section className="dm-reports-section">
+              <div className="dm-section-heading">
+                <h2>Reports</h2>
+                <span>
+                  {activeCampaignCount}{" "}
+                  {activeCampaignCount === 1
+                    ? "campaign running"
+                    : "campaigns running"}
+                </span>
+              </div>
+
+              <div className="dm-reports-scroll">
+                <div className="dm-reports-row">
+                  <ActiveCampaignsCard
+                    campaigns={
+                      dashboardCampaigns
+                    }
+                    leads={dashboardLeads}
+                    audienceByCampaign={
+                      dashboardCampaignAudienceByCampaign
+                    }
+                    loading={
+                      dashboardCampaignsLoading
+                    }
+                    error={
+                      dashboardCampaignsError
+                    }
+                  />
+
+                  <AcquisitionStatusCard
+                    activeCampaigns={
+                      activeCampaignCount
+                    }
+                    leadDiscoveryRunning={
+                      dashboardLeadDiscoveryRunning
+                    }
+                  />
+
+                  <SentActivityCard
+                    postsPublished={
+                      dashboardStats.dmsSent
+                    }
+                    commentsPosted={0}
+                  />
+
+                  <OutreachSentCard
+                    value={
+                      dashboardStats.dmsSent
+                    }
+                  />
+
+                  <ActiveConversationsCard
+                    replies={
+                      dashboardStats.replies
+                    }
+                    outreachSent={
+                      dashboardStats.dmsSent
+                    }
+                  />
+
+                  <PerformanceStatCard
+                    title="Queue"
+                    value={String(
+                      dashboardLeads.length,
+                    )}
+                    detail="Prospects selected for upcoming DM outreach"
+                  />
+
+                  <InterestedLeadsCard
+                    leads={dashboardLeads}
+                    loading={
+                      dashboardLeadsLoading
+                    }
+                    running={
+                      dashboardLeadDiscoveryRunning
+                    }
+                    error={
+                      dashboardLeadsError
+                    }
+                    status={
+                      dashboardLeadsStatus
+                    }
+                    canRun={
+                      leadDiscoveryReady
+                    }
+                    onRun={
+                      runLeadDiscovery
+                    }
+                  />
+
+                  <LatestRepliesCard
+                    replies={dashboardReplies}
+                  />
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+
+      <CreateCampaignModal
+        key={`dashboard-create-campaign-${campaignModalResetKey}`}
+        open={campaignModalOpen}
+        hasCampaigns={
+          dashboardCampaigns.length > 0
+        }
+        canEdit={canEdit}
+        user={user}
+        organisationId={organisationId}
+        workspaceId={workspaceId}
+        role={role}
+        workspaceReady={workspaceReady}
+        resetKey={campaignModalResetKey}
+        onClose={closeCampaignModal}
+        onCreated={() => {
+          setCampaignModalOpen(false);
+          setCampaignModalResetKey(
+            (current) => current + 1,
+          );
+        }}
+      />
+    </>
+  );
 }
 
 

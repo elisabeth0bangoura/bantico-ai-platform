@@ -31,7 +31,6 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../WorkspaceContext";
-import Charts from "./Charts";
 import CreateCampaignModal from "./CreateCampaignModal";
 
 type CampaignStatus = "active" | "paused" | "completed";
@@ -2405,42 +2404,46 @@ svg {
 
 .sb-campaign-metrics-scroll {
   width:100%;
-  overflow:visible;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.sb-campaign-metrics-scroll::-webkit-scrollbar {
+  display:none;
 }
 
 .sb-campaign-metrics-row {
+  min-width:max-content;
   width:100%;
-  display:grid;
-  grid-template-columns:repeat(5,minmax(0,1fr));
-  gap:8px;
+  display:flex;
   align-items:stretch;
+  gap:0;
+  border:1px solid rgba(24,25,37,.105);
+  border-radius:8px;
+  overflow:hidden;
+  background:#fff;
 }
 
 .sb-campaign-metric-card {
-  min-width:0;
-  min-height:112px;
-  overflow:hidden;
+  width:max(250px,20vw);
+  min-width:250px;
+  height:198px;
+  flex:1 0 250px;
   display:flex;
   flex-direction:column;
-  border:1px solid rgba(24,25,37,.12);
-  border-radius:8px;
+  padding:14px 14px 11px;
   background:#fff;
   color:var(--fg-4);
-  box-shadow:0 1px 2px rgba(0,0,0,.035);
-  transition:
-    background-color .12s ease,
-    border-color .12s ease,
-    box-shadow .12s ease;
+  border-right:1px solid rgba(24,25,37,.085);
 }
 
-.sb-campaign-metric-card:hover {
-  background:#fafafa;
-  border-color:rgba(24,25,37,.16);
+.sb-campaign-metric-card:last-child {
+  border-right:0;
 }
 
 .sb-campaign-metric-card-header {
-  min-height:42px;
-  padding:14px 16px 0;
   display:flex;
   align-items:flex-start;
   justify-content:space-between;
@@ -2448,120 +2451,117 @@ svg {
 }
 
 .sb-campaign-metric-label {
-  min-width:0;
-  color:var(--fg-2);
+  color:var(--fg-3);
   font-family:var(--font-mono);
   font-size:10px;
   line-height:14px;
-  font-weight:500;
-  letter-spacing:.07em;
+  font-weight:600;
+  letter-spacing:.11em;
   text-transform:uppercase;
 }
 
-.sb-campaign-metric-card-body {
-  flex:1;
-  padding:7px 16px 16px;
-  display:flex;
-  align-items:flex-start;
-}
-
 .sb-campaign-metric-value {
+  margin-top:3px;
   color:var(--fg-4);
   font-size:20px;
   line-height:28px;
-  font-weight:400;
-  font-variant-numeric:tabular-nums;
-  letter-spacing:-.015em;
-}
-
-@media (max-width:1280px) {
-  .sb-campaign-metrics-row {
-    grid-template-columns:repeat(3,minmax(0,1fr));
-  }
-}
-
-@media (max-width:820px) {
-  .sb-campaign-metrics-row {
-    grid-template-columns:repeat(2,minmax(0,1fr));
-  }
-}
-
-@media (max-width:640px) {
-  .sb-campaign-metrics-row {
-    grid-template-columns:1fr;
-  }
-}
-
-.sb-campaign-performance-section {
-  width:100%;
-}
-
-.sb-campaign-section-heading {
-  width:100%;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:18px;
-  margin-bottom:12px;
-}
-
-.sb-campaign-section-heading h2 {
-  margin:0;
-  color:var(--fg-4);
-  font-size:16px;
-  line-height:22px;
   font-weight:500;
+  font-variant-numeric:tabular-nums;
 }
 
-.sb-campaign-section-heading span {
+.sb-campaign-metric-meta {
   color:var(--fg-2);
-  font-size:12px;
+  font-size:10px;
+  line-height:14px;
+  white-space:nowrap;
+  text-align:right;
 }
 
-.sb-campaign-chart-frame {
-  width:100%;
-  min-height:390px;
+.sb-campaign-mini-chart {
+  position:relative;
+  min-height:0;
+  flex:1;
+  margin-top:8px;
   overflow:hidden;
-  border:1px solid rgba(24,25,37,.105);
-  border-radius:8px;
-  background:#fff;
 }
 
-.sb-campaign-chart-frame .chart-shell {
-  width:100%;
-  height:390px;
-  margin:0;
+.sb-campaign-mini-grid {
+  position:absolute;
+  inset:0 0 22px;
+  display:grid;
+  grid-template-rows:repeat(3,1fr);
+  pointer-events:none;
 }
 
-.sb-campaign-empty-performance {
+.sb-campaign-mini-grid > span {
+  border-top:1px dashed rgba(24,25,37,.07);
+}
+
+.sb-campaign-mini-bars {
+  position:absolute;
+  left:0;
+  right:0;
+  top:7px;
+  bottom:22px;
+  display:grid;
+  grid-template-columns:repeat(12,minmax(0,1fr));
+  gap:4px;
+  align-items:end;
+}
+
+.sb-campaign-mini-bar-slot {
   width:100%;
-  min-height:150px;
+  height:100%;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+}
+
+.sb-campaign-mini-bar {
+  width:100%;
+  min-height:2px;
+  border-radius:2px 2px 0 0;
+  background:#45cf93;
+  opacity:.92;
+}
+
+.sb-campaign-mini-bar.empty {
+  height:2px !important;
+  background:rgba(24,25,37,.075);
+  opacity:1;
+}
+
+.sb-campaign-mini-empty {
+  position:absolute;
+  inset:0 0 22px;
   display:flex;
   align-items:center;
   justify-content:center;
-  padding:28px;
-  border:1px solid rgba(24,25,37,.105);
-  border-radius:8px;
-  background:#fff;
-  text-align:center;
+  color:var(--fg-1);
+  font-size:10px;
+  line-height:14px;
 }
 
-.sb-campaign-empty-performance-copy {
-  max-width:430px;
+.sb-campaign-mini-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
 }
 
-.sb-campaign-empty-performance-title {
-  color:var(--fg-4);
-  font-size:14px;
-  line-height:20px;
-  font-weight:500;
-}
-
-.sb-campaign-empty-performance-text {
-  margin-top:4px;
-  color:var(--fg-2);
-  font-size:12px;
-  line-height:18px;
+@media (max-width:1280px) {
+  .sb-campaign-metric-card {
+    min-width:230px;
+    flex-basis:230px;
+  }
 }
 
 .sb-campaign-list-heading {
@@ -3114,6 +3114,128 @@ function getPerformanceFilterIcon(key: PerformanceFilterKey) {
   }
 }
 
+function formatCampaignMetricAxis(
+  timestamp: number,
+  period: CampaignPeriod,
+) {
+  const date = new Date(timestamp);
+
+  if (period === "24 hours") {
+    return date.toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function buildCampaignMetricBuckets(
+  campaigns: Campaign[],
+  getValue: (campaign: Campaign) => number,
+  rangeStartMs: number,
+  rangeEndMs: number,
+) {
+  const bucketCount = 12;
+  const values = Array.from({ length: bucketCount }, () => 0);
+  const duration = Math.max(1, rangeEndMs - rangeStartMs);
+
+  campaigns.forEach((campaign) => {
+    const timestamp = campaign.updatedAtMs;
+    const value = Math.max(0, getValue(campaign));
+
+    if (!timestamp || timestamp < rangeStartMs || timestamp > rangeEndMs || value <= 0) {
+      return;
+    }
+
+    const ratio = (timestamp - rangeStartMs) / duration;
+    const index = Math.min(
+      bucketCount - 1,
+      Math.max(0, Math.floor(ratio * bucketCount)),
+    );
+
+    values[index] += value;
+  });
+
+  return values;
+}
+
+function CampaignMetricCard({
+  label,
+  value,
+  values,
+  period,
+  rangeStartMs,
+  rangeEndMs,
+}: {
+  label: string;
+  value: string;
+  values: number[];
+  period: CampaignPeriod;
+  rangeStartMs: number;
+  rangeEndMs: number;
+}) {
+  const maxValue = Math.max(...values, 0);
+  const hasData = maxValue > 0;
+
+  return (
+    <div className="sb-campaign-metric-card">
+      <div className="sb-campaign-metric-card-header">
+        <div>
+          <div className="sb-campaign-metric-label">{label}</div>
+          <div className="sb-campaign-metric-value">{value}</div>
+        </div>
+
+        <div className="sb-campaign-metric-meta">{period}</div>
+      </div>
+
+      <div className="sb-campaign-mini-chart">
+        <div className="sb-campaign-mini-grid" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </div>
+
+        {hasData ? (
+          <div className="sb-campaign-mini-bars" aria-hidden="true">
+            {values.map((barValue, index) => {
+              const height =
+                barValue > 0
+                  ? Math.max(8, Math.round((barValue / maxValue) * 100))
+                  : 2;
+
+              return (
+                <span
+                  className="sb-campaign-mini-bar-slot"
+                  key={`${label}-${index}`}
+                  title={`${label}: ${barValue}`}
+                >
+                  <span
+                    className={`sb-campaign-mini-bar ${
+                      barValue <= 0 ? "empty" : ""
+                    }`}
+                    style={{ height: `${height}%` }}
+                  />
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="sb-campaign-mini-empty">No activity yet</div>
+        )}
+
+        <div className="sb-campaign-mini-axis">
+          <span>{formatCampaignMetricAxis(rangeStartMs, period)}</span>
+          <span>{formatCampaignMetricAxis(rangeEndMs, period)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function CampaignPerformanceTop({
   campaigns,
   payments,
@@ -3155,15 +3277,40 @@ function CampaignPerformanceTop({
     };
   }, [periodOpen]);
 
-  const totalLeads = campaigns.reduce((sum, campaign) => sum + campaign.leads, 0);
-  const totalSent = campaigns.reduce((sum, campaign) => sum + campaign.sent, 0);
-  const totalReplies = campaigns.reduce((sum, campaign) => sum + campaign.replies, 0);
-  const totalInterested = campaigns.reduce(
+  const range = useMemo(
+    () => getCampaignPeriodRange(period),
+    [period],
+  );
+
+  const campaignsInPeriod = useMemo(
+    () =>
+      campaigns.filter((campaign) => {
+        if (!campaign.updatedAtMs) return true;
+        return (
+          campaign.updatedAtMs >= range.start &&
+          campaign.updatedAtMs <= range.end
+        );
+      }),
+    [campaigns, range.start, range.end],
+  );
+
+  const totalLeads = campaignsInPeriod.reduce(
+    (sum, campaign) => sum + campaign.leads,
+    0,
+  );
+  const totalSent = campaignsInPeriod.reduce(
+    (sum, campaign) => sum + campaign.sent,
+    0,
+  );
+  const totalReplies = campaignsInPeriod.reduce(
+    (sum, campaign) => sum + campaign.replies,
+    0,
+  );
+  const totalInterested = campaignsInPeriod.reduce(
     (sum, campaign) => sum + campaign.interested,
     0,
   );
-
-  const totalMeetings = campaigns.reduce(
+  const totalMeetings = campaignsInPeriod.reduce(
     (sum, campaign) => sum + campaign.meetings,
     0,
   );
@@ -3183,36 +3330,51 @@ function CampaignPerformanceTop({
     {
       label: "Leads found",
       value: String(totalLeads),
-      values: campaigns.map(
+      values: buildCampaignMetricBuckets(
+        campaignsInPeriod,
         (campaign) => campaign.leads,
+        range.start,
+        range.end,
       ),
     },
     {
       label: "DMs sent",
       value: String(totalSent),
-      values: campaigns.map(
+      values: buildCampaignMetricBuckets(
+        campaignsInPeriod,
         (campaign) => campaign.sent,
+        range.start,
+        range.end,
       ),
     },
     {
       label: "Replies",
       value: String(totalReplies),
-      values: campaigns.map(
+      values: buildCampaignMetricBuckets(
+        campaignsInPeriod,
         (campaign) => campaign.replies,
+        range.start,
+        range.end,
       ),
     },
     {
       label: "Interested",
       value: String(totalInterested),
-      values: campaigns.map(
+      values: buildCampaignMetricBuckets(
+        campaignsInPeriod,
         (campaign) => campaign.interested,
+        range.start,
+        range.end,
       ),
     },
     {
       label: "Meetings booked",
       value: String(totalMeetings),
-      values: campaigns.map(
+      values: buildCampaignMetricBuckets(
+        campaignsInPeriod,
         (campaign) => campaign.meetings,
+        range.start,
+        range.end,
       ),
     },
   ];
@@ -3309,22 +3471,15 @@ function CampaignPerformanceTop({
       <div className="sb-campaign-metrics-scroll">
         <div className="sb-campaign-metrics-row">
           {metrics.map((metric) => (
-            <div
-              className="sb-campaign-metric-card"
+            <CampaignMetricCard
               key={metric.label}
-            >
-              <div className="sb-campaign-metric-card-header">
-                <div className="sb-campaign-metric-label">
-                  {metric.label}
-                </div>
-              </div>
-
-              <div className="sb-campaign-metric-card-body">
-                <div className="sb-campaign-metric-value">
-                  {metric.value}
-                </div>
-              </div>
-            </div>
+              label={metric.label}
+              value={metric.value}
+              values={metric.values}
+              period={period}
+              rangeStartMs={range.start}
+              rangeEndMs={range.end}
+            />
           ))}
         </div>
       </div>
@@ -3981,22 +4136,6 @@ function CampaignRow({
   );
 }
 
-function campaignPeriodToTimeline(
-  period: CampaignPeriod,
-): "today" | "7 days" | "30 days" | "90 days" | "12 months" {
-  switch (period) {
-    case "24 hours":
-      return "today";
-    case "7 days":
-      return "7 days";
-    case "30 days":
-      return "30 days";
-    case "6 months":
-      return "90 days";
-    case "12 months":
-      return "12 months";
-  }
-}
 
 export default function CampaignsPage() {
   const {
@@ -5017,14 +5156,6 @@ export default function CampaignsPage() {
       workspaceContext?.workspaceId
   );
 
-  const campaignChartRange =
-    useMemo(
-      () =>
-        getCampaignPeriodRange(
-          period,
-        ),
-      [period],
-    );
 
   const visibleCampaigns = useMemo<Campaign[]>(() => {
     const q = query.trim().toLowerCase();
@@ -5084,36 +5215,6 @@ export default function CampaignsPage() {
               setPeriod={setPeriod}
               onStartCampaign={openCampaignModal}
             />
-
-            <section className="sb-campaign-performance-section">
-              <div className="sb-campaign-section-heading">
-                <h2>Performance</h2>
-                <span>{period}</span>
-              </div>
-
-              {campaignsWithRealOutcomes.length > 0 ? (
-                <div className="sb-campaign-chart-frame">
-                  <Charts
-                    key={period}
-                    timeline={campaignPeriodToTimeline(period)}
-                    rangeStartMs={campaignChartRange.start}
-                    rangeEndMs={campaignChartRange.end}
-                    rangeLabel={period}
-                  />
-                </div>
-              ) : (
-                <div className="sb-campaign-empty-performance">
-                  <div className="sb-campaign-empty-performance-copy">
-                    <div className="sb-campaign-empty-performance-title">
-                      No campaign activity yet
-                    </div>
-                    <div className="sb-campaign-empty-performance-text">
-                      Performance will appear here after your first Reddit outreach campaign starts.
-                    </div>
-                  </div>
-                </div>
-              )}
-            </section>
 
             <div className="sb-campaign-list-heading">
               <h2 className="sb-campaign-list-title">

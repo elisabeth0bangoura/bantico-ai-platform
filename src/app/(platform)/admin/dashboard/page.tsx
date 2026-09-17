@@ -72,15 +72,20 @@ type DashboardCampaign = {
   positiveReplies: number;
   interested: number;
   meetings: number;
+  startedAtMs: number;
+  createdAtMs: number;
+  lastOutreachAtMs: number;
   updatedAtMs: number;
 };
 
 type CampaignAudienceProfile = {
   id: string;
+  campaignId: string;
   username: string;
   avatarUrl: string | null;
   outreachStatus: string;
   outreachSentAtMs: number;
+  foundAtMs: number;
 };
 
 type DashboardCampaignOutreach = {
@@ -745,6 +750,23 @@ function toDashboardCampaign(
     meetings:
       dashboardNumber(
         raw.meetings,
+      ),
+    startedAtMs:
+      dashboardToMillis(
+        raw.startedAt ||
+          raw.started_at,
+      ),
+    createdAtMs:
+      dashboardToMillis(
+        raw.createdAt ||
+          raw.created_at,
+      ),
+    lastOutreachAtMs:
+      dashboardToMillis(
+        raw.lastOutreachAt ||
+          raw.last_outreach_at ||
+          raw.outreachSentAt ||
+          raw.sentAt,
       ),
     updatedAtMs:
       dashboardToMillis(
@@ -5682,7 +5704,7 @@ function OperatorControlCard({
 }
 
 export default function BanticoVisitorsFull() {
-  const [period, setPeriod] = useState("Today");
+  const [period, setPeriod] = useState("All time");
   const [acquisitionRunning, setAcquisitionRunning] = useState(true);
   const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(true);
   const [campaignsEnabled, setCampaignsEnabled] = useState(true);
@@ -6866,9 +6888,40 @@ export default function BanticoVisitorsFull() {
                     if (!username) {
                       return null;
                     }
+                    const outreachStatus =
+                      cleanDashboardString(
+                        data.outreachStatus ||
+                          data.status,
+                      ).toLowerCase() ||
+                      "not_started";
+
+                    const outreachSentAtMs =
+                      dashboardToMillis(
+                        data.outreachSentAt ||
+                          data.sentAt ||
+                          data.lastOutreachAt ||
+                          data.everContactedAt ||
+                          data.outreachCompletedAt ||
+                          data.deliveredAt ||
+                          (
+                            [
+                              "sent",
+                              "delivered",
+                              "success",
+                              "succeeded",
+                              "completed",
+                            ].includes(
+                              outreachStatus,
+                            )
+                              ? data.updatedAt
+                              : null
+                          ),
+                      );
 
                     return {
                       id: leadDoc.id,
+                      campaignId:
+                        campaign.id,
                       username,
                       avatarUrl:
                         cleanDashboardString(
@@ -6878,16 +6931,17 @@ export default function BanticoVisitorsFull() {
                             data.iconImg ||
                             data.snoovatarImg,
                         ) || null,
-                      outreachStatus:
-                        cleanDashboardString(
-                          data.outreachStatus,
-                        ).toLowerCase() ||
-                        "not_started",
-                      outreachSentAtMs:
+                      outreachStatus,
+                      outreachSentAtMs,
+                      foundAtMs:
                         dashboardToMillis(
-                          data.outreachSentAt ||
-                            data.sentAt ||
-                            data.lastOutreachAt,
+                          data.lastFoundAt ||
+                            data.foundAt ||
+                            data.discoveredAt ||
+                            data.selectedAt ||
+                            data.addedAt ||
+                            data.createdAt ||
+                            data.updatedAt,
                         ),
                     };
                   })
@@ -6996,7 +7050,13 @@ export default function BanticoVisitorsFull() {
                     const sentAtMs =
                       dashboardToMillis(
                         data.sentAt ||
+                          data.sent_at ||
+                          data.sentAtMs ||
                           data.outreachSentAt ||
+                          data.outreach_sent_at ||
+                          data.outreachSentAtMs ||
+                          data.deliveredAt ||
+                          data.completedAt ||
                           data.createdAt ||
                           data.updatedAt,
                       );
@@ -7019,9 +7079,19 @@ export default function BanticoVisitorsFull() {
                   })
                   .filter(
                     (item) =>
-                      item.status ===
-                        "sent" &&
-                      item.sentAtMs > 0,
+                      item.sentAtMs > 0 &&
+                      (
+                        !item.status ||
+                        [
+                          "sent",
+                          "delivered",
+                          "success",
+                          "succeeded",
+                          "completed",
+                        ].includes(
+                          item.status,
+                        )
+                      ),
                   );
 
               setDashboardCampaignOutreachByCampaign(
@@ -8142,6 +8212,17 @@ export default function BanticoVisitorsFull() {
    * "Outreach sent" / "DMs sent" number updates.
    */
   const canonicalSendByKey = new Map<string, number>();
+  const canonicalSendCampaignIdByKey =
+    new Map<string, string>();
+
+  const successfulOutreachStatuses =
+    new Set([
+      "sent",
+      "delivered",
+      "success",
+      "succeeded",
+      "completed",
+    ]);
 
   Object.values(
     dashboardCampaignOutreachByCampaign,
@@ -8149,8 +8230,13 @@ export default function BanticoVisitorsFull() {
     .flat()
     .forEach((outreach) => {
       if (
-        outreach.status !== "sent" ||
-        !outreach.sentAtMs
+        !outreach.sentAtMs ||
+        (
+          outreach.status &&
+          !successfulOutreachStatuses.has(
+            outreach.status,
+          )
+        )
       ) {
         return;
       }
@@ -8165,13 +8251,17 @@ export default function BanticoVisitorsFull() {
           key,
           outreach.sentAtMs,
         );
+        canonicalSendCampaignIdByKey.set(
+          key,
+          outreach.campaignId,
+        );
       }
     });
 
   /*
    * Compatibility fallback #1: canonical redditChats/messages.
-   * New campaign sends contain the same leadId, so this deduplicates against
-   * the Outreach document instead of counting the same DM twice.
+   * Campaign messages are written immediately by markOutreachSuccess and later
+   * merged with the authoritative Zernio sync.
    */
   const campaignOutreachSendEvents =
     Object.values(dashboardChatActivity)
@@ -8194,21 +8284,32 @@ export default function BanticoVisitorsFull() {
                   ? `campaign:${message.campaignId}:chat:${chat.chatId}`
                   : `chat:${chat.chatId}:message:${message.id}`,
             atMs: message.atMs,
+            campaignId:
+              message.campaignId ||
+              chat.campaignId ||
+              "",
           })),
       );
 
   campaignOutreachSendEvents.forEach((event) => {
-    if (!canonicalSendByKey.has(event.key)) {
+    if (
+      event.atMs > 0 &&
+      !canonicalSendByKey.has(event.key)
+    ) {
       canonicalSendByKey.set(
         event.key,
         event.atMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        event.key,
+        event.campaignId,
       );
     }
   });
 
   /*
-   * Compatibility fallback #2: Campaign-local Leads.
-   * Keep this for older campaigns that predate Outreach audit documents.
+   * Compatibility fallback #2: Campaign-local Leads. A sent campaign Lead is
+   * itself authoritative even if an older audit document is missing.
    */
   Object.values(
     dashboardCampaignAudienceByCampaign,
@@ -8216,15 +8317,30 @@ export default function BanticoVisitorsFull() {
     .flat()
     .forEach((lead) => {
       if (
-        !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
+        !successfulOutreachStatuses.has(
+          lead.outreachStatus,
+        ) &&
+        !lead.outreachSentAtMs
       ) {
         return;
       }
 
-      if (!lead.outreachSentAtMs) {
-        return;
-      }
+      const campaign =
+        dashboardCampaigns.find(
+          (candidate) =>
+            candidate.id ===
+            lead.campaignId,
+        );
+
+      const sentAtMs =
+        lead.outreachSentAtMs ||
+        campaign?.lastOutreachAtMs ||
+        campaign?.updatedAtMs ||
+        campaign?.startedAtMs ||
+        campaign?.createdAtMs ||
+        0;
+
+      if (!sentAtMs) return;
 
       const key =
         `lead:${lead.id}`;
@@ -8232,7 +8348,11 @@ export default function BanticoVisitorsFull() {
       if (!canonicalSendByKey.has(key)) {
         canonicalSendByKey.set(
           key,
-          lead.outreachSentAtMs,
+          sentAtMs,
+        );
+        canonicalSendCampaignIdByKey.set(
+          key,
+          lead.campaignId,
         );
       }
     });
@@ -8243,15 +8363,146 @@ export default function BanticoVisitorsFull() {
 
     const key = `lead:${lead.id}`;
     if (!canonicalSendByKey.has(key)) {
-      canonicalSendByKey.set(key, lead.outreachSentAtMs);
+      canonicalSendByKey.set(
+        key,
+        lead.outreachSentAtMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        key,
+        lead.campaignId || "",
+      );
+    }
+  });
+
+  /*
+   * Final source-of-truth fallback: Campaign.dmsSent / Campaign.sent.
+   * The backend increments this counter in the same batch as every successful
+   * Reddit DM. If a client cannot read a historical Outreach/message document,
+   * never let the Dashboard incorrectly fall back to zero.
+   */
+  dashboardCampaigns.forEach((campaign) => {
+    const detailedCount =
+      Array.from(
+        canonicalSendCampaignIdByKey.values(),
+      ).filter(
+        (campaignId) =>
+          campaignId === campaign.id,
+      ).length;
+
+    const missingCount =
+      Math.max(
+        0,
+        campaign.dmsSent -
+          detailedCount,
+      );
+
+    const fallbackAtMs =
+      campaign.lastOutreachAtMs ||
+      campaign.updatedAtMs ||
+      campaign.startedAtMs ||
+      campaign.createdAtMs ||
+      0;
+
+    if (
+      missingCount <= 0 ||
+      !fallbackAtMs
+    ) {
+      return;
+    }
+
+    for (
+      let index = 0;
+      index < missingCount;
+      index += 1
+    ) {
+      const key =
+        `campaign:${campaign.id}:aggregate:${index}`;
+
+      canonicalSendByKey.set(
+        key,
+        fallbackAtMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        key,
+        campaign.id,
+      );
     }
   });
 
   const canonicalCampaignSendTimes =
     Array.from(canonicalSendByKey.values());
 
+  /*
+   * Leads Found is the actual campaign audience, not the workspace discovery
+   * inventory. This keeps the Dashboard aligned with the people selected for DM
+   * outreach (for example 14 selected veterinary prospects = 14 leads found).
+   */
+  const workspaceLeadFoundAtByUsername =
+    new Map<string, number>();
+
+  dashboardLeads.forEach((lead) => {
+    const key =
+      normalizeDashboardRedditUsername(
+        lead.redditUsername,
+      ).toLowerCase();
+
+    if (key && lead.foundAtMs > 0) {
+      workspaceLeadFoundAtByUsername.set(
+        key,
+        lead.foundAtMs,
+      );
+    }
+  });
+
+  const campaignById =
+    new Map(
+      dashboardCampaigns.map(
+        (campaign) => [
+          campaign.id,
+          campaign,
+        ],
+      ),
+    );
+
+  const canonicalCampaignLeadEvents =
+    Object.entries(
+      dashboardCampaignAudienceByCampaign,
+    ).flatMap(
+      ([campaignId, audience]) =>
+        audience.map((lead) => {
+          const usernameKey =
+            normalizeDashboardRedditUsername(
+              lead.username,
+            ).toLowerCase();
+
+          const campaign =
+            campaignById.get(
+              campaignId,
+            );
+
+          return {
+            id:
+              `${campaignId}:${lead.id}`,
+            campaignId,
+            foundAtMs:
+              lead.foundAtMs ||
+              workspaceLeadFoundAtByUsername.get(
+                usernameKey,
+              ) ||
+              campaign?.startedAtMs ||
+              campaign?.createdAtMs ||
+              campaign?.updatedAtMs ||
+              0,
+          };
+        }),
+    );
+
   const earliestDashboardEventMs =
     [
+      ...canonicalCampaignLeadEvents.map(
+        (lead) =>
+          lead.foundAtMs,
+      ),
       ...dashboardLeads.flatMap(
         (lead) => [
           lead.foundAtMs,
@@ -8537,6 +8788,30 @@ export default function BanticoVisitorsFull() {
           dashboardPeriodRange,
         ),
     );
+
+  const periodCampaignLeads =
+    canonicalCampaignLeadEvents.filter(
+      (lead) =>
+        inDashboardPeriod(
+          lead.foundAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const aggregateCampaignLeadCount =
+    dashboardCampaigns.reduce(
+      (total, campaign) =>
+        total + campaign.leadsFound,
+      0,
+    );
+
+  const periodLeadCount =
+    periodCampaignLeads.length > 0
+      ? periodCampaignLeads.length
+      : period === "All time" &&
+          aggregateCampaignLeadCount > 0
+        ? aggregateCampaignLeadCount
+        : periodLeads.length;
 
   const periodReplies =
     dashboardReplies.filter(
@@ -8894,7 +9169,7 @@ export default function BanticoVisitorsFull() {
 
   const dashboardStats: DashboardStats = {
     leadsFound:
-      periodLeads.length,
+      periodLeadCount,
     prospectsContacted:
       periodProspectsContacted,
     dmsSent:

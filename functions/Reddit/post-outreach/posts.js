@@ -716,6 +716,174 @@ async function fetchBusinessWebsiteEvidence({
   };
 }
 
+
+const REDDIT_TOP_POSTS_BASE_URL = "https://api.redditapis.com";
+const REDDIT_TOP_POSTS_LIMIT = 100;
+const REDDIT_TOP_POSTS_TIMEOUT_MS = 15000;
+
+async function fetchSubredditTopPosts({
+  subreddit,
+  apiKey,
+  timeframe = "month",
+  limit = REDDIT_TOP_POSTS_LIMIT,
+}) {
+  const cleanSubreddit = cleanString(subreddit).replace(/^r\//i, "");
+  const allowedTimeframes = new Set(["day", "week", "month", "year", "all"]);
+  const resolvedTimeframe = allowedTimeframes.has(timeframe) ? timeframe : "month";
+  const resolvedLimit = Math.max(1, Math.min(100, Number(limit) || REDDIT_TOP_POSTS_LIMIT));
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REDDIT_TOP_POSTS_TIMEOUT_MS);
+
+  try {
+    const url = new URL(
+      `/api/reddit/sub/${encodeURIComponent(cleanSubreddit)}/top`,
+      REDDIT_TOP_POSTS_BASE_URL,
+    );
+    url.searchParams.set("t", resolvedTimeframe);
+    url.searchParams.set("limit", String(resolvedLimit));
+
+    const response = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Top posts API returned HTTP ${response.status}.`);
+    }
+
+    const payload = await response.json();
+    const posts = Array.isArray(payload?.posts) ? payload.posts : [];
+
+    return posts.map((post) => ({
+      id: cleanString(post?.id || post?.name),
+      title: cleanString(post?.title).slice(0, 500),
+      body: cleanString(post?.selftext || post?.body || post?.text).slice(0, 6000),
+      upvotes: Number(post?.upvotes ?? post?.score ?? 0) || 0,
+      comments: Number(post?.comments ?? post?.num_comments ?? 0) || 0,
+      linkUrl: cleanString(post?.link_url || post?.url),
+      isCrosspost: post?.is_crosspost === true,
+    }));
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function topPostPatternSchema() {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      selectedPostIds: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 12,
+      },
+      titlePatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      openingPatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      bodyPatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      discussionPatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      tonePatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      avoidPatterns: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+      },
+      summary: { type: "string" },
+    },
+    required: [
+      "selectedPostIds",
+      "titlePatterns",
+      "openingPatterns",
+      "bodyPatterns",
+      "discussionPatterns",
+      "tonePatterns",
+      "avoidPatterns",
+      "summary",
+    ],
+  };
+}
+
+async function analyzeTopPostsForSelectedFormat({
+  apiKey,
+  subreddit,
+  postType,
+  format,
+  topPosts,
+  businessProfile,
+  topic,
+}) {
+  if (!Array.isArray(topPosts) || !topPosts.length) {
+    return {
+      selectedPostIds: [],
+      titlePatterns: [],
+      openingPatterns: [],
+      bodyPatterns: [],
+      discussionPatterns: [],
+      tonePatterns: [],
+      avoidPatterns: [],
+      summary: "No top-post examples were available. Generate from subreddit rules and business context only.",
+    };
+  }
+
+  // Keep the analysis prompt bounded even when the API returns 100 posts.
+  const examples = topPosts.slice(0, 60).map((post) => ({
+    id: post.id,
+    title: post.title,
+    body: post.body.slice(0, 2500),
+    upvotes: post.upvotes,
+    comments: post.comments,
+  }));
+
+  return callOpenAiJson({
+    apiKey,
+    name: "post_outreach_top_post_patterns",
+    schema: topPostPatternSchema(),
+    system: [
+      "Analyze successful Reddit posts from one subreddit so another model can write an ORIGINAL post for that community.",
+      "The user has selected a specific post format. Prefer examples that genuinely match that format and the requested topic/intent.",
+      "Use engagement signals such as upvotes and comments, but relevance to the selected format matters more than raw score.",
+      "Extract reusable structural patterns: title style, opening style, length, pacing, tone, formatting, how discussion is invited, and what makes the post feel native.",
+      "Do not copy sentences, distinctive phrases, personal stories, claims, jokes, examples, or titles from source posts.",
+      "Do not instruct the writer to impersonate any source author.",
+      "Do not treat popularity as permission to violate current subreddit rules.",
+      `Selected format: ${format.label}. ${format.instructions}`,
+    ].join(" "),
+    input: {
+      subreddit,
+      selectedPostType: postType,
+      topic,
+      businessProfile,
+      topPosts: examples,
+    },
+  });
+}
+
+
 const generatePostOutreachDraft = onCall(
   {
     region: "europe-west1",
@@ -779,6 +947,38 @@ const generatePostOutreachDraft = onCall(
         accountId: redditAccount.accountId,
       });
       const format = POST_TYPES[postType];
+
+      /*
+       * Learn the native writing patterns of this exact subreddit before drafting.
+       * We fetch the current month's top posts, then select/analyze examples that
+       * match the user's chosen post type (Story, Discussion, Guide, etc.).
+       */
+      let topPosts = [];
+      let topPostPatterns = null;
+      try {
+        topPosts = await fetchSubredditTopPosts({
+          subreddit,
+          apiKey: zernioApiKey,
+          timeframe: "month",
+          limit: REDDIT_TOP_POSTS_LIMIT,
+        });
+
+        topPostPatterns = await analyzeTopPostsForSelectedFormat({
+          apiKey: openAiApiKey,
+          subreddit,
+          postType,
+          format,
+          topPosts,
+          businessProfile: businessProfileToPrompt(profile),
+          topic,
+        });
+      } catch (error) {
+        logger.warn("Post Outreach top-post analysis failed; continuing without examples", {
+          subreddit,
+          postType,
+          error: error?.message || String(error),
+        });
+      }
 
       const organisationOffering =
         organisationData?.offering &&
@@ -851,6 +1051,11 @@ const generatePostOutreachDraft = onCall(
           "Do not prepend https://, http://, or www. to the brand/domain. Do not use a Markdown link unless includeLink is true.",
           "The product should be presented as a natural solution to the subreddit-specific problem, but the post must not read like an advertisement.",
           "Treat subreddit moderator rules as hard constraints. If the requested format conflicts with a rule, adapt the draft when possible and explain the issue briefly in ruleWarnings.",
+          "TOP-POST PATTERN GROUNDING: topPostPatterns summarizes successful posts from this exact subreddit that best match the user's selected post format. Use those patterns to make the draft feel native to this community.",
+          "Learn structure, pacing, title style, tone, length, and discussion style from topPostPatterns, but write completely original copy for the current business and topic.",
+          "Never copy or closely paraphrase a source post's title, sentences, distinctive phrases, personal story, joke, claim, or example. Never impersonate a source author.",
+          "Current subreddit rules always override patterns found in historical top posts.",
+          "If topPostPatterns is unavailable, generate normally from the subreddit context, rules, selected format, business profile, and website evidence.",
           "If subreddit.rulesAvailable is false, add a short ruleWarnings entry saying the rules could not be verified and should be reviewed before publishing.",
           "Titles should be simple, natural, and normally under 70 characters.",
           "Never use em dashes, en dashes, double hyphens, triple hyphens, arrows, or Markdown horizontal rules.",
@@ -866,6 +1071,14 @@ const generatePostOutreachDraft = onCall(
             warning: websiteEvidence.warning,
           },
           subreddit: community,
+          topPostPatterns: topPostPatterns || {
+            selectedPostIds: [],
+            summary: "Top-post pattern analysis was unavailable for this generation.",
+          },
+          topPostSampleMeta: {
+            timeframe: "month",
+            fetchedCount: topPosts.length,
+          },
           postSettings: {
             postType,
             topic,
@@ -946,6 +1159,14 @@ const generatePostOutreachDraft = onCall(
         communityRulesAvailable: community?.rulesAvailable === true,
         communityRulesSource: cleanString(community?.rulesSource) || "unavailable",
         communityRulesFetchedAt: community?.rulesFetchedAt || null,
+        topPostGrounding: {
+          timeframe: "month",
+          fetchedCount: topPosts.length,
+          selectedPostIds: Array.isArray(topPostPatterns?.selectedPostIds)
+            ? topPostPatterns.selectedPostIds.slice(0, 12)
+            : [],
+          summary: cleanString(topPostPatterns?.summary).slice(0, 2000),
+        },
         websiteGrounding: {
           available: websiteEvidence.available,
           requestedUrl: websiteEvidence.requestedUrl,

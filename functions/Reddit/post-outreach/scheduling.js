@@ -1,9 +1,12 @@
 "use strict";
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions");
 
 const {
+  db,
+  Timestamp,
   ZERNIO_API_KEY,
   cleanString,
   getRequiredString,
@@ -17,6 +20,242 @@ const {
 
 
 const POST_PROVIDER_API_BASE_URL = "https://zernio.com/api/v1";
+
+/*
+ * Reddit can accept a scheduled post through Zernio and still reject the
+ * actual publish later with a platform-level rate limit. That is an
+ * asynchronous failure, so the normal HTTP retry in shared.js cannot fix it.
+ *
+ * Keep retries conservative. We only retry errors that clearly look like a
+ * Reddit posting rate limit, and stop after a small bounded number of tries.
+ */
+const REDDIT_RATE_LIMIT_RETRY_DELAYS_MS = [
+  12 * 60 * 1000,
+  25 * 60 * 1000,
+  50 * 60 * 1000,
+  100 * 60 * 1000,
+];
+const REDDIT_RETRY_MIN_GAP_MS = 12 * 60 * 1000;
+const REDDIT_RETRY_SCAN_LIMIT = 100;
+const REDDIT_RETRY_REFRESH_WINDOW_MS = 2 * 60 * 1000;
+
+function valueToMillis(value) {
+  if (!value) return 0;
+
+  if (typeof value?.toMillis === "function") {
+    const ms = Number(value.toMillis());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  if (
+    typeof value === "object" &&
+    typeof value.seconds === "number"
+  ) {
+    return (
+      Number(value.seconds) * 1000 +
+      Math.floor(Number(value.nanoseconds || 0) / 1e6)
+    );
+  }
+
+  return 0;
+}
+
+function getProviderRedditError(providerPost) {
+  const platformResult = getRedditPlatformResult(providerPost);
+
+  return (
+    cleanString(platformResult?.errorMessage) ||
+    cleanString(platformResult?.message) ||
+    cleanString(providerPost?.errorMessage) ||
+    cleanString(providerPost?.message)
+  );
+}
+
+function isRedditRateLimitError(value) {
+  const message = cleanString(value).toLowerCase();
+  if (!message) return false;
+
+  return /(?:reddit[^.]{0,80})?(?:rate\s*limit|too\s+many\s+requests|doing\s+that\s+too\s+much|try\s+again\s+in|please\s+wait\s+before\s+posting|wait\s+before\s+posting|ratelimit|\b429\b)/i.test(
+    message,
+  );
+}
+
+function explicitRedditWaitMs(value) {
+  const message = cleanString(value);
+  if (!message) return 0;
+
+  const match = message.match(
+    /(?:try\s+again\s+in|wait(?:\s+for)?|retry\s+after)\s+(\d+(?:\.\d+)?)\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)/i,
+  );
+
+  if (!match) return 0;
+
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+
+  const unit = match[2].toLowerCase();
+  let multiplier = 1000;
+
+  if (unit.startsWith("min")) multiplier = 60 * 1000;
+  if (unit.startsWith("hour") || unit.startsWith("hr")) {
+    multiplier = 60 * 60 * 1000;
+  }
+
+  // Add a small safety buffer so we do not retry exactly on the boundary.
+  return amount * multiplier + 90 * 1000;
+}
+
+function redditRetryDelayMs(errorMessage, retryCount) {
+  const explicit = explicitRedditWaitMs(errorMessage);
+  if (explicit > 0) return explicit;
+
+  const index = Math.max(
+    0,
+    Math.min(
+      REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length - 1,
+      Number(retryCount) || 0,
+    ),
+  );
+
+  return REDDIT_RATE_LIMIT_RETRY_DELAYS_MS[index];
+}
+
+function retryHistoryIds(value) {
+  if (!Array.isArray(value)) return [];
+
+  return value
+    .map((item) => cleanString(item?.zernioPostId))
+    .filter(Boolean);
+}
+
+function normalizedRetryHistory(value) {
+  if (!Array.isArray(value)) return [];
+
+  return value
+    .filter((item) => item && typeof item === "object")
+    .slice(-12);
+}
+
+function retryPlatformData(existing, providerPost) {
+  const platform = getRedditPlatformResult(providerPost);
+  const remote =
+    platform?.platformSpecificData &&
+    typeof platform.platformSpecificData === "object"
+      ? platform.platformSpecificData
+      : platform?.platform_specific_data &&
+          typeof platform.platform_specific_data === "object"
+        ? platform.platform_specific_data
+        : {};
+
+  const saved =
+    existing?.redditPostOptions &&
+    typeof existing.redditPostOptions === "object"
+      ? existing.redditPostOptions
+      : {};
+
+  return {
+    flairId:
+      cleanString(saved.flairId) ||
+      cleanString(remote.flairId) ||
+      cleanString(remote.flair_id),
+    flairText:
+      cleanString(saved.flairText) ||
+      cleanString(remote.flairText) ||
+      cleanString(remote.flair_text),
+    nsfw:
+      typeof saved.nsfw === "boolean"
+        ? saved.nsfw
+        : typeof remote.nsfw === "boolean"
+          ? remote.nsfw
+          : undefined,
+    spoiler:
+      typeof saved.spoiler === "boolean"
+        ? saved.spoiler
+        : typeof remote.spoiler === "boolean"
+          ? remote.spoiler
+          : undefined,
+    sendReplies:
+      typeof saved.sendReplies === "boolean"
+        ? saved.sendReplies
+        : typeof remote.sendreplies === "boolean"
+          ? remote.sendreplies
+          : typeof remote.sendReplies === "boolean"
+            ? remote.sendReplies
+            : undefined,
+    url:
+      cleanString(saved.url) ||
+      cleanString(remote.url),
+  };
+}
+
+async function findRetrySlot({
+  postRef,
+  accountId,
+  earliestMs,
+}) {
+  let candidateMs = Math.max(
+    Number(earliestMs) || 0,
+    Date.now() + 2 * 60 * 1000,
+  );
+
+  try {
+    const snapshot = await postRef.parent
+      .where("status", "==", "scheduled")
+      .get();
+
+    const occupied = snapshot.docs
+      .filter((document) => document.id !== postRef.id)
+      .map((document) => document.data() || {})
+      .filter(
+        (post) =>
+          cleanString(post.redditAccountId) === cleanString(accountId),
+      )
+      .map((post) => valueToMillis(post.scheduledFor))
+      .filter((ms) => ms > Date.now())
+      .sort((a, b) => a - b);
+
+    let moved = true;
+    while (moved) {
+      moved = false;
+
+      for (const occupiedMs of occupied) {
+        if (
+          Math.abs(candidateMs - occupiedMs) <
+          REDDIT_RETRY_MIN_GAP_MS
+        ) {
+          candidateMs =
+            occupiedMs + REDDIT_RETRY_MIN_GAP_MS;
+          moved = true;
+          break;
+        }
+      }
+    }
+  } catch (error) {
+    logger.warn(
+      "Could not calculate an isolated Reddit retry slot; using the backoff time directly",
+      {
+        postId: postRef.id,
+        error: cleanString(error?.message) || String(error),
+      },
+    );
+  }
+
+  return new Date(candidateMs);
+}
 
 function composeRedditContent(title, body) {
   const safeTitle = cleanString(title).slice(0, 300);
@@ -62,6 +301,32 @@ function buildRedditPlatformSpecificData(data, subreddit) {
   if (url) platformSpecificData.url = url;
 
   return platformSpecificData;
+}
+
+function compactRedditPostOptions(data) {
+  const options = {};
+
+  const flairId = getOptionalString(data?.flairId, 300);
+  const flairText = getOptionalString(data?.flairText, 300);
+  const url = getOptionalString(data?.url, 3000);
+
+  if (flairId) options.flairId = flairId;
+  if (flairText) options.flairText = flairText;
+  if (url) options.url = url;
+
+  if (typeof data?.nsfw === "boolean") {
+    options.nsfw = data.nsfw;
+  }
+
+  if (typeof data?.spoiler === "boolean") {
+    options.spoiler = data.spoiler;
+  }
+
+  if (typeof data?.sendReplies === "boolean") {
+    options.sendReplies = data.sendReplies;
+  }
+
+  return options;
 }
 
 function providerDeleteErrorMessage(body, raw, status) {
@@ -259,10 +524,49 @@ async function refreshStoredPostFromProvider({
 
   const providerError =
     cleanString(platformResult?.errorMessage) ||
-    cleanString(providerPost?.errorMessage);
+    cleanString(platformResult?.message) ||
+    cleanString(providerPost?.errorMessage) ||
+    cleanString(providerPost?.message);
 
   if (providerError) {
     update.lastError = providerError;
+  }
+
+  const normalizedStatus = cleanString(update.status).toLowerCase();
+
+  if (
+    normalizedStatus === "failed" &&
+    isRedditRateLimitError(providerError)
+  ) {
+    const retryCount = Math.max(
+      0,
+      Number(existing.rateLimitRetryCount || 0),
+    );
+
+    update.retryableFailure = true;
+    update.retryReason = "reddit_rate_limit";
+    update.retryState =
+      retryCount >= REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length
+        ? "exhausted"
+        : "waiting";
+
+    if (
+      retryCount < REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length &&
+      valueToMillis(existing.retryAfterAt) === 0
+    ) {
+      update.retryAfterAt = Timestamp.fromMillis(
+        Date.now() +
+          redditRetryDelayMs(
+            providerError,
+            retryCount,
+          ),
+      );
+    }
+  } else if (normalizedStatus === "published") {
+    update.retryableFailure = false;
+    update.retryReason = null;
+    update.retryState = "completed";
+    update.retryAfterAt = null;
   }
 
   await ref.set(update, { merge: true });
@@ -439,15 +743,17 @@ async function backfillZernioPostsIntoWorkspace({
       .collection("PostOutreachPosts")
       .get();
 
-  const localRemoteIds = new Set(
-    localSnapshot.docs
-      .map((document) =>
-        cleanString(
-          document.data()?.zernioPostId,
-        ),
-      )
-      .filter(Boolean),
-  );
+  const localRemoteIds = new Set();
+
+  localSnapshot.docs.forEach((document) => {
+    const data = document.data() || {};
+    const currentId = cleanString(data.zernioPostId);
+    if (currentId) localRemoteIds.add(currentId);
+
+    retryHistoryIds(data.zernioRetryHistory).forEach((id) =>
+      localRemoteIds.add(id),
+    );
+  });
 
   let created = 0;
   let skipped = 0;
@@ -973,6 +1279,9 @@ async function syncZernioAnalyticsPostsIntoWorkspace({
   const localByUrl =
     new Map();
 
+  const localHistoricalProviderIds =
+    new Set();
+
   for (const document of localSnapshot.docs) {
     const data = document.data() || {};
 
@@ -993,6 +1302,12 @@ async function syncZernioAnalyticsPostsIntoWorkspace({
         document,
       );
     }
+
+    retryHistoryIds(data.zernioRetryHistory).forEach((historicalId) => {
+      if (!historicalId) return;
+      localHistoricalProviderIds.add(historicalId);
+      localByProviderId.set(historicalId, document);
+    });
 
     if (platformId) {
       localByPlatformId.set(
@@ -1020,6 +1335,18 @@ async function syncZernioAnalyticsPostsIntoWorkspace({
 
     const providerId =
       analyticsProviderId(row);
+
+    /*
+     * A retried post has more than one Zernio post ID. Historical failed IDs
+     * are intentionally ignored here so Analytics cannot overwrite the active
+     * retry's status/zernioPostId or create duplicate failed rows.
+     */
+    if (
+      providerId &&
+      localHistoricalProviderIds.has(providerId)
+    ) {
+      continue;
+    }
 
     const rowAccountId =
       cleanString(
@@ -1381,6 +1708,288 @@ async function sendPostToZernio({ apiKey, accountId, subreddit, title, body, dat
   return zernioPost("/posts", apiKey, requestBody);
 }
 
+async function retryRateLimitedPost({
+  ref,
+  existing,
+  apiKey,
+  providerPost = null,
+}) {
+  const currentError =
+    cleanString(existing.lastError) ||
+    getProviderRedditError(providerPost);
+
+  if (!isRedditRateLimitError(currentError)) {
+    return {
+      success: false,
+      skipped: true,
+      reason: "not-rate-limited",
+    };
+  }
+
+  const retryCount = Math.max(
+    0,
+    Number(existing.rateLimitRetryCount || 0),
+  );
+
+  if (
+    retryCount >=
+    REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length
+  ) {
+    await ref.set(
+      {
+        retryableFailure: true,
+        retryReason: "reddit_rate_limit",
+        retryState: "exhausted",
+        retryAfterAt: null,
+        updatedAt: nowTimestamp(),
+      },
+      { merge: true },
+    );
+
+    return {
+      success: false,
+      skipped: true,
+      reason: "retry-limit-reached",
+      retryCount,
+    };
+  }
+
+  const accountId = cleanString(
+    existing.redditAccountId,
+  );
+  const subreddit = cleanString(
+    existing.subreddit,
+  ).replace(/^r\//i, "");
+  const title = cleanString(existing.title);
+  const body =
+    typeof existing.body === "string"
+      ? existing.body
+      : "";
+
+  if (!accountId || !subreddit || !title) {
+    return {
+      success: false,
+      skipped: true,
+      reason: "missing-retry-context",
+    };
+  }
+
+  const storedRetryAfterMs =
+    valueToMillis(existing.retryAfterAt);
+
+  if (
+    storedRetryAfterMs > Date.now() + 15 * 1000
+  ) {
+    return {
+      success: true,
+      skipped: true,
+      reason: "waiting-for-backoff",
+      retryAfterAt:
+        new Date(storedRetryAfterMs).toISOString(),
+      retryCount,
+    };
+  }
+
+  const earliestMs =
+    Date.now() +
+    redditRetryDelayMs(
+      currentError,
+      retryCount,
+    );
+
+  const retryDate = await findRetrySlot({
+    postRef: ref,
+    accountId,
+    earliestMs,
+  });
+
+  const options = retryPlatformData(
+    existing,
+    providerPost,
+  );
+
+  const retryData = {
+    scheduledFor: retryDate.toISOString(),
+    timezone:
+      cleanString(existing.timezone) ||
+      cleanString(providerPost?.timezone) ||
+      "UTC",
+    ...options,
+  };
+
+  const providerPayload = await sendPostToZernio({
+    apiKey,
+    accountId,
+    subreddit,
+    title,
+    body,
+    data: retryData,
+    publishNow: false,
+  });
+
+  const nextProviderPost =
+    extractZernioPost(providerPayload);
+  const nextProviderPostId =
+    extractZernioPostId(providerPayload);
+
+  if (!nextProviderPostId) {
+    throw new Error(
+      "Zernio accepted the Reddit retry but did not return a post ID.",
+    );
+  }
+
+  const previousProviderPostId =
+    cleanString(existing.zernioPostId);
+
+  const history = normalizedRetryHistory(
+    existing.zernioRetryHistory,
+  );
+
+  if (previousProviderPostId) {
+    history.push({
+      zernioPostId: previousProviderPostId,
+      error: currentError.slice(0, 1000),
+      failedAt: new Date().toISOString(),
+      retriedAs: nextProviderPostId,
+      retryScheduledFor: retryDate.toISOString(),
+    });
+  }
+
+  const status =
+    cleanString(nextProviderPost?.status) ||
+    "scheduled";
+
+  await ref.set(
+    {
+      status,
+      zernioPostId: nextProviderPostId,
+      scheduledFor: retryDate.toISOString(),
+      timezone: retryData.timezone,
+      redditPostOptions: compactRedditPostOptions(options),
+      lastError: null,
+      lastRateLimitError:
+        currentError.slice(0, 1000),
+      rateLimitRetryCount:
+        retryCount + 1,
+      retryableFailure: false,
+      retryReason: "reddit_rate_limit",
+      retryState: "scheduled",
+      retryAfterAt: null,
+      retryScheduledAt: nowTimestamp(),
+      zernioRetryHistory:
+        history.slice(-12),
+      redditPlatformStatus: null,
+      updatedAt: nowTimestamp(),
+    },
+    { merge: true },
+  );
+
+  logger.warn(
+    "Automatically rescheduled Reddit post after a rate-limit failure",
+    {
+      postId: ref.id,
+      previousProviderPostId:
+        previousProviderPostId || null,
+      nextProviderPostId,
+      retryCount: retryCount + 1,
+      retryScheduledFor:
+        retryDate.toISOString(),
+    },
+  );
+
+  return {
+    success: true,
+    retried: true,
+    zernioPostId: nextProviderPostId,
+    retryCount: retryCount + 1,
+    scheduledFor: retryDate.toISOString(),
+  };
+}
+
+async function refreshAndMaybeRetryRateLimitedPost({
+  ref,
+  existing,
+  apiKey,
+}) {
+  let refreshed = null;
+  let providerPost = null;
+  let current = existing || {};
+
+  const localStatus = cleanString(
+    current.status,
+  ).toLowerCase();
+  const scheduledForMs =
+    valueToMillis(current.scheduledFor);
+
+  const shouldRefresh =
+    localStatus === "publishing" ||
+    localStatus === "failed" ||
+    !scheduledForMs ||
+    scheduledForMs <=
+      Date.now() + REDDIT_RETRY_REFRESH_WINDOW_MS;
+
+  if (shouldRefresh && cleanString(current.zernioPostId)) {
+    refreshed = await refreshStoredPostFromProvider({
+      ref,
+      existing: current,
+      apiKey,
+    });
+
+    providerPost = refreshed?.providerPost || null;
+    current = {
+      ...current,
+      ...refreshed,
+    };
+  }
+
+  const errorMessage =
+    cleanString(current.lastError) ||
+    getProviderRedditError(providerPost);
+  const status = cleanString(
+    current.status,
+  ).toLowerCase();
+
+  if (
+    status !== "failed" ||
+    !isRedditRateLimitError(errorMessage)
+  ) {
+    return {
+      success: true,
+      refreshed,
+      retried: false,
+      status: status || localStatus,
+    };
+  }
+
+  const latestSnapshot = await ref.get();
+  const latest = latestSnapshot.exists
+    ? latestSnapshot.data() || current
+    : current;
+
+  const retry = await retryRateLimitedPost({
+    ref,
+    existing: {
+      ...latest,
+      lastError:
+        cleanString(latest.lastError) ||
+        errorMessage,
+    },
+    apiKey,
+    providerPost,
+  });
+
+  return {
+    success: true,
+    refreshed,
+    retried: retry?.retried === true,
+    retry,
+    status:
+      retry?.retried === true
+        ? "scheduled"
+        : status,
+  };
+}
+
 async function scheduleOrPublish(request, publishNow) {
   if (!request.auth) throw new HttpsError("unauthenticated", "You must be signed in.");
 
@@ -1573,6 +2182,13 @@ async function scheduleOrPublish(request, publishNow) {
       zernioPostId: providerPostId || null,
       provider: "zernio",
       lastError: null,
+      redditPostOptions:
+        compactRedditPostOptions(data),
+      rateLimitRetryCount: 0,
+      retryableFailure: false,
+      retryState: null,
+      retryAfterAt: null,
+      lastRateLimitError: null,
       updatedAt: nowTimestamp(),
       updatedBy: request.auth.uid,
     };
@@ -1610,12 +2226,67 @@ async function scheduleOrPublish(request, publishNow) {
       error: error?.message || String(error),
     });
 
+    const failureMessage =
+      cleanString(error?.message) ||
+      String(error);
+
+    const failureUpdate = {
+      status: "failed",
+      subreddit,
+      title,
+      body,
+      redditAccountId:
+        redditAccount.accountId,
+      redditUsername:
+        redditAccount.username || null,
+      redditPostOptions:
+        compactRedditPostOptions(data),
+      lastError: failureMessage,
+      updatedAt: nowTimestamp(),
+    };
+
+    if (!publishNow) {
+      const requestedSchedule =
+        cleanString(data.scheduledFor);
+      if (requestedSchedule) {
+        failureUpdate.scheduledFor =
+          requestedSchedule;
+      }
+
+      const requestedTimezone =
+        cleanString(data.timezone);
+      if (requestedTimezone) {
+        failureUpdate.timezone =
+          requestedTimezone;
+      }
+    }
+
+    if (isRedditRateLimitError(failureMessage)) {
+      const retryCount = Math.max(
+        0,
+        Number(post.rateLimitRetryCount || 0),
+      );
+
+      failureUpdate.retryableFailure = true;
+      failureUpdate.retryReason = "reddit_rate_limit";
+      failureUpdate.retryState =
+        retryCount >= REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length
+          ? "exhausted"
+          : "waiting";
+      failureUpdate.retryAfterAt =
+        retryCount < REDDIT_RATE_LIMIT_RETRY_DELAYS_MS.length
+          ? Timestamp.fromMillis(
+              Date.now() +
+                redditRetryDelayMs(
+                  failureMessage,
+                  retryCount,
+                ),
+            )
+          : null;
+    }
+
     await postRef.set(
-      {
-        status: "failed",
-        lastError: error?.message || String(error),
-        updatedAt: nowTimestamp(),
-      },
+      failureUpdate,
       { merge: true },
     );
 
@@ -1803,7 +2474,7 @@ const refreshPostOutreachStatus = onCall(
         .where(
           "status",
           "in",
-          ["scheduled", "publishing", "published"],
+          ["scheduled", "publishing", "published", "failed"],
         )
         .get();
 
@@ -1821,11 +2492,18 @@ const refreshPostOutreachStatus = onCall(
             const existingPost = document.data() || {};
 
             try {
-              const result = await refreshStoredPostFromProvider({
-                ref: document.ref,
-                existing: existingPost,
-                apiKey,
-              });
+              const result =
+                cleanString(existingPost.status).toLowerCase() === "published"
+                  ? await refreshStoredPostFromProvider({
+                      ref: document.ref,
+                      existing: existingPost,
+                      apiKey,
+                    })
+                  : await refreshAndMaybeRetryRateLimitedPost({
+                      ref: document.ref,
+                      existing: existingPost,
+                      apiKey,
+                    });
 
               return {
                 postId: document.id,
@@ -2232,11 +2910,18 @@ const refreshPostOutreachStatus = onCall(
     }
 
     /* Normal single-post status refresh path. */
-    const refreshed = await refreshStoredPostFromProvider({
-      ref,
-      existing,
-      apiKey,
-    });
+    const refreshed =
+      cleanString(existing.status).toLowerCase() === "published"
+        ? await refreshStoredPostFromProvider({
+            ref,
+            existing,
+            apiKey,
+          })
+        : await refreshAndMaybeRetryRateLimitedPost({
+            ref,
+            existing,
+            apiKey,
+          });
 
     return {
       postId,
@@ -2245,8 +2930,160 @@ const refreshPostOutreachStatus = onCall(
   },
 );
 
+const retryRateLimitedPostOutreachPosts = onSchedule(
+  {
+    schedule: "every 5 minutes",
+    timeZone: "UTC",
+    region: "europe-west1",
+    timeoutSeconds: 300,
+    memory: "512MiB",
+    secrets: [ZERNIO_API_KEY],
+  },
+  async () => {
+    const apiKey = ZERNIO_API_KEY.value();
+
+    if (!apiKey) {
+      logger.error(
+        "Rate-limit retry worker cannot run because ZERNIO_API_KEY is missing",
+      );
+      return;
+    }
+
+    let snapshot;
+
+    try {
+      snapshot = await db
+        .collectionGroup("PostOutreachPosts")
+        .where(
+          "status",
+          "in",
+          ["scheduled", "publishing", "failed"],
+        )
+        .limit(REDDIT_RETRY_SCAN_LIMIT)
+        .get();
+    } catch (error) {
+      logger.error(
+        "Could not scan Post Outreach posts for Reddit rate-limit retries",
+        {
+          error:
+            cleanString(error?.message) ||
+            String(error),
+        },
+      );
+      return;
+    }
+
+    const documents = snapshot.docs;
+    const results = [];
+    const concurrency = 4;
+
+    for (
+      let index = 0;
+      index < documents.length;
+      index += concurrency
+    ) {
+      const batch = documents.slice(
+        index,
+        index + concurrency,
+      );
+
+      const settled = await Promise.allSettled(
+        batch.map(async (document) => {
+          const existing = document.data() || {};
+
+          /*
+           * Do not poll future schedules long before they are due. Zernio is
+           * already holding those correctly; the worker only needs to inspect
+           * posts around/after publish time plus known failures.
+           */
+          const status = cleanString(
+            existing.status,
+          ).toLowerCase();
+          const scheduledForMs =
+            valueToMillis(existing.scheduledFor);
+
+          if (
+            status === "scheduled" &&
+            scheduledForMs >
+              Date.now() +
+                REDDIT_RETRY_REFRESH_WINDOW_MS
+          ) {
+            return {
+              postId: document.id,
+              skipped: true,
+              reason: "not-due-yet",
+            };
+          }
+
+          try {
+            const result =
+              await refreshAndMaybeRetryRateLimitedPost({
+                ref: document.ref,
+                existing,
+                apiKey,
+              });
+
+            return {
+              postId: document.id,
+              ...result,
+            };
+          } catch (error) {
+            const message =
+              cleanString(error?.message) ||
+              String(error);
+
+            logger.warn(
+              "Automatic Reddit rate-limit retry check failed for one post",
+              {
+                postId: document.id,
+                zernioPostId:
+                  cleanString(existing.zernioPostId) ||
+                  null,
+                error: message,
+              },
+            );
+
+            return {
+              postId: document.id,
+              success: false,
+              error: message,
+            };
+          }
+        }),
+      );
+
+      results.push(
+        ...settled.map((item) =>
+          item.status === "fulfilled"
+            ? item.value
+            : {
+                success: false,
+                error:
+                  item.reason?.message ||
+                  String(item.reason),
+              },
+        ),
+      );
+    }
+
+    logger.info(
+      "Completed Reddit rate-limit retry scan",
+      {
+        checked: results.length,
+        retried: results.filter(
+          (item) => item?.retried === true,
+        ).length,
+        failed: results.filter(
+          (item) => item?.success === false,
+        ).length,
+      },
+    );
+  },
+);
+
 module.exports = {
   schedulePostOutreachPost,
   publishPostOutreachPostNow,
   refreshPostOutreachStatus,
+  retryRateLimitedPostOutreachPosts,
 };

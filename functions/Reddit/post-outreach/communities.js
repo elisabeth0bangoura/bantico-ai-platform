@@ -26,15 +26,18 @@ const REDDITAPI_KEY = defineSecret("REDDITAPI_KEY");
 const REDDIT_RULES_MANAGED_BASE = "https://api.redditapis.com";
 const REDDIT_RULES_MANAGED_PATH = "/api/reddit/sub";
 
-const MAX_SEARCH_QUERIES = 12;
-const MAX_COMMUNITY_CANDIDATES = 80;
-const MAX_RANKING_CANDIDATES = 32;
-const MAX_RETURNED_COMMUNITIES = 20;
-const TARGET_COMMUNITY_COUNT = 20;
-const MAX_DISCOVERY_ROUNDS = 2;
-const MIN_COMMUNITY_FIT = 65;
+const MAX_SEARCH_QUERIES = 16;
+const MAX_COMMUNITY_CANDIDATES = 250;
+const MAX_RANKING_CANDIDATES = 40; // one OpenAI ranking batch
+const MAX_TOPIC_RANK_CANDIDATES = 160;
+const MAX_RULE_CHECK_CANDIDATES = 60;
+const MAX_RETURNED_COMMUNITIES = 60;
+
+// Discovery is deliberately broad. Topic fit is a ranking signal, not a
+// near-perfect-ICP gate. Only clearly unrelated communities should fall below it.
+const MIN_COMMUNITY_FIT = 30;
 const MAX_PROMOTION_POLICY_BATCH = 40;
-const REDDIT_RULES_FETCH_TIMEOUT_MS = 8_000;
+const REDDIT_RULES_FETCH_TIMEOUT_MS = 3_500;
 const REDDIT_RULES_USER_AGENT =
   "Bantico/1.0 (Post Outreach community rules filter)";
 
@@ -45,7 +48,7 @@ function buildSearchQuerySchema() {
     properties: {
       queries: {
         type: "array",
-        minItems: 8,
+        minItems: 12,
         maxItems: MAX_SEARCH_QUERIES,
         items: { type: "string" },
       },
@@ -138,11 +141,12 @@ async function generateDynamicSearchQueries(profile, openAiApiKey, excludedCommu
     system: [
       "You generate Reddit search queries for B2B or B2C community discovery.",
       "Use ONLY the supplied business profile. Never assume an industry, persona, geography, company size, or customer type that is not supported by the profile.",
-      "The goal is not to find buyers directly. The goal is to discover Reddit communities where the configured ideal customers actually spend time or where the configured problems/workflows are discussed.",
+      "The goal is not to find buyers directly. The goal is to discover Reddit communities where the configured ideal customers spend time, where adjacent professionals spend time, or where the configured problems/workflows are discussed.",
       "Create short search queries that are likely to surface posts authored inside those communities.",
-      "Mix audience-role/category terms, problem/workflow terms, and market-specific terms when present.",
+      "Mix direct audience-role/category terms, adjacent professional-role terms, problem/workflow terms, use-case terms, and market/geography terms when present.",
+      "For niche businesses, deliberately include both narrow vertical searches and broader but still plausible audience/problem searches so discovery does not collapse to one or two subreddits.",
       "Do not hardcode agencies, SaaS founders, developers, automotive businesses, or any other vertical unless the profile itself indicates it.",
-      "Return 8 to 12 concise, diverse queries. Cover multiple angles from the saved profile so the search can discover a broad set of relevant communities.",
+      "Return 12 to 16 concise, diverse queries. Cover direct audience terms, industry/category terms, adjacent roles, problems, workflows, use cases, tools, and geography when supported by the profile. The goal is broad community coverage, not only high-intent buyer searches.",
       "When excluded communities are supplied, intentionally vary the search language so the searches can uncover other relevant communities instead of repeatedly surfacing the same subreddits.",
       "Do not lower audience quality just to avoid an excluded community.",
     ].join(" "),
@@ -182,7 +186,7 @@ function collectCommunityCandidates(searchResults) {
       const candidate = map.get(key);
       candidate.matchedQueries.add(query);
       candidate.occurrenceCount += 1;
-      if (candidate.samplePosts.length < 2) {
+      if (candidate.samplePosts.length < 4) {
         candidate.samplePosts.push({
           title: cleanString(post.title).slice(0, 180),
           text: post.selftext.slice(0, 280),
@@ -272,8 +276,7 @@ function normalizeRedditRule(rule) {
 }
 
 async function fetchRedditSubredditRules(subreddit, redditApiKey) {
-  const name = cleanString(subreddit)
-    .replace(/^r\//i, "");
+  const name = cleanString(subreddit).replace(/^r\//i, "");
 
   if (!name) {
     return {
@@ -284,159 +287,75 @@ async function fetchRedditSubredditRules(subreddit, redditApiKey) {
     };
   }
 
-  const errors = [];
   const managedKey = cleanString(redditApiKey);
-
-  /*
-   * Production path: use the managed Reddit rules endpoint. Reddit's native
-   * unauthenticated /about/rules.json endpoint is frequently 403-blocked from
-   * Firebase / Cloud datacenter IPs, even when the same URL works in a browser.
-   */
-  if (managedKey) {
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      REDDIT_RULES_FETCH_TIMEOUT_MS,
-    );
-
-    try {
-      const response = await fetch(
-        `${REDDIT_RULES_MANAGED_BASE}${REDDIT_RULES_MANAGED_PATH}/${encodeURIComponent(name)}/rules`,
-        {
-          method: "GET",
-          headers: {
-            Accept: "application/json",
-            Authorization: `Bearer ${managedKey}`,
-            "User-Agent": REDDIT_RULES_USER_AGENT,
-          },
-          redirect: "follow",
-          signal: controller.signal,
-        },
-      );
-
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw new Error(
-          `Managed Reddit rules API returned HTTP ${response.status}${body ? `: ${body.slice(0, 240)}` : ""}`,
-        );
-      }
-
-      const payload = await response.json();
-      const rawRules = Array.isArray(payload?.rules)
-        ? payload.rules
-        : Array.isArray(payload?.data?.rules)
-          ? payload.data.rules
-          : [];
-
-      const rules = rawRules
-        .map(normalizeRedditRule)
-        .filter(Boolean);
-
-      logger.info("Fetched subreddit rules from managed Reddit rules API", {
-        subreddit: name,
-        ruleCount: rules.length,
-      });
-
-      return {
-        available: true,
-        rules,
-        source: "redditapis_managed_rules",
-        fetchedAt: new Date().toISOString(),
-        error: "",
-      };
-    } catch (error) {
-      errors.push(
-        `managed: ${error?.message || String(error)}`,
-      );
-    } finally {
-      clearTimeout(timeout);
-    }
-  } else {
-    errors.push("managed: REDDITAPI_KEY is missing");
+  if (!managedKey) {
+    // Community discovery must never fail just because rule verification is
+    // temporarily unavailable. Keep the community and flag it for review.
+    return {
+      available: false,
+      rules: [],
+      source: "unavailable",
+      error: "REDDITAPI_KEY is missing",
+    };
   }
 
-  /*
-   * Development fallback only. This can work from a laptop but is not trusted
-   * as the production path because Reddit may reject cloud/datacenter IPs.
-   */
-  const endpoints = [
-    `https://www.reddit.com/r/${encodeURIComponent(name)}/about/rules.json?raw_json=1`,
-    `https://old.reddit.com/r/${encodeURIComponent(name)}/about/rules.json?raw_json=1`,
-  ];
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    REDDIT_RULES_FETCH_TIMEOUT_MS,
+  );
 
-  for (const url of endpoints) {
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      REDDIT_RULES_FETCH_TIMEOUT_MS,
-    );
-
-    try {
-      const response = await fetch(url, {
+  try {
+    const response = await fetch(
+      `${REDDIT_RULES_MANAGED_BASE}${REDDIT_RULES_MANAGED_PATH}/${encodeURIComponent(name)}/rules`,
+      {
         method: "GET",
         headers: {
           Accept: "application/json",
+          Authorization: `Bearer ${managedKey}`,
           "User-Agent": REDDIT_RULES_USER_AGENT,
         },
         redirect: "follow",
         signal: controller.signal,
-      });
+      },
+    );
 
-      if (!response.ok) {
-        throw new Error(
-          `Reddit rules API returned HTTP ${response.status}`,
-        );
-      }
-
-      const payload = await response.json();
-      const rawRules = Array.isArray(payload?.rules)
-        ? payload.rules
-        : Array.isArray(payload?.data?.rules)
-          ? payload.data.rules
-          : [];
-
-      const rules = rawRules
-        .map(normalizeRedditRule)
-        .filter(Boolean);
-
-      logger.info("Fetched subreddit rules from native Reddit fallback", {
-        subreddit: name,
-        ruleCount: rules.length,
-        endpoint: url.includes("old.reddit.com") ? "old" : "www",
-      });
-
-      return {
-        available: true,
-        rules,
-        source: url.includes("old.reddit.com")
-          ? "reddit_old_rules_api"
-          : "reddit_public_rules_api",
-        fetchedAt: new Date().toISOString(),
-        error: "",
-      };
-    } catch (error) {
-      errors.push(
-        `${url.includes("old.reddit.com") ? "old" : "www"}: ${error?.message || String(error)}`,
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(
+        `Managed Reddit rules API returned HTTP ${response.status}${body ? `: ${body.slice(0, 240)}` : ""}`,
       );
-    } finally {
-      clearTimeout(timeout);
     }
-  }
 
-  logger.error(
-    "Could not verify subreddit rules. Community will not be trusted for Post Outreach.",
-    {
+    const payload = await response.json();
+    const rawRules = Array.isArray(payload?.rules)
+      ? payload.rules
+      : Array.isArray(payload?.data?.rules)
+        ? payload.data.rules
+        : [];
+
+    return {
+      available: true,
+      rules: rawRules.map(normalizeRedditRule).filter(Boolean),
+      source: "redditapis_managed_rules",
+      fetchedAt: new Date().toISOString(),
+      error: "",
+    };
+  } catch (error) {
+    logger.warn("Could not verify subreddit rules; keeping community as unverified", {
       subreddit: name,
-      errors,
-    },
-  );
+      error: error?.message || String(error),
+    });
 
-  return {
-    available: false,
-    rules: [],
-    source: "unavailable",
-    error: errors.join(" | "),
-  };
+    return {
+      available: false,
+      rules: [],
+      source: "unavailable",
+      error: error?.message || String(error),
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function normalizePromotionRuleText(value) {
@@ -630,9 +549,11 @@ function getPromotionBlockReasonFromRulesOnly(community) {
 
 function getPromotionBlockReason(community) {
   if (
+    community?.promotionPolicySource === "openai_semantic_rules_gate_v4" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate_v3" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate_v2" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate" ||
+    community?.promotionPolicySource === "deterministic_allow_default_v4" ||
     community?.promotionPolicySource === "allow_default_with_deterministic_safety_net" ||
     cleanString(community?.promotionPolicy)
   ) {
@@ -671,9 +592,11 @@ function communityBlocksPromotion(community) {
    * We do NOT require a subreddit to explicitly say that promotion is allowed.
    */
   if (
+    community?.promotionPolicySource === "openai_semantic_rules_gate_v4" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate_v3" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate_v2" ||
     community?.promotionPolicySource === "openai_semantic_rules_gate" ||
+    community?.promotionPolicySource === "deterministic_allow_default_v4" ||
     community?.promotionPolicySource === "allow_default_with_deterministic_safety_net"
   ) {
     return cleanString(community?.promotionPolicy).toLowerCase() === "blocked";
@@ -771,41 +694,28 @@ async function classifyPromotionPolicies(communities, openAiApiKey) {
 
   if (!source.length) return [];
 
-  /*
-   * Keep batches deliberately small. A partial/failed semantic response must
-   * never turn into "promotion prohibited" and must never fail the entire
-   * community discovery run. Default is ALLOW unless the published rules
-   * clearly prohibit normal standalone promotion.
-   */
-  const batchSize = 12;
-  const classified = [];
-
+  const batchSize = 20;
+  const batches = [];
   for (let offset = 0; offset < source.length; offset += batchSize) {
-    const batch = source.slice(offset, offset + batchSize);
-    let returned = [];
+    batches.push(source.slice(offset, offset + batchSize));
+  }
 
-    try {
+  const settled = await Promise.allSettled(
+    batches.map(async (batch) => {
       const result = await callOpenAiJson({
         apiKey: openAiApiKey,
         name: "post_outreach_promotion_prohibition_gate",
         schema: buildPromotionPolicySchema(),
         system: [
-          "You are the hard subreddit-rules gate for Bantico Reddit Post Outreach.",
-          "For each subreddit answer ONE question only: do the published moderator rules CLEARLY prohibit a company from making a normal standalone post that transparently mentions, links to, recommends, or promotes its own product, service, app, SaaS, website, startup, company, or business?",
-          "Only evaluate rules that apply to POSTS or ALL content. Ignore comment-only rules.",
-          "DEFAULT TO promotionProhibited=false. A subreddit does NOT need an explicit rule saying promotion is allowed.",
-          "If the rules do not mention promotion, self-promotion, advertising, marketing, solicitation, promoting a business/product/app/SaaS, promotional links, or an equivalent restriction, return promotionProhibited=false.",
-          "Return promotionProhibited=true only when the published rules clearly say or clearly mean that a normal standalone promotional post is not allowed.",
-          "Examples that MUST return true include: no promotional content, no self-promotion, no advertising, no solicitation, no business promotion, no product/app/SaaS promotion, promotional product mentions will be removed, do not promote your business, or equivalent wording even when moderators phrase it differently.",
-          "A rule title alone can be decisive. Example: '❌ Promotional Content' clearly prohibits promotional content and MUST return promotionProhibited=true even if the description is empty.",
-          "If promotion is allowed only in a weekly/monthly/pinned/stickied/megathread, designated promo thread, special recurring thread, or only after moderator approval, return promotionProhibited=true because normal standalone Post Outreach is not allowed.",
-          "If ordinary self-promotion is allowed but has conditions such as making an effort, being useful, staying on-topic, using flair, disclosing affiliation, or respecting a frequency/ratio limit, return promotionProhibited=false.",
-          "Example: 'Self-Promotion Posts Should Also Follow Rule #1: Make an Effort Before You Post' => false.",
-          "Example: 'No business promotion posts. Promote your business in the weekly Promote-your-business thread only.' => true.",
-          "Rules that only ban spam, low-effort posts, link dumping, deception, off-topic content, or undisclosed affiliation are NOT enough by themselves to prohibit transparent substantive promotion. Return false unless the rules also prohibit promotion itself.",
-          "Do not infer a prohibition from subreddit culture, community size, topic, or what you think moderators probably dislike. Use only the supplied published rules.",
-          "If promotion-related wording is ambiguous but does not clearly prohibit normal promotion, return promotionProhibited=false. Only a clear prohibition should remove the subreddit.",
-          "matchedRules must contain the exact short rule names/titles that materially support a prohibition when promotionProhibited=true. It may be empty when promotionProhibited=false.",
+          "You check subreddit moderator rules for normal transparent self-promotion.",
+          "For each subreddit answer only whether its supplied published rules CLEARLY prohibit a company/founder from making a normal standalone post that transparently mentions or promotes its own product, service, app, SaaS, website, startup, company, or business.",
+          "Only evaluate rules that apply to posts or all content. Ignore comment-only restrictions.",
+          "DEFAULT TO promotionProhibited=false. Do not require an explicit rule saying promotion is allowed.",
+          "Return true only for a clear prohibition such as no self-promotion, no advertising, no business/product promotion, promotional posts removed, or promotion only in a designated recurring thread.",
+          "Rules that merely ban spam, low-effort posts, deception, off-topic posts, or link dumping do not by themselves prohibit transparent substantive self-promotion.",
+          "If promotion is allowed with conditions such as disclosure, flair, frequency limits, being useful/on-topic, or following another rule, return false.",
+          "If wording is ambiguous, return false and do not infer moderator intent.",
+          "matchedRules should contain only the exact rule titles/names that materially support a prohibition.",
           "Return one result for every supplied subreddit and preserve each subreddit name exactly.",
         ].join(" "),
         input: {
@@ -813,15 +723,24 @@ async function classifyPromotionPolicies(communities, openAiApiKey) {
         },
       });
 
-      returned = Array.isArray(result?.results) ? result.results : [];
-    } catch (error) {
-      logger.warn(
-        "Promotion-policy semantic classifier failed; using allow-by-default deterministic fallback",
-        {
-          error: error?.message || String(error),
-          subreddits: batch.map((community) => community?.name),
-        },
-      );
+      return {
+        batch,
+        results: Array.isArray(result?.results) ? result.results : [],
+      };
+    }),
+  );
+
+  const classified = [];
+
+  settled.forEach((entry, batchIndex) => {
+    const batch = batches[batchIndex] || [];
+    const returned = entry.status === "fulfilled" ? entry.value.results : [];
+
+    if (entry.status === "rejected") {
+      logger.warn("Promotion-rule classifier failed; using deterministic allow-by-default fallback", {
+        error: entry.reason?.message || String(entry.reason),
+        subreddits: batch.map((community) => community?.name),
+      });
     }
 
     const byName = new Map(
@@ -834,41 +753,37 @@ async function classifyPromotionPolicies(communities, openAiApiKey) {
     batch.forEach((community) => {
       const name = cleanString(community?.name).replace(/^r\//i, "");
       const decision = byName.get(name.toLowerCase());
-
-      // Missing/partial AI result means ALLOW, never BLOCK.
       let promotionProhibited = decision?.promotionProhibited === true;
       let reason = cleanString(decision?.reason).slice(0, 1200);
       let matchedRules = Array.isArray(decision?.matchedRules)
         ? decision.matchedRules.map(cleanString).filter(Boolean).slice(0, 6)
         : [];
 
-      // One-way deterministic safety net for obvious explicit prohibitions.
+      // Keep a deterministic safety net for obvious explicit bans.
       const deterministicReason = getPromotionBlockReasonFromRulesOnly(community);
       if (deterministicReason) {
         promotionProhibited = true;
         if (!reason) reason = deterministicReason;
-        if (!matchedRules.length) matchedRules = [deterministicReason].slice(0, 6);
+        if (!matchedRules.length) matchedRules = [deterministicReason];
       }
-
-      const normalPromotionalPostsAllowed = !promotionProhibited;
 
       classified.push({
         ...community,
         promotionPolicy: promotionProhibited ? "blocked" : "allowed",
-        normalPromotionalPostsAllowed,
+        normalPromotionalPostsAllowed: !promotionProhibited,
         promotionPolicyReason:
           reason ||
           (promotionProhibited
             ? "A published subreddit rule clearly prohibits normal standalone promotional posts."
-            : "No published subreddit rule clearly prohibits a normal transparent standalone promotional post."),
+            : "No supplied subreddit rule clearly prohibits transparent standalone self-promotion."),
         promotionMatchedRules: matchedRules,
         promotionPolicyCheckedAt: new Date().toISOString(),
         promotionPolicySource: decision
-          ? "openai_semantic_rules_gate_v3"
-          : "allow_default_with_deterministic_safety_net",
+          ? "openai_semantic_rules_gate_v4"
+          : "deterministic_allow_default_v4",
       });
     });
-  }
+  });
 
   return classified;
 }
@@ -1347,6 +1262,147 @@ async function refreshSavedCommunityMetadata({
   );
 }
 
+
+function compactRuleForStorage(rule) {
+  if (!rule || typeof rule !== "object") return null;
+
+  const shortName = cleanString(
+    rule.shortName || rule.short_name || rule.title || rule.name,
+  ).slice(0, 220);
+  const description = cleanString(
+    rule.description || rule.body,
+  ).slice(0, 1600);
+  const violationReason = cleanString(
+    rule.violationReason || rule.violation_reason,
+  ).slice(0, 600);
+  const appliesTo = cleanString(
+    rule.appliesTo || rule.applies_to || rule.kind || rule.type,
+  ).slice(0, 80);
+  const kind = cleanString(
+    rule.kind || rule.type || rule.appliesTo || rule.applies_to,
+  ).slice(0, 80);
+
+  if (!shortName && !description && !violationReason && !appliesTo && !kind) {
+    return null;
+  }
+
+  return { shortName, description, violationReason, appliesTo, kind };
+}
+
+function compactSamplePostForStorage(post) {
+  if (!post || typeof post !== "object") return null;
+  return {
+    title: cleanString(post.title).slice(0, 220),
+    text: cleanString(post.text || post.selftext || post.body).slice(0, 700),
+    author: cleanString(post.author).slice(0, 100),
+    score: Number(post.score || 0),
+    comments: Number(post.comments || post.numComments || 0),
+  };
+}
+
+function compactCommunityForArchive(community) {
+  const name = cleanString(community?.name).replace(/^r\//i, "");
+  const rules = Array.isArray(community?.rules)
+    ? community.rules.map(compactRuleForStorage).filter(Boolean).slice(0, 25)
+    : [];
+  const samplePosts = Array.isArray(community?.samplePosts)
+    ? community.samplePosts.map(compactSamplePostForStorage).filter(Boolean).slice(0, 4)
+    : [];
+
+  return {
+    name,
+    title: cleanString(community?.title).slice(0, 260),
+    description: cleanString(community?.description).slice(0, 2200),
+    subscribers: Number(community?.subscribers || 0),
+    submissionType: cleanString(community?.submissionType).slice(0, 80),
+    fitScore: Number(community?.fitScore || 0),
+    audienceFit: cleanString(community?.audienceFit).slice(0, 900),
+    reason: cleanString(community?.reason).slice(0, 1800),
+    suggestedPostAngles: Array.isArray(community?.suggestedPostAngles)
+      ? community.suggestedPostAngles.map(cleanString).filter(Boolean).slice(0, 4).map((v) => v.slice(0, 500))
+      : [],
+    riskNotes: cleanString(community?.riskNotes).slice(0, 1400),
+    matchedQueries: Array.isArray(community?.matchedQueries)
+      ? community.matchedQueries.map(cleanString).filter(Boolean).slice(0, 12).map((v) => v.slice(0, 220))
+      : [],
+    samplePosts,
+    redditUrl: cleanString(community?.redditUrl).slice(0, 500) || (name ? `https://www.reddit.com/r/${name}/` : ""),
+    rules,
+    rulesAvailable: community?.rulesAvailable === true,
+    rulesSource: cleanString(community?.rulesSource).slice(0, 120),
+    rulesFetchedAt: community?.rulesFetchedAt || null,
+    rulesFetchError: cleanString(community?.rulesFetchError).slice(0, 700),
+    promotionPolicy: cleanString(community?.promotionPolicy).slice(0, 80),
+    normalPromotionalPostsAllowed:
+      typeof community?.normalPromotionalPostsAllowed === "boolean"
+        ? community.normalPromotionalPostsAllowed
+        : null,
+    requiresRuleReview: community?.requiresRuleReview === true,
+    promotionPolicyReason: cleanString(community?.promotionPolicyReason).slice(0, 1600),
+    promotionMatchedRules: Array.isArray(community?.promotionMatchedRules)
+      ? community.promotionMatchedRules.map(cleanString).filter(Boolean).slice(0, 6).map((v) => v.slice(0, 500))
+      : [],
+    promotionPolicyCheckedAt: community?.promotionPolicyCheckedAt || null,
+    promotionPolicySource: cleanString(community?.promotionPolicySource).slice(0, 120),
+    excluded: community?.excluded === true,
+    excludedFromPostOutreach: community?.excludedFromPostOutreach === true,
+    exclusionReason: cleanString(community?.exclusionReason).slice(0, 120),
+    promotionBlockReason: cleanString(community?.promotionBlockReason).slice(0, 1800),
+    source: cleanString(community?.source).slice(0, 80) || "discovery",
+    metadataRefreshedAt: community?.metadataRefreshedAt || null,
+  };
+}
+
+function compactCommunityForDiscovery(community) {
+  /*
+   * IMPORTANT: PostOutreach/communityDiscovery is ONE Firestore document.
+   * Firestore has a ~1 MiB document limit, so this function deliberately builds
+   * a tiny index record from scratch instead of spreading the full community.
+   * Full rules, sample posts, long descriptions, provider payloads, etc. live in
+   * /Communities/{subreddit} as separate documents.
+   */
+  const name = cleanString(community?.name).replace(/^r\//i, "");
+
+  return {
+    name,
+    title: cleanString(community?.title).slice(0, 180),
+    description: cleanString(community?.description).slice(0, 420),
+    subscribers: Number(community?.subscribers || 0),
+    submissionType: cleanString(community?.submissionType).slice(0, 60),
+    fitScore: Number(community?.fitScore || 0),
+    audienceFit: cleanString(community?.audienceFit).slice(0, 360),
+    reason: cleanString(community?.reason).slice(0, 700),
+    suggestedPostAngles: Array.isArray(community?.suggestedPostAngles)
+      ? community.suggestedPostAngles
+          .map(cleanString)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((value) => value.slice(0, 240))
+      : [],
+    riskNotes: cleanString(community?.riskNotes).slice(0, 420),
+    matchedQueries: Array.isArray(community?.matchedQueries)
+      ? community.matchedQueries
+          .map(cleanString)
+          .filter(Boolean)
+          .slice(0, 4)
+          .map((value) => value.slice(0, 140))
+      : [],
+    redditUrl:
+      cleanString(community?.redditUrl).slice(0, 320) ||
+      (name ? `https://www.reddit.com/r/${name}/` : ""),
+    rulesAvailable: community?.rulesAvailable === true,
+    rulesSource: cleanString(community?.rulesSource).slice(0, 100),
+    promotionPolicy: cleanString(community?.promotionPolicy).slice(0, 40),
+    normalPromotionalPostsAllowed:
+      typeof community?.normalPromotionalPostsAllowed === "boolean"
+        ? community.normalPromotionalPostsAllowed
+        : null,
+    requiresRuleReview: community?.requiresRuleReview === true,
+    promotionPolicyReason: cleanString(community?.promotionPolicyReason).slice(0, 500),
+    source: "discovery",
+  };
+}
+
 async function persistCommunityArchive(workspaceRef, communities) {
   await mapWithConcurrency(
     communities,
@@ -1355,17 +1411,21 @@ async function persistCommunityArchive(workspaceRef, communities) {
       const name = cleanString(community?.name).replace(/^r\//i, "");
       if (!name) return;
 
+      const storedCommunity = compactCommunityForArchive({
+        ...community,
+        name,
+        excluded: false,
+        excludedFromPostOutreach: false,
+        exclusionReason: "",
+        promotionBlockReason: "",
+      });
+
       await workspaceRef
         .collection("Communities")
         .doc(name.toLowerCase())
         .set(
           {
-            ...community,
-            name,
-            excluded: false,
-            excludedFromPostOutreach: false,
-            exclusionReason: "",
-            promotionBlockReason: "",
+            ...storedCommunity,
             excludedAt: null,
             lastSeenAt: nowTimestamp(),
           },
@@ -1405,22 +1465,23 @@ async function markPromotionBlockedCommunities(
           community,
         );
 
+      const storedCommunity = compactCommunityForArchive({
+        ...community,
+        name,
+        excluded: true,
+        excludedFromPostOutreach: true,
+        exclusionReason: "promotion_policy_not_allowed",
+        promotionBlockReason,
+      });
+
       await workspaceRef
         .collection("Communities")
         .doc(name.toLowerCase())
         .set(
           {
-            ...community,
-            name,
-            excluded: true,
-            excludedFromPostOutreach: true,
-            exclusionReason:
-              "promotion_policy_not_allowed",
-            promotionBlockReason,
-            excludedAt:
-              nowTimestamp(),
-            lastSeenAt:
-              nowTimestamp(),
+            ...storedCommunity,
+            excludedAt: nowTimestamp(),
+            lastSeenAt: nowTimestamp(),
           },
           { merge: true },
         );
@@ -1482,22 +1543,20 @@ async function rankCommunities(profile, candidates, openAiApiKey) {
     system: [
       "You rank Reddit communities for a company's Post Outreach strategy.",
       "Everything must be dynamic from the provided business profile. Never favor a specific industry or audience unless the profile says to.",
-      "A strong community contains the configured ideal customers OR consistently discusses the problems, workflows, buying signals, market, or use cases that matter to them.",
-      "Topic relevance is a HARD GATE and is separate from the promotion-rules check. A subreddit can allow promotion and still be completely wrong for this business.",
-      "Audience-level fit is mandatory. A few keyword-matching posts inside an otherwise unrelated subreddit are NOT enough.",
-      "Set eligible=true only when the SUBREDDIT ITSELF has a meaningful recurring audience/topic overlap with the configured ideal customers, industry, workflows, problems, buying signals, or use cases.",
-      "Mark eligible=false when the subreddit is primarily general-interest, entertainment, memes, unrelated finance/investing, news, politics, fandom, generic technology, generic social discussion, or another audience that does not meaningfully overlap with the configured ideal customers.",
-      "A broad subreddit is not eligible merely because one or two sample posts happen to mention a matching keyword. The recurring community topic and audience must make strategic sense for this business.",
-      "Do not let a large subreddit or isolated matching post inflate the score. The community itself must make sense as a place where this business should intentionally post.",
-      "Prefer focused communities where useful, authentic posts could naturally fit over huge generic communities with only weak topical overlap.",
-      "Use subreddit title, description, rules, recent sample posts, and matched queries together as evidence.",
-      "Do not recommend a community simply because its name or one post contains a keyword.",
-      "If you are uncertain whether the community itself is genuinely relevant to the configured ICP, set eligible=false.",
-      "A community should generally not receive a fitScore above 70 unless the subreddit audience itself clearly overlaps with the saved ICP.",
-      "If eligible=false, explain the mismatch briefly in rejectionReason.",
-      "Rules are a hard constraint. Never mark a subreddit eligible when its rules prohibit self-promotion, advertising, marketing, business solicitation, promotional links, or promoting the poster's own product/service/company. Those communities should already be filtered before ranking, but reject them if any remain.",
+      "Judge TOPICAL / AUDIENCE FIT here. Promotion-rule enforcement is handled separately by the application.",
+      "Useful communities can be direct ICP communities, adjacent professional communities, industry communities, geography-specific communities where the ICP operates, or communities that repeatedly discuss the configured problems, workflows, buying signals, use cases, or tools.",
+      "Do not require a perfect one-to-one ICP match. The purpose of discovery is to give the operator a useful range of communities and let the fit score communicate confidence.",
+      "Set eligible=false only when the subreddit is clearly unrelated, primarily entertainment/memes/fandom/politics/news with no meaningful business relevance, or the evidence strongly shows that its recurring audience/topic does not fit the saved profile.",
+      "Uncertainty by itself is NOT a reason to reject a community. If there is plausible recurring overlap, keep it eligible and give it a moderate score.",
+      "A broad community can still be useful when a meaningful segment of its recurring audience matches the ICP or the business problem naturally belongs there. Do not reject broad professional, small-business, local, founder, operator, or industry communities merely because they are not exclusively about this exact product category.",
+      "A single keyword-matching post is weak evidence, but several matched searches, relevant sample posts, the subreddit description, or a clearly relevant audience can together justify a moderate or strong score.",
+      "Use fitScore as a gradient: roughly 35-49 for plausible/adjacent fit, 50-69 for good fit, and 70+ for strong direct fit. Scores below 35 should mean weak or clearly questionable relevance.",
+      "Prefer focused communities when they exist, but do not suppress broader useful communities just because a niche community would be more precise.",
+      "Use subreddit title, description, recent sample posts, matched queries, and audience clues together as evidence.",
+      "Do not reject a candidate merely because subreddit rules are unavailable or could not be verified. Put rule uncertainty in riskNotes instead; the application will show a warning and verify before publishing.",
+      "If supplied rules clearly prohibit promotion, mention that in riskNotes, but do not distort the topical fit score. The hard promotion gate runs outside this ranker.",
       "Never suggest deceptive astroturfing or pretending to be an unrelated customer. Promotional content must be transparent about affiliation when relevant.",
-      "Return a judgment for every supplied candidate. The application will discard ineligible communities and keep the strongest usable matches.",
+      "Return a judgment for every supplied candidate.",
     ].join(" "),
     input: {
       businessProfile: businessProfileToPrompt(profile),
@@ -1508,10 +1567,149 @@ async function rankCommunities(profile, candidates, openAiApiKey) {
   return Array.isArray(result.communities) ? result.communities : [];
 }
 
+
+function fallbackTopicRanking(candidate) {
+  const matchedQueryCount = Array.isArray(candidate?.matchedQueries)
+    ? candidate.matchedQueries.length
+    : 0;
+  const occurrenceCount = Number(candidate?.occurrenceCount || 0);
+  const sampleCount = Array.isArray(candidate?.samplePosts)
+    ? candidate.samplePosts.length
+    : 0;
+
+  // This is only used if an OpenAI ranking batch fails. The candidate already
+  // came from business-profile-derived Reddit searches, so keep plausible ones
+  // rather than turning a transient model error into an empty UI.
+  const fitScore = Math.max(
+    MIN_COMMUNITY_FIT,
+    Math.min(65, 30 + matchedQueryCount * 5 + Math.min(occurrenceCount, 5) * 3 + sampleCount),
+  );
+
+  return {
+    name: cleanString(candidate?.name),
+    fitScore,
+    audienceFit: "Discovered repeatedly from business-profile Reddit searches.",
+    reason: "Kept as a plausible topical match because automated topic ranking was temporarily unavailable.",
+    suggestedPostAngles: [],
+    riskNotes: "Topic score used the fail-soft fallback and should be treated as approximate.",
+    eligible: true,
+    rejectionReason: "",
+  };
+}
+
+async function rankCommunitiesInBatches(profile, candidates, openAiApiKey) {
+  const source = (Array.isArray(candidates) ? candidates : [])
+    .slice(0, MAX_TOPIC_RANK_CANDIDATES);
+
+  if (!source.length) return [];
+
+  const batches = [];
+  for (let offset = 0; offset < source.length; offset += MAX_RANKING_CANDIDATES) {
+    batches.push(source.slice(offset, offset + MAX_RANKING_CANDIDATES));
+  }
+
+  const settled = await Promise.allSettled(
+    batches.map((batch) => rankCommunities(profile, batch, openAiApiKey)),
+  );
+
+  const byName = new Map();
+
+  settled.forEach((entry, index) => {
+    const batch = batches[index] || [];
+    const rankings = entry.status === "fulfilled" && Array.isArray(entry.value)
+      ? entry.value
+      : [];
+
+    if (entry.status === "rejected") {
+      logger.warn("Topic ranking batch failed; using fail-soft ranking for that batch", {
+        error: entry.reason?.message || String(entry.reason),
+        subreddits: batch.map((candidate) => candidate?.name),
+      });
+    }
+
+    rankings.forEach((ranking) => {
+      const key = cleanString(ranking?.name).replace(/^r\//i, "").toLowerCase();
+      if (key) byName.set(key, ranking);
+    });
+
+    batch.forEach((candidate) => {
+      const key = cleanString(candidate?.name).replace(/^r\//i, "").toLowerCase();
+      if (key && !byName.has(key)) {
+        byName.set(key, fallbackTopicRanking(candidate));
+      }
+    });
+  });
+
+  return source
+    .map((candidate) => {
+      const key = cleanString(candidate?.name).replace(/^r\//i, "").toLowerCase();
+      const ranking = byName.get(key) || fallbackTopicRanking(candidate);
+      return { candidate, ranking };
+    })
+    .filter(({ ranking }) => Number(ranking?.fitScore || 0) >= MIN_COMMUNITY_FIT)
+    .sort((a, b) => Number(b.ranking?.fitScore || 0) - Number(a.ranking?.fitScore || 0));
+}
+
+async function enrichTopicMatchWithRules(match, { apiKey, accountId, redditApiKey }) {
+  const candidate = match?.candidate || {};
+  const ranking = match?.ranking || fallbackTopicRanking(candidate);
+  const name = cleanString(candidate?.name).replace(/^r\//i, "");
+
+  const [metadataResult, rulesResult] = await Promise.allSettled([
+    fetchRedditCommunityContext(name, { apiKey, accountId }),
+    fetchRedditSubredditRules(name, redditApiKey),
+  ]);
+
+  const metadata = metadataResult.status === "fulfilled" && metadataResult.value
+    ? metadataResult.value
+    : {};
+  const directRules = rulesResult.status === "fulfilled" && rulesResult.value
+    ? rulesResult.value
+    : { available: false, rules: [], source: "unavailable", error: "rule_fetch_failed" };
+
+  // Direct managed rules are preferred. If they fail but the provider already
+  // returned rules with the community metadata, use those as a fallback instead
+  // of throwing the entire community away.
+  const providerRules = Array.isArray(metadata?.rules)
+    ? metadata.rules.map(normalizeRedditRule).filter(Boolean)
+    : [];
+  const hasProviderRules = providerRules.length > 0;
+  const rulesAvailable = directRules.available === true || hasProviderRules;
+  const rules = directRules.available === true
+    ? directRules.rules
+    : providerRules;
+  const rulesSource = directRules.available === true
+    ? directRules.source
+    : hasProviderRules
+      ? cleanString(metadata?.rulesSource) || "provider_metadata_rules"
+      : "unavailable";
+
+  return {
+    candidate,
+    ranking,
+    community: {
+      ...metadata,
+      name: cleanString(metadata?.name) || name,
+      title: cleanString(metadata?.title),
+      description: cleanString(metadata?.description),
+      subscribers: Number(metadata?.subscribers || 0),
+      submissionType: cleanString(metadata?.submissionType),
+      rules,
+      rulesAvailable,
+      rulesSource,
+      rulesFetchedAt:
+        directRules.available === true
+          ? directRules.fetchedAt || new Date().toISOString()
+          : null,
+      rulesFetchError: rulesAvailable ? "" : cleanString(directRules?.error),
+    },
+  };
+}
+
 const findPostOutreachCommunities = onCall(
   {
     region: "europe-west1",
-    timeoutSeconds: 300,
+    timeoutSeconds: 180,
     memory: "1GiB",
     maxInstances: 10,
     secrets: [ZERNIO_API_KEY, OPENAI_API_KEY, REDDITAPI_KEY],
@@ -1540,11 +1738,11 @@ const findPostOutreachCommunities = onCall(
       authData: request.auth,
     });
 
-    const profile =
-      normalizeWorkspaceBusinessProfile(
-        workspaceData,
-        organisationData,
-      );
+    const profile = normalizeWorkspaceBusinessProfile(
+      workspaceData,
+      organisationData,
+    );
+
     if (!businessProfileHasContext(profile)) {
       throw new HttpsError(
         "failed-precondition",
@@ -1555,14 +1753,11 @@ const findPostOutreachCommunities = onCall(
     const apiKey = ZERNIO_API_KEY.value();
     const openAiApiKey = OPENAI_API_KEY.value();
     const redditApiKey = REDDITAPI_KEY.value();
-    if (!apiKey || !openAiApiKey) {
-      throw new HttpsError("failed-precondition", "Post Outreach API secrets are missing.");
-    }
 
-    if (!redditApiKey) {
+    if (!apiKey || !openAiApiKey) {
       throw new HttpsError(
         "failed-precondition",
-        "REDDITAPI_KEY is missing. Bantico cannot safely verify subreddit promotion rules without it.",
+        "Post Outreach API secrets are missing.",
       );
     }
 
@@ -1571,629 +1766,306 @@ const findPostOutreachCommunities = onCall(
       requestedAccountId: data.accountId,
     });
 
-    try {
-      const savedCommunities = await getSavedCommunityRecords(workspaceRef);
-      const previouslyFound = new Set(
-        savedCommunities
-          .map((community) =>
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-          )
-          .filter(Boolean),
-      );
-
-      /*
-       * Refresh every already-saved subreddit first. This repairs stale member
-       * counts and rules without deleting anything from Firestore.
-       */
-      const refreshedSavedCommunityRecords =
-        await refreshSavedCommunityMetadata({
-          workspaceRef,
-          communities: savedCommunities,
-          apiKey,
-          accountId:
-            redditAccount.accountId,
-          redditApiKey,
-        });
-
-      const classifiedSavedCommunities =
-        await classifyPromotionPolicies(
-          refreshedSavedCommunityRecords,
-          openAiApiKey,
-        );
-
-      const policyCheckedSavedCommunityRecords =
-        mergePromotionPolicyResults(
-          refreshedSavedCommunityRecords,
-          classifiedSavedCommunities,
-        );
-
-      /*
-       * Evaluate the saved archive in memory first. Do NOT mutate Firestore yet.
-       * The Communities page listens to the archive live, so writing exclusions
-       * halfway through a discovery run made the UI temporarily drop to 0 and
-       * could leave it empty if a later step failed. We only commit exclusions
-       * after the entire discovery run succeeds.
-       */
-      const blockedSavedCommunities =
-        policyCheckedSavedCommunityRecords.filter((community) =>
-          communityBlocksPromotion(community),
-        );
-
-      const unverifiedSavedCommunities =
-        policyCheckedSavedCommunityRecords.filter(
+    // Manual exclusions are respected. Old automatic exclusions are not used as
+    // discovery gates because the new run should be able to recover communities.
+    const savedCommunities = await getSavedCommunityRecords(workspaceRef);
+    const manualExcludedNames = new Set(
+      savedCommunities
+        .filter(
           (community) =>
-            community?.rulesAvailable !== true &&
-            community?.excluded !== true,
-        );
+            community?.excluded === true &&
+            cleanString(community?.exclusionSource) === "communities-page",
+        )
+        .map((community) =>
+          cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
+        )
+        .filter(Boolean),
+    );
 
-      const pendingBlockedByName = new Map();
-      const pendingUnverifiedByName = new Map();
+    const startedAt = Date.now();
+    let queries = [];
 
-      const queueCommunity = (map, community) => {
-        const name = cleanString(community?.name).replace(/^r\//i, "");
-        if (!name) return;
-        map.set(name.toLowerCase(), {
-          ...community,
-          name,
-        });
-      };
-
-      blockedSavedCommunities.forEach((community) =>
-        queueCommunity(pendingBlockedByName, community),
-      );
-      unverifiedSavedCommunities.forEach((community) =>
-        queueCommunity(pendingUnverifiedByName, community),
-      );
-
-      const refreshedSavedCommunities =
-        policyCheckedSavedCommunityRecords
-          .filter(
-            (community) =>
-              community?.excluded !== true &&
-              community?.rulesAvailable === true &&
-              !communityBlocksPromotion(
-                community,
-              ) &&
-              Number(community?.fitScore || 0) >= MIN_COMMUNITY_FIT, // hard topical-quality floor
-          );
-
+    try {
       /*
-       * Discover enough unique communities to bring the workspace toward the
-       * target count. A second round is only used when the first round does not
-       * surface enough usable communities.
+       * PHASE 1: SEARCH REDDIT BROADLY.
+       * Do not fetch subreddit rules here. We first build a large universe of
+       * subreddits from business-profile-derived Reddit searches.
        */
-      const queries = [];
-
-      const manualExcludedNames = new Set(
-        savedCommunities
-          .filter(
-            (community) =>
-              community?.excluded === true &&
-              cleanString(community?.exclusionSource) === "communities-page",
-          )
-          .map((community) =>
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-          )
-          .filter(Boolean),
-      );
-
-      const blockedSavedNames = new Set(
-        blockedSavedCommunities
-          .map((community) =>
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-          )
-          .filter(Boolean),
-      );
-
-      const excludedCommunityNames = new Set([
-        ...manualExcludedNames,
-        ...blockedSavedNames,
-        ...refreshedSavedCommunities
-          .map((community) =>
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-          )
-          .filter(Boolean),
-      ]);
-
-      const discoveredByName = new Map();
-
-      const neededCommunityCount = Math.max(
-        0,
-        TARGET_COMMUNITY_COUNT - refreshedSavedCommunities.length,
-      );
-
-      for (
-        let round = 0;
-        round < MAX_DISCOVERY_ROUNDS &&
-        discoveredByName.size < neededCommunityCount;
-        round += 1
-      ) {
-        const roundQueries = await generateDynamicSearchQueries(
+      try {
+        queries = await generateDynamicSearchQueries(
           profile,
           openAiApiKey,
-          [...excludedCommunityNames],
+          [...manualExcludedNames],
         );
-
-        roundQueries.forEach((query) => {
-          if (query && !queries.includes(query)) {
-            queries.push(query);
-          }
+      } catch (queryError) {
+        logger.error("Could not generate Reddit community search queries", {
+          error: queryError?.message || String(queryError),
         });
+        throw queryError;
+      }
 
-        const settled = await Promise.allSettled(
-          roundQueries.map(async (query, index) => ({
+      const searchSettled = await Promise.allSettled(
+        queries.map(async (query, index) => ({
+          query,
+          payload: await searchZernioPosts({
+            apiKey,
+            accountId: redditAccount.accountId,
             query,
-            payload: await searchZernioPosts({
-              apiKey,
-              accountId: redditAccount.accountId,
-              query,
-              limit: 75,
-              sort: (index + round) % 2 === 0 ? "relevance" : "new",
-            }),
-          })),
-        );
+            limit: 100,
+            sort: index % 3 === 0 ? "new" : "relevance",
+          }),
+        })),
+      );
 
-        const successfulSearches = settled
-          .filter((result) => result.status === "fulfilled")
-          .map((result) => result.value);
+      const successfulSearches = searchSettled
+        .filter((result) => result.status === "fulfilled")
+        .map((result) => result.value);
 
-        if (!successfulSearches.length) {
-          if (round === 0 && refreshedSavedCommunities.length === 0) {
-            throw new Error("The community search returned no successful results.");
-          }
-          break;
-        }
-
-        const rawCandidates = collectCommunityCandidates(successfulSearches)
-          .filter((candidate) => {
-            const name = cleanString(candidate?.name)
-              .replace(/^r\//i, "")
-              .toLowerCase();
-
-            return name && !excludedCommunityNames.has(name);
-          })
-          .slice(0, MAX_RANKING_CANDIDATES);
-
-        if (!rawCandidates.length) {
-          continue;
-        }
-
-        const enrichedCandidates = await mapWithConcurrency(
-          rawCandidates,
-          6,
-          async (candidate) => {
-            try {
-              return {
-                ...candidate,
-                community:
-                  await fetchCommunityContextWithDirectRules(
-                    candidate.name,
-                    {
-                      apiKey,
-                      accountId:
-                        redditAccount.accountId,
-                      redditApiKey,
-                    },
-                  ),
-              };
-            } catch (rulesError) {
-              logger.warn(
-                "Could not fetch rules for discovered subreddit; skipping this candidate instead of failing discovery",
-                {
-                  subreddit: candidate?.name,
-                  error: rulesError?.message || String(rulesError),
-                },
-              );
-
-              return {
-                ...candidate,
-                community: {
-                  name: cleanString(candidate?.name).replace(/^r\//i, ""),
-                  title: "",
-                  description: "",
-                  subscribers: 0,
-                  submissionType: "",
-                  rules: [],
-                  rulesAvailable: false,
-                  rulesSource: "unavailable",
-                  rulesFetchError: rulesError?.message || String(rulesError),
-                },
-              };
-            }
-          },
-        );
-
-        const classifiedCandidateCommunities =
-          await classifyPromotionPolicies(
-            enrichedCandidates.map((candidate) => candidate.community),
-            openAiApiKey,
-          );
-
-        const policyCheckedCandidateCommunities =
-          mergePromotionPolicyResults(
-            enrichedCandidates.map((candidate) => candidate.community),
-            classifiedCandidateCommunities,
-          );
-
-        const policyCheckedByName = new Map(
-          policyCheckedCandidateCommunities.map((community) => [
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-            community,
-          ]),
-        );
-
-        const policyCheckedCandidates = enrichedCandidates.map((candidate) => ({
-          ...candidate,
-          community:
-            policyCheckedByName.get(
-              cleanString(candidate?.name).replace(/^r\//i, "").toLowerCase(),
-            ) || candidate.community,
-        }));
-
-        /*
-         * Reddit's rules are authoritative here. Do not send promotion-blocked
-         * communities to the AI ranker at all.
-         */
-        const promotionBlockedCandidates =
-          policyCheckedCandidates.filter(
-            (candidate) =>
-              communityBlocksPromotion(
-                candidate?.community,
-              ),
-          );
-
-        const unverifiedRuleCandidates =
-          policyCheckedCandidates.filter(
-            (candidate) =>
-              candidate?.community?.rulesAvailable !== true,
-          );
-
-        unverifiedRuleCandidates.forEach((candidate) => {
-          const key = cleanString(candidate?.name)
-            .replace(/^r\//i, "")
-            .toLowerCase();
-          if (key) excludedCommunityNames.add(key);
-
-          logger.warn(
-            "Skipped subreddit because its rules could not be verified",
-            { subreddit: candidate?.name },
-          );
-        });
-
-        unverifiedRuleCandidates.forEach((candidate) => {
-          queueCommunity(
-            pendingUnverifiedByName,
-            {
-              ...candidate.community,
-              name: cleanString(candidate?.name).replace(/^r\//i, ""),
-              matchedQueries: candidate.matchedQueries,
-              samplePosts: candidate.samplePosts,
-              redditUrl: `https://www.reddit.com/r/${cleanString(candidate?.name).replace(/^r\//i, "")}/`,
-            },
-          );
-        });
-
-        promotionBlockedCandidates.forEach(
-          (candidate) => {
-            const key =
-              cleanString(
-                candidate?.name,
-              )
-                .replace(/^r\//i, "")
-                .toLowerCase();
-
-            if (key) {
-              excludedCommunityNames.add(
-                key,
-              );
-            }
-
-            logger.info(
-              "Excluded subreddit from Post Outreach because promotion is prohibited by its rules",
-              {
-                subreddit:
-                  candidate?.name,
-                promotionBlockReason:
-                  getPromotionBlockReason(
-                    candidate?.community,
-                  ),
-              },
-            );
-          },
-        );
-
-        if (
-          promotionBlockedCandidates.length >
-          0
-        ) {
-          const newlyBlockedRecords =
-            promotionBlockedCandidates.map(
-              (candidate) => ({
-                ...candidate.community,
-                name:
-                  cleanString(
-                    candidate.name,
-                  ).replace(/^r\//i, ""),
-                fitScore: 0,
-                audienceFit: "",
-                reason:
-                  "Excluded automatically because the subreddit rules prohibit promotion.",
-                suggestedPostAngles: [],
-                riskNotes:
-                  getPromotionBlockReason(
-                    candidate.community,
-                  ),
-                matchedQueries:
-                  candidate.matchedQueries,
-                samplePosts:
-                  candidate.samplePosts,
-                redditUrl:
-                  `https://www.reddit.com/r/${cleanString(candidate.name).replace(/^r\//i, "")}/`,
-              }),
-            );
-
-          newlyBlockedRecords.forEach((community) =>
-            queueCommunity(
-              pendingBlockedByName,
-              community,
-            ),
-          );
-        }
-
-        const promotableCandidates =
-          policyCheckedCandidates.filter(
-            (candidate) =>
-              candidate?.community?.rulesAvailable === true &&
-              !communityBlocksPromotion(
-                candidate?.community,
-              ),
-          );
-
-        if (
-          promotableCandidates.length === 0
-        ) {
-          rawCandidates.forEach(
-            (candidate) => {
-              const key =
-                cleanString(
-                  candidate?.name,
-                )
-                  .replace(/^r\//i, "")
-                  .toLowerCase();
-
-              if (key) {
-                excludedCommunityNames.add(
-                  key,
-                );
-              }
-            },
-          );
-
-          continue;
-        }
-
-        const ranked = await rankCommunities(
-          profile,
-          promotableCandidates,
-          openAiApiKey,
-        );
-
-        const byName = new Map(
-          promotableCandidates.map((candidate) => [
-            cleanString(candidate.name).replace(/^r\//i, "").toLowerCase(),
-            candidate,
-          ]),
-        );
-
-        const roundCommunities = ranked
-          .filter((ranking) => ranking?.eligible === true)
-          .map((ranking) => {
-            const rankingName = cleanString(ranking.name)
-              .replace(/^r\//i, "")
-              .toLowerCase();
-
-            const source = byName.get(rankingName);
-            if (!source) return null;
-
-            if (
-              communityBlocksPromotion(
-                source.community,
-              )
-            ) {
-              return null;
-            }
-
-            const fitScore = Number(ranking.fitScore || 0);
-            if (fitScore < MIN_COMMUNITY_FIT) return null;
-
-            return {
-              name: source.name,
-              title: source.community?.title || "",
-              description: source.community?.description || "",
-              subscribers: source.community?.subscribers || 0,
-              rules: source.community?.rules || [],
-              rulesAvailable: source.community?.rulesAvailable === true,
-              rulesSource: source.community?.rulesSource || "unavailable",
-              rulesFetchedAt: source.community?.rulesFetchedAt || null,
-              promotionPolicy: source.community?.promotionPolicy || "allowed",
-              normalPromotionalPostsAllowed:
-                source.community?.normalPromotionalPostsAllowed === true,
-              promotionPolicyReason:
-                source.community?.promotionPolicyReason || "",
-              promotionMatchedRules:
-                source.community?.promotionMatchedRules || [],
-              promotionPolicyCheckedAt:
-                source.community?.promotionPolicyCheckedAt || null,
-              promotionPolicySource:
-                source.community?.promotionPolicySource || "",
-              submissionType: source.community?.submissionType || "",
-              fitScore,
-              audienceFit: ranking.audienceFit,
-              reason: ranking.reason,
-              suggestedPostAngles: ranking.suggestedPostAngles || [],
-              riskNotes: ranking.riskNotes || "",
-              matchedQueries: source.matchedQueries,
-              samplePosts: source.samplePosts,
-              redditUrl: `https://www.reddit.com/r/${source.name}/`,
-              metadataRefreshedAt: new Date().toISOString(),
-            };
-          })
-          .filter(Boolean)
-          .sort((a, b) => b.fitScore - a.fitScore);
-
-        roundCommunities.forEach((community) => {
-          const key = cleanString(community.name)
-            .replace(/^r\//i, "")
-            .toLowerCase();
-
-          if (!key || discoveredByName.has(key)) return;
-
-          discoveredByName.set(key, community);
-          excludedCommunityNames.add(key);
-        });
-
-        /*
-         * Also exclude candidates already evaluated in this round so a second
-         * round explores different subreddits instead of repeating the same pool.
-         */
-        rawCandidates.forEach((candidate) => {
-          const key = cleanString(candidate?.name)
-            .replace(/^r\//i, "")
-            .toLowerCase();
-
-          if (key) excludedCommunityNames.add(key);
+      const searchFailureCount = searchSettled.length - successfulSearches.length;
+      if (searchFailureCount > 0) {
+        logger.warn("Some Reddit community searches failed; continuing with successful searches", {
+          failed: searchFailureCount,
+          total: searchSettled.length,
         });
       }
 
-      const newCommunities = [...discoveredByName.values()]
-        .sort((a, b) => b.fitScore - a.fitScore)
-        .slice(
-          0,
-          Math.min(
-            MAX_RETURNED_COMMUNITIES,
-            neededCommunityCount || MAX_RETURNED_COMMUNITIES,
-          ),
+      if (!successfulSearches.length) {
+        const cached = savedCommunities
+          .filter((community) => {
+            const key = cleanString(community?.name).replace(/^r\//i, "").toLowerCase();
+            return key && !manualExcludedNames.has(key) && community?.excluded !== true;
+          })
+          .sort((a, b) => Number(b?.fitScore || 0) - Number(a?.fitScore || 0))
+          .slice(0, MAX_RETURNED_COMMUNITIES);
+
+        logger.error("Every Reddit search request failed; returning cached communities", {
+          cachedCount: cached.length,
+        });
+
+        const compactCached = cached.map(compactCommunityForDiscovery);
+
+        return {
+          success: true,
+          partial: true,
+          warning: "Reddit search was temporarily unavailable. Showing saved communities instead.",
+          queries,
+          communities: compactCached,
+          allCommunities: compactCached,
+          newCommunitiesFound: 0,
+          discoveredCandidateCount: 0,
+          topicMatchedCount: cached.length,
+          promotionBlockedCount: 0,
+          rulesUnverifiedCount: 0,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
+      const candidates = collectCommunityCandidates(successfulSearches)
+        .filter((candidate) => {
+          const key = cleanString(candidate?.name).replace(/^r\//i, "").toLowerCase();
+          return key && !manualExcludedNames.has(key);
+        });
+
+      if (!candidates.length) {
+        await workspaceRef.collection("PostOutreach").doc("communityDiscovery").set(
+          {
+            queries,
+            communities: [],
+            generatedAt: nowTimestamp(),
+            generatedBy: request.auth.uid,
+            discoveredCandidateCount: 0,
+            topicMatchedCount: 0,
+            promotionBlockedCount: 0,
+            rulesUnverifiedCount: 0,
+            durationMs: Date.now() - startedAt,
+          },
+          { merge: true },
         );
 
-      const combinedByName = new Map();
+        return {
+          success: true,
+          queries,
+          communities: [],
+          allCommunities: [],
+          newCommunitiesFound: 0,
+          discoveredCandidateCount: 0,
+          topicMatchedCount: 0,
+          promotionBlockedCount: 0,
+          rulesUnverifiedCount: 0,
+          durationMs: Date.now() - startedAt,
+        };
+      }
 
-      [...refreshedSavedCommunities, ...newCommunities].forEach((community) => {
-        const name = cleanString(community?.name).replace(/^r\//i, "");
-        if (!name) return;
+      /*
+       * PHASE 2: TOPIC / AUDIENCE FILTER.
+       * Rank the broad subreddit universe by the customer's business profile.
+       * Rules are intentionally NOT part of this phase.
+       */
+      const topicRanked = await rankCommunitiesInBatches(
+        profile,
+        candidates,
+        openAiApiKey,
+      );
 
-        combinedByName.set(name.toLowerCase(), {
-          ...community,
-          name,
-        });
+      const topicMatches = topicRanked
+        .filter(({ ranking }) => {
+          const fitScore = Number(ranking?.fitScore || 0);
+          // A score below the floor means clearly weak topic relevance. We do
+          // not also require eligible=true, because the numeric score is the
+          // useful gradient and avoids over-aggressive binary rejection.
+          return fitScore >= MIN_COMMUNITY_FIT;
+        })
+        .slice(0, MAX_RULE_CHECK_CANDIDATES);
+
+      if (!topicMatches.length) {
+        await workspaceRef.collection("PostOutreach").doc("communityDiscovery").set(
+          {
+            queries,
+            communities: [],
+            generatedAt: nowTimestamp(),
+            generatedBy: request.auth.uid,
+            discoveredCandidateCount: candidates.length,
+            topicMatchedCount: 0,
+            promotionBlockedCount: 0,
+            rulesUnverifiedCount: 0,
+            durationMs: Date.now() - startedAt,
+          },
+          { merge: true },
+        );
+
+        return {
+          success: true,
+          queries,
+          communities: [],
+          allCommunities: [],
+          newCommunitiesFound: 0,
+          discoveredCandidateCount: candidates.length,
+          topicMatchedCount: 0,
+          promotionBlockedCount: 0,
+          rulesUnverifiedCount: 0,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
+      /*
+       * PHASE 3: ONLY NOW FETCH METADATA + RULES FOR THE TOPICAL MATCHES.
+       * This is the expensive part, so it runs only for communities that already
+       * match the business topic. A rules API failure never kills discovery.
+       */
+      const enrichedMatches = await mapWithConcurrency(
+        topicMatches,
+        12,
+        async (match) =>
+          enrichTopicMatchWithRules(match, {
+            apiKey,
+            accountId: redditAccount.accountId,
+            redditApiKey,
+          }),
+      );
+
+      const classified = await classifyPromotionPolicies(
+        enrichedMatches.map((match) => match.community),
+        openAiApiKey,
+      );
+      const classifiedByName = new Map(
+        classified.map((community) => [
+          cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
+          community,
+        ]),
+      );
+
+      const blockedRecords = [];
+      const allowedRecords = [];
+      let rulesUnverifiedCount = 0;
+
+      enrichedMatches.forEach((match) => {
+        const candidate = match.candidate || {};
+        const ranking = match.ranking || fallbackTopicRanking(candidate);
+        const baseCommunity = match.community || {};
+        const key = cleanString(baseCommunity?.name || candidate?.name)
+          .replace(/^r\//i, "")
+          .toLowerCase();
+        const policyCommunity = classifiedByName.get(key) || baseCommunity;
+        const rulesAvailable = policyCommunity?.rulesAvailable === true;
+        const blocked = rulesAvailable && communityBlocksPromotion(policyCommunity);
+        const rulesWarning = rulesAvailable
+          ? ""
+          : "Self-promotion rules could not be verified automatically. Review this subreddit before posting.";
+
+        const record = {
+          ...policyCommunity,
+          name: cleanString(policyCommunity?.name || candidate?.name).replace(/^r\//i, ""),
+          title: cleanString(policyCommunity?.title),
+          description: cleanString(policyCommunity?.description),
+          subscribers: Number(policyCommunity?.subscribers || 0),
+          submissionType: cleanString(policyCommunity?.submissionType),
+          fitScore: Number(ranking?.fitScore || 0),
+          audienceFit: cleanString(ranking?.audienceFit),
+          reason: cleanString(ranking?.reason),
+          suggestedPostAngles: Array.isArray(ranking?.suggestedPostAngles)
+            ? ranking.suggestedPostAngles.map(cleanString).filter(Boolean).slice(0, 4)
+            : [],
+          riskNotes: [cleanString(ranking?.riskNotes), rulesWarning]
+            .filter(Boolean)
+            .join(" "),
+          matchedQueries: Array.isArray(candidate?.matchedQueries)
+            ? candidate.matchedQueries.map(cleanString).filter(Boolean)
+            : [],
+          samplePosts: Array.isArray(candidate?.samplePosts) ? candidate.samplePosts : [],
+          redditUrl: `https://www.reddit.com/r/${cleanString(policyCommunity?.name || candidate?.name).replace(/^r\//i, "")}/`,
+          promotionPolicy: rulesAvailable
+            ? cleanString(policyCommunity?.promotionPolicy) || (blocked ? "blocked" : "allowed")
+            : "unverified",
+          normalPromotionalPostsAllowed: rulesAvailable ? !blocked : null,
+          requiresRuleReview: !rulesAvailable,
+          promotionPolicyReason: rulesAvailable
+            ? cleanString(policyCommunity?.promotionPolicyReason)
+            : rulesWarning,
+          excluded: blocked,
+          excludedFromPostOutreach: blocked,
+          exclusionReason: blocked ? "promotion_policy_not_allowed" : "",
+          promotionBlockReason: blocked ? getPromotionBlockReason(policyCommunity) : "",
+          excludedAt: blocked ? nowTimestamp() : null,
+          metadataRefreshedAt: new Date().toISOString(),
+          lastSeenAt: nowTimestamp(),
+          source: "discovery",
+        };
+
+        if (blocked) {
+          blockedRecords.push(record);
+        } else {
+          if (!rulesAvailable) rulesUnverifiedCount += 1;
+          allowedRecords.push(record);
+        }
       });
 
-      const combinedCommunities = [...combinedByName.values()]
-        .filter(
-          (community) =>
-            community?.excluded !== true &&
-            community?.rulesAvailable === true &&
-            community?.normalPromotionalPostsAllowed === true &&
-            !communityBlocksPromotion(
-              community,
-            ) &&
-            Number(community?.fitScore || 0) >= MIN_COMMUNITY_FIT, // hard topical-quality floor
-        )
+      const communities = allowedRecords
         .sort((a, b) => Number(b?.fitScore || 0) - Number(a?.fitScore || 0))
-        .slice(0, 60);
+        .slice(0, MAX_RETURNED_COMMUNITIES);
 
-      /*
-       * Old versions sometimes restored automatically blocked archive records
-       * with fitScore=0 and stale "Excluded automatically..." display text.
-       * They are neither valid current recommendations nor manual exclusions.
-       * Hide them unless this run rediscovered and reranked them successfully.
-       */
-      const currentAllowedNames = new Set(
-        combinedCommunities
-          .map((community) =>
-            cleanString(community?.name).replace(/^r\//i, "").toLowerCase(),
-          )
-          .filter(Boolean),
-      );
+      // Persist visible communities as allowed/recoverable, and persist verified
+      // promotion blocks separately so they do not come back through the archive.
+      await persistCommunityArchive(workspaceRef, communities);
+      if (blockedRecords.length) {
+        await markPromotionBlockedCommunities(workspaceRef, blockedRecords);
+      }
 
-      const staleLowFitSavedCommunities = policyCheckedSavedCommunityRecords
-        .filter((community) => {
-          const key = cleanString(community?.name)
-            .replace(/^r\//i, "")
-            .toLowerCase();
-
-          return (
-            key &&
-            !currentAllowedNames.has(key) &&
-            community?.excluded !== true &&
-            !communityBlocksPromotion(community) &&
-            Number(community?.fitScore || 0) < MIN_COMMUNITY_FIT
-          );
-        });
-
-      /*
-       * Commit only after discovery + rules classification + ranking succeeded.
-       * Persist allowed communities first, then hide blocked/stale archive
-       * records. This prevents the live UI from being emptied mid-run.
-       */
-      await persistCommunityArchive(
-        workspaceRef,
-        combinedCommunities,
-      );
-
-      const pendingBlockedCommunities =
-        [...pendingBlockedByName.values()];
-      const pendingUnverifiedCommunities =
-        [...pendingUnverifiedByName.values()];
-
-      await markPromotionBlockedCommunities(
-        workspaceRef,
-        pendingBlockedCommunities,
-      );
-
-      await mapWithConcurrency(
-        staleLowFitSavedCommunities,
-        10,
-        async (community) => {
-          const name = cleanString(community?.name).replace(/^r\//i, "");
-          if (!name) return;
-
-          await workspaceRef
-            .collection("Communities")
-            .doc(name.toLowerCase())
-            .set(
-              {
-                excluded: true,
-                excludedFromPostOutreach: true,
-                exclusionReason: "below_fit_threshold",
-                excludedAt: nowTimestamp(),
-                lastSeenAt: nowTimestamp(),
-              },
-              { merge: true },
-            );
-        },
-      );
-
-      // Unverified rules are skipped for this run, but are not automatically
-      // written as excluded. A provider hiccup must not permanently hide them.
-
-      const promotionBlockedCount =
-        pendingBlockedCommunities.length;
-      const rulesUnverifiedCount =
-        pendingUnverifiedCommunities.length;
+      const discoveryCommunities = communities.map(compactCommunityForDiscovery);
 
       await workspaceRef.collection("PostOutreach").doc("communityDiscovery").set(
         {
           queries,
-          communities: combinedCommunities,
+          communities: discoveryCommunities,
           accountId: redditAccount.accountId,
           generatedAt: nowTimestamp(),
           generatedBy: request.auth.uid,
-          lastRunNewCommunities: newCommunities.length,
-          promotionBlockedCount,
+          discoveredCandidateCount: candidates.length,
+          topicMatchedCount: topicMatches.length,
+          lastRunNewCommunities: communities.length,
+          promotionBlockedCount: blockedRecords.length,
           rulesUnverifiedCount,
-          rulesProvider: "redditapis_managed_rules",
-          lastRunPromotionBlockedCommunities:
-            promotionBlockedCount,
+          rulesProvider: redditApiKey ? "redditapis_managed_rules" : "unavailable",
+          durationMs: Date.now() - startedAt,
         },
         { merge: true },
       );
@@ -2201,38 +2073,56 @@ const findPostOutreachCommunities = onCall(
       return {
         success: true,
         queries,
-        communities: newCommunities,
-        allCommunities: combinedCommunities,
-        newCommunitiesFound: newCommunities.length,
-        promotionBlockedCount,
+        communities: discoveryCommunities,
+        allCommunities: discoveryCommunities,
+        newCommunitiesFound: discoveryCommunities.length,
+        discoveredCandidateCount: candidates.length,
+        topicMatchedCount: topicMatches.length,
+        promotionBlockedCount: blockedRecords.length,
         rulesUnverifiedCount,
-        rulesProvider: "redditapis_managed_rules",
-        promotionBlockedCommunities:
-          promotionBlockedCount,
+        rulesProvider: redditApiKey ? "redditapis_managed_rules" : "unavailable",
+        durationMs: Date.now() - startedAt,
       };
     } catch (error) {
       logger.error("Post Outreach community discovery failed", {
         organisationId,
         workspaceId,
         error: error?.message || String(error),
+        stack: error?.stack || null,
+        durationMs: Date.now() - startedAt,
       });
 
-      if (error instanceof HttpsError) throw error;
-      const originalError = error?.message || String(error);
+      // Fail soft for provider/model errors. If there are cached communities,
+      // return them rather than making the Communities page show only "internal".
+      const cached = savedCommunities
+        .filter((community) => {
+          const key = cleanString(community?.name).replace(/^r\//i, "").toLowerCase();
+          return key && !manualExcludedNames.has(key) && community?.excluded !== true;
+        })
+        .sort((a, b) => Number(b?.fitScore || 0) - Number(a?.fitScore || 0))
+        .slice(0, MAX_RETURNED_COMMUNITIES);
 
-      const isContextLengthError =
-        /context window|context_length_exceeded|input exceeds/i.test(
-          originalError,
-        );
+      if (cached.length) {
+        return {
+          success: true,
+          partial: true,
+          warning: "Fresh community discovery hit a temporary provider error. Showing saved communities instead.",
+          queries,
+          communities: cached,
+          allCommunities: cached,
+          newCommunitiesFound: 0,
+          discoveredCandidateCount: 0,
+          topicMatchedCount: cached.length,
+          promotionBlockedCount: 0,
+          rulesUnverifiedCount: 0,
+          durationMs: Date.now() - startedAt,
+        };
+      }
 
       throw new HttpsError(
         "internal",
-        isContextLengthError
-          ? "Community discovery generated too much context to rank at once. Bantico now compacts the community evidence automatically; please try again after deploying this version."
-          : originalError.includes("timed out")
-            ? "Community discovery timed out while contacting a provider. Please run it again."
-            : "Could not find Post Outreach communities.",
-        { originalError },
+        error?.message || "Could not find Post Outreach communities.",
+        { originalError: error?.message || String(error) },
       );
     }
   },

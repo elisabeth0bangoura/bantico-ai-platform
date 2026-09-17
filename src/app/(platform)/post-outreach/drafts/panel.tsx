@@ -267,7 +267,37 @@ function normalizeCommunityRules(value: unknown): CommunityRule[] {
 function mapCommunityOption(
   value: Record<string, unknown>,
 ): CommunityOption | null {
-  const name = cleanString(value.name).replace(/^r\//i, "");
+  /*
+   * Resolve the actual Reddit subreddit from Community Discovery.
+   * Do not assume `name` is the subreddit because some discovery records use
+   * that field for a recommendation/category label.
+   */
+  const nestedCommunity =
+    value.community && typeof value.community === "object"
+      ? (value.community as Record<string, unknown>)
+      : null;
+
+  const nestedSubreddit =
+    value.subreddit && typeof value.subreddit === "object"
+      ? (value.subreddit as Record<string, unknown>)
+      : null;
+
+  const name = (
+    cleanString(value.subredditName) ||
+    cleanString(value.subreddit_name) ||
+    cleanString(nestedSubreddit?.displayName) ||
+    cleanString(nestedSubreddit?.display_name) ||
+    cleanString(nestedSubreddit?.name) ||
+    cleanString(nestedCommunity?.displayName) ||
+    cleanString(nestedCommunity?.display_name) ||
+    cleanString(nestedCommunity?.subreddit) ||
+    cleanString(nestedCommunity?.name) ||
+    (typeof value.subreddit === "string" ? cleanString(value.subreddit) : "") ||
+    cleanString(value.displayName) ||
+    cleanString(value.display_name) ||
+    cleanString(value.name)
+  ).replace(/^r\//i, "");
+
   if (!name) return null;
 
   const rules = normalizeCommunityRules(
@@ -412,20 +442,33 @@ export default function DraftPostPanel({
         ? (snapshot.data() as Record<string, unknown>)
         : {};
 
-      const nextCommunities = Array.isArray(raw.communities)
-        ? raw.communities
-            .map((item) => {
-              if (!item || typeof item !== "object") return null;
+      /*
+       * Read the actual Community Discovery result list. Support both the
+       * current subreddit-oriented fields and the older `communities` field.
+       */
+      const rawCommunityList =
+        (Array.isArray(raw.subreddits) && raw.subreddits) ||
+        (Array.isArray(raw.discoveredCommunities) && raw.discoveredCommunities) ||
+        (Array.isArray(raw.results) && raw.results) ||
+        (Array.isArray(raw.communities) && raw.communities) ||
+        [];
 
-              const value = item as Record<string, unknown>;
-              return mapCommunityOption(value);
-            })
-            .filter(
-              (item): item is CommunityOption =>
-                Boolean(item),
-            )
-            .sort((a, b) => b.fitScore - a.fitScore)
-        : [];
+      const seenSubreddits = new Set<string>();
+      const nextCommunities = rawCommunityList
+        .map((item) => {
+          if (!item || typeof item !== "object") return null;
+          return mapCommunityOption(item as Record<string, unknown>);
+        })
+        .filter((item): item is CommunityOption => {
+          if (!item) return false;
+
+          const key = item.name.toLowerCase();
+          if (seenSubreddits.has(key)) return false;
+
+          seenSubreddits.add(key);
+          return true;
+        })
+        .sort((a, b) => b.fitScore - a.fitScore);
 
       setCommunities(nextCommunities);
 

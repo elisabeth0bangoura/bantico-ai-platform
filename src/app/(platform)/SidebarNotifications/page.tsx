@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   Bell,
   ContactRound,
+  User as UserIcon,
   ListTodo,
   Target,
   ThumbsUp,
@@ -72,8 +73,17 @@ type RefreshRedditNotificationsResponse = {
   }>;
 };
 
+type RefreshLinkedInNotificationsResponse = {
+  success: boolean;
+  chatsChecked: number;
+  messagesChecked: number;
+  notificationsCreated: number;
+  reason?: string;
+};
+
 type NotificationDoc = {
   id: string;
+  ownerUid?: string;
   title?: string;
   message?: string;
   body?: string;
@@ -1128,6 +1138,12 @@ function getNotificationIcon(
 ): LucideIcon | null {
   const kind = getNotificationKind(notification);
 
+  if (
+    safeString(notification.platform).toLowerCase() === "linkedin"
+  ) {
+    return UserIcon;
+  }
+
   // Reddit DMs, comments, and replies use only the real Zernio profile image.
   // There is deliberately no message icon, initials, or placeholder fallback.
   if (isRedditPersonNotification(notification)) {
@@ -1157,6 +1173,7 @@ function NotificationsPopover({
   open,
   onClose,
   top,
+  left,
   notifications,
   avatarLookup,
   loading,
@@ -1168,6 +1185,7 @@ function NotificationsPopover({
   open: boolean;
   onClose: () => void;
   top: number;
+  left: number;
   notifications: NotificationDoc[];
   avatarLookup: RedditAvatarLookup;
   loading: boolean;
@@ -1197,7 +1215,7 @@ function NotificationsPopover({
       aria-label="Notifications"
       className="fixed z-[2147483646] w-[400px] overflow-hidden rounded-[8px] bg-white text-[#262626] shadow-[0_0_0_0.5px_rgba(0,0,0,0.12),0_6px_18px_rgba(0,0,0,0.06)]"
       style={{
-        left: "252px",
+        left,
         top,
         transformOrigin: "0px 0%",
         animation: "bantico-notifications-in 150ms ease both",
@@ -1262,7 +1280,7 @@ function NotificationsPopover({
 
               return (
                 <button
-                  key={notification.id}
+                  key={`${notification.ownerUid || "notification"}:${notification.id}`}
                   type="button"
                   onClick={() => onOpenNotification(notification, avatarUrl)}
                   className={[
@@ -1385,6 +1403,7 @@ export default function SidebarNotifications({
 
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationsTop, setNotificationsTop] = useState(76);
+  const [notificationsLeft, setNotificationsLeft] = useState(192);
   const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [
@@ -1415,6 +1434,8 @@ export default function SidebarNotifications({
   );
   const [notificationTargetUserId, setNotificationTargetUserId] =
     useState("");
+  const [notificationTargetUserIds, setNotificationTargetUserIds] =
+    useState<string[]>([]);
   const [notificationTargetLoading, setNotificationTargetLoading] =
     useState(true);
 
@@ -1456,21 +1477,28 @@ export default function SidebarNotifications({
 
   /*
    * Normal users read their own People/{uid}/notifications.
-   * When the internal admin enters a customer base, notifications belong to
-   * the customer who connected that workspace's Reddit integration, not to the
-   * admin's Firebase uid. Resolve that customer uid from THIS workspace only.
+   *
+   * In admin customer mode Reddit and LinkedIn may have been connected by
+   * different users. Resolve all relevant owners for this workspace so the
+   * notification panel can merge both platforms.
    */
   useEffect(() => {
     let cancelled = false;
 
     if (!workspaceRef || !workspaceContext) {
       setNotificationTargetUserId("");
+      setNotificationTargetUserIds([]);
       setNotificationTargetLoading(false);
       return;
     }
 
     if (!isAdminCustomerMode) {
-      setNotificationTargetUserId(authenticatedUserId);
+      const userId = cleanId(authenticatedUserId);
+
+      setNotificationTargetUserId(userId);
+      setNotificationTargetUserIds(
+        userId ? [userId] : [],
+      );
       setNotificationTargetLoading(false);
       return;
     }
@@ -1479,38 +1507,103 @@ export default function SidebarNotifications({
 
     void Promise.all([
       getDoc(doc(workspaceRef, "Integrations", "reddit")),
+      getDoc(doc(workspaceRef, "integrations", "linkedin")),
+      getDoc(doc(workspaceRef, "Integrations", "linkedin")),
       getDoc(workspaceRef),
       getDoc(doc(db, "Organisation", workspaceContext.organisationId)),
     ])
-      .then(([integrationSnapshot, workspaceSnapshot, organisationSnapshot]) => {
-        if (cancelled) return;
+      .then(
+        ([
+          redditIntegrationSnapshot,
+          linkedinIntegrationLowerSnapshot,
+          linkedinIntegrationUpperSnapshot,
+          workspaceSnapshot,
+          organisationSnapshot,
+        ]) => {
+          if (cancelled) return;
 
-        const integrationData = integrationSnapshot.exists()
-          ? (integrationSnapshot.data() as DocumentData)
-          : {};
-        const workspaceData = workspaceSnapshot.exists()
-          ? (workspaceSnapshot.data() as DocumentData)
-          : {};
-        const organisationData = organisationSnapshot.exists()
-          ? (organisationSnapshot.data() as DocumentData)
-          : {};
+          const redditIntegrationData =
+            redditIntegrationSnapshot.exists()
+              ? (redditIntegrationSnapshot.data() as DocumentData)
+              : {};
 
-        const targetUserId =
-          cleanId(integrationData.connectedByUid) ||
-          cleanId(integrationData.oauthStartedByUid) ||
-          cleanId(workspaceData.ownerUid) ||
-          cleanId(organisationData.ownerUid);
+          const linkedinIntegrationData =
+            linkedinIntegrationLowerSnapshot.exists()
+              ? (linkedinIntegrationLowerSnapshot.data() as DocumentData)
+              : linkedinIntegrationUpperSnapshot.exists()
+                ? (linkedinIntegrationUpperSnapshot.data() as DocumentData)
+                : {};
 
-        setNotificationTargetUserId(targetUserId);
-      })
+          const workspaceData =
+            workspaceSnapshot.exists()
+              ? (workspaceSnapshot.data() as DocumentData)
+              : {};
+
+          const organisationData =
+            organisationSnapshot.exists()
+              ? (organisationSnapshot.data() as DocumentData)
+              : {};
+
+          const redditOwnerUid =
+            cleanId(redditIntegrationData.connectedByUid) ||
+            cleanId(redditIntegrationData.oauthStartedByUid);
+
+          const linkedinOwnerUid =
+            cleanId(linkedinIntegrationData.connectedByUid) ||
+            cleanId(linkedinIntegrationData.oauthStartedByUid);
+
+          const workspaceOwnerUid =
+            cleanId(workspaceData.ownerUid);
+
+          const organisationOwnerUid =
+            cleanId(organisationData.ownerUid);
+
+          const targetUserIds = Array.from(
+            new Set(
+              [
+                redditOwnerUid,
+                linkedinOwnerUid,
+                workspaceOwnerUid,
+                organisationOwnerUid,
+              ].filter(Boolean),
+            ),
+          );
+
+          const primaryTargetUserId =
+            redditOwnerUid ||
+            linkedinOwnerUid ||
+            workspaceOwnerUid ||
+            organisationOwnerUid ||
+            "";
+
+          console.log(
+            "[SidebarNotifications] Resolved notification owners:",
+            {
+              redditOwnerUid: redditOwnerUid || null,
+              linkedinOwnerUid: linkedinOwnerUid || null,
+              workspaceOwnerUid: workspaceOwnerUid || null,
+              organisationOwnerUid: organisationOwnerUid || null,
+              targetUserIds,
+            },
+          );
+
+          setNotificationTargetUserId(
+            primaryTargetUserId,
+          );
+          setNotificationTargetUserIds(
+            targetUserIds,
+          );
+        },
+      )
       .catch((error) => {
         console.error(
-          "Failed to resolve the customer notification owner for the active workspace:",
+          "Failed to resolve notification owners for the active workspace:",
           error,
         );
 
         if (!cancelled) {
           setNotificationTargetUserId("");
+          setNotificationTargetUserIds([]);
         }
       })
       .finally(() => {
@@ -1540,6 +1633,37 @@ export default function SidebarNotifications({
     if (!workspaceRef || !activeUserId) return null;
     return doc(workspaceRef, "People", activeUserId);
   }, [workspaceRef, activeUserId]);
+
+  const notificationPersonRefs = useMemo(() => {
+    if (!workspaceRef) return [];
+
+    const ids =
+      isAdminCustomerMode
+        ? notificationTargetUserIds
+        : activeUserId
+          ? [activeUserId]
+          : [];
+
+    return Array.from(
+      new Set(
+        ids
+          .map(cleanId)
+          .filter(Boolean),
+      ),
+    ).map((uid) => ({
+      uid,
+      ref: doc(
+        workspaceRef,
+        "People",
+        uid,
+      ),
+    }));
+  }, [
+    workspaceRef,
+    isAdminCustomerMode,
+    notificationTargetUserIds,
+    activeUserId,
+  ]);
 
   useEffect(() => {
     return onAuthStateChanged(auth, (user) => {
@@ -1571,34 +1695,125 @@ export default function SidebarNotifications({
     notificationRefreshInFlightRef.current = true;
 
     try {
-      const functions = getFunctions(auth.app, "europe-west1");
-      const refreshNotifications = httpsCallable<
-        RefreshRedditNotificationsRequest,
-        RefreshRedditNotificationsResponse
-      >(
-        functions,
-        "refreshMyZernioRedditNotifications",
-        { timeout: 180_000 },
-      );
+      const redditFunctions =
+        getFunctions(
+          auth.app,
+          "europe-west1",
+        );
 
-      const result = await refreshNotifications({
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-      });
-      lastNotificationRefreshAtRef.current = Date.now();
+      const linkedinFunctions =
+        getFunctions(
+          auth.app,
+          "europe-west3",
+        );
 
-      console.log("[SidebarNotifications] Reddit notification refresh:", {
-        authenticatedUid: user.uid,
-        notificationTargetUid: activeUserId || null,
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        success: result.data?.success,
-        accountsProcessed: result.data?.accountsProcessed,
-        notificationsCreated: result.data?.notificationsCreated,
-        summaries: result.data?.summaries,
-      });
-    } catch (error) {
-      console.error("Failed to refresh Reddit notifications:", error);
+      const refreshRedditNotifications =
+        httpsCallable<
+          RefreshRedditNotificationsRequest,
+          RefreshRedditNotificationsResponse
+        >(
+          redditFunctions,
+          "refreshMyZernioRedditNotifications",
+          { timeout: 180_000 },
+        );
+
+      const refreshLinkedInNotifications =
+        httpsCallable<
+          RefreshRedditNotificationsRequest,
+          RefreshLinkedInNotificationsResponse
+        >(
+          linkedinFunctions,
+          "refreshMyLinkedInNotifications",
+          { timeout: 120_000 },
+        );
+
+      const payload = {
+        organisationId:
+          workspaceContext.organisationId,
+        workspaceId:
+          workspaceContext.workspaceId,
+      };
+
+      const [
+        redditResult,
+        linkedinResult,
+      ] = await Promise.allSettled([
+        refreshRedditNotifications(
+          payload,
+        ),
+        refreshLinkedInNotifications(
+          payload,
+        ),
+      ]);
+
+      lastNotificationRefreshAtRef.current =
+        Date.now();
+
+      if (
+        redditResult.status ===
+        "fulfilled"
+      ) {
+        console.log(
+          "[SidebarNotifications] Reddit notification refresh:",
+          {
+            authenticatedUid:
+              user.uid,
+            notificationTargetUid:
+              activeUserId || null,
+            organisationId:
+              workspaceContext.organisationId,
+            workspaceId:
+              workspaceContext.workspaceId,
+            success:
+              redditResult.value.data?.success,
+            accountsProcessed:
+              redditResult.value.data?.accountsProcessed,
+            notificationsCreated:
+              redditResult.value.data?.notificationsCreated,
+            summaries:
+              redditResult.value.data?.summaries,
+          },
+        );
+      } else {
+        console.error(
+          "Failed to refresh Reddit notifications:",
+          redditResult.reason,
+        );
+      }
+
+      if (
+        linkedinResult.status ===
+        "fulfilled"
+      ) {
+        console.log(
+          "[SidebarNotifications] LinkedIn notification refresh:",
+          {
+            authenticatedUid:
+              user.uid,
+            notificationTargetUid:
+              activeUserId || null,
+            organisationId:
+              workspaceContext.organisationId,
+            workspaceId:
+              workspaceContext.workspaceId,
+            success:
+              linkedinResult.value.data?.success,
+            chatsChecked:
+              linkedinResult.value.data?.chatsChecked,
+            messagesChecked:
+              linkedinResult.value.data?.messagesChecked,
+            notificationsCreated:
+              linkedinResult.value.data?.notificationsCreated,
+            reason:
+              linkedinResult.value.data?.reason,
+          },
+        );
+      } else {
+        console.error(
+          "Failed to refresh LinkedIn notifications:",
+          linkedinResult.reason,
+        );
+      }
     } finally {
       notificationRefreshInFlightRef.current = false;
     }
@@ -1712,63 +1927,134 @@ export default function SidebarNotifications({
   ]);
 
   useEffect(() => {
-    if (!personRef) {
+    if (notificationPersonRefs.length === 0) {
       if (!workspaceLoading) {
         setNotifications([]);
         setNotificationsLoading(false);
       }
+
       return;
     }
 
     setNotificationsLoading(true);
 
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(personRef, "notifications"),
-        orderBy("createdAt", "desc"),
-        limit(100),
-      ),
-      (snapshot) => {
-        const nextNotifications = snapshot.docs
-          .map(
-            (notificationDocument) =>
-              ({
-                id: notificationDocument.id,
-                ...(notificationDocument.data() as DocumentData),
-              }) as NotificationDoc,
-          )
+    const notificationsByOwner =
+      new Map<string, NotificationDoc[]>();
+
+    const loadedOwners =
+      new Set<string>();
+
+    const publish = () => {
+      const merged =
+        Array.from(
+          notificationsByOwner.values(),
+        )
+          .flat()
           .sort((first, second) => {
             const firstTimestamp =
               getTimestampMilliseconds(first.createdAt) ||
               getTimestampMilliseconds(first.updatedAt);
+
             const secondTimestamp =
               getTimestampMilliseconds(second.createdAt) ||
               getTimestampMilliseconds(second.updatedAt);
 
             return secondTimestamp - firstTimestamp;
-          });
+          })
+          .slice(0, 100);
 
-        console.log("[SidebarNotifications] Firestore notification snapshot:", {
-          uid: activeUserId,
-          count: nextNotifications.length,
-          newestId: nextNotifications[0]?.id ?? null,
-          newestType: nextNotifications[0]
-            ? getNotificationKind(nextNotifications[0])
-            : null,
-        });
+      setNotifications(merged);
 
-        setNotifications(nextNotifications);
+      if (
+        loadedOwners.size >=
+        notificationPersonRefs.length
+      ) {
         setNotificationsLoading(false);
-      },
-      (error) => {
-        console.error("Failed to fetch notifications for sidebar:", error);
-        setNotifications([]);
-        setNotificationsLoading(false);
-      },
-    );
+      }
+    };
 
-    return () => unsubscribe();
-  }, [personRef, workspaceLoading, activeUserId]);
+    const unsubscribes =
+      notificationPersonRefs.map(
+        ({ uid, ref }) =>
+          onSnapshot(
+            firestoreQuery(
+              collection(
+                ref,
+                "notifications",
+              ),
+              orderBy(
+                "createdAt",
+                "desc",
+              ),
+              limit(100),
+            ),
+            (snapshot) => {
+              const ownerNotifications =
+                snapshot.docs.map(
+                  (notificationDocument) =>
+                    ({
+                      id:
+                        notificationDocument.id,
+                      ownerUid: uid,
+                      ...(notificationDocument.data() as DocumentData),
+                    }) as NotificationDoc,
+                );
+
+              notificationsByOwner.set(
+                uid,
+                ownerNotifications,
+              );
+
+              loadedOwners.add(uid);
+
+              console.log(
+                "[SidebarNotifications] Firestore notification owner snapshot:",
+                {
+                  uid,
+                  count:
+                    ownerNotifications.length,
+                  linkedinCount:
+                    ownerNotifications.filter(
+                      (notification) =>
+                        safeString(
+                          notification.platform,
+                        ).toLowerCase() ===
+                        "linkedin",
+                    ).length,
+                  newestId:
+                    ownerNotifications[0]?.id ??
+                    null,
+                },
+              );
+
+              publish();
+            },
+            (error) => {
+              console.error(
+                `Failed to fetch notifications for sidebar owner ${uid}:`,
+                error,
+              );
+
+              notificationsByOwner.set(
+                uid,
+                [],
+              );
+              loadedOwners.add(uid);
+              publish();
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribes.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    notificationPersonRefs,
+    workspaceLoading,
+  ]);
 
   useEffect(() => {
     if (!workspaceRef) {
@@ -1994,6 +2280,12 @@ export default function SidebarNotifications({
       ),
     );
 
+    setNotificationsLeft(
+      Math.round(
+        (rect?.right ?? (collapsed ? 56 : 184)) + 6,
+      ),
+    );
+
     const nextOpen = !notificationsOpen;
 
     setNotificationsOpen(nextOpen);
@@ -2070,11 +2362,27 @@ export default function SidebarNotifications({
       ),
     );
 
-    if (personRef) {
+    const notificationOwnerUid =
+      cleanId(
+        notification.ownerUid,
+      ) ||
+      activeUserId;
+
+    const notificationOwnerRef =
+      workspaceRef &&
+      notificationOwnerUid
+        ? doc(
+            workspaceRef,
+            "People",
+            notificationOwnerUid,
+          )
+        : null;
+
+    if (notificationOwnerRef) {
       const results =
         await Promise.allSettled([
           updateDoc(
-            personRef,
+            notificationOwnerRef,
             {
               notificationReadIds:
                 arrayUnion(
@@ -2086,7 +2394,7 @@ export default function SidebarNotifications({
           ),
           updateDoc(
             doc(
-              personRef,
+              notificationOwnerRef,
               "notifications",
               notification.id,
             ),
@@ -2135,13 +2443,21 @@ export default function SidebarNotifications({
             getMixpanelNotificationCategory(
               notification,
             ),
-          platform:
-            safeString(
-              notification.platform,
-            ).toLowerCase() ===
-            "reddit"
-              ? "reddit"
-              : "unknown",
+          platform: (() => {
+            const platform =
+              safeString(
+                notification.platform,
+              ).toLowerCase();
+
+            if (
+              platform === "reddit" ||
+              platform === "linkedin"
+            ) {
+              return platform;
+            }
+
+            return "unknown";
+          })(),
           wasUnread,
           hasAvatar:
             Boolean(
@@ -2157,13 +2473,14 @@ export default function SidebarNotifications({
         notification,
         avatarUrl,
         workspaceContext,
-        activeUserId,
+        cleanId(notification.ownerUid) ||
+          activeUserId,
       ),
     );
   }
 
   async function markAllNotificationsAsRead() {
-    if (!personRef) return;
+    if (!workspaceRef) return;
 
     const markedReadAtMs = Date.now();
     const unreadNotifications = notifications.filter(
@@ -2202,16 +2519,59 @@ export default function SidebarNotifications({
     //
     // Promise.allSettled is intentional: one stale/deleted notification must
     // never make the entire "Mark all as read" operation fail.
+    const ownerUids = Array.from(
+      new Set(
+        unreadNotifications
+          .map(
+            (notification) =>
+              cleanId(
+                notification.ownerUid,
+              ) ||
+              activeUserId,
+          )
+          .filter(Boolean),
+      ),
+    );
+
     const results = await Promise.allSettled([
-      updateDoc(personRef, {
-        notificationsReadAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }),
-      ...unreadNotifications.map((notification) =>
+      ...ownerUids.map((ownerUid) =>
         updateDoc(
-          doc(personRef, "notifications", notification.id),
-          readPayload,
+          doc(
+            workspaceRef,
+            "People",
+            ownerUid,
+          ),
+          {
+            notificationsReadAt:
+              serverTimestamp(),
+            updatedAt:
+              serverTimestamp(),
+          },
         ),
+      ),
+      ...unreadNotifications.map(
+        (notification) => {
+          const ownerUid =
+            cleanId(
+              notification.ownerUid,
+            ) ||
+            activeUserId;
+
+          if (!ownerUid) {
+            return Promise.resolve();
+          }
+
+          return updateDoc(
+            doc(
+              workspaceRef,
+              "People",
+              ownerUid,
+              "notifications",
+              notification.id,
+            ),
+            readPayload,
+          );
+        },
       ),
     ]);
 
@@ -2294,7 +2654,11 @@ export default function SidebarNotifications({
               ].join(" ")}
               strokeWidth={1.75}
             />
-            {!collapsed ? <span className="truncate">Notifications</span> : null}
+            {!collapsed ? (
+              <span className="truncate text-[13px] font-[400] leading-[18px]">
+                Notifications
+              </span>
+            ) : null}
           </span>
 
           {!collapsed && unreadNotificationCount > 0 ? (
@@ -2309,6 +2673,7 @@ export default function SidebarNotifications({
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
         top={notificationsTop}
+        left={notificationsLeft}
         notifications={notifications}
         avatarLookup={combinedRedditAvatarLookup}
         loading={

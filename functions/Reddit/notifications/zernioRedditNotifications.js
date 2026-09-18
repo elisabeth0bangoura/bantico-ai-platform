@@ -81,6 +81,15 @@ const MAX_REDDIT_COMMENT_THREAD_FETCHES_PER_BASE_RUN = 8;
 const MAX_USERS_PER_SCHEDULED_RUN = 100;
 const NOTIFICATION_BODY_LIMIT = 500;
 
+// LinkedIn inbox history is backfilled when an account is first synced.
+// Only create a notification for genuinely recent incoming messages so an
+// initial history import does not flood the user with old LinkedIn alerts.
+const LINKEDIN_NOTIFICATION_MAX_AGE_MS = 60 * 60 * 1000;
+const LINKEDIN_NOTIFICATION_BACKFILL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_LINKEDIN_NOTIFICATION_BACKFILL = 30;
+const MAX_LINKEDIN_CHATS_TO_SCAN = 100;
+const MAX_LINKEDIN_MESSAGES_PER_CHAT_TO_SCAN = 25;
+
 // Replies to comments Bantico itself posted can be fetched cheaply because
 // redditCommentPosts stores the exact Reddit postId + published commentId.
 // Poll one tracked thread per account in the background and a few on manual
@@ -1166,6 +1175,148 @@ async function findUserIdsForZernioAccount(accountId, payload = {}) {
         .map((context) => context.uid)
         .filter(Boolean),
     ),
+  );
+}
+
+function getLinkedInMessageTimestampMs(data = {}) {
+  return (
+    parseDateMilliseconds(data.sentAt) ||
+    parseDateMilliseconds(data.timestamp) ||
+    parseDateMilliseconds(data.createdAt) ||
+    readNumber(data.sentAtMs, 0)
+  );
+}
+
+function isIncomingLinkedInMessage(data = {}) {
+  const direction =
+    readString(data.direction).toLowerCase();
+
+  if (direction) {
+    return direction === "incoming";
+  }
+
+  if (data.isIncoming === true) {
+    return true;
+  }
+
+  if (
+    data.isMine === true ||
+    data.fromMe === true
+  ) {
+    return false;
+  }
+
+  if (
+    data.isMine === false ||
+    data.fromMe === false
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function resolveLinkedInNotificationOwner({
+  organisationId,
+  workspaceId,
+}) {
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  const [
+    workspaceSnapshot,
+    organisationSnapshot,
+    lowercaseIntegrationSnapshot,
+    uppercaseIntegrationSnapshot,
+  ] = await Promise.all([
+    workspaceRef.get(),
+    organisationRef.get(),
+    workspaceRef
+      .collection("integrations")
+      .doc("linkedin")
+      .get(),
+    workspaceRef
+      .collection("Integrations")
+      .doc("linkedin")
+      .get(),
+  ]);
+
+  const workspaceData =
+    workspaceSnapshot.exists
+      ? workspaceSnapshot.data() || {}
+      : {};
+
+  const organisationData =
+    organisationSnapshot.exists
+      ? organisationSnapshot.data() || {}
+      : {};
+
+  const lowercaseIntegration =
+    lowercaseIntegrationSnapshot.exists
+      ? lowercaseIntegrationSnapshot.data() || {}
+      : {};
+
+  const uppercaseIntegration =
+    uppercaseIntegrationSnapshot.exists
+      ? uppercaseIntegrationSnapshot.data() || {}
+      : {};
+
+  const integrationData =
+    Object.keys(lowercaseIntegration).length > 0
+      ? lowercaseIntegration
+      : uppercaseIntegration;
+
+  const uid =
+    readString(integrationData.connectedByUid) ||
+    readString(integrationData.oauthStartedByUid) ||
+    readString(workspaceData.ownerUid) ||
+    readString(organisationData.ownerUid);
+
+  if (!uid) {
+    return null;
+  }
+
+  return {
+    uid,
+    personRef: workspaceRef
+      .collection("People")
+      .doc(uid),
+    workspaceRef,
+    integrationData,
+  };
+}
+
+function getLinkedInParticipantName(chatData = {}) {
+  return (
+    readString(chatData.participantName) ||
+    readString(chatData.name) ||
+    readString(chatData.publicIdentifier) ||
+    "LinkedIn member"
+  );
+}
+
+function getLinkedInParticipantAvatar(chatData = {}) {
+  return (
+    readString(chatData.participantPicture) ||
+    readString(chatData.participantAvatar) ||
+    readString(chatData.avatarUrl) ||
+    readString(chatData.profilePictureUrl) ||
+    ""
+  );
+}
+
+function getLinkedInMessagePreview(data = {}) {
+  return truncate(
+    readString(data.message) ||
+      readString(data.text) ||
+      readString(data.body) ||
+      "Sent you a new LinkedIn message.",
+    180,
   );
 }
 
@@ -4347,9 +4498,542 @@ const refreshZernioRedditNotificationFallback = onSchedule(
   },
 );
 
+async function assertLinkedInNotificationWorkspaceAccess({
+  request,
+  organisationId,
+  workspaceId,
+}) {
+  const uid =
+    readString(request.auth?.uid);
+
+  if (!uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required.",
+    );
+  }
+
+  const organisationRef = db
+    .collection("Organisation")
+    .doc(organisationId);
+
+  const workspaceRef = organisationRef
+    .collection("WorkSpace")
+    .doc(workspaceId);
+
+  const [
+    organisationSnapshot,
+    workspaceSnapshot,
+    personSnapshot,
+    lowercaseIntegrationSnapshot,
+    uppercaseIntegrationSnapshot,
+  ] = await Promise.all([
+    organisationRef.get(),
+    workspaceRef.get(),
+    workspaceRef
+      .collection("People")
+      .doc(uid)
+      .get(),
+    workspaceRef
+      .collection("integrations")
+      .doc("linkedin")
+      .get(),
+    workspaceRef
+      .collection("Integrations")
+      .doc("linkedin")
+      .get(),
+  ]);
+
+  if (
+    !organisationSnapshot.exists ||
+    !workspaceSnapshot.exists
+  ) {
+    throw new HttpsError(
+      "not-found",
+      "Bantico Organisation or WorkSpace was not found.",
+    );
+  }
+
+  const organisationData =
+    organisationSnapshot.data() || {};
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  const integrationData =
+    lowercaseIntegrationSnapshot.exists
+      ? lowercaseIntegrationSnapshot.data() || {}
+      : uppercaseIntegrationSnapshot.exists
+        ? uppercaseIntegrationSnapshot.data() || {}
+        : {};
+
+  const connectedByUid =
+    readString(integrationData.connectedByUid) ||
+    readString(integrationData.oauthStartedByUid);
+
+  const personData =
+    personSnapshot.exists
+      ? personSnapshot.data() || {}
+      : {};
+
+  const allowed =
+    isInternalAdminAuth(request.auth) ||
+    readString(organisationData.ownerUid) === uid ||
+    readString(workspaceData.ownerUid) === uid ||
+    connectedByUid === uid ||
+    (
+      personSnapshot.exists &&
+      personData.active !== false &&
+      !["disabled", "inactive"].includes(
+        readString(personData.status).toLowerCase(),
+      )
+    );
+
+  if (!allowed) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this Bantico workspace.",
+    );
+  }
+
+  return {
+    organisationRef,
+    workspaceRef,
+    integrationData,
+  };
+}
+
+async function createLinkedInNotificationForMessage({
+  organisationId,
+  workspaceId,
+  chatId,
+  messageId,
+  messageData,
+  owner = null,
+  maximumAgeMs = LINKEDIN_NOTIFICATION_MAX_AGE_MS,
+}) {
+  if (
+    readString(messageData.platform).toLowerCase() !== "linkedin" ||
+    !isIncomingLinkedInMessage(messageData)
+  ) {
+    return {
+      created: false,
+      reason: "not_incoming_linkedin",
+    };
+  }
+
+  const messageTimestampMs =
+    getLinkedInMessageTimestampMs(messageData);
+
+  if (!messageTimestampMs) {
+    return {
+      created: false,
+      reason: "missing_timestamp",
+    };
+  }
+
+  const ageMs =
+    Date.now() - messageTimestampMs;
+
+  if (
+    ageMs < -5 * 60 * 1000 ||
+    ageMs > maximumAgeMs
+  ) {
+    return {
+      created: false,
+      reason: "outside_window",
+    };
+  }
+
+  const resolvedOwner =
+    owner ||
+    await resolveLinkedInNotificationOwner({
+      organisationId,
+      workspaceId,
+    });
+
+  if (!resolvedOwner) {
+    return {
+      created: false,
+      reason: "owner_not_found",
+    };
+  }
+
+  const chatRef =
+    resolvedOwner.workspaceRef
+      .collection("linkedinChats")
+      .doc(chatId);
+
+  const chatSnapshot =
+    await chatRef.get();
+
+  const chatData =
+    chatSnapshot.exists
+      ? chatSnapshot.data() || {}
+      : {};
+
+  const participantName =
+    getLinkedInParticipantName(chatData);
+
+  const participantAvatar =
+    getLinkedInParticipantAvatar(chatData);
+
+  const publicIdentifier =
+    readString(chatData.publicIdentifier);
+
+  const accountId =
+    readString(
+      messageData.unipileAccountId ||
+      messageData.accountId ||
+      chatData.unipileAccountId ||
+      chatData.accountId ||
+      resolvedOwner.integrationData.accountId,
+    );
+
+  const providerMessageId =
+    readString(
+      messageData.unipileMessageId ||
+      messageData.messageId ||
+      messageId,
+    );
+
+  const notificationId =
+    `linkedin-${createDocumentId(
+      organisationId,
+      workspaceId,
+      chatId,
+      providerMessageId,
+      resolvedOwner.uid,
+    )}`;
+
+  const notificationRef =
+    resolvedOwner.personRef
+      .collection("notifications")
+      .doc(notificationId);
+
+  const existing =
+    await notificationRef.get();
+
+  if (existing.exists) {
+    return {
+      created: false,
+      reason: "already_exists",
+      notificationId,
+    };
+  }
+
+  const preview =
+    getLinkedInMessagePreview(
+      messageData,
+    );
+
+  const href =
+    `/admin/inbox/chats?platform=linkedin&chatId=${encodeURIComponent(
+      chatId,
+    )}`;
+
+  await notificationRef.set(
+    {
+      type:
+        "linkedin_message_received",
+      kind:
+        "linkedin_message_received",
+      category:
+        "linkedin",
+      title:
+        `${participantName} sent you a LinkedIn message`,
+      message:
+        preview,
+      body:
+        preview,
+      href,
+      source:
+        "unipile",
+      provider:
+        "unipile",
+      platform:
+        "linkedin",
+      eventId:
+        providerMessageId,
+      accountId:
+        accountId || null,
+      chatId,
+      conversationId:
+        chatId,
+      messageId:
+        providerMessageId,
+      linkedinProviderId:
+        readString(
+          chatData.linkedinProviderId ||
+          chatData.participantId,
+        ) || null,
+      publicIdentifier:
+        publicIdentifier || null,
+      participantName,
+      participantPicture:
+        participantAvatar || null,
+      avatarUrl:
+        participantAvatar || null,
+      profileImageUrl:
+        participantAvatar || null,
+      unread:
+        true,
+      read:
+        false,
+      status:
+        "unread",
+      createdAt:
+        Timestamp.fromMillis(
+          messageTimestampMs,
+        ),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
+  return {
+    created: true,
+    notificationId,
+  };
+}
+
+const notifyOnLinkedInInboxMessage = onDocumentCreated(
+  {
+    document:
+      "Organisation/{organisationId}/WorkSpace/{workspaceId}/linkedinChats/{chatId}/messages/{messageId}",
+    region: "europe-west3",
+    timeoutSeconds: 60,
+    memory: "256MiB",
+  },
+  async (event) => {
+    const snapshot = event.data;
+    if (!snapshot) return;
+
+    const {
+      organisationId,
+      workspaceId,
+      chatId,
+      messageId,
+    } = event.params;
+
+    const result =
+      await createLinkedInNotificationForMessage({
+        organisationId,
+        workspaceId,
+        chatId,
+        messageId,
+        messageData:
+          snapshot.data() || {},
+      });
+
+    logger.info(
+      "LinkedIn notification trigger processed",
+      {
+        organisationId,
+        workspaceId,
+        chatId,
+        messageId,
+        ...result,
+      },
+    );
+  },
+);
+
+const refreshMyLinkedInNotifications = onCall(
+  {
+    region: "europe-west3",
+    timeoutSeconds: 120,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid =
+      readString(request.auth?.uid);
+
+    if (!uid) {
+      throw new HttpsError(
+        "unauthenticated",
+        "Authentication required.",
+      );
+    }
+
+    const organisationId =
+      readString(
+        request.data?.organisationId,
+      );
+
+    const workspaceId =
+      readString(
+        request.data?.workspaceId,
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      throw new HttpsError(
+        "invalid-argument",
+        "organisationId and workspaceId are required.",
+      );
+    }
+
+    const access =
+      await assertLinkedInNotificationWorkspaceAccess({
+        request,
+        organisationId,
+        workspaceId,
+      });
+
+    const owner =
+      await resolveLinkedInNotificationOwner({
+        organisationId,
+        workspaceId,
+      });
+
+    if (!owner) {
+      return {
+        success: true,
+        chatsChecked: 0,
+        messagesChecked: 0,
+        notificationsCreated: 0,
+        reason:
+          "linkedin_notification_owner_not_found",
+      };
+    }
+
+    const chatsSnapshot =
+      await access.workspaceRef
+        .collection("linkedinChats")
+        .limit(
+          MAX_LINKEDIN_CHATS_TO_SCAN,
+        )
+        .get();
+
+    let messagesChecked = 0;
+    let notificationsCreated = 0;
+
+    const candidates = [];
+
+    for (
+      const chatDocument
+      of chatsSnapshot.docs
+    ) {
+      const messagesSnapshot =
+        await chatDocument.ref
+          .collection("messages")
+          .orderBy(
+            "sentAtMs",
+            "desc",
+          )
+          .limit(
+            MAX_LINKEDIN_MESSAGES_PER_CHAT_TO_SCAN,
+          )
+          .get();
+
+      for (
+        const messageDocument
+        of messagesSnapshot.docs
+      ) {
+        messagesChecked += 1;
+
+        const messageData =
+          messageDocument.data() || {};
+
+        if (
+          !isIncomingLinkedInMessage(
+            messageData,
+          )
+        ) {
+          continue;
+        }
+
+        const timestampMs =
+          getLinkedInMessageTimestampMs(
+            messageData,
+          );
+
+        if (
+          !timestampMs ||
+          Date.now() - timestampMs >
+            LINKEDIN_NOTIFICATION_BACKFILL_MS
+        ) {
+          continue;
+        }
+
+        candidates.push({
+          chatId:
+            chatDocument.id,
+          messageId:
+            messageDocument.id,
+          messageData,
+          timestampMs,
+        });
+      }
+    }
+
+    candidates.sort(
+      (first, second) =>
+        second.timestampMs -
+        first.timestampMs,
+    );
+
+    for (
+      const candidate
+      of candidates.slice(
+        0,
+        MAX_LINKEDIN_NOTIFICATION_BACKFILL,
+      )
+    ) {
+      const result =
+        await createLinkedInNotificationForMessage({
+          organisationId,
+          workspaceId,
+          chatId:
+            candidate.chatId,
+          messageId:
+            candidate.messageId,
+          messageData:
+            candidate.messageData,
+          owner,
+          maximumAgeMs:
+            LINKEDIN_NOTIFICATION_BACKFILL_MS,
+        });
+
+      if (result.created) {
+        notificationsCreated += 1;
+      }
+    }
+
+    logger.info(
+      "LinkedIn notification refresh completed",
+      {
+        organisationId,
+        workspaceId,
+        uid,
+        chatsChecked:
+          chatsSnapshot.size,
+        messagesChecked,
+        notificationsCreated,
+      },
+    );
+
+    return {
+      success: true,
+      chatsChecked:
+        chatsSnapshot.size,
+      messagesChecked,
+      notificationsCreated,
+    };
+  },
+);
+
 module.exports = {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshMyZernioRedditNotifications,
   refreshZernioRedditNotificationFallback,
+  notifyOnLinkedInInboxMessage,
+  refreshMyLinkedInNotifications,
 };

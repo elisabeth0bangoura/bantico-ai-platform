@@ -46,10 +46,14 @@ const {
 
 // Reddit notifications
 const {
-  zernioInboxWebhook,
+ zernioInboxWebhook,
   processZernioInboxWebhookEvent,
-  refreshZernioRedditNotificationFallback,
   refreshMyZernioRedditNotifications,
+  refreshZernioRedditNotificationFallback,
+  notifyOnLinkedInInboxMessage,
+  refreshMyLinkedInNotifications,
+
+
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
 // Bantico lead discovery
@@ -296,6 +300,8 @@ module.exports = {
   zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshZernioRedditNotificationFallback,
+  notifyOnLinkedInInboxMessage,
+  refreshMyLinkedInNotifications,
 
   // Authentication
   requestEmailCode,

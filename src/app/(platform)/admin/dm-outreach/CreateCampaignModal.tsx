@@ -10,7 +10,11 @@ import React, {
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
-import { AlignHorizontalJustifyStart, AlertCircle } from "lucide-react";
+import {
+  AlignHorizontalJustifyStart,
+  AlertCircle,
+  User as UserIcon,
+} from "lucide-react";
 import type { User } from "firebase/auth";
 import {
   collection,
@@ -47,9 +51,15 @@ export type CampaignEventItem = {
   description?: string;
 };
 
+type CampaignLeadSource = "reddit" | "linkedin";
+
 type CampaignLeadOption = {
   id: string;
+  platform: CampaignLeadSource;
   redditUsername: string;
+  linkedinId: string;
+  linkedinProfileUrl: string;
+  headline: string;
   displayName: string;
   avatarUrl: string;
   matchScore: number;
@@ -111,6 +121,11 @@ function readLeadAvatarUrl(data: Record<string, unknown>) {
     data.profileImageUrl,
     data.profilePicture,
     data.profilePictureUrl,
+    data.profile_picture_url,
+    data.publicPictureUrl,
+    data.public_picture_url,
+    data.pictureUrl,
+    data.picture_url,
     data.iconImg,
     data.icon_img,
     data.snoovatarImg,
@@ -123,6 +138,18 @@ function readLeadAvatarUrl(data: Record<string, unknown>) {
   }
 
   return "";
+}
+
+function normalizeCampaignLeadSource(
+  data: Record<string, unknown>
+): CampaignLeadSource {
+  const raw = (
+    readLeadString(data.platform) ||
+    readLeadString(data.source) ||
+    "reddit"
+  ).toLowerCase();
+
+  return raw === "linkedin" ? "linkedin" : "reddit";
 }
 
 function getRedditFallbackAvatar(username: string) {
@@ -602,6 +629,24 @@ function CheckIcon() {
   );
 }
 
+function RedditBrandIcon({
+  className = "h-4 w-4",
+}: {
+  className?: string;
+}) {
+  return (
+    <svg
+      viewBox="0 0 256 256"
+      className={className}
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <path d="M88,144a12,12,0,1,1,12-12A12.01343,12.01343,0,0,1,88,144Zm80-24a12,12,0,1,0,12,12A12.01343,12.01343,0,0,0,168,120Zm-8.80908,52.44629a68.09857,68.09857,0,0,1-62.38135,0,4.00047,4.00047,0,0,0-3.67041,7.10938,76.11882,76.11882,0,0,0,69.72217,0,4.00047,4.00047,0,0,0-3.67041-7.10938Zm73.853-46.23242A55.29134,55.29134,0,0,1,236,144c0,20.583-11.42969,39.832-32.18408,54.2002C183.51074,212.25783,156.585,220,128,220s-55.51074-7.74219-75.81592-21.7998C31.42969,183.83205,20,164.583,20,144a55.29134,55.29134,0,0,1,2.95605-17.78613A27.99862,27.99862,0,1,1,60.30029,84.71877c18.23877-10.30444,40.82227-16.15112,64.30274-16.668l7.45166-44.708a3.99718,3.99718,0,0,1,4.55371-3.29589l32.65478,5.02343a20.00239,20.00239,0,1,1-1.21386,7.90674L139.2959,28.55373l-6.58643,39.51953c23.00928.70215,45.09082,6.533,62.99024,16.64551A27.9985,27.9985,0,1,1,233.044,126.21389ZM176,32a12,12,0,1,0,12-12A12.01343,12.01343,0,0,0,176,32ZM226.169,121.22658a20.00232,20.00232,0,1,0-26.34522-28.99023,3.999,3.999,0,0,1-5.19336,1.13086c-.08642-.04785-.16992-.09961-.251-.15332-18.3247-11.09961-41.88574-17.21143-66.36621-17.21362l-.0083.00073L127.99414,76c-24.48291.001-48.04687,6.11328-66.37353,17.21387-.08106.05371-.16456.10547-.251.15332a3.998,3.998,0,0,1-5.19336-1.13086,20.00194,20.00194,0,1,0-26.34522,28.99023,4,4,0,0,1,1.62207,5.05762A47.669,47.669,0,0,0,28,144c0,37.49512,44.85986,68,100,68s100-30.50488,100-68a47.66989,47.66989,0,0,0-3.46631-17.74805A3.99966,3.99966,0,0,1,226.169,121.22658Z" />
+    </svg>
+  );
+}
+
+
 function SearchIcon() {
   return (
     <svg
@@ -994,7 +1039,10 @@ export default function CreateCampaignModal({
   const [campaignAudienceType] =
     useState<CampaignAudienceType>("targeted");
   const [campaignName, setCampaignName] = useState("");
-  const campaignSource = "Reddit";
+  const [leadSource, setLeadSource] =
+    useState<CampaignLeadSource>("reddit");
+  const campaignSource =
+    leadSource === "linkedin" ? "LinkedIn" : "Reddit";
   const campaignMedium = "";
   const [campaignContent, setCampaignContent] = useState("");
   const [campaignTerm, setCampaignTerm] = useState("");
@@ -1042,6 +1090,7 @@ export default function CreateCampaignModal({
     setWizardStep("intro");
     setWizardDirection(1);
     setCampaignName("");
+    setLeadSource("reddit");
     setCampaignContent("");
     setCampaignTerm("");
     setProspects([]);
@@ -1070,24 +1119,46 @@ export default function CreateCampaignModal({
 
     if (!body || !footer) return;
 
-    const maxHeight =
+    const viewportMaxHeight =
       typeof window !== "undefined"
         ? Math.max(300, window.innerHeight - 28)
         : 760;
 
+    // Keep Campaign setup intentionally shorter so the content starts
+    // scrolling around the Message section instead of growing almost
+    // the full height of the viewport.
+    const detailsMaxHeight =
+      typeof window !== "undefined"
+        ? Math.max(
+            520,
+            Math.min(690, window.innerHeight - 72)
+          )
+        : 690;
+
+    const maxHeight =
+      wizardStep === "details"
+        ? Math.min(viewportMaxHeight, detailsMaxHeight)
+        : viewportMaxHeight;
+
     const nextHeight = Math.min(
       maxHeight,
-      Math.max(300, Math.ceil(body.scrollHeight + footer.scrollHeight))
+      Math.max(
+        300,
+        Math.ceil(body.scrollHeight + footer.scrollHeight)
+      )
     );
 
     setModalHeight((current) => {
-      if (typeof current === "number" && Math.abs(current - nextHeight) < 1) {
+      if (
+        typeof current === "number" &&
+        Math.abs(current - nextHeight) < 1
+      ) {
         return current;
       }
 
       return nextHeight;
     });
-  }, []);
+  }, [wizardStep]);
 
   useEffect(() => {
     if (!open) return;
@@ -1152,31 +1223,82 @@ export default function CreateCampaignModal({
       (snapshot) => {
         const nextProspects = snapshot.docs
           .map((leadDocument) => {
-            const data = leadDocument.data() as Record<string, unknown>;
+            const data =
+              leadDocument.data() as Record<string, unknown>;
+
+            const platform =
+              normalizeCampaignLeadSource(data);
+
             const redditUsername =
               readLeadString(data.redditUsername) ||
               readLeadString(data.username);
 
+            const linkedinId =
+              readLeadString(data.linkedinId) ||
+              readLeadString(data.linkedin_id) ||
+              readLeadString(data.providerId) ||
+              readLeadString(data.provider_id);
+
+            const linkedinProfileUrl =
+              readLeadString(data.linkedinProfileUrl) ||
+              readLeadString(data.linkedin_profile_url) ||
+              readLeadString(data.publicProfileUrl) ||
+              readLeadString(data.public_profile_url) ||
+              (platform === "linkedin"
+                ? readLeadString(data.profileUrl)
+                : "");
+
+            const displayName =
+              readLeadString(data.displayName) ||
+              [
+                readLeadString(data.firstName) ||
+                  readLeadString(data.first_name),
+                readLeadString(data.lastName) ||
+                  readLeadString(data.last_name),
+              ]
+                .filter(Boolean)
+                .join(" ") ||
+              (platform === "reddit" && redditUsername
+                ? `u/${redditUsername}`
+                : platform === "linkedin"
+                  ? "LinkedIn prospect"
+                  : "Reddit prospect");
+
             return {
               id: leadDocument.id,
+              platform,
               redditUsername,
-              displayName:
-                readLeadString(data.displayName) ||
-                (redditUsername ? `u/${redditUsername}` : "Reddit prospect"),
+              linkedinId,
+              linkedinProfileUrl,
+              headline:
+                readLeadString(data.headline) ||
+                readLeadString(data.jobTitle) ||
+                readLeadString(data.job_title),
+              displayName,
               avatarUrl: readLeadAvatarUrl(data),
               matchScore: readLeadNumber(data.matchScore),
               whyTheyMatch: readLeadString(data.whyTheyMatch),
               signal: readLeadString(data.signal),
               campaignId: readLeadString(data.campaignId),
               outreachStatus:
-                readLeadString(data.outreachStatus) || "not_started",
+                readLeadString(data.outreachStatus) ||
+                "not_started",
               excluded: data.excluded === true,
-              excludedFromOutreach: data.excludedFromOutreach === true,
+              excludedFromOutreach:
+                data.excludedFromOutreach === true,
             } satisfies CampaignLeadOption;
           })
           .filter(
             (lead) =>
-              Boolean(lead.redditUsername) &&
+              (
+                lead.platform === "linkedin"
+                  ? Boolean(
+                      lead.linkedinId ||
+                        lead.linkedinProfileUrl ||
+                        lead.displayName
+                    )
+                  : Boolean(lead.redditUsername)
+              ) &&
               !lead.excluded &&
               !lead.excludedFromOutreach &&
               lead.outreachStatus.toLowerCase() !== "excluded"
@@ -1192,7 +1314,11 @@ export default function CreateCampaignModal({
 
         const availableLeadIds = new Set(
           nextProspects
-            .filter(isLeadAvailableForCampaign)
+            .filter(
+              (lead) =>
+                lead.platform === leadSource &&
+                isLeadAvailableForCampaign(lead)
+            )
             .map((lead) => lead.id)
         );
 
@@ -1229,7 +1355,13 @@ export default function CreateCampaignModal({
         );
       }
     );
-  }, [open, resetKey, organisationId, workspaceId]);
+  }, [
+    open,
+    resetKey,
+    organisationId,
+    workspaceId,
+    leadSource,
+  ]);
 
   useEffect(() => {
     if (!open || !organisationId || !workspaceId) {
@@ -1646,27 +1778,62 @@ export default function CreateCampaignModal({
 
   const effectiveTargetedLeadsValue = selectedLeadIds.size;
 
+  const sourceProspects = useMemo(
+    () =>
+      prospects.filter(
+        (lead) => lead.platform === leadSource
+      ),
+    [prospects, leadSource]
+  );
+
   const selectedProspects = useMemo(
-    () => prospects.filter((lead) => selectedLeadIds.has(lead.id)),
-    [prospects, selectedLeadIds]
+    () =>
+      sourceProspects.filter((lead) =>
+        selectedLeadIds.has(lead.id)
+      ),
+    [sourceProspects, selectedLeadIds]
   );
 
   const filteredProspects = useMemo(() => {
     const q = leadSearch.trim().toLowerCase();
-    if (!q) return prospects;
 
-    return prospects.filter((lead) =>
+    if (!q) return sourceProspects;
+
+    return sourceProspects.filter((lead) =>
       [
         lead.redditUsername,
         lead.displayName,
+        lead.headline,
         lead.whyTheyMatch,
         lead.signal,
       ]
+        .filter(Boolean)
         .join(" ")
         .toLowerCase()
         .includes(q)
     );
-  }, [prospects, leadSearch]);
+  }, [sourceProspects, leadSearch]);
+
+  const switchLeadSource = (
+    nextSource: CampaignLeadSource
+  ) => {
+    setLeadSource(nextSource);
+    setLeadSearch("");
+    setWizardError("");
+
+    const nextSelected = new Set(
+      prospects
+        .filter(
+          (lead) =>
+            lead.platform === nextSource &&
+            isLeadAvailableForCampaign(lead)
+        )
+        .map((lead) => lead.id)
+    );
+
+    setSelectedLeadIds(nextSelected);
+    leadSelectionInitializedRef.current = true;
+  };
 
   const toggleLeadSelection = (lead: CampaignLeadOption) => {
     if (!isLeadAvailableForCampaign(lead)) return;
@@ -1969,7 +2136,7 @@ export default function CreateCampaignModal({
             campaignTerm.trim() ||
             campaignContent.trim() ||
             campaignMedium.trim() ||
-            "Reddit customer acquisition campaign",
+            `${campaignSource} customer acquisition campaign`,
 
           campaignAudienceType: selectedAudienceType,
           campaignScope: isTargetedCampaign ? "specific_people" : "open",
@@ -2143,40 +2310,47 @@ export default function CreateCampaignModal({
        * continues with one remaining pending Lead every 30 minutes until all
        * campaign-local Lead statuses are finished.
        */
-      const functions = getFunctions(
-        getApp(),
-        "europe-west1"
-      );
-
-      const runCampaignOutreachNow =
-        httpsCallable<
-          {
-            organisationId: string;
-            workspaceId: string;
-            campaignId: string;
-          },
-          {
-            sent?: boolean;
-            sentCount?: number;
-            reason?: string;
-            campaignId?: string;
-          }
-        >(
-          functions,
-          "runRedditCampaignOutreachNow"
+      if (leadSource === "reddit") {
+        const functions = getFunctions(
+          getApp(),
+          "europe-west1"
         );
 
-      const immediateResult =
-        await runCampaignOutreachNow({
-          organisationId,
-          workspaceId,
-          campaignId,
-        });
+        const runCampaignOutreachNow =
+          httpsCallable<
+            {
+              organisationId: string;
+              workspaceId: string;
+              campaignId: string;
+            },
+            {
+              sent?: boolean;
+              sentCount?: number;
+              reason?: string;
+              campaignId?: string;
+            }
+          >(
+            functions,
+            "runRedditCampaignOutreachNow"
+          );
 
-      console.info(
-        "[Bantico Campaigns] Immediate first outreach result:",
-        immediateResult.data
-      );
+        const immediateResult =
+          await runCampaignOutreachNow({
+            organisationId,
+            workspaceId,
+            campaignId,
+          });
+
+        console.info(
+          "[Bantico Campaigns] Immediate first outreach result:",
+          immediateResult.data
+        );
+      } else {
+        console.info(
+          "[Bantico Campaigns] LinkedIn campaign created. Reddit immediate sender was not invoked.",
+          { campaignId }
+        );
+      }
 
       resetWizard();
       onCreated();
@@ -2269,6 +2443,7 @@ export default function CreateCampaignModal({
     selectedCampaignEvents.length,
     wizardError,
     campaignAudienceType,
+    leadSource,
     selectedLeadIds.size,
     filteredProspects.length,
     campaignFlows.length,
@@ -2302,6 +2477,7 @@ export default function CreateCampaignModal({
     selectedCampaignEvents.length,
     wizardError,
     campaignAudienceType,
+    leadSource,
     selectedLeadIds.size,
     filteredProspects.length,
     campaignFlows.length,
@@ -2334,7 +2510,7 @@ export default function CreateCampaignModal({
               onClose();
             }
           }}
-          className="fixed inset-0 z-[80] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
+          className="fixed inset-0 z-[999998] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
         >
           <motion.div
             data-open=""
@@ -2364,7 +2540,7 @@ export default function CreateCampaignModal({
             style={{
               transformOrigin: "center",
             }}
-            className="fixed left-1/2 top-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[430px] max-h-[calc(100vh-28px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-3xl bg-transparent outline-none overflow-visible shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)] sm:w-full"
+            className="fixed left-1/2 top-1/2 z-[999999] flex w-[calc(100vw-24px)] max-w-[430px] max-h-[min(690px,calc(100vh-72px))] -translate-x-1/2 -translate-y-1/2 flex-col rounded-3xl bg-transparent outline-none overflow-visible shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)] sm:w-full"
           >
             <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-3xl bg-white">
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
@@ -2581,15 +2757,52 @@ export default function CreateCampaignModal({
                               </h2>
 
                               <p className="text-zinc-600 max-w-xs text-center text-balance">
-                                Choose which Reddit prospects Bantico should
+                                Choose which {campaignSource} prospects Bantico should
                                 include in this outreach campaign.
                               </p>
+
+                              <div
+                                className="inline-flex items-center rounded-full bg-zinc-100 p-1"
+                                role="group"
+                                aria-label="Prospect source"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => switchLeadSource("reddit")}
+                                  className={`inline-flex h-8 items-center gap-2 rounded-full px-3 text-[12px] font-medium transition ${
+                                    leadSource === "reddit"
+                                      ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                                      : "text-zinc-400 hover:text-zinc-700"
+                                  }`}
+                                >
+                                  <RedditBrandIcon className="h-4 w-4" />
+                                  <span>Reddit</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => switchLeadSource("linkedin")}
+                                  className={`inline-flex h-8 items-center gap-2 rounded-full px-3 text-[12px] font-medium transition ${
+                                    leadSource === "linkedin"
+                                      ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                                      : "text-zinc-400 hover:text-zinc-700"
+                                  }`}
+                                >
+                                  <UserIcon
+                                    className="h-4 w-4"
+                                    strokeWidth={1.7}
+                                    aria-hidden="true"
+                                  />
+                                  <span>LinkedIn</span>
+                                </button>
+                              </div>
 
                               <div className="w-full pt-1">
                                 {campaignAudienceType === "targeted" ? (
                                   <div className="mb-3">
                                     <div className="mb-2 flex items-center justify-between gap-3">
                                       <FieldLabel>Prospects</FieldLabel>
+
                                       <span className="text-[11px] text-zinc-400">
                                         {selectedLeadIds.size} selected
                                       </span>
@@ -2622,7 +2835,7 @@ export default function CreateCampaignModal({
                                             </div>
                                           ) : filteredProspects.length === 0 ? (
                                             <div className="px-3.5 py-5 text-center text-[12px] text-zinc-400">
-                                              No prospects found in Leads.
+                                              No {campaignSource} prospects found in Leads.
                                             </div>
                                           ) : (
                                             filteredProspects.map((lead) => {
@@ -2645,37 +2858,82 @@ export default function CreateCampaignModal({
                                                       : "cursor-not-allowed opacity-45"
                                                   }`}
                                                 >
-                                                  <img
-                                                    src={
-                                                      lead.avatarUrl ||
-                                                      getRedditFallbackAvatar(
-                                                        lead.redditUsername
-                                                      )
-                                                    }
-                                                    alt={`u/${lead.redditUsername}`}
-                                                    title={`u/${lead.redditUsername}`}
-                                                    className="h-7 w-7 shrink-0 rounded-full bg-zinc-100 object-cover"
-                                                    referrerPolicy="no-referrer"
-                                                    loading="lazy"
-                                                    decoding="async"
-                                                    onError={(event) => {
-                                                      event.currentTarget.src =
+                                                  {lead.platform === "linkedin" ? (
+                                                    lead.avatarUrl ? (
+                                                      <>
+                                                        <img
+                                                          src={lead.avatarUrl}
+                                                          alt={lead.displayName}
+                                                          title={lead.displayName}
+                                                          className="h-7 w-7 shrink-0 rounded-full bg-zinc-100 object-cover"
+                                                          referrerPolicy="no-referrer"
+                                                          loading="lazy"
+                                                          decoding="async"
+                                                          onError={(event) => {
+                                                            event.currentTarget.style.display =
+                                                              "none";
+
+                                                            const fallback =
+                                                              event.currentTarget.nextElementSibling as HTMLElement | null;
+
+                                                            if (fallback) {
+                                                              fallback.style.display =
+                                                                "flex";
+                                                            }
+                                                          }}
+                                                        />
+
+                                                        <span
+                                                          className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-400"
+                                                          aria-hidden="true"
+                                                        >
+                                                          <UserIcon className="h-3.5 w-3.5" />
+                                                        </span>
+                                                      </>
+                                                    ) : (
+                                                      <span
+                                                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-400"
+                                                        aria-hidden="true"
+                                                      >
+                                                        <UserIcon className="h-3.5 w-3.5" />
+                                                      </span>
+                                                    )
+                                                  ) : (
+                                                    <img
+                                                      src={
+                                                        lead.avatarUrl ||
                                                         getRedditFallbackAvatar(
                                                           lead.redditUsername
-                                                        );
-                                                    }}
-                                                  />
+                                                        )
+                                                      }
+                                                      alt={`u/${lead.redditUsername}`}
+                                                      title={`u/${lead.redditUsername}`}
+                                                      className="h-7 w-7 shrink-0 rounded-full bg-zinc-100 object-cover"
+                                                      referrerPolicy="no-referrer"
+                                                      loading="lazy"
+                                                      decoding="async"
+                                                      onError={(event) => {
+                                                        event.currentTarget.src =
+                                                          getRedditFallbackAvatar(
+                                                            lead.redditUsername
+                                                          );
+                                                      }}
+                                                    />
+                                                  )}
 
                                                   <span className="min-w-0 flex-1">
                                                     <span className="flex items-center gap-2">
                                                       <span className="truncate text-[13px] font-medium text-zinc-900">
                                                         {lead.displayName}
                                                       </span>
-
-
                                                     </span>
 
-                                                   
+                                                    {lead.platform === "linkedin" &&
+                                                    lead.headline ? (
+                                                      <span className="mt-0.5 block truncate text-[10px] text-zinc-400">
+                                                        {lead.headline}
+                                                      </span>
+                                                    ) : null}
                                                   </span>
 
                                                   {available ? (
@@ -2725,10 +2983,10 @@ export default function CreateCampaignModal({
                                         </div>
 
                                         <div className="border-t border-zinc-100 px-3.5 py-2.5 text-left text-[12px] leading-[16px] text-zinc-400">
-                                          All available Leads are selected by
-                                          default. Remove anyone you do not want
-                                          in this campaign, or add them back
-                                          before continuing.
+                                          All available {campaignSource} leads are
+                                          selected by default. Remove anyone you do
+                                          not want in this campaign, or add them
+                                          back before continuing.
                                         </div>
                                       </div>
                                     </div>

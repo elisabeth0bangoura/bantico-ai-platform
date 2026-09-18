@@ -6354,7 +6354,7 @@ const adminDmCss = `
 .admin-dm-page {
   width:100%;
   min-height:100dvh;
-  padding:34px 28px 96px;
+  padding:58px 28px 96px;
   background:#fff;
   color:#181925;
 }
@@ -7948,8 +7948,7 @@ function AdminDmOutreachOverview() {
               onClick={openCampaignModal}
               disabled={
                 !user ||
-                !isInternalAdmin ||
-                adminBaseOptions.length === 0
+                !isInternalAdmin
               }
             >
               <svg

@@ -1080,24 +1080,46 @@ export default function CreateCampaignModal({
 
     if (!body || !footer) return;
 
-    const maxHeight =
+    const viewportMaxHeight =
       typeof window !== "undefined"
         ? Math.max(300, window.innerHeight - 28)
         : 760;
 
+    // Keep Campaign setup intentionally shorter so the modal starts
+    // scrolling around the Message section instead of growing almost
+    // the full height of the viewport.
+    const detailsMaxHeight =
+      typeof window !== "undefined"
+        ? Math.max(
+            520,
+            Math.min(690, window.innerHeight - 72)
+          )
+        : 690;
+
+    const maxHeight =
+      wizardStep === "details"
+        ? Math.min(viewportMaxHeight, detailsMaxHeight)
+        : viewportMaxHeight;
+
     const nextHeight = Math.min(
       maxHeight,
-      Math.max(300, Math.ceil(body.scrollHeight + footer.scrollHeight))
+      Math.max(
+        300,
+        Math.ceil(body.scrollHeight + footer.scrollHeight)
+      )
     );
 
     setModalHeight((current) => {
-      if (typeof current === "number" && Math.abs(current - nextHeight) < 1) {
+      if (
+        typeof current === "number" &&
+        Math.abs(current - nextHeight) < 1
+      ) {
         return current;
       }
 
       return nextHeight;
     });
-  }, []);
+  }, [wizardStep]);
 
   useEffect(() => {
     if (!open) return;
@@ -2397,7 +2419,7 @@ export default function CreateCampaignModal({
             style={{
               transformOrigin: "center",
             }}
-            className="fixed left-1/2 top-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[430px] max-h-[calc(100vh-28px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-3xl bg-transparent outline-none overflow-visible shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)] sm:w-full"
+            className="fixed left-1/2 top-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[430px] max-h-[min(690px,calc(100vh-72px))] -translate-x-1/2 -translate-y-1/2 flex-col rounded-3xl bg-transparent outline-none overflow-visible shadow-[0px_1px_1px_rgba(0,0,0,0.04),0px_8px_24px_rgba(0,0,0,0.04)] sm:w-full"
           >
             <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-3xl bg-white">
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">

@@ -1761,10 +1761,9 @@ const findPostOutreachCommunities = onCall(
       );
     }
 
-    const redditAccount = await resolveCurrentZernioRedditAccount({
-      workspaceRef,
-      requestedAccountId: data.accountId,
-    });
+    const redditAccount = {
+      accountId: cleanString(data.accountId),
+    };
 
     // Manual exclusions are respected. Old automatic exclusions are not used as
     // discovery gates because the new run should be able to recover communities.

@@ -3688,17 +3688,7 @@ function DesktopTopHeader() {
             </span>
           </div>
 
-          <Link
-            href="/automation"
-            className="bantico-global-header-connect"
-            title="Connect integrations"
-          >
-            <Plug
-              size={13}
-              strokeWidth={1.8}
-            />
-            <span>Connect</span>
-          </Link>
+     
         </div>
 
         <div className="bantico-global-header-right">

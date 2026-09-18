@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { X } from "lucide-react";
+import { User as UserIcon, X } from "lucide-react";
 
 export type LeadDecisionPanelLead = {
   id: string;
@@ -11,6 +11,28 @@ export type LeadDecisionPanelLead = {
   avatarUrl?: string;
   profileUrl?: string;
   platform?: string;
+  headline?: string;
+  location?: string;
+  linkedinId?: string;
+  linkedinProfileUrl?: string;
+  linkedinPublicIdentifier?: string;
+  firstName?: string;
+  lastName?: string;
+  summary?: string;
+  about?: string;
+  jobTitle?: string;
+  companyName?: string;
+  companyId?: string;
+  companyLogoUrl?: string;
+  followerCount?: number;
+  connectionsCount?: number;
+  isOpenProfile?: boolean;
+  isPremium?: boolean;
+  networkDistance?: string;
+  websites?: string[];
+  currentRole?: Record<string, unknown>;
+  workExperience?: Array<Record<string, unknown>>;
+  education?: Array<Record<string, unknown>>;
   stage?: string;
   outreachStatus?: string;
   matchScore?: number;
@@ -200,6 +222,14 @@ function isGenericMatchExplanation(value?: string) {
   ].some((generic) => text.includes(generic));
 }
 
+function LinkedInMark() {
+  return (
+    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[2px] bg-[#0A66C2] text-[9px] font-semibold leading-none text-white">
+      in
+    </span>
+  );
+}
+
 function SourceArrow() {
   return (
     <svg
@@ -288,27 +318,44 @@ export default function LeadDecisionPanel({
     return null;
   }
 
+  const isLinkedIn =
+    String(lead.platform || "")
+      .trim()
+      .toLowerCase() === "linkedin";
+
   const username =
     lead.username ||
     lead.displayName ||
-    "Reddit user";
+    (isLinkedIn ? "LinkedIn prospect" : "Reddit user");
 
   const displayName =
-    lead.displayName &&
-    lead.displayName.trim() &&
-    lead.displayName.trim().toLowerCase() !== username.trim().toLowerCase()
-      ? lead.displayName.trim()
-      : "";
+    isLinkedIn
+      ? (
+          lead.displayName ||
+          [lead.firstName, lead.lastName]
+            .filter(Boolean)
+            .join(" ") ||
+          username
+        ).trim()
+      : lead.displayName &&
+          lead.displayName.trim() &&
+          lead.displayName.trim().toLowerCase() !== username.trim().toLowerCase()
+        ? lead.displayName.trim()
+        : "";
 
   const profileUrl =
-    lead.profileUrl ||
-    (username && username !== "Reddit user"
-      ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
-      : "");
+    isLinkedIn
+      ? lead.linkedinProfileUrl ||
+        lead.profileUrl ||
+        ""
+      : lead.profileUrl ||
+        (username && username !== "Reddit user"
+          ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+          : "");
 
   const avatarUrl =
     lead.avatarUrl ||
-    getFallbackAvatar(username);
+    (isLinkedIn ? "" : getFallbackAvatar(username));
 
   const status =
     getLeadStatus(
@@ -342,12 +389,17 @@ export default function LeadDecisionPanel({
   const sourceTitle =
     bestEvidence?.title ||
     lead.sourceTitle ||
-    "";
+    (isLinkedIn
+      ? lead.headline ||
+        [lead.jobTitle, lead.companyName]
+          .filter(Boolean)
+          .join(" · ")
+      : "");
 
   const sourceUrl =
     bestEvidence?.url ||
     lead.sourceUrl ||
-    "";
+    (isLinkedIn ? profileUrl : "");
 
   const sourceSubreddit =
     bestEvidence?.subreddit ||
@@ -360,7 +412,9 @@ export default function LeadDecisionPanel({
     "";
 
   const sourceBuyingSignal =
-    extractBuyingSignalSnippet(sourceText);
+    isLinkedIn
+      ? ""
+      : extractBuyingSignalSnippet(sourceText);
 
   const storedWhy =
     bestEvidence?.whyTheyMatch ||
@@ -368,18 +422,15 @@ export default function LeadDecisionPanel({
     lead.signal ||
     "";
 
-  /*
-   * Older discovery runs sometimes stored a generic sentence such as
-   * "Matched the Reddit search..." in both `signal` and `whyTheyMatch`.
-   * Never show that generic duplicate when we have the actual Reddit evidence.
-   */
   const whyTheyMatch =
     storedWhy && !isGenericMatchExplanation(storedWhy)
       ? storedWhy
-      : sourceBuyingSignal
-        ? `Bantico selected this person because their Reddit post shows a relevant customer-acquisition need: “${sourceBuyingSignal}”`
-        : storedWhy ||
-          "No specific match explanation was stored for this lead.";
+      : isLinkedIn
+        ? "This LinkedIn profile matches the saved target customer or decision-maker criteria."
+        : sourceBuyingSignal
+          ? `Bantico selected this person because their Reddit post shows a relevant customer-acquisition need: “${sourceBuyingSignal}”`
+          : storedWhy ||
+            "No specific match explanation was stored for this lead.";
 
   const nonDuplicateSignal =
     lead.signal &&
@@ -392,11 +443,35 @@ export default function LeadDecisionPanel({
     explicitBuyingSignal ||
     sourceBuyingSignal ||
     nonDuplicateSignal ||
-    "No specific Reddit buying signal was stored for this lead.";
+    (isLinkedIn
+      ? "No additional LinkedIn buying signal was stored for this lead."
+      : "No specific Reddit buying signal was stored for this lead.");
 
   const outreachMessage =
     lead.outreachMessage ||
     "No outreach message stored yet.";
+
+  const linkedInRoleLine =
+    [lead.jobTitle, lead.companyName]
+      .filter(Boolean)
+      .join(" at ") ||
+    lead.headline ||
+    "";
+
+  const linkedInAbout =
+    lead.about ||
+    lead.summary ||
+    "";
+
+  const linkedInExperience =
+    Array.isArray(lead.workExperience)
+      ? lead.workExperience
+      : [];
+
+  const linkedInEducation =
+    Array.isArray(lead.education)
+      ? lead.education
+      : [];
 
   const activityDays = 90;
   const now = new Date();
@@ -667,16 +742,30 @@ export default function LeadDecisionPanel({
                         height: 60,
                       }}
                     >
-                      <img
-                        src={avatarUrl}
-                        alt={`u/${username}`}
-                        className="h-[60px] w-[60px] rounded-full object-cover"
-                        referrerPolicy="no-referrer"
-                      />
+                      {avatarUrl ? (
+                        <img
+                          src={avatarUrl}
+                          alt={
+                            isLinkedIn
+                              ? displayName || username
+                              : `u/${username}`
+                          }
+                          className="h-[60px] w-[60px] rounded-full object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        <div className="flex h-[60px] w-[60px] items-center justify-center rounded-full bg-[#f0f0f0] text-[#999]">
+                          <UserIcon
+                            className="h-6 w-6"
+                            strokeWidth={1.5}
+                            aria-hidden="true"
+                          />
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-col gap-1">
-                      {displayName ? (
+                      {!isLinkedIn && displayName ? (
                         <p className="text-sm font-medium text-[#575757]">
                           {displayName}
                         </p>
@@ -684,9 +773,18 @@ export default function LeadDecisionPanel({
 
                       <div className="flex items-center gap-1.5">
                         <h1 className="font-medium text-[#181925]">
-                          u/{username}
+                          {isLinkedIn
+                            ? displayName || username
+                            : `u/${username}`}
                         </h1>
+                        {isLinkedIn ? <LinkedInMark /> : null}
                       </div>
+
+                      {isLinkedIn && lead.headline ? (
+                        <p className="max-w-full text-sm leading-[1.45] text-[#999]">
+                          {lead.headline}
+                        </p>
+                      ) : null}
 
                       <div className="flex items-center gap-1.5">
                         <div className="h-2.5 w-2.5 rounded-full bg-[#f0f0f0] shadow-[inset_0_0_0_1px_rgba(0,0,0,0.15)]" />
@@ -710,7 +808,7 @@ export default function LeadDecisionPanel({
                         className="max-w-full text-xs inline-flex h-7 px-2.5 gap-1.5 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#666] hover:text-[#181925] hover:bg-[#fafafa]"
                       >
                         <SourceArrow />
-                        <span className="truncate">Open profile</span>
+                        <span className="truncate">{isLinkedIn ? "Open LinkedIn" : "Open profile"}</span>
                       </a>
                     ) : null}
 
@@ -722,7 +820,7 @@ export default function LeadDecisionPanel({
                         className="max-w-full text-xs inline-flex h-7 px-2.5 gap-1.5 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#666] hover:text-[#181925] hover:bg-[#fafafa]"
                       >
                         <SourceArrow />
-                        <span className="truncate">Open post</span>
+                        <span className="truncate">{isLinkedIn ? "Open source" : "Open post"}</span>
                       </a>
                     ) : null}
                   </div>
@@ -845,6 +943,148 @@ export default function LeadDecisionPanel({
                       {buyingSignal}
                     </ContentSection>
 
+                    {isLinkedIn && linkedInRoleLine ? (
+                      <ContentSection title="Current role">
+                        {linkedInRoleLine}
+                      </ContentSection>
+                    ) : null}
+
+                    {isLinkedIn && lead.location ? (
+                      <ContentSection title="Location">
+                        {lead.location}
+                      </ContentSection>
+                    ) : null}
+
+                    {isLinkedIn && linkedInAbout ? (
+                      <ContentSection title="About">
+                        {linkedInAbout}
+                      </ContentSection>
+                    ) : null}
+
+                    {isLinkedIn && linkedInExperience.length ? (
+                      <div className="w-full flex flex-col gap-2">
+                        <h6 className="text-sm font-medium text-[#181925]">
+                          Experience
+                        </h6>
+
+                        <div className="w-full flex flex-col gap-4">
+                          {linkedInExperience.slice(0, 4).map(
+                            (item, index) => {
+                              const position =
+                                String(
+                                  item.position ||
+                                    item.title ||
+                                    item.role ||
+                                    "",
+                                ).trim();
+
+                              const company =
+                                String(
+                                  item.company ||
+                                    item.companyName ||
+                                    "",
+                                ).trim();
+
+                              const location =
+                                String(
+                                  item.location ||
+                                    "",
+                                ).trim();
+
+                              if (!position && !company && !location) {
+                                return null;
+                              }
+
+                              return (
+                                <div
+                                  key={`${company}-${position}-${index}`}
+                                  className="flex flex-col gap-0.5"
+                                >
+                                  {position ? (
+                                    <p className="text-sm font-medium text-[#575757]">
+                                      {position}
+                                    </p>
+                                  ) : null}
+
+                                  {company ? (
+                                    <p className="text-sm leading-[1.5] text-[#999]">
+                                      {company}
+                                    </p>
+                                  ) : null}
+
+                                  {location ? (
+                                    <p className="text-xs leading-[1.5] text-[#b0b0b0]">
+                                      {location}
+                                    </p>
+                                  ) : null}
+                                </div>
+                              );
+                            },
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {isLinkedIn && linkedInEducation.length ? (
+                      <div className="w-full flex flex-col gap-2">
+                        <h6 className="text-sm font-medium text-[#181925]">
+                          Education
+                        </h6>
+
+                        <div className="w-full flex flex-col gap-4">
+                          {linkedInEducation.slice(0, 3).map(
+                            (item, index) => {
+                              const school =
+                                String(
+                                  item.school ||
+                                    item.schoolName ||
+                                    "",
+                                ).trim();
+
+                              const degree =
+                                String(
+                                  item.degree ||
+                                    item.degreeName ||
+                                    "",
+                                ).trim();
+
+                              const field =
+                                String(
+                                  item.fieldOfStudy ||
+                                    item.field ||
+                                    "",
+                                ).trim();
+
+                              if (!school && !degree && !field) {
+                                return null;
+                              }
+
+                              return (
+                                <div
+                                  key={`${school}-${index}`}
+                                  className="flex flex-col gap-0.5"
+                                >
+                                  {school ? (
+                                    <p className="text-sm font-medium text-[#575757]">
+                                      {school}
+                                    </p>
+                                  ) : null}
+
+                                  {degree || field ? (
+                                    <p className="text-sm leading-[1.5] text-[#999]">
+                                      {[degree, field]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    </p>
+                                  ) : null}
+                                </div>
+                              );
+                            },
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {sourceTitle || sourceUrl ? (
                       <div className="w-full flex flex-col gap-2">
                         <h6 className="text-sm font-medium text-[#181925]">
@@ -859,8 +1099,11 @@ export default function LeadDecisionPanel({
                             className="group flex items-start gap-2 text-sm leading-[1.625] text-[#999] transition-colors hover:text-[#181925]"
                           >
                             <span className="min-w-0 flex-1">
-                              {sourceTitle || "View Reddit source"}
-                              {sourceSubreddit
+                              {sourceTitle ||
+                                (isLinkedIn
+                                  ? "View LinkedIn source"
+                                  : "View Reddit source")}
+                              {!isLinkedIn && sourceSubreddit
                                 ? ` · r/${sourceSubreddit}`
                                 : ""}
                             </span>
@@ -871,7 +1114,7 @@ export default function LeadDecisionPanel({
                         ) : (
                           <p className="text-sm leading-[1.625] text-[#999]">
                             {sourceTitle}
-                            {sourceSubreddit
+                            {!isLinkedIn && sourceSubreddit
                               ? ` · r/${sourceSubreddit}`
                               : ""}
                           </p>

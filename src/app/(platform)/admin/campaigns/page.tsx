@@ -2858,7 +2858,8 @@ svg {
 
 .campaign-run-control.running {
   color:var(--green-4);
-  background:var(--green-1);
+  background:transparent;
+  box-shadow:none;
 }
 
 .campaign-run-control:disabled {
@@ -2868,7 +2869,7 @@ svg {
 
 .campaign-completed-control {
   color:var(--green-4);
-  background:var(--green-1);
+  background:transparent;
   box-shadow:none;
 }
 

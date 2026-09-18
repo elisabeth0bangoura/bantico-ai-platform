@@ -207,8 +207,32 @@ const {
   claimCustomerBaseInvite,
 } = require("./Onboarding/customerBaseInvites");
 
+
+
+
+  const {
+  connectLinkedInAccount,
+  getLinkedInAccountConnection,
+  disconnectLinkedInAccount,
+  linkedinAccountConnectionWebhook,
+} = require("./LinkedIn/LinkedInAccountConnection");
+
+
+
+const {
+  discoverLinkedInLeads,
+} = require("./LinkedIn/LinkedInLeadDiscovery");
+
+
 // Exports
 module.exports = {
+  // LinkedIn Discover
+  discoverLinkedInLeads,
+  // LinkedIn
+  connectLinkedInAccount,
+  getLinkedInAccountConnection,
+  disconnectLinkedInAccount,
+  linkedinAccountConnectionWebhook,
   // Invite customer to their base
   sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,

@@ -417,26 +417,94 @@ function readUnread(chat = {}) {
 }
 
 function getSelfProviderIds(account = {}) {
+  const ids = new Set();
+
+  const add = (value) => {
+    const id = clean(value);
+    if (id) ids.add(id);
+  };
+
   const im =
     account.connection_params?.im &&
     typeof account.connection_params.im === "object"
       ? account.connection_params.im
       : {};
 
-  return new Set(
-    [
-      account.provider_id,
-      account.user_id,
-      account.id_provider,
-      im.id,
-      im.provider_id,
-      im.user_id,
-      im.public_identifier,
-      im.profile_id,
-    ]
-      .map(clean)
-      .filter(Boolean),
-  );
+  [
+    account.provider_id,
+    account.user_id,
+    account.id_provider,
+    account.profile?.provider_id,
+    account.profile?.user_id,
+    account.user?.provider_id,
+    account.user?.user_id,
+    im.id,
+    im.provider_id,
+    im.user_id,
+    im.public_identifier,
+    im.profile_id,
+  ].forEach(add);
+
+  /*
+   * Unipile/LinkedIn account payloads can move provider identity fields
+   * between nested objects depending on connection type. Collect likely
+   * LinkedIn provider IDs too so sent messages can still be identified
+   * even when is_sender is missing or malformed.
+   */
+  const visit = (value, depth = 0) => {
+    if (
+      value == null ||
+      depth > 5
+    ) {
+      return;
+    }
+
+    if (typeof value === "string") {
+      const candidate = value.trim();
+
+      if (
+        /^(?:ACo|ACw|AE)[A-Za-z0-9_-]+$/.test(candidate)
+      ) {
+        ids.add(candidate);
+      }
+
+      return;
+    }
+
+    if (Array.isArray(value)) {
+      value.forEach((item) =>
+        visit(item, depth + 1)
+      );
+      return;
+    }
+
+    if (typeof value === "object") {
+      Object.entries(value).forEach(
+        ([key, nested]) => {
+          const normalizedKey =
+            key.toLowerCase();
+
+          if (
+            normalizedKey === "provider_id" ||
+            normalizedKey === "user_id" ||
+            normalizedKey === "sender_id" ||
+            normalizedKey === "profile_id"
+          ) {
+            add(nested);
+          }
+
+          visit(
+            nested,
+            depth + 1,
+          );
+        },
+      );
+    }
+  };
+
+  visit(account);
+
+  return ids;
 }
 
 function attendeeId(attendee = {}) {
@@ -635,7 +703,9 @@ async function fetchChatMessages({
 }) {
   const params = new URLSearchParams();
 
-  params.set("account_id", accountId);
+  // The v1 chat-message history route documents limit/after/cursor,
+  // but not account_id. The chat itself already belongs to the connected
+  // account, so do not add an undocumented filter here.
   params.set("limit", String(limit));
 
   if (afterMs > 0) {
@@ -651,16 +721,22 @@ async function fetchChatMessages({
 
   if (!response.ok) {
     console.warn(
-      "[LinkedIn Inbox] Message fetch skipped:",
+      "[LinkedIn Inbox] Message fetch failed:",
       chatId,
       response.status,
       body,
     );
 
-    return [];
+    return {
+      ok: false,
+      items: [],
+    };
   }
 
-  return listItems(body);
+  return {
+    ok: true,
+    items: listItems(body),
+  };
 }
 
 function messageId(message = {}) {
@@ -711,23 +787,78 @@ function messageText(message = {}) {
   return "[Message]";
 }
 
-function messageIsSender(message = {}) {
-  return (
-    message.is_sender === true ||
-    message.isSender === true ||
-    message.from_me === true ||
-    message.fromMe === true
-  );
+function booleanLike(value) {
+  if (value === true || value === 1) {
+    return true;
+  }
+
+  if (value === false || value === 0) {
+    return false;
+  }
+
+  if (typeof value === "string") {
+    const normalized =
+      value.trim().toLowerCase();
+
+    if (
+      normalized === "true" ||
+      normalized === "1" ||
+      normalized === "yes"
+    ) {
+      return true;
+    }
+
+    if (
+      normalized === "false" ||
+      normalized === "0" ||
+      normalized === "no"
+    ) {
+      return false;
+    }
+  }
+
+  return null;
 }
 
 function messageSenderId(message = {}) {
   return firstString(
-    message.sender_attendee_id,
     message.sender_id,
+    message.sender_attendee_id,
+    message.sender_provider_id,
     message.sender?.attendee_provider_id,
     message.sender?.provider_id,
+    message.sender?.user_id,
     message.sender?.id,
   );
+}
+
+function messageIsSender(
+  message = {},
+  selfProviderIds = new Set(),
+) {
+  const explicit =
+    booleanLike(
+      message.is_sender ??
+      message.isSender ??
+      message.from_me ??
+      message.fromMe,
+    );
+
+  if (explicit !== null) {
+    return explicit;
+  }
+
+  const senderId =
+    messageSenderId(message);
+
+  if (
+    senderId &&
+    selfProviderIds.has(senderId)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 async function mapWithConcurrency(
@@ -775,6 +906,7 @@ async function syncOneChat({
   selfProviderIds,
   chat,
   messagesPerChat,
+  forceBackfill = false,
 }) {
   const chatId = readChatId(chat);
 
@@ -880,7 +1012,23 @@ async function syncOneChat({
       0,
     ) || 0;
 
+  /*
+   * Important:
+   * A previous sync could have successfully saved the chat metadata while
+   * the message-history request failed. In that case lastMessageSyncedAtMs
+   * existed even though the messages subcollection was empty, causing every
+   * future sync to request only recent messages and permanently skip the
+   * older conversation history.
+   *
+   * Only use incremental syncing after a full message-history sync has
+   * actually completed successfully.
+   */
+  const historyInitialized =
+    existing.messageHistoryInitialized === true &&
+    forceBackfill !== true;
+
   const afterMs =
+    historyInitialized &&
     previousMessageSyncMs > 0
       ? Math.max(
           0,
@@ -889,13 +1037,16 @@ async function syncOneChat({
         )
       : 0;
 
-  const messages =
+  const messageResult =
     await fetchChatMessages({
       accountId,
       chatId,
       limit: messagesPerChat,
       afterMs,
     });
+
+  const messages =
+    messageResult.items;
 
   const unreadState =
     readUnread(chat);
@@ -915,6 +1066,8 @@ async function syncOneChat({
   const batch = db.batch();
 
   let messagesSynced = 0;
+  let outgoingMessagesSynced = 0;
+  let incomingMessagesSynced = 0;
 
   for (const message of messages) {
     const rawMessageId =
@@ -946,7 +1099,16 @@ async function syncOneChat({
     }
 
     const outgoing =
-      messageIsSender(message);
+      messageIsSender(
+        message,
+        selfProviderIds,
+      );
+
+    if (outgoing) {
+      outgoingMessagesSynced += 1;
+    } else {
+      incomingMessagesSynced += 1;
+    }
 
     const messageRef =
       chatRef
@@ -1092,8 +1254,20 @@ async function syncOneChat({
         chat.read_only === true ||
         chat.is_readonly === true,
 
+      /*
+       * Never mark the history as initialized if Unipile's message request
+       * failed. That guarantees the next run retries the full history instead
+       * of incorrectly switching to incremental mode.
+       */
+      messageHistoryInitialized:
+        messageResult.ok
+          ? true
+          : existing.messageHistoryInitialized === true,
+
       lastMessageSyncedAtMs:
-        latestMessageMs,
+        messageResult.ok
+          ? latestMessageMs
+          : previousMessageSyncMs,
 
       syncedAt:
         FieldValue.serverTimestamp(),
@@ -1109,9 +1283,23 @@ async function syncOneChat({
 
   await batch.commit();
 
+  console.log(
+    "[LinkedIn Inbox] Chat messages synced",
+    {
+      chatId,
+      messagesSynced,
+      outgoingMessagesSynced,
+      incomingMessagesSynced,
+      selfProviderIds:
+        Array.from(selfProviderIds).slice(0, 6),
+    },
+  );
+
   return {
     chatsSynced: 1,
     messagesSynced,
+    outgoingMessagesSynced,
+    incomingMessagesSynced,
   };
 }
 
@@ -1152,6 +1340,9 @@ exports.syncLinkedInInbox = onCall(
         1,
         MAX_MESSAGES_PER_CHAT,
       );
+
+    const forceBackfill =
+      request.data?.forceBackfill === true;
 
     const account =
       await fetchAccount(
@@ -1194,6 +1385,7 @@ exports.syncLinkedInInbox = onCall(
               selfProviderIds,
               chat,
               messagesPerChat,
+              forceBackfill,
             });
           } catch (error) {
             console.error(

@@ -1917,6 +1917,22 @@ type SyncLinkedInInboxResult = {
   messagesSynced?: number;
 };
 
+type SendLinkedInMessageResult = {
+  ok?: boolean;
+  success?: boolean;
+  conversationId?: string;
+  chatId?: string;
+  accountId?: string;
+  messageId?: string;
+  reservationId?: string;
+  dailyUsed?: number;
+  dailyLimit?: number;
+  dailyRemaining?: number;
+  weeklyUsed?: number;
+  weeklyLimit?: number;
+  weeklyRemaining?: number;
+};
+
 type CallableResponse<T> = {
   result?: T;
   error?: {
@@ -2002,6 +2018,62 @@ async function syncLinkedInInboxFromUnipile(
       maxChats: 50,
       messagesPerChat: 100,
     });
+
+  return response.data || {};
+}
+
+async function sendLinkedInMessageThroughUnipile(
+  workspaceContext: BanticoWorkspaceContext,
+  conversationId: string,
+  message: string
+): Promise<SendLinkedInMessageResult> {
+  if (!auth.currentUser) {
+    throw new Error(
+      "Please sign in again before sending a LinkedIn message."
+    );
+  }
+
+  const functions =
+    getFunctions(
+      auth.app,
+      "europe-west3"
+    );
+
+  const sendLinkedInMessage =
+    httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+        conversationId: string;
+        message: string;
+      },
+      SendLinkedInMessageResult
+    >(
+      functions,
+      "sendLinkedInMessage",
+      {
+        timeout: 60_000,
+      }
+    );
+
+  const response =
+    await sendLinkedInMessage({
+      organisationId:
+        workspaceContext.organisationId,
+      workspaceId:
+        workspaceContext.workspaceId,
+      conversationId,
+      message,
+    });
+
+  if (
+    response.data?.success === false ||
+    response.data?.ok === false
+  ) {
+    throw new Error(
+      "LinkedIn message could not be sent."
+    );
+  }
 
   return response.data || {};
 }
@@ -3125,6 +3197,10 @@ function CustomerInboxPage() {
     useState<Conversation[]>([]);
   const [linkedinMessagesByConversation, setLinkedinMessagesByConversation] =
     useState<Record<string, Message[]>>({});
+  const [
+    optimisticLinkedinMessagesByConversation,
+    setOptimisticLinkedinMessagesByConversation,
+  ] = useState<Record<string, Message[]>>({});
   const [linkedinLoading, setLinkedinLoading] = useState(false);
   const [linkedinError, setLinkedinError] = useState("");
   const [sendingMessage, setSendingMessage] = useState(false);
@@ -3146,6 +3222,7 @@ function CustomerInboxPage() {
     setMessagesByConversation({});
     setLinkedinConversations([]);
     setLinkedinMessagesByConversation({});
+    setOptimisticLinkedinMessagesByConversation({});
     setLinkedinLoading(false);
     setLinkedinError("");
     setSelectedId("");
@@ -3991,6 +4068,51 @@ function CustomerInboxPage() {
                           nextMessages,
                       })
                     );
+
+                    setOptimisticLinkedinMessagesByConversation(
+                      (current) => {
+                        const pending =
+                          current[chatDocument.id] || [];
+
+                        if (pending.length === 0) {
+                          return current;
+                        }
+
+                        const remaining =
+                          pending.filter(
+                            (optimisticMessage) =>
+                              !nextMessages.some(
+                                (serverMessage) =>
+                                  serverMessage.direction === "outgoing" &&
+                                  serverMessage.text === optimisticMessage.text &&
+                                  Math.abs(
+                                    serverMessage.createdAtMs -
+                                      optimisticMessage.createdAtMs
+                                  ) < 2 * 60 * 1000
+                              )
+                          );
+
+                        if (
+                          remaining.length ===
+                          pending.length
+                        ) {
+                          return current;
+                        }
+
+                        const next = {
+                          ...current,
+                        };
+
+                        if (remaining.length > 0) {
+                          next[chatDocument.id] =
+                            remaining;
+                        } else {
+                          delete next[chatDocument.id];
+                        }
+
+                        return next;
+                      }
+                    );
                   },
                   (error) => {
                     console.error(
@@ -4071,11 +4193,24 @@ function CustomerInboxPage() {
 
   const messages =
     selected
-      ? (
-          platform === "reddit"
-            ? messagesByConversation[selected.id]
-            : linkedinMessagesByConversation[selected.id]
-        ) ?? []
+      ? platform === "reddit"
+        ? messagesByConversation[selected.id] ?? []
+        : [
+            ...(
+              linkedinMessagesByConversation[
+                selected.id
+              ] ?? []
+            ),
+            ...(
+              optimisticLinkedinMessagesByConversation[
+                selected.id
+              ] ?? []
+            ),
+          ].sort(
+            (first, second) =>
+              first.createdAtMs -
+              second.createdAtMs
+          )
       : [];
 
   const activeInboxLoading =
@@ -4157,13 +4292,6 @@ function CustomerInboxPage() {
   const handleSendMessage = async () => {
     const message = draft.trim();
 
-    if (platform === "linkedin") {
-      setSendError(
-        "LinkedIn inbox sync is connected. LinkedIn message sending is not wired to the sender yet."
-      );
-      return;
-    }
-
     if (
       !message ||
       sendingMessage ||
@@ -4173,44 +4301,133 @@ function CustomerInboxPage() {
       return;
     }
 
-    const conversationId =
-      cleanId(selected.zernioConversationId);
-
-    if (!conversationId) {
-      setSendError(
-        "This Reddit conversation is missing its Zernio conversation ID. Refresh the inbox and try again."
-      );
-      return;
-    }
-
     if (!user) {
-      setSendError("Please sign in again before sending a message.");
+      setSendError(
+        "Please sign in again before sending a message."
+      );
       return;
     }
 
     setSendingMessage(true);
     setSendError("");
 
-    try {
-      await sendRedditMessageThroughZernio(
-        user,
-        workspaceContext,
-        conversationId,
-        message
+    const optimisticLinkedInMessageId =
+      platform === "linkedin"
+        ? `optimistic-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 8)}`
+        : "";
+
+    if (
+      platform === "linkedin" &&
+      optimisticLinkedInMessageId
+    ) {
+      const now = Date.now();
+
+      setOptimisticLinkedinMessagesByConversation(
+        (current) => ({
+          ...current,
+          [selected.id]: [
+            ...(current[selected.id] || []),
+            {
+              id: optimisticLinkedInMessageId,
+              direction: "outgoing",
+              text: message,
+              time: formatMessageTime(now),
+              createdAtMs: now,
+            },
+          ],
+        })
       );
 
+      // Clear immediately so the composer feels instant.
       setDraft("");
       setEmojiOpen(false);
+    }
+
+    try {
+      if (platform === "linkedin") {
+        const conversationId =
+          cleanId(selected.id);
+
+        if (!conversationId) {
+          throw new Error(
+            "This LinkedIn conversation is missing its Bantico conversation ID. Refresh the inbox and try again."
+          );
+        }
+
+        await sendLinkedInMessageThroughUnipile(
+          workspaceContext,
+          conversationId,
+          message
+        );
+      } else {
+        const conversationId =
+          cleanId(
+            selected.zernioConversationId
+          );
+
+        if (!conversationId) {
+          throw new Error(
+            "This Reddit conversation is missing its Zernio conversation ID. Refresh the inbox and try again."
+          );
+        }
+
+        await sendRedditMessageThroughZernio(
+          user,
+          workspaceContext,
+          conversationId,
+          message
+        );
+      }
+
+      if (platform !== "linkedin") {
+        setDraft("");
+        setEmojiOpen(false);
+      }
     } catch (error) {
+      if (
+        platform === "linkedin" &&
+        optimisticLinkedInMessageId
+      ) {
+        setOptimisticLinkedinMessagesByConversation(
+          (current) => {
+            const remaining = (
+              current[selected.id] || []
+            ).filter(
+              (item) =>
+                item.id !==
+                optimisticLinkedInMessageId
+            );
+
+            const next = {
+              ...current,
+            };
+
+            if (remaining.length > 0) {
+              next[selected.id] =
+                remaining;
+            } else {
+              delete next[selected.id];
+            }
+
+            return next;
+          }
+        );
+
+        // Put the failed message back so it can be retried.
+        setDraft(message);
+      }
+
       console.error(
-        "[Bantico Inbox] Reddit message send failed:",
+        `[Bantico Inbox] ${platform === "linkedin" ? "LinkedIn" : "Reddit"} message send failed:`,
         error
       );
 
       setSendError(
         error instanceof Error
           ? error.message
-          : "Could not send the Reddit message."
+          : `Could not send the ${platform === "linkedin" ? "LinkedIn" : "Reddit"} message.`
       );
     } finally {
       setSendingMessage(false);
@@ -4575,7 +4792,6 @@ function CustomerInboxPage() {
                       aria-label="Emoji"
                       aria-expanded={emojiOpen}
                       onClick={() => setEmojiOpen((open) => !open)}
-                      disabled={platform === "linkedin"}
                     >
                       <EmojiIcon />
                     </button>
@@ -4595,13 +4811,8 @@ function CustomerInboxPage() {
                           void handleSendMessage();
                         }
                       }}
-                      placeholder={
-                        platform === "linkedin"
-                          ? "LinkedIn sending is not connected yet"
-                          : `Message ${selected.name}`
-                      }
+                      placeholder={`Message ${selected.name}`}
                       rows={1}
-                      disabled={platform === "linkedin"}
                     />
 
                     <button
@@ -4612,7 +4823,6 @@ function CustomerInboxPage() {
                         void handleSendMessage();
                       }}
                       disabled={
-                        platform === "linkedin" ||
                         sendingMessage ||
                         !draft.trim()
                       }

@@ -1,4 +1,6 @@
+const { createHash } = require("node:crypto");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const {
   getFirestore,
@@ -13,6 +15,8 @@ if (!getApps().length) {
 const db = getFirestore();
 
 const REGION = "europe-west3";
+const UNIPILE_DSN = "https://api59.unipile.com:18900";
+const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
 const DEFAULT_DAILY_LIMIT = 30;
 const DEFAULT_WEEKLY_LIMIT = 150;
@@ -43,6 +47,305 @@ function clampInt(value, fallback, min, max) {
     min,
     Math.min(max, Math.floor(parsed)),
   );
+}
+
+function cleanText(value, label) {
+  const text =
+    typeof value === "string"
+      ? value.trim()
+      : "";
+
+  if (!text) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${label} is required.`,
+    );
+  }
+
+  return text;
+}
+
+function stableDocId(prefix, value) {
+  return `${prefix}_${createHash("sha256")
+    .update(String(value))
+    .digest("hex")
+    .slice(0, 32)}`;
+}
+
+function workspaceRef(
+  organisationId,
+  workspaceId,
+) {
+  return db.doc(
+    `Organisation/${organisationId}/WorkSpace/${workspaceId}`,
+  );
+}
+
+function linkedinIntegrationRef(
+  organisationId,
+  workspaceId,
+) {
+  return workspaceRef(
+    organisationId,
+    workspaceId,
+  )
+    .collection("integrations")
+    .doc("linkedin");
+}
+
+function linkedinChatRef(
+  organisationId,
+  workspaceId,
+  conversationId,
+) {
+  return workspaceRef(
+    organisationId,
+    workspaceId,
+  )
+    .collection("linkedinChats")
+    .doc(conversationId);
+}
+
+async function assertWorkspaceAccess(
+  request,
+  organisationId,
+  workspaceId,
+) {
+  const uid = request.auth?.uid;
+
+  if (!uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required.",
+    );
+  }
+
+  const token =
+    request.auth?.token || {};
+
+  if (
+    token.admin === true ||
+    token.internalAdmin === true ||
+    token.internal_admin === true
+  ) {
+    return;
+  }
+
+  const [
+    workspaceSnapshot,
+    organisationSnapshot,
+    userSnapshot,
+  ] = await Promise.all([
+    workspaceRef(
+      organisationId,
+      workspaceId,
+    ).get(),
+    db.doc(
+      `Organisation/${organisationId}`,
+    ).get(),
+    db.doc(
+      `users/${uid}`,
+    ).get(),
+  ]);
+
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "Workspace not found.",
+    );
+  }
+
+  const workspace =
+    workspaceSnapshot.data() || {};
+
+  const organisation =
+    organisationSnapshot.exists
+      ? organisationSnapshot.data() || {}
+      : {};
+
+  const user =
+    userSnapshot.exists
+      ? userSnapshot.data() || {}
+      : {};
+
+  const onboarding =
+    user.onboarding &&
+    typeof user.onboarding === "object"
+      ? user.onboarding
+      : {};
+
+  const userOrganisationId =
+    String(
+      user.organisationId ||
+      onboarding.organisationId ||
+      "",
+    ).trim();
+
+  const userWorkspaceId =
+    String(
+      user.workspaceId ||
+      onboarding.workspaceId ||
+      "",
+    ).trim();
+
+  const role =
+    String(
+      user.role ||
+      token.role ||
+      "",
+    )
+      .trim()
+      .toLowerCase();
+
+  const adminFlag =
+    user.isAdmin === true ||
+    user.isInternalAdmin === true ||
+    user.internalAdmin === true ||
+    role === "admin" ||
+    role === "internal_admin" ||
+    role === "internal-admin";
+
+  const memberUids =
+    Array.isArray(
+      workspace.memberUids,
+    )
+      ? workspace.memberUids
+      : [];
+
+  const members =
+    workspace.members &&
+    typeof workspace.members === "object"
+      ? workspace.members
+      : {};
+
+  const allowed =
+    adminFlag ||
+    String(
+      workspace.ownerUid || "",
+    ).trim() === uid ||
+    String(
+      organisation.ownerUid || "",
+    ).trim() === uid ||
+    memberUids.includes(uid) ||
+    Boolean(members[uid]) ||
+    (
+      userOrganisationId ===
+        organisationId &&
+      userWorkspaceId ===
+        workspaceId
+    );
+
+  if (!allowed) {
+    throw new HttpsError(
+      "permission-denied",
+      "You do not have access to this workspace.",
+    );
+  }
+}
+
+async function resolveConnectedLinkedInAccount(
+  organisationId,
+  workspaceId,
+) {
+  const snapshot =
+    await linkedinIntegrationRef(
+      organisationId,
+      workspaceId,
+    ).get();
+
+  const data =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
+  const accountId =
+    String(
+      data.accountId || "",
+    ).trim();
+
+  if (
+    !accountId ||
+    data.connected === false
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "No connected LinkedIn account was found for this workspace.",
+    );
+  }
+
+  return accountId;
+}
+
+async function readResponseBody(
+  response,
+) {
+  const raw =
+    await response.text();
+
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function extractUnipileError(
+  body,
+  status,
+) {
+  if (
+    body &&
+    typeof body === "object"
+  ) {
+    const message =
+      body.message ||
+      body.title ||
+      body.detail ||
+      body.error?.message ||
+      body.error;
+
+    if (
+      typeof message === "string" &&
+      message.trim()
+    ) {
+      return message.trim();
+    }
+  }
+
+  if (
+    typeof body === "string" &&
+    body.trim()
+  ) {
+    return body.trim();
+  }
+
+  return `LinkedIn message send failed with status ${status}.`;
+}
+
+function getProviderMessageId(
+  body,
+) {
+  if (
+    !body ||
+    typeof body !== "object"
+  ) {
+    return "";
+  }
+
+  return String(
+    body.id ||
+    body.message_id ||
+    body.provider_id ||
+    body.message?.id ||
+    body.message?.message_id ||
+    body.data?.id ||
+    body.data?.message_id ||
+    "",
+  ).trim();
 }
 
 function utcDateKey(date = new Date()) {
@@ -152,6 +455,366 @@ async function readQuotaSettings(
       HARD_WEEKLY_MAX,
     ),
   };
+}
+
+async function reserveQuotaInternal({
+  organisationId,
+  workspaceId,
+  linkedinAccountId,
+  campaignId = "",
+  amount = 1,
+  uid,
+}) {
+  const settings =
+    await readQuotaSettings(
+      organisationId,
+      workspaceId,
+      linkedinAccountId,
+    );
+
+  if (!settings.enabled) {
+    throw new HttpsError(
+      "failed-precondition",
+      "LinkedIn outreach is disabled for this account.",
+    );
+  }
+
+  const now = new Date();
+  const dayKey = utcDateKey(now);
+  const weekKey = utcWeekKey(now);
+
+  const dailyRef = usageRef(
+    organisationId,
+    workspaceId,
+    linkedinAccountId,
+    `day_${dayKey}`,
+  );
+
+  const weeklyRef = usageRef(
+    organisationId,
+    workspaceId,
+    linkedinAccountId,
+    `week_${weekKey}`,
+  );
+
+  const reservationRef =
+    reservationsRef(
+      organisationId,
+      workspaceId,
+      linkedinAccountId,
+    ).doc();
+
+  const result =
+    await db.runTransaction(
+      async (tx) => {
+        const [
+          dailySnap,
+          weeklySnap,
+        ] = await Promise.all([
+          tx.get(dailyRef),
+          tx.get(weeklyRef),
+        ]);
+
+        const dailyUsed =
+          Number(
+            dailySnap.data()?.count ||
+            0,
+          );
+
+        const weeklyUsed =
+          Number(
+            weeklySnap.data()?.count ||
+            0,
+          );
+
+        if (
+          dailyUsed + amount >
+          settings.dailyLimit
+        ) {
+          throw new HttpsError(
+            "resource-exhausted",
+            `Daily LinkedIn message limit reached (${settings.dailyLimit}).`,
+            {
+              scope: "daily",
+              limit:
+                settings.dailyLimit,
+              used:
+                dailyUsed,
+              remaining:
+                Math.max(
+                  0,
+                  settings.dailyLimit -
+                    dailyUsed,
+                ),
+            },
+          );
+        }
+
+        if (
+          weeklyUsed + amount >
+          settings.weeklyLimit
+        ) {
+          throw new HttpsError(
+            "resource-exhausted",
+            `Weekly LinkedIn message limit reached (${settings.weeklyLimit}).`,
+            {
+              scope: "weekly",
+              limit:
+                settings.weeklyLimit,
+              used:
+                weeklyUsed,
+              remaining:
+                Math.max(
+                  0,
+                  settings.weeklyLimit -
+                    weeklyUsed,
+                ),
+            },
+          );
+        }
+
+        tx.set(
+          dailyRef,
+          {
+            bucketType: "day",
+            bucketKey: dayKey,
+            linkedinAccountId,
+            count:
+              dailyUsed + amount,
+            limit:
+              settings.dailyLimit,
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        tx.set(
+          weeklyRef,
+          {
+            bucketType: "week",
+            bucketKey: weekKey,
+            linkedinAccountId,
+            count:
+              weeklyUsed + amount,
+            limit:
+              settings.weeklyLimit,
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        tx.set(
+          reservationRef,
+          {
+            organisationId,
+            workspaceId,
+            linkedinAccountId,
+            campaignId:
+              campaignId || null,
+            amount,
+            dayKey,
+            weekKey,
+            released: false,
+            createdAt:
+              FieldValue.serverTimestamp(),
+            createdBy:
+              uid || null,
+          },
+        );
+
+        return {
+          reservationId:
+            reservationRef.id,
+          dailyUsed:
+            dailyUsed + amount,
+          dailyLimit:
+            settings.dailyLimit,
+          dailyRemaining:
+            Math.max(
+              0,
+              settings.dailyLimit -
+                (
+                  dailyUsed +
+                  amount
+                ),
+            ),
+          weeklyUsed:
+            weeklyUsed + amount,
+          weeklyLimit:
+            settings.weeklyLimit,
+          weeklyRemaining:
+            Math.max(
+              0,
+              settings.weeklyLimit -
+                (
+                  weeklyUsed +
+                  amount
+                ),
+            ),
+        };
+      },
+    );
+
+  return result;
+}
+
+async function releaseQuotaInternal({
+  organisationId,
+  workspaceId,
+  linkedinAccountId,
+  reservationId,
+  uid,
+}) {
+  const reservationRef =
+    reservationsRef(
+      organisationId,
+      workspaceId,
+      linkedinAccountId,
+    ).doc(reservationId);
+
+  return db.runTransaction(
+    async (tx) => {
+      const reservationSnapshot =
+        await tx.get(
+          reservationRef,
+        );
+
+      if (
+        !reservationSnapshot.exists
+      ) {
+        return {
+          ok: false,
+          missing: true,
+        };
+      }
+
+      const reservation =
+        reservationSnapshot.data() ||
+        {};
+
+      if (
+        reservation.released === true
+      ) {
+        return {
+          ok: true,
+          alreadyReleased: true,
+        };
+      }
+
+      const amount =
+        clampInt(
+          reservation.amount,
+          1,
+          1,
+          10,
+        );
+
+      const dayKey =
+        cleanId(
+          reservation.dayKey,
+          "reservation.dayKey",
+        );
+
+      const weekKey =
+        cleanId(
+          reservation.weekKey,
+          "reservation.weekKey",
+        );
+
+      const dailyRef = usageRef(
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        `day_${dayKey}`,
+      );
+
+      const weeklyRef = usageRef(
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        `week_${weekKey}`,
+      );
+
+      const [
+        dailySnapshot,
+        weeklySnapshot,
+      ] = await Promise.all([
+        tx.get(dailyRef),
+        tx.get(weeklyRef),
+      ]);
+
+      const dailyUsed =
+        Math.max(
+          0,
+          Number(
+            dailySnapshot.data()?.count ||
+            0,
+          ) - amount,
+        );
+
+      const weeklyUsed =
+        Math.max(
+          0,
+          Number(
+            weeklySnapshot.data()?.count ||
+            0,
+          ) - amount,
+        );
+
+      tx.set(
+        dailyRef,
+        {
+          count:
+            dailyUsed,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      tx.set(
+        weeklyRef,
+        {
+          count:
+            weeklyUsed,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      tx.set(
+        reservationRef,
+        {
+          released: true,
+          releasedAt:
+            FieldValue.serverTimestamp(),
+          releasedBy:
+            uid || null,
+        },
+        {
+          merge: true,
+        },
+      );
+
+      return {
+        ok: true,
+        alreadyReleased: false,
+        dailyUsed,
+        weeklyUsed,
+      };
+    },
+  );
 }
 
 /**
@@ -704,8 +1367,392 @@ const getLinkedInMessageQuota = onCall(
   },
 );
 
+/**
+ * Send a LinkedIn message in an EXISTING chat.
+ *
+ * This function:
+ * 1. verifies the signed-in user can access the workspace,
+ * 2. resolves the workspace's connected LinkedIn account,
+ * 3. loads the synced linkedinChats document,
+ * 4. reserves 1 message from the shared daily/weekly quota,
+ * 5. sends through Unipile,
+ * 6. writes the outgoing message into Firestore immediately,
+ * 7. releases quota automatically if Unipile fails.
+ */
+const sendLinkedInMessage = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 60,
+    memory: "256MiB",
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError(
+        "unauthenticated",
+        "Authentication required.",
+      );
+    }
+
+    const input =
+      request.data || {};
+
+    const organisationId =
+      cleanId(
+        input.organisationId,
+        "organisationId",
+      );
+
+    const workspaceId =
+      cleanId(
+        input.workspaceId,
+        "workspaceId",
+      );
+
+    const conversationId =
+      cleanId(
+        input.conversationId,
+        "conversationId",
+      );
+
+    const message =
+      cleanText(
+        input.message,
+        "message",
+      );
+
+    if (message.length > 8000) {
+      throw new HttpsError(
+        "invalid-argument",
+        "LinkedIn message is too long.",
+      );
+    }
+
+    await assertWorkspaceAccess(
+      request,
+      organisationId,
+      workspaceId,
+    );
+
+    const linkedinAccountId =
+      await resolveConnectedLinkedInAccount(
+        organisationId,
+        workspaceId,
+      );
+
+    const chatRef =
+      linkedinChatRef(
+        organisationId,
+        workspaceId,
+        conversationId,
+      );
+
+    const chatSnapshot =
+      await chatRef.get();
+
+    if (!chatSnapshot.exists) {
+      throw new HttpsError(
+        "not-found",
+        "LinkedIn conversation not found.",
+      );
+    }
+
+    const chat =
+      chatSnapshot.data() || {};
+
+    const chatId =
+      String(
+        chat.unipileChatId ||
+        chat.chatId ||
+        "",
+      ).trim();
+
+    if (!chatId) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This LinkedIn conversation is missing its Unipile chat ID.",
+      );
+    }
+
+    const chatAccountId =
+      String(
+        chat.unipileAccountId ||
+        chat.accountId ||
+        "",
+      ).trim();
+
+    if (
+      chatAccountId &&
+      chatAccountId !==
+        linkedinAccountId
+    ) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This conversation does not belong to the connected LinkedIn account.",
+      );
+    }
+
+    const reservation =
+      await reserveQuotaInternal({
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        campaignId:
+          String(
+            input.campaignId || "",
+          ).trim(),
+        amount: 1,
+        uid:
+          request.auth.uid,
+      });
+
+    try {
+      const form =
+        new FormData();
+
+      form.append(
+        "text",
+        message,
+      );
+
+      form.append(
+        "account_id",
+        linkedinAccountId,
+      );
+
+      const response =
+        await fetch(
+          `${UNIPILE_DSN}/api/v1/chats/${encodeURIComponent(chatId)}/messages`,
+          {
+            method: "POST",
+            headers: {
+              accept:
+                "application/json",
+              "X-API-KEY":
+                UNIPILE_API_KEY.value(),
+            },
+            body: form,
+          },
+        );
+
+      const body =
+        await readResponseBody(
+          response,
+        );
+
+      if (!response.ok) {
+        const errorMessage =
+          extractUnipileError(
+            body,
+            response.status,
+          );
+
+        console.error(
+          "[LinkedIn Send] Unipile send failed",
+          {
+            status:
+              response.status,
+            organisationId,
+            workspaceId,
+            conversationId,
+            chatId,
+            error:
+              errorMessage,
+          },
+        );
+
+        throw new Error(
+          errorMessage,
+        );
+      }
+
+      const providerMessageId =
+        getProviderMessageId(
+          body,
+        );
+
+      const now =
+        Timestamp.now();
+
+      const localMessageId =
+        providerMessageId
+          ? stableDocId(
+              "message",
+              providerMessageId,
+            )
+          : stableDocId(
+              "message",
+              `${chatId}:${Date.now()}:${request.auth.uid}`,
+            );
+
+      const messageRef =
+        chatRef
+          .collection("messages")
+          .doc(localMessageId);
+
+      const batch =
+        db.batch();
+
+      batch.set(
+        messageRef,
+        {
+          platform:
+            "linkedin",
+          accountId:
+            linkedinAccountId,
+          unipileAccountId:
+            linkedinAccountId,
+          chatId,
+          unipileChatId:
+            chatId,
+          messageId:
+            providerMessageId ||
+            localMessageId,
+          unipileMessageId:
+            providerMessageId ||
+            null,
+          message,
+          text: message,
+          direction:
+            "outgoing",
+          isIncoming:
+            false,
+          incoming:
+            false,
+          isMine:
+            true,
+          fromMe:
+            true,
+          sentAt:
+            now,
+          sentAtMs:
+            now.toMillis(),
+          timestamp:
+            now,
+          createdAt:
+            now,
+          syncedAt:
+            FieldValue.serverTimestamp(),
+          source:
+            "bantico",
+        },
+        {
+          merge: true,
+        },
+      );
+
+      batch.set(
+        chatRef,
+        {
+          lastMessage:
+            message,
+          lastMessageAt:
+            now,
+          lastMessageTimestamp:
+            now,
+          updatedAt:
+            now,
+          lastMessageSyncedAtMs:
+            now.toMillis(),
+          syncedAt:
+            FieldValue.serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      const reservationRef =
+        reservationsRef(
+          organisationId,
+          workspaceId,
+          linkedinAccountId,
+        ).doc(
+          reservation.reservationId,
+        );
+
+      batch.set(
+        reservationRef,
+        {
+          sent: true,
+          sentAt:
+            now,
+          conversationId,
+          chatId,
+          providerMessageId:
+            providerMessageId ||
+            null,
+        },
+        {
+          merge: true,
+        },
+      );
+
+      await batch.commit();
+
+      return {
+        ok: true,
+        success: true,
+        conversationId,
+        chatId,
+        accountId:
+          linkedinAccountId,
+        messageId:
+          providerMessageId ||
+          localMessageId,
+        reservationId:
+          reservation.reservationId,
+        dailyUsed:
+          reservation.dailyUsed,
+        dailyLimit:
+          reservation.dailyLimit,
+        dailyRemaining:
+          reservation.dailyRemaining,
+        weeklyUsed:
+          reservation.weeklyUsed,
+        weeklyLimit:
+          reservation.weeklyLimit,
+        weeklyRemaining:
+          reservation.weeklyRemaining,
+      };
+    } catch (error) {
+      await releaseQuotaInternal({
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        reservationId:
+          reservation.reservationId,
+        uid:
+          request.auth.uid,
+      }).catch(
+        (releaseError) => {
+          console.error(
+            "[LinkedIn Send] Failed to release quota after send failure",
+            releaseError,
+          );
+        },
+      );
+
+      if (
+        error instanceof
+          HttpsError
+      ) {
+        throw error;
+      }
+
+      throw new HttpsError(
+        "unavailable",
+        error instanceof Error
+          ? error.message
+          : "LinkedIn message could not be sent.",
+      );
+    }
+  },
+);
+
 module.exports = {
   reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
   getLinkedInMessageQuota,
+  sendLinkedInMessage,
 };

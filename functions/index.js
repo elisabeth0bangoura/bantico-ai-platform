@@ -223,9 +223,27 @@ const {
   discoverLinkedInLeads,
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
+const {
+  reserveLinkedInMessageQuota,
+  releaseLinkedInMessageQuota,
+  getLinkedInMessageQuota,
+} = require("./LinkedIn/LinkedinSendMessage");
+
+
+const {
+  syncLinkedInInbox,
+} = require("./LinkedIn/LinkedInInboxSync");
+
 
 // Exports
 module.exports = {
+
+    //LinkedIn Inbox
+  syncLinkedInInbox,
+  //LinkedIn Send messge
+   reserveLinkedInMessageQuota,
+  releaseLinkedInMessageQuota,
+  getLinkedInMessageQuota,
   // LinkedIn Discover
   discoverLinkedInLeads,
   // LinkedIn

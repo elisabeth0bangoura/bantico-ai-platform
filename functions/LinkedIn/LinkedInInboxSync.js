@@ -1,0 +1,1277 @@
+const { createHash } = require("node:crypto");
+const { getApps, initializeApp } = require("firebase-admin/app");
+const {
+  FieldValue,
+  Timestamp,
+  getFirestore,
+} = require("firebase-admin/firestore");
+const { defineSecret } = require("firebase-functions/params");
+const {
+  HttpsError,
+  onCall,
+} = require("firebase-functions/v2/https");
+
+if (!getApps().length) {
+  initializeApp();
+}
+
+const db = getFirestore();
+
+const REGION = "europe-west3";
+const UNIPILE_DSN = "https://api59.unipile.com:18900";
+const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
+
+// Bantico internal admin workspace.
+// Internal admin may open/sync a customer's workspace,
+// but the LinkedIn account itself is always read from THAT target workspace.
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
+
+const DEFAULT_MAX_CHATS = 50;
+const MAX_CHATS = 100;
+
+const DEFAULT_MESSAGES_PER_CHAT = 100;
+const MAX_MESSAGES_PER_CHAT = 250;
+
+const MESSAGE_OVERLAP_MS = 5 * 60 * 1000;
+const CONCURRENCY = 4;
+
+function clean(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function firstString(...values) {
+  for (const value of values) {
+    const result = clean(value);
+    if (result) return result;
+  }
+
+  return "";
+}
+
+function clampInteger(value, fallback, min, max) {
+  const numeric = Number(value);
+
+  if (!Number.isFinite(numeric)) {
+    return fallback;
+  }
+
+  return Math.max(
+    min,
+    Math.min(max, Math.floor(numeric)),
+  );
+}
+
+function requireUser(request) {
+  const uid = request.auth?.uid;
+
+  if (!uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "You must be signed in to sync the LinkedIn inbox.",
+    );
+  }
+
+  return uid;
+}
+
+function readWorkspaceIds(data = {}) {
+  const organisationId = clean(data.organisationId);
+  const workspaceId = clean(data.workspaceId);
+
+  if (!organisationId || !workspaceId) {
+    throw new HttpsError(
+      "invalid-argument",
+      "organisationId and workspaceId are required.",
+    );
+  }
+
+  return {
+    organisationId,
+    workspaceId,
+  };
+}
+
+function workspaceRef({ organisationId, workspaceId }) {
+  return db.doc(
+    `Organisation/${organisationId}/WorkSpace/${workspaceId}`,
+  );
+}
+
+function linkedinIntegrationRef(ids) {
+  return workspaceRef(ids)
+    .collection("integrations")
+    .doc("linkedin");
+}
+
+function linkedinChatsRef(ids) {
+  return workspaceRef(ids)
+    .collection("linkedinChats");
+}
+
+async function isInternalAdmin(uid) {
+  const snapshot = await db.doc(
+    `Organisation/${INTERNAL_ADMIN_ORGANISATION_ID}/WorkSpace/${INTERNAL_ADMIN_WORKSPACE_ID}`,
+  ).get();
+
+  return (
+    snapshot.exists &&
+    clean(snapshot.data()?.ownerUid) === uid
+  );
+}
+
+async function checkWorkspaceAccess(uid, ids) {
+  const workspaceSnapshot = await workspaceRef(ids).get();
+
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "Workspace not found.",
+    );
+  }
+
+  if (await isInternalAdmin(uid)) {
+    return;
+  }
+
+  if (
+    clean(workspaceSnapshot.data()?.ownerUid) === uid
+  ) {
+    return;
+  }
+
+  const organisationSnapshot = await db
+    .doc(`Organisation/${ids.organisationId}`)
+    .get();
+
+  if (
+    organisationSnapshot.exists &&
+    clean(organisationSnapshot.data()?.ownerUid) === uid
+  ) {
+    return;
+  }
+
+  const userSnapshot = await db.doc(`users/${uid}`).get();
+
+  if (userSnapshot.exists) {
+    const userData = userSnapshot.data() || {};
+    const onboarding =
+      userData.onboarding &&
+      typeof userData.onboarding === "object"
+        ? userData.onboarding
+        : {};
+
+    const userOrganisationId =
+      clean(userData.organisationId) ||
+      clean(onboarding.organisationId);
+
+    const userWorkspaceId =
+      clean(userData.workspaceId) ||
+      clean(onboarding.workspaceId);
+
+    if (
+      userOrganisationId === ids.organisationId &&
+      userWorkspaceId === ids.workspaceId
+    ) {
+      return;
+    }
+  }
+
+  throw new HttpsError(
+    "permission-denied",
+    "You do not have access to this workspace.",
+  );
+}
+
+async function resolveLinkedInAccount(ids) {
+  const integrationSnapshot =
+    await linkedinIntegrationRef(ids).get();
+
+  const integration = integrationSnapshot.exists
+    ? integrationSnapshot.data() || {}
+    : {};
+
+  const accountId = clean(integration.accountId);
+
+  if (
+    !accountId ||
+    integration.connected === false
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "This workspace does not have a connected LinkedIn account.",
+    );
+  }
+
+  return {
+    accountId,
+    integration,
+  };
+}
+
+async function unipile(path, options = {}) {
+  const response = await fetch(
+    `${UNIPILE_DSN}${path}`,
+    {
+      ...options,
+      headers: {
+        accept: "application/json",
+        "X-API-KEY": UNIPILE_API_KEY.value(),
+        ...(options.body
+          ? { "content-type": "application/json" }
+          : {}),
+        ...(options.headers || {}),
+      },
+    },
+  );
+
+  const raw = await response.text();
+
+  let body = null;
+
+  if (raw) {
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      body = raw;
+    }
+  }
+
+  return {
+    response,
+    body,
+  };
+}
+
+function listItems(body) {
+  if (Array.isArray(body)) {
+    return body;
+  }
+
+  if (!body || typeof body !== "object") {
+    return [];
+  }
+
+  const candidates = [
+    body.items,
+    body.data,
+    body.results,
+    body.chats,
+    body.messages,
+    body.attendees,
+  ];
+
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate;
+    }
+  }
+
+  return [];
+}
+
+function readNextCursor(body) {
+  if (!body || typeof body !== "object") {
+    return "";
+  }
+
+  return firstString(
+    body.cursor,
+    body.next_cursor,
+    body.nextCursor,
+    body.paging?.cursor,
+    body.paging?.next_cursor,
+    body.pagination?.cursor,
+    body.pagination?.next_cursor,
+  );
+}
+
+function stableDocId(prefix, value) {
+  return `${prefix}_${createHash("sha256")
+    .update(String(value))
+    .digest("hex")
+    .slice(0, 32)}`;
+}
+
+function toMillis(value) {
+  if (!value) return 0;
+
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return 0;
+
+    return value < 10_000_000_000
+      ? value * 1000
+      : value;
+  }
+
+  if (typeof value === "string") {
+    const numeric = Number(value);
+
+    if (
+      Number.isFinite(numeric) &&
+      value.trim()
+    ) {
+      return numeric < 10_000_000_000
+        ? numeric * 1000
+        : numeric;
+    }
+
+    const parsed = Date.parse(value);
+
+    return Number.isFinite(parsed)
+      ? parsed
+      : 0;
+  }
+
+  if (typeof value === "object") {
+    if (
+      typeof value.toMillis === "function"
+    ) {
+      try {
+        return value.toMillis();
+      } catch {
+        return 0;
+      }
+    }
+
+    const seconds =
+      value.seconds ??
+      value._seconds;
+
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function timestampOrNull(value) {
+  const ms = toMillis(value);
+
+  return ms > 0
+    ? Timestamp.fromMillis(ms)
+    : null;
+}
+
+function readChatId(chat = {}) {
+  return firstString(
+    chat.id,
+    chat.provider_id,
+    chat.chat_id,
+    chat.chat_provider_id,
+  );
+}
+
+function readChatTimestamp(chat = {}) {
+  return (
+    chat.timestamp ||
+    chat.last_message_timestamp ||
+    chat.updated_at ||
+    chat.updatedAt ||
+    chat.lastMessage?.timestamp ||
+    chat.last_message?.timestamp
+  );
+}
+
+function readLastMessage(chat = {}) {
+  const lastMessage =
+    chat.lastMessage ||
+    chat.last_message ||
+    {};
+
+  if (
+    typeof lastMessage === "string"
+  ) {
+    return lastMessage;
+  }
+
+  return firstString(
+    lastMessage.text,
+    lastMessage.message,
+    lastMessage.body,
+    chat.last_message_text,
+    chat.lastMessageText,
+    chat.preview,
+    chat.snippet,
+  );
+}
+
+function readUnread(chat = {}) {
+  const unreadCount =
+    Number(
+      chat.unread_count ??
+      chat.unreadCount ??
+      0,
+    ) || 0;
+
+  const unread =
+    chat.unread === true ||
+    chat.is_unread === true ||
+    unreadCount > 0;
+
+  return {
+    unread,
+    unreadCount,
+  };
+}
+
+function getSelfProviderIds(account = {}) {
+  const im =
+    account.connection_params?.im &&
+    typeof account.connection_params.im === "object"
+      ? account.connection_params.im
+      : {};
+
+  return new Set(
+    [
+      account.provider_id,
+      account.user_id,
+      account.id_provider,
+      im.id,
+      im.provider_id,
+      im.user_id,
+      im.public_identifier,
+      im.profile_id,
+    ]
+      .map(clean)
+      .filter(Boolean),
+  );
+}
+
+function attendeeId(attendee = {}) {
+  return firstString(
+    attendee.attendee_provider_id,
+    attendee.provider_id,
+    attendee.user_id,
+    attendee.id,
+  );
+}
+
+function attendeeName(attendee = {}) {
+  return firstString(
+    attendee.name,
+    attendee.display_name,
+    attendee.full_name,
+    attendee.username,
+    attendee.public_identifier,
+    attendee.provider_public_id,
+  );
+}
+
+function attendeePicture(attendee = {}) {
+  return firstString(
+    attendee.picture_url,
+    attendee.picture,
+    attendee.profile_picture_url,
+    attendee.profilePictureUrl,
+    attendee.avatar_url,
+    attendee.avatar,
+    attendee.public_picture_url,
+    attendee.private_picture_download_url,
+  );
+}
+
+function attendeeHeadline(attendee = {}) {
+  return firstString(
+    attendee.headline,
+    attendee.title,
+    attendee.job_title,
+    attendee.occupation,
+  );
+}
+
+function attendeePublicIdentifier(attendee = {}) {
+  return firstString(
+    attendee.public_identifier,
+    attendee.provider_public_id,
+    attendee.username,
+  );
+}
+
+function pickOtherAttendee(
+  attendees,
+  selfProviderIds,
+) {
+  if (!attendees.length) {
+    return null;
+  }
+
+  const other = attendees.find(
+    (attendee) => {
+      const id = attendeeId(attendee);
+
+      return (
+        id &&
+        !selfProviderIds.has(id)
+      );
+    },
+  );
+
+  return other || attendees[0];
+}
+
+async function fetchAccount(accountId) {
+  const { response, body } = await unipile(
+    `/api/v1/accounts/${encodeURIComponent(accountId)}`,
+  );
+
+  if (!response.ok) {
+    console.error(
+      "[LinkedIn Inbox] Account fetch failed:",
+      response.status,
+      body,
+    );
+
+    throw new HttpsError(
+      "unavailable",
+      "Could not verify the connected LinkedIn account.",
+    );
+  }
+
+  return body || {};
+}
+
+async function fetchChatsPage({
+  accountId,
+  limit,
+  cursor,
+}) {
+  const params = new URLSearchParams();
+
+  params.set("account_id", accountId);
+  params.set("limit", String(limit));
+
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+
+  const { response, body } = await unipile(
+    `/api/v1/chats?${params.toString()}`,
+  );
+
+  if (!response.ok) {
+    console.error(
+      "[LinkedIn Inbox] Chat list failed:",
+      response.status,
+      body,
+    );
+
+    throw new HttpsError(
+      "unavailable",
+      "LinkedIn conversations could not be loaded.",
+    );
+  }
+
+  return {
+    items: listItems(body),
+    cursor: readNextCursor(body),
+  };
+}
+
+async function fetchChats({
+  accountId,
+  maxChats,
+}) {
+  const chats = [];
+
+  let cursor = "";
+
+  while (chats.length < maxChats) {
+    const remaining =
+      maxChats - chats.length;
+
+    const page = await fetchChatsPage({
+      accountId,
+      limit: Math.min(100, remaining),
+      cursor,
+    });
+
+    chats.push(...page.items);
+
+    if (
+      !page.cursor ||
+      page.items.length === 0
+    ) {
+      break;
+    }
+
+    cursor = page.cursor;
+  }
+
+  return chats.slice(0, maxChats);
+}
+
+async function fetchChatAttendees({
+  accountId,
+  chatId,
+}) {
+  const params = new URLSearchParams();
+  params.set("account_id", accountId);
+
+  const { response, body } = await unipile(
+    `/api/v1/chats/${encodeURIComponent(chatId)}/attendees?${params.toString()}`,
+  );
+
+  if (!response.ok) {
+    // Attendee enrichment is optional. Do not fail the whole inbox.
+    console.warn(
+      "[LinkedIn Inbox] Attendee fetch skipped:",
+      chatId,
+      response.status,
+    );
+
+    return [];
+  }
+
+  return listItems(body);
+}
+
+async function fetchChatMessages({
+  accountId,
+  chatId,
+  limit,
+  afterMs,
+}) {
+  const params = new URLSearchParams();
+
+  params.set("account_id", accountId);
+  params.set("limit", String(limit));
+
+  if (afterMs > 0) {
+    params.set(
+      "after",
+      new Date(afterMs).toISOString(),
+    );
+  }
+
+  const { response, body } = await unipile(
+    `/api/v1/chats/${encodeURIComponent(chatId)}/messages?${params.toString()}`,
+  );
+
+  if (!response.ok) {
+    console.warn(
+      "[LinkedIn Inbox] Message fetch skipped:",
+      chatId,
+      response.status,
+      body,
+    );
+
+    return [];
+  }
+
+  return listItems(body);
+}
+
+function messageId(message = {}) {
+  return firstString(
+    message.id,
+    message.provider_id,
+    message.message_id,
+  );
+}
+
+function messageTimestamp(message = {}) {
+  return (
+    message.timestamp ||
+    message.sent_at ||
+    message.sentAt ||
+    message.created_at ||
+    message.createdAt
+  );
+}
+
+function messageText(message = {}) {
+  const text = firstString(
+    message.text,
+    message.message,
+    message.body,
+    message.content,
+  );
+
+  if (text) {
+    return text;
+  }
+
+  if (
+    message.deleted === true ||
+    message.is_deleted === true
+  ) {
+    return "[deleted]";
+  }
+
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments
+    : [];
+
+  if (attachments.length > 0) {
+    return "[Attachment]";
+  }
+
+  return "[Message]";
+}
+
+function messageIsSender(message = {}) {
+  return (
+    message.is_sender === true ||
+    message.isSender === true ||
+    message.from_me === true ||
+    message.fromMe === true
+  );
+}
+
+function messageSenderId(message = {}) {
+  return firstString(
+    message.sender_attendee_id,
+    message.sender_id,
+    message.sender?.attendee_provider_id,
+    message.sender?.provider_id,
+    message.sender?.id,
+  );
+}
+
+async function mapWithConcurrency(
+  items,
+  concurrency,
+  handler,
+) {
+  const results = new Array(items.length);
+  let index = 0;
+
+  async function worker() {
+    while (true) {
+      const current = index;
+      index += 1;
+
+      if (current >= items.length) {
+        return;
+      }
+
+      results[current] = await handler(
+        items[current],
+        current,
+      );
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      {
+        length: Math.min(
+          concurrency,
+          items.length || 1,
+        ),
+      },
+      () => worker(),
+    ),
+  );
+
+  return results;
+}
+
+async function syncOneChat({
+  ids,
+  accountId,
+  selfProviderIds,
+  chat,
+  messagesPerChat,
+}) {
+  const chatId = readChatId(chat);
+
+  if (!chatId) {
+    return {
+      chatsSynced: 0,
+      messagesSynced: 0,
+    };
+  }
+
+  const chatDocumentId =
+    stableDocId("linkedin", chatId);
+
+  const chatRef =
+    linkedinChatsRef(ids).doc(
+      chatDocumentId,
+    );
+
+  const existingSnapshot =
+    await chatRef.get();
+
+  const existing =
+    existingSnapshot.exists
+      ? existingSnapshot.data() || {}
+      : {};
+
+  let participantId = firstString(
+    existing.participantId,
+    existing.linkedinProviderId,
+    chat.attendee_provider_id,
+    chat.user_id,
+  );
+
+  let participantName = firstString(
+    existing.participantName,
+    chat.attendee_name,
+    chat.name,
+    chat.subject,
+    "LinkedIn user",
+  );
+
+  let participantPicture = firstString(
+    existing.participantPicture,
+    chat.attendee_picture,
+    chat.picture_url,
+    chat.avatar_url,
+  );
+
+  let participantHeadline = firstString(
+    existing.participantHeadline,
+    chat.headline,
+  );
+
+  let publicIdentifier = firstString(
+    existing.publicIdentifier,
+    chat.public_identifier,
+  );
+
+  // Enrich only when we still lack useful participant data.
+  if (
+    !participantId ||
+    !participantPicture ||
+    participantName === "LinkedIn user"
+  ) {
+    const attendees =
+      await fetchChatAttendees({
+        accountId,
+        chatId,
+      });
+
+    const participant =
+      pickOtherAttendee(
+        attendees,
+        selfProviderIds,
+      );
+
+    if (participant) {
+      participantId =
+        attendeeId(participant) ||
+        participantId;
+
+      participantName =
+        attendeeName(participant) ||
+        participantName;
+
+      participantPicture =
+        attendeePicture(participant) ||
+        participantPicture;
+
+      participantHeadline =
+        attendeeHeadline(participant) ||
+        participantHeadline;
+
+      publicIdentifier =
+        attendeePublicIdentifier(participant) ||
+        publicIdentifier;
+    }
+  }
+
+  const previousMessageSyncMs =
+    Number(
+      existing.lastMessageSyncedAtMs ||
+      0,
+    ) || 0;
+
+  const afterMs =
+    previousMessageSyncMs > 0
+      ? Math.max(
+          0,
+          previousMessageSyncMs -
+            MESSAGE_OVERLAP_MS,
+        )
+      : 0;
+
+  const messages =
+    await fetchChatMessages({
+      accountId,
+      chatId,
+      limit: messagesPerChat,
+      afterMs,
+    });
+
+  const unreadState =
+    readUnread(chat);
+
+  const chatTimestamp =
+    readChatTimestamp(chat);
+
+  let latestMessageMs =
+    Math.max(
+      previousMessageSyncMs,
+      toMillis(chatTimestamp),
+    );
+
+  let latestPreview =
+    readLastMessage(chat);
+
+  const batch = db.batch();
+
+  let messagesSynced = 0;
+
+  for (const message of messages) {
+    const rawMessageId =
+      messageId(message);
+
+    if (!rawMessageId) {
+      continue;
+    }
+
+    const sentAt =
+      messageTimestamp(message);
+
+    const sentAtMs =
+      toMillis(sentAt);
+
+    latestMessageMs =
+      Math.max(
+        latestMessageMs,
+        sentAtMs,
+      );
+
+    if (
+      sentAtMs >=
+      toMillis(chatTimestamp)
+    ) {
+      latestPreview =
+        messageText(message) ||
+        latestPreview;
+    }
+
+    const outgoing =
+      messageIsSender(message);
+
+    const messageRef =
+      chatRef
+        .collection("messages")
+        .doc(
+          stableDocId(
+            "message",
+            rawMessageId,
+          ),
+        );
+
+    batch.set(
+      messageRef,
+      {
+        platform: "linkedin",
+        accountId,
+        unipileAccountId:
+          accountId,
+        chatId,
+        unipileChatId:
+          chatId,
+        messageId:
+          rawMessageId,
+        unipileMessageId:
+          rawMessageId,
+        message:
+          messageText(message),
+        text:
+          messageText(message),
+        direction:
+          outgoing
+            ? "outgoing"
+            : "incoming",
+        isIncoming:
+          !outgoing,
+        isMine:
+          outgoing,
+        fromMe:
+          outgoing,
+        senderId:
+          messageSenderId(message) ||
+          null,
+        seen:
+          message.seen === true ||
+          message.is_seen === true,
+        delivered:
+          message.delivered === true ||
+          message.is_delivered === true,
+        deleted:
+          message.deleted === true ||
+          message.is_deleted === true,
+        edited:
+          message.edited === true ||
+          message.is_edited === true,
+        sentAt:
+          timestampOrNull(sentAt),
+        sentAtMs,
+        timestamp:
+          timestampOrNull(sentAt),
+        syncedAt:
+          FieldValue.serverTimestamp(),
+      },
+      {
+        merge: true,
+      },
+    );
+
+    messagesSynced += 1;
+  }
+
+  const lastMessageAtMs =
+    Math.max(
+      latestMessageMs,
+      toMillis(chatTimestamp),
+    );
+
+  batch.set(
+    chatRef,
+    {
+      platform: "linkedin",
+      source: "unipile",
+      accountId,
+      unipileAccountId:
+        accountId,
+      chatId,
+      unipileChatId:
+        chatId,
+
+      participantId:
+        participantId || null,
+      linkedinProviderId:
+        participantId || null,
+      participantName:
+        participantName ||
+        "LinkedIn user",
+      participantPicture:
+        participantPicture || null,
+      participantAvatar:
+        participantPicture || null,
+      participantHeadline:
+        participantHeadline || null,
+      publicIdentifier:
+        publicIdentifier || null,
+
+      subject:
+        firstString(
+          chat.subject,
+          chat.description,
+        ) || null,
+
+      lastMessage:
+        latestPreview ||
+        existing.lastMessage ||
+        "No messages yet",
+
+      lastMessageAt:
+        lastMessageAtMs > 0
+          ? Timestamp.fromMillis(
+              lastMessageAtMs,
+            )
+          : null,
+
+      lastMessageTimestamp:
+        lastMessageAtMs > 0
+          ? Timestamp.fromMillis(
+              lastMessageAtMs,
+            )
+          : null,
+
+      unread:
+        unreadState.unread,
+      unreadCount:
+        unreadState.unreadCount,
+
+      archived:
+        chat.archived === true ||
+        chat.is_archived === true,
+
+      muted:
+        chat.muted === true,
+
+      readOnly:
+        chat.read_only === true ||
+        chat.is_readonly === true,
+
+      lastMessageSyncedAtMs:
+        latestMessageMs,
+
+      syncedAt:
+        FieldValue.serverTimestamp(),
+
+      createdAt:
+        existing.createdAt ||
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
+  await batch.commit();
+
+  return {
+    chatsSynced: 1,
+    messagesSynced,
+  };
+}
+
+exports.syncLinkedInInbox = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 300,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(
+      request.data,
+    );
+
+    await checkWorkspaceAccess(
+      uid,
+      ids,
+    );
+
+    const {
+      accountId,
+    } = await resolveLinkedInAccount(ids);
+
+    const maxChats =
+      clampInteger(
+        request.data?.maxChats,
+        DEFAULT_MAX_CHATS,
+        1,
+        MAX_CHATS,
+      );
+
+    const messagesPerChat =
+      clampInteger(
+        request.data?.messagesPerChat,
+        DEFAULT_MESSAGES_PER_CHAT,
+        1,
+        MAX_MESSAGES_PER_CHAT,
+      );
+
+    const account =
+      await fetchAccount(
+        accountId,
+      );
+
+    const selfProviderIds =
+      getSelfProviderIds(
+        account,
+      );
+
+    const chats =
+      await fetchChats({
+        accountId,
+        maxChats,
+      });
+
+    console.log(
+      "[LinkedIn Inbox] Sync start",
+      {
+        organisationId:
+          ids.organisationId,
+        workspaceId:
+          ids.workspaceId,
+        accountId,
+        chatsFound:
+          chats.length,
+      },
+    );
+
+    const synced =
+      await mapWithConcurrency(
+        chats,
+        CONCURRENCY,
+        async (chat) => {
+          try {
+            return await syncOneChat({
+              ids,
+              accountId,
+              selfProviderIds,
+              chat,
+              messagesPerChat,
+            });
+          } catch (error) {
+            console.error(
+              "[LinkedIn Inbox] Chat sync failed",
+              {
+                chatId:
+                  readChatId(chat),
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : String(error),
+              },
+            );
+
+            return {
+              chatsSynced: 0,
+              messagesSynced: 0,
+              failed: true,
+            };
+          }
+        },
+      );
+
+    const conversationsSynced =
+      synced.reduce(
+        (total, item) =>
+          total +
+          Number(
+            item?.chatsSynced || 0,
+          ),
+        0,
+      );
+
+    const messagesSynced =
+      synced.reduce(
+        (total, item) =>
+          total +
+          Number(
+            item?.messagesSynced || 0,
+          ),
+        0,
+      );
+
+    const conversationsFailed =
+      synced.filter(
+        (item) =>
+          item?.failed === true,
+      ).length;
+
+    await workspaceRef(ids)
+      .collection("integrations")
+      .doc("linkedin")
+      .set(
+        {
+          lastInboxSyncAt:
+            FieldValue.serverTimestamp(),
+          lastInboxSyncChats:
+            conversationsSynced,
+          lastInboxSyncMessages:
+            messagesSynced,
+          lastInboxSyncFailed:
+            conversationsFailed,
+        },
+        {
+          merge: true,
+        },
+      );
+
+    return {
+      success: true,
+      accountId,
+      conversationsFound:
+        chats.length,
+      conversationsSynced,
+      conversationsFailed,
+      messagesSynced,
+      collection:
+        `Organisation/${ids.organisationId}/WorkSpace/${ids.workspaceId}/linkedinChats`,
+    };
+  },
+);

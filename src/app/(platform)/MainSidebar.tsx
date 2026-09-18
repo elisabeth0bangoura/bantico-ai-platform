@@ -2762,16 +2762,7 @@ function DesktopSidebar() {
 
         {!collapsed ? (
           <div className="ml-auto flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={goToDiscover}
-              aria-label="Search"
-              title="Search"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-[#686c72] hover:bg-[#f1f1f1] hover:text-[#303236]"
-            >
-              <Search className="h-[18px] w-[18px]" strokeWidth={1.6} />
-            </button>
-
+          
             <button
               type="button"
               onClick={() => {
@@ -2859,7 +2850,7 @@ function DesktopSidebar() {
       />
 
       {isAdminCustomerMode ? (
-        <div className="mx-2 mb-1 mt-2 rounded-md border border-[#e9e9e9] bg-[#f7f7f7] p-2">
+        <div className="mx-2 mb-1 mt-2 rounded-md  bg-[#f7f7f7] p-2">
           <div className="flex items-center gap-[7px]">
             {business?.logo?.url || business?.logoUrl ? (
               <img

@@ -9,10 +9,13 @@ import {
   onSnapshot,
 } from "firebase/firestore";
 
-import { db } from "@/lib/firebaseClient";
+import { auth, db } from "@/lib/firebaseClient";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { User as UserIcon } from "lucide-react";
 import { useWorkspace } from "../../../WorkspaceContext";
 
 type InboxTab = "primary" | "interested" | "requests";
+type InboxPlatform = "reddit" | "linkedin";
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
@@ -24,9 +27,11 @@ const SYNC_REDDIT_CHATS_URL =
  * requests if one sync takes longer than the interval.
  */
 const INBOX_SYNC_INTERVAL_MS = 5_000;
+const LINKEDIN_INBOX_SYNC_INTERVAL_MS = 15_000;
 
 type Conversation = {
   id: string;
+  platform: InboxPlatform;
   zernioConversationId: string;
   zernioAccountId: string;
   username: string;
@@ -38,6 +43,8 @@ type Conversation = {
   unread?: boolean;
   tab: InboxTab;
   intent?: "Interested" | "Pricing" | "Demo" | "Follow up";
+  profileUrl?: string;
+  headline?: string;
 };
 
 type Message = {
@@ -154,11 +161,162 @@ button {
   min-height: 0;
   margin: 0;
   display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
+  grid-template-columns: 250px 390px minmax(0, 1fr);
   overflow: hidden;
   border-radius: 0;
   background: var(--background);
   box-shadow: none;
+}
+
+.platform-rail {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--bg-a2);
+  background: #fbfbfb;
+}
+
+.platform-rail-header {
+  min-height: 52px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--bg-a2);
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.platform-rail-inner {
+  min-height: 0;
+  flex: 1;
+  padding: 18px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.platform-rail-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.platform-rail-label {
+  margin: 0 12px 8px;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: .055em;
+  text-transform: uppercase;
+}
+
+.platform-switch-button {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s var(--ease-out), color .12s var(--ease-out);
+}
+
+.platform-switch-button:hover {
+  background: var(--bg-a1);
+  color: var(--fg-4);
+}
+
+.platform-switch-button.active {
+  background: var(--bg-a2);
+  color: var(--fg-4);
+  font-weight: 600;
+}
+
+.platform-rail-divider {
+  height: 1px;
+  margin: auto -12px 16px;
+  background: var(--bg-a2);
+}
+
+.platform-custom-section {
+  margin: 0 0 4px;
+  flex-shrink: 0;
+}
+
+.platform-custom-card {
+  margin: 0 8px;
+  padding: 16px 18px;
+  border: 1px solid var(--bg-a3);
+  border-radius: 8px;
+  background: var(--background);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+}
+
+.platform-custom-title {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 400;
+}
+
+.platform-custom-copy {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.platform-custom-button {
+  height: 27px;
+  margin-top: 8px;
+  padding: 0 10px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--background);
+  color: var(--fg-4);
+  box-shadow:
+    0 0 0 1px rgba(0,0,0,.12),
+    0 1px 1px rgba(0,0,0,.04);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  cursor: pointer;
+  transition:
+    background .12s var(--ease-out),
+    box-shadow .12s var(--ease-out);
+}
+
+.platform-custom-button:hover {
+  background: var(--bg-a1);
+  box-shadow:
+    0 0 0 1px rgba(0,0,0,.18),
+    0 1px 1px rgba(0,0,0,.06);
+}
+
+.platform-custom-plus {
+  font-size: 16px;
+  line-height: 1;
+  color: var(--fg-2);
 }
 
 /* LEFT: Instagram structure, Visitors visual system */
@@ -171,31 +329,6 @@ button {
   flex-direction: column;
   border-right: 1px solid var(--bg-a2);
   background: var(--background);
-}
-
-.thread-header {
-  height: 64px;
-  padding: 0 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.thread-header-title {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--fg-4);
-  font-size: 16px;
-  line-height: 20px;
-  font-weight: 500;
-}
-
-.thread-header-title span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .icon-button {
@@ -217,64 +350,6 @@ button {
 .icon-button:hover {
   background: var(--bg-a1);
   color: var(--fg-4);
-}
-
-.inbox-tabs {
-  height: 44px;
-  padding: 0 12px;
-  display: flex;
-  align-items: stretch;
-  border-bottom: 1px solid var(--bg-a2);
-}
-
-.inbox-tab {
-  position: relative;
-  flex: 1;
-  padding: 0 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  color: var(--fg-2);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.inbox-tab:hover {
-  color: var(--fg-4);
-}
-
-.inbox-tab.active {
-  color: var(--fg-4);
-}
-
-.inbox-tab.active::after {
-  content: "";
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 999px 999px 0 0;
-  background: var(--fg-4);
-}
-
-.tab-count {
-  height: 18px;
-  min-width: 18px;
-  margin-left: 5px;
-  padding: 0 5px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--purple-1);
-  color: var(--purple-4);
-  font-size: 11px;
-  line-height: 14px;
-  font-weight: 500;
 }
 
 .search-area {
@@ -509,6 +584,21 @@ button {
   background: var(--bg-3);
 }
 
+.linkedin-avatar-fallback {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--bg-2);
+  color: var(--fg-2);
+}
+
+.linkedin-avatar-fallback svg {
+  width: 18px;
+  height: 18px;
+}
+
 .unread-dot {
   position: absolute;
   right: -1px;
@@ -731,6 +821,11 @@ button {
 .chat-intro .chat-avatar {
   width: 96px;
   height: 96px;
+}
+
+.chat-intro .linkedin-avatar-fallback svg {
+  width: 32px;
+  height: 32px;
 }
 
 .chat-intro-name {
@@ -1036,15 +1131,15 @@ button {
   line-height: 18px;
 }
 
-@media (max-width: 820px) {
+@media (max-width: 980px) {
   .inbox-shell {
-    grid-template-columns: 320px minmax(0, 1fr);
+    grid-template-columns: 210px 340px minmax(0, 1fr);
   }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 760px) {
   .inbox-shell {
-    display: block;
+    grid-template-columns: 170px minmax(0, 1fr);
   }
 
   .thread-panel {
@@ -1656,6 +1751,7 @@ function normalizeConversation(
 
   return {
     id,
+    platform: "reddit",
     zernioConversationId:
       cleanId(data.zernioConversationId || data.id),
     zernioAccountId:
@@ -1678,6 +1774,79 @@ function normalizeConversation(
     tab:
       normalizeInboxTab(data, intent),
     intent,
+  };
+}
+
+function normalizeLinkedInConversation(
+  id: string,
+  data: Record<string, unknown>
+): Conversation {
+  const name =
+    cleanText(data.participantName) ||
+    cleanText(data.name) ||
+    "LinkedIn user";
+
+  const publicIdentifier =
+    cleanText(data.publicIdentifier);
+
+  const providerId =
+    cleanId(
+      data.participantId ||
+      data.linkedinProviderId
+    );
+
+  const username =
+    publicIdentifier ||
+    providerId ||
+    name;
+
+  const updatedValue =
+    getConversationUpdatedValue(data);
+
+  const unread =
+    data.unread === true ||
+    Number(data.unreadCount || 0) > 0;
+
+  const picture =
+    normalizeRedditAvatar(
+      data.participantPicture ||
+      data.participantAvatar
+    );
+
+  const profileUrl =
+    publicIdentifier
+      ? `https://www.linkedin.com/in/${encodeURIComponent(publicIdentifier)}`
+      : "";
+
+  return {
+    id,
+    platform: "linkedin",
+    zernioConversationId:
+      cleanId(
+        data.unipileChatId ||
+        data.chatId ||
+        data.id
+      ),
+    zernioAccountId:
+      cleanId(
+        data.unipileAccountId ||
+        data.accountId
+      ),
+    username,
+    name,
+    avatar: picture,
+    preview:
+      getConversationPreview(data),
+    time:
+      formatRelativeTime(updatedValue),
+    updatedAtMs:
+      firestoreTimeToMillis(updatedValue),
+    unread,
+    tab: "primary",
+    headline:
+      cleanText(data.participantHeadline),
+    profileUrl:
+      profileUrl || undefined,
   };
 }
 
@@ -1738,6 +1907,16 @@ type SendRedditMessageResult = {
   sentAt?: string;
 };
 
+
+type SyncLinkedInInboxResult = {
+  success?: boolean;
+  accountId?: string;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  conversationsFailed?: number;
+  messagesSynced?: number;
+};
+
 type CallableResponse<T> = {
   result?: T;
   error?: {
@@ -1782,6 +1961,49 @@ async function syncRedditChatsFromZernio(
   }
 
   return payload.result ?? {};
+}
+
+async function syncLinkedInInboxFromUnipile(
+  workspaceContext: BanticoWorkspaceContext
+): Promise<SyncLinkedInInboxResult> {
+  if (!auth.currentUser) {
+    throw new Error("Please sign in to load LinkedIn conversations.");
+  }
+
+  const functions =
+    getFunctions(
+      auth.app,
+      "europe-west3"
+    );
+
+  const syncLinkedInInbox =
+    httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+        maxChats?: number;
+        messagesPerChat?: number;
+      },
+      SyncLinkedInInboxResult
+    >(
+      functions,
+      "syncLinkedInInbox",
+      {
+        timeout: 300_000,
+      }
+    );
+
+  const response =
+    await syncLinkedInInbox({
+      organisationId:
+        workspaceContext.organisationId,
+      workspaceId:
+        workspaceContext.workspaceId,
+      maxChats: 50,
+      messagesPerChat: 100,
+    });
+
+  return response.data || {};
 }
 
 async function sendRedditMessageThroughZernio(
@@ -2882,7 +3104,8 @@ function CustomerInboxPage() {
     };
   }, [organisationId, workspaceId]);
 
-  const [tab, setTab] = useState<InboxTab>("primary");
+  const [platform, setPlatform] =
+    useState<InboxPlatform>("reddit");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [draft, setDraft] = useState("");
@@ -2897,6 +3120,13 @@ function CustomerInboxPage() {
     useState<Record<string, Message[]>>({});
   const [inboxLoading, setInboxLoading] = useState(true);
   const [inboxError, setInboxError] = useState("");
+
+  const [linkedinConversations, setLinkedinConversations] =
+    useState<Conversation[]>([]);
+  const [linkedinMessagesByConversation, setLinkedinMessagesByConversation] =
+    useState<Record<string, Message[]>>({});
+  const [linkedinLoading, setLinkedinLoading] = useState(false);
+  const [linkedinError, setLinkedinError] = useState("");
   const [sendingMessage, setSendingMessage] = useState(false);
   const [sendError, setSendError] = useState("");
 
@@ -2914,6 +3144,10 @@ function CustomerInboxPage() {
      */
     setConversations([]);
     setMessagesByConversation({});
+    setLinkedinConversations([]);
+    setLinkedinMessagesByConversation({});
+    setLinkedinLoading(false);
+    setLinkedinError("");
     setSelectedId("");
     setDraft("");
     setEmojiOpen(false);
@@ -2927,7 +3161,7 @@ function CustomerInboxPage() {
 
     if (!user) {
       setInboxLoading(false);
-      setInboxError("Please sign in to load Reddit conversations.");
+      setInboxError("Please sign in to load inbox conversations.");
       return;
     }
 
@@ -2947,7 +3181,11 @@ function CustomerInboxPage() {
   ]);
 
   useEffect(() => {
-    if (!workspaceContext || !user) {
+    if (
+      !workspaceContext ||
+      !user ||
+      platform !== "reddit"
+    ) {
       return;
     }
 
@@ -3067,6 +3305,7 @@ function CustomerInboxPage() {
     };
   }, [
     user?.uid,
+    platform,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -3365,23 +3604,6 @@ function CustomerInboxPage() {
           setInboxLoading(false);
           setInboxError("");
 
-          setSelectedId((current) => {
-            if (
-              current &&
-              nextConversations.some(
-                (conversation) =>
-                  conversation.id === current
-              )
-            ) {
-              return current;
-            }
-
-            return (
-              nextConversations[0]?.id ??
-              ""
-            );
-          });
-
           const liveIds =
             new Set(
               nextConversations.map(
@@ -3513,30 +3735,383 @@ function CustomerInboxPage() {
     workspaceContext?.workspaceId,
   ]);
 
+  useEffect(() => {
+    if (
+      !workspaceContext ||
+      !user ||
+      platform !== "linkedin"
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let syncInFlight = false;
+
+    const runLinkedInSync = async () => {
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+
+      syncInFlight = true;
+
+      try {
+        const result =
+          await syncLinkedInInboxFromUnipile(
+            workspaceContext
+          );
+
+        console.debug(
+          "[Bantico Inbox] LinkedIn sync complete:",
+          result
+        );
+      } catch (error) {
+        console.error(
+          "[Bantico Inbox] LinkedIn sync failed:",
+          error
+        );
+
+        setLinkedinError((current) =>
+          current ||
+          (
+            error instanceof Error
+              ? error.message
+              : "LinkedIn inbox could not be synced."
+          )
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
+
+    const syncWhenVisible = () => {
+      if (
+        document.visibilityState === "visible"
+      ) {
+        void runLinkedInSync();
+      }
+    };
+
+    void runLinkedInSync();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runLinkedInSync();
+        },
+        LINKEDIN_INBOX_SYNC_INTERVAL_MS
+      );
+
+    window.addEventListener(
+      "focus",
+      syncWhenVisible
+    );
+    window.addEventListener(
+      "pageshow",
+      syncWhenVisible
+    );
+    window.addEventListener(
+      "online",
+      syncWhenVisible
+    );
+    document.addEventListener(
+      "visibilitychange",
+      syncWhenVisible
+    );
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+
+      window.removeEventListener(
+        "focus",
+        syncWhenVisible
+      );
+      window.removeEventListener(
+        "pageshow",
+        syncWhenVisible
+      );
+      window.removeEventListener(
+        "online",
+        syncWhenVisible
+      );
+      document.removeEventListener(
+        "visibilitychange",
+        syncWhenVisible
+      );
+    };
+  }, [
+    user?.uid,
+    platform,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceContext ||
+      platform !== "linkedin"
+    ) {
+      return;
+    }
+
+    setLinkedinLoading(true);
+    setLinkedinError("");
+
+    const chatsRef =
+      collection(
+        db,
+        "Organisation",
+        workspaceContext.organisationId,
+        "WorkSpace",
+        workspaceContext.workspaceId,
+        "linkedinChats"
+      );
+
+    const messageUnsubscribes =
+      new Map<string, () => void>();
+
+    const clearMessageListeners = () => {
+      messageUnsubscribes.forEach(
+        (unsubscribe) =>
+          unsubscribe()
+      );
+      messageUnsubscribes.clear();
+    };
+
+    console.debug(
+      "[Bantico Inbox] Loading LinkedIn chats from:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/linkedinChats`
+    );
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsRef,
+        {
+          includeMetadataChanges: true,
+        },
+        (snapshot) => {
+          if (
+            snapshot.metadata.fromCache &&
+            snapshot.empty
+          ) {
+            setLinkedinLoading(true);
+            return;
+          }
+
+          clearMessageListeners();
+
+          const nextConversations =
+            snapshot.docs
+              .map((chatDocument) =>
+                normalizeLinkedInConversation(
+                  chatDocument.id,
+                  chatDocument.data() as Record<
+                    string,
+                    unknown
+                  >
+                )
+              )
+              .sort(
+                (first, second) =>
+                  second.updatedAtMs -
+                  first.updatedAtMs
+              );
+
+          setLinkedinConversations(
+            nextConversations
+          );
+          setLinkedinLoading(false);
+          setLinkedinError("");
+
+          const liveIds =
+            new Set(
+              nextConversations.map(
+                (conversation) =>
+                  conversation.id
+              )
+            );
+
+          setLinkedinMessagesByConversation(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(current)
+                  .filter(
+                    ([conversationId]) =>
+                      liveIds.has(
+                        conversationId
+                      )
+                  )
+              )
+          );
+
+          snapshot.docs.forEach(
+            (chatDocument) => {
+              const messagesRef =
+                collection(
+                  chatDocument.ref,
+                  "messages"
+                );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  messagesRef,
+                  (messagesSnapshot) => {
+                    const nextMessages =
+                      messagesSnapshot.docs
+                        .map(
+                          (messageDocument) =>
+                            normalizeMessage(
+                              messageDocument.id,
+                              messageDocument.data() as Record<
+                                string,
+                                unknown
+                              >
+                            )
+                        )
+                        .filter(
+                          (
+                            message
+                          ): message is Message =>
+                            message !== null
+                        )
+                        .sort(
+                          (first, second) =>
+                            first.createdAtMs -
+                            second.createdAtMs
+                        );
+
+                    setLinkedinMessagesByConversation(
+                      (current) => ({
+                        ...current,
+                        [chatDocument.id]:
+                          nextMessages,
+                      })
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `Could not load LinkedIn messages for ${chatDocument.id}:`,
+                      error
+                    );
+
+                    setLinkedinMessagesByConversation(
+                      (current) => ({
+                        ...current,
+                        [chatDocument.id]: [],
+                      })
+                    );
+                  }
+                );
+
+              messageUnsubscribes.set(
+                chatDocument.id,
+                unsubscribeMessages
+              );
+            }
+          );
+        },
+        (error) => {
+          console.error(
+            "Could not load LinkedIn chats:",
+            error
+          );
+
+          clearMessageListeners();
+          setLinkedinConversations([]);
+          setLinkedinMessagesByConversation({});
+          setLinkedinLoading(false);
+          setLinkedinError(
+            error instanceof Error
+              ? error.message
+              : "LinkedIn chats could not be loaded."
+          );
+        }
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessageListeners();
+    };
+  }, [
+    platform,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  const platformConversations = useMemo(
+    () =>
+      platform === "reddit"
+        ? conversations
+        : linkedinConversations,
+    [
+      platform,
+      conversations,
+      linkedinConversations,
+    ]
+  );
+
   const visibleConversations = useMemo(() => {
     const q = query.trim().toLowerCase();
 
-    return conversations.filter((conversation) => {
-      // Primary is the complete Reddit inbox.
-      // Interested and Requests are focused filters on top of it.
-      const matchesTab =
-        tab === "primary"
-          ? true
-          : conversation.tab === tab;
-
-      const matchesQuery =
+    return platformConversations.filter((conversation) => {
+      return (
         !q ||
         conversation.name.toLowerCase().includes(q) ||
-        conversation.preview.toLowerCase().includes(q);
-
-      return matchesTab && matchesQuery;
+        conversation.preview.toLowerCase().includes(q)
+      );
     });
-  }, [conversations, query, tab]);
+  }, [platformConversations, query]);
 
   const selected =
-    conversations.find((conversation) => conversation.id === selectedId) ?? null;
+    platformConversations.find((conversation) => conversation.id === selectedId) ?? null;
 
-  const messages = selected ? messagesByConversation[selected.id] ?? [] : [];
+  const messages =
+    selected
+      ? (
+          platform === "reddit"
+            ? messagesByConversation[selected.id]
+            : linkedinMessagesByConversation[selected.id]
+        ) ?? []
+      : [];
+
+  const activeInboxLoading =
+    platform === "reddit"
+      ? inboxLoading
+      : linkedinLoading;
+
+  const activeInboxError =
+    platform === "reddit"
+      ? inboxError
+      : linkedinError;
+
+  useEffect(() => {
+    setSelectedId((current) => {
+      if (
+        current &&
+        platformConversations.some(
+          (conversation) =>
+            conversation.id === current
+        )
+      ) {
+        return current;
+      }
+
+      return (
+        platformConversations[0]?.id ??
+        ""
+      );
+    });
+  }, [platform, platformConversations]);
+
+  useEffect(() => {
+    setDraft("");
+    setEmojiOpen(false);
+    setSendError("");
+  }, [platform]);
 
   /*
    * Always open the conversation at the latest message.
@@ -3581,6 +4156,13 @@ function CustomerInboxPage() {
 
   const handleSendMessage = async () => {
     const message = draft.trim();
+
+    if (platform === "linkedin") {
+      setSendError(
+        "LinkedIn inbox sync is connected. LinkedIn message sending is not wired to the sender yet."
+      );
+      return;
+    }
 
     if (
       !message ||
@@ -3641,64 +4223,67 @@ function CustomerInboxPage() {
 
       <main className="inbox-page">
         <section className="inbox-shell">
+          <aside className="platform-rail">
+            <div className="platform-rail-header">
+              {platform === "reddit" ? "Reddit Inbox" : "LinkedIn Inbox"}
+            </div>
+
+            <div className="platform-rail-inner">
+              <div className="platform-rail-group">
+                <div className="platform-rail-label">
+                  Platforms
+                </div>
+
+                <button
+                  className={`platform-switch-button ${platform === "reddit" ? "active" : ""}`}
+                  type="button"
+                  onClick={() => setPlatform("reddit")}
+                  aria-pressed={platform === "reddit"}
+                >
+                  Reddit
+                </button>
+
+                <button
+                  className={`platform-switch-button ${platform === "linkedin" ? "active" : ""}`}
+                  type="button"
+                  onClick={() => setPlatform("linkedin")}
+                  aria-pressed={platform === "linkedin"}
+                >
+                  LinkedIn
+                </button>
+              </div>
+
+              <div className="platform-rail-divider" />
+
+              <div className="platform-custom-section">
+                <div className="platform-rail-label">
+                  Custom Views
+                </div>
+
+                <div className="platform-custom-card">
+                  <p className="platform-custom-title">
+                    No custom views yet
+                  </p>
+
+                  <p className="platform-custom-copy">
+                    Create and save custom inbox views to organize your conversations
+                  </p>
+
+                  <button
+                    className="platform-custom-button"
+                    type="button"
+                  >
+                    <span className="platform-custom-plus" aria-hidden="true">
+                      +
+                    </span>
+                    <span>New custom view</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </aside>
+
           <aside className="thread-panel">
-            <div className="thread-header">
-              <button className="thread-header-title" type="button">
-                <span>Inbox</span>
-                <ChevronDown />
-              </button>
-
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="New message"
-              >
-                <ComposeIcon />
-              </button>
-            </div>
-
-            <div className="inbox-tabs" role="tablist">
-              <button
-                className={`inbox-tab ${tab === "primary" ? "active" : ""}`}
-                type="button"
-                role="tab"
-                aria-selected={tab === "primary"}
-                onClick={() => setTab("primary")}
-              >
-                Primary
-              </button>
-
-              <button
-                className={`inbox-tab ${tab === "interested" ? "active" : ""}`}
-                type="button"
-                role="tab"
-                aria-selected={tab === "interested"}
-                onClick={() => setTab("interested")}
-              >
-                Interested
-              </button>
-
-              <button
-                className={`inbox-tab ${tab === "requests" ? "active" : ""}`}
-                type="button"
-                role="tab"
-                aria-selected={tab === "requests"}
-                onClick={() => setTab("requests")}
-              >
-                Requests
-                {conversations.filter((conversation) => conversation.tab === "requests").length > 0 ? (
-                  <span className="tab-count">
-                    {
-                      conversations.filter(
-                        (conversation) =>
-                          conversation.tab === "requests"
-                      ).length
-                    }
-                  </span>
-                ) : null}
-              </button>
-            </div>
-
             <div className="search-area">
               <label className="search-box">
                 <SearchIcon />
@@ -3712,9 +4297,9 @@ function CustomerInboxPage() {
             </div>
 
             <div className="thread-list">
-              {inboxLoading ? (
+              {activeInboxLoading ? (
                 <InboxThreadSkeleton />
-              ) : inboxError ? (
+              ) : activeInboxError ? (
                 <div
                   style={{
                     padding: "18px 12px",
@@ -3723,7 +4308,7 @@ function CustomerInboxPage() {
                     lineHeight: "17px",
                   }}
                 >
-                  {inboxError}
+                  {activeInboxError}
                 </div>
               ) : visibleConversations.length === 0 ? (
                 <div
@@ -3733,9 +4318,9 @@ function CustomerInboxPage() {
                     fontSize: 12,
                   }}
                 >
-                  {tab === "primary"
-                    ? "No Reddit conversations yet."
-                    : `No ${tab} conversations.`}
+                  {platform === "linkedin"
+                    ? "No LinkedIn conversations yet."
+                    : "No Reddit conversations yet."}
                 </div>
               ) : null}
 
@@ -3749,12 +4334,22 @@ function CustomerInboxPage() {
                   onClick={() => setSelectedId(conversation.id)}
                 >
                   <span className="thread-avatar-wrap">
-                    <img
-                      className="thread-avatar"
-                      src={conversation.avatar}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                    />
+                    {conversation.platform === "linkedin" &&
+                    !conversation.avatar ? (
+                      <span
+                        className="thread-avatar linkedin-avatar-fallback"
+                        aria-hidden="true"
+                      >
+                        <UserIcon strokeWidth={1.6} />
+                      </span>
+                    ) : (
+                      <img
+                        className="thread-avatar"
+                        src={conversation.avatar}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                      />
+                    )}
                     {conversation.unread ? (
                       <span className="unread-dot" aria-hidden="true" />
                     ) : null}
@@ -3779,18 +4374,28 @@ function CustomerInboxPage() {
           </aside>
 
           <section className="chat-panel">
-            {inboxLoading ? (
+            {activeInboxLoading ? (
               <InboxChatSkeleton />
             ) : selected ? (
               <>
                 <header className="chat-header">
                   <div className="chat-profile">
-                    <img
-                      className="chat-avatar"
-                      src={selected.avatar}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                    />
+                    {selected.platform === "linkedin" &&
+                    !selected.avatar ? (
+                      <span
+                        className="chat-avatar linkedin-avatar-fallback"
+                        aria-hidden="true"
+                      >
+                        <UserIcon strokeWidth={1.6} />
+                      </span>
+                    ) : (
+                      <img
+                        className="chat-avatar"
+                        src={selected.avatar}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                      />
+                    )}
 
                     <div className="chat-profile-copy">
                       <div className="chat-profile-name-row">
@@ -3798,7 +4403,10 @@ function CustomerInboxPage() {
                         <IntentBadge value={selected.intent} />
                       </div>
                       <div className="chat-profile-sub">
-                        u/{selected.username.replace(/^u\//, "")}
+                        {selected.platform === "linkedin"
+                          ? selected.headline ||
+                            selected.username
+                          : `u/${selected.username.replace(/^u\//, "")}`}
                       </div>
                     </div>
                   </div>
@@ -3808,6 +4416,17 @@ function CustomerInboxPage() {
                       className="soft-action"
                       type="button"
                       onClick={() => {
+                        if (selected.platform === "linkedin") {
+                          if (selected.profileUrl) {
+                            window.open(
+                              selected.profileUrl,
+                              "_blank",
+                              "noopener,noreferrer"
+                            );
+                          }
+                          return;
+                        }
+
                         const username = selected.username.replace(/^u\//, "");
                         window.open(
                           `https://www.reddit.com/user/${encodeURIComponent(username)}`,
@@ -3815,6 +4434,10 @@ function CustomerInboxPage() {
                           "noopener,noreferrer"
                         );
                       }}
+                      disabled={
+                        selected.platform === "linkedin" &&
+                        !selected.profileUrl
+                      }
                     >
                       View lead
                     </button>
@@ -3830,23 +4453,46 @@ function CustomerInboxPage() {
 
                 <div className="message-area" ref={messageAreaRef}>
                   <div className="chat-intro">
-                    <img
-                      className="chat-avatar"
-                      src={selected.avatar}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                    />
+                    {selected.platform === "linkedin" &&
+                    !selected.avatar ? (
+                      <span
+                        className="chat-avatar linkedin-avatar-fallback"
+                        aria-hidden="true"
+                      >
+                        <UserIcon strokeWidth={1.5} />
+                      </span>
+                    ) : (
+                      <img
+                        className="chat-avatar"
+                        src={selected.avatar}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                      />
+                    )}
 
                     <div className="chat-intro-name">{selected.name}</div>
 
                     <div className="chat-intro-username">
-                      u/{selected.username.replace(/^u\//, "")} · Reddit
+                      {selected.platform === "linkedin"
+                        ? `${selected.headline || selected.username} · LinkedIn`
+                        : `u/${selected.username.replace(/^u\//, "")} · Reddit`}
                     </div>
 
                     <button
                       className="chat-intro-action"
                       type="button"
                       onClick={() => {
+                        if (selected.platform === "linkedin") {
+                          if (selected.profileUrl) {
+                            window.open(
+                              selected.profileUrl,
+                              "_blank",
+                              "noopener,noreferrer"
+                            );
+                          }
+                          return;
+                        }
+
                         const username = selected.username.replace(/^u\//, "");
                         window.open(
                           `https://www.reddit.com/user/${encodeURIComponent(username)}`,
@@ -3854,6 +4500,10 @@ function CustomerInboxPage() {
                           "noopener,noreferrer"
                         );
                       }}
+                      disabled={
+                        selected.platform === "linkedin" &&
+                        !selected.profileUrl
+                      }
                     >
                       View lead
                     </button>
@@ -3861,8 +4511,9 @@ function CustomerInboxPage() {
 
                   <div className="message-thread">
                     <div className="conversation-context">
-                      Bantico found this prospect through a campaign based on
-                      their recent Reddit activity and buying intent.
+                      {selected.platform === "linkedin"
+                        ? "This LinkedIn conversation is synced through the connected LinkedIn account."
+                        : "Bantico found this prospect through a campaign based on their recent Reddit activity and buying intent."}
                     </div>
 
                     <div className="message-date">
@@ -3924,6 +4575,7 @@ function CustomerInboxPage() {
                       aria-label="Emoji"
                       aria-expanded={emojiOpen}
                       onClick={() => setEmojiOpen((open) => !open)}
+                      disabled={platform === "linkedin"}
                     >
                       <EmojiIcon />
                     </button>
@@ -3943,8 +4595,13 @@ function CustomerInboxPage() {
                           void handleSendMessage();
                         }
                       }}
-                      placeholder={`Message ${selected.name}`}
+                      placeholder={
+                        platform === "linkedin"
+                          ? "LinkedIn sending is not connected yet"
+                          : `Message ${selected.name}`
+                      }
                       rows={1}
+                      disabled={platform === "linkedin"}
                     />
 
                     <button
@@ -3955,6 +4612,7 @@ function CustomerInboxPage() {
                         void handleSendMessage();
                       }}
                       disabled={
+                        platform === "linkedin" ||
                         sendingMessage ||
                         !draft.trim()
                       }
@@ -3970,9 +4628,13 @@ function CustomerInboxPage() {
                   <div className="empty-chat-icon">
                     <ComposeIcon />
                   </div>
-                  <div className="empty-chat-title">Your messages</div>
+                  <div className="empty-chat-title">
+                    {platform === "linkedin" ? "LinkedIn inbox" : "Your messages"}
+                  </div>
                   <div className="empty-chat-copy">
-                    Select a conversation or start a new message.
+                    {platform === "linkedin"
+                      ? "LinkedIn conversations from your connected account will appear here."
+                      : "Select a conversation or start a new message."}
                   </div>
                 </div>
               </div>

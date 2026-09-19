@@ -73,6 +73,17 @@ const ORGANISATION_ID_KEY =
 const WORKSPACE_ID_KEY =
   "bantico.signup.workspaceId";
 
+
+const BRANDFETCH_CLIENT_ID =
+  process.env.NEXT_PUBLIC_BRANDFETCH_CLIENT_ID?.trim() || "";
+
+const LINKEDIN_BRANDFETCH_LOGO_URL =
+  BRANDFETCH_CLIENT_ID
+    ? `https://cdn.brandfetch.io/linkedin.com?c=${encodeURIComponent(
+        BRANDFETCH_CLIENT_ID,
+      )}`
+    : "";
+
 type StartRedditConnectResponse = {
   authUrl: string;
   profileId: string;
@@ -477,7 +488,7 @@ function ProgressLine({
       aria-label={`Onboarding step ${step} of ${total}`}
     >
       <div
-        className="h-full bg-[#7A74FF] will-change-[width]"
+        className="h-full bg-[#6DCC93] will-change-[width]"
         style={{
           width:
             `${progress}%`,
@@ -528,7 +539,7 @@ function PageShell({
                 onClick={() =>
                   router.push("/login")
                 }
-                className="text-[#7A74FF] transition hover:text-[#6B64F5]"
+                className="text-[#6DCC93] transition hover:text-[#6DCC93]"
               >
                 Log In
               </button>
@@ -597,23 +608,36 @@ function RedditIcon() {
 
 
 function LinkedInIcon() {
-  return (
-    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#0A66C2] text-white">
-      <svg
-        width="20"
-        height="20"
-        viewBox="0 0 24 24"
-        fill="none"
-        aria-hidden="true"
+  const [imageFailed, setImageFailed] =
+    useState(false);
+
+  if (
+    !LINKEDIN_BRANDFETCH_LOGO_URL ||
+    imageFailed
+  ) {
+    return (
+      <div
+        className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-[#0A66C2] text-sm font-semibold text-white"
+        aria-label="LinkedIn"
       >
-        <path
-          d="M6.5 9.2V18M6.5 6.1V6.15M10.3 18V13.1C10.3 11.2 11.4 10.1 13.1 10.1C14.8 10.1 15.7 11.2 15.7 13.1V18M10.3 10.6V18"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
+        in
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white">
+      <img
+        src={LINKEDIN_BRANDFETCH_LOGO_URL}
+        alt="LinkedIn"
+        className="h-10 w-10 object-contain"
+        loading="eager"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={() =>
+          setImageFailed(true)
+        }
+      />
     </div>
   );
 }
@@ -2028,7 +2052,7 @@ export default function ConnectOutreachAccountPage() {
             onClick={
               handleContinue
             }
-            className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+            className="inline-flex h-9 items-center rounded-md bg-[#6DCC93] px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
           >
             Continue
           </button>

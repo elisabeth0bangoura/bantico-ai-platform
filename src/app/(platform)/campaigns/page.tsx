@@ -3338,7 +3338,7 @@ function CampaignPerformanceTop({
       ),
     },
     {
-      label: "DMs sent",
+      label: "Outreach sent",
       value: String(totalSent),
       values: buildCampaignMetricBuckets(
         campaignsInPeriod,
@@ -4733,8 +4733,21 @@ export default function CampaignsPage() {
       "sent",
       "replied",
       "interested",
-      "failed",
+      "meeting",
+      "booked",
       "skipped",
+    ]);
+
+    const visibleSentStatuses = new Set([
+      "connection_requested",
+      "connection_request_sent",
+      "invite_sent",
+      "invitation_sent",
+      "sent",
+      "replied",
+      "interested",
+      "meeting",
+      "booked",
     ]);
 
     const unsubscribers = campaigns.map((campaign) => {
@@ -4757,8 +4770,21 @@ export default function CampaignsPage() {
           });
 
           const total = statuses.length;
+
           const finished = statuses.filter(
             (status) => terminalStatuses.has(status),
+          ).length;
+
+          /*
+           * Customer-facing Sent means an outreach action actually went out.
+           *
+           * For LinkedIn cold outreach, the first valid action is often a
+           * connection request. That must count in analytics as Sent even
+           * though it is NOT terminal and the DM may still be waiting for the
+           * connection to be accepted.
+           */
+          const visibleSent = statuses.filter(
+            (status) => visibleSentStatuses.has(status),
           ).length;
 
           const complete =
@@ -4772,7 +4798,7 @@ export default function CampaignsPage() {
             [campaign.id]: {
               loaded: true,
               total,
-              sent: finished,
+              sent: visibleSent,
               complete,
             },
           }));
@@ -4783,6 +4809,7 @@ export default function CampaignsPage() {
               campaignId: campaign.id,
               campaignLeadDocuments: total,
               finishedCampaignLeads: finished,
+              visibleSentCampaignLeads: visibleSent,
               statuses,
               complete,
             },
@@ -5022,9 +5049,18 @@ export default function CampaignsPage() {
                 ? "completed"
                 : campaign.status;
 
+            const resolvedSent =
+              completionCheck?.loaded === true
+                ? Math.max(
+                    campaign.sent,
+                    completionCheck.sent,
+                  )
+                : campaign.sent;
+
             return {
               ...campaign,
               status: resolvedStatus,
+              sent: resolvedSent,
               replies:
                 repliedByCampaign.get(
                   campaign.id,

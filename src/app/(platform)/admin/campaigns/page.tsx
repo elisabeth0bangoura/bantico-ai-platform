@@ -35,9 +35,12 @@ import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignMo
 
 type CampaignStatus = "active" | "paused" | "completed";
 
+type CampaignPlatform = "reddit" | "linkedin";
+
 type Campaign = {
   id: string;
   name: string;
+  platform: CampaignPlatform;
   description: string;
   status: CampaignStatus;
   leads: number;
@@ -67,6 +70,20 @@ const SYNC_REDDIT_CHATS_URL =
 const RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL =
   "https://runredditcampaignoutreachnow-d75swaux4a-ew.a.run.app";
 
+const RUN_LINKEDIN_CAMPAIGN_OUTREACH_NOW_URL =
+  "https://runlinkedincampaignoutreachnow-d75swaux4a-ey.a.run.app";
+
+
+const BRANDFETCH_CLIENT_ID =
+  process.env.NEXT_PUBLIC_BRANDFETCH_CLIENT_ID?.trim() || "";
+
+const LINKEDIN_BRANDFETCH_LOGO_URL =
+  BRANDFETCH_CLIENT_ID
+    ? `https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/light/h/32/w/32/icon?c=${encodeURIComponent(
+        BRANDFETCH_CLIENT_ID,
+      )}`
+    : "";
+
 type BanticoWorkspaceContext = {
   organisationId: string;
   workspaceId: string;
@@ -86,7 +103,7 @@ type SyncResult = {
   messagesSynced?: number;
 };
 
-type RunRedditCampaignOutreachNowResult = {
+type RunCampaignOutreachNowResult = {
   sent?: boolean;
   failed?: boolean;
   skipped?: boolean;
@@ -380,7 +397,7 @@ async function callRunRedditCampaignOutreachNow(
   user: User,
   workspaceContext: BanticoWorkspaceContext,
   campaignId: string,
-): Promise<RunRedditCampaignOutreachNowResult> {
+): Promise<RunCampaignOutreachNowResult> {
   const idToken = await user.getIdToken();
 
   const response = await fetch(RUN_REDDIT_CAMPAIGN_OUTREACH_NOW_URL, {
@@ -399,13 +416,49 @@ async function callRunRedditCampaignOutreachNow(
   });
 
   const payload = (await response.json().catch(() => ({}))) as CallableResponse<
-    RunRedditCampaignOutreachNowResult
+    RunCampaignOutreachNowResult
   >;
 
   if (!response.ok || payload.error) {
     throw new Error(
       payload.error?.message ||
         `Could not start Reddit campaign outreach (${response.status}).`,
+    );
+  }
+
+  return payload.result ?? {};
+}
+
+async function callRunLinkedInCampaignOutreachNow(
+  user: User,
+  workspaceContext: BanticoWorkspaceContext,
+  campaignId: string,
+): Promise<RunCampaignOutreachNowResult> {
+  const idToken = await user.getIdToken();
+
+  const response = await fetch(RUN_LINKEDIN_CAMPAIGN_OUTREACH_NOW_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      data: {
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        campaignId,
+      },
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as CallableResponse<
+    RunCampaignOutreachNowResult
+  >;
+
+  if (!response.ok || payload.error) {
+    throw new Error(
+      payload.error?.message ||
+        `Could not start LinkedIn campaign outreach (${response.status}).`,
     );
   }
 
@@ -664,8 +717,22 @@ function mapCampaignDocument(
     data.updatedAt ||
     data.createdAt;
 
+  const rawPlatform =
+    readString(
+      data.sourcePlatform ||
+        data.platform ||
+        data.channel ||
+        data.source,
+    ).toLowerCase();
+
+  const platform: CampaignPlatform =
+    rawPlatform === "linkedin"
+      ? "linkedin"
+      : "reddit";
+
   return {
     id: snapshot.id,
+    platform,
     name:
       readString(data.name) ||
       readString(data.campaignName) ||
@@ -675,7 +742,7 @@ function mapCampaignDocument(
       readString(data.description) ||
       readString(data.objective) ||
       readString(data.goal) ||
-      "Reddit customer acquisition campaign",
+      `${platform === "linkedin" ? "LinkedIn" : "Reddit"} customer acquisition campaign`,
     status,
     leads: readCampaignNumber(
       data.leadsFound ??
@@ -697,8 +764,16 @@ function mapCampaignDocument(
   };
 }
 
-type CampaignLeadProfile = RedditProfile & {
+type CampaignLeadProfile = {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl?: string;
+  lastActivityAt: number;
+  platform: CampaignPlatform;
   campaignId: string;
+  linkedinId: string;
+  linkedinProfileUrl: string;
   outreachStatus: string;
   status: string;
   lastReplyStatus: string;
@@ -706,6 +781,8 @@ type CampaignLeadProfile = RedditProfile & {
   everContactedAtMs: number;
   zernioConversationId: string;
   zernioMessageId: string;
+  unipileChatId: string;
+  unipileMessageId: string;
 };
 
 
@@ -857,7 +934,7 @@ function isCampaignLeadFinished(lead: CampaignLeadProfile) {
     "interested",
     "meeting",
     "booked",
-    "failed",
+    "skipped",
   ]);
 
   return [
@@ -922,22 +999,56 @@ function mapCampaignLeadDocument(
 ): CampaignLeadProfile | null {
   const data = snapshot.data();
 
-  const username = normalizeRedditUsername(
+  const rawPlatform =
+    readString(
+      data.platform ||
+        data.sourcePlatform ||
+        data.source,
+    ).toLowerCase();
+
+  const platform: CampaignPlatform =
+    rawPlatform === "linkedin"
+      ? "linkedin"
+      : "reddit";
+
+  const redditUsername = normalizeRedditUsername(
     readString(data.redditUsername) ||
-    readString(data.username),
+      readString(data.username),
   );
+
+  const displayName =
+    readString(data.displayName) ||
+    [
+      readString(data.firstName || data.first_name),
+      readString(data.lastName || data.last_name),
+    ]
+      .filter(Boolean)
+      .join(" ") ||
+    redditUsername ||
+    (platform === "linkedin" ? "LinkedIn prospect" : "Reddit prospect");
 
   const campaignId =
     readString(campaignIdOverride) ||
     readString(data.campaignId);
 
-  if (!username || !campaignId) {
+  if (!campaignId) {
+    return null;
+  }
+
+  if (
+    platform === "reddit" &&
+    !redditUsername
+  ) {
     return null;
   }
 
   return {
     id: snapshot.id,
-    username,
+    username:
+      platform === "reddit"
+        ? redditUsername
+        : displayName,
+    displayName,
     avatarUrl:
       normalizeAvatarUrl(readString(data.avatarUrl)) ||
       extractStoredAvatarUrl(data),
@@ -945,7 +1056,23 @@ function mapCampaignLeadDocument(
       toMillis(data.lastFoundAt) ||
       toMillis(data.updatedAt) ||
       toMillis(data.createdAt),
+    platform,
     campaignId,
+    linkedinId:
+      readString(
+        data.linkedinId ||
+        data.linkedin_id ||
+        data.providerId ||
+        data.provider_id,
+      ),
+    linkedinProfileUrl:
+      readString(
+        data.linkedinProfileUrl ||
+        data.linkedin_profile_url ||
+        data.publicProfileUrl ||
+        data.public_profile_url ||
+        data.profileUrl,
+      ),
     outreachStatus:
       readString(data.outreachStatus).toLowerCase(),
     status:
@@ -973,6 +1100,13 @@ function mapCampaignLeadDocument(
         data.zernioMessageId ||
         data.messageId,
       ),
+    unipileChatId:
+      readString(
+        data.unipileChatId ||
+        data.linkedinConversationId,
+      ),
+    unipileMessageId:
+      readString(data.unipileMessageId),
   };
 }
 
@@ -2822,6 +2956,36 @@ svg {
   line-height:18px;
 }
 
+
+.campaign-channel {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+
+.campaign-channel-brand-logo {
+  width:16px;
+  height:16px;
+  flex:0 0 auto;
+  display:block;
+  object-fit:contain;
+}
+
+.campaign-channel-brand-fallback {
+  width:16px;
+  height:16px;
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:3px;
+  background:#0a66c2;
+  color:#fff;
+  font-size:9px;
+  line-height:1;
+  font-weight:700;
+}
+
 .campaign-number {
   color:var(--fg-4);
   font-variant-numeric:tabular-nums;
@@ -2907,6 +3071,35 @@ const SearchIcon = () => (
   </svg>
 );
 
+function LinkedInBrandfetchLogo() {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  if (
+    !LINKEDIN_BRANDFETCH_LOGO_URL ||
+    imageFailed
+  ) {
+    return (
+      <span
+        className="campaign-channel-brand-fallback"
+        aria-hidden="true"
+      >
+        in
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={LINKEDIN_BRANDFETCH_LOGO_URL}
+      alt=""
+      className="campaign-channel-brand-logo"
+      loading="lazy"
+      decoding="async"
+      onError={() => setImageFailed(true)}
+    />
+  );
+}
+
 const FilterIcon = () => (
   <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
     <path d="M1 3H15M3 8H13M5 13H11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -2917,11 +3110,11 @@ const FilterIcon = () => (
 
 
 
-function RedditProfileImage({
+function CampaignProfileImage({
   profile,
   className,
 }: {
-  profile: RedditProfile;
+  profile: CampaignLeadProfile;
   className: string;
 }) {
   const [imageFailed, setImageFailed] = useState(false);
@@ -2929,6 +3122,33 @@ function RedditProfileImage({
   useEffect(() => {
     setImageFailed(false);
   }, [profile.avatarUrl]);
+
+  const label =
+    profile.platform === "linkedin"
+      ? profile.displayName || "LinkedIn prospect"
+      : `u/${profile.username}`;
+
+  if (
+    profile.platform === "linkedin" &&
+    (!profile.avatarUrl || imageFailed)
+  ) {
+    const initials = (profile.displayName || "L")
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part.charAt(0).toUpperCase())
+      .join("");
+
+    return (
+      <span
+        className={`${className} flex items-center justify-center bg-zinc-200 text-[9px] font-medium text-zinc-600`}
+        title={label}
+        aria-label={label}
+      >
+        {initials || "L"}
+      </span>
+    );
+  }
 
   const src =
     profile.avatarUrl && !imageFailed
@@ -2938,8 +3158,8 @@ function RedditProfileImage({
   return (
     <img
       src={src}
-      alt={`u/${profile.username} avatar`}
-      title={`u/${profile.username}`}
+      alt={`${label} avatar`}
+      title={label}
       className={className}
       referrerPolicy="no-referrer"
       loading="lazy"
@@ -2949,20 +3169,24 @@ function RedditProfileImage({
   );
 }
 
-function CampaignRedditProfiles({
+function CampaignProfiles({
   profiles,
 }: {
-  profiles: RedditProfile[];
+  profiles: CampaignLeadProfile[];
 }) {
   const visible = profiles.slice(0, 3);
+  const platform =
+    visible[0]?.platform === "linkedin"
+      ? "LinkedIn"
+      : "Reddit";
 
   return (
     <div
       className="campaign-icon-wrap"
-      aria-label={`${visible.length} Reddit profiles`}
+      aria-label={`${visible.length} ${platform} profiles`}
     >
       {visible.map((profile) => (
-        <RedditProfileImage
+        <CampaignProfileImage
           key={profile.id}
           profile={profile}
           className="reddit-profile-avatar"
@@ -3591,7 +3815,7 @@ function CampaignRow({
   openMenuAbove = false,
 }: {
   campaign: Campaign;
-  profiles: RedditProfile[];
+  profiles: CampaignLeadProfile[];
   workspaceContext: BanticoWorkspaceContext;
   baseName: string;
   openMenuAbove?: boolean;
@@ -3707,14 +3931,21 @@ function CampaignRow({
         }
 
         try {
-          const result = await callRunRedditCampaignOutreachNow(
-            currentUser,
-            workspaceContext,
-            campaign.id,
-          );
+          const result =
+            campaign.platform === "linkedin"
+              ? await callRunLinkedInCampaignOutreachNow(
+                  currentUser,
+                  workspaceContext,
+                  campaign.id,
+                )
+              : await callRunRedditCampaignOutreachNow(
+                  currentUser,
+                  workspaceContext,
+                  campaign.id,
+                );
 
           console.debug(
-            "[Bantico Campaigns] Immediate Reddit outreach result:",
+            `[Bantico Campaigns] Immediate ${campaign.platform} outreach result:`,
             result,
           );
         } catch (outreachError) {
@@ -3723,7 +3954,7 @@ function CampaignRow({
            * The scheduled worker can still pick it up on the next run.
            */
           console.error(
-            "Campaign resumed, but immediate Reddit outreach could not be started:",
+            `Campaign resumed, but immediate ${campaign.platform} outreach could not be started:`,
             outreachError,
           );
         }
@@ -3836,7 +4067,7 @@ function CampaignRow({
     >
       <div className="campaign-row-inner">
         <div className="campaign-primary">
-          <CampaignRedditProfiles profiles={profiles} />
+          <CampaignProfiles profiles={profiles} />
 
           <div className="campaign-name-wrap">
             <h2 className="campaign-name">{campaign.name}</h2>
@@ -3863,7 +4094,16 @@ function CampaignRow({
           </span>
         </div>
 
-        <span className="campaign-channel">Reddit</span>
+        <span className="campaign-channel">
+          {campaign.platform === "linkedin" ? (
+            <>
+              <LinkedInBrandfetchLogo />
+              <span>LinkedIn</span>
+            </>
+          ) : (
+            <span>Reddit</span>
+          )}
+        </span>
         <span className="campaign-number">{campaign.leads}</span>
         <span className="campaign-number">{campaign.sent}</span>
         <span className="campaign-number">{campaign.replies}</span>
@@ -4707,8 +4947,8 @@ export default function CampaignsPage() {
    * which must NOT make a multi-lead campaign complete.
    *
    * A campaign is complete only when EVERY campaign-local Lead has reached a
-   * terminal outreachStatus. Pending, sending, rate-limited, blocked, or
-   * unknown-send Leads keep the campaign active/paused for later processing.
+   * real terminal outreachStatus. Failed/connection-required, pending, sending,
+   * rate-limited, blocked, or unknown-send Leads must NOT complete a campaign.
    */
   useEffect(() => {
     if (!currentUserId || !workspaceContext || campaigns.length === 0) {
@@ -4720,7 +4960,8 @@ export default function CampaignsPage() {
       "sent",
       "replied",
       "interested",
-      "failed",
+      "meeting",
+      "booked",
       "skipped",
     ]);
 
@@ -5113,6 +5354,10 @@ export default function CampaignsPage() {
       )
       .slice(0, 3)
       .map((leadProfile) => {
+        if (leadProfile.platform === "linkedin") {
+          return leadProfile;
+        }
+
         const chatProfile = redditProfiles.find(
           (profile) =>
             profile.username.toLowerCase() ===

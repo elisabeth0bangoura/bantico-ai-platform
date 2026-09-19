@@ -51,7 +51,7 @@ type RedditLead = {
   displayName?: string;
   avatarUrl?: string;
   profileUrl?: string;
-  platform?: string;
+  platform: "reddit" | "linkedin";
   lastActivityAt: number;
   messageCount: number;
   stage: LeadStage;
@@ -93,6 +93,14 @@ type LeadChatActivity = {
   messages: LeadChatMessage[];
 };
 
+type CampaignOutreachState = {
+  leadId: string;
+  platform: "reddit" | "linkedin" | "";
+  status: string;
+  requestedAtMs: number;
+  sentAtMs: number;
+};
+
 type SyncRedditChatsResult = {
   success?: boolean;
   conversationsFound?: number;
@@ -109,6 +117,16 @@ type CallableResponse<T> = {
 
 const SYNC_REDDIT_CHATS_URL =
   "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const BRANDFETCH_CLIENT_ID =
+  process.env.NEXT_PUBLIC_BRANDFETCH_CLIENT_ID?.trim() || "";
+
+const LINKEDIN_BRANDFETCH_LOGO_URL =
+  BRANDFETCH_CLIENT_ID
+    ? `https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/light/h/32/w/32/icon?c=${encodeURIComponent(
+        BRANDFETCH_CLIENT_ID,
+      )}`
+    : "";
 
 const LEADS_SYNC_INTERVAL_MS = 2 * 60_000;
 
@@ -810,6 +828,29 @@ img {
   flex-shrink:0;
 }
 
+.linkedin-brand-logo {
+  width:15px;
+  height:15px;
+  display:block;
+  object-fit:contain;
+  flex-shrink:0;
+}
+
+.linkedin-brand-fallback {
+  width:15px;
+  height:15px;
+  border-radius:3px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  background:#0a66c2;
+  color:#fff;
+  font-size:8px;
+  line-height:1;
+  font-weight:700;
+  flex-shrink:0;
+}
+
 .stage-column {
   width:auto;
   min-width:0;
@@ -1219,7 +1260,13 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Replied";
   }
 
-  if (outreachStatus === "sent") {
+  if (
+    outreachStatus === "sent" ||
+    outreachStatus === "connection_requested" ||
+    outreachStatus === "connection_request_sent" ||
+    outreachStatus === "invite_sent" ||
+    outreachStatus === "invitation_sent"
+  ) {
     return "Sent";
   }
 
@@ -1278,12 +1325,49 @@ function mapRedditLeadDocument(
 ): RedditLead {
   const data = snapshot.data();
 
-  const username = normalizeRedditUsername(
+  const rawPlatform =
+    readString(
+      data.platform ||
+        data.sourcePlatform ||
+        data.source,
+    ).toLowerCase();
+
+  const linkedinHints = [
+    readString(data.linkedinId),
+    readString(data.linkedinProfileUrl),
+    readString(data.profileUrl),
+    readString(data.sourceLeadId),
+    snapshot.id,
+  ]
+    .filter(Boolean)
+    .map((value) => value.toLowerCase());
+
+  const platform: "reddit" | "linkedin" =
+    rawPlatform === "linkedin" ||
+    linkedinHints.some(
+      (value) =>
+        value.startsWith("linkedin_") ||
+        value.includes("linkedin.com/in/"),
+    )
+      ? "linkedin"
+      : "reddit";
+
+  const redditUsername = normalizeRedditUsername(
     readString(data.redditUsername) ||
-      readString(data.username) ||
-      readString(data.displayName) ||
-      "Unknown Reddit user",
+      readString(data.username),
   );
+
+  const displayName =
+    readString(data.displayName) ||
+    redditUsername ||
+    (platform === "linkedin"
+      ? "LinkedIn prospect"
+      : "Unknown Reddit user");
+
+  const username =
+    platform === "linkedin"
+      ? displayName
+      : redditUsername || displayName;
 
   const evidence = mapLeadEvidence(data.evidence);
   const bestEvidence = [...evidence].sort(
@@ -1299,10 +1383,18 @@ function mapRedditLeadDocument(
       normalizeAvatarUrl(readString(data.avatarUrl)) ||
       extractStoredAvatarUrl(data),
     profileUrl:
-      readString(data.profileUrl) ||
-      (username
-        ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
-        : undefined),
+      platform === "linkedin"
+        ? (
+            readString(data.linkedinProfileUrl) ||
+            readString(data.profileUrl) ||
+            undefined
+          )
+        : (
+            readString(data.profileUrl) ||
+            (username
+              ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+              : undefined)
+          ),
     lastActivityAt:
       toMillis(data.lastFoundAt) ||
       toMillis(data.updatedAt) ||
@@ -1327,12 +1419,8 @@ function mapRedditLeadDocument(
       toMillis(data.createdAt),
     matchScore:
       readNumber(data.matchScore),
-    displayName:
-      readString(data.displayName) ||
-      username,
-    platform:
-      readString(data.platform) ||
-      "reddit",
+    displayName,
+    platform,
     signal:
       readString(data.signal) ||
       undefined,
@@ -1887,24 +1975,81 @@ const RedditIcon = () => (
 
 
 
-function RedditAvatar({ lead }: { lead: RedditLead }) {
+function LinkedInBrandfetchLogo() {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  if (
+    !LINKEDIN_BRANDFETCH_LOGO_URL ||
+    imageFailed
+  ) {
+    return (
+      <span
+        className="linkedin-brand-fallback"
+        aria-hidden="true"
+      >
+        in
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={LINKEDIN_BRANDFETCH_LOGO_URL}
+      alt=""
+      className="linkedin-brand-logo"
+      loading="lazy"
+      decoding="async"
+      onError={() => setImageFailed(true)}
+    />
+  );
+}
+
+function LeadAvatar({ lead }: { lead: RedditLead }) {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
   }, [lead.avatarUrl]);
 
+  const isLinkedIn = lead.platform === "linkedin";
+
+  if (
+    isLinkedIn &&
+    (!lead.avatarUrl || failed)
+  ) {
+    const initials = (lead.displayName || lead.username || "L")
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part.charAt(0).toUpperCase())
+      .join("");
+
+    return (
+      <span
+        className="lead-avatar flex items-center justify-center bg-zinc-200 text-[9px] font-medium text-zinc-600"
+        title={lead.displayName || lead.username}
+      >
+        {initials || "L"}
+      </span>
+    );
+  }
+
   const src =
     lead.avatarUrl && !failed
       ? lead.avatarUrl
       : getRedditFallbackAvatar(lead.username || "reddit");
 
+  const label =
+    isLinkedIn
+      ? lead.displayName || lead.username
+      : `u/${lead.username}`;
+
   return (
     <img
       className="lead-avatar"
       src={src}
-      alt={`u/${lead.username}`}
-      title={`u/${lead.username}`}
+      alt={`${label} avatar`}
+      title={label}
       referrerPolicy="no-referrer"
       loading="lazy"
       decoding="async"
@@ -1913,6 +2058,7 @@ function RedditAvatar({ lead }: { lead: RedditLead }) {
   );
 }
 
+
 function LeadRow({
   lead,
   onOpen,
@@ -1920,31 +2066,46 @@ function LeadRow({
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
 }) {
+  const isLinkedIn =
+    lead.platform === "linkedin";
+
+  const label =
+    isLinkedIn
+      ? lead.displayName || lead.username
+      : `u/${lead.username}`;
+
   return (
     <button
       type="button"
       className="lead-row"
       onClick={() => onOpen(lead)}
-      aria-label={`Open lead details for u/${lead.username}`}
+      aria-label={`Open lead details for ${label}`}
     >
       <div className="lead-row-inner">
         <div className="lead-primary">
           <div className="lead-avatar-wrap">
-            <RedditAvatar lead={lead} />
+            <LeadAvatar lead={lead} />
           </div>
 
           <div className="lead-name-wrap">
-            <h2 className="lead-name">u/{lead.username}</h2>
+            <h2 className="lead-name">{label}</h2>
           </div>
         </div>
 
         <div className="source-column">
-          <span className="reddit-pill">
-            <span className="reddit-mark">
-              <RedditIcon />
+          {isLinkedIn ? (
+            <span className="reddit-pill">
+              <LinkedInBrandfetchLogo />
+              <span>LinkedIn</span>
             </span>
-            <span>Reddit</span>
-          </span>
+          ) : (
+            <span className="reddit-pill">
+              <span className="reddit-mark">
+                <RedditIcon />
+              </span>
+              <span>Reddit</span>
+            </span>
+          )}
         </div>
 
         <span className={`stage-column ${stageClass(lead.stage)}`}>
@@ -2038,9 +2199,15 @@ export default function CampaignLeadsPage() {
   const [stageFilter, setStageFilter] = useState("All stages");
   const [campaignName, setCampaignName] = useState("Campaign");
   const [campaignExists, setCampaignExists] = useState<boolean | null>(null);
+  const [campaignPlatform, setCampaignPlatform] = useState<
+    "reddit" | "linkedin" | ""
+  >("");
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [canonicalLeadDetails, setCanonicalLeadDetails] = useState<
     Record<string, RedditLead>
+  >({});
+  const [campaignOutreachByLeadId, setCampaignOutreachByLeadId] = useState<
+    Record<string, CampaignOutreachState>
   >({});
   const [selectedLead, setSelectedLead] =
     useState<RedditLead | null>(null);
@@ -2082,8 +2249,10 @@ export default function CampaignLeadsPage() {
      */
     setCampaignName("Campaign");
     setCampaignExists(null);
+    setCampaignPlatform("");
     setRedditLeads([]);
     setCanonicalLeadDetails({});
+    setCampaignOutreachByLeadId({});
     setSelectedLead(null);
     setRelationshipStages({});
     setLeadChatActivity({});
@@ -2126,7 +2295,22 @@ export default function CampaignLeadsPage() {
         }
 
         const data = snapshot.data() as Record<string, unknown>;
+
+        const rawPlatform =
+          readString(
+            data.sourcePlatform ||
+              data.platform ||
+              data.source,
+          ).toLowerCase();
+
         setCampaignExists(true);
+        setCampaignPlatform(
+          rawPlatform === "linkedin"
+            ? "linkedin"
+            : rawPlatform === "reddit"
+              ? "reddit"
+              : "",
+        );
         setCampaignName(
           readString(data.name) ||
           readString(data.campaignName) ||
@@ -2173,6 +2357,14 @@ export default function CampaignLeadsPage() {
           .map((lead) => ({
             ...lead,
             campaignId: lead.campaignId || campaignId,
+            platform:
+              campaignPlatform === "linkedin"
+                ? "linkedin"
+                : lead.platform,
+            username:
+              campaignPlatform === "linkedin"
+                ? lead.displayName || lead.username
+                : lead.username,
           }))
           .filter((lead) => !isRedditSystemLead(lead))
           .sort(
@@ -2195,6 +2387,92 @@ export default function CampaignLeadsPage() {
   }, [
     currentUserId,
     campaignId,
+    campaignPlatform,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      !campaignId ||
+      campaignExists !== true
+    ) {
+      setCampaignOutreachByLeadId({});
+      return;
+    }
+
+    const outreachReference = collection(
+      getCampaignRef(
+        workspaceContext,
+        campaignId,
+      ),
+      "Outreach",
+    );
+
+    return onSnapshot(
+      outreachReference,
+      (snapshot) => {
+        const next: Record<string, CampaignOutreachState> = {};
+
+        snapshot.docs.forEach((document) => {
+          const data = document.data() as Record<string, unknown>;
+
+          const leadId =
+            readString(data.leadId) ||
+            document.id;
+
+          if (!leadId) {
+            return;
+          }
+
+          const rawPlatform =
+            readString(
+              data.platform ||
+                data.sourcePlatform ||
+                data.source,
+            ).toLowerCase();
+
+          next[leadId] = {
+            leadId,
+            platform:
+              rawPlatform === "linkedin"
+                ? "linkedin"
+                : rawPlatform === "reddit"
+                  ? "reddit"
+                  : "",
+            status:
+              readString(data.status).toLowerCase(),
+            requestedAtMs:
+              toMillis(
+                data.requestedAt ||
+                  data.linkedinInviteSentAt ||
+                  data.createdAt,
+              ),
+            sentAtMs:
+              toMillis(
+                data.sentAt ||
+                  data.outreachSentAt ||
+                  data.updatedAt,
+              ),
+          };
+        });
+
+        setCampaignOutreachByLeadId(next);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaign Leads] Could not load campaign Outreach:",
+          error,
+        );
+        setCampaignOutreachByLeadId({});
+      },
+    );
+  }, [
+    currentUserId,
+    campaignId,
+    campaignExists,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -2252,6 +2530,7 @@ export default function CampaignLeadsPage() {
 
   useEffect(() => {
     if (
+      campaignPlatform === "linkedin" ||
       !currentUserId ||
       !workspaceContext
     ) {
@@ -2358,6 +2637,7 @@ export default function CampaignLeadsPage() {
     };
   }, [
     currentUserId,
+    campaignPlatform,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -2643,21 +2923,82 @@ export default function CampaignLeadsPage() {
 
   const evidenceMergedLeads = useMemo(() => {
     return redditLeads.map((lead) => {
+      const outreach =
+        campaignOutreachByLeadId[
+          lead.sourceLeadId || lead.id
+        ] ||
+        campaignOutreachByLeadId[lead.id];
+
       const canonical =
         canonicalLeadDetails[`id:${lead.sourceLeadId || lead.id}`] ||
         canonicalLeadDetails[`id:${lead.id}`] ||
         canonicalLeadDetails[`user:${lead.username.toLowerCase()}`];
 
+      const authoritativePlatform: "reddit" | "linkedin" =
+        campaignPlatform === "linkedin" ||
+        outreach?.platform === "linkedin"
+          ? "linkedin"
+          : lead.platform;
+
+      const authoritativeOutreachStatus =
+        outreach?.status ||
+        lead.outreachStatus;
+
+      const authoritativeStage =
+        deriveLeadStage({
+          outreachStatus:
+            authoritativeOutreachStatus,
+        } as DocumentData);
+
+      const outreachActivityAt =
+        Math.max(
+          outreach?.requestedAtMs || 0,
+          outreach?.sentAtMs || 0,
+        );
+
       if (!canonical) {
-        return lead;
+        return {
+          ...lead,
+          platform:
+            authoritativePlatform,
+          username:
+            authoritativePlatform === "linkedin"
+              ? lead.displayName || lead.username
+              : lead.username,
+          outreachStatus:
+            authoritativeOutreachStatus,
+          stage:
+            authoritativeStage,
+          lastActivityAt:
+            Math.max(
+              lead.lastActivityAt,
+              outreachActivityAt,
+            ),
+        };
       }
 
       return {
         ...lead,
+        platform:
+          authoritativePlatform,
+        username:
+          authoritativePlatform === "linkedin"
+            ? lead.displayName ||
+              canonical.displayName ||
+              lead.username
+            : lead.username,
+        outreachStatus:
+          authoritativeOutreachStatus,
+        stage:
+          authoritativeStage,
+        lastActivityAt:
+          Math.max(
+            lead.lastActivityAt,
+            outreachActivityAt,
+          ),
         displayName: lead.displayName || canonical.displayName,
         avatarUrl: lead.avatarUrl || canonical.avatarUrl,
         profileUrl: lead.profileUrl || canonical.profileUrl,
-        platform: lead.platform || canonical.platform,
         matchScore: lead.matchScore || canonical.matchScore,
         signal: canonical.signal || lead.signal,
         whyTheyMatch: canonical.whyTheyMatch || lead.whyTheyMatch,
@@ -2677,7 +3018,12 @@ export default function CampaignLeadsPage() {
           lead.sourceLeadId || canonical.sourceLeadId || canonical.id,
       };
     });
-  }, [redditLeads, canonicalLeadDetails]);
+  }, [
+    redditLeads,
+    canonicalLeadDetails,
+    campaignOutreachByLeadId,
+    campaignPlatform,
+  ]);
 
   const enrichedLeads = useMemo(() => {
     const chats =
@@ -2744,13 +3090,24 @@ export default function CampaignLeadsPage() {
           )[0];
 
       const realState =
-        realLeadStageFromChat(
-          lead,
-          relationshipStages[
-            lead.username.toLowerCase()
-          ],
-          matchingChat,
-        );
+        campaignPlatform === "linkedin"
+          ? {
+              stage:
+                lead.stage,
+              outreachStatus:
+                lead.outreachStatus,
+              avatarUrl:
+                lead.avatarUrl,
+              lastActivityAt:
+                lead.lastActivityAt,
+            }
+          : realLeadStageFromChat(
+              lead,
+              relationshipStages[
+                lead.username.toLowerCase()
+              ],
+              matchingChat,
+            );
 
       const interactionEvents: LeadInteractionEvent[] = [];
 
@@ -2928,6 +3285,7 @@ export default function CampaignLeadsPage() {
     evidenceMergedLeads,
     relationshipStages,
     leadChatActivity,
+    campaignPlatform,
   ]);
 
   const filteredLeads = useMemo(() => {
@@ -2944,6 +3302,8 @@ export default function CampaignLeadsPage() {
         view === "sent" &&
         ![
           "sent",
+          "connection_requested",
+          "connection request",
           "replied",
           "interested",
           "qualified",
@@ -3091,8 +3451,8 @@ export default function CampaignLeadsPage() {
 
                     <button
                       type="button"
-                      title="DMs sent"
-                      aria-label="DMs sent"
+                      title="Outreach sent"
+                      aria-label="Outreach sent"
                       className={`segment-button ${
                         view === "sent" ? "active" : ""
                       }`}

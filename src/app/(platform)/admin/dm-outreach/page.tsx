@@ -63,6 +63,7 @@ type DashboardLead = {
 type DashboardCampaign = {
   id: string;
   name: string;
+  platform: "reddit" | "linkedin";
   status: string;
   active: boolean;
   leadsFound: number;
@@ -87,6 +88,7 @@ type DashboardCampaignOutreach = {
   id: string;
   campaignId: string;
   leadId: string;
+  platform: "reddit" | "linkedin" | "";
   status: string;
   sentAtMs: number;
 };
@@ -191,6 +193,25 @@ type FindLeadsAutomaticallyResponse = {
 
 function cleanDashboardString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function isCustomerVisibleOutreachSentStatus(
+  value: unknown,
+) {
+  const status =
+    cleanDashboardString(value).toLowerCase();
+
+  return [
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "replied",
+    "interested",
+    "meeting",
+    "booked",
+  ].includes(status);
 }
 
 function dashboardNumber(value: unknown) {
@@ -638,8 +659,21 @@ function toDashboardCampaign(
     status === "running" ||
     status === "live";
 
+  const rawPlatform =
+    cleanDashboardString(
+      raw.sourcePlatform ||
+        raw.platform ||
+        raw.source,
+    ).toLowerCase();
+
+  const platform: "reddit" | "linkedin" =
+    rawPlatform === "linkedin"
+      ? "linkedin"
+      : "reddit";
+
   return {
     id,
+    platform,
     name:
       cleanDashboardString(
         raw.name ||
@@ -9189,10 +9223,25 @@ function CustomerDmOutreachPage() {
                         data.status,
                       ).toLowerCase();
 
+                    const rawPlatform =
+                      cleanDashboardString(
+                        data.platform ||
+                          data.sourcePlatform ||
+                          data.source,
+                      ).toLowerCase();
+
+                    /*
+                     * A LinkedIn connection request is the first real outreach
+                     * action for a cold prospect. Treat it as Sent in the
+                     * customer-facing dashboard, while the backend can keep the
+                     * precise connection_requested lifecycle state.
+                     */
                     const sentAtMs =
                       dashboardToMillis(
                         data.sentAt ||
                           data.outreachSentAt ||
+                          data.requestedAt ||
+                          data.linkedinInviteSentAt ||
                           data.createdAt ||
                           data.updatedAt,
                       );
@@ -9209,14 +9258,21 @@ function CustomerDmOutreachPage() {
                           data.leadId,
                         ) ||
                         outreachDoc.id,
+                      platform:
+                        rawPlatform === "linkedin"
+                          ? "linkedin"
+                          : rawPlatform === "reddit"
+                            ? "reddit"
+                            : campaign.platform,
                       status,
                       sentAtMs,
                     };
                   })
                   .filter(
                     (item) =>
-                      item.status ===
-                        "sent" &&
+                      isCustomerVisibleOutreachSentStatus(
+                        item.status,
+                      ) &&
                       item.sentAtMs > 0,
                   );
 
@@ -9814,8 +9870,61 @@ function CustomerDmOutreachPage() {
     }
   };
 
+  const dashboardCampaignsWithVisibleSent =
+    useMemo(
+      () =>
+        dashboardCampaigns.map(
+          (campaign) => {
+            const outreach =
+              dashboardCampaignOutreachByCampaign[
+                campaign.id
+              ] || [];
+
+            const visibleSentFromOutreach =
+              new Set(
+                outreach
+                  .filter(
+                    (item) =>
+                      isCustomerVisibleOutreachSentStatus(
+                        item.status,
+                      ),
+                  )
+                  .map(
+                    (item) =>
+                      item.leadId ||
+                      item.id,
+                  ),
+              ).size;
+
+            /*
+             * LinkedIn parent campaign dmsSent remains 0 until an actual DM is
+             * possible. For the customer-facing dashboard, a successful
+             * connection request is still a sent outreach action, so use the
+             * Campaign/Outreach audit records as the visible Sent count.
+             */
+            const visibleSent =
+              campaign.platform === "linkedin"
+                ? Math.max(
+                    campaign.dmsSent,
+                    visibleSentFromOutreach,
+                  )
+                : campaign.dmsSent;
+
+            return {
+              ...campaign,
+              dmsSent:
+                visibleSent,
+            };
+          },
+        ),
+      [
+        dashboardCampaigns,
+        dashboardCampaignOutreachByCampaign,
+      ],
+    );
+
   const campaignDmCount =
-    dashboardCampaigns.reduce(
+    dashboardCampaignsWithVisibleSent.reduce(
       (total, campaign) =>
         total +
         campaign.dmsSent,
@@ -10105,7 +10214,9 @@ function CustomerDmOutreachPage() {
     .flat()
     .forEach((outreach) => {
       if (
-        outreach.status !== "sent" ||
+        !isCustomerVisibleOutreachSentStatus(
+          outreach.status,
+        ) ||
         !outreach.sentAtMs
       ) {
         return;
@@ -10173,7 +10284,9 @@ function CustomerDmOutreachPage() {
     .forEach((lead) => {
       if (
         !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
+        !isCustomerVisibleOutreachSentStatus(
+          lead.outreachStatus,
+        )
       ) {
         return;
       }
@@ -10451,7 +10564,9 @@ function CustomerDmOutreachPage() {
   ];
 
   const activeCampaignCount =
-    dashboardCampaigns.filter((campaign) => campaign.active).length;
+    dashboardCampaignsWithVisibleSent.filter(
+      (campaign) => campaign.active,
+    ).length;
 
   const periodInterestedReplies =
     periodReplies.filter(
@@ -10586,7 +10701,7 @@ function CustomerDmOutreachPage() {
         leadBuckets,
     },
     {
-      label: "DMS SENT",
+      label: "OUTREACH SENT",
       value: String(
         dashboardStats.dmsSent,
       ),
@@ -10624,7 +10739,7 @@ function CustomerDmOutreachPage() {
   ];
 
   const bestPerformingCampaigns =
-    [...dashboardCampaigns]
+    [...dashboardCampaignsWithVisibleSent]
       .filter(
         (campaign) =>
           campaign.dmsSent > 0 ||
@@ -10669,7 +10784,7 @@ function CustomerDmOutreachPage() {
       .toLowerCase();
 
   const visibleCampaigns =
-    dashboardCampaigns.filter(
+    dashboardCampaignsWithVisibleSent.filter(
       (campaign) =>
         !normalizedCampaignSearch ||
         campaign.name
@@ -10685,7 +10800,7 @@ function CustomerDmOutreachPage() {
     );
 
   const hasCampaignActivity =
-    dashboardCampaigns.some(
+    dashboardCampaignsWithVisibleSent.some(
       (campaign) =>
         campaign.dmsSent > 0 ||
         campaign.replies > 0 ||

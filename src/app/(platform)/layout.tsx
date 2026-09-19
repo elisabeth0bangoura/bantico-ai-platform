@@ -71,10 +71,19 @@ function PlatformShell({
   const pathname =
     usePathname();
 
+  /*
+   * IMPORTANT:
+   * Admin customer settings live under /admin/settings/*.
+   * They must use the same SettingsSidebar as normal /settings/* pages.
+   */
   const isSettingsRoute =
     pathname === "/settings" ||
     pathname?.startsWith(
       "/settings/",
+    ) ||
+    pathname === "/admin/settings" ||
+    pathname?.startsWith(
+      "/admin/settings/",
     );
 
   const mainRef =
@@ -344,6 +353,7 @@ function PlatformShell({
       );
 
       sidebarResizeObserver?.disconnect();
+
       bodyMutationObserver?.disconnect();
     };
   }, [pathname]);

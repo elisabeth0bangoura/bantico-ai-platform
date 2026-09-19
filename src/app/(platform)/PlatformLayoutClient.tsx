@@ -58,9 +58,16 @@ function PlatformShell({
   const mainRef = useRef<HTMLElement | null>(null);
   const previousPathnameRef = useRef<string | null>(null);
 
-  const isSettingsRoute =
+  const isCustomerSettingsRoute =
     pathname === "/settings" ||
     pathname?.startsWith("/settings/");
+
+  const isAdminSettingsRoute =
+    pathname === "/admin/settings" ||
+    pathname?.startsWith("/admin/settings/");
+
+  const isSettingsRoute =
+    isCustomerSettingsRoute || isAdminSettingsRoute;
 
   const [sidebarWidth, setSidebarWidth] = useState(
     isSettingsRoute
@@ -112,8 +119,9 @@ function PlatformShell({
   }, [pathname]);
 
   useLayoutEffect(() => {
-    /*
+    /**
      * Settings uses its own dedicated 250px fixed sidebar.
+     * This applies to both /settings/* and /admin/settings/*.
      * Do not run the normal 48px rail measurement there.
      */
     if (isSettingsRoute) {

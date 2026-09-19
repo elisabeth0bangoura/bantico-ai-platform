@@ -3596,6 +3596,7 @@ function DesktopTopHeader() {
   const {
     user: currentUser,
     workspaceName,
+    isInternalAdmin,
   } = useWorkspace();
 
   const section =
@@ -3610,6 +3611,16 @@ function DesktopTopHeader() {
   const avatarSeed =
     currentUser?.uid ||
     accountEmail;
+
+  const settingsAccountHref =
+    isInternalAdmin
+      ? "/admin/settings/account"
+      : "/settings/account";
+
+  const settingsHref =
+    isInternalAdmin
+      ? "/admin/settings"
+      : "/settings";
 
   const [
     roadmapOpen,
@@ -3741,7 +3752,7 @@ function DesktopTopHeader() {
           </button>
 
           <Link
-            href="/settings/account"
+            href={settingsAccountHref}
             className="bantico-global-header-icon-button"
             title="Settings"
             aria-label="Settings"
@@ -3753,7 +3764,7 @@ function DesktopTopHeader() {
           </Link>
 
           <Link
-            href="/settings"
+            href={settingsHref}
             className="bantico-global-header-profile"
             title={accountEmail}
             aria-label={`Account: ${accountEmail}`}

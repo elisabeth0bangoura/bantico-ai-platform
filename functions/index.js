@@ -242,8 +242,29 @@ const {
 } = require("./LinkedIn/LinkedInInboxSync");
 
 
+const {
+  analyzeKnowledgeWebsite,
+} = require("./company_knowledge/knowledgeWebsiteAnalyzer");
+
+
+
+const {
+
+  runLinkedInCampaignOutreach,
+  runLinkedInCampaignOutreachNow,
+} = require("./LinkedIn/runLinkedInCampaignOutreach");
+
+
+
 // Exports
 module.exports = {
+
+  // Run LinkedIn Dm Camapigns
+    runLinkedInCampaignOutreach,
+  runLinkedInCampaignOutreachNow,
+
+// Company Knowledge
+  analyzeKnowledgeWebsite,
 
     //LinkedIn Inbox
   syncLinkedInInbox,

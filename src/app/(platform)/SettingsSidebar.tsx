@@ -381,6 +381,19 @@ function SettingsSidebarItem({
 export default function SettingsSidebar() {
   const pathname = usePathname() || "/settings";
   const shellTopPx = useShellTopPx();
+
+  const isAdminSettingsRoute =
+    pathname === "/admin/settings" ||
+    pathname.startsWith("/admin/settings/");
+
+  const settingsRoute = (href: string) =>
+    isAdminSettingsRoute
+      ? href.replace(/^\/settings/, "/admin/settings")
+      : href;
+
+  const backHref = isAdminSettingsRoute
+    ? "/admin/dashboard"
+    : "/dashboard";
   const { canManageBilling, roleReady } =
     useCanManageBilling();
   const [billingLoading, setBillingLoading] =
@@ -451,7 +464,7 @@ export default function SettingsSidebar() {
             organisationId,
             workspaceId,
             returnUrl:
-              `${window.location.origin}/dashboard`,
+              `${window.location.origin}${backHref}`,
           }),
         });
 
@@ -500,14 +513,19 @@ export default function SettingsSidebar() {
     () =>
       SETTINGS_SECTIONS.map((section) => ({
         ...section,
-        items: section.items.filter((item) => {
-          if (!item.adminOnly) return true;
+        items: section.items
+          .filter((item) => {
+            if (!item.adminOnly) return true;
 
-          // No flash of Billing for non-admin users while role loads.
-          return roleReady && canManageBilling;
-        }),
+            // No flash of Billing for non-admin users while role loads.
+            return roleReady && canManageBilling;
+          })
+          .map((item) => ({
+            ...item,
+            href: settingsRoute(item.href),
+          })),
       })),
-    [canManageBilling, roleReady],
+    [canManageBilling, roleReady, isAdminSettingsRoute],
   );
 
   return (
@@ -522,7 +540,7 @@ export default function SettingsSidebar() {
       >
         <div className="flex h-[44px] shrink-0 items-center px-[8px]">
           <Link
-            href="/dashboard"
+            href={backHref}
             className="inline-flex h-[28px] min-w-0 items-center gap-[7px] rounded-[6px] px-[6px] text-[13px] font-medium text-[#4D4D4D] transition-colors hover:bg-black/[0.045] hover:text-[#272727]"
           >
             <ArrowLeft
@@ -575,7 +593,7 @@ export default function SettingsSidebar() {
 
       <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center border-b border-[#E7E7E7] bg-[#F4F4F3] px-3 md:hidden">
         <Link
-          href="/dashboard"
+          href={backHref}
           className="inline-flex h-[30px] items-center gap-2 rounded-[6px] px-2 text-[13px] font-medium text-[#404040] hover:bg-black/[0.045]"
         >
           <ArrowLeft

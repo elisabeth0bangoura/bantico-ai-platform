@@ -3,20 +3,23 @@
 
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
   collection,
   doc,
+  getDocs,
   onSnapshot,
+  serverTimestamp,
+  updateDoc,
   query as firestoreQuery,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 
-import { User as UserIcon } from "lucide-react";
-
-import { db } from "@/lib/firebaseClient";
+import { auth, db } from "@/lib/firebaseClient";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { Play, Square, User as UserIcon } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../WorkspaceContext";
 
@@ -83,6 +86,7 @@ type RedditLead = {
   messageCount: number;
   stage: LeadStage;
   outreachStatus: string;
+  excluded: boolean;
   campaignId?: string;
   outreachSentAtMs: number;
   createdAtMs: number;
@@ -650,7 +654,8 @@ img {
     minmax(220px,1.5fr)
     minmax(150px,1fr)
     110px
-    64px;
+    64px
+    86px;
   align-items:center;
   gap:16px;
   background:#fafafa;
@@ -665,6 +670,50 @@ img {
 
 .leads-table-head > :last-child {
   text-align:right;
+}
+
+.lead-actions {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+}
+
+.lead-exclude-button {
+  height:26px;
+  padding:0 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  font-weight:500;
+  cursor:pointer;
+  transition:background .12s ease,border-color .12s ease,color .12s ease,opacity .12s ease;
+}
+
+.lead-exclude-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.16);
+  color:var(--fg-4);
+}
+
+.lead-exclude-button:focus-visible {
+  outline:2px solid rgba(145,141,246,.32);
+  outline-offset:1px;
+}
+
+.lead-exclude-button:disabled {
+  cursor:not-allowed;
+  opacity:.5;
+}
+
+.leads-exclude-error {
+  margin:-6px 0 14px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
 }
 
 .list-section {
@@ -728,7 +777,8 @@ img {
     minmax(220px,1.5fr)
     minmax(150px,1fr)
     110px
-    64px;
+    64px
+    86px;
   align-items:center;
   gap:16px;
   overflow:hidden;
@@ -769,9 +819,20 @@ img {
   display:flex;
   flex-direction:column;
   align-items:flex-start;
-  justify-content:center;
   gap:0;
   overflow:hidden;
+}
+
+.lead-subline {
+  max-width:100%;
+  margin-top:1px;
+  color:var(--fg-2);
+  font-size:10px;
+  line-height:13px;
+  font-weight:425;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 
 .lead-name {
@@ -789,41 +850,6 @@ img {
 .lead-row:focus-visible .lead-name,
 .lead-row:focus-within .lead-name {
   text-decoration:none;
-}
-
-.lead-subline {
-  width:100%;
-  margin-top:1px;
-  overflow:hidden;
-  color:var(--fg-2);
-  font-size:10px;
-  line-height:13px;
-  font-weight:400;
-  white-space:nowrap;
-  text-overflow:ellipsis;
-}
-
-.linkedin-avatar-fallback {
-  width:22px;
-  height:22px;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  border-radius:999px;
-  background:var(--bg-3);
-  color:var(--fg-2);
-}
-
-.linkedin-mark {
-  width:15px;
-  height:15px;
-  border-radius:2px;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  background:#0a66c2;
-  color:#fff;
-  flex-shrink:0;
 }
 
 .source-column {
@@ -859,6 +885,29 @@ img {
   background:#ff4500;
   color:#fff;
   flex-shrink:0;
+}
+
+.linkedin-mark {
+  width:15px;
+  height:15px;
+  border-radius:3px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:#0a66c2;
+  color:#fff;
+  flex-shrink:0;
+}
+
+.linkedin-avatar-fallback {
+  width:22px;
+  height:22px;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--bg-3);
+  color:var(--fg-2);
 }
 
 .stage-column {
@@ -903,7 +952,7 @@ img {
 
 @media (max-width:767px) {
   .leads-table-head {
-    grid-template-columns:minmax(180px,1fr) 90px 52px;
+    grid-template-columns:minmax(180px,1fr) 90px 52px 72px;
   }
 
   .leads-table-head .source-head {
@@ -911,7 +960,7 @@ img {
   }
 
   .lead-row-inner {
-    grid-template-columns:minmax(180px,1fr) 90px 52px;
+    grid-template-columns:minmax(180px,1fr) 90px 52px 72px;
   }
 
   .source-column {
@@ -1002,6 +1051,10 @@ img {
     gap:10px;
   }
 
+  .leads-summary-actions {
+    gap:8px;
+  }
+
   .source-column {
     display:none;
   }
@@ -1069,6 +1122,12 @@ img {
   font-weight:500;
 }
 
+.leads-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
 .leads-sync-status {
   display:inline-flex;
   align-items:center;
@@ -1082,23 +1141,77 @@ img {
   width:7px;
   height:7px;
   border-radius:999px;
-  background:var(--gray-3);
+  background:var(--fg-1);
 }
 
-.leads-sync-status.is-live .leads-sync-dot {
+.leads-sync-dot.live {
   background:var(--green-4);
 }
 
-.leads-sync-status.is-ready .leads-sync-dot {
-  background:#f0b429;
+.leads-discovery-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
 }
 
-.leads-sync-status.is-disconnected .leads-sync-dot {
-  background:var(--gray-3);
+.leads-discovery-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s ease,opacity .15s ease;
 }
 
-.leads-sync-status.is-loading .leads-sync-dot {
-  background:var(--gray-3);
+.leads-discovery-switch-button:hover,
+.leads-discovery-switch-button.active {
+  color:var(--fg-4);
+}
+
+.leads-discovery-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.leads-discovery-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
+}
+
+.leads-discovery-switch-pill.run {
+  right:35px;
+}
+
+.leads-discovery-switch-pill.stop {
+  right:1px;
+}
+
+.leads-discovery-error {
+  margin-top:10px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
 }
 
 .leads-metrics-scroll {
@@ -1604,6 +1717,10 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Sending";
   }
 
+  if (outreachStatus === "excluded") {
+    return "Excluded";
+  }
+
   if (
     outreachStatus === "failed" ||
     outreachStatus === "send_blocked" ||
@@ -1692,11 +1809,7 @@ function mapRedditLeadDocument(
     ]);
 
   const username = isLinkedIn
-    ? rawDisplayName ||
-      [readString(data.firstName), readString(data.lastName)]
-        .filter(Boolean)
-        .join(" ") ||
-      "LinkedIn prospect"
+    ? rawDisplayName || "LinkedIn prospect"
     : normalizeRedditUsername(
         readString(data.redditUsername) ||
           readString(data.username) ||
@@ -1715,8 +1828,6 @@ function mapRedditLeadDocument(
   const linkedinProfileUrl =
     readString(data.linkedinProfileUrl) ||
     readString(data.linkedin_profile_url) ||
-    readString(data.publicProfileUrl) ||
-    readString(data.public_profile_url) ||
     (isLinkedIn ? readString(data.profileUrl) : "");
 
   const redditProfileUrl = normalizeRedditUrl(
@@ -1736,8 +1847,7 @@ function mapRedditLeadDocument(
         readString(data.avatarUrl) ||
           readString(data.publicPictureUrl) ||
           readString(data.public_picture_url) ||
-          readString(data.profilePictureUrl) ||
-          readString(data.profile_picture_url),
+          readString(data.profilePictureUrl),
       ) ||
       extractStoredAvatarUrl(data),
     profileUrl:
@@ -1758,24 +1868,18 @@ function mapRedditLeadDocument(
       undefined,
     linkedinId:
       readString(data.linkedinId) ||
-      readString(data.linkedin_id) ||
       undefined,
     linkedinProfileUrl:
       linkedinProfileUrl ||
       undefined,
     linkedinPublicIdentifier:
       readString(data.linkedinPublicIdentifier) ||
-      readString(data.linkedin_public_identifier) ||
-      readString(data.publicIdentifier) ||
-      readString(data.public_identifier) ||
       undefined,
     firstName:
       readString(data.firstName) ||
-      readString(data.first_name) ||
       undefined,
     lastName:
       readString(data.lastName) ||
-      readString(data.last_name) ||
       undefined,
     summary:
       readString(data.summary) ||
@@ -1787,45 +1891,32 @@ function mapRedditLeadDocument(
       undefined,
     jobTitle:
       readString(data.jobTitle) ||
-      readString(data.job_title) ||
       undefined,
     companyName:
       readString(data.companyName) ||
-      readString(data.company_name) ||
       undefined,
     companyId:
       readString(data.companyId) ||
-      readString(data.company_id) ||
       undefined,
     companyLogoUrl:
-      normalizeAvatarUrl(
-        readString(data.companyLogoUrl) ||
-          readString(data.company_logo_url),
-      ) ||
+      normalizeAvatarUrl(readString(data.companyLogoUrl)) ||
       undefined,
     followerCount:
       readNumber(data.followerCount) ||
-      readNumber(data.follower_count) ||
       undefined,
     connectionsCount:
       readNumber(data.connectionsCount) ||
-      readNumber(data.connections_count) ||
       undefined,
     isOpenProfile:
       typeof data.isOpenProfile === "boolean"
         ? data.isOpenProfile
-        : typeof data.is_open_profile === "boolean"
-          ? data.is_open_profile
-          : undefined,
+        : undefined,
     isPremium:
       typeof data.isPremium === "boolean"
         ? data.isPremium
-        : typeof data.is_premium === "boolean"
-          ? data.is_premium
-          : undefined,
+        : undefined,
     networkDistance:
       readString(data.networkDistance) ||
-      readString(data.network_distance) ||
       undefined,
     websites:
       Array.isArray(data.websites)
@@ -1861,6 +1952,10 @@ function mapRedditLeadDocument(
     outreachStatus:
       readString(data.outreachStatus).toLowerCase() ||
       "not_started",
+    excluded:
+      data.excluded === true ||
+      data.excludedFromOutreach === true ||
+      readString(data.outreachStatus).toLowerCase() === "excluded",
     campaignId:
       readString(data.campaignId) || undefined,
     outreachSentAtMs:
@@ -1892,11 +1987,8 @@ function mapRedditLeadDocument(
     sourceTitle:
       bestEvidence?.title ||
       readString(data.sourceTitle) ||
-      (isLinkedIn
-        ? readString(data.headline) ||
-          readString(data.jobTitle) ||
-          undefined
-        : undefined),
+      readString(data.headline) ||
+      undefined,
     sourceUrl:
       bestEvidence?.url ||
       (isLinkedIn
@@ -2251,6 +2343,7 @@ function displayStage(stage: LeadStage) {
   if (normalized === "replied") return "Replied";
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
+  if (normalized === "excluded") return "Excluded";
   if (normalized === "failed") return "Failed";
   if (
     normalized === "new lead" ||
@@ -2409,37 +2502,19 @@ const MeetingIcon = () => (
 );
 
 const RedditIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-    <path
-      d="M12.72 7.22c.79 0 1.43.64 1.43 1.43 0 .5-.26.94-.65 1.2.03.17.05.34.05.51 0 2.15-2.48 3.89-5.54 3.89s-5.54-1.74-5.54-3.89c0-.18.02-.35.05-.52a1.43 1.43 0 1 1 1.63-2.3c.98-.67 2.32-1.08 3.8-1.09l.72-3.34 2.35.5a1.2 1.2 0 1 1-.16.74l-1.52-.32-.52 2.43c1.42.1 2.69.52 3.63 1.16.08-.2.2-.4.37-.56.26-.22.58-.34.92-.34Z"
-      fill="currentColor"
-    />
-    <circle cx="5.58" cy="9.72" r=".82" fill="#ff4500" />
-    <circle cx="10.42" cy="9.72" r=".82" fill="#ff4500" />
-    <path
-      d="M5.62 11.54c.7.53 1.48.78 2.38.78.91 0 1.71-.27 2.4-.8"
-      stroke="#ff4500"
-      strokeWidth=".85"
-      strokeLinecap="round"
-    />
-  </svg>
+ <img src={"/52053.png"} />
 );
 
+
+
 const LinkedInIcon = () => (
-  <svg
-    width="13"
-    height="13"
-    viewBox="0 0 16 16"
-    fill="none"
-    aria-hidden="true"
-  >
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
     <path
       d="M3.19 5.39H.53V14h2.66V5.39ZM1.86 1A1.54 1.54 0 1 0 1.86 4.08 1.54 1.54 0 0 0 1.86 1ZM14.47 9.07c0-2.59-1.38-3.79-3.23-3.79-1.49 0-2.15.82-2.52 1.39V5.39H6.06V14h2.66V9.74c0-1.12.21-2.2 1.6-2.2 1.37 0 1.39 1.28 1.39 2.27V14h2.66V9.07Z"
       fill="currentColor"
     />
   </svg>
 );
-
 
 
 
@@ -2453,8 +2528,7 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
     setFailed(false);
   }, [lead.avatarUrl]);
 
-  const isLinkedIn =
-    (lead.platform || "reddit").toLowerCase() === "linkedin";
+  const isLinkedIn = lead.platform === "linkedin";
 
   if (isLinkedIn && (!lead.avatarUrl || failed)) {
     return (
@@ -2503,30 +2577,31 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
 function LeadRow({
   lead,
   onOpen,
+  onExclude,
+  excluding,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
+  onExclude: (lead: RedditLead) => void;
+  excluding: boolean;
 }) {
-  const isLinkedIn =
-    (lead.platform || "reddit").toLowerCase() === "linkedin";
-
+  const isLinkedIn = lead.platform === "linkedin";
   const leadLabel = isLinkedIn
     ? lead.displayName || lead.username
     : `u/${lead.username}`;
 
-  const linkedInSubline = isLinkedIn
-    ? [lead.jobTitle, lead.companyName]
-        .filter(Boolean)
-        .join(" · ") ||
-      lead.headline ||
-      ""
-    : "";
-
   return (
-    <button
-      type="button"
+    <div
       className="lead-row"
+      role="button"
+      tabIndex={0}
       onClick={() => onOpen(lead)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen(lead);
+        }
+      }}
       aria-label={`Open lead details for ${leadLabel}`}
     >
       <div className="lead-row-inner">
@@ -2537,9 +2612,13 @@ function LeadRow({
 
           <div className="lead-name-wrap">
             <h2 className="lead-name">{leadLabel}</h2>
-            {linkedInSubline ? (
+            {isLinkedIn && (lead.jobTitle || lead.companyName || lead.headline) ? (
               <div className="lead-subline">
-                {linkedInSubline}
+                {lead.jobTitle || lead.companyName
+                  ? [lead.jobTitle, lead.companyName]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : lead.headline}
               </div>
             ) : null}
           </div>
@@ -2561,8 +2640,25 @@ function LeadRow({
         <span className="time-column">
           {formatAge(lead.foundAtMs)}
         </span>
+
+        <div className="lead-actions">
+          <button
+            type="button"
+            className="lead-exclude-button"
+            disabled={excluding}
+            onClick={(event) => {
+              event.stopPropagation();
+              onExclude(lead);
+            }}
+            onKeyDown={(event) => event.stopPropagation()}
+            aria-label={`Exclude ${leadLabel} from outreach`}
+            title="Exclude from outreach"
+          >
+            {excluding ? "Excluding…" : "Exclude"}
+          </button>
+        </div>
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -2570,10 +2666,14 @@ function LeadSection({
   title,
   leads,
   onOpen,
+  onExclude,
+  excludingLeadId,
 }: {
   title: string;
   leads: RedditLead[];
   onOpen: (lead: RedditLead) => void;
+  onExclude: (lead: RedditLead) => void;
+  excludingLeadId: string;
 }) {
   if (!leads.length) return null;
 
@@ -2588,6 +2688,8 @@ function LeadSection({
           key={lead.id}
           lead={lead}
           onOpen={onOpen}
+          onExclude={onExclude}
+          excluding={excludingLeadId === lead.id}
         />
       ))}
     </section>
@@ -2599,14 +2701,12 @@ type LeadMetricChartProps = {
   values: number[];
   labels: string[];
   seriesLabel: string;
-  emptyText?: string;
 };
 
 function LeadMetricChart({
   values,
   labels,
   seriesLabel,
-  emptyText = "No activity yet",
 }: LeadMetricChartProps) {
   const [activeIndex, setActiveIndex] =
     useState<number | null>(null);
@@ -2619,7 +2719,7 @@ function LeadMetricChart({
   if (maxValue <= 0) {
     return (
       <div className="leads-no-data">
-        {emptyText}
+        No activity yet
       </div>
     );
   }
@@ -2776,7 +2876,1755 @@ function LeadMetricChart({
   );
 }
 
-export default function LeadsPage() {
+
+type AdminLeadBaseRow = {
+  id: string;
+  organisationId: string;
+  workspaceId: string;
+  companyName: string;
+  running: boolean;
+  total: number;
+  notSent: number;
+  sent: number;
+  replies: number;
+  interested: number;
+  meetings: number;
+  lastFoundAtMs: number;
+};
+
+type FindLeadsAutomaticallyResponse = {
+  skipped?: boolean;
+  reason?: string;
+  resultCount?: number;
+  leads?: unknown[];
+  aiCreditsBypassed?: boolean;
+  creditsCharged?: number;
+};
+
+function adminLeadCompanyName(
+  workspaceData: Record<string, unknown>,
+  organisationData: Record<string, unknown>,
+  workspaceId: string,
+) {
+  return (
+    readString(workspaceData.companyName) ||
+    readString(workspaceData.businessName) ||
+    readString(workspaceData.name) ||
+    readString(organisationData.companyName) ||
+    readString(organisationData.businessName) ||
+    readString(organisationData.name) ||
+    workspaceId
+  );
+}
+
+function adminLeadAge(timestampMs: number) {
+  if (!timestampMs) return "—";
+
+  const diff = Math.max(0, Date.now() - timestampMs);
+  const minutes = Math.floor(diff / 60_000);
+
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+
+  return `${Math.floor(days / 30)}mo`;
+}
+
+function summarizeAdminLeadDocuments(
+  documents: QueryDocumentSnapshot<DocumentData>[],
+) {
+  const leads = documents
+    .map(mapRedditLeadDocument)
+    .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded);
+
+  const sent = leads.filter(
+    (lead) =>
+      lead.outreachSentAtMs > 0 ||
+      outreachLifecycleRank(lead.stage) >=
+        outreachLifecycleRank("Sent"),
+  ).length;
+
+  const replies = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Replied"),
+  ).length;
+
+  const interested = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Qualified"),
+  ).length;
+
+  const meetings = leads.filter(
+    (lead) =>
+      outreachLifecycleRank(lead.stage) >=
+      outreachLifecycleRank("Meeting"),
+  ).length;
+
+  const lastFoundAtMs = Math.max(
+    0,
+    ...leads.map(
+      (lead) =>
+        lead.foundAtMs ||
+        lead.createdAtMs ||
+        lead.lastActivityAt ||
+        0,
+    ),
+  );
+
+  return {
+    total: leads.length,
+    notSent: Math.max(0, leads.length - sent),
+    sent,
+    replies,
+    interested,
+    meetings,
+    lastFoundAtMs,
+  };
+}
+
+function leadDiscoveryErrorMessage(
+  reason: string,
+) {
+  if (reason === "reddit_not_connected") {
+    return "Reddit is not connected for this base.";
+  }
+
+  if (reason === "business_profile_missing") {
+    return "This base is missing its Business Profile.";
+  }
+
+  if (reason === "no_search_signals") {
+    return "Bantico could not create search signals for this base.";
+  }
+
+  if (reason === "workspace_not_found") {
+    return "The customer workspace could not be found.";
+  }
+
+  return "Lead discovery was skipped.";
+}
+
+type SetLeadDiscoveryEnabledResponse = {
+  success?: boolean;
+  enabled?: boolean;
+  state?: string;
+  runNow?: boolean;
+  internalAdmin?: boolean;
+  runResult?: FindLeadsAutomaticallyResponse;
+  error?: {
+    message?: string;
+    reason?: string;
+    stage?: string;
+  };
+};
+
+function getLeadDiscoveryCallableErrorMessage(
+  error: unknown,
+) {
+  if (
+    error &&
+    typeof error === "object"
+  ) {
+    const candidate =
+      error as {
+        message?: unknown;
+        code?: unknown;
+        details?: unknown;
+      };
+
+    const details =
+      candidate.details &&
+      typeof candidate.details ===
+        "object"
+        ? (candidate.details as {
+            originalError?: unknown;
+            reason?: unknown;
+            stage?: unknown;
+          })
+        : {};
+
+    const originalError =
+      typeof details.originalError ===
+      "string"
+        ? details.originalError.trim()
+        : "";
+
+    if (originalError) {
+      return originalError;
+    }
+
+    const reason =
+      typeof details.reason ===
+      "string"
+        ? details.reason.trim()
+        : "";
+
+    if (reason) {
+      return leadDiscoveryErrorMessage(
+        reason,
+      );
+    }
+
+    const message =
+      typeof candidate.message ===
+      "string"
+        ? candidate.message.trim()
+        : "";
+
+    if (
+      message &&
+      message !== "INTERNAL" &&
+      message !== "internal"
+    ) {
+      return message;
+    }
+
+    const code =
+      typeof candidate.code ===
+      "string"
+        ? candidate.code.trim()
+        : "";
+
+    if (code) {
+      const cleanCode =
+        code.replace(
+          /^functions\//,
+          "",
+        );
+
+      if (
+        cleanCode === "not-found"
+      ) {
+        return "setLeadDiscoveryEnabled is not deployed in europe-west1.";
+      }
+
+      return cleanCode;
+    }
+  }
+
+  return "Lead discovery failed.";
+}
+
+async function setAdminLeadDiscoveryEnabled({
+  organisationId,
+  workspaceId,
+  enabled,
+  runNow = false,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  enabled: boolean;
+  runNow?: boolean;
+}) {
+  const currentUser =
+    auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error(
+      "You are signed out.",
+    );
+  }
+
+  const functions =
+    getFunctions(
+      auth.app,
+      "europe-west1",
+    );
+
+  const setLeadDiscoveryEnabled =
+    httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+        enabled: boolean;
+        runNow: boolean;
+      },
+      SetLeadDiscoveryEnabledResponse
+    >(
+      functions,
+      "setLeadDiscoveryEnabled",
+      {
+        timeout: 330_000,
+      },
+    );
+
+  try {
+    const response =
+      await setLeadDiscoveryEnabled({
+        organisationId,
+        workspaceId,
+        enabled,
+        runNow,
+      });
+
+    const data =
+      response.data || {};
+
+    if (
+      data.success === false
+    ) {
+      const reason =
+        String(
+          data.error?.reason ||
+            data.runResult?.reason ||
+            "",
+        );
+
+      const message =
+        String(
+          data.error?.message ||
+            "",
+        ).trim();
+
+      const stage =
+        String(
+          data.error?.stage ||
+            "",
+        ).trim();
+
+      throw new Error(
+        message ||
+          (
+            stage
+              ? `Lead discovery failed during ${stage}: ${reason || "unknown_error"}.`
+              : leadDiscoveryErrorMessage(
+                  reason,
+                )
+          ),
+      );
+    }
+
+    if (
+      data.runResult?.skipped
+    ) {
+      throw new Error(
+        leadDiscoveryErrorMessage(
+          String(
+            data.runResult.reason ||
+              "",
+          ),
+        ),
+      );
+    }
+
+    return data;
+  } catch (error) {
+    throw new Error(
+      getLeadDiscoveryCallableErrorMessage(
+        error,
+      ),
+    );
+  }
+}
+
+
+type DiscoverLinkedInLeadsResponse = {
+  success?: boolean;
+  resultCount?: number;
+  rawResultCount?: number;
+};
+
+async function runLinkedInLeadDiscovery({
+  organisationId,
+  workspaceId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  const functions = getFunctions(
+    auth.app,
+    "europe-west3",
+  );
+
+  const discoverLinkedInLeads = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      maxSearches?: number;
+      maxResults?: number;
+    },
+    DiscoverLinkedInLeadsResponse
+  >(
+    functions,
+    "discoverLinkedInLeads",
+    {
+      timeout: 190_000,
+    },
+  );
+
+  const response = await discoverLinkedInLeads({
+    organisationId,
+    workspaceId,
+  });
+
+  if (response.data?.success === false) {
+    throw new Error("LinkedIn lead discovery failed.");
+  }
+
+  return response.data || {};
+}
+
+
+const adminLeadsCss = `
+.admin-leads-page {
+  width:100%;
+  min-height:100dvh;
+  padding:58px 28px 96px;
+  background:#fff;
+  color:#181925;
+}
+
+.admin-leads-header {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+}
+
+.admin-leads-title {
+  margin:0;
+  color:#181925;
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.admin-leads-subtitle {
+  margin:4px 0 0;
+  color:#999;
+  font-size:14px;
+  line-height:20px;
+}
+
+.admin-leads-summary {
+  margin-top:44px;
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:26px;
+  color:#666;
+  font-size:14px;
+  line-height:20px;
+}
+
+.admin-leads-summary strong {
+  color:#181925;
+  font-weight:500;
+}
+
+.admin-leads-cards {
+  margin-top:22px;
+  display:grid;
+  grid-template-columns:repeat(6,minmax(0,1fr));
+  gap:8px;
+}
+
+.admin-leads-card {
+  min-height:100px;
+  padding:14px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  background:#fff;
+}
+
+.admin-leads-card-label {
+  color:#999;
+  font-family:var(--font-mono,SF Mono,Menlo,monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-leads-card-value {
+  margin-top:18px;
+  color:#181925;
+  font-size:20px;
+  line-height:26px;
+  font-weight:500;
+}
+
+.admin-leads-section {
+  margin-top:38px;
+}
+
+.admin-leads-section-heading {
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:20px;
+}
+
+.admin-leads-section-title {
+  margin:0;
+  color:#181925;
+  font-size:15px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.admin-leads-section-copy {
+  margin:2px 0 0;
+  color:#999;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-leads-count {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-toolbar {
+  margin-top:16px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.admin-leads-search {
+  width:260px;
+  height:32px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  outline:none;
+  background:#fff;
+  color:#181925;
+  font-size:12px;
+  line-height:18px;
+}
+
+.admin-leads-search::placeholder {
+  color:#b3b3b3;
+}
+
+.admin-leads-search:focus {
+  border-color:rgba(24,25,37,.20);
+}
+
+.admin-leads-global {
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.admin-leads-global-label {
+  color:#999;
+  font-size:11px;
+  line-height:16px;
+  white-space:nowrap;
+}
+
+.admin-leads-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:rgba(0,0,0,.03);
+  width:max-content;
+}
+
+.admin-leads-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:#999;
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.admin-leads-switch-button:hover,
+.admin-leads-switch-button.active {
+  color:#181925;
+}
+
+.admin-leads-switch-button:disabled {
+  cursor:default;
+  opacity:.45;
+}
+
+.admin-leads-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:#fff;
+  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
+  transition:left .2s ease,right .2s ease;
+}
+
+.admin-leads-switch-pill.run {
+  right:35px;
+}
+
+.admin-leads-switch-pill.stop {
+  right:1px;
+}
+
+.admin-leads-error {
+  margin-top:10px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-table {
+  margin-top:16px;
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  background:#fff;
+}
+
+.admin-leads-table-head,
+.admin-leads-row {
+  display:grid;
+  grid-template-columns:minmax(210px,1.4fr) 104px 76px 76px 76px 82px 86px 90px 90px;
+  align-items:center;
+  gap:14px;
+  padding:0 13px;
+}
+
+.admin-leads-table-head {
+  min-height:36px;
+  border-bottom:1px solid rgba(24,25,37,.08);
+  background:#fafafa;
+  color:#999;
+  font-family:var(--font-mono,SF Mono,Menlo,monospace);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.admin-leads-row {
+  min-height:46px;
+  border-bottom:1px solid rgba(24,25,37,.06);
+  outline:none;
+  background:#fff;
+  color:#666;
+  font-size:12px;
+  line-height:18px;
+  cursor:pointer;
+  transition:background .12s ease;
+}
+
+.admin-leads-row:last-child {
+  border-bottom:0;
+}
+
+.admin-leads-row:hover {
+  background:#fafafa;
+}
+
+.admin-leads-name {
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  color:#181925;
+  font-weight:500;
+}
+
+.admin-leads-status {
+  width:max-content;
+  min-height:22px;
+  padding:0 7px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:#666;
+  font-size:11px;
+  line-height:16px;
+}
+
+.admin-leads-status-dot {
+  width:6px;
+  height:6px;
+  border-radius:999px;
+  background:#b3b3b3;
+}
+
+.admin-leads-status-dot.live {
+  background:#33c758;
+}
+
+.admin-leads-status-dot.scanning {
+  background:#ffa600;
+}
+
+.admin-leads-number {
+  color:#181925;
+  font-variant-numeric:tabular-nums;
+}
+
+.admin-leads-muted {
+  color:#666;
+}
+
+.admin-leads-empty {
+  padding:44px 20px;
+  color:#999;
+  font-size:13px;
+  line-height:20px;
+  text-align:center;
+}
+
+@media (max-width:1100px) {
+  .admin-leads-cards {
+    grid-template-columns:repeat(3,minmax(0,1fr));
+  }
+
+  .admin-leads-table {
+    overflow-x:auto;
+  }
+
+  .admin-leads-table-head,
+  .admin-leads-row {
+    min-width:1050px;
+  }
+}
+
+@media (max-width:767px) {
+  .admin-leads-page {
+    padding-inline:16px;
+  }
+
+  .admin-leads-cards {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+
+  .admin-leads-toolbar {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .admin-leads-search {
+    width:100%;
+  }
+
+  .admin-leads-global {
+    width:100%;
+    justify-content:flex-end;
+  }
+}
+`;
+
+function AdminLeadsOverview() {
+  const router = useRouter();
+
+  const {
+    isInternalAdmin,
+    enterCustomerBase,
+  } = useWorkspace();
+
+  const [bases, setBases] =
+    useState<AdminLeadBaseRow[]>([]);
+  const [loading, setLoading] =
+    useState(true);
+  const [error, setError] =
+    useState("");
+  const [query, setQuery] =
+    useState("");
+  const [savingId, setSavingId] =
+    useState("");
+  const [
+    generatingIds,
+    setGeneratingIds,
+  ] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const loadBaseMetrics = async (
+    organisationId: string,
+    workspaceId: string,
+  ) => {
+    const leadsSnapshot = await getDocs(
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Leads",
+      ),
+    );
+
+    return summarizeAdminLeadDocuments(
+      leadsSnapshot.docs,
+    );
+  };
+
+  const refreshBaseMetrics = async (
+    baseId: string,
+    organisationId: string,
+    workspaceId: string,
+  ) => {
+    try {
+      const metrics =
+        await loadBaseMetrics(
+          organisationId,
+          workspaceId,
+        );
+
+      setBases((current) =>
+        current.map((base) =>
+          base.id === baseId
+            ? {
+                ...base,
+                ...metrics,
+              }
+            : base,
+        ),
+      );
+    } catch (refreshError) {
+      console.error(
+        "[Bantico Admin Leads] Could not refresh base lead metrics:",
+        refreshError,
+      );
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!isInternalAdmin) {
+      setBases([]);
+      setLoading(false);
+      return;
+    }
+
+    const loadAllBases = async () => {
+      setLoading(true);
+      setError("");
+
+      try {
+        const organisations =
+          await getDocs(
+            collection(
+              db,
+              "Organisation",
+            ),
+          );
+
+        const nextBases:
+          AdminLeadBaseRow[] = [];
+
+        for (
+          const organisationDocument of
+            organisations.docs
+        ) {
+          const organisationId =
+            organisationDocument.id;
+
+          const organisationData =
+            organisationDocument.data() as Record<
+              string,
+              unknown
+            >;
+
+          const workspaces =
+            await getDocs(
+              collection(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+              ),
+            );
+
+          for (
+            const workspaceDocument of
+              workspaces.docs
+          ) {
+            const workspaceId =
+              workspaceDocument.id;
+
+            const workspaceData =
+              workspaceDocument.data() as Record<
+                string,
+                unknown
+              >;
+
+            const metrics =
+              await loadBaseMetrics(
+                organisationId,
+                workspaceId,
+              );
+
+            nextBases.push({
+              id:
+                `${organisationId}:${workspaceId}`,
+              organisationId,
+              workspaceId,
+              companyName:
+                adminLeadCompanyName(
+                  workspaceData,
+                  organisationData,
+                  workspaceId,
+                ),
+              running:
+                workspaceData.leadDiscoveryEnabled ===
+                true,
+              ...metrics,
+            });
+          }
+        }
+
+        nextBases.sort(
+          (first, second) =>
+            second.lastFoundAtMs -
+              first.lastFoundAtMs ||
+            first.companyName.localeCompare(
+              second.companyName,
+            ),
+        );
+
+        if (!cancelled) {
+          setBases(nextBases);
+        }
+      } catch (loadError) {
+        console.error(
+          "[Bantico Admin Leads] Could not load all customer bases:",
+          loadError,
+        );
+
+        if (!cancelled) {
+          setBases([]);
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load Leads.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void loadAllBases();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isInternalAdmin]);
+
+  const visibleBases = useMemo(() => {
+    const normalized =
+      query.trim().toLowerCase();
+
+    if (!normalized) {
+      return bases;
+    }
+
+    return bases.filter((base) =>
+      base.companyName
+        .toLowerCase()
+        .includes(normalized),
+    );
+  }, [bases, query]);
+
+  const totals = useMemo(() => {
+    return bases.reduce(
+      (summary, base) => {
+        summary.total += base.total;
+        summary.notSent += base.notSent;
+        summary.sent += base.sent;
+        summary.replies += base.replies;
+        summary.interested +=
+          base.interested;
+
+        if (base.running) {
+          summary.activeBases += 1;
+        }
+
+        return summary;
+      },
+      {
+        activeBases: 0,
+        total: 0,
+        notSent: 0,
+        sent: 0,
+        replies: 0,
+        interested: 0,
+      },
+    );
+  }, [bases]);
+
+  const allRunning =
+    bases.length > 0 &&
+    bases.every(
+      (base) => base.running,
+    );
+
+  const startGenerationForBase =
+    async (
+      base: AdminLeadBaseRow,
+    ) => {
+      setGeneratingIds(
+        (current) => {
+          const next =
+            new Set(current);
+          next.add(base.id);
+          return next;
+        },
+      );
+
+      try {
+        await setAdminLeadDiscoveryEnabled({
+          organisationId:
+            base.organisationId,
+          workspaceId:
+            base.workspaceId,
+          enabled:
+            true,
+          runNow:
+            true,
+        });
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      true,
+                  }
+                : candidate,
+          ),
+        );
+
+        await refreshBaseMetrics(
+          base.id,
+          base.organisationId,
+          base.workspaceId,
+        );
+      } catch (
+        generationError
+      ) {
+        console.warn(
+          `[Bantico Admin Leads] Lead generation failed for ${base.companyName}:`,
+          generationError,
+        );
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      false,
+                  }
+                : candidate,
+          ),
+        );
+
+        setError(
+          generationError instanceof
+          Error
+            ? `${base.companyName}: ${generationError.message}`
+            : `Could not generate leads for ${base.companyName}.`,
+        );
+      } finally {
+        setGeneratingIds(
+          (current) => {
+            const next =
+              new Set(current);
+            next.delete(base.id);
+            return next;
+          },
+        );
+      }
+    };
+
+  const setBaseRunning = async (
+    event:
+      React.MouseEvent<HTMLButtonElement>,
+    base: AdminLeadBaseRow,
+    nextRunning: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (
+      savingId === base.id ||
+      generatingIds.has(
+        base.id,
+      ) ||
+      base.running ===
+        nextRunning
+    ) {
+      return;
+    }
+
+    setSavingId(base.id);
+    setError("");
+
+    try {
+      if (nextRunning) {
+        await startGenerationForBase(
+          base,
+        );
+      } else {
+        await setAdminLeadDiscoveryEnabled({
+          organisationId:
+            base.organisationId,
+          workspaceId:
+            base.workspaceId,
+          enabled:
+            false,
+          runNow:
+            false,
+        });
+
+        setBases((current) =>
+          current.map(
+            (candidate) =>
+              candidate.id ===
+              base.id
+                ? {
+                    ...candidate,
+                    running:
+                      false,
+                  }
+                : candidate,
+          ),
+        );
+      }
+    } catch (saveError) {
+      console.warn(
+        "[Bantico Admin Leads] Could not update lead discovery:",
+        saveError,
+      );
+
+      setError(
+        saveError instanceof Error
+          ? `${base.companyName}: ${saveError.message}`
+          : "Could not update lead discovery.",
+      );
+    } finally {
+      setSavingId("");
+    }
+  };
+
+  const setAllRunning = async (
+    event:
+      React.MouseEvent<HTMLButtonElement>,
+    nextRunning: boolean,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (
+      savingId ||
+      bases.length === 0
+    ) {
+      return;
+    }
+
+    setSavingId("__all__");
+    setError("");
+
+    if (nextRunning) {
+      setGeneratingIds(
+        new Set(
+          bases.map(
+            (base) => base.id,
+          ),
+        ),
+      );
+    }
+
+    const results =
+      await Promise.allSettled(
+        bases.map(
+          async (base) => {
+            await setAdminLeadDiscoveryEnabled({
+              organisationId:
+                base.organisationId,
+              workspaceId:
+                base.workspaceId,
+              enabled:
+                nextRunning,
+              runNow:
+                nextRunning,
+            });
+
+            if (nextRunning) {
+              await refreshBaseMetrics(
+                base.id,
+                base.organisationId,
+                base.workspaceId,
+              );
+            }
+
+            return base.id;
+          },
+        ),
+      );
+
+    const successfulIds =
+      new Set<string>();
+
+    const failures: string[] =
+      [];
+
+    results.forEach(
+      (result, index) => {
+        if (
+          result.status ===
+          "fulfilled"
+        ) {
+          successfulIds.add(
+            result.value,
+          );
+          return;
+        }
+
+        const base =
+          bases[index];
+
+        failures.push(
+          `${
+            base?.companyName ||
+            "Customer base"
+          }: ${
+            result.reason instanceof
+            Error
+              ? result.reason.message
+              : "Lead discovery failed."
+          }`,
+        );
+      },
+    );
+
+    setBases((current) =>
+      current.map((base) =>
+        successfulIds.has(
+          base.id,
+        )
+          ? {
+              ...base,
+              running:
+                nextRunning,
+            }
+          : nextRunning
+            ? {
+                ...base,
+                running:
+                  false,
+              }
+            : base,
+      ),
+    );
+
+    if (
+      failures.length > 0
+    ) {
+      setError(
+        failures.join(" · "),
+      );
+    }
+
+    if (nextRunning) {
+      setGeneratingIds(
+        new Set(),
+      );
+    }
+
+    setSavingId("");
+  };
+
+  const openBase = (
+    base: AdminLeadBaseRow,
+  ) => {
+    const entered =
+      enterCustomerBase({
+        organisationId:
+          base.organisationId,
+        workspaceId:
+          base.workspaceId,
+        companyName:
+          base.companyName,
+      });
+
+    if (!entered) {
+      return;
+    }
+
+    router.push("/view-leads");
+  };
+
+  return (
+    <>
+      <style
+        dangerouslySetInnerHTML={{
+          __html: adminLeadsCss,
+        }}
+      />
+
+      <main className="admin-leads-page">
+        <header className="admin-leads-header">
+          <div>
+            <h1 className="admin-leads-title">
+              Leads
+            </h1>
+
+            <p className="admin-leads-subtitle">
+              Monitor and run Reddit lead discovery across all customer bases.
+            </p>
+          </div>
+        </header>
+
+        <div className="admin-leads-summary">
+          <span>
+            <strong>
+              {totals.activeBases}
+            </strong>{" "}
+            active discoveries
+          </span>
+
+          <span>
+            <strong>
+              {totals.total}
+            </strong>{" "}
+            total leads
+          </span>
+
+          <span>
+            <strong>
+              {totals.sent}
+            </strong>{" "}
+            contacted
+          </span>
+
+          <span>
+            <strong>
+              {totals.replies}
+            </strong>{" "}
+            replies
+          </span>
+
+          <span>
+            <strong>
+              {totals.interested}
+            </strong>{" "}
+            interested
+          </span>
+        </div>
+
+        <section className="admin-leads-cards">
+          {[
+            {
+              label:
+                "Active discoveries",
+              value:
+                totals.activeBases,
+            },
+            {
+              label:
+                "Total leads",
+              value:
+                totals.total,
+            },
+            {
+              label:
+                "Not sent",
+              value:
+                totals.notSent,
+            },
+            {
+              label:
+                "DMs sent",
+              value:
+                totals.sent,
+            },
+            {
+              label:
+                "Replies",
+              value:
+                totals.replies,
+            },
+            {
+              label:
+                "Interested",
+              value:
+                totals.interested,
+            },
+          ].map((card) => (
+            <div
+              className="admin-leads-card"
+              key={card.label}
+            >
+              <div className="admin-leads-card-label">
+                {card.label}
+              </div>
+
+              <div className="admin-leads-card-value">
+                {card.value}
+              </div>
+            </div>
+          ))}
+        </section>
+
+        <section className="admin-leads-section">
+          <div className="admin-leads-section-heading">
+            <div>
+              <h2 className="admin-leads-section-title">
+                Lead discovery
+              </h2>
+
+              <p className="admin-leads-section-copy">
+                Leads and discovery controls grouped by customer base.
+              </p>
+            </div>
+
+            <span className="admin-leads-count">
+              {visibleBases.length}{" "}
+              {visibleBases.length === 1
+                ? "base"
+                : "bases"}
+            </span>
+          </div>
+
+          <div className="admin-leads-toolbar">
+            <input
+              className="admin-leads-search"
+              value={query}
+              onChange={(event) =>
+                setQuery(
+                  event.target.value,
+                )
+              }
+              placeholder="Search customer base"
+              aria-label="Search customer base"
+            />
+
+            <div className="admin-leads-global">
+              <span className="admin-leads-global-label">
+                All companies
+              </span>
+
+              <div
+                className="admin-leads-switch"
+                role="group"
+                aria-label="All company lead discovery control"
+              >
+                <span
+                  className={`admin-leads-switch-pill ${
+                    allRunning
+                      ? "run"
+                      : "stop"
+                  }`}
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className={`admin-leads-switch-button ${
+                    allRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllRunning(
+                      event,
+                      true,
+                    )
+                  }
+                  aria-pressed={
+                    allRunning
+                  }
+                  aria-label="Start lead discovery for all companies"
+                  title="Start lead discovery for all companies"
+                >
+                  <Play
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  className={`admin-leads-switch-button ${
+                    !allRunning
+                      ? "active"
+                      : ""
+                  }`}
+                  disabled={
+                    savingId ===
+                    "__all__"
+                  }
+                  onClick={(event) =>
+                    void setAllRunning(
+                      event,
+                      false,
+                    )
+                  }
+                  aria-pressed={
+                    !allRunning
+                  }
+                  aria-label="Stop lead discovery for all companies"
+                  title="Stop lead discovery for all companies"
+                >
+                  <Square
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {error ? (
+            <div className="admin-leads-error">
+              {error}
+            </div>
+          ) : null}
+
+          <div className="admin-leads-table">
+            <div className="admin-leads-table-head">
+              <span>Base</span>
+              <span>Status</span>
+              <span>Leads</span>
+              <span>Not sent</span>
+              <span>Sent</span>
+              <span>Replies</span>
+              <span>Interested</span>
+              <span>Last found</span>
+              <span>Control</span>
+            </div>
+
+            {loading ? (
+              <div className="admin-leads-empty">
+                Loading lead discovery…
+              </div>
+            ) : visibleBases.length ===
+              0 ? (
+              <div className="admin-leads-empty">
+                No customer bases found.
+              </div>
+            ) : (
+              visibleBases.map(
+                (base) => {
+                  const generating =
+                    generatingIds.has(
+                      base.id,
+                    );
+
+                  return (
+                    <div
+                      className="admin-leads-row"
+                      key={base.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        openBase(base)
+                      }
+                      onKeyDown={(event) => {
+                        if (
+                          event.key ===
+                            "Enter" ||
+                          event.key === " "
+                        ) {
+                          event.preventDefault();
+                          openBase(base);
+                        }
+                      }}
+                    >
+                      <span className="admin-leads-name">
+                        {base.companyName}
+                      </span>
+
+                      <span className="admin-leads-status">
+                        <span
+                          className={`admin-leads-status-dot ${
+                            generating
+                              ? "scanning"
+                              : base.running
+                                ? "live"
+                                : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+
+                        {generating
+                          ? "Scanning"
+                          : base.running
+                            ? "Running"
+                            : "Stopped"}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.total}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.notSent}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.sent}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.replies}
+                      </span>
+
+                      <span className="admin-leads-number">
+                        {base.interested}
+                      </span>
+
+                      <span className="admin-leads-muted">
+                        {adminLeadAge(
+                          base.lastFoundAtMs,
+                        )}
+                      </span>
+
+                      <div
+                        className="admin-leads-switch"
+                        role="group"
+                        aria-label={`${base.companyName} lead discovery control`}
+                        onClick={(event) =>
+                          event.stopPropagation()
+                        }
+                      >
+                        <span
+                          className={`admin-leads-switch-pill ${
+                            base.running
+                              ? "run"
+                              : "stop"
+                          }`}
+                          aria-hidden="true"
+                        />
+
+                        <button
+                          type="button"
+                          className={`admin-leads-switch-button ${
+                            base.running
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={
+                            savingId ===
+                              base.id ||
+                            savingId ===
+                              "__all__"
+                          }
+                          onClick={(event) =>
+                            void setBaseRunning(
+                              event,
+                              base,
+                              true,
+                            )
+                          }
+                          aria-pressed={
+                            base.running
+                          }
+                          aria-label={`Start lead discovery for ${base.companyName}`}
+                          title={`Start lead discovery for ${base.companyName}`}
+                        >
+                          <Play
+                            className="h-[14px] w-[14px]"
+                            strokeWidth={1.8}
+                            aria-hidden="true"
+                          />
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`admin-leads-switch-button ${
+                            !base.running
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={
+                            savingId ===
+                              base.id ||
+                            savingId ===
+                              "__all__"
+                          }
+                          onClick={(event) =>
+                            void setBaseRunning(
+                              event,
+                              base,
+                              false,
+                            )
+                          }
+                          aria-pressed={
+                            !base.running
+                          }
+                          aria-label={`Stop lead discovery for ${base.companyName}`}
+                          title={`Stop lead discovery for ${base.companyName}`}
+                        >
+                          <Square
+                            className="h-[13px] w-[13px]"
+                            strokeWidth={1.8}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                },
+              )
+            )}
+          </div>
+        </section>
+      </main>
+    </>
+  );
+}
+
+function CustomerLeadsPage() {
   const searchParams = useSearchParams();
   const requestedFilter = searchParams.get("filter");
   const {
@@ -2820,12 +4668,18 @@ export default function LeadsPage() {
     useState<string | null>(null);
   const [campaignNames, setCampaignNames] =
     useState<Record<string, string>>({});
+  const [leadDiscoveryRunning, setLeadDiscoveryRunning] =
+    useState(false);
+  const [leadDiscoverySaving, setLeadDiscoverySaving] =
+    useState(false);
+  const [leadDiscoveryError, setLeadDiscoveryError] =
+    useState("");
+  const [excludingLeadId, setExcludingLeadId] =
+    useState("");
+  const [excludeLeadError, setExcludeLeadError] =
+    useState("");
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
-  const [redditConnected, setRedditConnected] =
-    useState<boolean | null>(null);
-  const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] =
-    useState<boolean | null>(null);
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
   >({});
@@ -2865,42 +4719,37 @@ export default function LeadsPage() {
     setCampaignNames({});
     setSelectedLeadId(null);
     setLeadSource("all");
-    setRedditConnected(null);
-    setLeadDiscoveryEnabled(null);
+    setLeadDiscoveryRunning(false);
+    setLeadDiscoverySaving(false);
+    setLeadDiscoveryError("");
+    setExcludingLeadId("");
+    setExcludeLeadError("");
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
     if (!currentUserId || !workspaceContext) {
-      setRedditConnected(null);
-      setLeadDiscoveryEnabled(null);
+      setLeadDiscoveryRunning(false);
       return;
     }
 
+    // Keep the customer-facing Run / Stop control in sync with the exact
+    // workspace state used by the admin Leads view.
     return onSnapshot(
       getWorkspaceRef(workspaceContext),
       (snapshot) => {
-        const data = snapshot.data() || {};
+        const workspaceData = snapshot.data() as
+          | Record<string, unknown>
+          | undefined;
 
-        const discoveryState =
-          readString(data.leadDiscoveryState).toLowerCase();
-
-        setRedditConnected(
-          data.redditConnected === true,
-        );
-
-        setLeadDiscoveryEnabled(
-          data.leadDiscoveryEnabled === true ||
-            discoveryState === "running" ||
-            discoveryState === "scanning",
+        setLeadDiscoveryRunning(
+          workspaceData?.leadDiscoveryEnabled === true,
         );
       },
-      (error) => {
+      (snapshotError) => {
         console.error(
-          "Could not load lead discovery workspace status:",
-          error,
+          "[Bantico Leads] Could not load lead discovery state:",
+          snapshotError,
         );
-        setRedditConnected(false);
-        setLeadDiscoveryEnabled(false);
       },
     );
   }, [
@@ -2927,7 +4776,7 @@ export default function LeadsPage() {
       (snapshot) => {
         const leads = snapshot.docs
           .map(mapRedditLeadDocument)
-          .filter((lead) => !isRedditSystemLead(lead))
+          .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded)
           .sort(
             (first, second) =>
               second.foundAtMs - first.foundAtMs ||
@@ -3653,8 +5502,6 @@ export default function LeadsPage() {
           lead.displayName,
           lead.headline,
           lead.location,
-          lead.jobTitle,
-          lead.companyName,
           lead.whyTheyMatch,
         ]
           .filter(Boolean)
@@ -4036,54 +5883,6 @@ export default function LeadsPage() {
         ) / 10
       : 0;
 
-  const leadDiscoveryRunning =
-    redditConnected === true &&
-    leadDiscoveryEnabled === true;
-
-  const leadDiscoveryStatus =
-    redditConnected === null ||
-    leadDiscoveryEnabled === null
-      ? {
-          className: "is-loading",
-          label: "Checking",
-        }
-      : !redditConnected
-        ? {
-            className: "is-disconnected",
-            label: "Reddit not connected",
-          }
-        : leadDiscoveryRunning
-          ? {
-              className: "is-live",
-              label: "Live",
-            }
-          : {
-              className: "is-ready",
-              label: "Ready",
-            };
-
-  const leadMetricEmptyText =
-    redditConnected === null ||
-    leadDiscoveryEnabled === null
-      ? "Checking activity…"
-      : !redditConnected
-        ? "Connect Reddit to start"
-        : leadDiscoveryRunning
-          ? "Waiting for activity"
-          : "Lead discovery is stopped";
-
-  const leadsEmptyText =
-    enrichedLeads.length === 0
-      ? redditConnected === null ||
-        leadDiscoveryEnabled === null
-        ? "Checking for prospects…"
-        : !redditConnected
-          ? "Connect Reddit to start finding prospects."
-          : leadDiscoveryRunning
-            ? "Bantico is searching Reddit for matching prospects. New prospects will appear here."
-            : "No prospects yet. Start lead discovery to begin sourcing."
-      : "No prospects match these filters.";
-
   const formatLeadAxis = (
     timestamp: number,
   ) => {
@@ -4121,6 +5920,197 @@ export default function LeadsPage() {
             },
     );
   };
+
+  const excludeLeadFromOutreach = async (lead: RedditLead) => {
+    if (!workspaceContext || excludingLeadId) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Exclude ${lead.platform === "linkedin" ? lead.displayName || lead.username : `u/${lead.username}`} from this customer base? They will be removed from the lead list and marked so outreach should not contact them.`,
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setExcludeLeadError("");
+    setExcludingLeadId(lead.id);
+
+    try {
+      await updateDoc(
+        doc(
+          getWorkspaceRef(workspaceContext),
+          "Leads",
+          lead.id,
+        ),
+        {
+          excluded: true,
+          excludedFromOutreach: true,
+          outreachStatus: "excluded",
+          excludedAt: serverTimestamp(),
+          excludedBy: currentUserId || null,
+        },
+      );
+
+      setSelectedLeadId((current) =>
+        current === lead.id ? null : current,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Could not exclude lead:",
+        error,
+      );
+
+      setExcludeLeadError(
+        error instanceof Error
+          ? error.message
+          : "Could not exclude this lead.",
+      );
+    } finally {
+      setExcludingLeadId("");
+    }
+  };
+
+  const setCustomerLeadDiscoveryRunning =
+    async (
+      nextRunning: boolean,
+    ) => {
+      if (
+        !workspaceContext ||
+        leadDiscoverySaving
+      ) {
+        return;
+      }
+
+      setLeadDiscoveryError("");
+
+      const shouldUseReddit =
+        leadSource === "all" || leadSource === "reddit";
+
+      const shouldUseLinkedIn =
+        leadSource === "all" || leadSource === "linkedin";
+
+      if (!nextRunning) {
+        setLeadDiscoveryRunning(false);
+        setLeadDiscoverySaving(true);
+
+        try {
+          // Reddit uses the same persistent workspace flag as the admin view.
+          // LinkedIn discovery is currently a one-shot callable, so there is
+          // no persistent LinkedIn process to stop here.
+          if (shouldUseReddit) {
+            await setAdminLeadDiscoveryEnabled({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+              enabled: false,
+              runNow: false,
+            });
+          }
+        } catch (error) {
+          console.error(
+            "[Bantico Leads] Could not stop lead discovery:",
+            error,
+          );
+
+          // If the backend rejected the stop request, keep the control in its
+          // previous running state until the workspace snapshot says otherwise.
+          if (shouldUseReddit) {
+            setLeadDiscoveryRunning(true);
+          }
+
+          setLeadDiscoveryError(
+            error instanceof Error
+              ? error.message
+              : "Could not stop lead discovery.",
+          );
+        } finally {
+          setLeadDiscoverySaving(false);
+        }
+
+        return;
+      }
+
+      setLeadDiscoveryRunning(true);
+      setLeadDiscoverySaving(true);
+
+      const errors: string[] = [];
+      let redditSucceeded = !shouldUseReddit;
+
+      try {
+        const tasks: Array<{
+          source: "reddit" | "linkedin";
+          promise: Promise<unknown>;
+        }> = [];
+
+        if (shouldUseReddit) {
+          tasks.push({
+            source: "reddit",
+            promise: setAdminLeadDiscoveryEnabled({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+              enabled: true,
+              runNow: true,
+            }),
+          });
+        }
+
+        if (shouldUseLinkedIn) {
+          tasks.push({
+            source: "linkedin",
+            promise: runLinkedInLeadDiscovery({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+            }),
+          });
+        }
+
+        const results = await Promise.allSettled(
+          tasks.map((task) => task.promise),
+        );
+
+        results.forEach((result, index) => {
+          const source = tasks[index]?.source;
+
+          if (
+            source === "reddit" &&
+            result.status === "fulfilled"
+          ) {
+            redditSucceeded = true;
+          }
+
+          if (result.status === "rejected") {
+            const reason = result.reason;
+            errors.push(
+              reason instanceof Error
+                ? reason.message
+                : String(reason || "Lead discovery failed."),
+            );
+          }
+        });
+      } finally {
+        // Reddit remains enabled after a successful Run click, exactly like
+        // the admin control. LinkedIn is one-shot, so LinkedIn-only runs return
+        // to the stopped state after the callable finishes.
+        if (!shouldUseReddit || !redditSucceeded) {
+          setLeadDiscoveryRunning(false);
+        }
+
+        setLeadDiscoverySaving(false);
+      }
+
+      if (errors.length) {
+        setLeadDiscoveryError(
+          errors.join(" "),
+        );
+      }
+    };
 
   const searchInput = (
     <div className="search-wrap">
@@ -4179,16 +6169,110 @@ export default function LeadsPage() {
                   </span>
                 </div>
 
-                <div
-                  className={`leads-sync-status ${leadDiscoveryStatus.className}`}
-                >
-                  <span
-                    className="leads-sync-dot"
-                    aria-hidden="true"
-                  />
-                  {leadDiscoveryStatus.label}
+                <div className="leads-summary-actions">
+                  <div className="leads-sync-status">
+                    <span
+                      className={`leads-sync-dot ${
+                        leadDiscoverySaving &&
+                        leadDiscoveryRunning
+                          ? "live"
+                          : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {leadDiscoverySaving
+                      ? leadDiscoveryRunning
+                        ? leadSource === "all"
+                          ? "Starting all…"
+                          : leadSource === "linkedin"
+                            ? "Running LinkedIn…"
+                            : "Starting Reddit…"
+                        : "Stopping…"
+                      : leadDiscoveryRunning
+                        ? "Running"
+                        : "Stopped"}
+                  </div>
+
+                  <div
+                    className="leads-discovery-switch"
+                    role="group"
+                    aria-label="Lead discovery control"
+                  >
+                    <span
+                      className={`leads-discovery-switch-pill ${
+                        leadDiscoveryRunning
+                          ? "run"
+                          : "stop"
+                      }`}
+                      aria-hidden="true"
+                    />
+
+                    <button
+                      type="button"
+                      className={`leads-discovery-switch-button ${
+                        leadDiscoveryRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      disabled={
+                        leadDiscoverySaving ||
+                        !workspaceContext
+                      }
+                      onClick={() =>
+                        void setCustomerLeadDiscoveryRunning(
+                          true,
+                        )
+                      }
+                      aria-pressed={
+                        leadDiscoveryRunning
+                      }
+                      aria-label="Run lead discovery"
+                      title="Run lead discovery once"
+                    >
+                      <Play
+                        className="h-[14px] w-[14px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`leads-discovery-switch-button ${
+                        !leadDiscoveryRunning
+                          ? "active"
+                          : ""
+                      }`}
+                      disabled={
+                        leadDiscoverySaving ||
+                        !workspaceContext
+                      }
+                      onClick={() =>
+                        void setCustomerLeadDiscoveryRunning(
+                          false,
+                        )
+                      }
+                      aria-pressed={
+                        !leadDiscoveryRunning
+                      }
+                      aria-label="Stop lead discovery"
+                      title="Stop lead discovery"
+                    >
+                      <Square
+                        className="h-[13px] w-[13px]"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {leadDiscoveryError ? (
+                <div className="leads-discovery-error">
+                  {leadDiscoveryError}
+                </div>
+              ) : null}
 
               <div className="leads-metrics-scroll">
                 <div className="leads-metrics-row">
@@ -4218,12 +6302,6 @@ export default function LeadsPage() {
                             }
                             seriesLabel={
                               metric.label
-                            }
-                            emptyText={
-                              metric.label === "Leads found" &&
-                              leadDiscoveryRunning
-                                ? "Searching for prospects"
-                                : leadMetricEmptyText
                             }
                           />
                         </div>
@@ -4283,6 +6361,7 @@ export default function LeadsPage() {
                         title="All sources"
                         aria-label="All sources"
                         className={`segment-button ${leadSource === "all" ? "active" : ""}`}
+                        disabled={leadDiscoverySaving}
                         onClick={() => setLeadSource("all")}
                       >
                         <span className="lead-source-icon">
@@ -4295,6 +6374,7 @@ export default function LeadsPage() {
                         title="Reddit"
                         aria-label="Reddit leads only"
                         className={`segment-button ${leadSource === "reddit" ? "active" : ""}`}
+                        disabled={leadDiscoverySaving}
                         onClick={() => setLeadSource("reddit")}
                       >
                         <span className="lead-source-icon">
@@ -4307,6 +6387,7 @@ export default function LeadsPage() {
                         title="LinkedIn"
                         aria-label="LinkedIn leads only"
                         className={`segment-button ${leadSource === "linkedin" ? "active" : ""}`}
+                        disabled={leadDiscoverySaving}
                         onClick={() => setLeadSource("linkedin")}
                       >
                         <span className="lead-source-icon">
@@ -4563,12 +6644,19 @@ export default function LeadsPage() {
                 </div>
               </div>
 
+              {excludeLeadError ? (
+                <div className="leads-exclude-error">
+                  {excludeLeadError}
+                </div>
+              ) : null}
+
               <div className="list-root">
                 <div className="leads-table-head">
                   <span>Prospect</span>
                   <span className="source-head">Source</span>
                   <span>Stage</span>
                   <span>Activity</span>
+                  <span className="action-head">Action</span>
                 </div>
 
                 <LeadSection
@@ -4581,6 +6669,10 @@ export default function LeadsPage() {
                       lead.id,
                     )
                   }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
                 />
 
                 <LeadSection
@@ -4591,12 +6683,16 @@ export default function LeadsPage() {
                       lead.id,
                     )
                   }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
                 />
 
                 {filteredLeads.length ===
                 0 ? (
                   <div className="empty-state">
-                    {leadsEmptyText}
+                    No leads found
                   </div>
                 ) : null}
               </div>
@@ -4626,3 +6722,21 @@ export default function LeadsPage() {
     </>
   );
 }
+
+
+export default function LeadsPage() {
+  const {
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
+  if (
+    isInternalAdmin &&
+    !isAdminCustomerMode
+  ) {
+    return <AdminLeadsOverview />;
+  }
+
+  return <CustomerLeadsPage />;
+}
+

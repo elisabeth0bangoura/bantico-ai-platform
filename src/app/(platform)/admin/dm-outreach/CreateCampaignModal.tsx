@@ -522,7 +522,7 @@ function PrimaryButton({
       onClick={onClick}
       disabled={disabled}
       transition={LAYOUT_TRANSITION}
-      className="select-none flex items-center relative cursor-pointer justify-center whitespace-nowrap font-medium transition-all rounded-full h-11 gap-2 w-full bg-brand text-[#000] hover:opacity-90 active:scale-99 px-5 disabled:bg-brand disabled:text-[#000]"
+      className="select-none flex items-center relative cursor-pointer justify-center whitespace-nowrap font-medium transition-all rounded-full h-11 gap-2 w-full bg-brand text-[#000] hover:opacity-90 active:scale-99 px-5 disabled:cursor-not-allowed disabled:opacity-50 disabled:bg-brand disabled:text-[#000]"
     >
       <AnimatePresence mode="wait" initial={false}>
         <motion.span
@@ -905,8 +905,8 @@ export default function CreateCampaignModal({
   allowBaseSelection = false,
   baseOptions = [],
   initialBaseKey = "",
-  ownerUidForReads: ownerUidForReadsProp = "",
-  workspaceIdForReads: workspaceIdForReadsProp = "",
+  ownerUidForReads: _ownerUidForReadsProp = "",
+  workspaceIdForReads: _workspaceIdForReadsProp = "",
   role: roleProp = "",
   accessScope: accessScopeProp = "",
   projectReady: projectReadyProp,
@@ -1082,7 +1082,7 @@ export default function CreateCampaignModal({
     CampaignEventItem[]
   >([]);
   const [eventSearch, setEventSearch] = useState("");
-  const [savingCustomEvent, setSavingCustomEvent] = useState(false);
+  const [, setSavingCustomEvent] = useState(false);
   const [submittingCampaign, setSubmittingCampaign] = useState(false);
   const [wizardError, setWizardError] = useState("");
 
@@ -1776,8 +1776,6 @@ export default function CreateCampaignModal({
     router.push("/automation/messages");
   };
 
-  const effectiveTargetedLeadsValue = selectedLeadIds.size;
-
   const sourceProspects = useMemo(
     () =>
       prospects.filter(
@@ -1897,17 +1895,6 @@ export default function CreateCampaignModal({
   const canContinueFromName = campaignName.trim().length > 0;
 
   const canContinueFromDetails = selectedLeadIds.size > 0;
-
-  const canContinueFromEvents = campaignName.trim().length > 0;
-
-  const canCreateCampaign =
-    canEdit &&
-    canContinueFromEvents &&
-    selectedLeadIds.size > 0 &&
-    Boolean(selectedCampaignFlow || selectedCampaignMessage) &&
-    Boolean(user && organisationId && workspaceId) &&
-    projectReady &&
-    !submittingCampaign;
 
   const goToStep = (nextStep: CampaignWizardStep, direction: number) => {
     setWizardError("");
@@ -2065,10 +2052,26 @@ export default function CreateCampaignModal({
     }
 
     if (wizardStep === "details") {
-      if (!canContinueFromDetails || !canCreateCampaign) return;
-    }
+      if (!canContinueFromDetails) {
+        setWizardError("Select at least one prospect for this campaign.");
+        return;
+      }
 
-    if (!canCreateCampaign) return;
+      if (!selectedCampaignFlow && !selectedCampaignMessage) {
+        setWizardError(
+          "Select either a flow or a message for this campaign."
+        );
+        return;
+      }
+
+      if (selectedCampaignFlow && !selectedFlowFirstMessage) {
+        setWizardError(
+          "This flow does not have a first outreach message configured yet."
+        );
+        return;
+      }
+
+    }
 
     if (!user) {
       setWizardError("Please sign in first to create a campaign.");
@@ -2080,19 +2083,16 @@ export default function CreateCampaignModal({
       return;
     }
 
-    if (!selectedCampaignFlow && !selectedCampaignMessage) {
-      setWizardError(
-        "Select either a flow or a message for this campaign."
-      );
+    if (!projectReady) {
+      setWizardError("The current Bantico workspace is still loading.");
       return;
     }
 
-    if (selectedCampaignFlow && !selectedFlowFirstMessage) {
-      setWizardError(
-        "This flow does not have a first outreach message configured yet."
-      );
+    if (submittingCampaign) {
       return;
     }
+
+    const actorUid = user.uid;
 
     const selectedAudienceType: CampaignAudienceType = "targeted";
     const isTargetedCampaign = true;
@@ -2222,10 +2222,11 @@ export default function CreateCampaignModal({
           active: true,
           automationEnabled: true,
           outreachEnabled: true,
-          dailyOutreachLimit: 48,
+          dailyOutreachLimit: leadSource === "linkedin" ? 30 : 48,
+          weeklyOutreachLimit: leadSource === "linkedin" ? 150 : null,
           startedAt: serverTimestamp(),
 
-          createdByUid: user.uid,
+          createdByUid: actorUid,
           createdByRole: role,
           accessScope,
           createdAt: serverTimestamp(),
@@ -2283,6 +2284,9 @@ export default function CreateCampaignModal({
               everContactedCampaignId: "",
               zernioConversationId: "",
               zernioMessageId: "",
+              unipileChatId: "",
+              unipileMessageId: "",
+              linkedinConversationId: "",
               outreachMessage: "",
               outreachLeaseId: "",
               outreachLeaseExpiresAtMs: 0,
@@ -2302,55 +2306,62 @@ export default function CreateCampaignModal({
       /*
        * Start outreach NOW for the first pending campaign Lead.
        *
-       * The backend reads:
-       * /Organisation/{organisationId}/WorkSpace/{workspaceId}
-       *   /Campaigns/{campaignId}/Leads/{leadId}
+       * Reddit:
+       *   europe-west1 / runRedditCampaignOutreachNow
        *
-       * Campaign creation sends Lead #1 immediately. The scheduled worker then
-       * continues with one remaining pending Lead every 30 minutes until all
-       * campaign-local Lead statuses are finished.
+       * LinkedIn:
+       *   europe-west3 / runLinkedInCampaignOutreachNow
+       *
+       * Both workers send Lead #1 immediately. Their scheduled workers then
+       * continue with one remaining pending Lead every 30 minutes.
        */
-      if (leadSource === "reddit") {
-        const functions = getFunctions(
-          getApp(),
-          "europe-west1"
+      const immediateOutreachFunctionName =
+        leadSource === "linkedin"
+          ? "runLinkedInCampaignOutreachNow"
+          : "runRedditCampaignOutreachNow";
+
+      const immediateOutreachRegion =
+        leadSource === "linkedin"
+          ? "europe-west3"
+          : "europe-west1";
+
+      const functions = getFunctions(
+        getApp(),
+        immediateOutreachRegion
+      );
+
+      const runCampaignOutreachNow =
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+            campaignId: string;
+          },
+          {
+            sent?: boolean;
+            sentCount?: number;
+            reason?: string;
+            campaignId?: string;
+            leadId?: string;
+            chatId?: string;
+            messageId?: string;
+          }
+        >(
+          functions,
+          immediateOutreachFunctionName
         );
 
-        const runCampaignOutreachNow =
-          httpsCallable<
-            {
-              organisationId: string;
-              workspaceId: string;
-              campaignId: string;
-            },
-            {
-              sent?: boolean;
-              sentCount?: number;
-              reason?: string;
-              campaignId?: string;
-            }
-          >(
-            functions,
-            "runRedditCampaignOutreachNow"
-          );
+      const immediateResult =
+        await runCampaignOutreachNow({
+          organisationId,
+          workspaceId,
+          campaignId,
+        });
 
-        const immediateResult =
-          await runCampaignOutreachNow({
-            organisationId,
-            workspaceId,
-            campaignId,
-          });
-
-        console.info(
-          "[Bantico Campaigns] Immediate first outreach result:",
-          immediateResult.data
-        );
-      } else {
-        console.info(
-          "[Bantico Campaigns] LinkedIn campaign created. Reddit immediate sender was not invoked.",
-          { campaignId }
-        );
-      }
+      console.info(
+        `[Bantico Campaigns] Immediate ${leadSource} outreach result:`,
+        immediateResult.data
+      );
 
       resetWizard();
       onCreated();
@@ -3467,7 +3478,7 @@ export default function CreateCampaignModal({
                               : wizardStep === "name"
                                 ? !canContinueFromName
                                 : wizardStep === "details"
-                                  ? !canCreateCampaign
+                                  ? submittingCampaign
                                   : false
                           }
                         />

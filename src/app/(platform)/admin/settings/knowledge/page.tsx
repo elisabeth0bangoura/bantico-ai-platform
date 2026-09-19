@@ -37,6 +37,32 @@ const WORKSPACE_ID_STORAGE_KEYS = [
   "workspaceId",
 ] as const;
 
+const ADMIN_MODE_KEY = "bantico:adminMode";
+const ADMIN_ORGANISATION_ID_KEY = "bantico:adminOrganisationId";
+const ADMIN_WORKSPACE_ID_KEY = "bantico:adminWorkspaceId";
+
+const KNOWLEDGE_FUNCTION_REGION = "europe-west1";
+
+function getKnowledgeAnalyzerUrl() {
+  const configuredUrl =
+    process.env.NEXT_PUBLIC_ANALYZE_KNOWLEDGE_URL?.trim();
+
+  if (configuredUrl) {
+    return configuredUrl;
+  }
+
+  const projectId =
+    String(auth.app.options.projectId ?? "").trim();
+
+  if (!projectId) {
+    throw new Error(
+      "Firebase project ID is missing. Set NEXT_PUBLIC_ANALYZE_KNOWLEDGE_URL or configure Firebase correctly.",
+    );
+  }
+
+  return `https://${KNOWLEDGE_FUNCTION_REGION}-${projectId}.cloudfunctions.net/analyzeKnowledgeWebsite`;
+}
+
 function cleanId(value: unknown) {
   const id = String(value ?? "").trim();
 
@@ -50,6 +76,51 @@ function cleanId(value: unknown) {
   }
 
   return id;
+}
+
+function readAdminCustomerWorkspaceContext(): WorkspaceContext | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  try {
+    const adminMode =
+      window.sessionStorage.getItem(
+        ADMIN_MODE_KEY,
+      ) === "true";
+
+    if (!adminMode) {
+      return null;
+    }
+
+    const organisationId =
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_ORGANISATION_ID_KEY,
+        ),
+      );
+
+    const workspaceId =
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_WORKSPACE_ID_KEY,
+        ),
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return null;
+    }
+
+    return {
+      organisationId,
+      workspaceId,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function readStoredWorkspaceContext(): WorkspaceContext {
@@ -179,11 +250,15 @@ function contextFromPeoplePath(
 async function resolveWorkspaceContext(
   user: User,
 ): Promise<WorkspaceContext | null> {
+  const adminCustomerContext =
+    readAdminCustomerWorkspaceContext();
+
   const stored =
     readStoredWorkspaceContext();
 
   async function verify(
     context: WorkspaceContext,
+    persist = true,
   ) {
     if (
       !context.organisationId ||
@@ -208,11 +283,29 @@ async function resolveWorkspaceContext(
         return null;
       }
 
-      persistWorkspaceContext(context);
+      /*
+       * Do not overwrite the admin's own normal workspace while she is
+       * operating inside a selected customer base.
+       */
+      if (persist) {
+        persistWorkspaceContext(context);
+      }
+
       return context;
     } catch {
       return null;
     }
+  }
+
+  /*
+   * Admin customer mode always wins, so Analyze sends the selected
+   * customer's organisationId/workspaceId to the Firebase function.
+   */
+  if (adminCustomerContext) {
+    return await verify(
+      adminCustomerContext,
+      false,
+    );
   }
 
   const storedContext =
@@ -764,6 +857,15 @@ export default function BusinessSettingsPage() {
   const [saveMessage, setSaveMessage] =
     useState("");
 
+  const [websiteUrl, setWebsiteUrl] =
+    useState("");
+
+  const [analyzing, setAnalyzing] =
+    useState(false);
+
+  const [analysisMessage, setAnalysisMessage] =
+    useState("");
+
 
   useEffect(() => {
     let cancelled = false;
@@ -861,9 +963,16 @@ export default function BusinessSettingsPage() {
                       ),
                     targetCountries:
                       normalizeStringArray(
-                        profile.targetCountries,
+                        profile.countries ??
+                          profile.targetCountries,
                       ),
                   };
+
+                setWebsiteUrl(
+                  String(
+                    profile.websiteUrl ?? "",
+                  ).trim(),
+                );
 
                 setForm(loadedForm);
                 setSavedForm(
@@ -914,6 +1023,148 @@ export default function BusinessSettingsPage() {
       ...current,
       [key]: value,
     }));
+  }
+
+  async function handleAnalyzeWebsite() {
+    if (analyzing) {
+      return;
+    }
+
+    if (!user) {
+      setError(
+        "You must be signed in.",
+      );
+      return;
+    }
+
+    if (!workspaceContext) {
+      setError(
+        "Could not resolve your workspace.",
+      );
+      return;
+    }
+
+    const trimmedWebsiteUrl =
+      websiteUrl.trim();
+
+    if (!trimmedWebsiteUrl) {
+      setError(
+        "Enter a website to analyze.",
+      );
+      return;
+    }
+
+    setAnalyzing(true);
+    setError("");
+    setSaveMessage("");
+    setAnalysisMessage("");
+
+    try {
+      const idToken =
+        await user.getIdToken();
+
+      const response = await fetch(
+        getKnowledgeAnalyzerUrl(),
+        {
+          method: "POST",
+          headers: {
+            Authorization:
+              `Bearer ${idToken}`,
+            "Content-Type":
+              "application/json",
+          },
+          body: JSON.stringify({
+            websiteUrl:
+              trimmedWebsiteUrl,
+            organisationId:
+              workspaceContext.organisationId,
+            workspaceId:
+              workspaceContext.workspaceId,
+          }),
+        },
+      );
+
+      const result =
+        (await response.json().catch(() => ({}))) as {
+          offering?: unknown;
+          description?: unknown;
+          targetCustomers?: unknown;
+          customerProblems?: unknown;
+          buyingSignals?: unknown;
+          countries?: unknown;
+          targetDetails?: unknown;
+          error?: unknown;
+          message?: unknown;
+        };
+
+      if (!response.ok) {
+        const message =
+          String(
+            result.message ??
+              result.error ??
+              "Could not analyze this website.",
+          ).trim();
+
+        throw new Error(message);
+      }
+
+      const analyzedForm: BusinessProfileForm = {
+        offering:
+          String(
+            result.offering ?? "",
+          ).trim(),
+        description:
+          String(
+            result.description ?? "",
+          ).trim(),
+        targetCustomers:
+          normalizeStringArray(
+            result.targetCustomers,
+          ),
+        customerProblems:
+          normalizeStringArray(
+            result.customerProblems,
+          ),
+        buyingSignals:
+          normalizeStringArray(
+            result.buyingSignals,
+          ),
+        targetCountries:
+          normalizeStringArray(
+            result.countries,
+          ),
+        targetDetails:
+          normalizeStringArray(
+            result.targetDetails,
+          ),
+      };
+
+      setForm(analyzedForm);
+
+      // The Firebase function saves the analyzed profile already,
+      // so the freshly analyzed values are also our saved state.
+      setSavedForm(analyzedForm);
+      setAnalysisMessage(
+        "Website analyzed and Knowledge updated.",
+      );
+
+      window.setTimeout(() => {
+        setAnalysisMessage("");
+      }, 3000);
+    } catch (analysisError) {
+      console.error(
+        "Failed to analyze website:",
+        analysisError,
+      );
+
+      setError(
+        analysisError instanceof Error
+          ? analysisError.message
+          : "Could not analyze this website. Please try again.",
+      );
+    } finally {
+      setAnalyzing(false);
+    }
   }
 
   async function handleSave(
@@ -985,6 +1236,8 @@ export default function BusinessSettingsPage() {
         {
           businessProfile: {
             ...nextForm,
+            countries:
+              nextForm.targetCountries,
             updatedAt:
               serverTimestamp(),
             updatedBy: user.uid,
@@ -1041,6 +1294,62 @@ export default function BusinessSettingsPage() {
                 onSubmit={handleSave}
                 className="flex w-full flex-col gap-6"
               >
+                <FieldCard
+                  title="Analyze website"
+                  description="Enter a website and Bantico will fill your Knowledge automatically."
+                  footer="You can still edit every field manually after the analysis."
+                  footerAction={
+                    <button
+                      type="button"
+                      onClick={handleAnalyzeWebsite}
+                      disabled={
+                        analyzing ||
+                        !workspaceContext ||
+                        !websiteUrl.trim()
+                      }
+                      className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                    >
+                      {analyzing
+                        ? "Analyzing…"
+                        : "Analyze"}
+                    </button>
+                  }
+                >
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Website
+
+                    <input
+                      type="url"
+                      inputMode="url"
+                      autoComplete="url"
+                      value={websiteUrl}
+                      disabled={analyzing}
+                      placeholder="https://example.com"
+                      onChange={(event) => {
+                        setWebsiteUrl(
+                          event.target.value,
+                        );
+                        setAnalysisMessage("");
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter"
+                        ) {
+                          event.preventDefault();
+                          void handleAnalyzeWebsite();
+                        }
+                      }}
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10 disabled:cursor-wait disabled:opacity-60"
+                    />
+                  </label>
+
+                  {analysisMessage ? (
+                    <p className="mt-3 text-xs font-medium text-black/45">
+                      {analysisMessage}
+                    </p>
+                  ) : null}
+                </FieldCard>
+
               <FieldCard
                 title="What you sell"
                 description="Describe the product or service you want Bantico to help you sell."

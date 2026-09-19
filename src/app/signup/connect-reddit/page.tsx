@@ -75,7 +75,7 @@ const WORKSPACE_ID_KEY =
 
 
 const LINKEDIN_BRANDFETCH_LOGO_URL =
-  "https://cdn.brandfetch.io/domain/linkedin.com/w/400/h/400?c=1idHhyM4UatCQKFblcg";
+  "https://cdn.brandfetch.io/domain/linkedinmobileapp.com/w/400/h/400?c=1idHhyM4UatCQKFblcg";
 
 type StartRedditConnectResponse = {
   authUrl: string;

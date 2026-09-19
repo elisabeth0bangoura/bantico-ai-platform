@@ -58,6 +58,7 @@ type SignupState = {
   offering: OfferingState;
   tools: string[];
   redditConnected: boolean;
+  linkedinConnected: boolean;
   gmailConnected: boolean;
   selectedPlan: PlanId;
   billingCycle: BillingCycle;
@@ -89,6 +90,23 @@ type DisconnectRedditResponse = {
   connected: boolean;
 };
 
+
+type StartLinkedInConnectResponse = {
+  authUrl: string;
+};
+
+type LinkedInConnectionStatusResponse = {
+  connected: boolean;
+  accountId?: string | null;
+  name?: string | null;
+  status?: string | null;
+};
+
+type DisconnectLinkedInResponse = {
+  success: boolean;
+  connected: boolean;
+};
+
 function createEmptyOffering(): OfferingState {
   return {
     websiteUrl: "",
@@ -115,6 +133,7 @@ function createEmptySignupState(): SignupState {
     offering: createEmptyOffering(),
     tools: [],
     redditConnected: false,
+    linkedinConnected: false,
     gmailConnected: false,
     selectedPlan: "starter",
     billingCycle: "monthly",
@@ -155,6 +174,8 @@ function readSignupDraft(): SignupState {
         : [],
       redditConnected:
         parsed.redditConnected === true,
+      linkedinConnected:
+        parsed.linkedinConnected === true,
       gmailConnected:
         parsed.gmailConnected === true,
       selectedPlan:
@@ -574,6 +595,29 @@ function RedditIcon() {
   );
 }
 
+
+function LinkedInIcon() {
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#0A66C2] text-white">
+      <svg
+        width="20"
+        height="20"
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M6.5 9.2V18M6.5 6.1V6.15M10.3 18V13.1C10.3 11.2 11.4 10.1 13.1 10.1C14.8 10.1 15.7 11.2 15.7 13.1V18M10.3 10.6V18"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </div>
+  );
+}
+
 function CheckIcon() {
   return (
     <span className="text-[10px]">
@@ -582,7 +626,7 @@ function CheckIcon() {
   );
 }
 
-export default function ConnectRedditPage() {
+export default function ConnectOutreachAccountPage() {
   const router = useRouter();
 
   const [signup, setSignup] =
@@ -614,11 +658,35 @@ export default function ConnectRedditPage() {
     null,
   );
 
+  const [
+    verifiedLinkedInConnected,
+    setVerifiedLinkedInConnected,
+  ] = useState(false);
+
+  const [
+    linkedinAccountName,
+    setLinkedinAccountName,
+  ] = useState<string | null>(
+    null,
+  );
+
+  const [
+    linkedinAccountId,
+    setLinkedinAccountId,
+  ] = useState<string | null>(
+    null,
+  );
+
   const [checking, setChecking] =
     useState(true);
 
-  const [busy, setBusy] =
-    useState(false);
+  const [busyProvider, setBusyProvider] =
+    useState<"reddit" | "linkedin" | null>(
+      null,
+    );
+
+  const busy =
+    busyProvider !== null;
 
   const [
     connectionError,
@@ -639,6 +707,13 @@ export default function ConnectRedditPage() {
    * when this page load returned from the external Reddit connection flow.
    */
   const returnedFromRedditConnectRef =
+    useRef(false);
+
+
+  const linkedinConnectedTrackedRef =
+    useRef(false);
+
+  const returnedFromLinkedInConnectRef =
     useRef(false);
 
   const startRedditConnect =
@@ -690,6 +765,56 @@ export default function ConnectRedditPage() {
       [],
     );
 
+
+  const startLinkedInConnect =
+    useMemo(
+      () =>
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+            returnUrl: string;
+          },
+          StartLinkedInConnectResponse
+        >(
+          functions,
+          "connectLinkedInAccount",
+        ),
+      [],
+    );
+
+  const getLinkedInConnection =
+    useMemo(
+      () =>
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+          },
+          LinkedInConnectionStatusResponse
+        >(
+          functions,
+          "getLinkedInAccountConnection",
+        ),
+      [],
+    );
+
+  const disconnectLinkedIn =
+    useMemo(
+      () =>
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+          },
+          DisconnectLinkedInResponse
+        >(
+          functions,
+          "disconnectLinkedInAccount",
+        ),
+      [],
+    );
+
   function getWorkspaceIds() {
     const organisationId =
       window.sessionStorage.getItem(
@@ -723,6 +848,25 @@ export default function ConnectRedditPage() {
       const next = {
         ...current,
         redditConnected:
+          connected,
+      };
+
+      writeSignupDraft(
+        next,
+      );
+
+      return next;
+    });
+  }
+
+
+  function writeVerifiedLinkedInConnectionToDraft(
+    connected: boolean,
+  ) {
+    setSignup((current) => {
+      const next = {
+        ...current,
+        linkedinConnected:
           connected,
       };
 
@@ -841,7 +985,7 @@ export default function ConnectRedditPage() {
               platform:
                 "reddit",
               step:
-                "connect_reddit",
+                "connect_outreach_account",
               stepNumber:
                 10,
               organisationId,
@@ -892,9 +1036,163 @@ export default function ConnectRedditPage() {
     return connected;
   }
 
-  function completeRedditOnboarding() {
+  async function refreshLinkedInConnection() {
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      setVerifiedLinkedInConnected(
+        false,
+      );
+      setLinkedinAccountName(
+        null,
+      );
+      setLinkedinAccountId(
+        null,
+      );
+      return false;
+    }
+
+    const {
+      organisationId,
+      workspaceId,
+    } =
+      getWorkspaceIds();
+
+    const result =
+      await getLinkedInConnection({
+        organisationId,
+        workspaceId,
+      });
+
+    const connected =
+      result.data.connected ===
+      true;
+
+    setVerifiedLinkedInConnected(
+      connected,
+    );
+
+    setLinkedinAccountName(
+      connected
+        ? result.data.name ||
+          null
+        : null,
+    );
+
+    setLinkedinAccountId(
+      connected
+        ? result.data.accountId ||
+          null
+        : null,
+    );
+
+    writeVerifiedLinkedInConnectionToDraft(
+      connected,
+    );
+
+    if (connected) {
+      identifyMixpanelUser(
+        currentUser.uid,
+      );
+
+      setMixpanelPeople({
+        linkedinConnected:
+          true,
+        linkedinAccountName:
+          result.data.name ||
+          null,
+        linkedinAccountId:
+          result.data.accountId ||
+          null,
+        organisationId,
+        workspaceId,
+      });
+
+      if (
+        returnedFromLinkedInConnectRef.current &&
+        !linkedinConnectedTrackedRef.current
+      ) {
+        linkedinConnectedTrackedRef.current =
+          true;
+
+        const linkedinConnectedKey =
+          `bantico.mixpanel.linkedin-connected.${workspaceId}.${
+            result.data.accountId ||
+            currentUser.uid
+          }`;
+
+        const alreadyTracked =
+          window.localStorage.getItem(
+            linkedinConnectedKey,
+          ) === "1";
+
+        if (!alreadyTracked) {
+          trackMixpanel(
+            "LinkedIn Connected",
+            {
+              userId:
+                currentUser.uid,
+              source:
+                "onboarding",
+              platform:
+                "linkedin",
+              step:
+                "connect_outreach_account",
+              stepNumber:
+                10,
+              organisationId,
+              workspaceId,
+              linkedinAccountName:
+                result.data.name ||
+                null,
+              linkedinAccountId:
+                result.data.accountId ||
+                null,
+              funnel:
+                "signup_paid_activation",
+            },
+          );
+
+          window.localStorage.setItem(
+            linkedinConnectedKey,
+            "1",
+          );
+        }
+
+        trackMixpanel(
+          "Integration Connected",
+          {
+            integration:
+              "linkedin",
+            source:
+              "onboarding",
+            step:
+              "connect_outreach_account",
+            stepNumber:
+              10,
+            organisationId,
+            workspaceId,
+            linkedinAccountName:
+              result.data.name ||
+              null,
+            linkedinAccountId:
+              result.data.accountId ||
+              null,
+            funnel:
+              "signup_paid_activation",
+          },
+        );
+      }
+    }
+
+    return connected;
+  }
+
+  function completeOnboarding() {
     if (
-      !verifiedRedditConnected
+      !verifiedRedditConnected &&
+      !verifiedLinkedInConnected
     ) {
       return;
     }
@@ -909,7 +1207,7 @@ export default function ConnectRedditPage() {
       "Onboarding Step Completed",
       {
         step:
-          "connect_reddit",
+          "connect_outreach_account",
         stepNumber:
           10,
         totalSteps:
@@ -918,8 +1216,14 @@ export default function ConnectRedditPage() {
           true,
         skipped:
           false,
+        redditConnected:
+          verifiedRedditConnected,
+        linkedinConnected:
+          verifiedLinkedInConnected,
         redditUsername,
         redditAccountId,
+        linkedinAccountName,
+        linkedinAccountId,
         organisationId,
         workspaceId,
         funnel:
@@ -927,13 +1231,13 @@ export default function ConnectRedditPage() {
       },
     );
 
-    /*
-     * Reddit is verified by the backend at this point, so onboarding is
-     * finished and the customer should land directly in their dashboard.
-     */
     router.replace(
       "/dashboard",
     );
+  }
+
+  function completeRedditOnboarding() {
+    completeOnboarding();
   }
 
   useEffect(() => {
@@ -948,6 +1252,8 @@ export default function ConnectRedditPage() {
       ...draft,
       redditConnected:
         false,
+      linkedinConnected:
+        false,
     };
 
     setSignup(
@@ -959,6 +1265,9 @@ export default function ConnectRedditPage() {
     );
 
     setVerifiedRedditConnected(
+      false,
+    );
+    setVerifiedLinkedInConnected(
       false,
     );
 
@@ -1001,6 +1310,9 @@ export default function ConnectRedditPage() {
             setVerifiedRedditConnected(
               false,
             );
+            setVerifiedLinkedInConnected(
+              false,
+            );
             return;
           }
 
@@ -1012,22 +1324,60 @@ export default function ConnectRedditPage() {
           );
 
           try {
+            const searchParams =
+              typeof window !== "undefined"
+                ? new URLSearchParams(
+                    window.location.search,
+                  )
+                : new URLSearchParams();
+
+            const linkedinReturn =
+              searchParams.get(
+                "linkedin",
+              );
+
+            returnedFromLinkedInConnectRef.current =
+              linkedinReturn ===
+              "connected";
+
             returnedFromRedditConnectRef.current =
               typeof window !== "undefined" &&
-              window.location.search.length > 1;
+              window.location.search.length > 1 &&
+              !searchParams.has(
+                "linkedin",
+              );
 
-            const connected =
-              await refreshRedditConnection();
+            if (
+              linkedinReturn ===
+              "failed"
+            ) {
+              setConnectionError(
+                "LinkedIn connection was not completed. Please try again.",
+              );
+            }
+
+            const [
+              redditConnected,
+              linkedinConnected,
+            ] =
+              await Promise.all([
+                refreshRedditConnection(),
+                refreshLinkedInConnection(),
+              ]);
 
             /*
-             * A successful OAuth return should finish onboarding immediately.
-             * We do not auto-redirect merely because an already-connected user
-             * revisits this page; this only happens after the external Reddit
-             * connection flow returned to Bantico.
+             * Completing either provider is enough to activate outreach.
+             * The customer can connect the other channel later if they want.
              */
             if (
-              connected &&
-              returnedFromRedditConnectRef.current
+              (
+                redditConnected &&
+                returnedFromRedditConnectRef.current
+              ) ||
+              (
+                linkedinConnected &&
+                returnedFromLinkedInConnectRef.current
+              )
             ) {
               const {
                 organisationId,
@@ -1039,7 +1389,7 @@ export default function ConnectRedditPage() {
                 "Onboarding Step Completed",
                 {
                   step:
-                    "connect_reddit",
+                    "connect_outreach_account",
                   stepNumber:
                     10,
                   totalSteps:
@@ -1048,12 +1398,17 @@ export default function ConnectRedditPage() {
                     true,
                   skipped:
                     false,
+                  redditConnected,
+                  linkedinConnected,
                   organisationId,
                   workspaceId,
                   funnel:
                     "signup_paid_activation",
                   completionSource:
-                    "reddit_oauth_return",
+                    linkedinConnected &&
+                    returnedFromLinkedInConnectRef.current
+                      ? "linkedin_oauth_return"
+                      : "reddit_oauth_return",
                 },
               );
 
@@ -1082,22 +1437,28 @@ export default function ConnectRedditPage() {
             }
           } catch (error) {
             console.error(
-              "Could not verify Reddit connection:",
+              "Could not verify outreach account connections:",
               error,
             );
 
             setVerifiedRedditConnected(
               false,
             );
+            setVerifiedLinkedInConnected(
+              false,
+            );
 
             writeVerifiedConnectionToDraft(
+              false,
+            );
+            writeVerifiedLinkedInConnectionToDraft(
               false,
             );
 
             setConnectionError(
               error instanceof Error
                 ? error.message
-                : "Could not verify your Reddit connection.",
+                : "Could not verify your Reddit or LinkedIn connection.",
             );
           } finally {
             if (!cancelled) {
@@ -1134,7 +1495,9 @@ export default function ConnectRedditPage() {
       return;
     }
 
-    setBusy(true);
+    setBusyProvider(
+      "reddit",
+    );
     setConnectionError(
       null,
     );
@@ -1197,7 +1560,9 @@ export default function ConnectRedditPage() {
         error,
       );
 
-      setBusy(false);
+      setBusyProvider(
+        null,
+      );
 
       setConnectionError(
         error instanceof Error
@@ -1225,7 +1590,9 @@ export default function ConnectRedditPage() {
       return;
     }
 
-    setBusy(true);
+    setBusyProvider(
+      "reddit",
+    );
     setConnectionError(
       null,
     );
@@ -1290,12 +1657,200 @@ export default function ConnectRedditPage() {
           : "Could not disconnect Reddit.",
       );
     } finally {
-      setBusy(false);
+      setBusyProvider(
+        null,
+      );
+    }
+  }
+
+  async function handleLinkedInConnect() {
+    if (
+      busy ||
+      checking
+    ) {
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      setConnectionError(
+        "You are not signed in. Please sign in again.",
+      );
+      return;
+    }
+
+    setBusyProvider(
+      "linkedin",
+    );
+    setConnectionError(
+      null,
+    );
+
+    try {
+      const {
+        organisationId,
+        workspaceId,
+      } =
+        getWorkspaceIds();
+
+      const returnUrl =
+        new URL(
+          window.location.href,
+        );
+
+      returnUrl.search =
+        "";
+      returnUrl.hash =
+        "";
+
+      const result =
+        await startLinkedInConnect({
+          organisationId,
+          workspaceId,
+          returnUrl:
+            returnUrl.toString(),
+        });
+
+      const authUrl =
+        result.data.authUrl
+          ?.trim();
+
+      if (!authUrl) {
+        throw new Error(
+          "LinkedIn connection did not return an authorization URL.",
+        );
+      }
+
+      trackMixpanel(
+        "LinkedIn Connection Started",
+        {
+          step:
+            "connect_outreach_account",
+          stepNumber:
+            10,
+          organisationId,
+          workspaceId,
+          funnel:
+            "signup_paid_activation",
+        },
+      );
+
+      window.location.assign(
+        authUrl,
+      );
+    } catch (error) {
+      console.error(
+        "Could not start LinkedIn connection:",
+        error,
+      );
+
+      setBusyProvider(
+        null,
+      );
+
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : "Could not start the LinkedIn connection.",
+      );
+    }
+  }
+
+  async function handleLinkedInDisconnect() {
+    if (
+      busy ||
+      checking
+    ) {
+      return;
+    }
+
+    const currentUser =
+      auth.currentUser;
+
+    if (!currentUser) {
+      setConnectionError(
+        "You are not signed in. Please sign in again.",
+      );
+      return;
+    }
+
+    setBusyProvider(
+      "linkedin",
+    );
+    setConnectionError(
+      null,
+    );
+
+    try {
+      const {
+        organisationId,
+        workspaceId,
+      } =
+        getWorkspaceIds();
+
+      await disconnectLinkedIn({
+        organisationId,
+        workspaceId,
+      });
+
+      setVerifiedLinkedInConnected(
+        false,
+      );
+      setLinkedinAccountName(
+        null,
+      );
+      setLinkedinAccountId(
+        null,
+      );
+
+      writeVerifiedLinkedInConnectionToDraft(
+        false,
+      );
+
+      setMixpanelPeople({
+        linkedinConnected:
+          false,
+      });
+
+      trackMixpanel(
+        "Integration Disconnected",
+        {
+          integration:
+            "linkedin",
+          source:
+            "onboarding",
+          step:
+            "connect_outreach_account",
+          stepNumber:
+            10,
+          organisationId,
+          workspaceId,
+          funnel:
+            "signup_paid_activation",
+        },
+      );
+    } catch (error) {
+      console.error(
+        "Could not disconnect LinkedIn:",
+        error,
+      );
+
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : "Could not disconnect LinkedIn.",
+      );
+    } finally {
+      setBusyProvider(
+        null,
+      );
     }
   }
 
   function handleContinue() {
-    completeRedditOnboarding();
+    completeOnboarding();
   }
 
 
@@ -1305,100 +1860,178 @@ export default function ConnectRedditPage() {
       <div className="w-full">
         <div className="mb-10">
           <h1 className="text-3xl font-semibold leading-[1.08] tracking-[-0.04em] text-[#111111]">
-            Connect Reddit
+            Connect an outreach account
           </h1>
+
           <p className="mt-4 text-sm text-[#69707d]">
-            Connect your Reddit account so Bantico can bring your conversations, replies, and opportunities into one place.
+            Choose Reddit or LinkedIn so Bantico can run outreach from the account you want to use.
           </p>
         </div>
 
-        <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
-          <div className="flex items-start gap-3">
-            <RedditIcon />
-            <div>
-              <div className="flex items-center gap-2">
-                <p className="text-sm font-medium text-[#181925]">
-                  Reddit
+        <div className="space-y-3">
+          <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
+            <div className="flex items-start gap-3">
+              <RedditIcon />
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-medium text-[#181925]">
+                    Reddit
+                  </p>
+
+                  {verifiedRedditConnected ? (
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                      <CheckIcon />
+                      Connected
+                    </span>
+                  ) : null}
+                </div>
+
+                <p className="mt-1 text-sm text-[#69707d]">
+                  {checking
+                    ? "Checking your Reddit connection..."
+                    : verifiedRedditConnected
+                      ? redditUsername
+                        ? `Connected as u/${redditUsername}.`
+                        : "Reddit is connected."
+                      : "Connect a Reddit account for Reddit posts, DMs, replies, and campaign outreach."}
                 </p>
 
-                {verifiedRedditConnected ? (
-                  <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
-                    <CheckIcon />
-                    Connected
-                  </span>
-                ) : null}
+                <div className="mt-3">
+                  {verifiedRedditConnected ? (
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        checking
+                      }
+                      onClick={() =>
+                        void handleDisconnect()
+                      }
+                      className="inline-flex h-8 items-center rounded-md border border-[#DFE3EA] bg-white px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "reddit"
+                        ? "Disconnecting..."
+                        : "Disconnect"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        checking
+                      }
+                      onClick={() =>
+                        void handleConnect()
+                      }
+                      className="inline-flex h-8 items-center rounded-md bg-[#111111] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "reddit"
+                        ? "Connecting..."
+                        : "Connect Reddit"}
+                    </button>
+                  )}
+                </div>
               </div>
+            </div>
+          </div>
 
-              <p className="mt-1 text-sm text-[#69707d]">
-                {checking
-                  ? "Checking your Reddit connection..."
-                  : verifiedRedditConnected
-                    ? redditUsername
-                      ? `Connected as u/${redditUsername}. Reddit is ready for Bantico.`
-                      : "Connected. Reddit is ready for Bantico."
-                    : "Connect Reddit to bring your conversations, replies, and opportunities into Bantico."}
-              </p>
+          <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
+            <div className="flex items-start gap-3">
+              <LinkedInIcon />
 
-              {connectionError ? (
-                <p className="mt-2 text-[12px] text-red-600">
-                  {connectionError}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-medium text-[#181925]">
+                    LinkedIn
+                  </p>
+
+                  {verifiedLinkedInConnected ? (
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                      <CheckIcon />
+                      Connected
+                    </span>
+                  ) : null}
+                </div>
+
+                <p className="mt-1 text-sm text-[#69707d]">
+                  {checking
+                    ? "Checking your LinkedIn connection..."
+                    : verifiedLinkedInConnected
+                      ? linkedinAccountName
+                        ? `Connected as ${linkedinAccountName}.`
+                        : "LinkedIn is connected."
+                      : "Connect a LinkedIn account for targeted LinkedIn outreach and campaign messaging."}
                 </p>
-              ) : null}
+
+                <div className="mt-3">
+                  {verifiedLinkedInConnected ? (
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        checking
+                      }
+                      onClick={() =>
+                        void handleLinkedInDisconnect()
+                      }
+                      className="inline-flex h-8 items-center rounded-md border border-[#DFE3EA] bg-white px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "linkedin"
+                        ? "Disconnecting..."
+                        : "Disconnect"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        checking
+                      }
+                      onClick={() =>
+                        void handleLinkedInConnect()
+                      }
+                      className="inline-flex h-8 items-center rounded-md bg-[#0A66C2] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "linkedin"
+                        ? "Connecting..."
+                        : "Connect LinkedIn"}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         </div>
 
-        <div className="mt-6 flex items-center gap-2">
-          {verifiedRedditConnected ? (
-            <>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={() =>
-                  void handleDisconnect()
-                }
-                className="inline-flex h-9 items-center rounded-md border border-[#DFE3EA] bg-white px-3.5 text-sm font-medium"
-              >
-                {busy
-                  ? "Disconnecting..."
-                  : "Disconnect"}
-              </button>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  checking
-                }
-                onClick={
-                  handleContinue
-                }
-                className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white"
-              >
-                Continue
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              disabled={
-                busy ||
-                checking
-              }
-              onClick={() =>
-                void handleConnect()
-              }
-              className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {busy
-                ? "Connecting..."
-                : checking
-                  ? "Checking..."
-                  : "Connect Reddit"}
-            </button>
-          )}
+        {connectionError ? (
+          <p className="mt-3 text-[12px] text-red-600">
+            {connectionError}
+          </p>
+        ) : null}
+
+        <div className="mt-6 flex items-center justify-between gap-3">
+          <p className="text-[12px] text-[#8A8F98]">
+            Connect at least one account to continue.
+          </p>
+
+          <button
+            type="button"
+            disabled={
+              busy ||
+              checking ||
+              (
+                !verifiedRedditConnected &&
+                !verifiedLinkedInConnected
+              )
+            }
+            onClick={
+              handleContinue
+            }
+            className="inline-flex h-9 items-center rounded-md bg-[#7A74FF] px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            Continue
+          </button>
         </div>
       </div>
     </PageShell>

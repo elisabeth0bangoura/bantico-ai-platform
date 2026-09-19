@@ -1739,6 +1739,57 @@ function getCampaignLeadOutreachState(
   return "blocked";
 }
 
+function isCampaignOutreachTerminalStatus(status) {
+  return [
+    "sent",
+    "replied",
+    "interested",
+    "meeting",
+    "booked",
+    "skipped",
+  ].includes(
+    readString(status).toLowerCase(),
+  );
+}
+
+function isCampaignWaitingForConnectionStatus(status) {
+  return [
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+  ].includes(
+    readString(status).toLowerCase(),
+  );
+}
+
+function isCampaignLeadExplicitlyExcluded(data) {
+  return (
+    data?.excluded === true ||
+    data?.excludedFromOutreach === true ||
+    data?.isExcluded === true
+  );
+}
+
+function hasActiveOutreachLease(data, nowMs = Date.now()) {
+  if (
+    readString(
+      data?.outreachStatus,
+    ).toLowerCase() !== "sending"
+  ) {
+    return false;
+  }
+
+  const expiresAt =
+    Number(
+      data?.outreachLeaseExpiresAtMs,
+    ) || 0;
+
+  return (
+    expiresAt > nowMs
+  );
+}
+
 function isLeadEligibleForOutreach(data) {
   if (
     data?.everContactedAt ||
@@ -2750,7 +2801,7 @@ async function loadCampaignLeadCandidates(
       .get(),
   ]);
 
-  const outreachStatusByLeadId =
+  const outreachByLeadId =
     new Map();
 
   outreachSnapshot.docs.forEach(
@@ -2768,11 +2819,31 @@ async function loadCampaignLeadCandidates(
         return;
       }
 
-      outreachStatusByLeadId.set(
+      outreachByLeadId.set(
         leadId,
-        readString(
-          data.status,
-        ).toLowerCase(),
+        {
+          id:
+            document.id,
+          status:
+            readString(
+              data.status,
+            ).toLowerCase(),
+          updatedAtMs:
+            Math.max(
+              getTimestampMillis(
+                data.updatedAt,
+              ),
+              getTimestampMillis(
+                data.sentAt,
+              ),
+              getTimestampMillis(
+                data.requestedAt,
+              ),
+              getTimestampMillis(
+                data.lastConnectionCheckAt,
+              ),
+            ),
+        },
       );
     },
   );
@@ -2781,68 +2852,126 @@ async function loadCampaignLeadCandidates(
     !campaignLeadsSnapshot.empty
   ) {
     return campaignLeadsSnapshot.docs
-      .filter(
-        (document) =>
-          isLeadEligibleForOutreach(
-            document.data() || {},
-          ),
-      )
       .map(
         (document) => {
           const data =
             document.data() || {};
 
-          const leadStatus =
+          if (
+            isCampaignLeadExplicitlyExcluded(
+              data,
+            )
+          ) {
+            return null;
+          }
+
+          const audit =
+            outreachByLeadId.get(
+              document.id,
+            );
+
+          const auditStatus =
             readString(
-              data.outreachStatus,
+              audit?.status,
             ).toLowerCase();
 
           /*
-           * Campaign/Outreach is the authoritative audit trail. If that says a
-           * connection request was already sent, NEVER let a stale Lead doc
-           * make us select the same person ahead of untouched prospects.
+           * IMPORTANT:
+           * If Campaign/Outreach has no document for this lead, this campaign
+           * has never performed its first outreach action on the prospect.
+           *
+           * Ignore stale outreachStatus / everContactedAt / conversation IDs
+           * that may have been copied from the workspace Lead or an older
+           * campaign. Campaign/Outreach is authoritative for THIS campaign.
            */
-          const outreachStatus =
-            readString(
-              outreachStatusByLeadId.get(
-                document.id,
-              ),
-            ).toLowerCase();
+          if (!audit) {
+            return {
+              ref:
+                document.ref,
+              priority:
+                0,
+              activityAtMs:
+                0,
+              score:
+                Number(
+                  data.matchScore,
+                ) || 0,
+            };
+          }
 
-          const effectiveStatus =
-            outreachStatus ||
-            leadStatus;
+          if (
+            isCampaignOutreachTerminalStatus(
+              auditStatus,
+            )
+          ) {
+            return null;
+          }
 
-          const isWaitingForConnection =
-            effectiveStatus ===
-              "connection_requested" ||
-            effectiveStatus ===
-              "connection_request_sent" ||
-            effectiveStatus ===
-              "invite_sent" ||
-            effectiveStatus ===
-              "invitation_sent";
+          /*
+           * Retryable campaign failures come before waiting connections.
+           */
+          const retryable =
+            [
+              "failed",
+              "rate_limited",
+              "connection_request_failed",
+              "connection_required",
+              "send_unknown",
+            ].includes(
+              auditStatus,
+            );
 
+          if (retryable) {
+            return {
+              ref:
+                document.ref,
+              priority:
+                1,
+              activityAtMs:
+                Number(
+                  audit.updatedAtMs,
+                ) || 0,
+              score:
+                Number(
+                  data.matchScore,
+                ) || 0,
+            };
+          }
+
+          if (
+            isCampaignWaitingForConnectionStatus(
+              auditStatus,
+            )
+          ) {
+            return {
+              ref:
+                document.ref,
+              priority:
+                2,
+              activityAtMs:
+                Number(
+                  audit.updatedAtMs,
+                ) || 0,
+              score:
+                Number(
+                  data.matchScore,
+                ) || 0,
+            };
+          }
+
+          /*
+           * Unknown/non-terminal audit state: keep it retryable, but behind a
+           * completely untouched campaign lead.
+           */
           return {
             ref:
               document.ref,
-
-            /*
-             * Untouched prospects FIRST.
-             * Waiting connection requests only get rechecked after every
-             * untouched campaign lead has received its first outreach action.
-             */
             priority:
-              isWaitingForConnection
-                ? 1
-                : 0,
-
-            lastConnectionCheckAtMs:
+              1,
+            activityAtMs:
               Number(
-                data.lastConnectionCheckAtMs ||
-                0,
+                audit.updatedAtMs,
               ) || 0,
-
             score:
               Number(
                 data.matchScore,
@@ -2850,6 +2979,7 @@ async function loadCampaignLeadCandidates(
           };
         },
       )
+      .filter(Boolean)
       .sort(
         (
           first,
@@ -2857,10 +2987,13 @@ async function loadCampaignLeadCandidates(
         ) =>
           first.priority -
             second.priority ||
-          first.lastConnectionCheckAtMs -
-            second.lastConnectionCheckAtMs ||
+          first.activityAtMs -
+            second.activityAtMs ||
           second.score -
-            first.score,
+            first.score ||
+          first.ref.id.localeCompare(
+            second.ref.id,
+          ),
       )
       .map(
         (candidate) =>
@@ -2868,6 +3001,10 @@ async function loadCampaignLeadCandidates(
       );
   }
 
+  /*
+   * Legacy fallback: if the Campaign/Leads subcollection is missing, rebuild
+   * candidate refs from workspace Leads scoped to the campaign.
+   */
   const workspaceSnapshot =
     await workspaceDocumentRef
       .collection("Leads")
@@ -2881,7 +3018,7 @@ async function loadCampaignLeadCandidates(
   return workspaceSnapshot.docs
     .filter(
       (document) =>
-        isLeadEligibleForOutreach(
+        !isCampaignLeadExplicitlyExcluded(
           document.data() || {},
         ),
     )
@@ -2905,6 +3042,13 @@ async function claimCampaignLeadForOutreach({
         campaignLeadRef.id,
       );
 
+  const outreachAuditRef =
+    campaignRef
+      .collection("Outreach")
+      .doc(
+        campaignLeadRef.id,
+      );
+
   const leaseId =
     stableDocId(
       "linkedin-outreach-lease",
@@ -2924,6 +3068,7 @@ async function claimCampaignLeadForOutreach({
         campaignSnapshot,
         mainLeadSnapshot,
         campaignLeadSnapshot,
+        outreachAuditSnapshot,
       ] = await Promise.all([
         tx.get(
           campaignRef,
@@ -2933,6 +3078,9 @@ async function claimCampaignLeadForOutreach({
         ),
         tx.get(
           campaignLeadRef,
+        ),
+        tx.get(
+          outreachAuditRef,
         ),
       ]);
 
@@ -2963,14 +3111,74 @@ async function claimCampaignLeadForOutreach({
         campaignLeadSnapshot.data() || {};
 
       if (
-        !isLeadEligibleForOutreach(
+        isCampaignLeadExplicitlyExcluded(
           campaignLeadData,
         )
       ) {
         return {
-          claimed: false,
+          claimed:
+            false,
           reason:
-            "lead_already_processed",
+            "lead_excluded",
+        };
+      }
+
+      if (
+        hasActiveOutreachLease(
+          campaignLeadData,
+        )
+      ) {
+        return {
+          claimed:
+            false,
+          reason:
+            "lead_already_claimed",
+        };
+      }
+
+      const auditData =
+        outreachAuditSnapshot.exists
+          ? outreachAuditSnapshot.data() || {}
+          : {};
+
+      const auditStatus =
+        readString(
+          auditData.status,
+        ).toLowerCase();
+
+      if (
+        isCampaignOutreachTerminalStatus(
+          auditStatus,
+        )
+      ) {
+        return {
+          claimed:
+            false,
+          reason:
+            "campaign_lead_already_processed",
+        };
+      }
+
+      /*
+       * If the audit document does NOT exist, this is untouched in THIS
+       * campaign. Do not block it because the source Lead may contain state
+       * inherited from an older campaign.
+       *
+       * If an old worker sent in this same campaign but failed to create the
+       * audit record, everContactedCampaignId protects against a duplicate DM.
+       */
+      if (
+        !outreachAuditSnapshot.exists &&
+        readString(
+          campaignLeadData
+            .everContactedCampaignId,
+        ) === campaignRef.id
+      ) {
+        return {
+          claimed:
+            false,
+          reason:
+            "campaign_lead_already_contacted",
         };
       }
 
@@ -3038,11 +3246,14 @@ async function claimCampaignLeadForOutreach({
       );
 
       return {
-        claimed: true,
+        claimed:
+          true,
         leaseId,
         mainLeadRef,
         mainLeadData,
         campaignLeadData,
+        outreachAuditData:
+          auditData,
       };
     },
   );
@@ -4021,61 +4232,6 @@ async function processCampaignCandidate({
   apiKey,
   actorUid = "",
 }) {
-  const outreachAuditSnapshot =
-    await campaignRef
-      .collection("Outreach")
-      .doc(campaignLeadRef.id)
-      .get();
-
-  const outreachAuditData =
-    outreachAuditSnapshot.exists
-      ? outreachAuditSnapshot.data() || {}
-      : {};
-
-  const outreachAuditStatus =
-    readString(
-      outreachAuditData.status,
-    ).toLowerCase();
-
-  if (
-    [
-      "connection_requested",
-      "connection_request_sent",
-      "invite_sent",
-      "invitation_sent",
-    ].includes(
-      outreachAuditStatus,
-    )
-  ) {
-    const pendingUntouchedSnapshot =
-      await campaignRef
-        .collection("Leads")
-        .where(
-          "outreachStatus",
-          "==",
-          "not_started",
-        )
-        .limit(1)
-        .get();
-
-    if (
-      !pendingUntouchedSnapshot.empty
-    ) {
-      return {
-        sent:
-          false,
-        skipped:
-          true,
-        reason:
-          "waiting_connection_skipped_for_untouched_lead",
-        stopRun:
-          false,
-        leadId:
-          campaignLeadRef.id,
-      };
-    }
-  }
-
   const claimed =
     await claimCampaignLeadForOutreach({
       workspaceDocumentRef,
@@ -4345,14 +4501,23 @@ async function processCampaignCandidate({
         );
       }
 
+      const auditStatus =
+        readString(
+          claimed
+            .outreachAuditData
+            ?.status,
+        ).toLowerCase();
+
       const alreadyRequested =
         Boolean(
           leadData.linkedinInviteSentAt,
         ) ||
-        readString(
+        isCampaignWaitingForConnectionStatus(
+          auditStatus,
+        ) ||
+        isCampaignWaitingForConnectionStatus(
           leadData.outreachStatus,
-        ).toLowerCase() ===
-          "connection_requested";
+        );
 
       if (alreadyRequested) {
         await markConnectionCheckWaiting({
@@ -4621,6 +4786,15 @@ async function processWorkspaceLinkedInCampaignOutreach({
           "LinkedIn",
         sourcePlatform:
           "linkedin",
+
+        schedulerLastCheckedAt:
+          FieldValue.serverTimestamp(),
+
+        schedulerLastActor:
+          actorUid
+            ? "callable"
+            : "scheduler",
+
         updatedAt:
           FieldValue.serverTimestamp(),
       },
@@ -4703,6 +4877,21 @@ async function processWorkspaceLinkedInCampaignOutreach({
           await finalizeCampaignStateAfterAttempt({
             campaignRef,
           });
+
+        await campaignRef.set(
+          {
+            schedulerLastResult:
+              readString(
+                result.reason,
+              ) || "attempted",
+
+            schedulerLastResultAt:
+              FieldValue.serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
 
         return {
           sent:

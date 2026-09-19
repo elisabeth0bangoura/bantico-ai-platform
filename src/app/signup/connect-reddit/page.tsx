@@ -2052,7 +2052,7 @@ export default function ConnectOutreachAccountPage() {
             onClick={
               handleContinue
             }
-            className="inline-flex h-9 items-center rounded-md bg-[#6DCC93] px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+            className="inline-flex h-9 items-center rounded-md bg-[#6DCC93] px-4 text-sm font-medium text-[#000] disabled:cursor-not-allowed disabled:opacity-55"
           >
             Continue
           </button>

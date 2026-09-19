@@ -1,2426 +1,3536 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { User } from "lucide-react";
 import {
   collection,
-  deleteDoc,
   doc,
   getDocs,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from "firebase/firestore";
+
 import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
-import {
-  EllipsisVertical,
-  GitBranch,
-  MessageSquareText,
-  Plus,
-  Search,
-} from "lucide-react";
-import CreateFlowModal from "./CreateFlowModal";
-import DeleteFlowModal from "./DeleteFlowModal";
 
-const PURPLE = "#918df6";
-const GREEN = "#33c758";
-const AMBER = "#ffa600";
-const GRAY = "#999";
+type IconProps = React.SVGProps<SVGSVGElement>;
+type MenuState = { index: number; x: number; y: number } | null;
+type RangeState = { start: number; end: number };
 
-type BanticoWorkspaceContext = {
+const styles = String.raw`
+:root {
+  --supa-app-header-offset: 44px;
+  --supa-text: #1c1c1c;
+  --supa-muted: #656565;
+  --supa-faint: #8b8b8b;
+  --supa-border: #e5e5e5;
+  --supa-border-strong: #d8d8d8;
+  --supa-panel: #ffffff;
+  --supa-active: #f1f1f1;
+  --supa-grid: #efefef;
+}
+
+* { box-sizing: border-box; }
+
+.supa-page-shell {
+  width: 100%;
+  min-height: 100vh;
+  padding-top: var(--supa-app-header-offset);
+  display: flex;
+  background: #fff;
+  color: var(--supa-text);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+}
+
+.supa-sidebar {
+  width: 260px;
+  flex: 0 0 260px;
+  min-height: calc(100vh - var(--supa-app-header-offset));
+  border-right: 1px solid var(--supa-border);
+  background: #fff;
+}
+
+.supa-sidebar-title {
+  height: 58px;
+  display: flex;
+  align-items: center;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--supa-border);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.supa-sidebar-scroll { padding: 7px 0 20px; }
+.supa-sidebar-section { padding: 13px 12px 14px; }
+.supa-section-label {
+  padding: 0 12px 8px;
+  color: #717171;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  letter-spacing: .02em;
+}
+
+.supa-nav-list { display: flex; flex-direction: column; gap: 1px; }
+.supa-nav-item {
+  width: 100%;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #4f4f4f;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.supa-nav-item:hover { background: #f7f7f7; color: #202020; }
+.supa-nav-item.is-active { background: var(--supa-active); color: #1f1f1f; font-weight: 600; }
+
+.supa-nav-item.is-activity-active {
+  position: relative;
+  padding-left: 28px;
+  color: #2e9f6b;
+  font-weight: 600;
+}
+
+.supa-nav-item.is-activity-active::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #3ecf8e;
+  transform: translateY(-50%);
+}
+
+.supa-nav-item.is-activity-active:hover {
+  color: #23865a;
+  background: #f7fbf9;
+}
+
+.supa-divider { height: 1px; background: var(--supa-border); }
+
+.supa-custom-reports { padding: 17px 12px; }
+.supa-empty-report {
+  margin: 2px 4px 0;
+  border: 1px solid #dedede;
+  border-radius: 7px;
+  padding: 16px 12px;
+  text-align: center;
+  background: #fff;
+}
+.supa-empty-title { font-size: 12px; color: #555; margin-bottom: 3px; }
+.supa-empty-copy { font-size: 12px; line-height: 1.45; color: #777; }
+.supa-new-report {
+  margin-top: 12px;
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--supa-border-strong);
+  border-radius: 6px;
+  background: #fff;
+  color: #333;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.supa-main { flex: 1; min-width: 0; background: #fff; }
+.supa-content { width: min(1160px, calc(100% - 64px)); margin: 0 auto; padding: 18px 0 60px; }
+.supa-page-head { display: flex; justify-content: space-between; align-items: center; }
+.supa-page-head h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 500; letter-spacing: -0.02em; }
+
+.supa-source-picker { display: flex; height: 28px; }
+.supa-source-label,
+.supa-source-button {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--supa-border-strong);
+  background: #fff;
+  color: #3e3e3e;
+  font: inherit;
+  font-size: 12px;
+}
+.supa-source-label { padding: 0 11px; color: #6f6f6f; border-radius: 7px 0 0 7px; border-right: 0; }
+.supa-source-button { gap: 8px; padding: 0 10px; border-radius: 0 7px 7px 0; cursor: pointer; }
+
+.supa-toolbar-row { height: 77px; display: flex; align-items: flex-end; justify-content: flex-end; padding-bottom: 14px; }
+.supa-toolbar { display: flex; align-items: center; gap: 7px; }
+.supa-small-button {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--supa-border-strong);
+  border-radius: 6px;
+  background: #fff;
+  color: #555;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.supa-small-button:hover,
+.supa-source-button:hover,
+.supa-new-report:hover { background: #f8f8f8; }
+.supa-range { margin-left: 5px; color: #777; font-size: 12px; white-space: nowrap; }
+.supa-clock { font-size: 16px; line-height: 1; transform: translateY(-.5px); }
+
+.supa-card-stack { display: flex; flex-direction: column; gap: 16px; }
+.supa-chart-card {
+  position: relative;
+  min-height: 270px;
+  padding: 20px 14px 15px;
+  border: 1px solid #ebebeb;
+  border-radius: 7px;
+  background: var(--supa-panel);
+  box-shadow: 0 1px 2px 0 rgba(0,0,0,.05);
+}
+.supa-chart-header { min-height: 69px; display: flex; justify-content: space-between; align-items: flex-start; }
+.supa-chart-title-row { display: flex; align-items: center; gap: 5px; }
+.supa-chart-title-row h3 { margin: 0; color: #666; font-size: 13px; line-height: 1.2; font-weight: 450; }
+.supa-info-button {
+  width: 22px;
+  height: 22px;
+  padding: 2px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: #777;
+  cursor: pointer;
+}
+.supa-info-button svg { width: 14px; height: 14px; }
+.supa-chart-value { margin-top: 5px; font-size: 20px; line-height: 1; font-weight: 450; letter-spacing: -0.02em; color: #111; }
+.supa-chart-subvalue { margin-top: 5px; min-height: 14px; color: #666; font-size: 11px; line-height: 1; }
+
+.supa-chart-area {
+  position: relative;
+  height: 120px;
+  margin-top: 1px;
+  overflow: visible;
+  cursor: crosshair;
+  user-select: none;
+}
+.supa-y-labels { position: absolute; inset: 0 auto 0 0; display: flex; flex-direction: column; justify-content: space-between; padding-bottom: 2px; color: #727272; font-size: 11px; text-align: right; pointer-events: none; }
+.supa-y-labels span { transform: translateY(-50%); padding-right: 8px; white-space: nowrap; }
+.supa-y-labels span:last-child { transform: translateY(45%); }
+.supa-grid { position: absolute; top: 0; right: 0; bottom: 0; border-left: 1px solid var(--supa-grid); border-right: 1px solid var(--supa-grid); pointer-events: none; }
+.supa-grid i { position: absolute; left: 0; right: 0; height: 1px; background: var(--supa-grid); }
+
+.supa-bars { position: absolute; top: 0; right: 7px; bottom: 0; display: flex; align-items: stretch; gap: 3px; pointer-events: none; }
+.supa-stack { flex: 1 1 0; min-width: 4px; height: 100%; display: flex; flex-direction: column-reverse; overflow: hidden; border-radius: 1px 1px 0 0; }
+.supa-stack span { width: 100%; display: block; }
+.supa-stack .used { background: #3ecf8e; }
+.supa-stack .cache { background: #d97706; }
+.supa-stack .free { background: #0f8b63; }
+.supa-stack .swap { background: #e9b84c; }
+
+.supa-timeline { margin: 9px 8px 0 80px; display: flex; justify-content: space-between; color: #777; font-size: 11px; }
+.supa-legend { min-height: 30px; margin-top: 6px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 15px; color: #777; font-size: 11px; }
+.supa-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.supa-dot-key { width: 6px; height: 6px; border-radius: 50%; }
+.supa-dashed-key { width: 12px; height: 0; border-top: 2px dashed #777; }
+
+.supa-commitment-area { height: 108px; }
+.supa-commit-limit { position: absolute; top: 3px; right: 8px; border-top: 2px dashed #777; z-index: 4; pointer-events: none; }
+.supa-single-bars { align-items: flex-end; gap: 3px; }
+.supa-commit-bar { flex: 1 1 0; min-width: 4px; background: #3ecf8e; border-radius: 1px 1px 0 0; }
+
+.supa-cpu-card { min-height: 260px; }
+.supa-cpu-area { height: 130px; }
+.supa-cpu-bars { align-items: flex-end; gap: 3px; }
+.supa-cpu-bar { flex: 1 1 0; min-width: 4px; background: #edc35e; border-radius: 1px 1px 0 0; }
+
+.supa-hover-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #858585;
+  z-index: 15;
+  pointer-events: none;
+}
+.supa-hover-line::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #666;
+  transform: translate(-50%, -50%);
+}
+
+.supa-tooltip {
+  position: absolute;
+  top: 4px;
+  z-index: 30;
+  width: 238px;
+  padding: 11px 12px 10px;
+  border: 1px solid #e5e5e5;
+  border-radius: 7px;
+  background: rgba(255,255,255,.98);
+  box-shadow: 0 8px 24px rgba(0,0,0,.12);
+  color: #4f4f4f;
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.supa-tooltip.is-right { transform: translateX(calc(-100% - 10px)); }
+.supa-tooltip.is-left { transform: translateX(10px); }
+.supa-tooltip-zone { color: #666; margin-bottom: 4px; }
+.supa-tooltip-time { color: #222; font-weight: 600; margin-bottom: 7px; }
+.supa-tooltip-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; min-height: 18px; }
+.supa-tooltip-row .supa-tooltip-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.supa-tooltip-row strong { color: #2b2b2b; font-weight: 600; white-space: nowrap; }
+.supa-tooltip-row .pct { color: #666; font-weight: 400; }
+.supa-tooltip-separator { height: 1px; background: #ededed; margin: 7px 0 6px; }
+.supa-tooltip-total-label { color: #666; }
+.supa-tooltip-total { margin-top: 1px; color: #222; font-size: 14px; font-weight: 600; }
+
+.supa-menu {
+  position: absolute;
+  z-index: 60;
+  width: 210px;
+  padding: 4px;
+  border: 1px solid #dedede;
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 12px 28px rgba(0,0,0,.14);
+  color: #555;
+  transform: translate(-50%, 8px);
+}
+.supa-menu-time {
+  padding: 7px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #666;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.supa-menu-separator { height: 1px; margin: 0 -4px 4px; background: #ececec; }
+.supa-menu-item {
+  width: 100%;
+  min-height: 31px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #4d4d4d;
+  text-align: left;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.supa-menu-item:hover,
+.supa-menu-item:focus-visible { background: #f3f3f3; outline: none; }
+.supa-menu-item svg { width: 13px; height: 13px; color: #777; flex: 0 0 auto; }
+.supa-zoom-badge {
+  position: absolute;
+  right: 48px;
+  top: 20px;
+  z-index: 20;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--supa-border-strong);
+  border-radius: 6px;
+  background: #fff;
+  color: #555;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.supa-zoom-badge:hover { background: #f8f8f8; }
+.supa-toast {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 70;
+  padding: 7px 10px;
+  border: 1px solid #dedede;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 8px 20px rgba(0,0,0,.12);
+  color: #555;
+  font-size: 11px;
+}
+
+
+.supa-people-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.supa-people-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+}
+.supa-people-section-title {
+  color: #222;
+  font-size: 14px;
+  font-weight: 500;
+}
+.supa-people-section-count {
+  color: #777;
+  font-size: 11px;
+}
+.supa-people-list {
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid #ebebeb;
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 1px 2px 0 rgba(0,0,0,.05);
+}
+.supa-people-head,
+.supa-person-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.45fr) minmax(150px, 1fr) 120px 105px 100px;
+  align-items: center;
+  gap: 16px;
+}
+.supa-people-head {
+  min-height: 38px;
+  padding: 0 14px;
+  border-bottom: 1px solid #ededed;
+  background: #fafafa;
+  color: #7a7a7a;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.supa-person-row {
+  width: 100%;
+  min-height: 50px;
+  padding: 0 14px;
+  border: 0;
+  border-bottom: 1px solid #f0f0f0;
+  background: #fff;
+  color: #555;
+  text-align: left;
+  font: inherit;
+}
+.supa-person-row:last-child { border-bottom: 0; }
+.supa-person-row:hover { background: #fafafa; }
+.supa-person-primary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.supa-person-avatar,
+.supa-person-avatar-fallback {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 999px;
+}
+.supa-person-avatar {
+  object-fit: cover;
+  background: #f2f2f2;
+  box-shadow: 0 0 0 1px rgba(0,0,0,.07);
+}
+.supa-person-avatar-fallback {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: #8a8a8a;
+  border: 1px solid #dedede;
+  box-shadow: none;
+}
+.supa-person-avatar-fallback svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.6;
+}
+.supa-person-copy { min-width: 0; }
+.supa-person-name {
+  overflow: hidden;
+  color: #222;
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.supa-person-username {
+  margin-top: 1px;
+  overflow: hidden;
+  color: #888;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.supa-person-cell {
+  min-width: 0;
+  overflow: hidden;
+  color: #666;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.supa-person-status {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 5px;
+  color: #666;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.supa-person-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #a0a0a0;
+}
+.supa-person-status.is-positive { color: #23865a; }
+.supa-person-status.is-positive .supa-person-status-dot { background: #3ecf8e; }
+.supa-person-status.is-failed { color: #b64d43; }
+.supa-person-status.is-failed .supa-person-status-dot { background: #d96c62; }
+.supa-person-time {
+  color: #777;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 10px;
+  text-align: right;
+  white-space: nowrap;
+}
+.supa-people-empty {
+  padding: 48px 20px;
+  color: #777;
+  font-size: 12px;
+  text-align: center;
+}
+@media (max-width: 1000px) {
+  .supa-people-head,
+  .supa-person-row {
+    grid-template-columns: minmax(200px, 1.4fr) minmax(130px, 1fr) 110px 90px;
+  }
+  .supa-person-time { display: none; }
+}
+@media (max-width: 760px) {
+  .supa-people-head,
+  .supa-person-row {
+    grid-template-columns: minmax(170px, 1fr) 100px 86px;
+    gap: 10px;
+  }
+  .supa-people-head > :nth-child(2),
+  .supa-person-row > :nth-child(2) { display: none; }
+  .supa-person-time { display: none; }
+}
+
+.supa-icon-xs { width: 12px; height: 12px; }
+.supa-icon-sm { width: 14px; height: 14px; flex: 0 0 auto; }
+
+@media (max-width: 980px) {
+  .supa-sidebar { width: 220px; flex-basis: 220px; }
+  .supa-content { width: calc(100% - 36px); }
+  .supa-range { display: none; }
+  .supa-bars { gap: 2px; }
+}
+
+@media (max-width: 760px) {
+  .supa-sidebar { display: none; }
+  .supa-content { width: calc(100% - 24px); padding-top: 18px; }
+  .supa-toolbar-row { height: 66px; }
+  .supa-chart-card { padding-left: 10px; padding-right: 10px; }
+  .supa-source-label { display: none; }
+  .supa-source-button { border-radius: 7px; }
+  .supa-y-labels { font-size: 10px; }
+  .supa-timeline { margin-left: 74px; }
+  .supa-tooltip { width: 208px; }
+}
+`;
+
+function Icon({ children, ...props }: IconProps & { children: React.ReactNode }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      {children}
+    </svg>
+  );
+}
+
+const BookIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z" />
+    <path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z" />
+  </Icon>
+);
+
+const RefreshIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M20 6v5h-5" />
+    <path d="M4 18v-5h5" />
+    <path d="M6.1 8A7 7 0 0 1 18.6 6L20 11" />
+    <path d="M17.9 16A7 7 0 0 1 5.4 18L4 13" />
+  </Icon>
+);
+
+const SettingsIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21H10.4v-.1A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3v-3.2h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3h3.2v.1A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.17.38.38.72.6 1 .27.25.64.39 1 .4h.1v3.2H21a1.7 1.7 0 0 0-1.6 1.4Z" />
+  </Icon>
+);
+
+const ActivityIcon = (props: IconProps) => (
+  <Icon {...props}><path d="M3 12h4l2.2-7 4.1 14 2.2-7H21" /></Icon>
+);
+const InfoIcon = (props: IconProps) => (
+  <Icon {...props}><circle cx="12" cy="12" r="9" /><path d="M12 11v5" /><path d="M12 8h.01" /></Icon>
+);
+const ChevronDownIcon = (props: IconProps) => (
+  <Icon {...props}><path d="m7 10 5 5 5-5" /></Icon>
+);
+const PlusIcon = (props: IconProps) => (
+  <Icon {...props}><path d="M12 5v14M5 12h14" /></Icon>
+);
+const SearchIcon = (props: IconProps) => (
+  <Icon {...props}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.7-3.7" /></Icon>
+);
+const ListIcon = (props: IconProps) => (
+  <Icon {...props}><path d="M8 6h13M8 12h13M8 18h13" /><path d="M3 6h.01M3 12h.01M3 18h.01" /></Icon>
+);
+const ArrowRightIcon = (props: IconProps) => (
+  <Icon {...props}><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></Icon>
+);
+
+type AutomationPlatform = "Reddit" | "LinkedIn";
+type PlatformKey = "reddit" | "linkedin";
+
+type WorkspaceContext = {
   organisationId: string;
   workspaceId: string;
 };
 
-function getWorkspaceRef(context: BanticoWorkspaceContext) {
-  return doc(
-    db,
-    "Organisation",
-    context.organisationId,
-    "WorkSpace",
-    context.workspaceId,
-  );
+type AutomationStatus =
+  | "queued"
+  | "running"
+  | "sent"
+  | "accepted"
+  | "replied"
+  | "interested"
+  | "failed"
+  | "skipped"
+  | "not_started";
+
+type AutomationRecord = {
+  id: string;
+  platform: PlatformKey;
+  campaignId: string;
+  campaignName: string;
+  leadId: string;
+  name: string;
+  username: string;
+  avatarUrl: string;
+  profileUrl: string;
+  action: string;
+  status: AutomationStatus;
+  rawStatus: string;
+  atMs: number;
+};
+
+type ActivitySample = {
+  timestamp: number;
+  sent: number;
+  replies: number;
+  interested: number;
+  failed: number;
+};
+
+const CHART_BUCKET_COUNT = 62;
+const CHART_RANGE_MS =
+  7 * 24 * 60 * 60 * 1000;
+
+function cleanText(value: unknown): string {
+  return String(value ?? "").trim();
 }
 
-function getAutomationFlowsRef(context: BanticoWorkspaceContext) {
-  return collection(
-    db,
-    "Organisation",
-    context.organisationId,
-    "WorkSpace",
-    context.workspaceId,
-    "AutomationFlows",
-  );
-}
-
-function getAutomationFlowRef(
-  context: BanticoWorkspaceContext,
-  flowId: string,
-) {
-  return doc(
-    db,
-    "Organisation",
-    context.organisationId,
-    "WorkSpace",
-    context.workspaceId,
-    "AutomationFlows",
-    flowId,
-  );
-}
-
-function cleanWorkspaceId(value: unknown) {
-  const raw = String(value ?? "").trim();
+function cleanId(value: unknown): string {
+  const valueText = cleanText(value);
 
   if (
-    !raw ||
-    raw === "." ||
-    raw === ".." ||
-    raw === "/" ||
-    raw === "null" ||
-    raw === "undefined" ||
-    raw === "false" ||
-    raw === "[object Object]"
+    !valueText ||
+    valueText === "null" ||
+    valueText === "undefined" ||
+    valueText === "[object Object]"
   ) {
     return "";
   }
 
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  return valueText;
 }
 
-function firestoreMillis(value: unknown) {
-  if (typeof value === "number" && Number.isFinite(value)) {
+function normalizePlatform(
+  value: unknown,
+): PlatformKey {
+  return cleanText(value)
+    .toLowerCase()
+    .includes("linkedin")
+      ? "linkedin"
+      : "reddit";
+}
+
+function toMillis(value: unknown): number {
+  if (
+    value &&
+    typeof value === "object" &&
+    "toMillis" in value &&
+    typeof (
+      value as {
+        toMillis?: unknown;
+      }
+    ).toMillis === "function"
+  ) {
+    try {
+      return (
+        value as {
+          toMillis: () => number;
+        }
+      ).toMillis();
+    } catch {
+      return 0;
+    }
+  }
+
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
     return value;
   }
 
-  if (value && typeof value === "object") {
-    const timestamp = value as {
-      toMillis?: () => number;
-      toDate?: () => Date;
-      seconds?: number;
-    };
+  if (typeof value === "string") {
+    const parsed =
+      Date.parse(value);
 
-    if (typeof timestamp.toMillis === "function") {
-      return timestamp.toMillis();
-    }
+    return Number.isFinite(parsed)
+      ? parsed
+      : 0;
+  }
 
-    if (typeof timestamp.toDate === "function") {
-      return timestamp.toDate().getTime();
-    }
+  return 0;
+}
 
-    if (typeof timestamp.seconds === "number") {
-      return timestamp.seconds * 1000;
+function firstTimestamp(
+  ...values: unknown[]
+) {
+  for (const value of values) {
+    const timestamp =
+      toMillis(value);
+
+    if (timestamp > 0) {
+      return timestamp;
     }
   }
 
   return 0;
 }
 
-
-type NodeKind = {
-  label: string;
-  hue: string;
-};
-
-type StepNode = {
-  id: string;
-  row: number;
-  x: number;
-  w: number;
-  kind?: NodeKind;
-  hue?: string;
-  title?: string;
-  caption?: string;
-  icon?: "trigger" | "message" | "wait" | "check" | "stop";
-  condition?: boolean;
-};
-
-type Edge = {
-  from: string;
-  to: string;
-  label?: string;
-};
-
-type AutomationFlowRecord = {
-  id: string;
-  name: string;
-  status: "active" | "draft";
-  steps: StepNode[];
-  edges: Edge[];
-  messageSelections: Record<string, string>;
-  updatedAt: number;
-};
-
-type AutomationMessageRecord = {
-  id: string;
-  flowId: string;
-  flowName: string;
-  title: string;
-  caption: string;
-  status: "active" | "draft";
-  updatedAt: number;
-};
-
-type AdminAutomationBaseRow = {
-  id: string;
-  organisationId: string;
-  workspaceId: string;
-  companyName: string;
-  country: string;
-  flowCount: number;
-  activeFlowCount: number;
-  draftFlowCount: number;
-  messageCount: number;
-  updatedAt: number;
-};
-
-const DEFAULT_STEPS: StepNode[] = [
-  {
-    id: "trigger",
-    row: 0,
-    x: 0.5,
-    w: 318,
-    kind: { label: "Trigger", hue: PURPLE },
-    hue: PURPLE,
-    icon: "trigger",
-    title: "Qualified Reddit prospect found",
-    caption: "Strong buying intent detected on Reddit",
-  },
-  {
-    id: "first-message",
-    row: 1,
-    x: 0.5,
-    w: 318,
-    kind: { label: "Action", hue: GREEN },
-    hue: GREEN,
-    icon: "message",
-    title: "Send first message",
-    caption: "AI personalized · auto-send or review first",
-  },
-  {
-    id: "wait",
-    row: 2,
-    x: 0.5,
-    w: 318,
-    kind: { label: "Wait", hue: GRAY },
-    hue: GRAY,
-    icon: "wait",
-    title: "Wait 2 days",
-    caption: "Continue only if the prospect has not replied",
-  },
-  {
-    id: "condition",
-    row: 3,
-    x: 0.5,
-    w: 390,
-    kind: { label: "If / Else", hue: AMBER },
-    condition: true,
-  },
-  {
-    id: "stop",
-    row: 4,
-    x: 0.3,
-    w: 300,
-    kind: { label: "Replied", hue: GREEN },
-    hue: GREEN,
-    icon: "stop",
-    title: "Stop automation",
-    caption: "Move the conversation to Inbox",
-  },
-  {
-    id: "follow-up",
-    row: 4,
-    x: 0.7,
-    w: 300,
-    kind: { label: "No reply", hue: PURPLE },
-    hue: PURPLE,
-    icon: "message",
-    title: "Send follow-up",
-    caption: "Use AI, a template, or your exact message",
-  },
-];
-
-const DEFAULT_EDGES: Edge[] = [
-  { from: "trigger", to: "first-message" },
-  { from: "first-message", to: "wait" },
-  { from: "wait", to: "condition" },
-  { from: "condition", to: "stop", label: "Yes" },
-  { from: "condition", to: "follow-up", label: "No" },
-];
-
-const css = `
-:root {
-  --font-mono: SF Mono, Menlo, "OpenRunde", "Open Runde", sans-serif;
-  --background: #fff;
-  --bg-2: #f5f5f5;
-  --bg-3: #f0f0f0;
-  --fg-1: #b3b3b3;
-  --fg-2: #999;
-  --fg-3: #666;
-  --fg-4: #181925;
-  --bg-a1: #00000008;
-  --bg-a2: #0000000d;
-  --green-1: #effbf2;
-  --green-4: #33c758;
-  --purple-1: #f1f1fe;
-  --purple-4: #918df6;
-  --default-font-family: "OpenRunde", "Open Runde", "Inter", sans-serif;
-}
-
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-button,
-input {
-  font: inherit;
-}
-
-button {
-  border: 0;
-}
-
-svg {
-  display: block;
-}
-
-.automation-page {
-  min-height: 100dvh;
-  width: 100%;
-  overflow-x: hidden;
-  background: var(--background);
-  color: var(--fg-3);
-  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
-  letter-spacing: -.02em;
-}
-
-.automation-shell {
-  width: 100%;
-  max-width: none;
-  padding: 58px 28px 120px;
-  display: flex;
-  flex-direction: column;
-  gap: 42px;
-}
-
-.automation-header {
-  width: 100%;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 24px;
-}
-
-.automation-title {
-  margin: 0;
-  color: var(--fg-4);
-  font-size: 30px;
-  line-height: 38px;
-  font-weight: 500;
-  letter-spacing: -.04em;
-}
-
-.automation-subtitle {
-  max-width: 680px;
-  margin: 4px 0 0;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.new-flow-button {
-  height: 34px;
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 0 13px;
-  border: 1px solid rgba(24,25,37,.12);
-  border-radius: 7px;
-  background: #fff;
-  color: var(--fg-4);
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  cursor: pointer;
-  box-shadow: 0 1px 2px rgba(0,0,0,.025);
-  transition: background .15s ease, border-color .15s ease;
-}
-
-.new-flow-button:hover {
-  background: #fafafa;
-  border-color: rgba(24,25,37,.18);
-}
-
-.new-flow-button:disabled {
-  cursor: not-allowed;
-  opacity: .5;
-}
-
-.automation-summary-row {
-  width: 100%;
-  min-height: 38px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  margin-bottom: 14px;
-}
-
-.automation-summary-copy {
-  display: flex;
-  align-items: center;
-  gap: 26px;
-  color: var(--fg-3);
-  font-size: 16px;
-  line-height: 22px;
-}
-
-.automation-summary-copy strong {
-  color: var(--fg-4);
-  font-weight: 500;
-}
-
-.automation-summary-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--fg-2);
-  font-size: 12px;
-}
-
-.automation-summary-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--green-4);
-}
-
-.automation-toolbar {
-  width: 100%;
-  min-height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 14px;
-}
-
-.search-wrap {
-  position: relative;
-  width: min(360px, 100%);
-}
-
-.search-icon {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  z-index: 2;
-  transform: translateY(-50%);
-  color: var(--fg-2);
-  pointer-events: none;
-}
-
-.search-input {
-  width: 100%;
-  height: 34px;
-  padding: 0 12px 0 32px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: var(--bg-2);
-  color: var(--fg-4);
-  outline: none;
-  font-size: 13px;
-}
-
-.search-input::placeholder {
-  color: var(--fg-1);
-}
-
-.search-input:focus {
-  border-color: rgba(145,141,246,.35);
-  box-shadow: 0 0 0 2px rgba(145,141,246,.10);
-}
-
-.view-switch {
-  display: inline-flex;
-  height: 32px;
-  align-items: stretch;
-  justify-content: center;
-  gap: 2px;
-  padding: 1px;
-  border-radius: 999px;
-  background: var(--bg-a1);
-}
-
-.view-switch-button {
-  min-width: 68px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  background: transparent;
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
-}
-
-.view-switch-button:hover {
-  color: var(--fg-4);
-}
-
-.view-switch-button.active {
-  background: #fff;
-  color: var(--fg-4);
-  box-shadow: 0 1px 1px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.04);
-}
-
-.automation-section {
-  width: 100%;
-}
-
-.section-heading {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  margin-bottom: 12px;
-}
-
-.section-heading h2 {
-  margin: 0;
-  color: var(--fg-4);
-  font-size: 16px;
-  line-height: 22px;
-  font-weight: 500;
-}
-
-.section-heading span {
-  color: var(--fg-2);
-  font-size: 12px;
-}
-
-.table-shell {
-  width: 100%;
-  overflow-x: auto;
-  border: 1px solid rgba(24,25,37,.105);
-  border-radius: 8px;
-  background: #fff;
-}
-
-.table-header,
-.flow-row,
-.message-row {
-  min-width: 900px;
-  display: grid;
-  align-items: center;
-  gap: 18px;
-}
-
-.table-header.flows,
-.flow-row {
-  grid-template-columns: minmax(300px,1.6fr) 110px 110px 110px 42px;
-}
-
-.table-header.messages,
-.message-row {
-  grid-template-columns: minmax(320px,1.6fr) minmax(220px,1fr) 110px 110px;
-}
-
-.table-header {
-  min-height: 42px;
-  padding: 0 14px;
-  border-bottom: 1px solid rgba(24,25,37,.08);
-  background: #fff;
-  color: var(--fg-2);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 14px;
-  font-weight: 600;
-  letter-spacing: .09em;
-  text-transform: uppercase;
-}
-
-.flow-row,
-.message-row {
-  min-height: 64px;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(24,25,37,.065);
-  background: #fff;
-  cursor: pointer;
-  transition: background-color .12s ease;
-}
-
-.flow-row:last-child,
-.message-row:last-child {
-  border-bottom: 0;
-}
-
-.flow-row:hover,
-.message-row:hover {
-  background: #fafafa;
-}
-
-.row-primary {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.row-icon {
-  width: 32px;
-  height: 32px;
-  flex: 0 0 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid rgba(24,25,37,.09);
-  border-radius: 7px;
-  background: #fff;
-  color: var(--fg-3);
-}
-
-.row-copy {
-  min-width: 0;
-}
-
-.row-title {
-  display: block;
-  color: var(--fg-4);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row-caption {
-  display: block;
-  width: 100%;
-  margin-top: 2px;
-  color: var(--fg-2);
-  font-size: 11px;
-  line-height: 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.cell-copy {
-  color: var(--fg-3);
-  font-size: 12px;
-  line-height: 17px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.steps-pill,
-.status-pill {
-  width: fit-content;
-  min-width: 42px;
-  min-height: 22px;
-  padding: 0 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 5px;
-  background: var(--bg-2);
-  color: var(--fg-3);
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.status-pill.active {
-  background: var(--green-1);
-  color: var(--green-4);
-}
-
-.more-button {
-  width: 30px;
-  height: 30px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--fg-2);
-  cursor: pointer;
-}
-
-.more-button:hover {
-  border-color: rgba(24,25,37,.10);
-  background: var(--bg-2);
-  color: var(--fg-4);
-}
-
-.empty-state {
-  min-height: 240px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 36px;
-  color: var(--fg-2);
-  text-align: center;
-}
-
-.empty-icon {
-  width: 42px;
-  height: 42px;
-  margin-bottom: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid rgba(24,25,37,.10);
-  border-radius: 9px;
-  color: var(--fg-3);
-}
-
-.empty-title {
-  color: var(--fg-4);
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.empty-copy {
-  max-width: 440px;
-  margin-top: 4px;
-  font-size: 12px;
-  line-height: 18px;
-}
-
-@media (max-width: 900px) {
-  .automation-shell {
-    padding-left: 18px;
-    padding-right: 18px;
-  }
-}
-
-@media (max-width: 640px) {
-  .automation-header {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .new-flow-button {
-    align-self: flex-start;
-  }
-
-  .automation-summary-row {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .automation-summary-copy {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
-  }
-
-  .automation-toolbar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .search-wrap {
-    width: 100%;
-  }
-}
-`;
-
-const adminAutomationCss = `
-.admin-automation-page {
-  width: 100%;
-  min-height: 100dvh;
-  padding: 58px 28px 96px;
-  background: #fff;
-  color: #181925;
-  font-family: "OpenRunde","Open Runde","Inter",ui-sans-serif,system-ui,sans-serif;
-  letter-spacing: -.02em;
-}
-
-.admin-automation-title {
-  margin: 0;
-  color: #181925;
-  font-size: 30px;
-  line-height: 38px;
-  font-weight: 500;
-  letter-spacing: -.04em;
-}
-
-.admin-automation-subtitle {
-  margin: 4px 0 0;
-  color: #999;
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.admin-automation-inline-stats {
-  margin-top: 44px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 26px;
-  color: #666;
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.admin-automation-inline-stats strong {
-  color: #181925;
-  font-weight: 500;
-}
-
-.admin-automation-cards {
-  margin-top: 22px;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.admin-automation-card {
-  min-height: 100px;
-  padding: 14px;
-  border: 1px solid rgba(24,25,37,.10);
-  border-radius: 8px;
-  background: #fff;
-}
-
-.admin-automation-card-label {
-  color: #999;
-  font-family: SF Mono, Menlo, "OpenRunde", "Open Runde", monospace;
-  font-size: 9px;
-  line-height: 14px;
-  font-weight: 600;
-  letter-spacing: .07em;
-  text-transform: uppercase;
-}
-
-.admin-automation-card-value {
-  margin-top: 18px;
-  color: #181925;
-  font-size: 20px;
-  line-height: 26px;
-  font-weight: 500;
-}
-
-.admin-automation-section {
-  margin-top: 38px;
-}
-
-.admin-automation-section-heading {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 20px;
-}
-
-.admin-automation-section-title {
-  margin: 0;
-  color: #181925;
-  font-size: 15px;
-  line-height: 22px;
-  font-weight: 500;
-}
-
-.admin-automation-section-copy {
-  margin: 2px 0 0;
-  color: #999;
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.admin-automation-count {
-  color: #999;
-  font-size: 11px;
-  line-height: 16px;
-}
-
-.admin-automation-toolbar {
-  margin-top: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-}
-
-.admin-automation-search-wrap {
-  position: relative;
-  display: block;
-  width: 230px;
-  max-width: 230px;
-  flex: 0 0 230px;
-}
-
-.admin-automation-search-icon {
-  position: absolute;
-  left: 9px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: #aaa;
-  pointer-events: none;
-}
-
-.admin-automation-search {
-  width: 100%;
-  height: 32px;
-  padding: 0 10px 0 30px;
-  border: 1px solid rgba(24,25,37,.10);
-  border-radius: 7px;
-  outline: none;
-  background: #fff;
-  color: #181925;
-  font-size: 12px;
-}
-
-.admin-automation-search::placeholder {
-  color: #b3b3b3;
-}
-
-.admin-automation-search:focus {
-  border-color: rgba(24,25,37,.22);
-}
-
-.admin-automation-table {
-  margin-top: 16px;
-  width: 100%;
-  overflow: hidden;
-  border: 1px solid rgba(24,25,37,.10);
-  border-radius: 8px;
-  background: #fff;
-}
-
-.admin-automation-head,
-.admin-automation-row {
-  display: grid;
-  grid-template-columns:
-    minmax(220px, 2fr)
-    100px
-    100px
-    100px
-    110px
-    120px
-    120px;
-  align-items: center;
-  gap: 16px;
-  min-width: 940px;
-  padding: 0 12px;
-}
-
-.admin-automation-head {
-  min-height: 32px;
-  background: #fafafa;
-  color: #999;
-  font-family: SF Mono, Menlo, "OpenRunde", "Open Runde", monospace;
-  font-size: 9px;
-  line-height: 13px;
-  font-weight: 600;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-}
-
-.admin-automation-row {
-  min-height: 48px;
-  border-top: 1px solid rgba(24,25,37,.07);
-  color: #555;
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.admin-automation-base {
-  min-width: 0;
-}
-
-.admin-automation-base-name {
-  overflow: hidden;
-  color: #181925;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.admin-automation-base-meta {
-  margin-top: 2px;
-  overflow: hidden;
-  color: #aaa;
-  font-size: 10.5px;
-  line-height: 14px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.admin-automation-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  width: fit-content;
-  color: #888;
-  font-size: 10.5px;
-  line-height: 14px;
-}
-
-.admin-automation-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: #d1d5db;
-}
-
-.admin-automation-status-dot.active {
-  background: #33c758;
-}
-
-.admin-automation-open {
-  justify-self: start;
-  height: 28px;
-  padding: 0 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  border: 1px solid rgba(24,25,37,.11);
-  border-radius: 6px;
-  background: #fff;
-  color: #444;
-  font: inherit;
-  font-size: 11.5px;
-  line-height: 16px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background .15s ease, border-color .15s ease;
-}
-
-.admin-automation-open:hover {
-  background: #fafafa;
-  border-color: rgba(24,25,37,.18);
-}
-
-.admin-automation-empty,
-.admin-automation-error {
-  padding: 34px 16px;
-  color: #999;
-  font-size: 12px;
-  line-height: 18px;
-  text-align: center;
-}
-
-.admin-automation-error {
-  color: #c84a4a;
-}
-
-@media (max-width: 1050px) {
-  .admin-automation-cards {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .admin-automation-table {
-    overflow-x: auto;
-  }
-}
-
-@media (max-width: 640px) {
-  .admin-automation-page {
-    padding-left: 18px;
-    padding-right: 18px;
-  }
-
-  .admin-automation-cards {
-    grid-template-columns: 1fr;
-  }
-
-  .admin-automation-search-wrap {
-    width: 100%;
-  }
-}
-`;
-
-function makeFlowId() {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-
-  return `flow-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function cloneSteps(steps: StepNode[]) {
-  return steps.map((step) => ({
-    ...step,
-    kind: step.kind ? { ...step.kind } : undefined,
-  }));
-}
-
-function cloneEdges(edges: Edge[]) {
-  return edges.map((edge) => ({ ...edge }));
-}
-
-function normalizeFlowRecord(value: unknown): AutomationFlowRecord | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-
-  const flow = value as Record<string, unknown>;
-
-  if (
-    typeof flow.id !== "string" ||
-    typeof flow.name !== "string" ||
-    !Array.isArray(flow.steps) ||
-    !Array.isArray(flow.edges)
-  ) {
-    return null;
-  }
-
-  const messageSelections =
-    flow.messageSelections &&
-    typeof flow.messageSelections === "object" &&
-    !Array.isArray(flow.messageSelections)
-      ? (flow.messageSelections as Record<string, string>)
-      : {};
-
-  return {
-    id: flow.id,
-    name: flow.name,
-    status: flow.status === "draft" ? "draft" : "active",
-    steps: flow.steps as StepNode[],
-    edges: flow.edges as Edge[],
-    messageSelections,
-    updatedAt:
-      typeof flow.updatedAtMs === "number"
-        ? flow.updatedAtMs
-        : firestoreMillis(flow.updatedAt) ||
-          (typeof flow.updatedAt === "number"
-            ? flow.updatedAt
-            : Date.now()),
-  };
-}
-
-function formatFlowUpdatedAt(value: number) {
-  const diff = Math.max(0, Date.now() - value);
-  const minute = 60_000;
-  const hour = 60 * minute;
-  const day = 24 * hour;
-
-  if (diff < minute) return "just now";
-  if (diff < hour) return `${Math.max(1, Math.floor(diff / minute))}m ago`;
-  if (diff < day) return `${Math.floor(diff / hour)}h ago`;
-
-  const days = Math.floor(diff / day);
-  if (days === 1) return "yesterday";
-  if (days < 7) return `${days}d ago`;
-
-  return new Intl.DateTimeFormat("en", {
-    month: "short",
-    day: "numeric",
-  }).format(new Date(value));
-}
-
-function adminAutomationCompanyName(
-  workspaceData: Record<string, unknown>,
-  organisationData: Record<string, unknown>,
-  workspaceId: string,
+function normalizeRedditUsername(
+  value: unknown,
 ) {
-  return (
-    String(
-      workspaceData.companyName ??
-        workspaceData.businessName ??
-        workspaceData.workspaceName ??
-        workspaceData.name ??
-        organisationData.companyName ??
-        organisationData.businessName ??
-        organisationData.name ??
-        workspaceId,
-    ).trim() || workspaceId
+  return cleanText(value)
+    .replace(
+      /^https?:\/\/(?:www\.)?reddit\.com\/user\//i,
+      "",
+    )
+    .replace(/^\/?u\//i, "")
+    .replace(/^@/, "")
+    .replace(/\/+$/, "")
+    .trim();
+}
+
+function normalizeAvatarUrl(
+  value: unknown,
+) {
+  const avatar = cleanText(value)
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\u0026", "&")
+    .trim();
+
+  if (!avatar) {
+    return "";
+  }
+
+  if (avatar.startsWith("//")) {
+    return `https:${avatar}`;
+  }
+
+  if (/^http:\/\//i.test(avatar)) {
+    return avatar.replace(
+      /^http:\/\//i,
+      "https://",
+    );
+  }
+
+  return avatar;
+}
+
+function nestedText(
+  data: Record<string, unknown>,
+  path: string[],
+) {
+  let current: unknown = data;
+
+  for (const key of path) {
+    if (
+      !current ||
+      typeof current !== "object"
+    ) {
+      return "";
+    }
+
+    current = (
+      current as Record<string, unknown>
+    )[key];
+  }
+
+  return cleanText(current);
+}
+
+function getAvatar(
+  data: Record<string, unknown>,
+) {
+  const paths: string[][] = [
+    ["participantPicture"],
+    ["participantAvatar"],
+    ["participantAvatarUrl"],
+    ["participantImage"],
+    ["participantImageUrl"],
+    ["participantPhoto"],
+    ["participantPhotoUrl"],
+    ["participantProfilePicture"],
+    ["participant_picture"],
+    ["participant_avatar"],
+    ["participant_avatar_url"],
+
+    ["avatar"],
+    ["avatarUrl"],
+    ["avatar_url"],
+    ["profileImage"],
+    ["profileImageUrl"],
+    ["profilePicture"],
+    ["profilePictureUrl"],
+    ["picture"],
+    ["pictureUrl"],
+    ["photo"],
+    ["photoUrl"],
+    ["image"],
+    ["imageUrl"],
+
+    ["linkedinAvatar"],
+    ["linkedinAvatarUrl"],
+    ["linkedinProfilePicture"],
+    ["linkedinProfilePictureUrl"],
+    ["linkedinPhoto"],
+    ["linkedinPhotoUrl"],
+    ["linkedinImage"],
+    ["linkedinImageUrl"],
+
+    ["redditAvatar"],
+    ["redditAvatarUrl"],
+    ["iconImg"],
+    ["icon_img"],
+    ["snoovatarImg"],
+    ["snoovatar_img"],
+
+    ["participant", "picture"],
+    ["participant", "avatar"],
+    ["participant", "avatarUrl"],
+    ["participant", "imageUrl"],
+    ["participant", "profilePicture"],
+
+    ["user", "avatar"],
+    ["user", "avatarUrl"],
+    ["user", "picture"],
+    ["user", "profilePicture"],
+    ["profile", "avatar"],
+    ["profile", "avatarUrl"],
+    ["profile", "picture"],
+    ["profile", "profilePicture"],
+  ];
+
+  for (const path of paths) {
+    const avatar =
+      normalizeAvatarUrl(
+        nestedText(data, path),
+      );
+
+    if (avatar) {
+      return avatar;
+    }
+  }
+
+  return "";
+}
+
+function getUsername(
+  platform: PlatformKey,
+  data: Record<string, unknown>,
+) {
+  if (platform === "linkedin") {
+    return (
+      cleanText(
+        data.linkedinPublicIdentifier,
+      ) ||
+      cleanText(
+        data.publicIdentifier,
+      ) ||
+      cleanText(data.linkedinId)
+    );
+  }
+
+  return normalizeRedditUsername(
+    data.redditUsername ||
+    data.username ||
+    data.participantUsername,
   );
 }
 
-function formatAdminAutomationUpdatedAt(
-  value: number,
+function getName(
+  platform: PlatformKey,
+  data: Record<string, unknown>,
 ) {
-  if (!value) return "—";
-  return formatFlowUpdatedAt(value);
+  if (platform === "linkedin") {
+    return (
+      cleanText(data.fullName) ||
+      cleanText(data.name) ||
+      cleanText(data.linkedinName) ||
+      cleanText(data.displayName) ||
+      cleanText(data.participantName) ||
+      cleanText(data.title) ||
+      "LinkedIn prospect"
+    );
+  }
+
+  const username =
+    normalizeRedditUsername(
+      data.redditUsername ||
+      data.username ||
+      data.participantUsername ||
+      data.name,
+    );
+
+  return username
+    ? `u/${username}`
+    : "Reddit prospect";
 }
 
-function AdminAutomationOverview() {
-  const router = useRouter();
+function getProfileUrl(
+  platform: PlatformKey,
+  data: Record<string, unknown>,
+  username: string,
+) {
+  const explicit =
+    cleanText(data.profileUrl) ||
+    cleanText(
+      data.linkedinProfileUrl,
+    ) ||
+    cleanText(
+      data.redditProfileUrl,
+    );
 
-  const {
-    user,
-    loading: workspaceLoading,
-    isInternalAdmin,
-    enterCustomerBase,
-  } = useWorkspace();
+  if (explicit) {
+    return explicit;
+  }
 
-  const [rows, setRows] =
-    useState<AdminAutomationBaseRow[]>([]);
-  const [loading, setLoading] =
-    useState(true);
-  const [error, setError] =
-    useState("");
-  const [search, setSearch] =
-    useState("");
+  if (
+    platform === "linkedin" &&
+    username
+  ) {
+    return `https://www.linkedin.com/in/${encodeURIComponent(
+      username,
+    )}`;
+  }
 
-  useEffect(() => {
-    let cancelled = false;
+  if (
+    platform === "reddit" &&
+    username
+  ) {
+    return `https://www.reddit.com/user/${encodeURIComponent(
+      username,
+    )}`;
+  }
 
-    if (workspaceLoading) {
-      setLoading(true);
-      return () => {
-        cancelled = true;
-      };
-    }
+  return "";
+}
 
-    if (!user || !isInternalAdmin) {
-      setRows([]);
-      setLoading(false);
-      setError(
-        "Internal admin access is required.",
+function normalizeStatus(
+  value: unknown,
+): AutomationStatus {
+  const status =
+    cleanText(value)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+
+  if (
+    status.includes("interested") ||
+    status.includes("qualified") ||
+    status.includes("positive") ||
+    status.includes("meeting") ||
+    status.includes("booked")
+  ) {
+    return "interested";
+  }
+
+  if (
+    status.includes("replied") ||
+    status.includes("reply_received") ||
+    status.includes("responded")
+  ) {
+    return "replied";
+  }
+
+  if (
+    status.includes("accepted") ||
+    status.includes(
+      "connection_accepted",
+    )
+  ) {
+    return "accepted";
+  }
+
+  if (
+    status.includes(
+      "connection_requested",
+    ) ||
+    status.includes(
+      "connection_request_sent",
+    ) ||
+    status.includes("invite_sent") ||
+    status.includes(
+      "invitation_sent",
+    ) ||
+    status === "sent" ||
+    status.includes("message_sent") ||
+    status.includes("posted")
+  ) {
+    return "sent";
+  }
+
+  if (
+    status.includes("fail") ||
+    status.includes("error") ||
+    status.includes("blocked") ||
+    status.includes("rejected")
+  ) {
+    return "failed";
+  }
+
+  if (status.includes("skip")) {
+    return "skipped";
+  }
+
+  if (
+    status.includes("running") ||
+    status.includes("sending") ||
+    status.includes("processing") ||
+    status.includes("in_progress")
+  ) {
+    return "running";
+  }
+
+  if (
+    status.includes("queued") ||
+    status.includes("pending")
+  ) {
+    return "queued";
+  }
+
+  return "not_started";
+}
+
+function getAction(
+  platform: PlatformKey,
+  status: string,
+  data: Record<string, unknown>,
+) {
+  const explicit =
+    cleanText(data.action) ||
+    cleanText(data.actionType) ||
+    cleanText(data.type);
+
+  if (explicit) {
+    return explicit
+      .replace(/_/g, " ")
+      .replace(
+        /\b\w/g,
+        (character) =>
+          character.toUpperCase(),
       );
+  }
 
-      return () => {
-        cancelled = true;
-      };
-    }
+  const normalized =
+    status.toLowerCase();
 
-    const loadAutomationBases =
-      async () => {
-        setLoading(true);
-        setError("");
+  if (
+    normalized.includes(
+      "connection",
+    ) ||
+    normalized.includes("invite")
+  ) {
+    return "Connection request";
+  }
 
-        try {
-          const organisationSnapshot =
-            await getDocs(
-              collection(
-                db,
-                "Organisation",
-              ),
+  return platform === "linkedin"
+    ? "Message"
+    : "DM";
+}
+
+function campaignPlatform(
+  campaign: Record<string, unknown>,
+): PlatformKey {
+  return normalizePlatform(
+    campaign.sourcePlatform ||
+    campaign.platform ||
+    campaign.source,
+  );
+}
+
+function mapCampaignLead(
+  campaignId: string,
+  campaignName: string,
+  platform: PlatformKey,
+  leadDocument:
+    QueryDocumentSnapshot<DocumentData>,
+  outreachData?:
+    Record<string, unknown>,
+): AutomationRecord {
+  const lead =
+    leadDocument.data() as Record<
+      string,
+      unknown
+    >;
+
+  const combined = {
+    ...lead,
+    ...(outreachData || {}),
+  };
+
+  const rawStatus =
+    cleanText(
+      outreachData?.status,
+    ) ||
+    cleanText(
+      lead.outreachStatus,
+    ) ||
+    cleanText(
+      lead.status,
+    ) ||
+    "not_started";
+
+  const status =
+    normalizeStatus(rawStatus);
+
+  const username =
+    getUsername(
+      platform,
+      combined,
+    );
+
+  return {
+    id:
+      `${campaignId}:${leadDocument.id}`,
+    platform,
+    campaignId,
+    campaignName,
+    leadId:
+      cleanId(
+        outreachData?.leadId,
+      ) ||
+      leadDocument.id,
+    name:
+      getName(
+        platform,
+        combined,
+      ),
+    username,
+    avatarUrl:
+      getAvatar(combined),
+    profileUrl:
+      getProfileUrl(
+        platform,
+        combined,
+        username,
+      ),
+    action:
+      getAction(
+        platform,
+        rawStatus,
+        combined,
+      ),
+    status,
+    rawStatus,
+    atMs:
+      firstTimestamp(
+        outreachData?.requestedAt,
+        outreachData?.sentAt,
+        outreachData?.outreachSentAt,
+        outreachData?.updatedAt,
+        lead.outreachSentAt,
+        lead.everContactedAt,
+        lead.requestedAt,
+        lead.sentAt,
+        lead.updatedAt,
+        lead.createdAt,
+      ),
+  };
+}
+
+async function loadCampaignRecords(
+  context: WorkspaceContext,
+): Promise<AutomationRecord[]> {
+  const workspaceRef =
+    doc(
+      db,
+      "Organisation",
+      context.organisationId,
+      "WorkSpace",
+      context.workspaceId,
+    );
+
+  const campaignsSnapshot =
+    await getDocs(
+      collection(
+        workspaceRef,
+        "Campaigns",
+      ),
+    );
+
+  const groups =
+    await Promise.all(
+      campaignsSnapshot.docs.map(
+        async (
+          campaignDocument,
+        ) => {
+          const campaign =
+            campaignDocument.data() as Record<
+              string,
+              unknown
+            >;
+
+          const platform =
+            campaignPlatform(
+              campaign,
             );
 
-          const nextRows:
-            AdminAutomationBaseRow[] = [];
+          const campaignName =
+            cleanText(
+              campaign.name,
+            ) ||
+            cleanText(
+              campaign.title,
+            ) ||
+            "Campaign";
 
-          for (
-            const organisationDocument of
-            organisationSnapshot.docs
-          ) {
-            const organisationData =
-              organisationDocument.data() as Record<
-                string,
-                unknown
-              >;
-
-            const workspaceSnapshot =
-              await getDocs(
+          const [
+            leadsSnapshot,
+            outreachSnapshot,
+          ] =
+            await Promise.all([
+              getDocs(
                 collection(
-                  db,
-                  "Organisation",
-                  organisationDocument.id,
-                  "WorkSpace",
+                  campaignDocument.ref,
+                  "Leads",
                 ),
-              );
+              ),
+              getDocs(
+                collection(
+                  campaignDocument.ref,
+                  "Outreach",
+                ),
+              ),
+            ]);
 
-            for (
-              const workspaceDocument of
-              workspaceSnapshot.docs
-            ) {
-              const workspaceData =
-                workspaceDocument.data() as Record<
+          const outreachByLeadId =
+            new Map<
+              string,
+              Record<string, unknown>
+            >();
+
+          outreachSnapshot.docs.forEach(
+            (
+              outreachDocument,
+            ) => {
+              const data =
+                outreachDocument.data() as Record<
                   string,
                   unknown
                 >;
 
-              const flowsSnapshot =
-                await getDocs(
-                  collection(
-                    db,
-                    "Organisation",
-                    organisationDocument.id,
-                    "WorkSpace",
-                    workspaceDocument.id,
-                    "AutomationFlows",
-                  ),
-                );
+              const leadId =
+                cleanId(
+                  data.leadId,
+                ) ||
+                outreachDocument.id;
 
-              const flows =
-                flowsSnapshot.docs
-                  .map((flowDocument) =>
-                    normalizeFlowRecord({
-                      ...flowDocument.data(),
-                      id: flowDocument.id,
-                    }),
-                  )
-                  .filter(
-                    (
-                      flow,
-                    ): flow is AutomationFlowRecord =>
-                      flow !== null,
-                  );
+              outreachByLeadId.set(
+                leadId,
+                data,
+              );
+            },
+          );
 
-              const activeFlowCount =
-                flows.filter(
-                  (flow) =>
-                    flow.status ===
-                    "active",
-                ).length;
-
-              const messageCount =
-                flows.reduce(
-                  (
-                    total,
-                    flow,
-                  ) =>
-                    total +
-                    flow.steps.filter(
-                      (step) =>
-                        step.icon ===
-                          "message" ||
-                        step.kind?.label.toLowerCase() ===
-                          "action",
-                    ).length,
-                  0,
-                );
-
-              const updatedAt =
-                flows.reduce(
-                  (
-                    latest,
-                    flow,
-                  ) =>
-                    Math.max(
-                      latest,
-                      flow.updatedAt,
-                    ),
-                  0,
-                );
-
-              nextRows.push({
-                id: `${organisationDocument.id}:${workspaceDocument.id}`,
-                organisationId:
-                  organisationDocument.id,
-                workspaceId:
-                  workspaceDocument.id,
-                companyName:
-                  adminAutomationCompanyName(
-                    workspaceData,
-                    organisationData,
-                    workspaceDocument.id,
-                  ),
-                country:
-                  String(
-                    workspaceData.country ??
-                      organisationData.country ??
-                      "",
-                  ).trim(),
-                flowCount:
-                  flows.length,
-                activeFlowCount,
-                draftFlowCount:
-                  flows.length -
-                  activeFlowCount,
-                messageCount,
-                updatedAt,
-              });
-            }
-          }
-
-          nextRows.sort(
-            (first, second) =>
-              second.updatedAt -
-                first.updatedAt ||
-              first.companyName.localeCompare(
-                second.companyName,
+          return leadsSnapshot.docs.map(
+            (
+              leadDocument,
+            ) =>
+              mapCampaignLead(
+                campaignDocument.id,
+                campaignName,
+                platform,
+                leadDocument,
+                outreachByLeadId.get(
+                  leadDocument.id,
+                ),
               ),
           );
-
-          if (!cancelled) {
-            setRows(nextRows);
-          }
-        } catch (loadError) {
-          console.error(
-            "[Bantico Admin Automation] Could not load automation bases:",
-            loadError,
-          );
-
-          if (!cancelled) {
-            setRows([]);
-            setError(
-              loadError instanceof Error
-                ? loadError.message
-                : "Could not load automation.",
-            );
-          }
-        } finally {
-          if (!cancelled) {
-            setLoading(false);
-          }
-        }
-      };
-
-    void loadAutomationBases();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    user?.uid,
-    workspaceLoading,
-    isInternalAdmin,
-  ]);
-
-  const filteredRows =
-    useMemo(() => {
-      const normalized =
-        search
-          .trim()
-          .toLowerCase();
-
-      if (!normalized) {
-        return rows;
-      }
-
-      return rows.filter(
-        (row) =>
-          row.companyName
-            .toLowerCase()
-            .includes(normalized) ||
-          row.country
-            .toLowerCase()
-            .includes(normalized),
-      );
-    }, [
-      rows,
-      search,
-    ]);
-
-  const totals =
-    useMemo(() => {
-      return rows.reduce(
-        (
-          current,
-          row,
-        ) => ({
-          customerBases:
-            current.customerBases + 1,
-          flows:
-            current.flows +
-            row.flowCount,
-          activeFlows:
-            current.activeFlows +
-            row.activeFlowCount,
-          messages:
-            current.messages +
-            row.messageCount,
-        }),
-        {
-          customerBases: 0,
-          flows: 0,
-          activeFlows: 0,
-          messages: 0,
         },
-      );
-    }, [
-      rows,
-    ]);
+      ),
+    );
 
-  const openBase =
-    (
-      row:
-        AdminAutomationBaseRow,
-    ) => {
-      setError("");
+  return groups.flat();
+}
 
-      const entered =
-        enterCustomerBase({
-          organisationId:
-            row.organisationId,
-          workspaceId:
-            row.workspaceId,
-          companyName:
-            row.companyName,
-        });
-
-      if (!entered) {
-        setError(
-          `Could not open ${row.companyName}.`,
-        );
-        return;
-      }
-
-      router.push(
-        "/automation",
-      );
-    };
-
-  return (
-    <>
-      <style
-        dangerouslySetInnerHTML={{
-          __html:
-            adminAutomationCss,
-        }}
-      />
-
-      <main className="admin-automation-page">
-        <header>
-          <h1 className="admin-automation-title">
-            Automation
-          </h1>
-
-          <p className="admin-automation-subtitle">
-            Monitor automation flows and messages across all customer bases.
-          </p>
-        </header>
-
-        <div className="admin-automation-inline-stats">
-          <span>
-            <strong>
-              {totals.activeFlows}
-            </strong>{" "}
-            active flows
-          </span>
-
-          <span>
-            <strong>
-              {totals.flows}
-            </strong>{" "}
-            total flows
-          </span>
-
-          <span>
-            <strong>
-              {totals.messages}
-            </strong>{" "}
-            messages
-          </span>
-        </div>
-
-        <section className="admin-automation-cards">
-          <AdminAutomationStatCard
-            label="Customer bases"
-            value={
-              totals.customerBases
-            }
-          />
-
-          <AdminAutomationStatCard
-            label="Total flows"
-            value={totals.flows}
-          />
-
-          <AdminAutomationStatCard
-            label="Active flows"
-            value={
-              totals.activeFlows
-            }
-          />
-
-          <AdminAutomationStatCard
-            label="Messages"
-            value={
-              totals.messages
-            }
-          />
-        </section>
-
-        <section className="admin-automation-section">
-          <div className="admin-automation-section-heading">
-            <div>
-              <h2 className="admin-automation-section-title">
-                All customer bases
-              </h2>
-
-              <p className="admin-automation-section-copy">
-                Open a base to manage its flows and automation messages.
-              </p>
-            </div>
-
-            <span className="admin-automation-count">
-              {
-                filteredRows.length
-              }{" "}
-              {filteredRows.length ===
-              1
-                ? "base"
-                : "bases"}
-            </span>
-          </div>
-
-          <div className="admin-automation-toolbar">
-            <label className="admin-automation-search-wrap">
-              <Search
-                size={13}
-                className="admin-automation-search-icon"
-              />
-
-              <input
-                className="admin-automation-search"
-                value={search}
-                onChange={
-                  (event) =>
-                    setSearch(
-                      event.target.value,
-                    )
-                }
-                placeholder="Search customer base"
-                aria-label="Search customer base"
-              />
-            </label>
-          </div>
-
-          <div className="admin-automation-table">
-            <div className="admin-automation-head">
-              <span>Base</span>
-              <span>Flows</span>
-              <span>Active</span>
-              <span>Drafts</span>
-              <span>Messages</span>
-              <span>Last updated</span>
-              <span />
-            </div>
-
-            {loading ? (
-              <div className="admin-automation-empty">
-                Loading automation…
-              </div>
-            ) : error ? (
-              <div className="admin-automation-error">
-                {error}
-              </div>
-            ) : filteredRows.length ===
-              0 ? (
-              <div className="admin-automation-empty">
-                {rows.length === 0
-                  ? "No customer bases found."
-                  : "No customer bases match this search."}
-              </div>
-            ) : (
-              filteredRows.map(
-                (row) => (
-                  <div
-                    className="admin-automation-row"
-                    key={row.id}
-                  >
-                    <div className="admin-automation-base">
-                      <div className="admin-automation-base-name">
-                        {
-                          row.companyName
-                        }
-                      </div>
-
-                      <div className="admin-automation-base-meta">
-                        {row.country ||
-                          "Customer base"}
-                      </div>
-                    </div>
-
-                    <span>
-                      {
-                        row.flowCount
-                      }
-                    </span>
-
-                    <span>
-                      {
-                        row.activeFlowCount
-                      }
-                    </span>
-
-                    <span>
-                      {
-                        row.draftFlowCount
-                      }
-                    </span>
-
-                    <span>
-                      {
-                        row.messageCount
-                      }
-                    </span>
-
-                    <span>
-                      {
-                        formatAdminAutomationUpdatedAt(
-                          row.updatedAt,
-                        )
-                      }
-                    </span>
-
-                    <button
-                      type="button"
-                      className="admin-automation-open"
-                      onClick={() =>
-                        openBase(
-                          row,
-                        )
-                      }
-                    >
-                      Open
-
-                      <svg
-                        width="12"
-                        height="12"
-                        viewBox="0 0 12 12"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M4.5 2.5L8 6L4.5 9.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    </button>
-                  </div>
-                ),
-              )
-            )}
-          </div>
-        </section>
-      </main>
-    </>
+function recordIsExecuted(
+  record: AutomationRecord,
+) {
+  return [
+    "sent",
+    "accepted",
+    "replied",
+    "interested",
+  ].includes(
+    record.status,
   );
 }
 
-function AdminAutomationStatCard({
-  label,
-  value,
+function buildActivitySamples(
+  records: AutomationRecord[],
+  now = Date.now(),
+): ActivitySample[] {
+  const start =
+    now -
+    CHART_RANGE_MS;
+
+  const bucketSize =
+    CHART_RANGE_MS /
+    CHART_BUCKET_COUNT;
+
+  const result =
+    Array.from(
+      {
+        length:
+          CHART_BUCKET_COUNT,
+      },
+      (
+        _,
+        index,
+      ): ActivitySample => ({
+        timestamp:
+          start +
+          (
+            index +
+            0.5
+          ) *
+            bucketSize,
+        sent: 0,
+        replies: 0,
+        interested: 0,
+        failed: 0,
+      }),
+    );
+
+  for (const record of records) {
+    if (
+      !record.atMs ||
+      record.atMs < start ||
+      record.atMs > now
+    ) {
+      continue;
+    }
+
+    const index =
+      Math.min(
+        CHART_BUCKET_COUNT - 1,
+        Math.max(
+          0,
+          Math.floor(
+            (
+              record.atMs -
+              start
+            ) /
+              bucketSize,
+          ),
+        ),
+      );
+
+    const bucket =
+      result[index];
+
+    if (
+      recordIsExecuted(
+        record,
+      )
+    ) {
+      bucket.sent += 1;
+    }
+
+    if (
+      record.status ===
+        "replied" ||
+      record.status ===
+        "interested"
+    ) {
+      bucket.replies += 1;
+    }
+
+    if (
+      record.status ===
+      "interested"
+    ) {
+      bucket.interested += 1;
+    }
+
+    if (
+      record.status ===
+      "failed"
+    ) {
+      bucket.failed += 1;
+    }
+  }
+
+  return result;
+}
+
+function formatChartLongTime(
+  timestamp: number,
+) {
+  return new Intl.DateTimeFormat(
+    undefined,
+    {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    },
+  ).format(
+    new Date(timestamp),
+  );
+}
+
+function formatChartMenuTime(
+  timestamp: number,
+) {
+  return new Intl.DateTimeFormat(
+    undefined,
+    {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    },
+  ).format(
+    new Date(timestamp),
+  );
+}
+
+const platformItems: AutomationPlatform[] = ["Reddit", "LinkedIn"];
+const generalItems = ["Overview"];
+const redditActivityItems = ["Messages", "Comments", "Posts"];
+const linkedinActivityItems = ["Messages", "Connections", "Comments", "Posts"];
+
+function timeParts(index: number) {
+  const now =
+    Date.now();
+
+  const bucketSize =
+    CHART_RANGE_MS /
+    CHART_BUCKET_COUNT;
+
+  const timestamp =
+    now -
+    CHART_RANGE_MS +
+    (
+      index +
+      0.5
+    ) *
+      bucketSize;
+
+  const nextTimestamp =
+    Math.min(
+      now,
+      timestamp +
+        bucketSize,
+    );
+
+  return {
+    long:
+      formatChartLongTime(
+        timestamp,
+      ),
+    tooltip:
+      formatChartLongTime(
+        timestamp,
+      ),
+    short:
+      formatChartMenuTime(
+        timestamp,
+      ),
+    menu:
+      formatChartMenuTime(
+        timestamp,
+      ),
+    nextMenu:
+      formatChartMenuTime(
+        nextTimestamp,
+      ),
+  };
+}
+
+
+function SmallButton({
+  children,
+  ariaLabel,
+  onClick,
+  disabled,
 }: {
-  label: string;
-  value: number | string;
+  children: React.ReactNode;
+  ariaLabel?: string;
+  onClick?: () => void;
+  disabled?: boolean;
 }) {
   return (
-    <div className="admin-automation-card">
-      <div className="admin-automation-card-label">
-        {label}
+    <button
+      className="supa-small-button"
+      aria-label={ariaLabel}
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Sidebar({
+  platform,
+  onPlatformChange,
+  activeCategory,
+  onCategoryChange,
+}: {
+  platform: AutomationPlatform;
+  onPlatformChange: (platform: AutomationPlatform) => void;
+  activeCategory: string;
+  onCategoryChange: (category: string) => void;
+}) {
+  const activityItems =
+    platform === "LinkedIn"
+      ? linkedinActivityItems
+      : redditActivityItems;
+
+  return (
+    <aside className="supa-sidebar">
+      <div className="supa-sidebar-title">Automations</div>
+
+      <div className="supa-sidebar-scroll">
+        <SidebarSection
+          title="PLATFORMS"
+          items={platformItems}
+          active={platform}
+          onSelect={(item) => {
+            onPlatformChange(
+              item as AutomationPlatform,
+            );
+            onCategoryChange(
+              "Overview",
+            );
+          }}
+        />
+
+        <div className="supa-divider" />
+
+        <SidebarSection
+          title="GENERAL"
+          items={generalItems}
+          active={
+            activeCategory === "Overview"
+              ? "Overview"
+              : undefined
+          }
+          onSelect={
+            onCategoryChange
+          }
+        />
+
+        <div className="supa-divider" />
+
+        <SidebarSection
+          title="ACTIVITY"
+          items={activityItems}
+          activityActive={
+            activeCategory
+          }
+          onSelect={
+            onCategoryChange
+          }
+        />
+
+        <div className="supa-divider" />
+
+        <div className="supa-custom-reports">
+          <div className="supa-section-label">
+            EXECUTION
+          </div>
+
+          <div className="supa-empty-report">
+            <div className="supa-empty-title">
+              Execution log
+            </div>
+
+            <div className="supa-empty-copy">
+              See the people and actions
+              <br />
+              Bantico handled on
+              <br />
+              {platform}
+            </div>
+
+            <button
+              className="supa-new-report"
+              type="button"
+            >
+              <PlusIcon className="supa-icon-sm" />
+              View activity
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+function SidebarSection({
+  title,
+  items,
+  active,
+  activityActive,
+  onSelect,
+}: {
+  title: string;
+  items: readonly string[];
+  active?: string;
+  activityActive?: string;
+  onSelect?: (item: string) => void;
+}) {
+  return (
+    <section className="supa-sidebar-section">
+      <div className="supa-section-label">
+        {title}
       </div>
 
-      <div className="admin-automation-card-value">
-        {value}
+      <div className="supa-nav-list">
+        {items.map((item) => (
+          <button
+            key={item}
+            className={`supa-nav-item ${
+              item === active
+                ? "is-active"
+                : ""
+            } ${
+              item === activityActive
+                ? "is-activity-active"
+                : ""
+            }`}
+            type="button"
+            onClick={() =>
+              onSelect?.(item)
+            }
+          >
+            {item}
+          </button>
+        ))}
       </div>
+    </section>
+  );
+}
+
+function SourcePicker({
+  platform,
+  onPlatformChange,
+}: {
+  platform: AutomationPlatform;
+  onPlatformChange: (platform: AutomationPlatform) => void;
+}) {
+  return (
+    <div className="supa-source-picker">
+      <span className="supa-source-label">
+        Platform
+      </span>
+
+      <button
+        className="supa-source-button"
+        type="button"
+        onClick={() =>
+          onPlatformChange(
+            platform === "Reddit"
+              ? "LinkedIn"
+              : "Reddit",
+          )
+        }
+      >
+        {platform}
+        <ChevronDownIcon className="supa-icon-xs" />
+      </button>
     </div>
   );
 }
 
-function CustomerAutomationPage() {
-  const router = useRouter();
+function ChartHeader({ title, value, timestamp }: { title: string; value: string; timestamp?: string | null }) {
+  return (
+    <div className="supa-chart-header">
+      <div>
+        <div className="supa-chart-title-row">
+          <h3>{title}</h3>
+          <button className="supa-info-button" type="button" aria-label={`${title} info`}><InfoIcon /></button>
+        </div>
+        <div className="supa-chart-value">{value}</div>
+        <div className="supa-chart-subvalue">{timestamp || ""}</div>
+      </div>
+      <SmallButton ariaLabel="Chart display options"><ActivityIcon className="supa-icon-sm" /></SmallButton>
+    </div>
+  );
+}
 
-  const {
-    user,
-    loading: workspaceLoading,
-    organisationId,
-    workspaceId,
-  } = useWorkspace();
+function Grid({ left, ticks }: { left: number; ticks: string[] }) {
+  return (
+    <>
+      <div className="supa-y-labels" style={{ width: left }}>{ticks.map((t) => <span key={t}>{t}</span>)}</div>
+      <div className="supa-grid" style={{ left }}>{ticks.map((_, i) => <i key={i} style={{ top: `${(i / (ticks.length - 1)) * 100}%` }} />)}</div>
+    </>
+  );
+}
 
-  const workspaceContext =
-    useMemo<BanticoWorkspaceContext | null>(() => {
-      const resolvedOrganisationId =
-        cleanWorkspaceId(organisationId);
+function useInteractivePlot(total: number, plotLeft: number, plotRight = 7) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [range, setRange] = useState<RangeState>({ start: 0, end: total - 1 });
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [hoverX, setHoverX] = useState(0);
+  const [hoverRight, setHoverRight] = useState(false);
+  const [menu, setMenu] = useState<MenuState>(null);
 
-      const resolvedWorkspaceId =
-        cleanWorkspaceId(workspaceId);
+  const visibleCount = range.end - range.start + 1;
+  const indexFromEvent = (event: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    const el = ref.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const usable = Math.max(1, rect.width - plotLeft - plotRight);
+    if (x < plotLeft || x > rect.width - plotRight) return null;
+    const local = Math.min(visibleCount - 1, Math.max(0, Math.floor(((x - plotLeft) / usable) * visibleCount)));
+    return { index: range.start + local, x, width: rect.width };
+  };
 
-      if (
-        !resolvedOrganisationId ||
-        !resolvedWorkspaceId
-      ) {
-        return null;
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const hit = indexFromEvent(event);
+    if (!hit) { setHoverIndex(null); return; }
+    setHoverIndex(hit.index);
+    setHoverX(hit.x);
+    setHoverRight(hit.x > hit.width * 0.68);
+  };
+
+  const onPointerLeave = () => setHoverIndex(null);
+
+  const onClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const hit = indexFromEvent(event);
+    if (!hit) return;
+    const rect = ref.current?.getBoundingClientRect();
+    const y = rect ? Math.min(rect.height - 18, Math.max(8, event.clientY - rect.top)) : 20;
+    setMenu({ index: hit.index, x: hit.x, y });
+  };
+
+  const zoomIn = (index: number) => {
+    const currentCount = range.end - range.start + 1;
+    const nextCount = Math.max(8, Math.floor(currentCount / 2));
+    let start = index - Math.floor(nextCount / 2);
+    start = Math.max(0, Math.min(total - nextCount, start));
+    setRange({ start, end: start + nextCount - 1 });
+    setMenu(null);
+    setHoverIndex(null);
+  };
+
+  const resetZoom = () => {
+    setRange({ start: 0, end: total - 1 });
+    setMenu(null);
+    setHoverIndex(null);
+  };
+
+  return { ref, range, hoverIndex, hoverX, hoverRight, menu, setMenu, onPointerMove, onPointerLeave, onClick, zoomIn, resetZoom };
+}
+
+function ChartMenu({ menu, onClose, onZoom, onOpenLogs }: { menu: NonNullable<MenuState>; onClose: () => void; onZoom: () => void; onOpenLogs: () => void }) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
+    };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
+
+  const from = timeParts(menu.index).menu;
+  const to = timeParts(menu.index).nextMenu;
+  return (
+    <div ref={menuRef} className="supa-menu" style={{ left: menu.x, top: menu.y }} role="menu" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="supa-menu-time"><span>{from}</span><ArrowRightIcon className="supa-icon-xs" /><span>{to}</span></div>
+      <div className="supa-menu-separator" />
+      <button className="supa-menu-item" type="button" role="menuitem" onClick={onZoom}><SearchIcon /><span>Zoom in</span></button>
+      <button className="supa-menu-item" type="button" role="menuitem" onClick={onOpenLogs}><ListIcon /><span>View activity</span></button>
+    </div>
+  );
+}
+
+function HoverLineAndTooltip({ x, right, children }: { x: number; right: boolean; children: React.ReactNode }) {
+  return (
+    <>
+      <div className="supa-hover-line" style={{ left: x }} />
+      <div className={`supa-tooltip ${right ? "is-right" : "is-left"}`} style={{ left: x }}>{children}</div>
+    </>
+  );
+}
+
+function metricTicks(
+  maxValue: number,
+  suffix = "",
+) {
+  const max =
+    Math.max(
+      1,
+      Math.ceil(maxValue),
+    );
+
+  return [
+    `${max}${suffix}`,
+    `${Math.ceil(
+      max * 0.75,
+    )}${suffix}`,
+    `${Math.ceil(
+      max * 0.5,
+    )}${suffix}`,
+    `${Math.ceil(
+      max * 0.25,
+    )}${suffix}`,
+    `0${suffix}`,
+  ];
+}
+
+function OutreachActivityChart({
+  samples,
+  total,
+  platform,
+}: {
+  samples: ActivitySample[];
+  total: number;
+  platform: AutomationPlatform;
+}) {
+  const p =
+    useInteractivePlot(
+      samples.length,
+      80,
+    );
+
+  const visible =
+    useMemo(
+      () =>
+        samples.slice(
+          p.range.start,
+          p.range.end +
+            1,
+        ),
+      [
+        samples,
+        p.range,
+      ],
+    );
+
+  const hovered =
+    p.hoverIndex == null
+      ? null
+      : samples[
+          p.hoverIndex
+        ];
+
+  const scale =
+    Math.max(
+      1,
+      ...samples.map(
+        (sample) =>
+          Math.max(
+            0,
+            sample.sent -
+              sample.replies,
+          ) +
+          Math.max(
+            0,
+            sample.replies -
+              sample.interested,
+          ) +
+          sample.interested +
+          sample.failed,
+      ),
+    );
+
+  const [
+    toast,
+    setToast,
+  ] =
+    useState(false);
+
+  const openActivity =
+    () => {
+      if (!p.menu) {
+        return;
       }
 
-      return {
-        organisationId:
-          resolvedOrganisationId,
-        workspaceId:
-          resolvedWorkspaceId,
-      };
-    }, [
-      organisationId,
-      workspaceId,
-    ]);
-
-  const [query, setQuery] = useState("");
-  const [activeTab, setActiveTab] = useState<"flows" | "messages">("flows");
-  const [flows, setFlows] = useState<AutomationFlowRecord[]>([]);
-  const [hydrated, setHydrated] = useState(false);
-  const [createFlowOpen, setCreateFlowOpen] = useState(false);
-  const [flowToDelete, setFlowToDelete] = useState<AutomationFlowRecord | null>(null);
-  const [deleteFlowLoading, setDeleteFlowLoading] = useState(false);
-
-  useEffect(() => {
-    /*
-     * WorkspaceContext is the single source of truth.
-     *
-     * In internal-admin customer mode this is Kevin/Omar/the currently
-     * selected customer base. Never resolve a workspace from the signed-in
-     * admin's ownerUid, browser storage, or old local flow cache.
-     */
-    setFlows([]);
-    setFlowToDelete(null);
-
-    if (workspaceLoading) {
-      setHydrated(false);
-      return;
-    }
-
-    if (!user || !workspaceContext) {
-      setHydrated(true);
-      return;
-    }
-
-    setHydrated(false);
-
-    const flowsRef =
-      getAutomationFlowsRef(
-        workspaceContext,
+      window.dispatchEvent(
+        new CustomEvent(
+          "bantico:open-automation-activity",
+          {
+            detail: {
+              platform:
+                platform.toLowerCase(),
+              from:
+                timeParts(
+                  p.menu.index,
+                ).menu,
+              to:
+                timeParts(
+                  p.menu.index,
+                ).nextMenu,
+            },
+          },
+        ),
       );
 
-    console.debug(
-      "[Bantico Flows] Reading selected customer collection:",
-      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/AutomationFlows`,
+      p.setMenu(null);
+      setToast(true);
+
+      window.setTimeout(
+        () =>
+          setToast(false),
+        1800,
+      );
+    };
+
+  return (
+    <div className="supa-chart-card">
+      <ChartHeader
+        title="Outreach activity"
+        value={String(total)}
+        timestamp={
+          p.hoverIndex ==
+          null
+            ? null
+            : timeParts(
+                p.hoverIndex,
+              ).long
+        }
+      />
+
+      {p.range.start !==
+        0 ||
+      p.range.end !==
+        samples.length -
+          1 ? (
+        <button
+          className="supa-zoom-badge"
+          type="button"
+          onClick={
+            p.resetZoom
+          }
+        >
+          Reset zoom
+        </button>
+      ) : null}
+
+      <div
+        ref={p.ref}
+        className="supa-chart-area supa-memory-area"
+        onPointerMove={
+          p.onPointerMove
+        }
+        onPointerLeave={
+          p.onPointerLeave
+        }
+        onClick={
+          p.onClick
+        }
+      >
+        <Grid
+          left={74}
+          ticks={
+            metricTicks(
+              scale,
+            )
+          }
+        />
+
+        <div
+          className="supa-bars"
+          style={{
+            left: 80,
+          }}
+        >
+          {visible.map(
+            (
+              sample,
+              index,
+            ) => {
+              const sentOnly =
+                Math.max(
+                  0,
+                  sample.sent -
+                    sample.replies,
+                );
+
+              const replyOnly =
+                Math.max(
+                  0,
+                  sample.replies -
+                    sample.interested,
+                );
+
+              return (
+                <div
+                  className="supa-stack"
+                  key={
+                    p.range
+                      .start +
+                    index
+                  }
+                >
+                  <span
+                    className="used"
+                    style={{
+                      height: `${
+                        (
+                          sentOnly /
+                          scale
+                        ) *
+                        100
+                      }%`,
+                    }}
+                  />
+
+                  <span
+                    className="cache"
+                    style={{
+                      height: `${
+                        (
+                          replyOnly /
+                          scale
+                        ) *
+                        100
+                      }%`,
+                    }}
+                  />
+
+                  <span
+                    className="free"
+                    style={{
+                      height: `${
+                        (
+                          sample.interested /
+                          scale
+                        ) *
+                        100
+                      }%`,
+                    }}
+                  />
+
+                  <span
+                    className="swap"
+                    style={{
+                      height: `${
+                        (
+                          sample.failed /
+                          scale
+                        ) *
+                        100
+                      }%`,
+                    }}
+                  />
+                </div>
+              );
+            },
+          )}
+        </div>
+
+        {hovered &&
+        p.hoverIndex !=
+          null ? (
+          <HoverLineAndTooltip
+            x={p.hoverX}
+            right={
+              p.hoverRight
+            }
+          >
+            <div className="supa-tooltip-zone">
+              {platform}
+            </div>
+
+            <div className="supa-tooltip-time">
+              {
+                timeParts(
+                  p.hoverIndex,
+                ).tooltip
+              }
+            </div>
+
+            <TooltipMetric
+              color="#E9B84C"
+              label="Failed"
+              value={String(
+                hovered.failed,
+              )}
+            />
+
+            <TooltipMetric
+              color="#0F8B63"
+              label="Interested"
+              value={String(
+                hovered.interested,
+              )}
+            />
+
+            <TooltipMetric
+              color="#D97706"
+              label="Replies"
+              value={String(
+                hovered.replies,
+              )}
+            />
+
+            <TooltipMetric
+              color="#3ECF8E"
+              label="Sent"
+              value={String(
+                hovered.sent,
+              )}
+            />
+
+            <div className="supa-tooltip-separator" />
+
+            <div className="supa-tooltip-total-label">
+              Total actions
+            </div>
+
+            <div className="supa-tooltip-total">
+              {
+                hovered.sent +
+                hovered.failed
+              }
+            </div>
+          </HoverLineAndTooltip>
+        ) : null}
+
+        {p.menu ? (
+          <ChartMenu
+            menu={p.menu}
+            onClose={() =>
+              p.setMenu(
+                null,
+              )
+            }
+            onZoom={() =>
+              p.zoomIn(
+                p.menu!
+                  .index,
+              )
+            }
+            onOpenLogs={
+              openActivity
+            }
+          />
+        ) : null}
+      </div>
+
+      <Timeline
+        start={
+          p.range.start
+        }
+        end={
+          p.range.end
+        }
+      />
+
+      <Legend
+        items={[
+          [
+            "#3ECF8E",
+            "Sent",
+          ],
+          [
+            "#D97706",
+            "Replies",
+          ],
+          [
+            "#0F8B63",
+            "Interested",
+          ],
+          [
+            "#E9B84C",
+            "Failed",
+          ],
+        ]}
+      />
+
+      {toast ? (
+        <div className="supa-toast">
+          Activity range selected
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RepliesChart({
+  samples,
+  totalReplies,
+  totalSent,
+  platform,
+}: {
+  samples: ActivitySample[];
+  totalReplies: number;
+  totalSent: number;
+  platform: AutomationPlatform;
+}) {
+  const p =
+    useInteractivePlot(
+      samples.length,
+      80,
     );
 
-    return onSnapshot(
-      flowsRef,
-      (snapshot) => {
-        const nextFlows =
-          snapshot.docs
-            .map((flowDocument) =>
-              normalizeFlowRecord({
-                ...flowDocument.data(),
-                id: flowDocument.id,
-              }),
-            )
-            .filter(
+  const visible =
+    useMemo(
+      () =>
+        samples.slice(
+          p.range.start,
+          p.range.end +
+            1,
+        ),
+      [
+        samples,
+        p.range,
+      ],
+    );
+
+  const hovered =
+    p.hoverIndex == null
+      ? null
+      : samples[
+          p.hoverIndex
+        ];
+
+  const scale =
+    Math.max(
+      1,
+      ...samples.map(
+        (sample) =>
+          Math.max(
+            sample.sent,
+            sample.replies,
+          ),
+      ),
+    );
+
+  const sentPeak =
+    Math.max(
+      0,
+      ...samples.map(
+        (sample) =>
+          sample.sent,
+      ),
+    );
+
+  const [
+    toast,
+    setToast,
+  ] =
+    useState(false);
+
+  const openActivity =
+    () => {
+      if (!p.menu) {
+        return;
+      }
+
+      window.dispatchEvent(
+        new CustomEvent(
+          "bantico:open-automation-activity",
+          {
+            detail: {
+              platform:
+                platform.toLowerCase(),
+              type:
+                "replies",
+              from:
+                timeParts(
+                  p.menu.index,
+                ).menu,
+              to:
+                timeParts(
+                  p.menu.index,
+                ).nextMenu,
+            },
+          },
+        ),
+      );
+
+      p.setMenu(null);
+      setToast(true);
+
+      window.setTimeout(
+        () =>
+          setToast(false),
+        1800,
+      );
+    };
+
+  const sentLineTop =
+    sentPeak <= 0
+      ? 100
+      : Math.max(
+          0,
+          Math.min(
+            100,
+            100 -
               (
-                flow,
-              ): flow is AutomationFlowRecord =>
-                flow !== null,
+                sentPeak /
+                scale
+              ) *
+                100,
+          ),
+        );
+
+  return (
+    <div className="supa-chart-card">
+      <ChartHeader
+        title="Replies"
+        value={String(
+          totalReplies,
+        )}
+        timestamp={
+          p.hoverIndex ==
+          null
+            ? null
+            : timeParts(
+                p.hoverIndex,
+              ).long
+        }
+      />
+
+      {p.range.start !==
+        0 ||
+      p.range.end !==
+        samples.length -
+          1 ? (
+        <button
+          className="supa-zoom-badge"
+          type="button"
+          onClick={
+            p.resetZoom
+          }
+        >
+          Reset zoom
+        </button>
+      ) : null}
+
+      <div
+        ref={p.ref}
+        className="supa-chart-area supa-commitment-area"
+        onPointerMove={
+          p.onPointerMove
+        }
+        onPointerLeave={
+          p.onPointerLeave
+        }
+        onClick={
+          p.onClick
+        }
+      >
+        <Grid
+          left={74}
+          ticks={
+            metricTicks(
+              scale,
             )
-            .sort(
-              (first, second) =>
-                second.updatedAt -
-                first.updatedAt,
+          }
+        />
+
+        <div
+          className="supa-commit-limit"
+          style={{
+            left: 80,
+            top: `${sentLineTop}%`,
+          }}
+        />
+
+        <div
+          className="supa-bars supa-single-bars"
+          style={{
+            left: 80,
+          }}
+        >
+          {visible.map(
+            (
+              sample,
+              index,
+            ) => (
+              <div
+                className="supa-commit-bar"
+                key={
+                  p.range
+                    .start +
+                  index
+                }
+                style={{
+                  height: `${
+                    (
+                      sample.replies /
+                      scale
+                    ) *
+                    100
+                  }%`,
+                }}
+              />
+            ),
+          )}
+        </div>
+
+        {hovered &&
+        p.hoverIndex !=
+          null ? (
+          <HoverLineAndTooltip
+            x={p.hoverX}
+            right={
+              p.hoverRight
+            }
+          >
+            <div className="supa-tooltip-zone">
+              {platform}
+            </div>
+
+            <div className="supa-tooltip-time">
+              {
+                timeParts(
+                  p.hoverIndex,
+                ).tooltip
+              }
+            </div>
+
+            <TooltipMetric
+              dashed
+              label="Outreach sent"
+              value={String(
+                hovered.sent,
+              )}
+            />
+
+            <TooltipMetric
+              color="#3ECF8E"
+              label="Replies"
+              value={String(
+                hovered.replies,
+              )}
+            />
+
+            <div className="supa-tooltip-separator" />
+
+            <div className="supa-tooltip-total-label">
+              Replies
+            </div>
+
+            <div className="supa-tooltip-total">
+              {
+                hovered.replies
+              }
+            </div>
+          </HoverLineAndTooltip>
+        ) : null}
+
+        {p.menu ? (
+          <ChartMenu
+            menu={p.menu}
+            onClose={() =>
+              p.setMenu(
+                null,
+              )
+            }
+            onZoom={() =>
+              p.zoomIn(
+                p.menu!
+                  .index,
+              )
+            }
+            onOpenLogs={
+              openActivity
+            }
+          />
+        ) : null}
+      </div>
+
+      <Timeline
+        start={
+          p.range.start
+        }
+        end={
+          p.range.end
+        }
+      />
+
+      <Legend
+        items={[
+          [
+            "dashed",
+            `Outreach sent (${totalSent})`,
+          ],
+          [
+            "#3ECF8E",
+            "Replies",
+          ],
+        ]}
+      />
+
+      {toast ? (
+        <div className="supa-toast">
+          Activity range selected
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FailureRateChart({
+  samples,
+  failureRate,
+  platform,
+}: {
+  samples: ActivitySample[];
+  failureRate: number;
+  platform: AutomationPlatform;
+}) {
+  const rates =
+    useMemo(
+      () =>
+        samples.map(
+          (sample) => {
+            const attempts =
+              sample.sent +
+              sample.failed;
+
+            return attempts >
+              0
+              ? (
+                  sample.failed /
+                  attempts
+                ) *
+                  100
+              : 0;
+          },
+        ),
+      [samples],
+    );
+
+  const p =
+    useInteractivePlot(
+      rates.length,
+      66,
+    );
+
+  const visible =
+    useMemo(
+      () =>
+        rates.slice(
+          p.range.start,
+          p.range.end +
+            1,
+        ),
+      [
+        rates,
+        p.range,
+      ],
+    );
+
+  const value =
+    p.hoverIndex == null
+      ? null
+      : rates[
+          p.hoverIndex
+        ];
+
+  const [
+    toast,
+    setToast,
+  ] =
+    useState(false);
+
+  const openActivity =
+    () => {
+      if (!p.menu) {
+        return;
+      }
+
+      window.dispatchEvent(
+        new CustomEvent(
+          "bantico:open-automation-activity",
+          {
+            detail: {
+              platform:
+                platform.toLowerCase(),
+              type:
+                "failed",
+              from:
+                timeParts(
+                  p.menu.index,
+                ).menu,
+              to:
+                timeParts(
+                  p.menu.index,
+                ).nextMenu,
+            },
+          },
+        ),
+      );
+
+      p.setMenu(null);
+      setToast(true);
+
+      window.setTimeout(
+        () =>
+          setToast(false),
+        1800,
+      );
+    };
+
+  return (
+    <div className="supa-chart-card supa-cpu-card">
+      <ChartHeader
+        title="Failure rate"
+        value={`${failureRate.toFixed(
+          1,
+        )}%`}
+        timestamp={
+          p.hoverIndex ==
+          null
+            ? null
+            : timeParts(
+                p.hoverIndex,
+              ).long
+        }
+      />
+
+      {p.range.start !==
+        0 ||
+      p.range.end !==
+        rates.length -
+          1 ? (
+        <button
+          className="supa-zoom-badge"
+          type="button"
+          onClick={
+            p.resetZoom
+          }
+        >
+          Reset zoom
+        </button>
+      ) : null}
+
+      <div
+        ref={p.ref}
+        className="supa-chart-area supa-cpu-area"
+        onPointerMove={
+          p.onPointerMove
+        }
+        onPointerLeave={
+          p.onPointerLeave
+        }
+        onClick={
+          p.onClick
+        }
+      >
+        <Grid
+          left={60}
+          ticks={[
+            "100%",
+            "75%",
+            "50%",
+            "25%",
+            "0%",
+          ]}
+        />
+
+        <div
+          className="supa-bars supa-cpu-bars"
+          style={{
+            left: 66,
+          }}
+        >
+          {visible.map(
+            (
+              rate,
+              index,
+            ) => (
+              <div
+                className="supa-cpu-bar"
+                key={
+                  p.range
+                    .start +
+                  index
+                }
+                style={{
+                  height: `${Math.max(
+                    0,
+                    Math.min(
+                      100,
+                      rate,
+                    ),
+                  )}%`,
+                }}
+              />
+            ),
+          )}
+        </div>
+
+        {value != null &&
+        p.hoverIndex !=
+          null ? (
+          <HoverLineAndTooltip
+            x={p.hoverX}
+            right={
+              p.hoverRight
+            }
+          >
+            <div className="supa-tooltip-zone">
+              {platform}
+            </div>
+
+            <div className="supa-tooltip-time">
+              {
+                timeParts(
+                  p.hoverIndex,
+                ).tooltip
+              }
+            </div>
+
+            <TooltipMetric
+              color="#EDC35E"
+              label="Failure rate"
+              value={`${value.toFixed(
+                1,
+              )}%`}
+            />
+          </HoverLineAndTooltip>
+        ) : null}
+
+        {p.menu ? (
+          <ChartMenu
+            menu={p.menu}
+            onClose={() =>
+              p.setMenu(
+                null,
+              )
+            }
+            onZoom={() =>
+              p.zoomIn(
+                p.menu!
+                  .index,
+              )
+            }
+            onOpenLogs={
+              openActivity
+            }
+          />
+        ) : null}
+      </div>
+
+      <Timeline
+        start={
+          p.range.start
+        }
+        end={
+          p.range.end
+        }
+        left={66}
+      />
+
+      {toast ? (
+        <div className="supa-toast">
+          Activity range selected
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+
+
+function automationRecordMatchesCategory(
+  record: AutomationRecord,
+  category: string,
+) {
+  const value = `${record.action} ${record.rawStatus}`
+    .toLowerCase()
+    .replace(/[_-]+/g, " ");
+
+  if (category === "Messages") {
+    return (
+      value.includes("message") ||
+      /(^|\s)dm($|\s)/.test(value) ||
+      value.includes("direct message")
+    );
+  }
+
+  if (category === "Connections") {
+    return (
+      value.includes("connection") ||
+      value.includes("connect request") ||
+      value.includes("invite") ||
+      value.includes("invitation")
+    );
+  }
+
+  if (category === "Comments") {
+    return value.includes("comment");
+  }
+
+  if (category === "Posts") {
+    return value.includes("post");
+  }
+
+  return false;
+}
+
+function automationStatusLabel(status: AutomationStatus) {
+  return status
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function automationStatusClass(status: AutomationStatus) {
+  if (["accepted", "replied", "interested", "sent"].includes(status)) {
+    return "is-positive";
+  }
+
+  if (status === "failed") {
+    return "is-failed";
+  }
+
+  return "";
+}
+
+function formatAutomationTime(atMs: number) {
+  if (!atMs) return "—";
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(atMs));
+}
+
+function getRedditFallbackAvatar(
+  username: string,
+) {
+  let hash = 0;
+
+  for (const character of username) {
+    hash =
+      (hash * 31 +
+        character.charCodeAt(0)) >>>
+      0;
+  }
+
+  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function PersonAvatar({
+  src,
+  name,
+  username,
+  platform,
+}: {
+  src: string;
+  name: string;
+  username: string;
+  platform: AutomationPlatform;
+}) {
+  const [
+    imageFailed,
+    setImageFailed,
+  ] = useState(false);
+
+  const [
+    fallbackFailed,
+    setFallbackFailed,
+  ] = useState(false);
+
+  const redditUsername =
+    String(username || name || "")
+      .replace(/^\/?u\//i, "")
+      .trim();
+
+  const redditFallback =
+    platform === "Reddit" &&
+    redditUsername
+      ? getRedditFallbackAvatar(
+          redditUsername,
+        )
+      : "";
+
+  if (
+    platform === "Reddit" &&
+    (!src || imageFailed) &&
+    redditFallback &&
+    !fallbackFailed
+  ) {
+    return (
+      <img
+        className="supa-person-avatar"
+        src={redditFallback}
+        alt={`${name} Reddit profile`}
+        referrerPolicy="no-referrer"
+        onError={() =>
+          setFallbackFailed(true)
+        }
+      />
+    );
+  }
+
+  if (!src || imageFailed) {
+    return (
+      <span
+        className="supa-person-avatar-fallback"
+        aria-label={`${name} has no profile image`}
+      >
+        <User aria-hidden="true" />
+      </span>
+    );
+  }
+
+  return (
+    <img
+      className="supa-person-avatar"
+      src={src}
+      alt={`${name} profile`}
+      referrerPolicy="no-referrer"
+      onError={() =>
+        setImageFailed(true)
+      }
+    />
+  );
+}
+
+function AutomationPeopleList({
+  records,
+  category,
+  platform,
+}: {
+  records: AutomationRecord[];
+  category: string;
+  platform: AutomationPlatform;
+}) {
+  return (
+    <section className="supa-people-section">
+      <div className="supa-people-section-head">
+        <div className="supa-people-section-title">{category}</div>
+        <div className="supa-people-section-count">
+          {records.length} {records.length === 1 ? "person" : "people"}
+        </div>
+      </div>
+
+      <div className="supa-people-list">
+        <div className="supa-people-head" aria-hidden="true">
+          <span>Person</span>
+          <span>Campaign</span>
+          <span>Action</span>
+          <span>Status</span>
+          <span style={{ textAlign: "right" }}>Activity</span>
+        </div>
+
+        {records.length === 0 ? (
+          <div className="supa-people-empty">
+            No {category.toLowerCase()} activity found for {platform} in the last 7 days.
+          </div>
+        ) : (
+          records.map((record) => {
+            const primaryName = record.name || record.username || "Unknown person";
+            const secondaryName = record.username
+              ? platform === "Reddit"
+                ? record.username.startsWith("u/")
+                  ? record.username
+                  : `u/${record.username}`
+                : record.username
+              : "";
+            const row = (
+              <>
+                <div className="supa-person-primary">
+                  <PersonAvatar
+                    src={record.avatarUrl}
+                    name={primaryName}
+                    username={record.username}
+                    platform={platform}
+                  />
+
+                  <div className="supa-person-copy">
+                    <div className="supa-person-name">{primaryName}</div>
+                    {secondaryName && secondaryName !== primaryName ? (
+                      <div className="supa-person-username">{secondaryName}</div>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="supa-person-cell" title={record.campaignName}>
+                  {record.campaignName || "Campaign"}
+                </div>
+
+                <div className="supa-person-cell" title={record.action}>
+                  {record.action || category.slice(0, -1)}
+                </div>
+
+                <div className={`supa-person-status ${automationStatusClass(record.status)}`}>
+                  <span className="supa-person-status-dot" />
+                  <span>{automationStatusLabel(record.status)}</span>
+                </div>
+
+                <div className="supa-person-time">{formatAutomationTime(record.atMs)}</div>
+              </>
             );
 
-        setFlows(nextFlows);
-        setHydrated(true);
-      },
-      (error) => {
-        console.error(
-          "[Bantico Flows] Could not load AutomationFlows:",
-          error,
-        );
-        setFlows([]);
-        setHydrated(true);
-      },
+            if (record.profileUrl) {
+              return (
+                <a
+                  key={record.id}
+                  className="supa-person-row"
+                  href={record.profileUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`Open ${primaryName}`}
+                >
+                  {row}
+                </a>
+              );
+            }
+
+            return (
+              <div key={record.id} className="supa-person-row">
+                {row}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+}
+
+function TooltipMetric({ color, dashed, label, value, pct }: { color?: string; dashed?: boolean; label: string; value: string; pct?: string }) {
+  return (
+    <div className="supa-tooltip-row">
+      {dashed ? <span className="supa-dashed-key" /> : <span className="supa-dot-key" style={{ background: color }} />}
+      <span className="supa-tooltip-name">{label}</span>
+      <strong>{value}{pct ? <> <span className="pct">{pct}</span></> : null}</strong>
+    </div>
+  );
+}
+
+function Timeline({ start, end, left = 80 }: { start: number; end: number; left?: number }) {
+  return (
+    <div className="supa-timeline" style={{ marginLeft: left }}>
+      <span>{timeParts(start).long}</span>
+      <span>{timeParts(end).long}</span>
+    </div>
+  );
+}
+
+function Legend({ items }: { items: [string, string][] }) {
+  return (
+    <div className="supa-legend">
+      {items.map(([color, label]) => (
+        <div key={label} className="supa-legend-item">
+          {color === "dashed" ? <span className="supa-dashed-key" /> : <span className="supa-dot-key" style={{ background: color }} />}
+          <span>{label}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function SupabaseDatabaseUI() {
+  const {
+    user,
+    loading:
+      workspaceLoading,
+    organisationId,
+    workspaceId,
+  } =
+    useWorkspace();
+
+  const [
+    platform,
+    setPlatform,
+  ] =
+    useState<AutomationPlatform>(
+      "Reddit",
     );
+
+  const [
+    activeCategory,
+    setActiveCategory,
+  ] =
+    useState<string>(
+      "Overview",
+    );
+
+  const [
+    records,
+    setRecords,
+  ] =
+    useState<
+      AutomationRecord[]
+    >([]);
+
+  const [
+    loading,
+    setLoading,
+  ] =
+    useState(true);
+
+  const [
+    error,
+    setError,
+  ] =
+    useState("");
+
+  const workspaceContext =
+    useMemo<
+      WorkspaceContext | null
+    >(
+      () => {
+        const nextOrganisationId =
+          cleanId(
+            organisationId,
+          );
+
+        const nextWorkspaceId =
+          cleanId(
+            workspaceId,
+          );
+
+        if (
+          !nextOrganisationId ||
+          !nextWorkspaceId
+        ) {
+          return null;
+        }
+
+        return {
+          organisationId:
+            nextOrganisationId,
+          workspaceId:
+            nextWorkspaceId,
+        };
+      },
+      [
+        organisationId,
+        workspaceId,
+      ],
+    );
+
+  const loadData =
+    useCallback(
+      async () => {
+        if (
+          !workspaceContext ||
+          !user
+        ) {
+          return;
+        }
+
+        try {
+          setError("");
+
+          const nextRecords =
+            await loadCampaignRecords(
+              workspaceContext,
+            );
+
+          setRecords(
+            nextRecords,
+          );
+        } catch (
+          loadError
+        ) {
+          console.error(
+            "[Bantico Automations] Could not load real campaign activity:",
+            loadError,
+          );
+
+          setError(
+            loadError instanceof
+              Error
+              ? loadError.message
+              : "Automation data could not be loaded.",
+          );
+        } finally {
+          setLoading(false);
+        }
+      },
+      [
+        user,
+        workspaceContext,
+      ],
+    );
+
+  useEffect(() => {
+    if (
+      workspaceLoading
+    ) {
+      setLoading(true);
+      return;
+    }
+
+    if (
+      !user ||
+      !workspaceContext
+    ) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    void loadData();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          if (
+            document.visibilityState ===
+            "visible"
+          ) {
+            void loadData();
+          }
+        },
+        30_000,
+      );
+
+    return () =>
+      window.clearInterval(
+        intervalId,
+      );
   }, [
+    loadData,
     user?.uid,
     workspaceLoading,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
 
-  const filteredFlows = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return flows;
+  const platformKey:
+    PlatformKey =
+    platform ===
+    "LinkedIn"
+      ? "linkedin"
+      : "reddit";
 
-    return flows.filter((flow) =>
-      flow.name.toLowerCase().includes(q),
-    );
-  }, [flows, query]);
+  const now =
+    Date.now();
 
-  const messages = useMemo<AutomationMessageRecord[]>(() => {
-    return flows
-      .flatMap((flow) =>
-        flow.steps
-          .filter(
-            (step) =>
-              step.icon === "message" ||
-              step.kind?.label.toLowerCase() === "action",
-          )
-          .map((step) => ({
-            id: `${flow.id}:${step.id}`,
-            flowId: flow.id,
-            flowName: flow.name,
-            title:
-              step.title?.trim() ||
-              step.kind?.label ||
-              "Automation message",
-            caption:
-              step.caption?.trim() ||
-              flow.messageSelections[step.id] ||
-              "Message step",
-            status: flow.status,
-            updatedAt: flow.updatedAt,
-          })),
-      )
-      .sort((first, second) => second.updatedAt - first.updatedAt);
-  }, [flows]);
+  const rangeStart =
+    now -
+    CHART_RANGE_MS;
 
-  const filteredMessages = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return messages;
-
-    return messages.filter((message) =>
-      [
-        message.title,
-        message.caption,
-        message.flowName,
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(q),
-    );
-  }, [messages, query]);
-
-  const activeFlowCount = useMemo(
-    () =>
-      flows.filter(
-        (flow) => flow.status === "active",
-      ).length,
-    [flows],
-  );
-
-  const draftFlowCount = flows.length - activeFlowCount;
-
-  const openFlow = (flow: AutomationFlowRecord) => {
-    router.push(`/automation/flow/${encodeURIComponent(flow.id)}`);
-  };
-
-  const deleteFlow = async (flowId: string) => {
-    if (!workspaceContext) return;
-
-    setDeleteFlowLoading(true);
-
-    try {
-      await deleteDoc(
-        getAutomationFlowRef(
-          workspaceContext,
-          flowId,
+  const platformRecords =
+    useMemo(
+      () =>
+        records.filter(
+          (record) =>
+            record.platform ===
+              platformKey &&
+            record.atMs >=
+              rangeStart &&
+            record.atMs <=
+              now,
         ),
+      [
+        records,
+        platformKey,
+        rangeStart,
+        now,
+      ],
+    );
+
+  const executed =
+    platformRecords.filter(
+      recordIsExecuted,
+    );
+
+  const totalSent =
+    executed.length;
+
+  const totalReplies =
+    platformRecords.filter(
+      (record) =>
+        record.status ===
+          "replied" ||
+        record.status ===
+          "interested",
+    ).length;
+
+  const totalInterested =
+    platformRecords.filter(
+      (record) =>
+        record.status ===
+        "interested",
+    ).length;
+
+  const totalFailed =
+    platformRecords.filter(
+      (record) =>
+        record.status ===
+        "failed",
+    ).length;
+
+  const attempts =
+    totalSent +
+    totalFailed;
+
+  const failureRate =
+    attempts > 0
+      ? (
+          totalFailed /
+          attempts
+        ) *
+        100
+      : 0;
+
+  const samples =
+    useMemo(
+      () =>
+        buildActivitySamples(
+          platformRecords,
+        ),
+      [platformRecords],
+    );
+
+  const categoryRecords =
+    useMemo(
+      () => {
+        if (activeCategory === "Overview") {
+          return [];
+        }
+
+        return platformRecords
+          .filter((record) =>
+            automationRecordMatchesCategory(
+              record,
+              activeCategory,
+            ),
+          )
+          .sort((first, second) =>
+            second.atMs - first.atMs,
+          );
+      },
+      [
+        activeCategory,
+        platformRecords,
+      ],
+    );
+
+  const rangeStartText =
+    formatChartLongTime(
+      now -
+        CHART_RANGE_MS,
+    );
+
+  const rangeEndText =
+    formatChartLongTime(
+      now,
+    );
+
+  const handlePlatformChange =
+    (
+      nextPlatform:
+        AutomationPlatform,
+    ) => {
+      setPlatform(
+        nextPlatform,
       );
-
-      setFlowToDelete(null);
-    } catch (error) {
-      console.error(
-        "[Bantico Flows] Could not delete flow:",
-        error,
+      setActiveCategory(
+        "Overview",
       );
-    } finally {
-      setDeleteFlowLoading(false);
-    }
-  };
-
-  const createFlow = async (name: string) => {
-    if (!workspaceContext) return;
-
-    const flow: AutomationFlowRecord = {
-      id: makeFlowId(),
-      name: name.trim(),
-      status: "draft",
-      steps: cloneSteps(DEFAULT_STEPS),
-      edges: cloneEdges(DEFAULT_EDGES),
-      messageSelections: {},
-      updatedAt: Date.now(),
     };
-
-    const flowRef =
-      getAutomationFlowRef(
-        workspaceContext,
-        flow.id,
-      );
-
-    console.debug(
-      "[Bantico Flows] Saving flow to canonical path:",
-      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/AutomationFlows/${flow.id}`,
-    );
-
-    await setDoc(flowRef, {
-      id: flow.id,
-      name: flow.name,
-      status: flow.status,
-      active: false,
-      steps: cloneSteps(flow.steps),
-      edges: cloneEdges(flow.edges),
-      messageSelections: {},
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      updatedAtMs: flow.updatedAt,
-    });
-
-    setCreateFlowOpen(false);
-
-    router.push(
-      `/automation/flow/${encodeURIComponent(flow.id)}`,
-    );
-  };
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{ __html: css }} />
+      <style>{styles}</style>
 
-      <div className="automation-page">
-        <main className="automation-shell">
-          <header className="automation-header">
-            <div>
-              <h1 className="automation-title">
-                Automation
-              </h1>
+      <div className="supa-page-shell">
+        <Sidebar
+          platform={platform}
+          onPlatformChange={
+            handlePlatformChange
+          }
+          activeCategory={
+            activeCategory
+          }
+          onCategoryChange={
+            setActiveCategory
+          }
+        />
 
-              <p className="automation-subtitle">
-                Create outreach flows and manage the messages used inside them.
-              </p>
-            </div>
+        <main className="supa-main">
+          <div className="supa-content">
+            <div className="supa-page-head">
+              <h1>{platform}</h1>
 
-            <button
-              type="button"
-              className="new-flow-button"
-              onClick={() => {
-                if (activeTab === "messages") {
-                  router.push("/automation/messages");
-                  return;
+              <SourcePicker
+                platform={platform}
+                onPlatformChange={
+                  handlePlatformChange
                 }
-
-                setCreateFlowOpen(true);
-              }}
-              disabled={!workspaceContext}
-            >
-              <Plus
-                size={14}
-                strokeWidth={1.5}
               />
-              {activeTab === "messages" ? "New message" : "New flow"}
-            </button>
-          </header>
+            </div>
 
-          <section>
-            <div className="automation-summary-row">
-              <div className="automation-summary-copy">
-                <span>
-                  <strong>
-                    {hydrated ? flows.length : 0}
-                  </strong>{" "}
-                  Flows
+            <div className="supa-toolbar-row">
+              <div className="supa-toolbar">
+                <SmallButton>
+                  <BookIcon className="supa-icon-sm" />
+                  <span>
+                    Activity
+                  </span>
+                </SmallButton>
+
+                <SmallButton
+                  ariaLabel="Refresh report"
+                  onClick={() =>
+                    void loadData()
+                  }
+                  disabled={
+                    loading
+                  }
+                >
+                  <RefreshIcon className="supa-icon-sm" />
+                </SmallButton>
+
+                <SmallButton ariaLabel="Settings">
+                  <SettingsIcon className="supa-icon-sm" />
+                </SmallButton>
+
+                <SmallButton>
+                  <span className="supa-clock">
+                    ◷
+                  </span>
+                  <span>
+                    Last 7 days
+                  </span>
+                </SmallButton>
+
+                <span className="supa-range">
+                  {rangeStartText}
+                  &nbsp;&nbsp;→&nbsp;&nbsp;
+                  {rangeEndText}
                 </span>
-
-                <span>
-                  <strong>
-                    {hydrated ? messages.length : 0}
-                  </strong>{" "}
-                  Messages
-                </span>
-              </div>
-
-              <div className="automation-summary-meta">
-                <span
-                  className="automation-summary-dot"
-                  aria-hidden="true"
-                />
-                {activeFlowCount} active
               </div>
             </div>
 
-            <div className="automation-toolbar">
-              <div className="search-wrap">
-                <Search
-                  className="search-icon"
-                  size={14}
-                  strokeWidth={1.5}
-                  aria-hidden="true"
-                />
-
-                <input
-                  className="search-input"
-                  value={query}
-                  onChange={(event) =>
-                    setQuery(event.target.value)
-                  }
-                  placeholder={
-                    activeTab === "flows"
-                      ? "Search flows"
-                      : "Search messages"
-                  }
-                  aria-label={
-                    activeTab === "flows"
-                      ? "Search flows"
-                      : "Search messages"
-                  }
-                />
-              </div>
-
+            {error ? (
               <div
-                className="view-switch"
-                role="group"
-                aria-label="Automation view"
+                style={{
+                  marginBottom:
+                    12,
+                  color:
+                    "#b43f32",
+                  fontSize:
+                    12,
+                }}
               >
-                <button
-                  type="button"
-                  className={`view-switch-button ${
-                    activeTab === "flows"
-                      ? "active"
-                      : ""
-                  }`}
-                  onClick={() => {
-                    setActiveTab("flows");
-                    setQuery("");
-                  }}
-                >
-                  <GitBranch
-                    size={13}
-                    strokeWidth={1.7}
-                  />
-                  Flows
-                </button>
-
-                <button
-                  type="button"
-                  className={`view-switch-button ${
-                    activeTab === "messages"
-                      ? "active"
-                      : ""
-                  }`}
-                  onClick={() => {
-                    setQuery("");
-                    router.push("/automation/messages");
-                  }}
-                >
-                  <MessageSquareText
-                    size={13}
-                    strokeWidth={1.7}
-                  />
-                  Messages
-                </button>
+                {error}
               </div>
-            </div>
+            ) : null}
 
-            {activeTab === "flows" ? (
-              <section className="automation-section">
-                <div className="section-heading">
-                  <h2>Flows</h2>
-                  <span>
-                    {filteredFlows.length}{" "}
-                    {filteredFlows.length === 1
-                      ? "flow"
-                      : "flows"}
-                  </span>
+            {activeCategory === "Overview" ? (
+              <>
+                <div className="supa-card-stack">
+                  <OutreachActivityChart
+                    samples={samples}
+                    total={totalSent}
+                    platform={platform}
+                  />
+
+                  <RepliesChart
+                    samples={samples}
+                    totalReplies={totalReplies}
+                    totalSent={totalSent}
+                    platform={platform}
+                  />
+
+                  <FailureRateChart
+                    samples={samples}
+                    failureRate={failureRate}
+                    platform={platform}
+                  />
                 </div>
 
-                <div className="table-shell">
-                  <div className="table-header flows">
-                    <span>Flow</span>
-                    <span>Steps</span>
-                    <span>Status</span>
-                    <span>Updated</span>
-                    <span />
-                  </div>
-
-                  {filteredFlows.length > 0 ? (
-                    filteredFlows.map((flow) => (
-                      <div
-                        key={flow.id}
-                        role="button"
-                        tabIndex={0}
-                        className="flow-row"
-                        onClick={() => openFlow(flow)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "Enter" ||
-                            event.key === " "
-                          ) {
-                            event.preventDefault();
-                            openFlow(flow);
-                          }
-                        }}
-                      >
-                        <div className="row-primary">
-                          <span
-                            className="row-icon"
-                            aria-hidden="true"
-                          >
-                            <GitBranch
-                              size={15}
-                              strokeWidth={1.6}
-                            />
-                          </span>
-
-                          <div className="row-copy">
-                            <span className="row-title">
-                              {flow.name}
-                            </span>
-
-                            <span className="row-caption">
-                              {flow.status === "active"
-                                ? "Automation is running"
-                                : "Draft automation"}
-                            </span>
-                          </div>
-                        </div>
-
-                        <span className="steps-pill">
-                          {flow.steps.length} steps
-                        </span>
-
-                        <span
-                          className={`status-pill ${
-                            flow.status === "active"
-                              ? "active"
-                              : ""
-                          }`}
-                        >
-                          {flow.status === "active"
-                            ? "Active"
-                            : "Draft"}
-                        </span>
-
-                        <span className="cell-copy">
-                          {formatFlowUpdatedAt(
-                            flow.updatedAt,
-                          )}
-                        </span>
-
-                        <div
-                          onClick={(event) =>
-                            event.stopPropagation()
-                          }
-                          onPointerDown={(event) =>
-                            event.stopPropagation()
-                          }
-                        >
-                          <button
-                            type="button"
-                            className="more-button"
-                            aria-label={`Delete ${flow.name}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setFlowToDelete(flow);
-                            }}
-                          >
-                            <EllipsisVertical
-                              size={16}
-                              strokeWidth={1.8}
-                            />
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  ) : (
-                    <div className="empty-state">
-                      <div className="empty-icon">
-                        <GitBranch
-                          size={18}
-                          strokeWidth={1.6}
-                        />
-                      </div>
-
-                      <div className="empty-title">
-                        {query
-                          ? "No flows match your search"
-                          : "No flows yet"}
-                      </div>
-
-                      <div className="empty-copy">
-                        {query
-                          ? "Try another flow name."
-                          : "Create your first automation flow."}
-                      </div>
-                    </div>
-                  )}
+                <div
+                  style={{
+                    marginTop: 14,
+                    color: "#777",
+                    fontSize: 11,
+                  }}
+                >
+                  {totalSent} sent · {totalReplies} replies · {totalInterested} interested · {totalFailed} failed
                 </div>
-              </section>
+              </>
             ) : (
-              <section className="automation-section">
-                <div className="section-heading">
-                  <h2>Messages</h2>
-                  <span>
-                    {filteredMessages.length}{" "}
-                    {filteredMessages.length === 1
-                      ? "message"
-                      : "messages"}
-                  </span>
-                </div>
-
-                <div className="table-shell">
-                  <div className="table-header messages">
-                    <span>Message</span>
-                    <span>Flow</span>
-                    <span>Status</span>
-                    <span>Updated</span>
-                  </div>
-
-                  {filteredMessages.length > 0 ? (
-                    filteredMessages.map(
-                      (message) => (
-                        <div
-                          key={message.id}
-                          role="button"
-                          tabIndex={0}
-                          className="message-row"
-                          onClick={() => {
-                            const flow = flows.find(
-                              (item) =>
-                                item.id ===
-                                message.flowId,
-                            );
-
-                            if (flow) {
-                              openFlow(flow);
-                            }
-                          }}
-                          onKeyDown={(event) => {
-                            if (
-                              event.key !== "Enter" &&
-                              event.key !== " "
-                            ) {
-                              return;
-                            }
-
-                            event.preventDefault();
-
-                            const flow = flows.find(
-                              (item) =>
-                                item.id ===
-                                message.flowId,
-                            );
-
-                            if (flow) {
-                              openFlow(flow);
-                            }
-                          }}
-                        >
-                          <div className="row-primary">
-                            <span
-                              className="row-icon"
-                              aria-hidden="true"
-                            >
-                              <MessageSquareText
-                                size={15}
-                                strokeWidth={1.6}
-                              />
-                            </span>
-
-                            <div className="row-copy">
-                              <span className="row-title">
-                                {message.title}
-                              </span>
-
-                              <span className="row-caption">
-                                {message.caption}
-                              </span>
-                            </div>
-                          </div>
-
-                          <span className="cell-copy">
-                            {message.flowName}
-                          </span>
-
-                          <span
-                            className={`status-pill ${
-                              message.status ===
-                              "active"
-                                ? "active"
-                                : ""
-                            }`}
-                          >
-                            {message.status ===
-                            "active"
-                              ? "Active"
-                              : "Draft"}
-                          </span>
-
-                          <span className="cell-copy">
-                            {formatFlowUpdatedAt(
-                              message.updatedAt,
-                            )}
-                          </span>
-                        </div>
-                      ),
-                    )
-                  ) : (
-                    <div className="empty-state">
-                      <div className="empty-icon">
-                        <MessageSquareText
-                          size={18}
-                          strokeWidth={1.6}
-                        />
-                      </div>
-
-                      <div className="empty-title">
-                        {query
-                          ? "No messages match your search"
-                          : "No messages yet"}
-                      </div>
-
-                      <div className="empty-copy">
-                        {query
-                          ? "Try another message or flow name."
-                          : "Message steps from your flows will appear here."}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </section>
+              <AutomationPeopleList
+                records={categoryRecords}
+                category={activeCategory}
+                platform={platform}
+              />
             )}
-          </section>
+          </div>
         </main>
       </div>
-
-      <DeleteFlowModal
-        open={Boolean(flowToDelete)}
-        flowName={flowToDelete?.name}
-        loading={deleteFlowLoading}
-        onClose={() => {
-          if (deleteFlowLoading) return;
-          setFlowToDelete(null);
-        }}
-        onDelete={() => {
-          if (!flowToDelete) return;
-          return deleteFlow(flowToDelete.id);
-        }}
-      />
-
-      <CreateFlowModal
-        open={createFlowOpen}
-        onClose={() => setCreateFlowOpen(false)}
-        onCreate={createFlow}
-      />
     </>
-  );
-}
-
-export default function AutomationPage() {
-  const {
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  if (
-    isInternalAdmin &&
-    !isAdminCustomerMode
-  ) {
-    return (
-      <AdminAutomationOverview />
-    );
-  }
-
-  return (
-    <CustomerAutomationPage />
   );
 }

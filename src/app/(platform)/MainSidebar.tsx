@@ -1173,8 +1173,8 @@ function DesktopSidebar() {
         icon: Users,
       },
       {
-        label: "Inbox",
-        href: route("/inbox/chats"),
+        label: "Automations",
+        href: route("/automation"),
         icon: Inbox,
       },
       {
@@ -1183,8 +1183,8 @@ function DesktopSidebar() {
         icon: MessagesSquare,
       },
       {
-        label: "Automation",
-        href: route("/automation"),
+        label: "Flows",
+        href: route("/flows"),
         icon: Plug,
       },
     ];

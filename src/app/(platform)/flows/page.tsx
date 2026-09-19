@@ -1,0 +1,1562 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+} from "firebase/firestore";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../WorkspaceContext";
+import {
+  EllipsisVertical,
+  GitBranch,
+  MessageSquareText,
+  Plus,
+  Search,
+} from "lucide-react";
+import CreateFlowModal from "./CreateFlowModal";
+import DeleteFlowModal from "./DeleteFlowModal";
+
+const PURPLE = "#918df6";
+const GREEN = "#33c758";
+const AMBER = "#ffa600";
+const GRAY = "#999";
+
+type BanticoWorkspaceContext = {
+  organisationId: string;
+  workspaceId: string;
+};
+
+function getWorkspaceRef(context: BanticoWorkspaceContext) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+  );
+}
+
+function getAutomationFlowsRef(context: BanticoWorkspaceContext) {
+  return collection(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    "AutomationFlows",
+  );
+}
+
+function getAutomationFlowRef(
+  context: BanticoWorkspaceContext,
+  flowId: string,
+) {
+  return doc(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    "AutomationFlows",
+    flowId,
+  );
+}
+
+function cleanWorkspaceId(value: unknown) {
+  const raw = String(value ?? "").trim();
+
+  if (
+    !raw ||
+    raw === "." ||
+    raw === ".." ||
+    raw === "/" ||
+    raw === "null" ||
+    raw === "undefined" ||
+    raw === "false" ||
+    raw === "[object Object]"
+  ) {
+    return "";
+  }
+
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function firestoreMillis(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  if (value && typeof value === "object") {
+    const timestamp = value as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: number;
+    };
+
+    if (typeof timestamp.toMillis === "function") {
+      return timestamp.toMillis();
+    }
+
+    if (typeof timestamp.toDate === "function") {
+      return timestamp.toDate().getTime();
+    }
+
+    if (typeof timestamp.seconds === "number") {
+      return timestamp.seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+
+type NodeKind = {
+  label: string;
+  hue: string;
+};
+
+type StepNode = {
+  id: string;
+  row: number;
+  x: number;
+  w: number;
+  kind?: NodeKind;
+  hue?: string;
+  title?: string;
+  caption?: string;
+  icon?: "trigger" | "message" | "wait" | "check" | "stop";
+  condition?: boolean;
+};
+
+type Edge = {
+  from: string;
+  to: string;
+  label?: string;
+};
+
+type AutomationFlowRecord = {
+  id: string;
+  name: string;
+  status: "active" | "draft";
+  steps: StepNode[];
+  edges: Edge[];
+  messageSelections: Record<string, string>;
+  updatedAt: number;
+};
+
+type AutomationMessageRecord = {
+  id: string;
+  flowId: string;
+  flowName: string;
+  title: string;
+  caption: string;
+  status: "active" | "draft";
+  updatedAt: number;
+};
+
+const DEFAULT_STEPS: StepNode[] = [
+  {
+    id: "trigger",
+    row: 0,
+    x: 0.5,
+    w: 318,
+    kind: { label: "Trigger", hue: PURPLE },
+    hue: PURPLE,
+    icon: "trigger",
+    title: "Qualified Reddit prospect found",
+    caption: "Strong buying intent detected on Reddit",
+  },
+  {
+    id: "first-message",
+    row: 1,
+    x: 0.5,
+    w: 318,
+    kind: { label: "Action", hue: GREEN },
+    hue: GREEN,
+    icon: "message",
+    title: "Send first message",
+    caption: "AI personalized · auto-send or review first",
+  },
+  {
+    id: "wait",
+    row: 2,
+    x: 0.5,
+    w: 318,
+    kind: { label: "Wait", hue: GRAY },
+    hue: GRAY,
+    icon: "wait",
+    title: "Wait 2 days",
+    caption: "Continue only if the prospect has not replied",
+  },
+  {
+    id: "condition",
+    row: 3,
+    x: 0.5,
+    w: 390,
+    kind: { label: "If / Else", hue: AMBER },
+    condition: true,
+  },
+  {
+    id: "stop",
+    row: 4,
+    x: 0.3,
+    w: 300,
+    kind: { label: "Replied", hue: GREEN },
+    hue: GREEN,
+    icon: "stop",
+    title: "Stop automation",
+    caption: "Move the conversation to Inbox",
+  },
+  {
+    id: "follow-up",
+    row: 4,
+    x: 0.7,
+    w: 300,
+    kind: { label: "No reply", hue: PURPLE },
+    hue: PURPLE,
+    icon: "message",
+    title: "Send follow-up",
+    caption: "Use AI, a template, or your exact message",
+  },
+];
+
+const DEFAULT_EDGES: Edge[] = [
+  { from: "trigger", to: "first-message" },
+  { from: "first-message", to: "wait" },
+  { from: "wait", to: "condition" },
+  { from: "condition", to: "stop", label: "Yes" },
+  { from: "condition", to: "follow-up", label: "No" },
+];
+
+const css = `
+:root {
+  --font-mono: SF Mono, Menlo, "OpenRunde", "Open Runde", sans-serif;
+  --background: #fff;
+  --bg-2: #f5f5f5;
+  --bg-3: #f0f0f0;
+  --fg-1: #b3b3b3;
+  --fg-2: #999;
+  --fg-3: #666;
+  --fg-4: #181925;
+  --bg-a1: #00000008;
+  --bg-a2: #0000000d;
+  --green-1: #effbf2;
+  --green-4: #33c758;
+  --purple-1: #f1f1fe;
+  --purple-4: #918df6;
+  --default-font-family: "OpenRunde", "Open Runde", "Inter", sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+svg {
+  display: block;
+}
+
+.automation-page {
+  min-height: 100dvh;
+  width: 100%;
+  overflow-x: hidden;
+  background: var(--background);
+  color: var(--fg-3);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  letter-spacing: -.02em;
+}
+
+.automation-shell {
+  width: 100%;
+  max-width: none;
+  padding: 58px 28px 120px;
+  display: flex;
+  flex-direction: column;
+  gap: 42px;
+}
+
+.automation-header {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.automation-title {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 30px;
+  line-height: 38px;
+  font-weight: 500;
+  letter-spacing: -.04em;
+}
+
+.automation-subtitle {
+  max-width: 680px;
+  margin: 4px 0 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.new-flow-button {
+  height: 34px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 13px;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+  transition: background .15s ease, border-color .15s ease;
+}
+
+.new-flow-button:hover {
+  background: #fafafa;
+  border-color: rgba(24,25,37,.18);
+}
+
+.new-flow-button:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+
+.automation-summary-row {
+  width: 100%;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 14px;
+}
+
+.automation-summary-copy {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  color: var(--fg-3);
+  font-size: 16px;
+  line-height: 22px;
+}
+
+.automation-summary-copy strong {
+  color: var(--fg-4);
+  font-weight: 500;
+}
+
+.automation-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.automation-summary-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fg-1);
+}
+
+.automation-summary-dot.active {
+  background: var(--green-4);
+}
+
+.automation-toolbar {
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.search-wrap {
+  position: relative;
+  width: min(360px, 100%);
+}
+
+.search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  z-index: 2;
+  transform: translateY(-50%);
+  color: var(--fg-2);
+  pointer-events: none;
+}
+
+.search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 12px 0 32px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--bg-2);
+  color: var(--fg-4);
+  outline: none;
+  font-size: 13px;
+}
+
+.search-input::placeholder {
+  color: var(--fg-1);
+}
+
+.search-input:focus {
+  border-color: rgba(145,141,246,.35);
+  box-shadow: 0 0 0 2px rgba(145,141,246,.10);
+}
+
+.view-switch {
+  display: inline-flex;
+  height: 32px;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  padding: 1px;
+  border-radius: 999px;
+  background: var(--bg-a1);
+}
+
+.view-switch-button {
+  min-width: 68px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+
+.view-switch-button:hover {
+  color: var(--fg-4);
+}
+
+.view-switch-button.active {
+  background: #fff;
+  color: var(--fg-4);
+  box-shadow: 0 1px 1px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.04);
+}
+
+.automation-section {
+  width: 100%;
+}
+
+.section-heading {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 12px;
+}
+
+.section-heading h2 {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.section-heading span {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.table-shell {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid rgba(24,25,37,.105);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.table-header,
+.flow-row,
+.message-row {
+  min-width: 900px;
+  display: grid;
+  align-items: center;
+  gap: 18px;
+}
+
+.table-header.flows,
+.flow-row {
+  grid-template-columns: minmax(300px,1.6fr) 110px 110px 110px 42px;
+}
+
+.table-header.messages,
+.message-row {
+  grid-template-columns: minmax(320px,1.6fr) minmax(220px,1fr) 110px 110px;
+}
+
+.table-header {
+  min-height: 42px;
+  padding: 0 14px;
+  border-bottom: 1px solid rgba(24,25,37,.08);
+  background: #fff;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.flow-row,
+.message-row {
+  min-height: 64px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(24,25,37,.065);
+  background: #fff;
+  cursor: pointer;
+  transition: background-color .12s ease;
+}
+
+.flow-row:last-child,
+.message-row:last-child {
+  border-bottom: 0;
+}
+
+.flow-row:hover,
+.message-row:hover {
+  background: #fafafa;
+}
+
+.flow-row.read-only,
+.message-row.read-only {
+  cursor: default;
+}
+
+.flow-row.read-only:hover,
+.message-row.read-only:hover {
+  background: #fff;
+}
+
+.row-primary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.row-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.09);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--fg-3);
+}
+
+.row-copy {
+  min-width: 0;
+}
+
+.row-title {
+  display: block;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-caption {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell-copy {
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 17px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.steps-pill,
+.status-pill {
+  width: fit-content;
+  min-width: 42px;
+  min-height: 22px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: var(--bg-2);
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.status-pill.active {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.more-button {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+
+.more-button:hover {
+  border-color: rgba(24,25,37,.10);
+  background: var(--bg-2);
+  color: var(--fg-4);
+}
+
+.empty-state {
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 36px;
+  color: var(--fg-2);
+  text-align: center;
+}
+
+.empty-icon {
+  width: 42px;
+  height: 42px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.10);
+  border-radius: 9px;
+  color: var(--fg-3);
+}
+
+.empty-title {
+  color: var(--fg-4);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.empty-copy {
+  max-width: 440px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+@media (max-width: 900px) {
+  .automation-shell {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .automation-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .new-flow-button {
+    align-self: flex-start;
+  }
+
+  .automation-summary-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .automation-summary-copy {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .automation-toolbar {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .search-wrap {
+    width: 100%;
+  }
+}
+`;
+
+function makeFlowId() {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+
+  return `flow-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function cloneSteps(steps: StepNode[]) {
+  return steps.map((step) => ({
+    ...step,
+    kind: step.kind ? { ...step.kind } : undefined,
+  }));
+}
+
+function cloneEdges(edges: Edge[]) {
+  return edges.map((edge) => ({ ...edge }));
+}
+
+function normalizeFlowRecord(value: unknown): AutomationFlowRecord | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+
+  const flow = value as Record<string, unknown>;
+
+  if (
+    typeof flow.id !== "string" ||
+    typeof flow.name !== "string" ||
+    !Array.isArray(flow.steps) ||
+    !Array.isArray(flow.edges)
+  ) {
+    return null;
+  }
+
+  const messageSelections =
+    flow.messageSelections &&
+    typeof flow.messageSelections === "object" &&
+    !Array.isArray(flow.messageSelections)
+      ? (flow.messageSelections as Record<string, string>)
+      : {};
+
+  return {
+    id: flow.id,
+    name: flow.name,
+    status: flow.status === "draft" ? "draft" : "active",
+    steps: flow.steps as StepNode[],
+    edges: flow.edges as Edge[],
+    messageSelections,
+    updatedAt:
+      typeof flow.updatedAtMs === "number"
+        ? flow.updatedAtMs
+        : firestoreMillis(flow.updatedAt) ||
+          (typeof flow.updatedAt === "number"
+            ? flow.updatedAt
+            : Date.now()),
+  };
+}
+
+function formatFlowUpdatedAt(value: number) {
+  const diff = Math.max(0, Date.now() - value);
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+
+  if (diff < minute) return "just now";
+  if (diff < hour) return `${Math.max(1, Math.floor(diff / minute))}m ago`;
+  if (diff < day) return `${Math.floor(diff / hour)}h ago`;
+
+  const days = Math.floor(diff / day);
+  if (days === 1) return "yesterday";
+  if (days < 7) return `${days}d ago`;
+
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric",
+  }).format(new Date(value));
+}
+
+export default function AutomationPage() {
+  const router = useRouter();
+
+  const {
+    user,
+    loading: workspaceLoading,
+    organisationId,
+    workspaceId,
+    isInternalAdmin,
+  } = useWorkspace();
+
+  const workspaceContext =
+    useMemo<BanticoWorkspaceContext | null>(() => {
+      const resolvedOrganisationId =
+        cleanWorkspaceId(organisationId);
+
+      const resolvedWorkspaceId =
+        cleanWorkspaceId(workspaceId);
+
+      if (
+        !resolvedOrganisationId ||
+        !resolvedWorkspaceId
+      ) {
+        return null;
+      }
+
+      return {
+        organisationId:
+          resolvedOrganisationId,
+        workspaceId:
+          resolvedWorkspaceId,
+      };
+    }, [
+      organisationId,
+      workspaceId,
+    ]);
+
+  const [query, setQuery] = useState("");
+  const [activeTab, setActiveTab] = useState<"flows" | "messages">("flows");
+  const [flows, setFlows] = useState<AutomationFlowRecord[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [createFlowOpen, setCreateFlowOpen] = useState(false);
+  const [flowToDelete, setFlowToDelete] = useState<AutomationFlowRecord | null>(null);
+  const [deleteFlowLoading, setDeleteFlowLoading] = useState(false);
+
+  useEffect(() => {
+    /*
+     * WorkspaceContext is the single source of truth.
+     *
+     * In internal-admin customer mode this is Kevin/Omar/the currently
+     * selected customer base. Never resolve a workspace from the signed-in
+     * admin's ownerUid, browser storage, or old local flow cache.
+     */
+    setFlows([]);
+    setFlowToDelete(null);
+
+    if (workspaceLoading) {
+      setHydrated(false);
+      return;
+    }
+
+    if (!user || !workspaceContext) {
+      setHydrated(true);
+      return;
+    }
+
+    setHydrated(false);
+
+    const flowsRef =
+      getAutomationFlowsRef(
+        workspaceContext,
+      );
+
+    console.debug(
+      "[Bantico Flows] Reading selected customer collection:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/AutomationFlows`,
+    );
+
+    return onSnapshot(
+      flowsRef,
+      (snapshot) => {
+        const nextFlows =
+          snapshot.docs
+            .map((flowDocument) =>
+              normalizeFlowRecord({
+                ...flowDocument.data(),
+                id: flowDocument.id,
+              }),
+            )
+            .filter(
+              (
+                flow,
+              ): flow is AutomationFlowRecord =>
+                flow !== null,
+            )
+            .sort(
+              (first, second) =>
+                second.updatedAt -
+                first.updatedAt,
+            );
+
+        setFlows(nextFlows);
+        setHydrated(true);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Flows] Could not load AutomationFlows:",
+          error,
+        );
+        setFlows([]);
+        setHydrated(true);
+      },
+    );
+  }, [
+    user?.uid,
+    workspaceLoading,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  const filteredFlows = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return flows;
+
+    return flows.filter((flow) =>
+      flow.name.toLowerCase().includes(q),
+    );
+  }, [flows, query]);
+
+  const messages = useMemo<AutomationMessageRecord[]>(() => {
+    return flows
+      .flatMap((flow) =>
+        flow.steps
+          .filter(
+            (step) =>
+              step.icon === "message" ||
+              step.kind?.label.toLowerCase() === "action",
+          )
+          .map((step) => ({
+            id: `${flow.id}:${step.id}`,
+            flowId: flow.id,
+            flowName: flow.name,
+            title:
+              step.title?.trim() ||
+              step.kind?.label ||
+              "Automation message",
+            caption:
+              step.caption?.trim() ||
+              flow.messageSelections[step.id] ||
+              "Message step",
+            status: flow.status,
+            updatedAt: flow.updatedAt,
+          })),
+      )
+      .sort((first, second) => second.updatedAt - first.updatedAt);
+  }, [flows]);
+
+  const filteredMessages = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return messages;
+
+    return messages.filter((message) =>
+      [
+        message.title,
+        message.caption,
+        message.flowName,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [messages, query]);
+
+  const activeFlowCount = useMemo(
+    () =>
+      flows.filter(
+        (flow) => flow.status === "active",
+      ).length,
+    [flows],
+  );
+
+  const draftFlowCount = flows.length - activeFlowCount;
+
+  const canManageAutomation = Boolean(isInternalAdmin);
+
+  const openFlow = (flow: AutomationFlowRecord) => {
+    if (!canManageAutomation) return;
+
+    router.push(`/automation/flow/${encodeURIComponent(flow.id)}`);
+  };
+
+  const deleteFlow = async (flowId: string) => {
+    if (!workspaceContext) return;
+
+    setDeleteFlowLoading(true);
+
+    try {
+      await deleteDoc(
+        getAutomationFlowRef(
+          workspaceContext,
+          flowId,
+        ),
+      );
+
+      setFlowToDelete(null);
+    } catch (error) {
+      console.error(
+        "[Bantico Flows] Could not delete flow:",
+        error,
+      );
+    } finally {
+      setDeleteFlowLoading(false);
+    }
+  };
+
+  const createFlow = async (name: string) => {
+    if (!workspaceContext) return;
+
+    const flow: AutomationFlowRecord = {
+      id: makeFlowId(),
+      name: name.trim(),
+      status: "draft",
+      steps: cloneSteps(DEFAULT_STEPS),
+      edges: cloneEdges(DEFAULT_EDGES),
+      messageSelections: {},
+      updatedAt: Date.now(),
+    };
+
+    const flowRef =
+      getAutomationFlowRef(
+        workspaceContext,
+        flow.id,
+      );
+
+    console.debug(
+      "[Bantico Flows] Saving flow to canonical path:",
+      `/Organisation/${workspaceContext.organisationId}/WorkSpace/${workspaceContext.workspaceId}/AutomationFlows/${flow.id}`,
+    );
+
+    await setDoc(flowRef, {
+      id: flow.id,
+      name: flow.name,
+      status: flow.status,
+      active: false,
+      steps: cloneSteps(flow.steps),
+      edges: cloneEdges(flow.edges),
+      messageSelections: {},
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedAtMs: flow.updatedAt,
+    });
+
+    setCreateFlowOpen(false);
+
+    router.push(
+      `/automation/flow/${encodeURIComponent(flow.id)}`,
+    );
+  };
+
+  return (
+    <>
+      <style dangerouslySetInnerHTML={{ __html: css }} />
+
+      <div className="automation-page">
+        <main className="automation-shell">
+          <header className="automation-header">
+            <div>
+              <h1 className="automation-title">
+                Automation
+              </h1>
+
+              <p className="automation-subtitle">
+                {canManageAutomation
+                  ? "Create outreach flows and manage the messages used inside them."
+                  : "View the outreach flows and messages Bantico manages for your workspace."}
+              </p>
+            </div>
+
+            {canManageAutomation ? (
+              <button
+                type="button"
+                className="new-flow-button"
+                onClick={() => {
+                  if (activeTab === "messages") {
+                    router.push("/automation/messages");
+                    return;
+                  }
+
+                  setCreateFlowOpen(true);
+                }}
+                disabled={!workspaceContext}
+              >
+                <Plus
+                  size={14}
+                  strokeWidth={1.5}
+                />
+                {activeTab === "messages" ? "New message" : "New flow"}
+              </button>
+            ) : null}
+          </header>
+
+          <section>
+            <div className="automation-summary-row">
+              <div className="automation-summary-copy">
+                <span>
+                  <strong>
+                    {hydrated ? flows.length : 0}
+                  </strong>{" "}
+                  Flows
+                </span>
+
+                <span>
+                  <strong>
+                    {hydrated ? messages.length : 0}
+                  </strong>{" "}
+                  Messages
+                </span>
+              </div>
+
+              <div className="automation-summary-meta">
+                <span
+                  className={`automation-summary-dot ${
+                    activeFlowCount > 0 ? "active" : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                {activeFlowCount} active
+              </div>
+            </div>
+
+            <div className="automation-toolbar">
+              <div className="search-wrap">
+                <Search
+                  className="search-icon"
+                  size={14}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+
+                <input
+                  className="search-input"
+                  value={query}
+                  onChange={(event) =>
+                    setQuery(event.target.value)
+                  }
+                  placeholder={
+                    activeTab === "flows"
+                      ? "Search flows"
+                      : "Search messages"
+                  }
+                  aria-label={
+                    activeTab === "flows"
+                      ? "Search flows"
+                      : "Search messages"
+                  }
+                />
+              </div>
+
+              <div
+                className="view-switch"
+                role="group"
+                aria-label="Automation view"
+              >
+                <button
+                  type="button"
+                  className={`view-switch-button ${
+                    activeTab === "flows"
+                      ? "active"
+                      : ""
+                  }`}
+                  onClick={() => {
+                    setActiveTab("flows");
+                    setQuery("");
+                  }}
+                >
+                  <GitBranch
+                    size={13}
+                    strokeWidth={1.7}
+                  />
+                  Flows
+                </button>
+
+                <button
+                  type="button"
+                  className={`view-switch-button ${
+                    activeTab === "messages"
+                      ? "active"
+                      : ""
+                  }`}
+                  onClick={() => {
+                    setQuery("");
+
+                    if (canManageAutomation) {
+                      router.push("/automation/messages");
+                      return;
+                    }
+
+                    setActiveTab("messages");
+                  }}
+                >
+                  <MessageSquareText
+                    size={13}
+                    strokeWidth={1.7}
+                  />
+                  Messages
+                </button>
+              </div>
+            </div>
+
+            {activeTab === "flows" ? (
+              <section className="automation-section">
+                <div className="section-heading">
+                  <h2>Flows</h2>
+                  <span>
+                    {filteredFlows.length}{" "}
+                    {filteredFlows.length === 1
+                      ? "flow"
+                      : "flows"}
+                  </span>
+                </div>
+
+                <div className="table-shell">
+                  <div className="table-header flows">
+                    <span>Flow</span>
+                    <span>Steps</span>
+                    <span>Status</span>
+                    <span>Updated</span>
+                    <span />
+                  </div>
+
+                  {filteredFlows.length > 0 ? (
+                    filteredFlows.map((flow) => (
+                      <div
+                        key={flow.id}
+                        role={canManageAutomation ? "button" : undefined}
+                        tabIndex={canManageAutomation ? 0 : -1}
+                        className={`flow-row ${
+                          canManageAutomation ? "" : "read-only"
+                        }`}
+                        onClick={
+                          canManageAutomation
+                            ? () => openFlow(flow)
+                            : undefined
+                        }
+                        onKeyDown={
+                          canManageAutomation
+                            ? (event) => {
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  openFlow(flow);
+                                }
+                              }
+                            : undefined
+                        }
+                      >
+                        <div className="row-primary">
+                          <span
+                            className="row-icon"
+                            aria-hidden="true"
+                          >
+                            <GitBranch
+                              size={15}
+                              strokeWidth={1.6}
+                            />
+                          </span>
+
+                          <div className="row-copy">
+                            <span className="row-title">
+                              {flow.name}
+                            </span>
+
+                            <span className="row-caption">
+                              {flow.status === "active"
+                                ? "Automation is running"
+                                : "Draft automation"}
+                            </span>
+                          </div>
+                        </div>
+
+                        <span className="steps-pill">
+                          {flow.steps.length} steps
+                        </span>
+
+                        <span
+                          className={`status-pill ${
+                            flow.status === "active"
+                              ? "active"
+                              : ""
+                          }`}
+                        >
+                          {flow.status === "active"
+                            ? "Active"
+                            : "Draft"}
+                        </span>
+
+                        <span className="cell-copy">
+                          {formatFlowUpdatedAt(
+                            flow.updatedAt,
+                          )}
+                        </span>
+
+                        {canManageAutomation ? (
+                          <div
+                            onClick={(event) =>
+                              event.stopPropagation()
+                            }
+                            onPointerDown={(event) =>
+                              event.stopPropagation()
+                            }
+                          >
+                            <button
+                              type="button"
+                              className="more-button"
+                              aria-label={`Delete ${flow.name}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setFlowToDelete(flow);
+                              }}
+                            >
+                              <EllipsisVertical
+                                size={16}
+                                strokeWidth={1.8}
+                              />
+                            </button>
+                          </div>
+                        ) : (
+                          <span aria-hidden="true" />
+                        )}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="empty-state">
+                      <div className="empty-icon">
+                        <GitBranch
+                          size={18}
+                          strokeWidth={1.6}
+                        />
+                      </div>
+
+                      <div className="empty-title">
+                        {query
+                          ? "No flows match your search"
+                          : "No flows yet"}
+                      </div>
+
+                      <div className="empty-copy">
+                        {query
+                          ? "Try another flow name."
+                          : canManageAutomation
+                            ? "Create your first automation flow."
+                            : "No automation flows have been set up yet. Bantico-managed outreach automations will appear here."}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            ) : (
+              <section className="automation-section">
+                <div className="section-heading">
+                  <h2>Messages</h2>
+                  <span>
+                    {filteredMessages.length}{" "}
+                    {filteredMessages.length === 1
+                      ? "message"
+                      : "messages"}
+                  </span>
+                </div>
+
+                <div className="table-shell">
+                  <div className="table-header messages">
+                    <span>Message</span>
+                    <span>Flow</span>
+                    <span>Status</span>
+                    <span>Updated</span>
+                  </div>
+
+                  {filteredMessages.length > 0 ? (
+                    filteredMessages.map(
+                      (message) => (
+                        <div
+                          key={message.id}
+                          role={canManageAutomation ? "button" : undefined}
+                          tabIndex={canManageAutomation ? 0 : -1}
+                          className={`message-row ${
+                            canManageAutomation ? "" : "read-only"
+                          }`}
+                          onClick={
+                            canManageAutomation
+                              ? () => {
+                                  const flow = flows.find(
+                                    (item) =>
+                                      item.id ===
+                                      message.flowId,
+                                  );
+
+                                  if (flow) {
+                                    openFlow(flow);
+                                  }
+                                }
+                              : undefined
+                          }
+                          onKeyDown={
+                            canManageAutomation
+                              ? (event) => {
+                                  if (
+                                    event.key !== "Enter" &&
+                                    event.key !== " "
+                                  ) {
+                                    return;
+                                  }
+
+                                  event.preventDefault();
+
+                                  const flow = flows.find(
+                                    (item) =>
+                                      item.id ===
+                                      message.flowId,
+                                  );
+
+                                  if (flow) {
+                                    openFlow(flow);
+                                  }
+                                }
+                              : undefined
+                          }
+                        >
+                          <div className="row-primary">
+                            <span
+                              className="row-icon"
+                              aria-hidden="true"
+                            >
+                              <MessageSquareText
+                                size={15}
+                                strokeWidth={1.6}
+                              />
+                            </span>
+
+                            <div className="row-copy">
+                              <span className="row-title">
+                                {message.title}
+                              </span>
+
+                              <span className="row-caption">
+                                {message.caption}
+                              </span>
+                            </div>
+                          </div>
+
+                          <span className="cell-copy">
+                            {message.flowName}
+                          </span>
+
+                          <span
+                            className={`status-pill ${
+                              message.status ===
+                              "active"
+                                ? "active"
+                                : ""
+                            }`}
+                          >
+                            {message.status ===
+                            "active"
+                              ? "Active"
+                              : "Draft"}
+                          </span>
+
+                          <span className="cell-copy">
+                            {formatFlowUpdatedAt(
+                              message.updatedAt,
+                            )}
+                          </span>
+                        </div>
+                      ),
+                    )
+                  ) : (
+                    <div className="empty-state">
+                      <div className="empty-icon">
+                        <MessageSquareText
+                          size={18}
+                          strokeWidth={1.6}
+                        />
+                      </div>
+
+                      <div className="empty-title">
+                        {query
+                          ? "No messages match your search"
+                          : "No messages yet"}
+                      </div>
+
+                      <div className="empty-copy">
+                        {query
+                          ? "Try another message or flow name."
+                          : canManageAutomation
+                            ? "Message steps from your flows will appear here."
+                            : "Messages used by Bantico-managed automation flows will appear here."}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+          </section>
+        </main>
+      </div>
+
+      {canManageAutomation ? (
+        <>
+          <DeleteFlowModal
+            open={Boolean(flowToDelete)}
+            flowName={flowToDelete?.name}
+            loading={deleteFlowLoading}
+            onClose={() => {
+              if (deleteFlowLoading) return;
+              setFlowToDelete(null);
+            }}
+            onDelete={() => {
+              if (!flowToDelete) return;
+              return deleteFlow(flowToDelete.id);
+            }}
+          />
+
+          <CreateFlowModal
+            open={createFlowOpen}
+            onClose={() => setCreateFlowOpen(false)}
+            onCreate={createFlow}
+          />
+        </>
+      ) : null}
+    </>
+  );
+}

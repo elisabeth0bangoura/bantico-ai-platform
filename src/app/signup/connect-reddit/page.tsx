@@ -1878,7 +1878,7 @@ export default function ConnectOutreachAccountPage() {
                   </p>
 
                   {verifiedRedditConnected ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#000] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
                       <CheckIcon />
                       Connected
                     </span>
@@ -1989,7 +1989,7 @@ export default function ConnectOutreachAccountPage() {
                       onClick={() =>
                         void handleLinkedInConnect()
                       }
-                      className="inline-flex h-8 items-center rounded-md bg-[#0A66C2] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+                      className="inline-flex h-8 items-center rounded-md bg-[#111111] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
                     >
                       {busyProvider === "linkedin"
                         ? "Connecting..."

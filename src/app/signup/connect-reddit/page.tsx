@@ -74,15 +74,8 @@ const WORKSPACE_ID_KEY =
   "bantico.signup.workspaceId";
 
 
-const BRANDFETCH_CLIENT_ID =
-  process.env.NEXT_PUBLIC_BRANDFETCH_CLIENT_ID?.trim() || "";
-
 const LINKEDIN_BRANDFETCH_LOGO_URL =
-  BRANDFETCH_CLIENT_ID
-    ? `https://cdn.brandfetch.io/linkedin.com?c=${encodeURIComponent(
-        BRANDFETCH_CLIENT_ID,
-      )}`
-    : "";
+  "https://cdn.brandfetch.io/domain/linkedin.com/w/400/h/400?c=1idHhyM4UatCQKFblcg";
 
 type StartRedditConnectResponse = {
   authUrl: string;
@@ -608,35 +601,16 @@ function RedditIcon() {
 
 
 function LinkedInIcon() {
-  const [imageFailed, setImageFailed] =
-    useState(false);
-
-  if (
-    !LINKEDIN_BRANDFETCH_LOGO_URL ||
-    imageFailed
-  ) {
-    return (
-      <div
-        className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-[#0A66C2] text-sm font-semibold text-white"
-        aria-label="LinkedIn"
-      >
-        in
-      </div>
-    );
-  }
-
   return (
-    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white">
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white">
       <img
         src={LINKEDIN_BRANDFETCH_LOGO_URL}
         alt="LinkedIn"
-        className="h-10 w-10 object-contain"
+        className="h-full w-full rounded-full object-cover"
         loading="eager"
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() =>
-          setImageFailed(true)
-        }
+        draggable={false}
       />
     </div>
   );

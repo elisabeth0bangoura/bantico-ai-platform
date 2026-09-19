@@ -1878,7 +1878,7 @@ export default function ConnectOutreachAccountPage() {
                   </p>
 
                   {verifiedRedditConnected ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#000] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
                       <CheckIcon />
                       Connected
                     </span>
@@ -1945,7 +1945,7 @@ export default function ConnectOutreachAccountPage() {
                   </p>
 
                   {verifiedLinkedInConnected ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#CED5CD] bg-[#EAF2E9] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
                       <CheckIcon />
                       Connected
                     </span>

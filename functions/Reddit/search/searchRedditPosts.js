@@ -3104,12 +3104,355 @@ function normalizeZernioRedditAccount(
   };
 }
 
+function getRedditIntegrationRef(
+  workspaceRef,
+) {
+  return workspaceRef
+    .collection(
+      "integrations",
+    )
+    .doc(
+      "reddit",
+    );
+}
+
+function normalizeRedditAutomationCapabilities(
+  value,
+) {
+  const source =
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+      ? value
+      : {};
+
+  return {
+    leadDiscovery:
+      source.leadDiscovery ===
+      true,
+
+    dmOutreach:
+      source.dmOutreach ===
+      true,
+
+    posts:
+      source.posts ===
+      true,
+
+    comments:
+      source.comments ===
+      true,
+
+    replyMonitoring:
+      source.replyMonitoring ===
+      true,
+  };
+}
+
+async function getRedditLeadDiscoveryAutomationState({
+  workspaceRef,
+}) {
+  const [
+    integrationSnapshot,
+    workspaceSnapshot,
+  ] =
+    await Promise.all([
+      getRedditIntegrationRef(
+        workspaceRef,
+      ).get(),
+
+      workspaceRef.get(),
+    ]);
+
+  if (
+    !workspaceSnapshot.exists
+  ) {
+    return {
+      connected:
+        false,
+
+      automationEnabled:
+        false,
+
+      leadDiscoveryEnabled:
+        false,
+
+      accountId:
+        "",
+
+      username:
+        "",
+    };
+  }
+
+  const workspaceData =
+    workspaceSnapshot.data() ||
+    {};
+
+  const integrationData =
+    integrationSnapshot.exists
+      ? integrationSnapshot.data() ||
+        {}
+      : {};
+
+  const capabilities =
+    normalizeRedditAutomationCapabilities(
+      integrationData
+        .automationCapabilities,
+    );
+
+  /*
+   * integrations/reddit is the canonical source. Workspace fields remain
+   * only as a migration fallback for older connected workspaces.
+   */
+  const connected =
+    integrationSnapshot.exists
+      ? integrationData.connected ===
+        true
+      : workspaceData.redditConnected ===
+        true;
+
+  return {
+    connected,
+
+    automationEnabled:
+      integrationData
+        .automationEnabled ===
+      true,
+
+    leadDiscoveryEnabled:
+      capabilities
+        .leadDiscovery ===
+      true,
+
+    accountId:
+      cleanString(
+        integrationData.accountId ||
+          integrationData
+            .zernioAccountId ||
+          workspaceData
+            .redditAccountId,
+      ),
+
+    username:
+      cleanString(
+        integrationData
+          .redditUsername ||
+          integrationData
+            .username ||
+          workspaceData
+            .redditUsername,
+      ),
+  };
+}
+
+async function setRedditLeadDiscoveryAutomationState({
+  workspaceRef,
+  uid,
+  enabled,
+  enablePlatformWhenStarting = false,
+}) {
+  const integrationRef =
+    getRedditIntegrationRef(
+      workspaceRef,
+    );
+
+  return db.runTransaction(
+    async (transaction) => {
+      const [
+        integrationSnapshot,
+        workspaceSnapshot,
+      ] =
+        await Promise.all([
+          transaction.get(
+            integrationRef,
+          ),
+
+          transaction.get(
+            workspaceRef,
+          ),
+        ]);
+
+      if (
+        !workspaceSnapshot.exists
+      ) {
+        throw new HttpsError(
+          "not-found",
+          "The Bantico workspace could not be found.",
+        );
+      }
+
+      const workspaceData =
+        workspaceSnapshot.data() ||
+        {};
+
+      const integrationData =
+        integrationSnapshot.exists
+          ? integrationSnapshot.data() ||
+            {}
+          : {};
+
+      const connected =
+        integrationSnapshot.exists
+          ? integrationData.connected ===
+            true
+          : workspaceData.redditConnected ===
+            true;
+
+      if (
+        enabled &&
+        !connected
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Connect Reddit before enabling lead discovery.",
+        );
+      }
+
+      const currentCapabilities =
+        normalizeRedditAutomationCapabilities(
+          integrationData
+            .automationCapabilities,
+        );
+
+      const nextCapabilities = {
+        ...currentCapabilities,
+
+        leadDiscovery:
+          enabled,
+      };
+
+      const integrationUpdate = {
+        platform:
+          "reddit",
+
+        /*
+         * Seed canonical connection fields from the old workspace record only
+         * when this workspace has not yet written them to integrations/reddit.
+         */
+        ...(integrationSnapshot.exists
+          ? {}
+          : {
+              connected,
+
+              zernioAccountId:
+                cleanString(
+                  workspaceData
+                    .redditAccountId,
+                ) ||
+                null,
+
+              redditUsername:
+                cleanString(
+                  workspaceData
+                    .redditUsername,
+                ) ||
+                null,
+            }),
+
+        automationCapabilities:
+          nextCapabilities,
+
+        automationSchemaVersion:
+          1,
+
+        automationUpdatedAt:
+          FieldValue
+            .serverTimestamp(),
+
+        automationUpdatedByUid:
+          uid,
+
+        updatedAt:
+          FieldValue
+            .serverTimestamp(),
+      };
+
+      /*
+       * Starting Discover leads from the old Start/Stop control should also
+       * turn on the Reddit master automation switch. Stopping lead discovery
+       * only disables this capability and leaves other Reddit capabilities
+       * untouched.
+       */
+      if (
+        enabled &&
+        enablePlatformWhenStarting
+      ) {
+        integrationUpdate
+          .automationEnabled =
+          true;
+      }
+
+      transaction.set(
+        integrationRef,
+        integrationUpdate,
+        {
+          merge:
+            true,
+        },
+      );
+
+      /*
+       * Mirror legacy fields temporarily so older Bantico UI paths continue
+       * to work while integrations/reddit is the canonical automation state.
+       */
+      transaction.set(
+        workspaceRef,
+        {
+          leadDiscoveryEnabled:
+            enabled,
+
+          leadDiscoveryState:
+            enabled
+              ? "running"
+              : "stopped",
+
+          leadDiscoveryUpdatedAt:
+            FieldValue
+              .serverTimestamp(),
+
+          leadDiscoveryUpdatedBy:
+            uid,
+        },
+        {
+          merge:
+            true,
+        },
+      );
+
+      return {
+        enabled,
+
+        platformEnabled:
+          enabled &&
+          enablePlatformWhenStarting
+            ? true
+            : integrationData
+                .automationEnabled ===
+              true,
+
+        capabilities:
+          nextCapabilities,
+      };
+    },
+  );
+}
+
 async function resolveCurrentZernioRedditAccount({
   workspaceRef,
   requestedAccountId,
 }) {
-  const workspaceSnapshot =
-    await workspaceRef.get();
+  const [
+    workspaceSnapshot,
+    integrationSnapshot,
+  ] =
+    await Promise.all([
+      workspaceRef.get(),
+
+      getRedditIntegrationRef(
+        workspaceRef,
+      ).get(),
+    ]);
 
   if (
     !workspaceSnapshot.exists
@@ -3124,10 +3467,20 @@ async function resolveCurrentZernioRedditAccount({
     workspaceSnapshot.data() ||
     {};
 
-  if (
-    workspaceData.redditConnected !==
-    true
-  ) {
+  const integrationData =
+    integrationSnapshot.exists
+      ? integrationSnapshot.data() ||
+        {}
+      : {};
+
+  const connected =
+    integrationSnapshot.exists
+      ? integrationData.connected ===
+        true
+      : workspaceData.redditConnected ===
+        true;
+
+  if (!connected) {
     throw new HttpsError(
       "failed-precondition",
       "Reddit is not connected for this workspace.",
@@ -3136,11 +3489,15 @@ async function resolveCurrentZernioRedditAccount({
 
   const accountId =
     cleanString(
-      workspaceData.redditAccountId,
+      integrationData.accountId ||
+        integrationData
+          .zernioAccountId ||
+        workspaceData
+          .redditAccountId,
     );
 
   /*
-   * The selected workspace's own redditAccountId is the source of truth.
+   * The workspace's connected Reddit account is authoritative.
    * Never let a browser/admin supplied account id switch customer accounts.
    */
   void requestedAccountId;
@@ -3148,22 +3505,39 @@ async function resolveCurrentZernioRedditAccount({
   if (!accountId) {
     throw new HttpsError(
       "failed-precondition",
-      "This workspace is missing redditAccountId.",
+      "This workspace is missing its connected Reddit account id.",
     );
   }
 
   return {
     accountId,
+
     platform:
       "reddit",
+
     username:
       cleanString(
-        workspaceData.redditUsername,
+        integrationData
+          .redditUsername ||
+          integrationData
+            .username ||
+          workspaceData
+            .redditUsername,
       ) ||
       null,
+
     displayName:
+      cleanString(
+        integrationData
+          .displayName,
+      ) ||
       null,
+
     profileUrl:
+      cleanString(
+        integrationData
+          .profileUrl,
+      ) ||
       null,
   };
 }
@@ -9342,16 +9716,52 @@ async function runAutomaticLeadDiscovery({
     {};
 
   /*
-   * Persistent lead-discovery switch.
-   *
-   * Missing/undefined remains backwards-compatible and is treated as enabled.
-   * Only an explicit false stops automatic/manual discovery from doing any
-   * provider/OpenAI work or consuming sourcing credits.
+   * integrations/reddit is the source of truth for AUTOMATED lead discovery.
+   * This intentionally does not block the manual Reddit search callable.
    */
+  const leadDiscoveryAutomation =
+    await getRedditLeadDiscoveryAutomationState({
+      workspaceRef,
+    });
+
   if (
-    workspaceData
-      .leadDiscoveryEnabled ===
-    false
+    !leadDiscoveryAutomation
+      .connected
+  ) {
+    return {
+      success:
+        false,
+
+      skipped:
+        true,
+
+      reason:
+        "reddit_not_connected",
+    };
+  }
+
+  if (
+    !leadDiscoveryAutomation
+      .automationEnabled
+  ) {
+    return {
+      success:
+        false,
+
+      skipped:
+        true,
+
+      reason:
+        "reddit_automation_disabled",
+
+      leadDiscoveryEnabled:
+        false,
+    };
+  }
+
+  if (
+    !leadDiscoveryAutomation
+      .leadDiscoveryEnabled
   ) {
     return {
       success:
@@ -9365,6 +9775,22 @@ async function runAutomaticLeadDiscovery({
 
       leadDiscoveryEnabled:
         false,
+    };
+  }
+
+  if (
+    !leadDiscoveryAutomation
+      .accountId
+  ) {
+    return {
+      success:
+        false,
+
+      skipped:
+        true,
+
+      reason:
+        "reddit_account_missing",
     };
   }
 
@@ -9391,39 +9817,6 @@ async function runAutomaticLeadDiscovery({
 
       reason:
         "business_profile_missing",
-    };
-  }
-
-  if (
-    workspaceData.redditConnected !==
-    true
-  ) {
-    return {
-      success:
-        false,
-
-      skipped:
-        true,
-
-      reason:
-        "reddit_not_connected",
-    };
-  }
-
-  if (
-    !cleanString(
-      workspaceData.redditAccountId,
-    )
-  ) {
-    return {
-      success:
-        false,
-
-      skipped:
-        true,
-
-      reason:
-        "reddit_account_missing",
     };
   }
 
@@ -10465,30 +10858,19 @@ const setLeadDiscoveryEnabled =
             isInternalAdmin,
         });
 
-      await workspaceRef.set(
-        {
-          leadDiscoveryEnabled:
-            enabled,
+      await setRedditLeadDiscoveryAutomationState({
+        workspaceRef,
 
-          leadDiscoveryState:
-            enabled
-              ? "running"
-              : "stopped",
+        uid:
+          request
+            .auth
+            .uid,
 
-          leadDiscoveryUpdatedAt:
-            FieldValue
-              .serverTimestamp(),
+        enabled,
 
-          leadDiscoveryUpdatedBy:
-            request
-              .auth
-              .uid,
-        },
-        {
-          merge:
-            true,
-        },
-      );
+        enablePlatformWhenStarting:
+          enabled,
+      });
 
       /*
        * Stop only prevents future discovery work. A callable invocation that
@@ -10540,28 +10922,17 @@ const setLeadDiscoveryEnabled =
         if (
           runResult?.skipped
         ) {
-          await workspaceRef.set(
-            {
-              leadDiscoveryEnabled:
-                false,
+          await setRedditLeadDiscoveryAutomationState({
+            workspaceRef,
 
-              leadDiscoveryState:
-                "stopped",
+            uid:
+              request
+                .auth
+                .uid,
 
-              leadDiscoveryUpdatedAt:
-                FieldValue
-                  .serverTimestamp(),
-
-              leadDiscoveryUpdatedBy:
-                request
-                  .auth
-                  .uid,
-            },
-            {
-              merge:
-                true,
-            },
-          );
+            enabled:
+              false,
+          });
 
           return {
             success:

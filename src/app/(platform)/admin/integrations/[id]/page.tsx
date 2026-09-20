@@ -1,0 +1,1580 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import { useParams } from "next/navigation";
+import { httpsCallable } from "firebase/functions";
+
+import { auth, functions } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../../WorkspaceContext";
+
+type PlatformId = "reddit" | "linkedin";
+
+type ConnectionResponse = {
+  connected: boolean;
+  accountId?: string | null;
+  username?: string | null;
+  name?: string | null;
+  status?: string | null;
+};
+
+type StartConnectionResponse = {
+  authUrl: string;
+  profileId?: string;
+};
+
+type DisconnectResponse = {
+  success: boolean;
+  connected: boolean;
+};
+
+type IntegrationAutomationSettingsResponse = {
+  platform: PlatformId;
+  connected: boolean;
+  platformEnabled: boolean;
+  capabilities: Record<string, boolean>;
+};
+
+type UpdateIntegrationAutomationSettingsResponse =
+  IntegrationAutomationSettingsResponse & {
+    success: boolean;
+  };
+
+type Capability = {
+  id: string;
+  label: string;
+  description: string;
+};
+
+type PlatformConfig = {
+  id: PlatformId;
+  name: string;
+  logo: string;
+  description: string;
+  startFunction: string;
+  statusFunction: string;
+  disconnectFunction: string;
+  capabilities: Capability[];
+};
+
+const PLATFORMS: Record<PlatformId, PlatformConfig> = {
+  reddit: {
+    id: "reddit",
+    name: "Reddit",
+    logo: "https://cdn.brandfetch.io/reddit.com/w/96/h/96",
+    description:
+      "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
+    startFunction: "startZernioRedditConnect",
+    statusFunction: "getMyZernioRedditConnection",
+    disconnectFunction: "disconnectMyZernioReddit",
+    capabilities: [
+      {
+        id: "leadDiscovery",
+        label: "Discover leads",
+        description:
+          "Find posts, comments, and people that match your target market and buying signals.",
+      },
+      {
+        id: "dmOutreach",
+        label: "Automate DMs",
+        description:
+          "Reach out to relevant prospects and continue conversations from Bantico.",
+      },
+      {
+        id: "posts",
+        label: "Automate posts",
+        description:
+          "Draft and publish relevant Reddit posts for campaigns and awareness.",
+      },
+      {
+        id: "comments",
+        label: "Automate comments",
+        description:
+          "Engage with relevant conversations and reply where your business can genuinely help.",
+      },
+      {
+        id: "replyMonitoring",
+        label: "Monitor replies",
+        description:
+          "Bring replies and active conversations back into Bantico for follow-up.",
+      },
+    ],
+  },
+  linkedin: {
+    id: "linkedin",
+    name: "LinkedIn",
+    logo: "https://cdn.brandfetch.io/linkedin.com/w/96/h/96",
+    description:
+      "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
+    startFunction: "connectLinkedInAccount",
+    statusFunction: "getLinkedInAccountConnection",
+    disconnectFunction: "disconnectLinkedInAccount",
+    capabilities: [
+      {
+        id: "leadDiscovery",
+        label: "Discover leads",
+        description:
+          "Find people and companies that match your ICP and current campaign targeting.",
+      },
+      {
+        id: "connectionOutreach",
+        label: "Connection outreach",
+        description:
+          "Send targeted connection outreach to relevant prospects.",
+      },
+      {
+        id: "dmOutreach",
+        label: "Automate messages",
+        description:
+          "Start personalized conversations with connected prospects.",
+      },
+      {
+        id: "posts",
+        label: "Automate posts",
+        description:
+          "Generate, schedule, and publish LinkedIn posts from Bantico.",
+      },
+      {
+        id: "followUps",
+        label: "Automate follow-ups",
+        description:
+          "Continue outreach automatically when a prospect has not replied yet.",
+      },
+      {
+        id: "replyMonitoring",
+        label: "Monitor replies",
+        description:
+          "Bring replies and active LinkedIn conversations back into Bantico.",
+      },
+    ],
+  },
+};
+
+const STYLES = `
+:root {
+  --bi-bg:#fff;
+  --bi-text:#171717;
+  --bi-muted:#666;
+  --bi-light:#8a8a8a;
+  --bi-border:rgba(0,0,0,.095);
+  --bi-border-strong:rgba(0,0,0,.16);
+  --bi-surface:#f7f7f7;
+  --bi-green:#24b47e;
+  --bi-green-soft:#effaf5;
+  --bi-red:#c43a3a;
+  --bi-red-soft:#fff1f1;
+}
+
+* { box-sizing:border-box; }
+
+.bi-page {
+  min-height:100vh;
+  width:100%;
+  display:grid;
+  grid-template-columns:256px minmax(0,1fr);
+  background:var(--bi-bg);
+  color:var(--bi-text);
+  font-family:Inter,"Inter Fallback",-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
+  font-size:13px;
+  line-height:1.4;
+}
+
+.bi-page a { color:inherit; text-decoration:none; }
+.bi-page button { font:inherit; color:inherit; }
+
+.bi-sidebar {
+  position:sticky;
+  top:0;
+  align-self:start;
+  height:100vh;
+  border-right:1px solid var(--bi-border);
+  background:#fff;
+  overflow:hidden;
+  padding-top:52px;
+}
+
+.bi-sidebar-title {
+  height:48px;
+  display:flex;
+  align-items:center;
+  padding:0 16px;
+  border-bottom:1px solid var(--bi-border);
+  font-weight:500;
+}
+
+.bi-nav {
+  padding:12px;
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+}
+
+.bi-nav-label {
+  padding:12px 8px 5px;
+  color:#8b8b8b;
+  font-size:10px;
+  font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  letter-spacing:.08em;
+}
+
+.bi-nav-item {
+  min-height:28px;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  border-radius:4px;
+  padding:0 8px;
+  color:#565656;
+}
+
+.bi-nav-item:hover,
+.bi-nav-item.active {
+  background:#F7F7F7;
+  color:#202020;
+}
+
+.bi-mini-logo {
+  width:18px;
+  height:18px;
+  border:1px solid var(--bi-border);
+  background:#fff;
+  border-radius:4px;
+  display:grid;
+  place-items:center;
+  overflow:hidden;
+  flex:0 0 18px;
+}
+
+.bi-mini-logo img {
+  width:12px;
+  height:12px;
+  object-fit:contain;
+}
+
+.bi-main {
+  min-width:0;
+  min-height:100vh;
+  padding-top:52px;
+  background:#fff;
+}
+
+.bi-breadcrumb {
+  position:sticky;
+  top:52px;
+  z-index:15;
+  height:48px;
+  min-height:48px;
+  padding:0 36px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:20px;
+  border-bottom:1px solid var(--bi-border);
+  background:rgba(255,255,255,.96);
+  backdrop-filter:blur(8px);
+}
+
+.bi-breadcrumb-left {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  min-width:0;
+  color:#777;
+  font-size:12px;
+}
+
+.bi-breadcrumb-left strong {
+  color:#252525;
+  font-weight:500;
+}
+
+.bi-chevron {
+  color:#aaa;
+  font-size:15px;
+}
+
+.bi-status-pill,
+.bi-official {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  height:17px;
+  padding:0 6px;
+  border-radius:999px;
+  border:1px solid;
+  white-space:nowrap;
+  font-size:9px;
+  line-height:1;
+  letter-spacing:.07em;
+  font-weight:500;
+  text-transform:uppercase;
+}
+
+.bi-status-pill.connected {
+  color:#169b61;
+  background:#effaf5;
+  border-color:#5fc99b;
+}
+
+.bi-status-pill.disconnected {
+  color:#c43a3a;
+  background:#fff1f1;
+  border-color:#e98b8b;
+}
+
+.bi-official {
+  color:#666;
+  background:#fff;
+  border-color:var(--bi-border-strong);
+}
+
+.bi-top-action {
+  height:27px;
+  padding:0 11px;
+  border:1px solid var(--bi-border-strong);
+  border-radius:6px;
+  background:#fff;
+  font-size:12px;
+  cursor:pointer;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+}
+
+.bi-top-action:hover { background:#fafafa; }
+.bi-top-action:disabled { opacity:.55; cursor:default; }
+
+.bi-header {
+  padding:24px 40px 0;
+  border-bottom:1px solid var(--bi-border);
+}
+
+.bi-header-main {
+  display:flex;
+  align-items:center;
+  gap:14px;
+}
+
+.bi-logo {
+  width:56px;
+  height:56px;
+  flex:0 0 56px;
+  border:1px solid var(--bi-border);
+  border-radius:8px;
+  display:grid;
+  place-items:center;
+  background:#fff;
+}
+
+.bi-logo img {
+  width:30px;
+  height:30px;
+  object-fit:contain;
+}
+
+.bi-header-copy {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  gap:3px;
+}
+
+.bi-title-row {
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+
+.bi-title-row h1 {
+  margin:0;
+  font-family:Manrope,Inter,sans-serif;
+  font-size:22px;
+  line-height:1.2;
+  letter-spacing:-.025em;
+  font-weight:500;
+}
+
+.bi-header-copy p {
+  margin:0;
+  color:var(--bi-muted);
+  font-size:13px;
+}
+
+.bi-tabs {
+  display:flex;
+  gap:20px;
+  margin-top:20px;
+}
+
+.bi-tab {
+  position:relative;
+  height:36px;
+  border:0;
+  background:transparent;
+  color:#777;
+  font-size:12px;
+  cursor:pointer;
+  padding:0;
+}
+
+.bi-tab.active {
+  color:#171717;
+}
+
+.bi-tab.active:after {
+  content:"";
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:-1px;
+  height:2px;
+  border-radius:2px 2px 0 0;
+  background:#171717;
+}
+
+.bi-content {
+  width:100%;
+  max-width:1128px;
+  margin:0 auto;
+  padding:36px 40px 56px;
+  display:grid;
+  grid-template-columns:minmax(0,760px) 220px;
+  gap:36px;
+  align-items:start;
+}
+
+.bi-content-main {
+  min-width:0;
+}
+
+.bi-intro {
+  margin:0 0 28px;
+  color:#555;
+  font-size:13px;
+  line-height:1.5;
+}
+
+.bi-section {
+  margin-top:28px;
+}
+
+.bi-section:first-child { margin-top:0; }
+
+.bi-section h2 {
+  margin:0;
+  font-size:15px;
+  font-weight:500;
+}
+
+.bi-section-copy {
+  margin:4px 0 12px;
+  color:#6a6a6a;
+  font-size:12px;
+}
+
+.bi-card {
+  overflow:hidden;
+  border:1px solid var(--bi-border);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+
+.bi-card-row {
+  min-height:76px;
+  padding:16px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:24px;
+  border-bottom:1px solid var(--bi-border);
+}
+
+.bi-card-row:last-child { border-bottom:0; }
+
+.bi-card-row-copy {
+  min-width:0;
+  max-width:560px;
+}
+
+.bi-card-row-title {
+  color:#222;
+  font-size:13px;
+  font-weight:500;
+}
+
+.bi-card-row-description {
+  margin-top:3px;
+  color:#6b6b6b;
+  font-size:12px;
+  line-height:1.45;
+}
+
+.bi-switch {
+  width:44px;
+  height:24px;
+  flex:0 0 44px;
+  position:relative;
+  border:1px solid rgba(0,0,0,.14);
+  border-radius:999px;
+  background:#e9e9e9;
+  padding:0;
+  cursor:pointer;
+  transition:background .18s,border-color .18s;
+}
+
+.bi-switch span {
+  position:absolute;
+  top:2px;
+  left:2px;
+  width:18px;
+  height:18px;
+  border-radius:50%;
+  background:#fff;
+  box-shadow:0 1px 3px rgba(0,0,0,.18);
+  transition:transform .18s;
+}
+
+.bi-switch.on {
+  background:#6DCC93;
+  border-color:#6DCC93;
+}
+
+.bi-switch.on span {
+  transform:translateX(20px);
+}
+
+.bi-switch:disabled {
+  opacity:.45;
+  cursor:not-allowed;
+}
+
+.bi-card-footer {
+  min-height:50px;
+  padding:12px 16px;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  background:#fff;
+}
+
+.bi-disabled-warning {
+  margin:0 16px 14px;
+  padding:12px 14px;
+  display:flex;
+  align-items:flex-start;
+  gap:10px;
+  border:1px solid #F1C66D;
+  border-radius:7px;
+  background:#FFFBF3;
+}
+
+.bi-disabled-warning-icon {
+  width:20px;
+  height:20px;
+  flex:0 0 20px;
+  display:grid;
+  place-items:center;
+  border-radius:4px;
+  background:#D97706;
+  color:#fff;
+  font-size:12px;
+  font-weight:700;
+  line-height:1;
+}
+
+.bi-disabled-warning-copy {
+  min-width:0;
+}
+
+.bi-disabled-warning-title {
+  color:#262626;
+  font-size:12px;
+  font-weight:600;
+  line-height:1.35;
+}
+
+.bi-disabled-warning-text {
+  margin-top:2px;
+  color:#575757;
+  font-size:12px;
+  line-height:1.45;
+}
+
+.bi-button {
+  height:28px;
+  padding:0 11px;
+  border:1px solid var(--bi-border-strong);
+  border-radius:6px;
+  background:#fff;
+  font-size:12px;
+  cursor:pointer;
+}
+
+.bi-button.primary {
+  color:#fff;
+  background:#171717;
+  border-color:#171717;
+}
+
+.bi-button.danger {
+  color:#b73b3b;
+}
+
+.bi-button:hover { filter:brightness(.98); }
+.bi-button:disabled { opacity:.5; cursor:default; }
+
+.bi-account-card {
+  margin-top:12px;
+  padding:14px 16px;
+  border:1px solid var(--bi-border);
+  border-radius:8px;
+  background:#fafafa;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+
+.bi-account-info {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-width:0;
+}
+
+.bi-account-avatar {
+  width:34px;
+  height:34px;
+  border-radius:7px;
+  border:1px solid var(--bi-border);
+  background:#fff;
+  display:grid;
+  place-items:center;
+}
+
+.bi-account-avatar img {
+  width:20px;
+  height:20px;
+  object-fit:contain;
+}
+
+.bi-account-name {
+  font-size:12px;
+  font-weight:500;
+  color:#222;
+}
+
+.bi-account-sub {
+  margin-top:2px;
+  color:#888;
+  font-size:11px;
+}
+
+.bi-aside {
+  position:sticky;
+  top:72px;
+  display:flex;
+  flex-direction:column;
+  gap:18px;
+  font-size:12px;
+}
+
+.bi-meta-group {
+  padding-bottom:16px;
+  border-bottom:1px solid var(--bi-border);
+}
+
+.bi-meta-group:last-child { border-bottom:0; }
+
+.bi-meta-item + .bi-meta-item { margin-top:13px; }
+
+.bi-meta-label {
+  color:#8a8a8a;
+  font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  font-size:10px;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+}
+
+.bi-meta-value {
+  margin-top:4px;
+  color:#292929;
+  font-size:12px;
+}
+
+.bi-error {
+  margin:0 0 16px;
+  padding:10px 12px;
+  border:1px solid #f0b7b7;
+  border-radius:7px;
+  color:#a83a3a;
+  background:#fff6f6;
+  font-size:12px;
+}
+
+.bi-loading {
+  color:#888;
+  font-size:12px;
+}
+
+.bi-settings-note {
+  margin-bottom:18px;
+  padding:12px 14px;
+  border:1px solid var(--bi-border);
+  border-radius:8px;
+  background:#fafafa;
+  color:#666;
+  font-size:12px;
+  line-height:1.5;
+}
+
+@media (max-width: 950px) {
+  .bi-page { grid-template-columns:1fr; }
+  .bi-sidebar { display:none; }
+  .bi-content { grid-template-columns:1fr; padding-left:24px; padding-right:24px; }
+  .bi-aside { position:static; }
+  .bi-header { padding-left:24px; padding-right:24px; }
+  .bi-breadcrumb { padding-left:24px; padding-right:24px; }
+}
+`;
+
+function getPlatformFromParam(value: string | string[] | undefined): PlatformConfig | null {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const normalized = (raw || "").toLowerCase();
+  if (normalized === "reddit" || normalized === "linkedin") {
+    return PLATFORMS[normalized];
+  }
+  return null;
+}
+
+export default function IntegrationDetailPage() {
+  const params = useParams<{ id: string }>();
+  const config = getPlatformFromParam(params?.id);
+
+  const {
+    user,
+    organisationId,
+    workspaceId,
+    loading: workspaceLoading,
+  } = useWorkspace();
+
+  const [tab, setTab] = useState<"overview" | "settings">("overview");
+  const [checking, setChecking] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [accountLabel, setAccountLabel] = useState("");
+  const [error, setError] = useState("");
+  const [platformEnabled, setPlatformEnabled] = useState(false);
+  const [capabilities, setCapabilities] = useState<Record<string, boolean>>({});
+
+  const callableNames = {
+    start: config?.startFunction || "startZernioRedditConnect",
+    status: config?.statusFunction || "getMyZernioRedditConnection",
+    disconnect: config?.disconnectFunction || "disconnectMyZernioReddit",
+  };
+
+  const startConnection = useMemo(
+    () =>
+      httpsCallable<
+        { organisationId: string; workspaceId: string; returnUrl: string },
+        StartConnectionResponse
+      >(functions, callableNames.start),
+    [callableNames.start],
+  );
+
+  const getConnection = useMemo(
+    () =>
+      httpsCallable<
+        { organisationId: string; workspaceId: string },
+        ConnectionResponse
+      >(functions, callableNames.status),
+    [callableNames.status],
+  );
+
+  const disconnectConnection = useMemo(
+    () =>
+      httpsCallable<
+        { organisationId: string; workspaceId: string },
+        DisconnectResponse
+      >(functions, callableNames.disconnect),
+    [callableNames.disconnect],
+  );
+
+  const getAutomationSettings = useMemo(
+    () =>
+      httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+          platform: PlatformId;
+        },
+        IntegrationAutomationSettingsResponse
+      >(functions, "getIntegrationAutomationSettings"),
+    [],
+  );
+
+  const updateAutomationSettings = useMemo(
+    () =>
+      httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+          platform: PlatformId;
+          platformEnabled?: boolean;
+          capabilities?: Record<string, boolean>;
+        },
+        UpdateIntegrationAutomationSettingsResponse
+      >(functions, "updateIntegrationAutomationSettings"),
+    [],
+  );
+
+  useEffect(() => {
+    if (!config || workspaceLoading || !user || !organisationId || !workspaceId) {
+      if (!workspaceLoading) setChecking(false);
+      return;
+    }
+
+    const activeConfig = config;
+    let cancelled = false;
+
+    const sleep = (ms: number) =>
+      new Promise((resolve) => window.setTimeout(resolve, ms));
+
+    async function readVerifiedConnection() {
+      const result = await getConnection({
+        organisationId,
+        workspaceId,
+      });
+
+      return {
+        connected: result.data.connected === true,
+        label:
+          result.data.username ||
+          result.data.name ||
+          result.data.accountId ||
+          "",
+      };
+    }
+
+    async function load() {
+      setChecking(true);
+      setError("");
+
+      try {
+        const settingsPromise = getAutomationSettings({
+          organisationId,
+          workspaceId,
+          platform: activeConfig.id,
+        });
+
+        let connection = await readVerifiedConnection();
+
+        // After Unipile/Zernio redirects back, their webhook/write can arrive
+        // a moment after the browser. Poll the real backend instead of showing
+        // a false "not connected" state.
+        const callbackValue = new URL(window.location.href).searchParams.get(
+          activeConfig.id,
+        );
+        const returnedFromAuth =
+          callbackValue === "connected" ||
+          callbackValue === "success" ||
+          callbackValue === "connecting";
+
+        if (!connection.connected && returnedFromAuth) {
+          for (let attempt = 0; attempt < 8 && !connection.connected; attempt += 1) {
+            await sleep(900);
+            connection = await readVerifiedConnection();
+          }
+        }
+
+        const settingsResult = await settingsPromise;
+
+        if (cancelled) return;
+
+        setConnected(connection.connected);
+        setAccountLabel(connection.connected ? connection.label : "");
+
+        const serverSettings = settingsResult.data;
+        setPlatformEnabled(
+          connection.connected && serverSettings.platformEnabled === true,
+        );
+        setCapabilities(serverSettings.capabilities || {});
+
+        // Clean OAuth status markers from the URL after the backend has been
+        // checked. They are never used as proof of connection.
+        const cleanUrl = new URL(window.location.href);
+        if (cleanUrl.searchParams.has(activeConfig.id)) {
+          cleanUrl.searchParams.delete(activeConfig.id);
+          window.history.replaceState(
+            {},
+            "",
+            `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`,
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setConnected(false);
+          setPlatformEnabled(false);
+          setCapabilities({});
+          setError(
+            err instanceof Error
+              ? err.message
+              : `Could not check the ${activeConfig.name} connection.`,
+          );
+        }
+      } finally {
+        if (!cancelled) setChecking(false);
+      }
+    }
+
+    void load();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    config,
+    getAutomationSettings,
+    getConnection,
+    organisationId,
+    user,
+    workspaceId,
+    workspaceLoading,
+  ]);
+
+  async function connectAccount() {
+    if (
+      !config ||
+      busy ||
+      checking ||
+      !user ||
+      !auth.currentUser ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+
+    try {
+      const returnUrl = new URL(window.location.href);
+      returnUrl.search = "";
+      returnUrl.hash = "";
+      returnUrl.searchParams.set(config.id, "connecting");
+
+      const result = await startConnection({
+        organisationId,
+        workspaceId,
+        returnUrl: returnUrl.toString(),
+      });
+
+      const authUrl = result.data.authUrl?.trim();
+
+      if (!authUrl) {
+        throw new Error(
+          `${config.name} connection did not return an authorization URL.`,
+        );
+      }
+
+      window.location.assign(authUrl);
+    } catch (err) {
+      setBusy(false);
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Could not start the ${config.name} connection.`,
+      );
+    }
+  }
+
+  async function disconnectAccount() {
+    if (
+      !config ||
+      busy ||
+      checking ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+
+    try {
+      await disconnectConnection({
+        organisationId,
+        workspaceId,
+      });
+
+      await updateAutomationSettings({
+        organisationId,
+        workspaceId,
+        platform: config.id,
+        platformEnabled: false,
+      }).catch(() => undefined);
+
+      setConnected(false);
+      setAccountLabel("");
+      setPlatformEnabled(false);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Could not disconnect ${config.name}.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function togglePlatform() {
+    if (
+      !config ||
+      checking ||
+      busy ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    if (!connected) {
+      await connectAccount();
+      return;
+    }
+
+    const previous = platformEnabled;
+    const next = !previous;
+
+    setPlatformEnabled(next);
+    setBusy(true);
+    setError("");
+
+    try {
+      const result = await updateAutomationSettings({
+        organisationId,
+        workspaceId,
+        platform: config.id,
+        platformEnabled: next,
+      });
+
+      setPlatformEnabled(result.data.platformEnabled === true);
+      setCapabilities(result.data.capabilities || {});
+    } catch (err) {
+      setPlatformEnabled(previous);
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Could not update ${config.name} automation.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleCapability(id: string) {
+    if (
+      !config ||
+      !connected ||
+      checking ||
+      busy ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    const previousPlatformEnabled = platformEnabled;
+    const previousCapabilities = capabilities;
+    const nextValue = capabilities[id] !== true;
+
+    const nextCapabilities = {
+      ...capabilities,
+      [id]: nextValue,
+    };
+
+    // Enabling any individual automation also enables the platform master
+    // switch. Both values are written to Firestore in one callable request.
+    const nextPlatformEnabled = nextValue ? true : platformEnabled;
+
+    setPlatformEnabled(nextPlatformEnabled);
+    setCapabilities(nextCapabilities);
+    setBusy(true);
+    setError("");
+
+    try {
+      const result = await updateAutomationSettings({
+        organisationId,
+        workspaceId,
+        platform: config.id,
+        platformEnabled: nextPlatformEnabled,
+        capabilities: {
+          [id]: nextValue,
+        },
+      });
+
+      setPlatformEnabled(result.data.platformEnabled === true);
+      setCapabilities(result.data.capabilities || {});
+    } catch (err) {
+      setPlatformEnabled(previousPlatformEnabled);
+      setCapabilities(previousCapabilities);
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Could not update ${config.name} automation.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!config) {
+    return (
+      <div className="bi-page">
+        <style>{STYLES}</style>
+        <IntegrationSidebar active={null} />
+        <main className="bi-main">
+          <div className="bi-breadcrumb">
+            <div className="bi-breadcrumb-left">
+              <a href="/admin/integrations">Integrations</a>
+              <span className="bi-chevron">›</span>
+              <strong>Unknown integration</strong>
+            </div>
+          </div>
+          <div className="bi-content" style={{ gridTemplateColumns: "1fr" }}>
+            <div>
+              <h1>Integration not found</h1>
+              <p className="bi-intro">
+                This integration does not exist yet.
+              </p>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  const enabledCapabilityCount = config.capabilities.filter(
+    (item) => capabilities[item.id] === true,
+  ).length;
+
+  return (
+    <div className="bi-page">
+      <style>{STYLES}</style>
+
+      <IntegrationSidebar active={config.id} />
+
+      <main className="bi-main">
+        <div className="bi-breadcrumb">
+          <div className="bi-breadcrumb-left">
+            <a href="/admin/integrations">Integrations</a>
+            <span className="bi-chevron">›</span>
+            <strong>{config.name}</strong>
+            <span
+              className={`bi-status-pill ${
+                connected ? "connected" : "disconnected"
+              }`}
+            >
+              {connected ? "Connected" : "Not connected"}
+            </span>
+          </div>
+
+          <button
+            className="bi-top-action"
+            type="button"
+            onClick={connected ? disconnectAccount : connectAccount}
+            disabled={busy || checking}
+          >
+            {busy
+              ? "Please wait..."
+              : connected
+                ? "Disconnect"
+                : `Connect ${config.name}`}
+          </button>
+        </div>
+
+        <header className="bi-header">
+          <div className="bi-header-main">
+            <div className="bi-logo">
+              <img src={config.logo} alt="" />
+            </div>
+
+            <div className="bi-header-copy">
+              <div className="bi-title-row">
+                <h1>{config.name}</h1>
+                <span className="bi-official">Official</span>
+              </div>
+              <p>{config.description}</p>
+            </div>
+          </div>
+
+          <div className="bi-tabs">
+            <button
+              type="button"
+              className={`bi-tab ${tab === "overview" ? "active" : ""}`}
+              onClick={() => setTab("overview")}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              className={`bi-tab ${tab === "settings" ? "active" : ""}`}
+              onClick={() => setTab("settings")}
+            >
+              Settings
+            </button>
+          </div>
+        </header>
+
+        <div className="bi-content">
+          <div className="bi-content-main">
+            {error ? <div className="bi-error">{error}</div> : null}
+
+            {checking ? (
+              <div className="bi-loading">Checking connection...</div>
+            ) : tab === "overview" ? (
+              <>
+                <p className="bi-intro">
+                  {config.name} is an acquisition channel inside Bantico.
+                  Connect your account once, then choose which parts of
+                  prospecting, outreach, publishing, and conversation
+                  management Bantico is allowed to automate.
+                </p>
+
+                <section className="bi-section">
+                  <h2>{config.name} account</h2>
+                  <p className="bi-section-copy">
+                    Bantico uses your connected account to perform the
+                    automation you enable below.
+                  </p>
+
+                  <div className="bi-account-card">
+                    <div className="bi-account-info">
+                      <div className="bi-account-avatar">
+                        <img src={config.logo} alt="" />
+                      </div>
+                      <div>
+                        <div className="bi-account-name">
+                          {connected
+                            ? accountLabel || `${config.name} connected`
+                            : `No ${config.name} account connected`}
+                        </div>
+                        <div className="bi-account-sub">
+                          {connected
+                            ? "Authentication verified by Bantico"
+                            : "Connect your account to enable automation"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      className={`bi-button ${
+                        connected ? "danger" : "primary"
+                      }`}
+                      type="button"
+                      onClick={
+                        connected ? disconnectAccount : connectAccount
+                      }
+                      disabled={busy}
+                    >
+                      {connected ? "Disconnect" : "Connect account"}
+                    </button>
+                  </div>
+                </section>
+
+                <section className="bi-section">
+                  <h2>Platform automation</h2>
+                  <p className="bi-section-copy">
+                    Enable {config.name} as an active Bantico acquisition
+                    channel.
+                  </p>
+
+                  <div className="bi-card">
+                    <div className="bi-card-row">
+                      <div className="bi-card-row-copy">
+                        <div className="bi-card-row-title">
+                          Enable {config.name}
+                        </div>
+                        <div className="bi-card-row-description">
+                          {connected
+                            ? `Allow Bantico to use your connected ${config.name} account for the automations you select.`
+                            : `Turning this on starts ${config.name} authentication first. After authentication you return here automatically.`}
+                        </div>
+                      </div>
+
+                      <button
+                        className={`bi-switch ${
+                          connected && platformEnabled ? "on" : ""
+                        }`}
+                        type="button"
+                        role="switch"
+                        aria-checked={connected && platformEnabled}
+                        onClick={togglePlatform}
+                        disabled={busy}
+                      >
+                        <span />
+                      </button>
+                    </div>
+
+                    {!platformEnabled ? (
+                      <div className="bi-disabled-warning">
+                        <div className="bi-disabled-warning-icon">!</div>
+                        <div className="bi-disabled-warning-copy">
+                          <div className="bi-disabled-warning-title">
+                            {config.name} automation is disabled
+                          </div>
+                          <div className="bi-disabled-warning-text">
+                            Bantico will not run prospect discovery, outreach,
+                            follow-ups, publishing, or reply monitoring on{" "}
+                            {config.name} until this platform is enabled.
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </section>
+
+                <section className="bi-section">
+                  <h2>What Bantico can automate</h2>
+                  <p className="bi-section-copy">
+                    Turn individual automations on or off for this platform.
+                  </p>
+
+                  <div className="bi-card">
+                    {config.capabilities.map((item) => (
+                      <div className="bi-card-row" key={item.id}>
+                        <div className="bi-card-row-copy">
+                          <div className="bi-card-row-title">
+                            {item.label}
+                          </div>
+                          <div className="bi-card-row-description">
+                            {item.description}
+                          </div>
+                        </div>
+
+                        <button
+                          className={`bi-switch ${
+                            capabilities[item.id] ? "on" : ""
+                          }`}
+                          type="button"
+                          role="switch"
+                          aria-checked={capabilities[item.id] === true}
+                          onClick={() => toggleCapability(item.id)}
+                          disabled={!connected || checking || busy}
+                        >
+                          <span />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </>
+            ) : (
+              <>
+                <div className="bi-settings-note">
+                  These settings control how Bantico is allowed to use this
+                  platform. A connected account and the main platform switch
+                  must both be enabled before individual automations can run.
+                </div>
+
+                <section className="bi-section">
+                  <h2>Connection</h2>
+                  <p className="bi-section-copy">
+                    Manage the account Bantico uses for {config.name}.
+                  </p>
+
+                  <div className="bi-card">
+                    <div className="bi-card-row">
+                      <div className="bi-card-row-copy">
+                        <div className="bi-card-row-title">
+                          Connected account
+                        </div>
+                        <div className="bi-card-row-description">
+                          {connected
+                            ? accountLabel || `${config.name} connected`
+                            : `No ${config.name} account is connected.`}
+                        </div>
+                      </div>
+
+                      <button
+                        className={`bi-button ${
+                          connected ? "danger" : "primary"
+                        }`}
+                        type="button"
+                        onClick={
+                          connected ? disconnectAccount : connectAccount
+                        }
+                        disabled={busy}
+                      >
+                        {connected ? "Disconnect" : "Connect"}
+                      </button>
+                    </div>
+
+                    <div className="bi-card-row">
+                      <div className="bi-card-row-copy">
+                        <div className="bi-card-row-title">
+                          Enable platform
+                        </div>
+                        <div className="bi-card-row-description">
+                          Master switch for all {config.name} automations.
+                        </div>
+                      </div>
+
+                      <button
+                        className={`bi-switch ${
+                          connected && platformEnabled ? "on" : ""
+                        }`}
+                        type="button"
+                        role="switch"
+                        aria-checked={connected && platformEnabled}
+                        onClick={togglePlatform}
+                        disabled={busy}
+                      >
+                        <span />
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="bi-section">
+                  <h2>Automation permissions</h2>
+                  <p className="bi-section-copy">
+                    Choose exactly what Bantico can do on {config.name}.
+                  </p>
+
+                  <div className="bi-card">
+                    {config.capabilities.map((item) => (
+                      <div className="bi-card-row" key={item.id}>
+                        <div className="bi-card-row-copy">
+                          <div className="bi-card-row-title">
+                            {item.label}
+                          </div>
+                          <div className="bi-card-row-description">
+                            {item.description}
+                          </div>
+                        </div>
+
+                        <button
+                          className={`bi-switch ${
+                            capabilities[item.id] ? "on" : ""
+                          }`}
+                          type="button"
+                          role="switch"
+                          aria-checked={capabilities[item.id] === true}
+                          onClick={() => toggleCapability(item.id)}
+                          disabled={!connected || checking || busy}
+                        >
+                          <span />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+          </div>
+
+          <aside className="bi-aside">
+            <div className="bi-meta-group">
+              <div className="bi-meta-item">
+                <div className="bi-meta-label">Type</div>
+                <div className="bi-meta-value">Social channel</div>
+              </div>
+
+              <div className="bi-meta-item">
+                <div className="bi-meta-label">Built by</div>
+                <div className="bi-meta-value">Bantico</div>
+              </div>
+
+              <div className="bi-meta-item">
+                <div className="bi-meta-label">Status</div>
+                <div className="bi-meta-value">
+                  {connected ? "Connected" : "Not connected"}
+                </div>
+              </div>
+
+              <div className="bi-meta-item">
+                <div className="bi-meta-label">Automation</div>
+                <div className="bi-meta-value">
+                  {platformEnabled
+                    ? `${enabledCapabilityCount} enabled`
+                    : "Disabled"}
+                </div>
+              </div>
+            </div>
+
+            {connected && accountLabel ? (
+              <div className="bi-meta-group">
+                <div className="bi-meta-label">Account</div>
+                <div className="bi-meta-value">{accountLabel}</div>
+              </div>
+            ) : null}
+          </aside>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function IntegrationSidebar({ active }: { active: PlatformId | null }) {
+  return (
+    <aside className="bi-sidebar">
+      <div className="bi-sidebar-title">Integrations</div>
+
+      <nav className="bi-nav">
+        <a
+          className={`bi-nav-item ${active === null ? "active" : ""}`}
+          href="/admin/integrations"
+        >
+          <span style={{ width: 18, textAlign: "center" }}>⌘</span>
+          <span>Explore all</span>
+        </a>
+
+        <div className="bi-nav-label">CHANNELS · 2</div>
+
+        <a
+          className={`bi-nav-item ${
+            active === "linkedin" ? "active" : ""
+          }`}
+          href="/admin/integrations/linkedin"
+        >
+          <span className="bi-mini-logo">
+            <img
+              src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32"
+              alt=""
+            />
+          </span>
+          <span>LinkedIn</span>
+        </a>
+
+        <a
+          className={`bi-nav-item ${active === "reddit" ? "active" : ""}`}
+          href="/admin/integrations/reddit"
+        >
+          <span className="bi-mini-logo">
+            <img
+              src="https://cdn.brandfetch.io/reddit.com/w/32/h/32"
+              alt=""
+            />
+          </span>
+          <span>Reddit</span>
+        </a>
+
+        <div className="bi-nav-label">RESOURCES</div>
+
+        <a className="bi-nav-item" href="#">
+          <span style={{ width: 18, textAlign: "center" }}>▤</span>
+          <span>Integration docs</span>
+        </a>
+
+        <a className="bi-nav-item" href="#">
+          <span style={{ width: 18, textAlign: "center" }}>＋</span>
+          <span>Request a platform</span>
+        </a>
+      </nav>
+    </aside>
+  );
+}

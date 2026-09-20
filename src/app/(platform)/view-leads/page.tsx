@@ -878,13 +878,20 @@ img {
 .reddit-mark {
   width:15px;
   height:15px;
-  border-radius:999px;
+  border-radius:3px;
   display:flex;
   align-items:center;
   justify-content:center;
-  background:#ff4500;
-  color:#fff;
+  background:transparent;
+  color:inherit;
   flex-shrink:0;
+  overflow:hidden;
+}
+
+.reddit-mark img {
+  width:15px;
+  height:15px;
+  object-fit:contain;
 }
 
 .linkedin-mark {
@@ -2505,6 +2512,25 @@ const RedditIcon = () => (
  <img src={"/52053.png"} />
 );
 
+const REDDIT_BRANDFETCH_ICON =
+  "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
+
+const RedditListIcon = () => (
+  <img
+    src={REDDIT_BRANDFETCH_ICON}
+    alt=""
+    aria-hidden="true"
+    width={15}
+    height={15}
+    style={{
+      width: 15,
+      height: 15,
+      objectFit: "contain",
+      display: "block",
+    }}
+  />
+);
+
 
 
 const LinkedInIcon = () => (
@@ -2627,7 +2653,7 @@ function LeadRow({
         <div className="source-column">
           <span className="reddit-pill">
             <span className={isLinkedIn ? "linkedin-mark" : "reddit-mark"}>
-              {isLinkedIn ? <LinkedInIcon /> : <RedditIcon />}
+              {isLinkedIn ? <LinkedInIcon /> : <RedditListIcon />}
             </span>
             <span>{isLinkedIn ? "LinkedIn" : "Reddit"}</span>
           </span>
@@ -4727,38 +4753,6 @@ function CustomerLeadsPage() {
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
-    if (!currentUserId || !workspaceContext) {
-      setLeadDiscoveryRunning(false);
-      return;
-    }
-
-    // Keep the customer-facing Run / Stop control in sync with the exact
-    // workspace state used by the admin Leads view.
-    return onSnapshot(
-      getWorkspaceRef(workspaceContext),
-      (snapshot) => {
-        const workspaceData = snapshot.data() as
-          | Record<string, unknown>
-          | undefined;
-
-        setLeadDiscoveryRunning(
-          workspaceData?.leadDiscoveryEnabled === true,
-        );
-      },
-      (snapshotError) => {
-        console.error(
-          "[Bantico Leads] Could not load lead discovery state:",
-          snapshotError,
-        );
-      },
-    );
-  }, [
-    currentUserId,
-    workspaceContext?.organisationId,
-    workspaceContext?.workspaceId,
-  ]);
-
-  useEffect(() => {
     if (!currentUserId || !workspaceContext) return;
 
     const leadsReference = collection(
@@ -5996,9 +5990,8 @@ function CustomerLeadsPage() {
         setLeadDiscoverySaving(true);
 
         try {
-          // Reddit uses the same persistent workspace flag as the admin view.
-          // LinkedIn discovery is currently a one-shot callable, so there is
-          // no persistent LinkedIn process to stop here.
+          // LinkedIn discovery is a one-shot callable, so there is no persistent
+          // LinkedIn flag to disable. Only stop Reddit when Reddit is selected.
           if (shouldUseReddit) {
             await setAdminLeadDiscoveryEnabled({
               organisationId:
@@ -6015,18 +6008,13 @@ function CustomerLeadsPage() {
             error,
           );
 
-          // If the backend rejected the stop request, keep the control in its
-          // previous running state until the workspace snapshot says otherwise.
-          if (shouldUseReddit) {
-            setLeadDiscoveryRunning(true);
-          }
-
           setLeadDiscoveryError(
             error instanceof Error
               ? error.message
               : "Could not stop lead discovery.",
           );
         } finally {
+          setLeadDiscoveryRunning(false);
           setLeadDiscoverySaving(false);
         }
 
@@ -6037,18 +6025,13 @@ function CustomerLeadsPage() {
       setLeadDiscoverySaving(true);
 
       const errors: string[] = [];
-      let redditSucceeded = !shouldUseReddit;
 
       try {
-        const tasks: Array<{
-          source: "reddit" | "linkedin";
-          promise: Promise<unknown>;
-        }> = [];
+        const tasks: Promise<unknown>[] = [];
 
         if (shouldUseReddit) {
-          tasks.push({
-            source: "reddit",
-            promise: setAdminLeadDiscoveryEnabled({
+          tasks.push(
+            setAdminLeadDiscoveryEnabled({
               organisationId:
                 workspaceContext.organisationId,
               workspaceId:
@@ -6056,35 +6039,23 @@ function CustomerLeadsPage() {
               enabled: true,
               runNow: true,
             }),
-          });
+          );
         }
 
         if (shouldUseLinkedIn) {
-          tasks.push({
-            source: "linkedin",
-            promise: runLinkedInLeadDiscovery({
+          tasks.push(
+            runLinkedInLeadDiscovery({
               organisationId:
                 workspaceContext.organisationId,
               workspaceId:
                 workspaceContext.workspaceId,
             }),
-          });
+          );
         }
 
-        const results = await Promise.allSettled(
-          tasks.map((task) => task.promise),
-        );
+        const results = await Promise.allSettled(tasks);
 
-        results.forEach((result, index) => {
-          const source = tasks[index]?.source;
-
-          if (
-            source === "reddit" &&
-            result.status === "fulfilled"
-          ) {
-            redditSucceeded = true;
-          }
-
+        results.forEach((result) => {
           if (result.status === "rejected") {
             const reason = result.reason;
             errors.push(
@@ -6095,13 +6066,25 @@ function CustomerLeadsPage() {
           }
         });
       } finally {
-        // Reddit remains enabled after a successful Run click, exactly like
-        // the admin control. LinkedIn is one-shot, so LinkedIn-only runs return
-        // to the stopped state after the callable finishes.
-        if (!shouldUseReddit || !redditSucceeded) {
-          setLeadDiscoveryRunning(false);
+        if (shouldUseReddit) {
+          try {
+            await setAdminLeadDiscoveryEnabled({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+              enabled: false,
+              runNow: false,
+            });
+          } catch (stopError) {
+            console.error(
+              "[Bantico Leads] Could not clear Reddit discovery enabled state:",
+              stopError,
+            );
+          }
         }
 
+        setLeadDiscoveryRunning(false);
         setLeadDiscoverySaving(false);
       }
 
@@ -6180,17 +6163,14 @@ function CustomerLeadsPage() {
                       }`}
                       aria-hidden="true"
                     />
-                    {leadDiscoverySaving
-                      ? leadDiscoveryRunning
-                        ? leadSource === "all"
-                          ? "Starting all…"
-                          : leadSource === "linkedin"
-                            ? "Running LinkedIn…"
-                            : "Starting Reddit…"
-                        : "Stopping…"
-                      : leadDiscoveryRunning
-                        ? "Running"
-                        : "Stopped"}
+                    {leadDiscoverySaving &&
+                    leadDiscoveryRunning
+                      ? leadSource === "all"
+                        ? "Running all…"
+                        : leadSource === "linkedin"
+                          ? "Running LinkedIn…"
+                          : "Running Reddit…"
+                      : "Stopped"}
                   </div>
 
                   <div

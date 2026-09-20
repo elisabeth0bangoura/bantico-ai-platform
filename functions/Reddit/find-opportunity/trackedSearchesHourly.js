@@ -1833,6 +1833,70 @@ function getWorkspaceContextFromTrackedSearchRef(
   };
 }
 
+async function getRedditLeadDiscoveryAutomationState(
+  workspaceRef,
+) {
+  const integrationRef = workspaceRef
+    .collection("Integrations")
+    .doc("reddit");
+
+  const snapshot =
+    await integrationRef.get();
+
+  if (!snapshot.exists) {
+    return {
+      enabled: false,
+      reason: "reddit_integration_missing",
+    };
+  }
+
+  const data =
+    snapshot.data() || {};
+
+  const connectionStatus =
+    readString(
+      data.connectionStatus,
+    ).toLowerCase();
+
+  const connected =
+    data.connected === true ||
+    connectionStatus === "connected";
+
+  const capabilities =
+    data.automationCapabilities &&
+    typeof data.automationCapabilities === "object" &&
+    !Array.isArray(data.automationCapabilities)
+      ? data.automationCapabilities
+      : {};
+
+  if (!connected) {
+    return {
+      enabled: false,
+      reason: "reddit_not_connected",
+    };
+  }
+
+  if (data.automationEnabled !== true) {
+    return {
+      enabled: false,
+      reason: "reddit_automation_disabled",
+    };
+  }
+
+  if (capabilities.leadDiscovery !== true) {
+    return {
+      enabled: false,
+      reason: "reddit_lead_discovery_disabled",
+    };
+  }
+
+  return {
+    enabled: true,
+    reason: "",
+  };
+}
+
+
 async function getWorkspaceRedditIntegration(
   workspaceRef,
 ) {
@@ -2728,6 +2792,36 @@ async function runTrackedSearch({
     organisationId,
     workspaceId,
   } = workspaceContext;
+
+  /*
+   * This hourly worker is the real Reddit lead-discovery automation.
+   * Respect the Integrations page master switch + "Discover leads" switch.
+   * Check before taking a run lease so disabled searches remain clean/idle.
+   */
+  const leadDiscoveryAutomation =
+    await getRedditLeadDiscoveryAutomationState(
+      workspaceRef,
+    );
+
+  if (!leadDiscoveryAutomation.enabled) {
+    logger.info(
+      "Skipping hourly tracked Reddit search because lead discovery automation is disabled",
+      {
+        organisationId,
+        workspaceId,
+        trackedSearchId:
+          trackedSearchSnapshot.id,
+        reason:
+          leadDiscoveryAutomation.reason,
+      },
+    );
+
+    return {
+      skipped: true,
+      reason:
+        leadDiscoveryAutomation.reason,
+    };
+  }
 
   const leaseAcquired = await acquireRunLease(
     trackedSearchRef,

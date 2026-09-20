@@ -35,6 +35,8 @@ import {
   BookmarkPlus,
   Trash2,
   Store,
+  ToyBrick,
+  Workflow,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
@@ -1152,6 +1154,15 @@ function DesktopSidebar() {
         icon: MusicDashboard2,
         exact: true,
       },
+
+        {
+        label: "Integrations",
+        href: route("/integrations"),
+        icon: ToyBrick,
+        exact: true,
+      },
+
+      
       {
         label: "Campaigns",
         href: route("/campaigns"),
@@ -1175,7 +1186,7 @@ function DesktopSidebar() {
       {
         label: "Automations",
         href: route("/automation"),
-        icon: Inbox,
+        icon: Workflow,
       },
       {
         label: "Communities",

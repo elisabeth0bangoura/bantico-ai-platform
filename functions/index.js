@@ -247,7 +247,7 @@ const {
 } = require("./company_knowledge/knowledgeWebsiteAnalyzer");
 
 
-
+// LinkedIn DM Camapign outreach
 const {
 
   runLinkedInCampaignOutreach,
@@ -256,8 +256,52 @@ const {
 
 
 
+// LinkedIn Post Automation
+
+const {
+
+  generateLinkedInPost,
+  scheduleLinkedInPost,
+  publishLinkedInPostNow,
+  runLinkedInScheduledPosts,
+} = require("./LinkedIn/LinkedInPostAutomation");
+
+// LinkedIn message/outreach follow-ups,
+const {
+  setLinkedInCampaignFollowUps,
+  runLinkedInFollowUpsNow,
+  runLinkedInFollowUps,
+} = require("./LinkedIn/LinkedInFollowUps");
+
+
+
+// IntegrationAutomationSettings
+
+const {
+  getIntegrationAutomationSettings,
+  updateIntegrationAutomationSettings,
+  isIntegrationAutomationAllowed,
+} = require("./Integrations/IntegrationAutomationSettings");
+
+
 // Exports
 module.exports = {
+
+// IntegrationAutomationSettings
+  getIntegrationAutomationSettings,
+  updateIntegrationAutomationSettings,
+  isIntegrationAutomationAllowed,
+
+// LinkedIn message/outreach follow-ups,
+    setLinkedInCampaignFollowUps,
+  runLinkedInFollowUpsNow,
+  runLinkedInFollowUps,
+
+// LinkedIn Post Automation
+    generateLinkedInPost,
+  scheduleLinkedInPost,
+  publishLinkedInPostNow,
+  runLinkedInScheduledPosts,
 
   // Run LinkedIn Dm Camapigns
     runLinkedInCampaignOutreach,

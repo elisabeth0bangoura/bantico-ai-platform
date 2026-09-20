@@ -10,6 +10,7 @@ import React, {
 import { useRouter } from "next/navigation";
 import {
   onAuthStateChanged,
+  signInWithCustomToken,
 } from "firebase/auth";
 import {
   httpsCallable,
@@ -109,6 +110,14 @@ type LinkedInConnectionStatusResponse = {
 type DisconnectLinkedInResponse = {
   success: boolean;
   connected: boolean;
+};
+
+type BootstrapCustomerBaseInviteResponse = {
+  customToken: string;
+  organisationId: string;
+  workspaceId: string;
+  email?: string | null;
+  businessName?: string | null;
 };
 
 function createEmptyOffering(): OfferingState {
@@ -693,6 +702,9 @@ export default function ConnectOutreachAccountPage() {
     null,
   );
 
+  const [inviteBootstrapping, setInviteBootstrapping] =
+    useState(true);
+
   const redditStepViewedRef =
     useRef(false);
 
@@ -812,6 +824,107 @@ export default function ConnectOutreachAccountPage() {
         ),
       [],
     );
+
+  const bootstrapCustomerBaseInvite =
+    useMemo(
+      () =>
+        httpsCallable<
+          { inviteToken: string },
+          BootstrapCustomerBaseInviteResponse
+        >(
+          functions,
+          "bootstrapCustomerBaseInvite",
+        ),
+      [],
+    );
+
+  function readInviteToken() {
+    if (typeof window === "undefined") return null;
+
+    const params = new URLSearchParams(window.location.search);
+
+    return (
+      params.get("invite") ||
+      params.get("token") ||
+      params.get("inviteToken")
+    );
+  }
+
+  async function ensureInviteSession() {
+    const inviteToken = readInviteToken();
+
+    // Normal already-authenticated onboarding can keep using the existing
+    // sessionStorage workspace context.
+    if (!inviteToken) {
+      setInviteBootstrapping(false);
+      return auth.currentUser;
+    }
+
+    setInviteBootstrapping(true);
+    setConnectionError(null);
+
+    try {
+      const result = await bootstrapCustomerBaseInvite({
+        inviteToken,
+      });
+
+      const {
+        customToken,
+        organisationId,
+        workspaceId,
+        email,
+      } = result.data;
+
+      if (!customToken || !organisationId || !workspaceId) {
+        throw new Error(
+          "This invitation could not be opened. Please ask for a new invite.",
+        );
+      }
+
+      // Creates/signs in the Firebase user that owns this invite session.
+      // The backend is responsible for attaching that UID to the EXISTING
+      // customer workspace; this page never creates another workspace.
+      const credential = await signInWithCustomToken(
+        auth,
+        customToken,
+      );
+
+      window.sessionStorage.setItem(
+        ORGANISATION_ID_KEY,
+        organisationId,
+      );
+      window.sessionStorage.setItem(
+        WORKSPACE_ID_KEY,
+        workspaceId,
+      );
+
+      setSignup((current) => {
+        const next = {
+          ...current,
+          email: email || current.email,
+        };
+        writeSignupDraft(next);
+        return next;
+      });
+
+      return credential.user;
+    } catch (error) {
+      console.error(
+        "Could not bootstrap customer invitation:",
+        error,
+      );
+
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : "This invitation could not be opened. Please ask for a new invite.",
+      );
+
+      return null;
+    } finally {
+      setInviteBootstrapping(false);
+    }
+  }
 
   function getWorkspaceIds() {
     const organisationId =
@@ -1293,6 +1406,10 @@ export default function ConnectOutreachAccountPage() {
     let cancelled =
       false;
 
+    // If this is a customer invite URL, establish the Firebase session and
+    // restore the EXISTING workspace context before connection checks run.
+    void ensureInviteSession();
+
     const unsubscribe =
       onAuthStateChanged(
         auth,
@@ -1302,6 +1419,12 @@ export default function ConnectOutreachAccountPage() {
           }
 
           if (!user) {
+            // While an invite is being exchanged for a Firebase custom token,
+            // a missing auth user is expected. Do not show a false sign-in error.
+            if (readInviteToken()) {
+              return;
+            }
+
             setChecking(
               false,
             );
@@ -1478,17 +1601,24 @@ export default function ConnectOutreachAccountPage() {
   async function handleConnect() {
     if (
       busy ||
-      checking
+      checking ||
+      inviteBootstrapping
     ) {
       return;
     }
 
-    const currentUser =
+    let currentUser =
       auth.currentUser;
 
     if (!currentUser) {
+      currentUser = await ensureInviteSession();
+    }
+
+    if (!currentUser) {
       setConnectionError(
-        "You are not signed in. Please sign in again.",
+        readInviteToken()
+          ? "We could not activate this invitation. Please reopen the invite link or ask for a new one."
+          : "You are not signed in. Please sign in again.",
       );
       return;
     }
@@ -1573,7 +1703,8 @@ export default function ConnectOutreachAccountPage() {
   async function handleDisconnect() {
     if (
       busy ||
-      checking
+      checking ||
+      inviteBootstrapping
     ) {
       return;
     }
@@ -1664,17 +1795,24 @@ export default function ConnectOutreachAccountPage() {
   async function handleLinkedInConnect() {
     if (
       busy ||
-      checking
+      checking ||
+      inviteBootstrapping
     ) {
       return;
     }
 
-    const currentUser =
+    let currentUser =
       auth.currentUser;
 
     if (!currentUser) {
+      currentUser = await ensureInviteSession();
+    }
+
+    if (!currentUser) {
       setConnectionError(
-        "You are not signed in. Please sign in again.",
+        readInviteToken()
+          ? "We could not activate this invitation. Please reopen the invite link or ask for a new one."
+          : "You are not signed in. Please sign in again.",
       );
       return;
     }
@@ -1759,7 +1897,8 @@ export default function ConnectOutreachAccountPage() {
   async function handleLinkedInDisconnect() {
     if (
       busy ||
-      checking
+      checking ||
+      inviteBootstrapping
     ) {
       return;
     }
@@ -1866,6 +2005,12 @@ export default function ConnectOutreachAccountPage() {
           </p>
         </div>
 
+        {inviteBootstrapping ? (
+          <div className="mb-4 rounded-lg border border-[#DFE3EA] bg-[#FAFBFC] px-4 py-3 text-sm text-[#69707d]">
+            Opening your customer workspace…
+          </div>
+        ) : null}
+
         <div className="space-y-3">
           <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
             <div className="flex items-start gap-3">
@@ -1901,7 +2046,8 @@ export default function ConnectOutreachAccountPage() {
                       type="button"
                       disabled={
                         busy ||
-                        checking
+                        checking ||
+                        inviteBootstrapping
                       }
                       onClick={() =>
                         void handleDisconnect()
@@ -1917,7 +2063,8 @@ export default function ConnectOutreachAccountPage() {
                       type="button"
                       disabled={
                         busy ||
-                        checking
+                        checking ||
+                        inviteBootstrapping
                       }
                       onClick={() =>
                         void handleConnect()
@@ -1968,7 +2115,8 @@ export default function ConnectOutreachAccountPage() {
                       type="button"
                       disabled={
                         busy ||
-                        checking
+                        checking ||
+                        inviteBootstrapping
                       }
                       onClick={() =>
                         void handleLinkedInDisconnect()
@@ -1984,7 +2132,8 @@ export default function ConnectOutreachAccountPage() {
                       type="button"
                       disabled={
                         busy ||
-                        checking
+                        checking ||
+                        inviteBootstrapping
                       }
                       onClick={() =>
                         void handleLinkedInConnect()

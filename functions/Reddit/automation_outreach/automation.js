@@ -90,6 +90,144 @@ function readString(value) {
 }
 
 
+/*
+ * Integration-page automation source of truth.
+ *
+ * Organisation/{organisationId}/WorkSpace/{workspaceId}
+ *   /integrations/reddit
+ *
+ * The existing workspace redditConnected/redditAccountId fields remain the
+ * account-routing source used throughout this file. These integration fields
+ * control whether Bantico is allowed to automate Reddit for that workspace.
+ */
+function redditAutomationIntegrationRef({
+  organisationId,
+  workspaceId,
+}) {
+  return db
+    .collection("Organisation")
+    .doc(organisationId)
+    .collection("WorkSpace")
+    .doc(workspaceId)
+    .collection("integrations")
+    .doc("reddit");
+}
+
+async function loadRedditAutomationSettings({
+  organisationId,
+  workspaceId,
+}) {
+  const snapshot =
+    await redditAutomationIntegrationRef({
+      organisationId,
+      workspaceId,
+    }).get();
+
+  const data =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
+  const rawCapabilities =
+    data.automationCapabilities &&
+    typeof data.automationCapabilities === "object" &&
+    !Array.isArray(data.automationCapabilities)
+      ? data.automationCapabilities
+      : {};
+
+  return {
+    connected:
+      data.connected === true,
+
+    platformEnabled:
+      data.connected === true &&
+      data.automationEnabled === true,
+
+    capabilities: {
+      leadDiscovery:
+        rawCapabilities.leadDiscovery === true,
+
+      dmOutreach:
+        rawCapabilities.dmOutreach === true,
+
+      posts:
+        rawCapabilities.posts === true,
+
+      comments:
+        rawCapabilities.comments === true,
+
+      replyMonitoring:
+        rawCapabilities.replyMonitoring === true,
+    },
+  };
+}
+
+async function requireRedditAutomationCapability({
+  organisationId,
+  workspaceId,
+  capability,
+}) {
+  const settings =
+    await loadRedditAutomationSettings({
+      organisationId,
+      workspaceId,
+    });
+
+  if (!settings.connected) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Connect Reddit before using Reddit automation."
+    );
+  }
+
+  if (!settings.platformEnabled) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Reddit automation is disabled in Integrations."
+    );
+  }
+
+  if (
+    settings.capabilities[capability] !==
+    true
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      `Reddit ${capability} automation is disabled in Integrations.`
+    );
+  }
+
+  return settings;
+}
+
+async function requireRedditPlatformAutomation({
+  organisationId,
+  workspaceId,
+}) {
+  const settings =
+    await loadRedditAutomationSettings({
+      organisationId,
+      workspaceId,
+    });
+
+  if (!settings.connected) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Connect Reddit before using Reddit automation."
+    );
+  }
+
+  if (!settings.platformEnabled) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Reddit automation is disabled in Integrations."
+    );
+  }
+
+  return settings;
+}
+
+
 const BANTICO_INTERNAL_ORGANISATION_ID =
   "LuUuaL9YM31ZVwrbyWpj";
 
@@ -3846,6 +3984,36 @@ async function processWorkspaceRedditCampaignOutreach({
     workspaceId,
   } = context;
 
+  const automationSettings =
+    await loadRedditAutomationSettings({
+      organisationId,
+      workspaceId,
+    });
+
+  if (
+    !automationSettings.platformEnabled ||
+    automationSettings.capabilities
+      .dmOutreach !== true
+  ) {
+    return {
+      sent: false,
+      sentCount: 0,
+      failedCount: 0,
+      completedCount: 0,
+      skipped: true,
+      reason:
+        !automationSettings.platformEnabled
+          ? "reddit_automation_disabled"
+          : "reddit_dm_outreach_disabled",
+      campaignId:
+        campaignId || undefined,
+      organisationId,
+      workspaceId,
+      accountId,
+      results: [],
+    };
+  }
+
   const campaigns =
     await loadRunnableCampaigns(
       workspaceRef,
@@ -5017,6 +5185,7 @@ async function automationOutreach_advanceExecution({
   executionRef,
   executionData,
   apiKey,
+  automationSettings,
 }) {
   const steps =
     Array.isArray(executionData.steps)
@@ -5094,6 +5263,14 @@ async function automationOutreach_advanceExecution({
     replyWatchConditionId &&
     replyWatchUntilMs > Date.now()
   ) {
+    if (
+      automationSettings
+        ?.capabilities
+        ?.replyMonitoring !== true
+    ) {
+      return;
+    }
+
     const reply =
       await automationOutreach_loadLatestIncomingReply({
         apiKey,
@@ -5205,6 +5382,24 @@ async function automationOutreach_advanceExecution({
         .toLowerCase()
         .includes("if")
     ) {
+      if (
+        automationSettings
+          ?.capabilities
+          ?.replyMonitoring !== true
+      ) {
+        await automationOutreach_persistExecution(
+          executionRef,
+          {
+            status:
+              "waiting_for_reply",
+            nextRunAtMs:
+              null,
+          }
+        );
+
+        return;
+      }
+
       const condition =
         readString(
           node.conditionValue
@@ -5418,6 +5613,14 @@ async function automationOutreach_advanceExecution({
     }
 
     if (icon === "message") {
+      if (
+        automationSettings
+          ?.capabilities
+          ?.dmOutreach !== true
+      ) {
+        return;
+      }
+
       const messageSelections =
         executionData.messageSelections &&
         typeof executionData.messageSelections === "object"
@@ -5583,6 +5786,26 @@ async function automationOutreach_processWorkspaceExecutions({
     accountId,
   } = context;
 
+  const automationSettings =
+    await loadRedditAutomationSettings({
+      organisationId,
+      workspaceId,
+    });
+
+  if (!automationSettings.platformEnabled) {
+    return {
+      organisationId,
+      workspaceId,
+      accountId,
+      runnableCount: 0,
+      processed: 0,
+      failed: 0,
+      skipped: true,
+      reason:
+        "reddit_automation_disabled",
+    };
+  }
+
   const snapshot =
     await workspaceRef
       .collection("FlowExecutions")
@@ -5652,6 +5875,7 @@ async function automationOutreach_processWorkspaceExecutions({
         executionData:
           execution.data() || {},
         apiKey,
+        automationSettings,
       });
 
       processed += 1;
@@ -5805,6 +6029,13 @@ const automationOutreach_runAutomationFlowsNow =
             ),
           allowInternalAdmin,
         });
+
+      await requireRedditPlatformAutomation({
+        organisationId:
+          context.organisationId,
+        workspaceId:
+          context.workspaceId,
+      });
 
       const apiKey =
         ZERNIO_API_KEY.value();
@@ -5971,6 +6202,15 @@ const runRedditCampaignOutreachNow =
           allowInternalAdmin,
         });
 
+      await requireRedditAutomationCapability({
+        organisationId:
+          context.organisationId,
+        workspaceId:
+          context.workspaceId,
+        capability:
+          "dmOutreach",
+      });
+
       const requestedCampaignId =
         readString(
           data.campaignId
@@ -6081,6 +6321,23 @@ const syncRedditChatsFromZernio =
         readString(
           data.action
         ).toLowerCase();
+
+      /*
+       * Sending a deliberate/manual inbox reply is not automation, so keep it
+       * available. The normal sync path is the backend implementation of the
+       * "Monitor replies" integration capability.
+       */
+      if (
+        action !==
+        "send_message"
+      ) {
+        await requireRedditAutomationCapability({
+          organisationId,
+          workspaceId,
+          capability:
+            "replyMonitoring",
+        });
+      }
 
       if (
         action ===

@@ -93,6 +93,83 @@ function linkedinIntegrationRef(
     .doc("linkedin");
 }
 
+async function readLinkedInAutomationSettingsForWorkspace(
+  organisationId,
+  workspaceId,
+) {
+  const snapshot =
+    await linkedinIntegrationRef(organisationId, workspaceId).get();
+
+  const data =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
+  const rawCapabilities =
+    data.automationCapabilities &&
+    typeof data.automationCapabilities === "object" &&
+    !Array.isArray(data.automationCapabilities)
+      ? data.automationCapabilities
+      : {};
+
+  return {
+    connected:
+      data.connected === true,
+
+    platformEnabled:
+      data.connected === true &&
+      data.automationEnabled === true,
+
+    capabilities: {
+      leadDiscovery:
+        rawCapabilities.leadDiscovery === true,
+      connectionOutreach:
+        rawCapabilities.connectionOutreach === true,
+      dmOutreach:
+        rawCapabilities.dmOutreach === true,
+      followUps:
+        rawCapabilities.followUps === true,
+      replyMonitoring:
+        rawCapabilities.replyMonitoring === true,
+    },
+  };
+}
+
+async function requireLinkedInAutomationCapability(
+  organisationId,
+  workspaceId,
+  capability,
+) {
+  const settings =
+    await readLinkedInAutomationSettingsForWorkspace(
+      organisationId,
+      workspaceId,
+    );
+
+  if (!settings.connected) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Connect LinkedIn before using LinkedIn automation.",
+    );
+  }
+
+  if (!settings.platformEnabled) {
+    throw new HttpsError(
+      "failed-precondition",
+      "LinkedIn automation is disabled in Integrations.",
+    );
+  }
+
+  if (settings.capabilities[capability] !== true) {
+    throw new HttpsError(
+      "failed-precondition",
+      `LinkedIn ${capability} automation is disabled in Integrations.`,
+    );
+  }
+
+  return settings;
+}
+
 function linkedinChatRef(
   organisationId,
   workspaceId,
@@ -1433,6 +1510,17 @@ const sendLinkedInMessage = onCall(
       organisationId,
       workspaceId,
     );
+
+    if (
+      input.automated === true ||
+      input.automation === true
+    ) {
+      await requireLinkedInAutomationCapability(
+        organisationId,
+        workspaceId,
+        "dmOutreach",
+      );
+    }
 
     const linkedinAccountId =
       await resolveConnectedLinkedInAccount(

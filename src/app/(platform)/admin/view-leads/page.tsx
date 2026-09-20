@@ -878,13 +878,20 @@ img {
 .reddit-mark {
   width:15px;
   height:15px;
-  border-radius:999px;
+  border-radius:3px;
   display:flex;
   align-items:center;
   justify-content:center;
-  background:#ff4500;
-  color:#fff;
+  background:transparent;
+  color:inherit;
   flex-shrink:0;
+  overflow:hidden;
+}
+
+.reddit-mark img {
+  width:15px;
+  height:15px;
+  object-fit:contain;
 }
 
 .linkedin-mark {
@@ -2505,6 +2512,25 @@ const RedditIcon = () => (
  <img src={"/52053.png"} />
 );
 
+const REDDIT_BRANDFETCH_ICON =
+  "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
+
+const RedditListIcon = () => (
+  <img
+    src={REDDIT_BRANDFETCH_ICON}
+    alt=""
+    aria-hidden="true"
+    width={15}
+    height={15}
+    style={{
+      width: 15,
+      height: 15,
+      objectFit: "contain",
+      display: "block",
+    }}
+  />
+);
+
 
 
 const LinkedInIcon = () => (
@@ -2627,7 +2653,7 @@ function LeadRow({
         <div className="source-column">
           <span className="reddit-pill">
             <span className={isLinkedIn ? "linkedin-mark" : "reddit-mark"}>
-              {isLinkedIn ? <LinkedInIcon /> : <RedditIcon />}
+              {isLinkedIn ? <LinkedInIcon /> : <RedditListIcon />}
             </span>
             <span>{isLinkedIn ? "LinkedIn" : "Reddit"}</span>
           </span>

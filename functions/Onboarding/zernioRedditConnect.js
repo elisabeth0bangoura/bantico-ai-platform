@@ -126,6 +126,14 @@ function getRefs({
 
   const integrationRef =
     workspaceRef
+      .collection("integrations")
+      .doc("reddit");
+
+  // Older Bantico builds stored Reddit under `Integrations/reddit`.
+  // Keep a reference only for one-way migration into the canonical
+  // lowercase `integrations/reddit` document.
+  const legacyIntegrationRef =
+    workspaceRef
       .collection("Integrations")
       .doc("reddit");
 
@@ -134,7 +142,135 @@ function getRefs({
     workspaceRef,
     personRef,
     integrationRef,
+    legacyIntegrationRef,
   };
+}
+
+async function migrateLegacyRedditIntegration({
+  integrationRef,
+  legacyIntegrationRef,
+}) {
+  const [
+    canonicalSnapshot,
+    legacySnapshot,
+  ] = await Promise.all([
+    integrationRef.get(),
+    legacyIntegrationRef.get(),
+  ]);
+
+  if (!legacySnapshot.exists) {
+    return;
+  }
+
+  const legacy =
+    legacySnapshot.data() || {};
+
+  const canonical =
+    canonicalSnapshot.exists
+      ? canonicalSnapshot.data() || {}
+      : {};
+
+  /*
+   * Canonical values win. This is important because the new integration
+   * settings UI may already have written automationEnabled/capabilities
+   * into lowercase `integrations/reddit` while the old Zernio connection
+   * still lives in uppercase `Integrations/reddit`.
+   */
+  await integrationRef.set(
+    {
+      ...legacy,
+      ...canonical,
+      migratedFromLegacyIntegrationsAt:
+        FieldValue.serverTimestamp(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+}
+
+async function readRedditAutomationSettings({
+  organisationId,
+  workspaceId,
+}) {
+  const ref =
+    db
+      .collection("Organisation")
+      .doc(organisationId)
+      .collection("WorkSpace")
+      .doc(workspaceId)
+      .collection("integrations")
+      .doc("reddit");
+
+  const snapshot =
+    await ref.get();
+
+  const data =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
+  const rawCapabilities =
+    data.automationCapabilities &&
+    typeof data.automationCapabilities === "object" &&
+    !Array.isArray(data.automationCapabilities)
+      ? data.automationCapabilities
+      : {};
+
+  return {
+    connected:
+      data.connected === true,
+
+    platformEnabled:
+      data.connected === true &&
+      data.automationEnabled === true,
+
+    capabilities: {
+      leadDiscovery:
+        rawCapabilities.leadDiscovery === true,
+      dmOutreach:
+        rawCapabilities.dmOutreach === true,
+      posts:
+        rawCapabilities.posts === true,
+      comments:
+        rawCapabilities.comments === true,
+      replyMonitoring:
+        rawCapabilities.replyMonitoring === true,
+    },
+  };
+}
+
+async function isRedditAutomationAllowed({
+  organisationId,
+  workspaceId,
+  capability,
+}) {
+  const allowedCapabilities =
+    new Set([
+      "leadDiscovery",
+      "dmOutreach",
+      "posts",
+      "comments",
+      "replyMonitoring",
+    ]);
+
+  if (!allowedCapabilities.has(capability)) {
+    return false;
+  }
+
+  const settings =
+    await readRedditAutomationSettings({
+      organisationId,
+      workspaceId,
+    });
+
+  return (
+    settings.connected === true &&
+    settings.platformEnabled === true &&
+    settings.capabilities[capability] === true
+  );
 }
 
 async function requireWorkspaceAccess({
@@ -198,6 +334,13 @@ async function requireWorkspaceAccess({
       "You do not have access to this workspace.",
     );
   }
+
+  await migrateLegacyRedditIntegration({
+    integrationRef:
+      refs.integrationRef,
+    legacyIntegrationRef:
+      refs.legacyIntegrationRef,
+  });
 
   return {
     ...refs,
@@ -1202,6 +1345,8 @@ const startZernioRedditConnect =
             stableProfileName,
           connected:
             false,
+          automationEnabled:
+            false,
           connectionStatus:
             "oauth_started",
           oauthStartedByUid:
@@ -1347,6 +1492,8 @@ const getMyZernioRedditConnection =
           integrationRef,
           {
             connected:
+              false,
+            automationEnabled:
               false,
             connectionStatus:
               "not_connected",
@@ -1546,6 +1693,8 @@ const getMyZernioRedditConnection =
           {
             connected:
               false,
+            automationEnabled:
+              false,
             connectionStatus:
               "not_connected",
             updatedAt:
@@ -1730,6 +1879,8 @@ const disconnectMyZernioReddit =
         {
           connected:
             false,
+          automationEnabled:
+            false,
           connectionStatus:
             "disconnected",
 
@@ -1821,4 +1972,9 @@ module.exports = {
   startZernioRedditConnect,
   getMyZernioRedditConnection,
   disconnectMyZernioReddit,
+
+  // Backend worker helpers. Reddit discovery/post/comment/DM/reply workers
+  // should call this before performing the corresponding automated action.
+  readRedditAutomationSettings,
+  isRedditAutomationAllowed,
 };

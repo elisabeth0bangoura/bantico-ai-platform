@@ -424,6 +424,7 @@ exports.getLinkedInAccountConnection = onCall(
         {
           connected: false,
           status: "DELETED",
+          automationEnabled: false,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
@@ -453,6 +454,11 @@ exports.getLinkedInAccountConnection = onCall(
         connected,
         status,
         accountName: name,
+        ...(connected
+          ? {}
+          : {
+              automationEnabled: false,
+            }),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -502,7 +508,23 @@ exports.disconnectLinkedInAccount = onCall(
       }
     }
 
-    await ref.delete();
+    await ref.set(
+      {
+        connected: false,
+        status: "DISCONNECTED",
+        accountId: FieldValue.delete(),
+        accountName: FieldValue.delete(),
+        connectedByUid: FieldValue.delete(),
+        connectedAt: FieldValue.delete(),
+        automationEnabled: false,
+        disconnectedByUid: uid,
+        disconnectedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      {
+        merge: true,
+      },
+    );
 
     return { success: true, connected: false };
   },

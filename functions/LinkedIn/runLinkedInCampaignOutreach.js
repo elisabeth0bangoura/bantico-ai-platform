@@ -134,6 +134,83 @@ function linkedinIntegrationRef(
     .doc("linkedin");
 }
 
+async function readLinkedInAutomationSettingsForWorkspace(
+  organisationId,
+  workspaceId,
+) {
+  const snapshot =
+    await linkedinIntegrationRef(organisationId, workspaceId).get();
+
+  const data =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
+  const rawCapabilities =
+    data.automationCapabilities &&
+    typeof data.automationCapabilities === "object" &&
+    !Array.isArray(data.automationCapabilities)
+      ? data.automationCapabilities
+      : {};
+
+  return {
+    connected:
+      data.connected === true,
+
+    platformEnabled:
+      data.connected === true &&
+      data.automationEnabled === true,
+
+    capabilities: {
+      leadDiscovery:
+        rawCapabilities.leadDiscovery === true,
+      connectionOutreach:
+        rawCapabilities.connectionOutreach === true,
+      dmOutreach:
+        rawCapabilities.dmOutreach === true,
+      followUps:
+        rawCapabilities.followUps === true,
+      replyMonitoring:
+        rawCapabilities.replyMonitoring === true,
+    },
+  };
+}
+
+async function requireLinkedInAutomationCapability(
+  organisationId,
+  workspaceId,
+  capability,
+) {
+  const settings =
+    await readLinkedInAutomationSettingsForWorkspace(
+      organisationId,
+      workspaceId,
+    );
+
+  if (!settings.connected) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Connect LinkedIn before using LinkedIn automation.",
+    );
+  }
+
+  if (!settings.platformEnabled) {
+    throw new HttpsError(
+      "failed-precondition",
+      "LinkedIn automation is disabled in Integrations.",
+    );
+  }
+
+  if (settings.capabilities[capability] !== true) {
+    throw new HttpsError(
+      "failed-precondition",
+      `LinkedIn ${capability} automation is disabled in Integrations.`,
+    );
+  }
+
+  return settings;
+}
+
 function linkedinUppercaseIntegrationRef(
   organisationId,
   workspaceId,
@@ -4230,6 +4307,7 @@ async function processCampaignCandidate({
   campaignLeadRef,
   linkedinAccountId,
   apiKey,
+  automationSettings,
   actorUid = "",
 }) {
   const claimed =
@@ -4542,6 +4620,39 @@ async function processCampaignCandidate({
         };
       }
 
+      if (
+        automationSettings?.capabilities
+          ?.connectionOutreach !== true
+      ) {
+        await markOutreachFailure({
+          campaignRef,
+          campaignLeadRef,
+          mainLeadRef:
+            claimed.mainLeadRef,
+          error:
+            new Error(
+              "LinkedIn connection outreach is disabled in Integrations.",
+            ),
+          status:
+            "connection_required",
+          pauseCampaign:
+            false,
+        });
+
+        return {
+          sent:
+            false,
+          skipped:
+            false,
+          reason:
+            "connection_outreach_disabled",
+          stopRun:
+            true,
+          leadId:
+            campaignLeadRef.id,
+        };
+      }
+
       try {
         const inviteResult =
           await sendLinkedInConnectionRequest({
@@ -4696,6 +4807,34 @@ async function processWorkspaceLinkedInCampaignOutreach({
     linkedinAccountId,
   } = context;
 
+  const automationSettings =
+    await readLinkedInAutomationSettingsForWorkspace(
+      organisationId,
+      workspaceId,
+    );
+
+  if (
+    !automationSettings.platformEnabled ||
+    automationSettings.capabilities.dmOutreach !== true
+  ) {
+    return {
+      sent:
+        false,
+      sentCount:
+        0,
+      attemptedCount:
+        0,
+      reason:
+        !automationSettings.platformEnabled
+          ? "linkedin_automation_disabled"
+          : "linkedin_dm_outreach_disabled",
+      organisationId,
+      workspaceId,
+      campaignId:
+        campaignId || null,
+    };
+  }
+
   await repairIncorrectlyCompletedLinkedInCampaigns({
     workspaceDocumentRef,
     requestedCampaignId:
@@ -4823,6 +4962,7 @@ async function processWorkspaceLinkedInCampaignOutreach({
           campaignLeadRef,
           linkedinAccountId,
           apiKey,
+          automationSettings,
           actorUid,
         });
 
@@ -4975,6 +5115,19 @@ async function loadAllConnectedLinkedInWorkspaceContexts() {
             organisationId,
             workspaceId,
           );
+
+        const automationSettings =
+          await readLinkedInAutomationSettingsForWorkspace(
+            organisationId,
+            workspaceId,
+          );
+
+        if (
+          !automationSettings.platformEnabled ||
+          automationSettings.capabilities.dmOutreach !== true
+        ) {
+          continue;
+        }
 
         contexts.push({
           organisationId,

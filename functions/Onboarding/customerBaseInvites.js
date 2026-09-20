@@ -1546,16 +1546,10 @@ const claimCustomerBaseInvite =
           invite.status
         ).toLowerCase();
 
-      if (status === "claimed") {
-        throw new HttpsError(
-          "failed-precondition",
-          "This invitation has already been claimed."
-        );
-      }
-
       if (
         status !== "sent" &&
-        status !== "sending"
+        status !== "sending" &&
+        status !== "claimed"
       ) {
         throw new HttpsError(
           "failed-precondition",
@@ -1669,6 +1663,98 @@ const claimCustomerBaseInvite =
           "failed-precondition",
           "This invitation no longer matches the customer owner email."
         );
+      }
+
+      /*
+       * If this invitation was already claimed successfully, allow the same
+       * still-valid invitation URL to restore the customer's Firebase session.
+       *
+       * This is intentionally limited to the exact user already assigned to
+       * this invitation and the exact existing Organisation / WorkSpace.
+       * The token has already been verified above and remains valid only until
+       * the invitation expires or a resend rotates it.
+       */
+      if (status === "claimed") {
+        const claimedUid =
+          cleanString(
+            invite.claimedByUid ||
+            invite.invitedUserUid ||
+            workspaceData.ownerUid ||
+            organisationData.ownerUid
+          );
+
+        if (!claimedUid) {
+          throw new HttpsError(
+            "failed-precondition",
+            "This claimed invitation does not have an assigned customer user."
+          );
+        }
+
+        let claimedUserRecord;
+
+        try {
+          claimedUserRecord =
+            await adminAuth.getUser(
+              claimedUid
+            );
+        } catch (error) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The Firebase account for this claimed invitation could not be found.",
+            {
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+
+        if (
+          normalizeEmail(
+            claimedUserRecord.email
+          ) !== email
+        ) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The claimed Firebase account no longer matches this customer email."
+          );
+        }
+
+        const customToken =
+          await adminAuth
+            .createCustomToken(
+              claimedUid,
+              {
+                organisationId,
+                workspaceId,
+                role:
+                  "owner",
+              }
+            );
+
+        return {
+          success:
+            true,
+          alreadyClaimed:
+            true,
+          customToken,
+          uid:
+            claimedUid,
+          email,
+          organisationId,
+          workspaceId,
+          ownerProfile: {
+            ...readOwnerProfile(
+              workspaceData,
+              organisationData
+            ),
+            email,
+            role:
+              "owner",
+          },
+          next:
+            "/signup/connect-reddit",
+        };
       }
 
       const existingOwnerUid =
@@ -2204,9 +2290,6 @@ const claimCustomerBaseInvite =
                 claimedAt:
                   FieldValue
                     .serverTimestamp(),
-                tokenHash:
-                  FieldValue
-                    .delete(),
                 updatedAt:
                   FieldValue
                     .serverTimestamp(),

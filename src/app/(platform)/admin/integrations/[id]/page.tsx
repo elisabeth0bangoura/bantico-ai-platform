@@ -27,18 +27,6 @@ type DisconnectResponse = {
   connected: boolean;
 };
 
-type IntegrationAutomationSettingsResponse = {
-  platform: PlatformId;
-  connected: boolean;
-  platformEnabled: boolean;
-  capabilities: Record<string, boolean>;
-};
-
-type UpdateIntegrationAutomationSettingsResponse =
-  IntegrationAutomationSettingsResponse & {
-    success: boolean;
-  };
-
 type Capability = {
   id: string;
   label: string;
@@ -126,12 +114,6 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
         label: "Automate messages",
         description:
           "Start personalized conversations with connected prospects.",
-      },
-      {
-        id: "posts",
-        label: "Automate posts",
-        description:
-          "Generate, schedule, and publish LinkedIn posts from Bantico.",
       },
       {
         id: "followUps",
@@ -746,6 +728,14 @@ function getPlatformFromParam(value: string | string[] | undefined): PlatformCon
   return null;
 }
 
+function storageKey(
+  organisationId: string,
+  workspaceId: string,
+  platform: PlatformId,
+) {
+  return `bantico.integration.preferences.${organisationId}.${workspaceId}.${platform}`;
+}
+
 export default function IntegrationDetailPage() {
   const params = useParams<{ id: string }>();
   const config = getPlatformFromParam(params?.id);
@@ -799,122 +789,64 @@ export default function IntegrationDetailPage() {
     [callableNames.disconnect],
   );
 
-  const getAutomationSettings = useMemo(
-    () =>
-      httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-          platform: PlatformId;
-        },
-        IntegrationAutomationSettingsResponse
-      >(functions, "getIntegrationAutomationSettings"),
-    [],
-  );
-
-  const updateAutomationSettings = useMemo(
-    () =>
-      httpsCallable<
-        {
-          organisationId: string;
-          workspaceId: string;
-          platform: PlatformId;
-          platformEnabled?: boolean;
-          capabilities?: Record<string, boolean>;
-        },
-        UpdateIntegrationAutomationSettingsResponse
-      >(functions, "updateIntegrationAutomationSettings"),
-    [],
-  );
-
   useEffect(() => {
     if (!config || workspaceLoading || !user || !organisationId || !workspaceId) {
       if (!workspaceLoading) setChecking(false);
       return;
     }
 
+    // Capture the narrowed config before entering the async function.
+    // TypeScript does not preserve the outer null-check across this closure.
     const activeConfig = config;
     let cancelled = false;
-
-    const sleep = (ms: number) =>
-      new Promise((resolve) => window.setTimeout(resolve, ms));
-
-    async function readVerifiedConnection() {
-      const result = await getConnection({
-        organisationId,
-        workspaceId,
-      });
-
-      return {
-        connected: result.data.connected === true,
-        label:
-          result.data.username ||
-          result.data.name ||
-          result.data.accountId ||
-          "",
-      };
-    }
 
     async function load() {
       setChecking(true);
       setError("");
 
       try {
-        const settingsPromise = getAutomationSettings({
+        const result = await getConnection({
           organisationId,
           workspaceId,
-          platform: activeConfig.id,
         });
-
-        let connection = await readVerifiedConnection();
-
-        // After Unipile/Zernio redirects back, their webhook/write can arrive
-        // a moment after the browser. Poll the real backend instead of showing
-        // a false "not connected" state.
-        const callbackValue = new URL(window.location.href).searchParams.get(
-          activeConfig.id,
-        );
-        const returnedFromAuth =
-          callbackValue === "connected" ||
-          callbackValue === "success" ||
-          callbackValue === "connecting";
-
-        if (!connection.connected && returnedFromAuth) {
-          for (let attempt = 0; attempt < 8 && !connection.connected; attempt += 1) {
-            await sleep(900);
-            connection = await readVerifiedConnection();
-          }
-        }
-
-        const settingsResult = await settingsPromise;
 
         if (cancelled) return;
 
-        setConnected(connection.connected);
-        setAccountLabel(connection.connected ? connection.label : "");
-
-        const serverSettings = settingsResult.data;
-        setPlatformEnabled(
-          connection.connected && serverSettings.platformEnabled === true,
+        const isConnected = result.data.connected === true;
+        setConnected(isConnected);
+        setAccountLabel(
+          isConnected
+            ? result.data.username ||
+                result.data.name ||
+                result.data.accountId ||
+                ""
+            : "",
         );
-        setCapabilities(serverSettings.capabilities || {});
 
-        // Clean OAuth status markers from the URL after the backend has been
-        // checked. They are never used as proof of connection.
-        const cleanUrl = new URL(window.location.href);
-        if (cleanUrl.searchParams.has(activeConfig.id)) {
-          cleanUrl.searchParams.delete(activeConfig.id);
-          window.history.replaceState(
-            {},
-            "",
-            `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`,
-          );
+        const stored = window.localStorage.getItem(
+          storageKey(organisationId, workspaceId, activeConfig.id),
+        );
+
+        if (stored) {
+          try {
+            const parsed = JSON.parse(stored) as {
+              platformEnabled?: boolean;
+              capabilities?: Record<string, boolean>;
+            };
+            setPlatformEnabled(
+              isConnected ? parsed.platformEnabled !== false : false,
+            );
+            setCapabilities(parsed.capabilities || {});
+          } catch {
+            setPlatformEnabled(isConnected);
+          }
+        } else {
+          setPlatformEnabled(isConnected);
         }
       } catch (err) {
         if (!cancelled) {
           setConnected(false);
           setPlatformEnabled(false);
-          setCapabilities({});
           setError(
             err instanceof Error
               ? err.message
@@ -933,12 +865,30 @@ export default function IntegrationDetailPage() {
     };
   }, [
     config,
-    getAutomationSettings,
     getConnection,
     organisationId,
     user,
     workspaceId,
     workspaceLoading,
+  ]);
+
+  useEffect(() => {
+    if (!config || !organisationId || !workspaceId || checking) return;
+
+    window.localStorage.setItem(
+      storageKey(organisationId, workspaceId, config.id),
+      JSON.stringify({
+        platformEnabled,
+        capabilities,
+      }),
+    );
+  }, [
+    capabilities,
+    checking,
+    config,
+    organisationId,
+    platformEnabled,
+    workspaceId,
   ]);
 
   async function connectAccount() {
@@ -961,7 +911,6 @@ export default function IntegrationDetailPage() {
       const returnUrl = new URL(window.location.href);
       returnUrl.search = "";
       returnUrl.hash = "";
-      returnUrl.searchParams.set(config.id, "connecting");
 
       const result = await startConnection({
         organisationId,
@@ -1009,13 +958,6 @@ export default function IntegrationDetailPage() {
         workspaceId,
       });
 
-      await updateAutomationSettings({
-        organisationId,
-        workspaceId,
-        platform: config.id,
-        platformEnabled: false,
-      }).catch(() => undefined);
-
       setConnected(false);
       setAccountLabel("");
       setPlatformEnabled(false);
@@ -1031,104 +973,27 @@ export default function IntegrationDetailPage() {
   }
 
   async function togglePlatform() {
-    if (
-      !config ||
-      checking ||
-      busy ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
+    if (!config || checking || busy) return;
 
     if (!connected) {
       await connectAccount();
       return;
     }
 
-    const previous = platformEnabled;
-    const next = !previous;
-
-    setPlatformEnabled(next);
-    setBusy(true);
-    setError("");
-
-    try {
-      const result = await updateAutomationSettings({
-        organisationId,
-        workspaceId,
-        platform: config.id,
-        platformEnabled: next,
-      });
-
-      setPlatformEnabled(result.data.platformEnabled === true);
-      setCapabilities(result.data.capabilities || {});
-    } catch (err) {
-      setPlatformEnabled(previous);
-      setError(
-        err instanceof Error
-          ? err.message
-          : `Could not update ${config.name} automation.`,
-      );
-    } finally {
-      setBusy(false);
-    }
+    setPlatformEnabled((current) => !current);
   }
 
-  async function toggleCapability(id: string) {
-    if (
-      !config ||
-      !connected ||
-      checking ||
-      busy ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
+  function toggleCapability(id: string) {
+    if (!connected || checking || busy) return;
 
-    const previousPlatformEnabled = platformEnabled;
-    const previousCapabilities = capabilities;
-    const nextValue = capabilities[id] !== true;
+    // If the user enables an individual automation, automatically enable
+    // the platform master switch as well.
+    setPlatformEnabled(true);
 
-    const nextCapabilities = {
-      ...capabilities,
-      [id]: nextValue,
-    };
-
-    // Enabling any individual automation also enables the platform master
-    // switch. Both values are written to Firestore in one callable request.
-    const nextPlatformEnabled = nextValue ? true : platformEnabled;
-
-    setPlatformEnabled(nextPlatformEnabled);
-    setCapabilities(nextCapabilities);
-    setBusy(true);
-    setError("");
-
-    try {
-      const result = await updateAutomationSettings({
-        organisationId,
-        workspaceId,
-        platform: config.id,
-        platformEnabled: nextPlatformEnabled,
-        capabilities: {
-          [id]: nextValue,
-        },
-      });
-
-      setPlatformEnabled(result.data.platformEnabled === true);
-      setCapabilities(result.data.capabilities || {});
-    } catch (err) {
-      setPlatformEnabled(previousPlatformEnabled);
-      setCapabilities(previousCapabilities);
-      setError(
-        err instanceof Error
-          ? err.message
-          : `Could not update ${config.name} automation.`,
-      );
-    } finally {
-      setBusy(false);
-    }
+    setCapabilities((current) => ({
+      ...current,
+      [id]: !current[id],
+    }));
   }
 
   if (!config) {

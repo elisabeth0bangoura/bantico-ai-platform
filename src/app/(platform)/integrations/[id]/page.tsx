@@ -5,7 +5,7 @@ import { useParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
 
 import { auth, functions } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../../WorkspaceContext";
+import { useWorkspace } from "../../WorkspaceContext";
 
 type PlatformId = "reddit" | "linkedin";
 

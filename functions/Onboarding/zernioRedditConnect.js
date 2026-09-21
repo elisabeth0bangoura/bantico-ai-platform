@@ -34,6 +34,9 @@ const ZERNIO_BASE_URL =
 const REGION =
   "europe-west3";
 
+const INTERNAL_ADMIN_EMAIL =
+  "elisabeth97bangoura@gmail.com";
+
 function cleanString(value) {
   return typeof value === "string"
     ? value.trim()
@@ -81,6 +84,19 @@ function requireAuth(request) {
   }
 
   return uid;
+}
+
+function isInternalAdminRequest(request) {
+  const email =
+    cleanString(
+      request.auth?.token?.email,
+    ).toLowerCase();
+
+  return (
+    email &&
+    email ===
+      INTERNAL_ADMIN_EMAIL.toLowerCase()
+  );
 }
 
 function requireId(
@@ -277,6 +293,7 @@ async function requireWorkspaceAccess({
   organisationId,
   workspaceId,
   uid,
+  request,
 }) {
   const refs =
     getRefs({
@@ -316,23 +333,30 @@ async function requireWorkspaceAccess({
       ? personSnapshot.data() || {}
       : {};
 
-  const isOwner =
-    organisation.ownerUid === uid ||
-    workspace.ownerUid === uid;
+  /*
+   * Internal Bantico admin may operate customer workspaces while using
+   * admin customer mode. This is verified from Firebase Auth on the
+   * backend, not from browser/sessionStorage values.
+   */
+  if (!isInternalAdminRequest(request)) {
+    const isOwner =
+      organisation.ownerUid === uid ||
+      workspace.ownerUid === uid;
 
-  const isActivePerson =
-    personSnapshot.exists &&
-    person.active !== false &&
-    person.status !== "disabled";
+    const isActivePerson =
+      personSnapshot.exists &&
+      person.active !== false &&
+      person.status !== "disabled";
 
-  if (
-    !isOwner &&
-    !isActivePerson
-  ) {
-    throw new HttpsError(
-      "permission-denied",
-      "You do not have access to this workspace.",
-    );
+    if (
+      !isOwner &&
+      !isActivePerson
+    ) {
+      throw new HttpsError(
+        "permission-denied",
+        "You do not have access to this workspace.",
+      );
+    }
   }
 
   await migrateLegacyRedditIntegration({
@@ -1271,6 +1295,7 @@ const startZernioRedditConnect =
           organisationId,
           workspaceId,
           uid,
+          request,
         });
 
       const profileId =
@@ -1422,6 +1447,7 @@ const getMyZernioRedditConnection =
           organisationId,
           workspaceId,
           uid,
+          request,
         });
 
       const integrationSnapshot =
@@ -1824,6 +1850,7 @@ const disconnectMyZernioReddit =
           organisationId,
           workspaceId,
           uid,
+          request,
         });
 
       const integrationSnapshot =

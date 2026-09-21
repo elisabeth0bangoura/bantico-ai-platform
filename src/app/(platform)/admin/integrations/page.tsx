@@ -1,6 +1,11 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { httpsCallable } from "firebase/functions";
+
+import { functions } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 
 const STYLES = `
 :root {
@@ -637,13 +642,20 @@ type IntegrationItem = {
   type?: string;
 };
 
+type ConnectionResponse = {
+  connected?: boolean;
+  accountId?: string | null;
+  username?: string | null;
+  name?: string | null;
+  status?: string | null;
+};
+
 const wrappers: IntegrationItem[] = [
   {
     id: "linkedin",
     name: "LinkedIn",
     description: "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
     logo: "https://cdn.brandfetch.io/linkedin.com/w/64/h/64",
-    connected: false,
     category: "Social",
     type: "Channel",
   },
@@ -652,7 +664,6 @@ const wrappers: IntegrationItem[] = [
     name: "Reddit",
     description: "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
     logo: "https://cdn.brandfetch.io/reddit.com/w/64/h/64",
-    connected: true,
     category: "Social",
     type: "Channel",
   },
@@ -722,10 +733,10 @@ function IntegrationSidebar() {
     <aside className="si-subsidebar">
       <div className="si-subsidebar-title">Integrations</div>
       <nav className="si-subnav">
-        <a className="si-subnav-item is-selected"><Icon name="grid" size={13} /><span>Explore all</span></a>
+        <Link href="/admin/integrations" className="si-subnav-item is-selected"><Icon name="grid" size={13} /><span>Explore all</span></Link>
         <div className="si-subnav-label">CHANNELS · 2</div>
-        <a href="/admin/integrations/linkedin" className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>LinkedIn</span></a>
-        <a href="/admin/integrations/reddit" className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/reddit.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>Reddit</span></a>
+        <Link href="/admin/integrations/linkedin" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>LinkedIn</span></Link>
+        <Link href="/admin/integrations/reddit" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/reddit.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>Reddit</span></Link>
         <div className="si-subnav-label">RESOURCES</div>
         <a className="si-subnav-item"><Icon name="book" size={13} /><span>Integration docs</span><Icon name="external" size={10} /></a>
         <a className="si-subnav-item"><Icon name="plus" size={13} /><span>Request a platform</span><Icon name="external" size={10} /></a>
@@ -858,7 +869,7 @@ function AutomationCategorySwitch() {
 
 function IntegrationCard({ item }: { item: IntegrationItem }) {
   return (
-    <a href={`/admin/integrations/${item.id}`} className="si-integration-card">
+    <Link href={`/admin/integrations/${item.id}`} prefetch className="si-integration-card">
       <div className="si-card-topline">
         <div className="si-logo-box small">
           {item.logo ? <img src={item.logo} alt="" /> : <Icon name={item.kind ?? "code"} size={18} />}
@@ -874,7 +885,7 @@ function IntegrationCard({ item }: { item: IntegrationItem }) {
         <div className="si-footer-pills"><span className="si-pill">OFFICIAL</span>{item.beta && <span className="si-pill beta">BETA</span>}</div>
         <span>Built by Bantico</span>
       </div>
-    </a>
+    </Link>
   );
 }
 
@@ -889,7 +900,7 @@ function IntegrationList({ items }: { items: IntegrationItem[] }) {
         <div />
       </div>
       {items.map((item) => (
-        <a href={`/admin/integrations/${item.id}`} className="si-list-row" key={item.name}>
+        <Link href={`/admin/integrations/${item.id}`} prefetch className="si-list-row" key={item.name}>
           <div className="si-list-integration">
             <div className="si-list-logo">
               {item.logo ? <img src={item.logo} alt="" /> : <Icon name={item.kind ?? "code"} size={16} />}
@@ -910,16 +921,113 @@ function IntegrationList({ items }: { items: IntegrationItem[] }) {
               {item.connected ? "CONNECTED" : "NOT CONNECTED"}
             </span>
           </div>
-        </a>
+        </Link>
       ))}
     </div>
   );
 }
 
 export default function Page() {
+  const {
+    user,
+    organisationId,
+    workspaceId,
+    loading: workspaceLoading,
+  } = useWorkspace();
+
   const [query, setQuery] = useState("");
   const [listMode, setListMode] = useState(false);
-  const filtered = useMemo(() => wrappers.filter(x => `${x.name} ${x.description}`.toLowerCase().includes(query.toLowerCase())), [query]);
+  const [connectionState, setConnectionState] = useState<
+    Record<IntegrationItem["id"], boolean>
+  >({
+    linkedin: false,
+    reddit: false,
+  });
+
+  useEffect(() => {
+    if (
+      workspaceLoading ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadIntegrationConnections() {
+      const getLinkedInConnection = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        ConnectionResponse
+      >(
+        functions,
+        "getLinkedInAccountConnection",
+      );
+
+      const getRedditConnection = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        ConnectionResponse
+      >(
+        functions,
+        "getMyZernioRedditConnection",
+      );
+
+      const [linkedinResult, redditResult] =
+        await Promise.allSettled([
+          getLinkedInConnection({
+            organisationId,
+            workspaceId,
+          }),
+          getRedditConnection({
+            organisationId,
+            workspaceId,
+          }),
+        ]);
+
+      if (cancelled) return;
+
+      setConnectionState({
+        linkedin:
+          linkedinResult.status === "fulfilled" &&
+          linkedinResult.value.data.connected === true,
+        reddit:
+          redditResult.status === "fulfilled" &&
+          redditResult.value.data.connected === true,
+      });
+    }
+
+    void loadIntegrationConnections();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    organisationId,
+    workspaceId,
+    workspaceLoading,
+  ]);
+
+  const integrationItems = useMemo(
+    () =>
+      wrappers.map((item) => ({
+        ...item,
+        connected:
+          connectionState[item.id],
+      })),
+    [connectionState],
+  );
+
+  const filtered = useMemo(
+    () =>
+      integrationItems.filter((x) =>
+        `${x.name} ${x.description}`
+          .toLowerCase()
+          .includes(query.toLowerCase()),
+      ),
+    [integrationItems, query],
+  );
 
   return (
     <div className="si-app">

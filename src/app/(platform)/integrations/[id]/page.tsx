@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
 
@@ -1004,7 +1005,7 @@ export default function IntegrationDetailPage() {
         <main className="bi-main">
           <div className="bi-breadcrumb">
             <div className="bi-breadcrumb-left">
-              <a href="/admin/integrations">Integrations</a>
+              <Link href="/admin/integrations">Integrations</Link>
               <span className="bi-chevron">›</span>
               <strong>Unknown integration</strong>
             </div>
@@ -1035,7 +1036,7 @@ export default function IntegrationDetailPage() {
       <main className="bi-main">
         <div className="bi-breadcrumb">
           <div className="bi-breadcrumb-left">
-            <a href="/admin/integrations">Integrations</a>
+            <Link href="/admin/integrations">Integrations</Link>
             <span className="bi-chevron">›</span>
             <strong>{config.name}</strong>
             <span
@@ -1390,21 +1391,23 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
       <div className="bi-sidebar-title">Integrations</div>
 
       <nav className="bi-nav">
-        <a
+        <Link
           className={`bi-nav-item ${active === null ? "active" : ""}`}
           href="/admin/integrations"
+          prefetch
         >
           <span style={{ width: 18, textAlign: "center" }}>⌘</span>
           <span>Explore all</span>
-        </a>
+        </Link>
 
         <div className="bi-nav-label">CHANNELS · 2</div>
 
-        <a
+        <Link
           className={`bi-nav-item ${
             active === "linkedin" ? "active" : ""
           }`}
           href="/admin/integrations/linkedin"
+          prefetch
         >
           <span className="bi-mini-logo">
             <img
@@ -1413,11 +1416,12 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
             />
           </span>
           <span>LinkedIn</span>
-        </a>
+        </Link>
 
-        <a
+        <Link
           className={`bi-nav-item ${active === "reddit" ? "active" : ""}`}
           href="/admin/integrations/reddit"
+          prefetch
         >
           <span className="bi-mini-logo">
             <img
@@ -1426,7 +1430,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
             />
           </span>
           <span>Reddit</span>
-        </a>
+        </Link>
 
         <div className="bi-nav-label">RESOURCES</div>
 

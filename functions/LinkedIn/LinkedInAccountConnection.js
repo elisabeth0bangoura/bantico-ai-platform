@@ -23,6 +23,10 @@ const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const CONNECT_TTL_MS = 30 * 60 * 1000;
 
+// Keep this aligned with WorkspaceContext.tsx.
+// Firebase verifies request.auth, so this email comes from the verified ID token.
+const INTERNAL_ADMIN_EMAIL = "elisabeth97bangoura@gmail.com";
+
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -64,11 +68,30 @@ function integrationRef(ids) {
   return workspaceRef(ids).collection("integrations").doc("linkedin");
 }
 
-async function checkWorkspaceAccess(uid, ids) {
+function isInternalAdminRequest(request) {
+  const email = clean(request.auth?.token?.email).toLowerCase();
+
+  return (
+    email &&
+    email === INTERNAL_ADMIN_EMAIL.toLowerCase()
+  );
+}
+
+async function checkWorkspaceAccess(request, ids) {
+  const uid = requireUser(request);
   const ws = await workspaceRef(ids).get();
 
   if (!ws.exists) {
     throw new HttpsError("not-found", "Workspace not found.");
+  }
+
+  /*
+   * Bantico internal admin can operate customer workspaces while using
+   * admin customer mode. This is intentionally checked on the backend
+   * from the verified Firebase auth token, not from browser storage.
+   */
+  if (isInternalAdminRequest(request)) {
+    return;
   }
 
   if (clean(ws.data()?.ownerUid) === uid) return;
@@ -233,7 +256,7 @@ exports.connectLinkedInAccount = onCall(
   async (request) => {
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
-    await checkWorkspaceAccess(uid, ids);
+    await checkWorkspaceAccess(request, ids);
 
     const returnUrl = validateReturnUrl(request.data?.returnUrl);
 
@@ -402,7 +425,7 @@ exports.getLinkedInAccountConnection = onCall(
   async (request) => {
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
-    await checkWorkspaceAccess(uid, ids);
+    await checkWorkspaceAccess(request, ids);
 
     const snap = await integrationRef(ids).get();
 
@@ -424,7 +447,6 @@ exports.getLinkedInAccountConnection = onCall(
         {
           connected: false,
           status: "DELETED",
-          automationEnabled: false,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
@@ -454,11 +476,6 @@ exports.getLinkedInAccountConnection = onCall(
         connected,
         status,
         accountName: name,
-        ...(connected
-          ? {}
-          : {
-              automationEnabled: false,
-            }),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -482,7 +499,7 @@ exports.disconnectLinkedInAccount = onCall(
   async (request) => {
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
-    await checkWorkspaceAccess(uid, ids);
+    await checkWorkspaceAccess(request, ids);
 
     const ref = integrationRef(ids);
     const snap = await ref.get();
@@ -508,23 +525,7 @@ exports.disconnectLinkedInAccount = onCall(
       }
     }
 
-    await ref.set(
-      {
-        connected: false,
-        status: "DISCONNECTED",
-        accountId: FieldValue.delete(),
-        accountName: FieldValue.delete(),
-        connectedByUid: FieldValue.delete(),
-        connectedAt: FieldValue.delete(),
-        automationEnabled: false,
-        disconnectedByUid: uid,
-        disconnectedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      {
-        merge: true,
-      },
-    );
+    await ref.delete();
 
     return { success: true, connected: false };
   },

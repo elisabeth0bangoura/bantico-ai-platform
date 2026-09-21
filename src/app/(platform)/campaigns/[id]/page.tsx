@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useSearchParams } from "next/navigation";
+import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
   collection,
@@ -2270,6 +2270,8 @@ function LeadSection({
 export default function CampaignLeadsPage() {
   const params = useParams<{ id: string | string[] }>();
   const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname() || "/campaigns";
 
   const {
     user: currentUser,
@@ -2326,6 +2328,7 @@ export default function CampaignLeadsPage() {
     updatedAtMs: 0,
   });
   const [campaignExists, setCampaignExists] = useState<boolean | null>(null);
+  const [isContentCampaign, setIsContentCampaign] = useState(false);
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [canonicalLeadDetails, setCanonicalLeadDetails] = useState<
     Record<string, RedditLead>
@@ -2378,6 +2381,7 @@ export default function CampaignLeadsPage() {
       updatedAtMs: 0,
     });
     setCampaignExists(null);
+    setIsContentCampaign(false);
     setRedditLeads([]);
     setCanonicalLeadDetails({});
     setSelectedLead(null);
@@ -2449,6 +2453,7 @@ export default function CampaignLeadsPage() {
         updatedAtMs: 0,
       });
       setCampaignExists(null);
+      setIsContentCampaign(false);
       return;
     }
 
@@ -2462,12 +2467,31 @@ export default function CampaignLeadsPage() {
       (snapshot) => {
         if (!snapshot.exists()) {
           setCampaignExists(false);
+          setIsContentCampaign(false);
           setCampaignName("Campaign");
           return;
         }
 
         const data = snapshot.data() as Record<string, unknown>;
+
+        const campaignType =
+          readString(data.campaignType).toLowerCase();
+
+        const contentCampaign =
+          campaignType === "brand_text_preview" ||
+          campaignType === "brand_content" ||
+          campaignType === "brand_monthly_content" ||
+          campaignType.startsWith("brand_content_") ||
+          data.preview === true ||
+          Boolean(readString(data.previewNarrative)) ||
+          Boolean(
+            data.brandProfile &&
+              data.siteEvidence &&
+              Array.isArray(data.platforms),
+          );
+
         setCampaignExists(true);
+        setIsContentCampaign(contentCampaign);
         setCampaignName(
           readString(data.name) ||
           readString(data.campaignName) ||
@@ -2504,6 +2528,7 @@ export default function CampaignLeadsPage() {
           error,
         );
         setCampaignExists(false);
+        setIsContentCampaign(false);
       },
     );
   }, [
@@ -2511,6 +2536,26 @@ export default function CampaignLeadsPage() {
     campaignId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!isContentCampaign || !campaignId) {
+      return;
+    }
+
+    const contentBasePath =
+      pathname.startsWith("/admin/")
+        ? "/admin/content"
+        : "/content";
+
+    router.replace(
+      `${contentBasePath}/${encodeURIComponent(campaignId)}`,
+    );
+  }, [
+    isContentCampaign,
+    campaignId,
+    pathname,
+    router,
   ]);
 
   useEffect(() => {
@@ -3437,6 +3482,50 @@ export default function CampaignLeadsPage() {
             normalizedCampaignStatus === "active"
           ? "Running"
           : campaignMeta.status || "Configured";
+
+  if (isContentCampaign) {
+    return (
+      <>
+        <style dangerouslySetInnerHTML={{ __html: css }} />
+        <div className="leads-page">
+          <div className="leads-root">
+            <div className="leads-heading">
+              <div className="leads-heading-copy">
+                <div
+                  style={{
+                    width: 360,
+                    height: 30,
+                    borderRadius: 7,
+                    background: "#f0f0f0",
+                  }}
+                />
+                <div
+                  style={{
+                    width: 520,
+                    height: 14,
+                    marginTop: 12,
+                    borderRadius: 6,
+                    background: "#f5f5f5",
+                  }}
+                />
+              </div>
+            </div>
+
+            <main className="leads-body">
+              <div
+                style={{
+                  height: 280,
+                  border: "1px solid rgba(24,25,37,.10)",
+                  borderRadius: 8,
+                  background: "#fafafa",
+                }}
+              />
+            </main>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   const searchInput = (
     <div className="search-wrap">

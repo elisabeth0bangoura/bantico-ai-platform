@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Building2, Check, ChevronRight, EllipsisVertical, Mail, Plus, Search } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
-import { collection, getDocs } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
@@ -195,7 +195,10 @@ function readNestedLogo(data: Record<string, unknown>) {
   );
 }
 
-function resolveBaseStatus(data: Record<string, unknown>): CustomerBaseStatus {
+function resolveBaseStatus(
+  data: Record<string, unknown>,
+  hasConnectedIntegration = false,
+): CustomerBaseStatus {
   const raw = cleanString(data.status).toLowerCase();
 
   if (
@@ -205,6 +208,16 @@ function resolveBaseStatus(data: Record<string, unknown>): CustomerBaseStatus {
     raw === "needs_attention"
   ) {
     return "attention";
+  }
+
+  /*
+   * Once the customer has connected at least one acquisition account,
+   * the workspace is operational from the admin/customer-base point of view.
+   * Do not leave it stuck on "Needs setup" just because an older workspace
+   * status/profileConfigured flag was never updated by onboarding.
+   */
+  if (hasConnectedIntegration) {
+    return "active";
   }
 
   if (
@@ -335,6 +348,59 @@ function getCountry(
   );
 }
 
+async function hasConnectedWorkspaceIntegration(
+  organisationId: string,
+  workspaceId: string,
+) {
+  const [redditSnapshot, linkedinSnapshot] =
+    await Promise.all([
+      getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "integrations",
+          "reddit",
+        ),
+      ),
+      getDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "integrations",
+          "linkedin",
+        ),
+      ),
+    ]);
+
+  const redditData =
+    redditSnapshot.exists()
+      ? redditSnapshot.data() as Record<string, unknown>
+      : {};
+
+  const linkedinData =
+    linkedinSnapshot.exists()
+      ? linkedinSnapshot.data() as Record<string, unknown>
+      : {};
+
+  const redditConnected =
+    redditData.connected === true ||
+    cleanString(redditData.connectionStatus).toLowerCase() === "connected";
+
+  const linkedinConnected =
+    linkedinData.connected === true ||
+    ["ok", "connected", "running"].includes(
+      cleanString(linkedinData.status).toLowerCase(),
+    );
+
+  return redditConnected || linkedinConnected;
+}
+
 export default function CustomerBasesPage() {
   const router = useRouter();
   const { isInternalAdmin, enterCustomerBase } = useWorkspace();
@@ -391,6 +457,15 @@ export default function CustomerBasesPage() {
               unknown
             >;
 
+            const hasConnectedIntegration =
+              organisationId === INTERNAL_ADMIN_ORGANISATION_ID &&
+              workspaceId === INTERNAL_ADMIN_WORKSPACE_ID
+                ? true
+                : await hasConnectedWorkspaceIntegration(
+                    organisationId,
+                    workspaceId,
+                  );
+
             nextBases.push({
               id: `${organisationId}:${workspaceId}`,
               organisationId,
@@ -415,7 +490,10 @@ export default function CustomerBasesPage() {
                 organisationId === INTERNAL_ADMIN_ORGANISATION_ID &&
                 workspaceId === INTERNAL_ADMIN_WORKSPACE_ID
                   ? "active"
-                  : resolveBaseStatus(workspaceData),
+                  : resolveBaseStatus(
+                      workspaceData,
+                      hasConnectedIntegration,
+                    ),
               inviteStatus:
                 organisationId === INTERNAL_ADMIN_ORGANISATION_ID &&
                 workspaceId === INTERNAL_ADMIN_WORKSPACE_ID
@@ -494,7 +572,6 @@ export default function CustomerBasesPage() {
   ) {
     if (
       sendingInviteId ||
-      base.inviteStatus === "claimed" ||
       base.ownerEmail === "No email set"
     ) {
       return;
@@ -547,7 +624,9 @@ export default function CustomerBasesPage() {
               ? {
                   ...item,
                   inviteStatus:
-                    "sent",
+                    base.inviteStatus === "claimed"
+                      ? "claimed"
+                      : "sent",
                 }
               : item,
           ),
@@ -739,18 +818,11 @@ export default function CustomerBasesPage() {
                           type="button"
                           className={[
                             "invite-customer-button",
-                            !isBanticoInviteTestBase(base) &&
-                            base.inviteStatus === "claimed"
-                              ? "invite-customer-button-claimed"
-                              : "",
+                            "",
                           ]
                             .filter(Boolean)
                             .join(" ")}
                           disabled={
-                            (
-                              !isBanticoInviteTestBase(base) &&
-                              base.inviteStatus === "claimed"
-                            ) ||
                             sendingInviteId === base.id ||
                             base.ownerEmail === "No email set"
                           }
@@ -758,12 +830,7 @@ export default function CustomerBasesPage() {
                             void sendCustomerInvite(base);
                           }}
                         >
-                          {!isBanticoInviteTestBase(base) &&
-                          base.inviteStatus === "claimed" ? (
-                            <Check size={13} strokeWidth={1.9} />
-                          ) : (
-                            <Mail size={13} strokeWidth={1.8} />
-                          )}
+                          <Mail size={13} strokeWidth={1.8} />
 
                           <span>
                             {sendingInviteId === base.id
@@ -773,7 +840,7 @@ export default function CustomerBasesPage() {
                               : isBanticoInviteTestBase(base)
                                 ? "Send test invite"
                                 : base.inviteStatus === "claimed"
-                                  ? "Claimed"
+                                  ? "Resend email"
                                   : base.inviteStatus === "sent"
                                     ? "Resend invite"
                                     : "Send invite"}

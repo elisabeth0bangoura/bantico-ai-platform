@@ -722,16 +722,10 @@ const sendCustomerBaseInviteEmail =
         organisationOnboarding
           .awaitingOwnerClaim !== false;
 
-      if (
+      const isAlreadyClaimed =
         !testOnly &&
-        existingOwnerUid &&
-        !awaitingOwnerClaim
-      ) {
-        throw new HttpsError(
-          "failed-precondition",
-          "This customer base has already been claimed."
-        );
-      }
+        Boolean(existingOwnerUid) &&
+        !awaitingOwnerClaim;
 
       const companyName =
         getCompanyName(
@@ -744,6 +738,261 @@ const sendCustomerBaseInviteEmail =
           workspaceData,
           organisationData
         );
+
+      /*
+       * Resend access email for an already-claimed customer.
+       *
+       * Do NOT move the workspace back into pending onboarding and do NOT
+       * change ownerUid. We simply rotate the invite token and send a fresh
+       * dashboard link. claimCustomerBaseInvite already knows how to handle a
+       * claimed invite by minting a new Firebase custom token for the existing
+       * owner after validating this token.
+       */
+      if (isAlreadyClaimed) {
+        let claimedUserRecord;
+
+        try {
+          claimedUserRecord =
+            await adminAuth.getUser(
+              existingOwnerUid
+            );
+        } catch (error) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The Firebase account for this customer workspace could not be found.",
+            {
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+
+        if (
+          normalizeEmail(
+            claimedUserRecord.email
+          ) !== ownerEmail
+        ) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The active workspace owner no longer matches this customer email."
+          );
+        }
+
+        const inviteId =
+          getInviteId(
+            organisationId,
+            workspaceId
+          );
+
+        const inviteRef =
+          db
+            .collection(
+              "CustomerBaseInvites"
+            )
+            .doc(inviteId);
+
+        const previousInviteSnapshot =
+          await inviteRef.get();
+
+        const inviteToken =
+          randomBytes(32)
+            .toString("base64url");
+
+        const tokenHash =
+          hashInviteToken(
+            inviteToken
+          );
+
+        const expiresAtMs =
+          Date.now() +
+          INVITE_EXPIRY_MS;
+
+        const inviteUrl =
+          buildInviteUrl({
+            inviteId,
+            inviteToken,
+          });
+
+        await inviteRef.set(
+          {
+            id:
+              inviteId,
+            organisationId,
+            workspaceId,
+            email:
+              ownerEmail,
+            companyName,
+            ownerProfile,
+            invitedUserUid:
+              existingOwnerUid,
+            claimedByUid:
+              existingOwnerUid,
+            tokenHash,
+            status:
+              "claimed",
+            expiresAt:
+              Timestamp.fromMillis(
+                expiresAtMs
+              ),
+            expiresAtMs,
+            createdByUid:
+              request.auth.uid,
+            updatedAt:
+              FieldValue
+                .serverTimestamp(),
+            createdAt:
+              previousInviteSnapshot.exists
+                ? previousInviteSnapshot
+                    .data()
+                    ?.createdAt ||
+                  FieldValue
+                    .serverTimestamp()
+                : FieldValue
+                    .serverTimestamp(),
+            sendCount:
+              Number(
+                previousInviteSnapshot
+                  .data()
+                  ?.sendCount ||
+                0
+              ) + 1,
+          },
+          {
+            merge:
+              false,
+          }
+        );
+
+        const resendApiKey =
+          RESEND_API_KEY.value();
+
+        if (!resendApiKey) {
+          await restoreInviteAfterSendFailure({
+            inviteRef,
+            previousInviteSnapshot,
+          });
+
+          throw new HttpsError(
+            "failed-precondition",
+            "RESEND_API_KEY is not configured."
+          );
+        }
+
+        const resend =
+          new Resend(
+            resendApiKey
+          );
+
+        const ownerName =
+          ownerProfile.firstName ||
+          ownerProfile.fullName;
+
+        let resendResult;
+
+        try {
+          resendResult =
+            await resend.emails.send({
+              from:
+                "Bantico <hello@bantico.com>",
+              to: [
+                ownerEmail,
+              ],
+              subject:
+                `Your ${companyName} dashboard is ready`,
+              html:
+                buildInviteEmailHtml({
+                  companyName,
+                  ownerName,
+                  inviteUrl,
+                }),
+              text:
+`${ownerName ? `Hi ${ownerName},\n\n` : ""}Here is a fresh link to your ${companyName} dashboard.
+
+Open your dashboard:
+${inviteUrl}
+
+If the previous link did not work, please use this new one instead.
+
+If anything is unclear, just reply to this email.
+
+Elisabeth`,
+            });
+        } catch (error) {
+          await restoreInviteAfterSendFailure({
+            inviteRef,
+            previousInviteSnapshot,
+          });
+
+          throw new HttpsError(
+            "internal",
+            "Could not resend the customer invitation email.",
+            {
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+
+        if (resendResult?.error) {
+          await restoreInviteAfterSendFailure({
+            inviteRef,
+            previousInviteSnapshot,
+          });
+
+          throw new HttpsError(
+            "internal",
+            "Could not resend the customer invitation email.",
+            {
+              originalError:
+                resendResult.error
+                  .message ||
+                JSON.stringify(
+                  resendResult.error
+                ),
+            }
+          );
+        }
+
+        await inviteRef.set(
+          {
+            resendId:
+              resendResult?.data
+                ?.id ||
+              null,
+            emailedAt:
+              FieldValue
+                .serverTimestamp(),
+            updatedAt:
+              FieldValue
+                .serverTimestamp(),
+          },
+          {
+            merge:
+              true,
+          }
+        );
+
+        return {
+          success:
+            true,
+          resent:
+            true,
+          alreadyClaimed:
+            true,
+          inviteId,
+          organisationId,
+          workspaceId,
+          email:
+            ownerEmail,
+          uid:
+            existingOwnerUid,
+          inviteStatus:
+            "claimed",
+          expiresAtMs,
+        };
+      }
 
       let invitedUserRecord =
         null;

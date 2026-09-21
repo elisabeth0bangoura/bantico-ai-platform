@@ -25,10 +25,10 @@ type WorkspaceIds = {
   workspaceId: string;
 };
 
-type IntegrationName = "reddit" | "linkedin";
+type IntegrationId = "reddit" | "linkedin";
 
 type PendingIntegrationConnect = WorkspaceIds & {
-  integration: IntegrationName;
+  integration: IntegrationId;
   startedAt: number;
 };
 
@@ -61,6 +61,7 @@ const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
 const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 const PENDING_CONNECT_KEY = "bantico:pending-integration-connect";
 const PENDING_CONNECT_TTL_MS = 30 * 60 * 1000;
+
 
 function cleanStoredId(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -358,8 +359,8 @@ async function resolveWorkspaceIds(
 }
 
 function writePendingConnect(
+  integration: IntegrationId,
   ids: WorkspaceIds,
-  integration: IntegrationName,
 ) {
   if (typeof window === "undefined") return;
 
@@ -376,7 +377,7 @@ function writePendingConnect(
       JSON.stringify(pending),
     );
   } catch {
-    // Pending state should never block OAuth/Hosted Auth.
+    // Pending state should never block OAuth.
   }
 }
 
@@ -427,19 +428,10 @@ function readPendingConnect(): PendingIntegrationConnect | null {
   }
 }
 
-function clearPendingConnect(
-  integration?: IntegrationName,
-) {
+function clearPendingConnect() {
   if (typeof window === "undefined") return;
 
   try {
-    if (integration) {
-      const pending = readPendingConnect();
-      if (pending && pending.integration !== integration) {
-        return;
-      }
-    }
-
     window.sessionStorage.removeItem(
       PENDING_CONNECT_KEY,
     );
@@ -455,6 +447,7 @@ function buildIntegrationReturnUrl() {
 
   return `${url.origin}${url.pathname}`;
 }
+
 
 function RedditIcon() {
   return (
@@ -488,14 +481,21 @@ function LinkedInIcon() {
   return (
     <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border-[0.5px] border-black/[0.10] bg-white">
       <svg
-        viewBox="0 0 32 32"
+        viewBox="0 0 48 48"
         aria-hidden="true"
-        className="h-[22px] w-[22px]"
+        className="h-[23px] w-[23px]"
       >
-        <rect width="32" height="32" rx="5" fill="#0A66C2" />
+        <rect
+          x="4"
+          y="4"
+          width="40"
+          height="40"
+          rx="7"
+          fill="#0A66C2"
+        />
         <path
+          d="M15.4 20.1H10.8V35h4.6V20.1Zm.3-4.6c0-1.5-1.2-2.7-2.7-2.7s-2.7 1.2-2.7 2.7 1.2 2.7 2.7 2.7 2.7-1.2 2.7-2.7ZM23 20.1h-4.4V35H23v-7.4c0-2 .4-3.9 2.8-3.9 2.4 0 2.4 2.2 2.4 4V35h4.5v-8.2c0-4-0.9-7.1-5.6-7.1-2.2 0-3.7 1.2-4.3 2.3H23v-1.9Z"
           fill="white"
-          d="M9.2 11.8H5.8V26h3.4V11.8Zm.2-4.4C9.4 6.2 8.5 5.3 7.5 5.3S5.6 6.2 5.6 7.4s.8 2.1 1.9 2.1 1.9-.9 1.9-2.1ZM26.4 18.1c0-4.3-2.3-6.3-5.4-6.3-2.5 0-3.6 1.4-4.2 2.3v-2h-3.4V26h3.4v-6.9c0-1.8.3-3.6 2.6-3.6 2.2 0 2.3 2.1 2.3 3.7V26h3.4l1.3-7.9Z"
         />
       </svg>
     </div>
@@ -516,23 +516,21 @@ export default function IntegrationsPage() {
 
   const [redditConnected, setRedditConnected] =
     useState(false);
+
   const [redditUsername, setRedditUsername] =
     useState("");
-  const [redditChecking, setRedditChecking] =
-    useState(true);
-  const [redditBusy, setRedditBusy] =
-    useState(false);
 
   const [linkedinConnected, setLinkedinConnected] =
     useState(false);
-  const [linkedinName, setLinkedinName] =
+
+  const [linkedinAccountName, setLinkedinAccountName] =
     useState("");
-  const [linkedinStatus, setLinkedinStatus] =
-    useState("");
-  const [linkedinChecking, setLinkedinChecking] =
+
+  const [checkingConnections, setCheckingConnections] =
     useState(true);
-  const [linkedinBusy, setLinkedinBusy] =
-    useState(false);
+
+  const [busyProvider, setBusyProvider] =
+    useState<IntegrationId | null>(null);
 
   const [integrationError, setIntegrationError] =
     useState<string | null>(null);
@@ -552,17 +550,17 @@ export default function IntegrationsPage() {
     [],
   );
 
-  const markLinkedinConnected = useCallback(
+  const markLinkedInConnected = useCallback(
     (
       nextConnected: boolean,
       name?: string | null,
-      status?: string | null,
     ) => {
       setLinkedinConnected(nextConnected);
-      setLinkedinName(
-        nextConnected && name ? name.trim() : "",
+      setLinkedinAccountName(
+        nextConnected && name
+          ? name.trim()
+          : "",
       );
-      setLinkedinStatus(status?.trim() || "");
     },
     [],
   );
@@ -577,9 +575,8 @@ export default function IntegrationsPage() {
         if (!user) {
           setWorkspaceIds(null);
           markRedditConnected(false);
-          markLinkedinConnected(false);
-          setRedditChecking(false);
-          setLinkedinChecking(false);
+          markLinkedInConnected(false);
+          setCheckingConnections(false);
           setIntegrationError(
             "Sign in to manage integrations.",
           );
@@ -587,34 +584,37 @@ export default function IntegrationsPage() {
       },
       (error) => {
         setAuthReady(true);
-        setRedditChecking(false);
-        setLinkedinChecking(false);
+        setCheckingConnections(false);
         setIntegrationError(
           error.message ||
             "Bantico could not read your sign-in state.",
         );
       },
     );
-  }, [markLinkedinConnected, markRedditConnected]);
+  }, [
+    markRedditConnected,
+    markLinkedInConnected,
+  ]);
 
   useEffect(() => {
     if (!authReady) return;
 
     if (!currentUserId) {
-      setRedditChecking(false);
-      setLinkedinChecking(false);
+      setCheckingConnections(false);
       return;
     }
 
     let cancelled = false;
 
-    async function loadConnections(uid: string) {
-      setRedditChecking(true);
-      setLinkedinChecking(true);
+    async function loadConnections(
+      uid: string,
+    ) {
+      setCheckingConnections(true);
       setIntegrationError(null);
 
       try {
-        const ids = await resolveWorkspaceIds(uid);
+        const ids =
+          await resolveWorkspaceIds(uid);
 
         if (!ids) {
           throw new Error(
@@ -626,161 +626,107 @@ export default function IntegrationsPage() {
 
         setWorkspaceIds(ids);
 
-        const functions = getFunctions(
-          auth.app,
-          FIREBASE_FUNCTIONS_REGION,
-        );
-
-        const getRedditConnection = httpsCallable<
-          WorkspaceIds,
-          RedditConnectionResponse
-        >(
-          functions,
-          "getMyZernioRedditConnection",
-        );
-
-        const getLinkedinConnection = httpsCallable<
-          WorkspaceIds,
-          LinkedInConnectionResponse
-        >(
-          functions,
-          "getLinkedInAccountConnection",
-        );
-
-        const pending = readPendingConnect();
-        const pendingMatchesWorkspace =
-          pending?.organisationId === ids.organisationId &&
-          pending?.workspaceId === ids.workspaceId;
-
-        const loadReddit = async () => {
-          const shouldRetry =
-            pendingMatchesWorkspace &&
-            pending?.integration === "reddit";
-          const attempts = shouldRetry ? 4 : 1;
-
-          let result: RedditConnectionResponse | null = null;
-          let lastError: unknown = null;
-
-          for (let attempt = 0; attempt < attempts; attempt += 1) {
-            try {
-              const response = await getRedditConnection(ids);
-              result = response.data;
-
-              if (result.connected || attempt === attempts - 1) {
-                break;
-              }
-
-              await new Promise((resolve) =>
-                window.setTimeout(resolve, 900),
-              );
-            } catch (error) {
-              lastError = error;
-              break;
-            }
-          }
-
-          if (cancelled) return;
-
-          const isConnected = result?.connected === true;
-          markRedditConnected(
-            isConnected,
-            result?.username || null,
+        const functions =
+          getFunctions(
+            auth.app,
+            FIREBASE_FUNCTIONS_REGION,
           );
 
-          if (
-            isConnected &&
-            pendingMatchesWorkspace &&
-            pending?.integration === "reddit"
-          ) {
-            identifyMixpanelUser(uid);
-            trackMixpanel("Integration Connected", {
-              userId: uid,
-              integration: "reddit",
-              source: "integrations",
-              organisationId: ids.organisationId,
-              workspaceId: ids.workspaceId,
-            });
-            clearPendingConnect("reddit");
-          }
-
-          if (lastError && !result) {
-            throw lastError;
-          }
-        };
-
-        const loadLinkedin = async () => {
-          const shouldRetry =
-            pendingMatchesWorkspace &&
-            pending?.integration === "linkedin";
-          const attempts = shouldRetry ? 10 : 1;
-
-          let result: LinkedInConnectionResponse | null = null;
-          let lastError: unknown = null;
-
-          for (let attempt = 0; attempt < attempts; attempt += 1) {
-            try {
-              const response = await getLinkedinConnection(ids);
-              result = response.data;
-
-              if (result.connected || attempt === attempts - 1) {
-                break;
-              }
-
-              await new Promise((resolve) =>
-                window.setTimeout(resolve, 1000),
-              );
-            } catch (error) {
-              lastError = error;
-              break;
-            }
-          }
-
-          if (cancelled) return;
-
-          const isConnected = result?.connected === true;
-          markLinkedinConnected(
-            isConnected,
-            result?.name || null,
-            result?.status || null,
+        const getRedditConnection =
+          httpsCallable<
+            WorkspaceIds,
+            RedditConnectionResponse
+          >(
+            functions,
+            "getMyZernioRedditConnection",
           );
 
-          if (
-            isConnected &&
-            pendingMatchesWorkspace &&
-            pending?.integration === "linkedin"
-          ) {
-            identifyMixpanelUser(uid);
-            trackMixpanel("Integration Connected", {
-              userId: uid,
-              integration: "linkedin",
-              source: "integrations",
-              organisationId: ids.organisationId,
-              workspaceId: ids.workspaceId,
-            });
-            clearPendingConnect("linkedin");
-          }
+        const getLinkedInConnection =
+          httpsCallable<
+            WorkspaceIds,
+            LinkedInConnectionResponse
+          >(
+            functions,
+            "getLinkedInAccountConnection",
+          );
 
-          if (lastError && !result) {
-            throw lastError;
-          }
-        };
+        const pending =
+          readPendingConnect();
 
-        const results = await Promise.allSettled([
-          loadReddit(),
-          loadLinkedin(),
-        ]);
+        const [redditResult, linkedinResult] =
+          await Promise.all([
+            getRedditConnection(ids),
+            getLinkedInConnection(ids),
+          ]);
 
         if (cancelled) return;
 
-        const failures = results.filter(
-          (result) => result.status === "rejected",
-        ) as PromiseRejectedResult[];
+        const nextRedditConnected =
+          redditResult.data?.connected === true;
 
-        if (failures.length > 0) {
-          const firstReason = failures[0].reason;
-          throw firstReason instanceof Error
-            ? firstReason
-            : new Error("Bantico could not load all integrations.");
+        const nextLinkedInConnected =
+          linkedinResult.data?.connected === true;
+
+        markRedditConnected(
+          nextRedditConnected,
+          redditResult.data?.username || null,
+        );
+
+        markLinkedInConnected(
+          nextLinkedInConnected,
+          linkedinResult.data?.name || null,
+        );
+
+        const pendingMatchesWorkspace =
+          pending?.organisationId ===
+            ids.organisationId &&
+          pending?.workspaceId ===
+            ids.workspaceId;
+
+        if (
+          pendingMatchesWorkspace &&
+          pending?.integration === "reddit" &&
+          nextRedditConnected
+        ) {
+          identifyMixpanelUser(uid);
+
+          trackMixpanel(
+            "Integration Connected",
+            {
+              userId: uid,
+              integration: "reddit",
+              source: "integrations",
+              organisationId:
+                ids.organisationId,
+              workspaceId:
+                ids.workspaceId,
+            },
+          );
+
+          clearPendingConnect();
+        }
+
+        if (
+          pendingMatchesWorkspace &&
+          pending?.integration === "linkedin" &&
+          nextLinkedInConnected
+        ) {
+          identifyMixpanelUser(uid);
+
+          trackMixpanel(
+            "Integration Connected",
+            {
+              userId: uid,
+              integration: "linkedin",
+              source: "integrations",
+              organisationId:
+                ids.organisationId,
+              workspaceId:
+                ids.workspaceId,
+            },
+          );
+
+          clearPendingConnect();
         }
       } catch (error) {
         if (!cancelled) {
@@ -792,13 +738,14 @@ export default function IntegrationsPage() {
         }
       } finally {
         if (!cancelled) {
-          setRedditChecking(false);
-          setLinkedinChecking(false);
+          setCheckingConnections(false);
         }
       }
     }
 
-    void loadConnections(currentUserId);
+    void loadConnections(
+      currentUserId,
+    );
 
     return () => {
       cancelled = true;
@@ -806,12 +753,15 @@ export default function IntegrationsPage() {
   }, [
     authReady,
     currentUserId,
-    markLinkedinConnected,
     markRedditConnected,
+    markLinkedInConnected,
   ]);
 
   async function getReadyWorkspaceIds() {
-    const currentUser = auth.currentUser;
+    await auth.authStateReady();
+
+    const currentUser =
+      auth.currentUser;
 
     if (!currentUser) {
       throw new Error(
@@ -826,7 +776,10 @@ export default function IntegrationsPage() {
       };
     }
 
-    const ids = await resolveWorkspaceIds(currentUser.uid);
+    const ids =
+      await resolveWorkspaceIds(
+        currentUser.uid,
+      );
 
     if (!ids) {
       throw new Error(
@@ -843,35 +796,50 @@ export default function IntegrationsPage() {
   }
 
   async function handleRedditConnect() {
-    if (redditBusy) return;
+    if (busyProvider) return;
 
-    setRedditBusy(true);
+    setBusyProvider("reddit");
     setIntegrationError(null);
 
     try {
-      const { ids } = await getReadyWorkspaceIds();
-      const functions = getFunctions(
-        auth.app,
-        FIREBASE_FUNCTIONS_REGION,
+      const { ids } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const startRedditConnect =
+        httpsCallable<
+          WorkspaceIds & {
+            returnUrl: string;
+          },
+          StartIntegrationResponse
+        >(
+          functions,
+          "startZernioRedditConnect",
+        );
+
+      const returnUrl =
+        buildIntegrationReturnUrl();
+
+      writePendingConnect(
+        "reddit",
+        ids,
       );
 
-      const startRedditConnect = httpsCallable<
-        WorkspaceIds & { returnUrl: string },
-        StartIntegrationResponse
-      >(
-        functions,
-        "startZernioRedditConnect",
-      );
+      const result =
+        await startRedditConnect({
+          ...ids,
+          returnUrl,
+        });
 
-      const returnUrl = buildIntegrationReturnUrl();
-      writePendingConnect(ids, "reddit");
-
-      const result = await startRedditConnect({
-        ...ids,
-        returnUrl,
-      });
-
-      const authUrl = cleanStoredId(result.data?.authUrl);
+      const authUrl =
+        cleanStoredId(
+          result.data?.authUrl,
+        );
 
       if (!authUrl) {
         throw new Error(
@@ -881,44 +849,121 @@ export default function IntegrationsPage() {
 
       window.location.assign(authUrl);
     } catch (error) {
-      clearPendingConnect("reddit");
+      clearPendingConnect();
+
       setIntegrationError(
         error instanceof Error
           ? error.message
           : "Could not connect Reddit.",
       );
-      setRedditBusy(false);
+
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleLinkedInConnect() {
+    if (busyProvider) return;
+
+    setBusyProvider("linkedin");
+    setIntegrationError(null);
+
+    try {
+      const { ids } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const connectLinkedInAccount =
+        httpsCallable<
+          WorkspaceIds & {
+            returnUrl: string;
+          },
+          StartIntegrationResponse
+        >(
+          functions,
+          "connectLinkedInAccount",
+        );
+
+      const returnUrl =
+        buildIntegrationReturnUrl();
+
+      writePendingConnect(
+        "linkedin",
+        ids,
+      );
+
+      const result =
+        await connectLinkedInAccount({
+          ...ids,
+          returnUrl,
+        });
+
+      const authUrl =
+        cleanStoredId(
+          result.data?.authUrl,
+        );
+
+      if (!authUrl) {
+        throw new Error(
+          "LinkedIn did not return an authorization URL.",
+        );
+      }
+
+      window.location.assign(authUrl);
+    } catch (error) {
+      clearPendingConnect();
+
+      setIntegrationError(
+        error instanceof Error
+          ? error.message
+          : "Could not connect LinkedIn.",
+      );
+
+      setBusyProvider(null);
     }
   }
 
   async function handleRedditDisconnect() {
-    if (redditBusy) return;
+    if (busyProvider) return;
 
-    const confirmed = window.confirm(
-      "Disconnect Reddit from Bantico?",
-    );
+    const confirmed =
+      window.confirm(
+        "Disconnect Reddit from Bantico?",
+      );
 
     if (!confirmed) return;
 
-    setRedditBusy(true);
+    setBusyProvider("reddit");
     setIntegrationError(null);
 
     try {
-      const { userId, ids } = await getReadyWorkspaceIds();
-      const functions = getFunctions(
-        auth.app,
-        FIREBASE_FUNCTIONS_REGION,
-      );
+      const {
+        userId,
+        ids,
+      } =
+        await getReadyWorkspaceIds();
 
-      const disconnectReddit = httpsCallable<
-        WorkspaceIds,
-        DisconnectIntegrationResponse
-      >(
-        functions,
-        "disconnectMyZernioReddit",
-      );
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
 
-      const result = await disconnectReddit(ids);
+      const disconnectReddit =
+        httpsCallable<
+          WorkspaceIds,
+          DisconnectIntegrationResponse
+        >(
+          functions,
+          "disconnectMyZernioReddit",
+        );
+
+      const result =
+        await disconnectReddit(ids);
 
       if (
         result.data?.success === false ||
@@ -930,14 +975,21 @@ export default function IntegrationsPage() {
       }
 
       markRedditConnected(false);
+
       identifyMixpanelUser(userId);
-      trackMixpanel("Integration Disconnected", {
-        userId,
-        integration: "reddit",
-        source: "integrations",
-        organisationId: ids.organisationId,
-        workspaceId: ids.workspaceId,
-      });
+
+      trackMixpanel(
+        "Integration Disconnected",
+        {
+          userId,
+          integration: "reddit",
+          source: "integrations",
+          organisationId:
+            ids.organisationId,
+          workspaceId:
+            ids.workspaceId,
+        },
+      );
     } catch (error) {
       setIntegrationError(
         error instanceof Error
@@ -945,87 +997,47 @@ export default function IntegrationsPage() {
           : "Could not disconnect Reddit.",
       );
     } finally {
-      setRedditBusy(false);
+      setBusyProvider(null);
     }
   }
 
-  async function handleLinkedinConnect() {
-    if (linkedinBusy) return;
+  async function handleLinkedInDisconnect() {
+    if (busyProvider) return;
 
-    setLinkedinBusy(true);
-    setIntegrationError(null);
-
-    try {
-      const { ids } = await getReadyWorkspaceIds();
-      const functions = getFunctions(
-        auth.app,
-        FIREBASE_FUNCTIONS_REGION,
+    const confirmed =
+      window.confirm(
+        "Disconnect LinkedIn from Bantico?",
       );
-
-      const startLinkedinConnect = httpsCallable<
-        WorkspaceIds & { returnUrl: string },
-        StartIntegrationResponse
-      >(
-        functions,
-        "connectLinkedInAccount",
-      );
-
-      const returnUrl = buildIntegrationReturnUrl();
-      writePendingConnect(ids, "linkedin");
-
-      const result = await startLinkedinConnect({
-        ...ids,
-        returnUrl,
-      });
-
-      const authUrl = cleanStoredId(result.data?.authUrl);
-
-      if (!authUrl) {
-        throw new Error(
-          "LinkedIn did not return an authorization URL.",
-        );
-      }
-
-      window.location.assign(authUrl);
-    } catch (error) {
-      clearPendingConnect("linkedin");
-      setIntegrationError(
-        error instanceof Error
-          ? error.message
-          : "Could not connect LinkedIn.",
-      );
-      setLinkedinBusy(false);
-    }
-  }
-
-  async function handleLinkedinDisconnect() {
-    if (linkedinBusy) return;
-
-    const confirmed = window.confirm(
-      "Disconnect LinkedIn from Bantico?",
-    );
 
     if (!confirmed) return;
 
-    setLinkedinBusy(true);
+    setBusyProvider("linkedin");
     setIntegrationError(null);
 
     try {
-      const { userId, ids } = await getReadyWorkspaceIds();
-      const functions = getFunctions(
-        auth.app,
-        FIREBASE_FUNCTIONS_REGION,
-      );
+      const {
+        userId,
+        ids,
+      } =
+        await getReadyWorkspaceIds();
 
-      const disconnectLinkedin = httpsCallable<
-        WorkspaceIds,
-        DisconnectIntegrationResponse
-      >(
-        functions,
-        "disconnectLinkedInAccount",
-      );
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
 
-      const result = await disconnectLinkedin(ids);
+      const disconnectLinkedIn =
+        httpsCallable<
+          WorkspaceIds,
+          DisconnectIntegrationResponse
+        >(
+          functions,
+          "disconnectLinkedInAccount",
+        );
+
+      const result =
+        await disconnectLinkedIn(ids);
 
       if (
         result.data?.success === false ||
@@ -1036,15 +1048,22 @@ export default function IntegrationsPage() {
         );
       }
 
-      markLinkedinConnected(false);
+      markLinkedInConnected(false);
+
       identifyMixpanelUser(userId);
-      trackMixpanel("Integration Disconnected", {
-        userId,
-        integration: "linkedin",
-        source: "integrations",
-        organisationId: ids.organisationId,
-        workspaceId: ids.workspaceId,
-      });
+
+      trackMixpanel(
+        "Integration Disconnected",
+        {
+          userId,
+          integration: "linkedin",
+          source: "integrations",
+          organisationId:
+            ids.organisationId,
+          workspaceId:
+            ids.workspaceId,
+        },
+      );
     } catch (error) {
       setIntegrationError(
         error instanceof Error
@@ -1052,19 +1071,12 @@ export default function IntegrationsPage() {
           : "Could not disconnect LinkedIn.",
       );
     } finally {
-      setLinkedinBusy(false);
+      setBusyProvider(null);
     }
   }
 
-  const redditButtonDisabled =
-    redditBusy ||
-    redditChecking ||
-    !authReady ||
-    !currentUserId;
-
-  const linkedinButtonDisabled =
-    linkedinBusy ||
-    linkedinChecking ||
+  const buttonsDisabled =
+    checkingConnections ||
     !authReady ||
     !currentUserId;
 
@@ -1079,8 +1091,7 @@ export default function IntegrationsPage() {
               </h2>
 
               <p className="m-0 text-[13px] font-[425] leading-[1.38] text-black/50">
-                Connect your channels to discover prospects, manage outreach,
-                and keep relationship context in sync.
+                Connect Reddit and LinkedIn so Bantico can run content and outreach from the accounts you want to use.
               </p>
             </header>
 
@@ -1090,7 +1101,7 @@ export default function IntegrationsPage() {
               </div>
             ) : null}
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-3">
               <div className="flex min-h-[58px] flex-col gap-3 rounded-lg border-[0.5px] border-black/[0.12] bg-white/[0.44] px-4 py-3 md:flex-row md:items-center md:justify-between md:gap-4">
                 <div className="flex min-w-0 flex-1 items-center gap-3">
                   <RedditIcon />
@@ -1113,7 +1124,7 @@ export default function IntegrationsPage() {
                         ? redditUsername
                           ? `Connected as u/${redditUsername}. Your Reddit account is connected to this workspace.`
                           : "Your Reddit account is connected to this workspace."
-                        : "Connect Reddit for community discovery, posts, conversations, and relationship context."}
+                        : "Connect Reddit for posts, DMs, replies, and campaign outreach."}
                     </div>
                   </div>
                 </div>
@@ -1122,18 +1133,24 @@ export default function IntegrationsPage() {
                   <button
                     type="button"
                     onClick={() =>
-                      void (redditConnected
-                        ? handleRedditDisconnect()
-                        : handleRedditConnect())
+                      void (
+                        redditConnected
+                          ? handleRedditDisconnect()
+                          : handleRedditConnect()
+                      )
                     }
-                    disabled={redditButtonDisabled}
+                    disabled={
+                      buttonsDisabled ||
+                      busyProvider !== null
+                    }
                     className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md border-[0.5px] border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/75 shadow-none outline-none transition hover:bg-[#fafafa] disabled:cursor-default disabled:opacity-50"
                   >
-                    {redditBusy || redditChecking ? (
+                    {checkingConnections ||
+                    busyProvider === "reddit" ? (
                       <>
                         <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
                         <span>
-                          {redditChecking
+                          {checkingConnections
                             ? "Checking…"
                             : redditConnected
                               ? "Disconnecting…"
@@ -1143,7 +1160,9 @@ export default function IntegrationsPage() {
                     ) : (
                       <>
                         <span>
-                          {redditConnected ? "Disconnect" : "Connect"}
+                          {redditConnected
+                            ? "Disconnect"
+                            : "Connect"}
                         </span>
 
                         {!redditConnected ? (
@@ -1178,13 +1197,10 @@ export default function IntegrationsPage() {
 
                     <div className="text-[12px] font-[425] leading-[1.4] text-black/50">
                       {linkedinConnected
-                        ? linkedinName
-                          ? `Connected as ${linkedinName}. Use LinkedIn for prospect discovery and outreach from this workspace.`
+                        ? linkedinAccountName
+                          ? `Connected as ${linkedinAccountName}. Your LinkedIn account is connected to this workspace.`
                           : "Your LinkedIn account is connected to this workspace."
-                        : "Connect LinkedIn to find prospects, send connection requests, and manage outreach."}
-                      {linkedinConnected && linkedinStatus && linkedinStatus !== "OK"
-                        ? ` Status: ${linkedinStatus}.`
-                        : ""}
+                        : "Connect LinkedIn for targeted outreach, messaging, and content distribution."}
                     </div>
                   </div>
                 </div>
@@ -1193,18 +1209,24 @@ export default function IntegrationsPage() {
                   <button
                     type="button"
                     onClick={() =>
-                      void (linkedinConnected
-                        ? handleLinkedinDisconnect()
-                        : handleLinkedinConnect())
+                      void (
+                        linkedinConnected
+                          ? handleLinkedInDisconnect()
+                          : handleLinkedInConnect()
+                      )
                     }
-                    disabled={linkedinButtonDisabled}
+                    disabled={
+                      buttonsDisabled ||
+                      busyProvider !== null
+                    }
                     className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md border-[0.5px] border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/75 shadow-none outline-none transition hover:bg-[#fafafa] disabled:cursor-default disabled:opacity-50"
                   >
-                    {linkedinBusy || linkedinChecking ? (
+                    {checkingConnections ||
+                    busyProvider === "linkedin" ? (
                       <>
                         <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
                         <span>
-                          {linkedinChecking
+                          {checkingConnections
                             ? "Checking…"
                             : linkedinConnected
                               ? "Disconnecting…"
@@ -1214,7 +1236,9 @@ export default function IntegrationsPage() {
                     ) : (
                       <>
                         <span>
-                          {linkedinConnected ? "Disconnect" : "Connect"}
+                          {linkedinConnected
+                            ? "Disconnect"
+                            : "Connect"}
                         </span>
 
                         {!linkedinConnected ? (

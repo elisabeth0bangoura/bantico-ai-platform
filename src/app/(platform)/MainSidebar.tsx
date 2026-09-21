@@ -1169,6 +1169,11 @@ function DesktopSidebar() {
         icon: Send,
       },
       {
+        label: "Content",
+        href: route("/content"),
+        icon: NotebookPen,
+      },
+      {
         label: "DM Outreach",
         href: route("/dm-outreach"),
         icon: MessagesSquare,

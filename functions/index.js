@@ -284,8 +284,31 @@ const {
 } = require("./Integrations/IntegrationAutomationSettings");
 
 
+
+// ContentGeneration
+const {
+
+    analyzeWebsiteBrand,
+  createWebsiteMonthlyCampaign,
+  createBrandCampaignPreview,
+  generateWebsiteCampaignImages,
+  generateWebsiteCampaignImage,
+
+  
+} = require("./ContentGeneration/WebsiteCampaignGenerator");
+
+
+
+
 // Exports
 module.exports = {
+
+// ContentGeneration
+    analyzeWebsiteBrand,
+  createWebsiteMonthlyCampaign,
+  createBrandCampaignPreview,
+  generateWebsiteCampaignImages,
+  generateWebsiteCampaignImage,
 
 // IntegrationAutomationSettings
   getIntegrationAutomationSettings,

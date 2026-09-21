@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  CalendarClock,
   CalendarDays,
   Check,
   Clipboard,
@@ -44,6 +45,7 @@ type CampaignDoc = DocumentData & {
   imagesGenerated?: boolean;
   imageGenerationLastSuccessCount?: number;
   imageGenerationLastFailureCount?: number;
+  schedulingStatus?: string;
 };
 
 type CampaignPost = DocumentData & {
@@ -73,6 +75,24 @@ type CampaignPost = DocumentData & {
   imageStoragePath?: string;
   imageError?: string;
   factualBasis?: string;
+  scheduling?: {
+    timezone?: string;
+    linkedin?: {
+      enabled?: boolean;
+      status?: string;
+      date?: string;
+      time?: string;
+      publishedUrl?: string;
+    };
+    reddit?: {
+      enabled?: boolean;
+      status?: string;
+      date?: string;
+      time?: string;
+      subreddit?: string;
+      redditUrl?: string;
+    };
+  };
 };
 
 function safeString(value: unknown) {
@@ -198,6 +218,102 @@ function formatLabel(value: unknown) {
 
   if (!raw) return "";
   return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function Skeleton({ className = "" }: { className?: string }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={`animate-pulse rounded-md bg-[#f1f1f1] ${className}`}
+    />
+  );
+}
+
+function CampaignPreviewSkeleton() {
+  return (
+    <div className="space-y-8" aria-label="Loading campaign preview">
+      <section className="overflow-hidden rounded-lg border border-[#dedede] bg-white">
+        <div className="border-b border-[#dedede] px-4 py-4 md:px-6">
+          <Skeleton className="h-3 w-28" />
+        </div>
+
+        <div className="grid grid-cols-1 divide-y divide-[#e7e7e7] md:grid-cols-3 md:divide-x md:divide-y-0">
+          {[0, 1, 2].map((item) => (
+            <div key={item} className="p-5 md:p-6">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="mt-3 h-4 w-4/5" />
+              <Skeleton className="mt-2 h-4 w-2/3" />
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="space-y-4">
+        <div className="flex items-end justify-between gap-4">
+          <div>
+            <Skeleton className="h-6 w-44" />
+            <Skeleton className="mt-2 h-4 w-80 max-w-[70vw]" />
+          </div>
+          <Skeleton className="h-4 w-16" />
+        </div>
+
+        <div className="space-y-6">
+          {[0, 1].map((item) => (
+            <article
+              key={item}
+              className="overflow-hidden rounded-lg border border-[#dedede] bg-white"
+            >
+              <div className="border-b border-[#e5e5e5] px-4 py-4 md:px-5">
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-3 w-12" />
+                  <Skeleton className="h-3 w-20" />
+                  <Skeleton className="h-5 w-16 rounded-full" />
+                </div>
+                <Skeleton className="mt-3 h-5 w-[62%]" />
+                <Skeleton className="mt-2 h-4 w-40" />
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 p-4 xl:grid-cols-2 md:p-5">
+                <div className="overflow-hidden rounded-lg border border-[#dedede] bg-white">
+                  <div className="flex min-h-[45px] items-center justify-between border-b border-[#e7e7e7] px-4 py-2.5">
+                    <Skeleton className="h-4 w-24" />
+                    <div className="flex gap-2">
+                      <Skeleton className="h-[26px] w-20" />
+                      <Skeleton className="h-[26px] w-16" />
+                    </div>
+                  </div>
+                  <div className="p-3">
+                    <Skeleton className="aspect-[4/5] w-full rounded-md" />
+                  </div>
+                  <div className="border-t border-[#e7e7e7] p-4 md:p-5">
+                    <Skeleton className="h-4 w-full" />
+                    <Skeleton className="mt-3 h-4 w-[94%]" />
+                    <Skeleton className="mt-3 h-4 w-[88%]" />
+                    <Skeleton className="mt-3 h-4 w-[72%]" />
+                  </div>
+                </div>
+
+                <div className="overflow-hidden rounded-lg border border-[#dedede] bg-white">
+                  <div className="flex min-h-[45px] items-center justify-between border-b border-[#e7e7e7] px-4 py-2.5">
+                    <Skeleton className="h-4 w-20" />
+                    <Skeleton className="h-[26px] w-16" />
+                  </div>
+                  <div className="p-4 md:p-5">
+                    <Skeleton className="h-5 w-[78%]" />
+                    <Skeleton className="mt-5 h-4 w-full" />
+                    <Skeleton className="mt-3 h-4 w-[95%]" />
+                    <Skeleton className="mt-3 h-4 w-[87%]" />
+                    <Skeleton className="mt-6 h-4 w-[92%]" />
+                    <Skeleton className="mt-3 h-4 w-[76%]" />
+                  </div>
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
 }
 
 function CopyButton({ text }: { text: string }) {
@@ -349,15 +465,13 @@ function LinkedInPostCard({
           </div>
         </div>
       ) : currentlyGenerating ? (
-        <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 bg-[#fafafa] px-6 text-center">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#dedede] bg-white">
-            <Loader2 className="h-[18px] w-[18px] animate-spin text-[#666]" />
+        <div className="bg-[#fafafa] p-3">
+          <div className="mx-auto max-w-[760px] overflow-hidden rounded-md border border-[#e4e4e4] bg-white p-3">
+            <Skeleton className="aspect-[4/5] w-full rounded-md" />
           </div>
-          <div>
-            <p className="text-[13px] font-medium text-[#444]">Generating this LinkedIn visual…</p>
-            <p className="mt-1 max-w-[420px] text-[12px] leading-[18px] text-[#898989]">
-              Bantico is using the saved brand profile, logo, website colors and the visual plan for this post.
-            </p>
+          <div className="mx-auto mt-3 max-w-[760px]">
+            <Skeleton className="h-3 w-40" />
+            <Skeleton className="mt-2 h-3 w-64 max-w-[70%]" />
           </div>
         </div>
       ) : failed ? (
@@ -730,6 +844,20 @@ export default function CampaignPreviewPage() {
                         ? "Regenerate 5 images"
                         : "Generate 5 LinkedIn images"}
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => router.push(`${basePath}/${campaignId}/schedule`)}
+                    disabled={posts.length === 0}
+                    className="inline-flex h-[28px] items-center gap-1.5 rounded-md border border-[#2a2a2a] bg-[#242424] px-3 text-[12px] font-medium text-white transition-colors hover:bg-[#151515] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <CalendarClock className="h-[14px] w-[14px]" strokeWidth={1.65} />
+                    {campaign?.schedulingStatus === "scheduled"
+                      ? "Edit schedule"
+                      : "Continue to schedule"}
+                    <span aria-hidden="true">→</span>
+                  </button>
+
                 </div>
               </div>
             </div>
@@ -743,10 +871,7 @@ export default function CampaignPreviewPage() {
             ) : null}
 
             {loading ? (
-              <div className="flex min-h-[260px] items-center justify-center rounded-lg border border-[#dedede] bg-white text-[13px] text-[#808080]">
-                <Loader2 className="mr-2 h-[16px] w-[16px] animate-spin" />
-                Loading campaign preview…
-              </div>
+              <CampaignPreviewSkeleton />
             ) : error ? (
               <div className="rounded-lg border border-[#ead0d0] bg-white px-5 py-4 text-[13px] text-[#a24747]">
                 {error}
@@ -839,6 +964,25 @@ export default function CampaignPreviewPage() {
                                 <p className="mt-1 text-[12.5px] text-[#878787]">
                                   {safeString(post.contentPillar)}
                                 </p>
+                              ) : null}
+
+                              {post.scheduling?.linkedin?.status || post.scheduling?.reddit?.status ? (
+                                <div className="mt-2 flex flex-wrap items-center gap-2">
+                                  {post.scheduling?.linkedin?.enabled !== false && post.scheduling?.linkedin?.status ? (
+                                    <span className="rounded-full border border-[#d9e9df] bg-[#f7fcf9] px-2 py-[2px] text-[10px] font-medium text-[#43755a]">
+                                      LinkedIn · {formatLabel(post.scheduling.linkedin.status)}
+                                      {post.scheduling.linkedin.time ? ` ${safeString(post.scheduling.linkedin.time)}` : ""}
+                                    </span>
+                                  ) : null}
+
+                                  {post.scheduling?.reddit?.enabled !== false && post.scheduling?.reddit?.status ? (
+                                    <span className="rounded-full border border-[#dedede] bg-[#fafafa] px-2 py-[2px] text-[10px] font-medium text-[#666]">
+                                      Reddit · {formatLabel(post.scheduling.reddit.status)}
+                                      {post.scheduling.reddit.time ? ` ${safeString(post.scheduling.reddit.time)}` : ""}
+                                      {post.scheduling.reddit.subreddit ? ` · r/${safeString(post.scheduling.reddit.subreddit).replace(/^r\//i, "")}` : ""}
+                                    </span>
+                                  ) : null}
+                                </div>
                               ) : null}
                             </div>
                           </div>

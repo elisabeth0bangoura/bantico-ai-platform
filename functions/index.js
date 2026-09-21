@@ -46,14 +46,12 @@ const {
 
 // Reddit notifications
 const {
- zernioInboxWebhook,
+  zernioInboxWebhook,
   processZernioInboxWebhookEvent,
   refreshMyZernioRedditNotifications,
   refreshZernioRedditNotificationFallback,
   notifyOnLinkedInInboxMessage,
   refreshMyLinkedInNotifications,
-
-
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
 // Bantico lead discovery
@@ -189,16 +187,19 @@ const {
   automationOutreach_runAutomationFlowsNow,
 } = require("./Reddit/automation_outreach/automation");
 
-// Post outreach
+// Reddit Post Outreach community discovery
+// IMPORTANT: communities.js exports findPostOutreachCommunities only.
 const {
   findPostOutreachCommunities,
 } = require("./Reddit/post-outreach/communities");
 
+// Reddit Post Outreach drafts
 const {
   generatePostOutreachDraft,
   savePostOutreachDraft,
 } = require("./Reddit/post-outreach/posts");
 
+// Reddit Post Outreach scheduling
 const {
   schedulePostOutreachPost,
   publishPostOutreachPostNow,
@@ -211,24 +212,20 @@ const {
   claimCustomerBaseInvite,
 } = require("./Onboarding/customerBaseInvites");
 
-
-
-
-  const {
+// LinkedIn account connection
+const {
   connectLinkedInAccount,
   getLinkedInAccountConnection,
   disconnectLinkedInAccount,
   linkedinAccountConnectionWebhook,
 } = require("./LinkedIn/LinkedInAccountConnection");
 
-
-
+// LinkedIn lead discovery
 const {
   discoverLinkedInLeads,
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
-
-
+// LinkedIn send message
 const {
   reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
@@ -236,123 +233,113 @@ const {
   sendLinkedInMessage,
 } = require("./LinkedIn/LinkedinSendMessage");
 
-
+// LinkedIn inbox
 const {
   syncLinkedInInbox,
 } = require("./LinkedIn/LinkedInInboxSync");
 
-
+// Company knowledge
 const {
   analyzeKnowledgeWebsite,
 } = require("./company_knowledge/knowledgeWebsiteAnalyzer");
 
-
-// LinkedIn DM Camapign outreach
+// LinkedIn DM campaign outreach
 const {
-
   runLinkedInCampaignOutreach,
   runLinkedInCampaignOutreachNow,
 } = require("./LinkedIn/runLinkedInCampaignOutreach");
 
-
-
 // LinkedIn Post Automation
-
 const {
-
   generateLinkedInPost,
   scheduleLinkedInPost,
   publishLinkedInPostNow,
   runLinkedInScheduledPosts,
 } = require("./LinkedIn/LinkedInPostAutomation");
 
-// LinkedIn message/outreach follow-ups,
+// LinkedIn message/outreach follow-ups
 const {
   setLinkedInCampaignFollowUps,
   runLinkedInFollowUpsNow,
   runLinkedInFollowUps,
 } = require("./LinkedIn/LinkedInFollowUps");
 
-
-
 // IntegrationAutomationSettings
-
 const {
   getIntegrationAutomationSettings,
   updateIntegrationAutomationSettings,
   isIntegrationAutomationAllowed,
 } = require("./Integrations/IntegrationAutomationSettings");
 
-
-
-// ContentGeneration
+// Content generation
+// This is the ONLY place the campaign-generation function names are imported.
 const {
-
-    analyzeWebsiteBrand,
+  analyzeWebsiteBrand,
   createWebsiteMonthlyCampaign,
   createBrandCampaignPreview,
   generateWebsiteCampaignImages,
   generateWebsiteCampaignImage,
-
-  
 } = require("./ContentGeneration/WebsiteCampaignGenerator");
-
-
 
 
 // Exports
 module.exports = {
-
-// ContentGeneration
-    analyzeWebsiteBrand,
+  // Content generation
+  analyzeWebsiteBrand,
   createWebsiteMonthlyCampaign,
   createBrandCampaignPreview,
   generateWebsiteCampaignImages,
   generateWebsiteCampaignImage,
 
-// IntegrationAutomationSettings
+  // Integration automation settings
   getIntegrationAutomationSettings,
   updateIntegrationAutomationSettings,
   isIntegrationAutomationAllowed,
 
-// LinkedIn message/outreach follow-ups,
-    setLinkedInCampaignFollowUps,
+  // LinkedIn message/outreach follow-ups
+  setLinkedInCampaignFollowUps,
   runLinkedInFollowUpsNow,
   runLinkedInFollowUps,
 
-// LinkedIn Post Automation
-    generateLinkedInPost,
+  // LinkedIn Post Automation
+  generateLinkedInPost,
   scheduleLinkedInPost,
   publishLinkedInPostNow,
   runLinkedInScheduledPosts,
 
-  // Run LinkedIn Dm Camapigns
-    runLinkedInCampaignOutreach,
+  // LinkedIn DM campaigns
+  runLinkedInCampaignOutreach,
   runLinkedInCampaignOutreachNow,
 
-// Company Knowledge
+  // Company Knowledge
   analyzeKnowledgeWebsite,
 
-    //LinkedIn Inbox
+  // LinkedIn Inbox
   syncLinkedInInbox,
-  //LinkedIn Send messge
-   reserveLinkedInMessageQuota,
+
+  // LinkedIn Send message
+  reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
   getLinkedInMessageQuota,
-    sendLinkedInMessage,
+  sendLinkedInMessage,
+
   // LinkedIn Discover
   discoverLinkedInLeads,
-  // LinkedIn
+
+  // LinkedIn account
   connectLinkedInAccount,
   getLinkedInAccountConnection,
   disconnectLinkedInAccount,
   linkedinAccountConnectionWebhook,
+
   // Invite customer to their base
   sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,
 
-  // Post outreach
+  // Reddit community discovery
   findPostOutreachCommunities,
+
+  // Reddit Post Outreach
   generatePostOutreachDraft,
   savePostOutreachDraft,
   schedulePostOutreachPost,

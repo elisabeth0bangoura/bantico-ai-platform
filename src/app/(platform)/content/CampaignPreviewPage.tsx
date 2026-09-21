@@ -27,7 +27,7 @@ import {
 } from "firebase/firestore";
 
 import { db } from "@/lib/firebaseClient";
-import { useWorkspace } from "./WorkspaceContext";
+import { useWorkspace } from "../WorkspaceContext";
 
 type CampaignDoc = DocumentData & {
   campaignName?: string;

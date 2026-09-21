@@ -121,6 +121,9 @@ const SYNC_REDDIT_CHATS_URL =
 
 const LEADS_SYNC_INTERVAL_MS = 2 * 60_000;
 
+const LINKEDIN_BRANDFETCH_LOGO_URL =
+  "https://cdn.brandfetch.io/linkedin.com/w/32/h/32";
+
 type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
 
 const css = `
@@ -893,17 +896,29 @@ img {
 .linkedin-mark {
   width:15px;
   height:15px;
-  border-radius:999px;
   display:flex;
   align-items:center;
   justify-content:center;
+  flex-shrink:0;
+  overflow:hidden;
+}
+
+.reddit-mark {
+  border-radius:999px;
   background:#ff4500;
   color:#fff;
-  flex-shrink:0;
 }
 
 .linkedin-mark {
-  background:#0a66c2;
+  border-radius:3px;
+  background:transparent;
+}
+
+.linkedin-mark img {
+  width:15px;
+  height:15px;
+  display:block;
+  object-fit:contain;
 }
 
 .stage-column {
@@ -2069,16 +2084,11 @@ const RedditIcon = () => (
 
 
 const LinkedInIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <rect x="1" y="1" width="14" height="14" rx="3" fill="currentColor" />
-    <path
-      d="M4.2 6.25V11.8M4.2 4.25V4.3M6.9 11.8V8.7C6.9 7.45 7.6 6.7 8.75 6.7C9.85 6.7 10.45 7.4 10.45 8.7V11.8M6.9 7V11.8"
-      stroke="white"
-      strokeWidth="1.15"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-  </svg>
+  <img
+    src={LINKEDIN_BRANDFETCH_LOGO_URL}
+    alt=""
+    aria-hidden="true"
+  />
 );
 
 

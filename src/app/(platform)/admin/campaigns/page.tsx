@@ -813,6 +813,42 @@ type CampaignOutreachCompletion = {
   complete: boolean;
 };
 
+function isCampaignLeadContactedStatus(value: unknown) {
+  const status = readString(value)
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+
+  if (!status) return false;
+
+  if (
+    status === "sent" ||
+    status === "replied" ||
+    status === "interested" ||
+    status === "qualified" ||
+    status === "meeting" ||
+    status === "booked" ||
+    status === "message_sent" ||
+    status === "dm_sent" ||
+    status === "request_sent" ||
+    status === "requested" ||
+    status === "connection_requested" ||
+    status === "connection_request_sent" ||
+    status === "invitation_sent" ||
+    status === "invite_sent"
+  ) {
+    return true;
+  }
+
+  return (
+    status.includes("request") &&
+    (
+      status.includes("sent") ||
+      status.includes("requested") ||
+      status.includes("pending")
+    )
+  );
+}
+
 const CAMPAIGNS_SYNC_INTERVAL_MS = 30_000;
 
 function mapCampaignChatMessage(
@@ -4985,6 +5021,12 @@ export default function CampaignsPage() {
           });
 
           const total = statuses.length;
+
+          const contacted = statuses.filter(
+            (status) =>
+              isCampaignLeadContactedStatus(status),
+          ).length;
+
           const finished = statuses.filter(
             (status) => terminalStatuses.has(status),
           ).length;
@@ -5000,7 +5042,7 @@ export default function CampaignsPage() {
             [campaign.id]: {
               loaded: true,
               total,
-              sent: finished,
+              sent: contacted,
               complete,
             },
           }));
@@ -5010,6 +5052,7 @@ export default function CampaignsPage() {
             {
               campaignId: campaign.id,
               campaignLeadDocuments: total,
+              contactedCampaignLeads: contacted,
               finishedCampaignLeads: finished,
               statuses,
               complete,
@@ -5250,9 +5293,15 @@ export default function CampaignsPage() {
                 ? "completed"
                 : campaign.status;
 
+            const liveSentCount =
+              completionCheck?.loaded
+                ? completionCheck.sent
+                : campaign.sent;
+
             return {
               ...campaign,
               status: resolvedStatus,
+              sent: liveSentCount,
               replies:
                 repliedByCampaign.get(
                   campaign.id,

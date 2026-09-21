@@ -10,7 +10,7 @@ import React, {
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
-import { AlignHorizontalJustifyStart, AlertCircle } from "lucide-react";
+import { AlignHorizontalJustifyStart, AlertCircle, ChevronDownIcon } from "lucide-react";
 import type { User } from "firebase/auth";
 import {
   collection,
@@ -27,6 +27,7 @@ import {
 } from "firebase/functions";
 
 import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../WorkspaceContext";
 
 export type CampaignAudienceType = "open" | "targeted";
 
@@ -140,6 +141,14 @@ function isLeadAvailableForCampaign(lead: CampaignLeadOption) {
   return !["sent", "replied", "interested"].includes(status);
 }
 
+export type CampaignBaseOption = {
+  organisationId: string;
+  workspaceId: string;
+  name: string;
+  email?: string;
+  country?: string;
+};
+
 type CreateCampaignModalProps = {
   open: boolean;
   hasCampaigns: boolean;
@@ -149,6 +158,16 @@ type CreateCampaignModalProps = {
   organisationId?: string;
   workspaceId?: string;
   workspaceReady?: boolean;
+
+  /**
+   * Admin-only base selection.
+   * Normal customer/base mode can omit these props and the modal behaves
+   * exactly as before using organisationId + workspaceId from the caller.
+   */
+  allowBaseSelection?: boolean;
+  baseOptions?: CampaignBaseOption[];
+  baseOptionsLoading?: boolean;
+  initialBaseKey?: string;
 
   ownerUidForReads?: string;
   workspaceIdForReads?: string;
@@ -838,6 +857,10 @@ export default function CreateCampaignModal({
   organisationId: organisationIdProp = "",
   workspaceId: workspaceIdProp = "",
   workspaceReady: workspaceReadyProp,
+  allowBaseSelection = false,
+  baseOptions = [],
+  baseOptionsLoading = false,
+  initialBaseKey = "",
   role: roleProp = "",
   accessScope: accessScopeProp = "",
   projectReady: projectReadyProp,
@@ -848,16 +871,116 @@ export default function CreateCampaignModal({
   onCreated,
 }: CreateCampaignModalProps) {
   const router = useRouter();
+  const { enterCustomerBase } = useWorkspace();
 
-  const organisationId = useMemo(
+  const defaultOrganisationId = useMemo(
     () => normalizeWorkspaceId(organisationIdProp),
     [organisationIdProp]
   );
 
-  const workspaceId = useMemo(
+  const defaultWorkspaceId = useMemo(
     () => normalizeWorkspaceId(workspaceIdProp),
     [workspaceIdProp]
   );
+
+  const normalizedBaseOptions = useMemo(
+    () =>
+      baseOptions
+        .map((base) => ({
+          ...base,
+          organisationId: normalizeWorkspaceId(base.organisationId),
+          workspaceId: normalizeWorkspaceId(base.workspaceId),
+          name: String(base.name || "").trim() || "Untitled base",
+        }))
+        .filter((base) => base.organisationId && base.workspaceId),
+    [baseOptions]
+  );
+
+  const defaultBaseKey = useMemo(() => {
+    if (initialBaseKey) return initialBaseKey;
+
+    if (defaultOrganisationId && defaultWorkspaceId) {
+      return `${defaultOrganisationId}:${defaultWorkspaceId}`;
+    }
+
+    return "";
+  }, [defaultOrganisationId, defaultWorkspaceId, initialBaseKey]);
+
+  const [selectedBaseKey, setSelectedBaseKey] = useState(defaultBaseKey);
+
+  useEffect(() => {
+    if (!open) return;
+
+    if (!allowBaseSelection) {
+      setSelectedBaseKey(defaultBaseKey);
+      return;
+    }
+
+    setSelectedBaseKey((current) => {
+      if (
+        current &&
+        normalizedBaseOptions.some(
+          (base) =>
+            `${base.organisationId}:${base.workspaceId}` === current
+        )
+      ) {
+        return current;
+      }
+
+      if (
+        defaultBaseKey &&
+        normalizedBaseOptions.some(
+          (base) =>
+            `${base.organisationId}:${base.workspaceId}` === defaultBaseKey
+        )
+      ) {
+        return defaultBaseKey;
+      }
+
+      return "";
+    });
+  }, [
+    allowBaseSelection,
+    defaultBaseKey,
+    normalizedBaseOptions,
+    open,
+    resetKey,
+  ]);
+
+  const selectedBase = useMemo(
+    () =>
+      normalizedBaseOptions.find(
+        (base) =>
+          `${base.organisationId}:${base.workspaceId}` === selectedBaseKey
+      ) ?? null,
+    [normalizedBaseOptions, selectedBaseKey]
+  );
+
+  const [baseSearch, setBaseSearch] = useState("");
+
+  const filteredBaseOptions = useMemo(() => {
+    const query = baseSearch.trim().toLowerCase();
+
+    if (!query) return normalizedBaseOptions;
+
+    return normalizedBaseOptions.filter((base) =>
+      [base.name, base.email, base.country]
+        .filter(Boolean)
+        .some((value) =>
+          String(value).toLowerCase().includes(query)
+        )
+    );
+  }, [baseSearch, normalizedBaseOptions]);
+
+  const organisationId =
+    allowBaseSelection
+      ? selectedBase?.organisationId || ""
+      : defaultOrganisationId;
+
+  const workspaceId =
+    allowBaseSelection
+      ? selectedBase?.workspaceId || ""
+      : defaultWorkspaceId;
 
   const role = String(roleProp || "");
   const accessScope = String(accessScopeProp || "workspace");
@@ -922,6 +1045,7 @@ export default function CreateCampaignModal({
   const [savingCustomEvent, setSavingCustomEvent] = useState(false);
   const [submittingCampaign, setSubmittingCampaign] = useState(false);
   const [wizardError, setWizardError] = useState("");
+  const [baseMenuOpen, setBaseMenuOpen] = useState(false);
 
   const resetWizard = useCallback(() => {
     setWizardStep("intro");
@@ -943,6 +1067,8 @@ export default function CreateCampaignModal({
     setSelectedCampaignEvents([]);
     setEventSearch("");
     setWizardError("");
+    setBaseMenuOpen(false);
+    setBaseSearch("");
     setSubmittingCampaign(false);
     setSavingCustomEvent(false);
     setModalHeight("auto");
@@ -959,9 +1085,9 @@ export default function CreateCampaignModal({
         ? Math.max(300, window.innerHeight - 28)
         : 760;
 
-    // Keep Campaign setup intentionally shorter so the content
-    // starts scrolling around the Message section instead of
-    // expanding almost to the full viewport height.
+    // Keep Campaign setup intentionally shorter so the modal starts
+    // scrolling around the Message section instead of growing almost
+    // the full height of the viewport.
     const detailsMaxHeight =
       typeof window !== "undefined"
         ? Math.max(
@@ -1028,6 +1154,14 @@ export default function CreateCampaignModal({
   }, [open, hasCampaigns, onClose]);
 
 
+  /*
+   * The modal's Prospects, Flows and Messages are always scoped to the
+   * effective organisationId/workspaceId above.
+   *
+   * In admin mode those IDs come from selectedBase. Therefore switching
+   * Bantico -> Snapbook.ai automatically unloads Bantico data and reloads
+   * Snapbook.ai Leads / AutomationFlows / Messages.
+   */
   useEffect(() => {
     if (!open || !organisationId || !workspaceId) {
       setProspects([]);
@@ -1514,12 +1648,57 @@ export default function CreateCampaignModal({
     return flowMessages[0] ?? null;
   }, [campaignMessages, selectedCampaignFlow]);
 
+  const enterSelectedCustomerBase = () => {
+    if (!selectedBase) {
+      setWizardError("Select a customer base first.");
+      return false;
+    }
+
+    /*
+     * Use the exact same routing/context mechanism as the Customer Bases page:
+     *
+     * 1. enterCustomerBase(...) switches WorkspaceContext to the selected
+     *    customer's Organisation + WorkSpace.
+     * 2. Then navigate to the NORMAL product route.
+     *
+     * This is important because /admin/automation/flow does not exist.
+     * Once a Bantico operator enters a customer base, the app should behave
+     * exactly like that base's normal workspace.
+     */
+    const entered = enterCustomerBase({
+      organisationId: selectedBase.organisationId,
+      workspaceId: selectedBase.workspaceId,
+      companyName: selectedBase.name,
+    });
+
+    if (!entered) {
+      setWizardError(`Could not open ${selectedBase.name}.`);
+      return false;
+    }
+
+    return true;
+  };
+
   const createFlow = () => {
+    if (allowBaseSelection) {
+      if (!enterSelectedCustomerBase()) return;
+
+      router.push("/automation");
+      return;
+    }
+
     router.push("/automation");
   };
 
   const createMessage = () => {
-    router.push("/automation/messages");
+    if (allowBaseSelection) {
+      if (!enterSelectedCustomerBase()) return;
+
+      router.push("/automation");
+      return;
+    }
+
+    router.push("/automation");
   };
 
   const effectiveTargetedLeadsValue = selectedLeadIds.size;
@@ -1600,9 +1779,14 @@ export default function CreateCampaignModal({
         description: normalizedEventSearch,
       }
     : null;
+  const canContinueFromIntro = true;
+
   const canContinueFromName = campaignName.trim().length > 0;
 
-  const canContinueFromDetails = selectedLeadIds.size > 0;
+  const canContinueFromDetails =
+    (!allowBaseSelection ||
+      (!baseOptionsLoading && Boolean(selectedBase))) &&
+    selectedLeadIds.size > 0;
 
   const canContinueFromEvents = campaignName.trim().length > 0;
 
@@ -1764,6 +1948,11 @@ export default function CreateCampaignModal({
     }
 
     if (wizardStep === "details") {
+      if (allowBaseSelection && !selectedBase) {
+        setWizardError("Select a customer base for this campaign.");
+        return;
+      }
+
       if (!canContinueFromDetails || !canCreateCampaign) return;
     }
 
@@ -2200,7 +2389,7 @@ export default function CreateCampaignModal({
               onClose();
             }
           }}
-          className="fixed inset-0 z-[80] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
+          className="fixed inset-0 z-[9999] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
         >
           <motion.div
             data-open=""
@@ -2270,6 +2459,7 @@ export default function CreateCampaignModal({
                           posts, replies, email, DMs, and shared links. Measure
                           what happened after the click.
                         </p>
+
                       </motion.div>
                     )}
 
@@ -2284,7 +2474,11 @@ export default function CreateCampaignModal({
                         transition={CONTENT_TRANSITION}
                         className="flex w-full flex-col items-center gap-2.5"
                       >
-                        <WizardPill>Create campaign</WizardPill>
+                        <WizardPill>
+                          {allowBaseSelection && selectedBase
+                            ? `Create for ${selectedBase.name}`
+                            : "Create campaign"}
+                        </WizardPill>
 
                         <h2 className="text-xl mt-1 text-center text-zinc-950 leading-tight font-normal text-balance">
                           Name your campaign
@@ -2339,7 +2533,11 @@ export default function CreateCampaignModal({
                               transition={CONTENT_TRANSITION}
                               className="flex w-full flex-col items-center gap-2.5"
                             >
-                              <WizardPill>Create campaign</WizardPill>
+                              <WizardPill>
+                                  {allowBaseSelection && selectedBase
+                                    ? `Create for ${selectedBase.name}`
+                                    : "Create campaign"}
+                                </WizardPill>
 
                               <h2 className="text-xl text-center text-zinc-950 leading-tight font-medium text-balance">
                                 Campaign setup
@@ -2351,6 +2549,208 @@ export default function CreateCampaignModal({
                               </p>
 
                               <div className="w-full pt-1">
+                                {allowBaseSelection ? (
+                                  <div className="mb-4">
+                                    <div className="mb-2 flex items-center justify-between gap-3">
+                                      <FieldLabel>Customer base</FieldLabel>
+                                      {selectedBase ? (
+                                        <span className="text-[11px] text-zinc-400">
+                                          {selectedBase.name}
+                                        </span>
+                                      ) : null}
+                                    </div>
+
+                                    <div className="relative">
+                                      {baseOptionsLoading ? (
+                                        <div className="flex h-11 items-center rounded-[12px] border border-zinc-200 bg-white px-3 text-[13px] text-zinc-400 shadow-sm">
+                                          Loading customer bases…
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <div className="rounded-[12px] bg-zinc-100 p-1">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setBaseMenuOpen((current) => {
+                                                  const next = !current;
+                                                  if (!next) setBaseSearch("");
+                                                  return next;
+                                                })
+                                              }
+                                              className="flex h-10 w-full items-center justify-between gap-3 rounded-[9px] bg-white px-3 text-left text-[13px] transition hover:bg-zinc-50"
+                                              aria-haspopup="listbox"
+                                              aria-expanded={baseMenuOpen}
+                                            >
+                                            <span className="min-w-0 flex-1">
+                                              {selectedBase ? (
+                                                <>
+                                                  <span className="block truncate font-medium text-zinc-900">
+                                                    {selectedBase.name}
+                                                  </span>
+                                                  {selectedBase.email ? (
+                                                    <span className="block truncate text-[11px] text-zinc-400">
+                                                      {selectedBase.email}
+                                                    </span>
+                                                  ) : null}
+                                                </>
+                                              ) : (
+                                                <span className="text-zinc-400">
+                                                  Select a company…
+                                                </span>
+                                              )}
+                                            </span>
+
+                                            <span
+                                              className={`shrink-0 text-zinc-400 transition-transform ${
+                                                baseMenuOpen ? "rotate-180" : ""
+                                              }`}
+                                            >
+                                              <ChevronDownIcon />
+                                            </span>
+                                            </button>
+                                          </div>
+
+                                          <AnimatePresence>
+                                            {baseMenuOpen ? (
+                                              <motion.div
+                                                initial={{ opacity: 0, height: 0 }}
+                                                animate={{ opacity: 1, height: "auto" }}
+                                                exit={{ opacity: 0, height: 0 }}
+                                                transition={{ duration: 0.16, ease: MENU_EASE }}
+                                                className="mt-2 overflow-hidden"
+                                                role="listbox"
+                                              >
+                                                <div className="rounded-[14px] border border-zinc-200 bg-zinc-50 p-2">
+                                                  <div className="mb-2 rounded-[10px] bg-white">
+                                                    <div className="flex h-10 items-center gap-2 px-3">
+                                                      <svg
+                                                        viewBox="0 0 24 24"
+                                                        width="15"
+                                                        height="15"
+                                                        fill="none"
+                                                        stroke="currentColor"
+                                                        strokeWidth="2"
+                                                        strokeLinecap="round"
+                                                        strokeLinejoin="round"
+                                                        className="shrink-0 text-zinc-400"
+                                                        aria-hidden="true"
+                                                      >
+                                                        <circle cx="11" cy="11" r="8" />
+                                                        <path d="m21 21-4.3-4.3" />
+                                                      </svg>
+
+                                                      <input
+                                                        value={baseSearch}
+                                                        onChange={(event) =>
+                                                          setBaseSearch(event.target.value)
+                                                        }
+                                                        onKeyDown={(event) => {
+                                                          if (event.key === "Escape") {
+                                                            setBaseSearch("");
+                                                            setBaseMenuOpen(false);
+                                                          }
+                                                        }}
+                                                        placeholder="Search companies..."
+                                                        className="min-w-0 flex-1 bg-transparent text-[13px] text-zinc-900 outline-none placeholder:text-zinc-400"
+                                                        autoFocus
+                                                      />
+
+                                                      {baseSearch ? (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setBaseSearch("")}
+                                                          className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-700"
+                                                        >
+                                                          Clear
+                                                        </button>
+                                                      ) : null}
+                                                    </div>
+                                                  </div>
+
+                                                  <div
+                                                    className="flex max-h-[220px] flex-col gap-2 overflow-y-auto overscroll-contain pr-0.5"
+                                                    onWheel={(event) => event.stopPropagation()}
+                                                  >
+                                                    {filteredBaseOptions.length > 0 ? (
+                                                      filteredBaseOptions.map((base) => {
+                                                        const key =
+                                                          `${base.organisationId}:${base.workspaceId}`;
+                                                        const selected =
+                                                          selectedBaseKey === key;
+
+                                                        return (
+                                                          <button
+                                                            key={key}
+                                                            type="button"
+                                                            role="option"
+                                                            aria-selected={selected}
+                                                            onClick={() => {
+                                                              setSelectedBaseKey(key);
+                                                              setBaseMenuOpen(false);
+                                                              setBaseSearch("");
+                                                              setWizardError("");
+                                                              setProspects([]);
+                                                              setSelectedLeadIds(new Set());
+                                                              leadSelectionInitializedRef.current = false;
+                                                              setSelectedCampaignFlowId("");
+                                                              setSelectedCampaignMessageId("");
+                                                            }}
+                                                            className={`flex w-full items-center justify-between gap-3 rounded-[12px] border bg-white px-3.5 py-3 text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition ${
+                                                              selected
+                                                                ? "border-zinc-300 ring-1 ring-zinc-200"
+                                                                : "border-zinc-200 hover:border-zinc-300"
+                                                            }`}
+                                                          >
+                                                            <span className="min-w-0 flex-1">
+                                                              <span className="block truncate text-[13px] font-medium text-zinc-900">
+                                                                {base.name}
+                                                              </span>
+                                                              {[base.email, base.country]
+                                                                .filter(Boolean)
+                                                                .length > 0 ? (
+                                                                <span className="mt-1 block truncate text-[11px] text-zinc-400">
+                                                                  {[base.email, base.country]
+                                                                    .filter(Boolean)
+                                                                    .join(" · ")}
+                                                                </span>
+                                                              ) : null}
+                                                            </span>
+
+                                                            {selected ? (
+                                                              <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-medium text-emerald-600">
+                                                                Selected
+                                                              </span>
+                                                            ) : (
+                                                              <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-200" />
+                                                            )}
+                                                          </button>
+                                                        );
+                                                      })
+                                                    ) : (
+                                                      <div className="rounded-[12px] border border-zinc-200 bg-white px-3 py-4 text-center text-[12px] text-zinc-400">
+                                                        {baseSearch
+                                                          ? "No companies match your search."
+                                                          : "No customer bases available."}
+                                                      </div>
+                                                    )}
+                                                  </div>
+                                                </div>
+                                              </motion.div>
+                                            ) : null}
+                                          </AnimatePresence>
+                                        </>
+                                      )}
+                                    </div>
+
+                                    {!baseOptionsLoading &&
+                                    normalizedBaseOptions.length === 0 ? (
+                                      <div className="mt-2 text-left text-[11px] text-red-500">
+                                        No customer bases could be loaded.
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+
                                 {campaignAudienceType === "targeted" ? (
                                   <div className="mb-3">
                                     <div className="mb-2 flex items-center justify-between gap-3">
@@ -2969,11 +3369,13 @@ export default function CreateCampaignModal({
                             void handlePrimaryAction();
                           }}
                           disabled={
-                            wizardStep === "name"
-                              ? !canContinueFromName
-                              : wizardStep === "details"
-                                ? !canCreateCampaign
-                                : false
+                            wizardStep === "intro"
+                              ? !canContinueFromIntro
+                              : wizardStep === "name"
+                                ? !canContinueFromName
+                                : wizardStep === "details"
+                                  ? !canCreateCampaign
+                                  : false
                           }
                         />
                       </motion.div>

@@ -1716,11 +1716,34 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Replied";
   }
 
-  if (outreachStatus === "sent") {
+  /*
+   * LinkedIn outreach often starts with a connection request rather than a DM.
+   * Treat any persisted "request sent/requested/connection requested" state as
+   * real outbound activity instead of falling through to "Not sent".
+   */
+  if (
+    outreachStatus.includes("request") &&
+    (
+      outreachStatus.includes("sent") ||
+      outreachStatus.includes("requested") ||
+      outreachStatus.includes("pending")
+    )
+  ) {
+    return "Request sent";
+  }
+
+  if (
+    outreachStatus === "sent" ||
+    outreachStatus === "message_sent" ||
+    outreachStatus === "dm_sent"
+  ) {
     return "Sent";
   }
 
-  if (outreachStatus === "sending") {
+  if (
+    outreachStatus === "sending" ||
+    outreachStatus === "request_sending"
+  ) {
     return "Sending";
   }
 
@@ -2348,6 +2371,15 @@ function displayStage(stage: LeadStage) {
   if (normalized === "qualified") return "Interested";
   if (normalized === "meeting") return "Meeting";
   if (normalized === "replied") return "Replied";
+  if (
+    normalized === "request sent" ||
+    normalized === "request_sent" ||
+    normalized === "connection requested" ||
+    normalized === "connection_requested" ||
+    normalized === "requested"
+  ) {
+    return "Request sent";
+  }
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
   if (normalized === "excluded") return "Excluded";
@@ -2372,7 +2404,16 @@ function outreachLifecycleRank(stage: LeadStage) {
   if (normalized === "meeting") return 6;
   if (normalized === "qualified" || normalized === "interested") return 5;
   if (normalized === "replied") return 4;
-  if (normalized === "sent") return 3;
+  if (
+    normalized === "sent" ||
+    normalized === "request sent" ||
+    normalized === "request_sent" ||
+    normalized === "connection requested" ||
+    normalized === "connection_requested" ||
+    normalized === "requested"
+  ) {
+    return 3;
+  }
   if (normalized === "sending") return 2;
   if (normalized === "failed") return 1;
   return 0;
@@ -5513,6 +5554,9 @@ function CustomerLeadsPage() {
           view === "sent" &&
           ![
             "sent",
+            "request",
+            "requested",
+            "connection_requested",
             "replied",
             "interested",
             "qualified",

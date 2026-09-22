@@ -6399,7 +6399,7 @@ function CustomerLeadsPage() {
                 </h1>
 
                 <p className="leads-supabase-subtitle">
-                  People Bantico found on Reddit and LinkedIn, and their outreach progress.
+                  People Bantico found on Reddit and LinkedIn. Open any LinkedIn lead to review the first-touch message before outreach starts.
                 </p>
               </div>
             </header>

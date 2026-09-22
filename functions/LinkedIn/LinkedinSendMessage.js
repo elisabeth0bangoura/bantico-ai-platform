@@ -18,10 +18,15 @@ const REGION = "europe-west3";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
-const DEFAULT_DAILY_LIMIT = 30;
+// Howard/Bantico LinkedIn opener policy:
+// - At most 28 LinkedIn outbound messages per connected account per UTC day.
+// - Automated outreach is opener-only: Bantico sends one first-touch message,
+//   then the customer handles replies and every follow-up manually.
+const DEFAULT_DAILY_LIMIT = 28;
 const DEFAULT_WEEKLY_LIMIT = 150;
-const HARD_DAILY_MAX = 50;
+const HARD_DAILY_MAX = 28;
 const HARD_WEEKLY_MAX = 250;
+const MAX_AUTOMATED_MESSAGES_PER_CONVERSATION = 1;
 
 function cleanId(value, label) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -63,6 +68,110 @@ function cleanText(value, label) {
   }
 
   return text;
+}
+
+function normalizeMessageKind(value) {
+  return typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[\s-]+/g, "_")
+    : "";
+}
+
+function isAutomatedRequest(input) {
+  return (
+    input?.automated === true ||
+    input?.automation === true
+  );
+}
+
+function assertAutomatedOpenerRequest(input) {
+  if (!isAutomatedRequest(input)) {
+    return;
+  }
+
+  const kind = normalizeMessageKind(
+    input.messageType ||
+      input.messageKind ||
+      input.outreachType ||
+      input.automationType ||
+      "opener",
+  );
+
+  // Backwards-compatible: an automated call without a type is treated as an
+  // opener. Anything explicitly described as a follow-up/reply/sequence is
+  // rejected so Bantico can never continue the conversation automatically.
+  if (
+    ![
+      "opener",
+      "first_touch",
+      "first_message",
+      "first_contact",
+    ].includes(kind)
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Automated LinkedIn outreach is opener-only. The customer must handle replies and follow-ups manually.",
+    );
+  }
+}
+
+function chatShowsPreviousOutgoingMessage(chat) {
+  if (!chat || typeof chat !== "object") {
+    return false;
+  }
+
+  return Boolean(
+    chat.automatedOpenerSentAt ||
+      chat.lastOutgoingMessageAt ||
+      chat.lastOutgoingAt ||
+      chat.outreachSentAt ||
+      chat.lastMessageDirection === "outgoing" ||
+      chat.lastMessageDirection === "outbound"
+  );
+}
+
+async function assertNoPreviousAutomatedContact({
+  chatRef,
+  chat,
+}) {
+  if (chatShowsPreviousOutgoingMessage(chat)) {
+    throw new HttpsError(
+      "already-exists",
+      "This LinkedIn conversation has already been contacted. Bantico only sends one automated opener per lead.",
+    );
+  }
+
+  const messagesSnapshot =
+    await chatRef
+      .collection("messages")
+      .limit(100)
+      .get();
+
+  const outgoingCount =
+    messagesSnapshot.docs.filter((document) => {
+      const data = document.data() || {};
+      const direction =
+        String(data.direction || "")
+          .trim()
+          .toLowerCase();
+
+      return (
+        direction === "outgoing" ||
+        direction === "outbound" ||
+        data.isMine === true ||
+        data.fromMe === true ||
+        data.isSender === true
+      );
+    }).length;
+
+  if (
+    outgoingCount >=
+      MAX_AUTOMATED_MESSAGES_PER_CONVERSATION
+  ) {
+    throw new HttpsError(
+      "already-exists",
+      "This LinkedIn conversation already has an outgoing message. Bantico will not send an automated follow-up.",
+    );
+  }
 }
 
 function stableDocId(prefix, value) {
@@ -898,7 +1007,7 @@ async function releaseQuotaInternal({
  * Reserve quota BEFORE sending a LinkedIn first-contact message.
  *
  * Defaults:
- * 30/day/account
+ * 28/day/account (hard maximum)
  * 150/week/account
  *
  * All campaigns sharing the same LinkedIn account share this quota.
@@ -1447,14 +1556,21 @@ const getLinkedInMessageQuota = onCall(
 /**
  * Send a LinkedIn message in an EXISTING chat.
  *
+ * Manual sends remain available for Howard/customer replies.
+ * Automated sends are intentionally OPENER-ONLY:
+ * - max 28 outbound messages per LinkedIn account per UTC day,
+ * - max 1 automated message per lead/conversation,
+ * - no automated replies or follow-ups.
+ *
  * This function:
  * 1. verifies the signed-in user can access the workspace,
  * 2. resolves the workspace's connected LinkedIn account,
  * 3. loads the synced linkedinChats document,
- * 4. reserves 1 message from the shared daily/weekly quota,
- * 5. sends through Unipile,
- * 6. writes the outgoing message into Firestore immediately,
- * 7. releases quota automatically if Unipile fails.
+ * 4. blocks a second automated message in the same conversation,
+ * 5. reserves 1 message from the shared daily/weekly quota,
+ * 6. sends through Unipile,
+ * 7. writes the outgoing message into Firestore immediately,
+ * 8. releases quota automatically if Unipile fails.
  */
 const sendLinkedInMessage = onCall(
   {
@@ -1492,11 +1608,18 @@ const sendLinkedInMessage = onCall(
         "conversationId",
       );
 
+    // Keep outbound openers conversational. Em dashes are stripped because
+    // they make short LinkedIn messages read like AI-generated copy.
     const message =
       cleanText(
         input.message,
         "message",
-      );
+      )
+        .replace(/\s*—\s*/g, ", ")
+        .replace(/\s+,/g, ",")
+        .replace(/,{2,}/g, ",")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
 
     if (message.length > 8000) {
       throw new HttpsError(
@@ -1511,10 +1634,12 @@ const sendLinkedInMessage = onCall(
       workspaceId,
     );
 
-    if (
-      input.automated === true ||
-      input.automation === true
-    ) {
+    const automated =
+      isAutomatedRequest(input);
+
+    if (automated) {
+      assertAutomatedOpenerRequest(input);
+
       await requireLinkedInAutomationCapability(
         organisationId,
         workspaceId,
@@ -1547,6 +1672,13 @@ const sendLinkedInMessage = onCall(
 
     const chat =
       chatSnapshot.data() || {};
+
+    if (automated) {
+      await assertNoPreviousAutomatedContact({
+        chatRef,
+        chat,
+      });
+    }
 
     const chatId =
       String(
@@ -1722,7 +1854,19 @@ const sendLinkedInMessage = onCall(
           syncedAt:
             FieldValue.serverTimestamp(),
           source:
-            "bantico",
+            automated
+              ? "bantico_linkedin_opener"
+              : "bantico",
+          automated:
+            automated,
+          automationType:
+            automated
+              ? "opener"
+              : null,
+          automatedFollowUp:
+            false,
+          requiresHumanFollowUp:
+            automated,
         },
         {
           merge: true,
@@ -1742,6 +1886,20 @@ const sendLinkedInMessage = onCall(
             now,
           lastMessageSyncedAtMs:
             now.toMillis(),
+          ...(automated
+            ? {
+                automatedOpenerSentAt:
+                  now,
+                automatedOpenerMessage:
+                  message,
+                automatedOpenerOnly:
+                  true,
+                autoFollowUpsEnabled:
+                  false,
+                humanFollowUpRequired:
+                  true,
+              }
+            : {}),
           syncedAt:
             FieldValue.serverTimestamp(),
         },
@@ -1770,6 +1928,14 @@ const sendLinkedInMessage = onCall(
           providerMessageId:
             providerMessageId ||
             null,
+          automated:
+            automated,
+          messageType:
+            automated
+              ? "opener"
+              : "manual",
+          autoFollowUpsEnabled:
+            false,
         },
         {
           merge: true,
@@ -1802,6 +1968,17 @@ const sendLinkedInMessage = onCall(
           reservation.weeklyLimit,
         weeklyRemaining:
           reservation.weeklyRemaining,
+        automated,
+        messageType:
+          automated
+            ? "opener"
+            : "manual",
+        automatedMessagesPerLeadLimit:
+          MAX_AUTOMATED_MESSAGES_PER_CONVERSATION,
+        autoFollowUpsEnabled:
+          false,
+        humanFollowUpRequired:
+          automated,
       };
     } catch (error) {
       await releaseQuotaInternal({

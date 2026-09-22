@@ -100,6 +100,54 @@ function initials(name: string) {
   );
 }
 
+
+function buildLinkedInOpenerPreview(lead: LeadLike) {
+  const firstName =
+    cleanText(lead.firstName) ||
+    cleanText(lead.displayName).split(/\s+/)[0] ||
+    "there";
+
+  const jobTitle = cleanText(lead.jobTitle);
+  const companyName =
+    cleanText(lead.companyName) ||
+    cleanText(lead.sourceFacilityName) ||
+    cleanText(lead.facilityName);
+
+  const context = `${jobTitle} ${companyName}`.toLowerCase();
+
+  if (/admissions?|enrollment|enrolment/.test(context)) {
+    const roleContext = jobTitle
+      ? `you handle ${jobTitle.toLowerCase()}${companyName ? ` at ${companyName}` : ""}`
+      : companyName
+        ? `you’re with ${companyName}`
+        : "you work in admissions";
+
+    return `Hi ${firstName}, noticed ${roleContext}. Quick question: how are you currently scheduling prospective-family tours?`;
+  }
+
+  if (/preschool|pre-school|childcare|child care|daycare|day care|montessori|early childhood|early learning|nursery/.test(context)) {
+    const roleContext = jobTitle && companyName
+      ? `you’re the ${jobTitle} at ${companyName}`
+      : companyName
+        ? `you’re with ${companyName}`
+        : jobTitle
+          ? `you’re a ${jobTitle}`
+          : "you work with a preschool";
+
+    return `Hi ${firstName}, saw ${roleContext}. Quick question: how are you currently handling prospective-family tour bookings?`;
+  }
+
+  if (jobTitle && companyName) {
+    return `Hi ${firstName}, saw you’re the ${jobTitle} at ${companyName}. Quick question: how are you currently handling school tour bookings?`;
+  }
+
+  if (companyName) {
+    return `Hi ${firstName}, came across ${companyName}. Quick question: how are you currently handling prospective-family tour bookings?`;
+  }
+
+  return `Hi ${firstName}, quick question: how are you currently handling prospective-family tour bookings?`;
+}
+
 function LinkedInMark() {
   return (
     <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[2px] bg-[#0A66C2] text-[9px] font-[700] leading-none text-white">
@@ -233,6 +281,14 @@ export default function LeadDecisionPanel({
       .filter(Boolean)
       .join(" at ") ||
     cleanText(lead.headline);
+
+  const linkedInMessagePreview = isLinkedIn
+    ? (
+        cleanText(lead.outreachMessage)
+          .replace(/\s*[—–]\s*/g, ", ") ||
+        buildLinkedInOpenerPreview(lead)
+      )
+    : "";
 
   const experience = Array.isArray(lead.workExperience)
     ? lead.workExperience
@@ -406,6 +462,43 @@ export default function LeadDecisionPanel({
               </div>
             </div>
           </section>
+
+          {isLinkedIn ? (
+            <section className="mt-5 border-t border-black/[0.06] pt-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                    Message preview
+                  </h3>
+                  <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                    First-touch opener only · replies and follow-ups stay manual
+                  </p>
+                </div>
+
+                <span className="inline-flex shrink-0 items-center rounded-full border border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] px-2 py-1 text-[10px] font-[600] text-[#0A66C2]">
+                  Not sent yet
+                </span>
+              </div>
+
+              <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+                <div className="mb-2 flex items-center gap-2">
+                  <LinkedInMark />
+                  <span className="text-[10px] font-[600] uppercase tracking-[0.08em] text-black/32">
+                    From connected LinkedIn account
+                  </span>
+                </div>
+
+                <div className="rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  {linkedInMessagePreview}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
+                  <span>1 message maximum for this lead</span>
+                  <span>{linkedInMessagePreview.length} characters</span>
+                </div>
+              </div>
+            </section>
+          ) : null}
 
           {isImported ? (
             <DetailSection title="Imported prospect data">
@@ -636,11 +729,13 @@ export default function LeadDecisionPanel({
             </DetailSection>
           ) : null}
 
-          <DetailSection title="Outreach message">
-            <p className="m-0 whitespace-pre-line">
-              {lead.outreachMessage || "No outreach message stored yet."}
-            </p>
-          </DetailSection>
+          {!isLinkedIn ? (
+            <DetailSection title="Outreach message">
+              <p className="m-0 whitespace-pre-line">
+                {lead.outreachMessage || "No outreach message stored yet."}
+              </p>
+            </DetailSection>
+          ) : null}
         </div>
       </aside>
     </div>

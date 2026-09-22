@@ -69,6 +69,7 @@ type DashboardCampaign = {
   name: string;
   status: string;
   active: boolean;
+  sourcePlatform: string;
   leadsFound: number;
   dmsSent: number;
   replies: number;
@@ -200,6 +201,37 @@ function cleanDashboardString(value: unknown) {
 function dashboardNumber(value: unknown) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+/*
+ * A LinkedIn connection request + personalized note is a successful first
+ * touch in Bantico, so it counts as sent outreach just like a normal DM.
+ */
+const DASHBOARD_SENT_OUTREACH_STATUSES =
+  new Set([
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "delivered",
+    "success",
+    "succeeded",
+    "completed",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ]);
+
+function isDashboardSentOutreachStatus(
+  value: unknown,
+) {
+  return DASHBOARD_SENT_OUTREACH_STATUSES.has(
+    cleanDashboardString(value)
+      .toLowerCase(),
+  );
 }
 
 function dashboardMoneyNumber(value: unknown) {
@@ -554,6 +586,17 @@ function toDashboardLead(
   const username = String(
     raw.redditUsername ||
       raw.username ||
+      raw.linkedinPublicIdentifier ||
+      raw.publicIdentifier ||
+      raw.displayName ||
+      raw.fullName ||
+      raw.name ||
+      [
+        raw.firstName,
+        raw.lastName,
+      ]
+        .filter(Boolean)
+        .join(" ") ||
       "",
   )
     .trim()
@@ -571,7 +614,18 @@ function toDashboardLead(
     id,
     redditUsername: username,
     displayName:
-      String(raw.displayName || username).trim() || username,
+      String(
+        raw.displayName ||
+          raw.fullName ||
+          raw.name ||
+          [
+            raw.firstName,
+            raw.lastName,
+          ]
+            .filter(Boolean)
+            .join(" ") ||
+          username,
+      ).trim() || username,
     avatarUrl:
       typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
         ? raw.avatarUrl.trim()
@@ -605,7 +659,19 @@ function toDashboardLead(
       dashboardToMillis(
         raw.outreachSentAt ||
           raw.sentAt ||
-          raw.lastOutreachAt,
+          raw.lastOutreachAt ||
+          raw.everContactedAt ||
+          raw.linkedinInviteSentAt ||
+          raw.connectionRequestSentAt ||
+          raw.inviteSentAt ||
+          raw.requestedAt ||
+          (
+            isDashboardSentOutreachStatus(
+              raw.outreachStatus,
+            )
+              ? raw.updatedAt
+              : null
+          ),
       ),
     lastReplyText,
     lastReplyAtMs: dashboardToMillis(
@@ -652,6 +718,13 @@ function toDashboardCampaign(
       ) || "Untitled campaign",
     status,
     active,
+    sourcePlatform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source,
+      ).toLowerCase() ||
+      "reddit",
     leadsFound:
       dashboardNumber(
         raw.leadsFound ??
@@ -3368,7 +3441,7 @@ function Metrics({
   stats: DashboardStats;
 }) {
   const metrics = [
-    ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
+    ["Outreach sent", String(stats.dmsSent), "", "green", "positive"],
     ["Queued", String(stats.leadsFound), "", "purple", "neutral"],
     ["Follow-ups", String(stats.commentsPosted), "", "gray", "neutral"],
     ["Replies", String(stats.replies), "", "gray", "positive"],
@@ -3420,8 +3493,8 @@ function CampaignAudienceStack({
             person.avatarUrl ||
             `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${index % 8}.png`
           }
-          alt={`u/${person.username}`}
-          title={`u/${person.username}`}
+          alt={person.username}
+          title={person.username}
           referrerPolicy="no-referrer"
           loading="lazy"
           decoding="async"
@@ -3494,44 +3567,58 @@ function ActiveCampaignsCard({
           activeCampaigns
             .slice(0, 3)
             .map((campaign) => {
+              const rawCampaignLeads =
+                audienceByCampaign[
+                  campaign.id
+                ] ||
+                leads
+                  .filter(
+                    (lead) =>
+                      lead.campaignId ===
+                      campaign.id,
+                  )
+                  .map((lead) => ({
+                    id: lead.id,
+                    username:
+                      lead.redditUsername,
+                    avatarUrl:
+                      lead.avatarUrl,
+                    outreachStatus:
+                      lead.outreachStatus,
+                    outreachSentAtMs:
+                      lead.outreachSentAtMs,
+                    foundAtMs:
+                      lead.foundAtMs,
+                  }));
+
               const campaignLeads =
-                (
-                  audienceByCampaign[
-                    campaign.id
-                  ] ||
-                  leads
-                    .filter(
-                      (lead) =>
-                        lead.campaignId ===
-                        campaign.id,
-                    )
-                    .map((lead) => ({
-                      id: lead.id,
-                      username:
-                        lead.redditUsername,
-                      avatarUrl:
-                        lead.avatarUrl,
-                      outreachStatus:
-                        lead.outreachStatus,
-                      outreachSentAtMs:
-                        lead.outreachSentAtMs,
-                    }))
-                ).map((lead) => ({
-                  username:
-                    lead.username,
-                  avatarUrl:
-                    lead.avatarUrl,
-                }));
+                rawCampaignLeads.map(
+                  (lead) => ({
+                    username:
+                      lead.username,
+                    avatarUrl:
+                      lead.avatarUrl,
+                  }),
+                );
+
+              const campaignSent =
+                rawCampaignLeads.filter(
+                  (lead) =>
+                    lead.outreachSentAtMs > 0 ||
+                    isDashboardSentOutreachStatus(
+                      lead.outreachStatus,
+                    ),
+                ).length;
 
               const progress =
-                campaign.leadsFound > 0
+                rawCampaignLeads.length > 0
                   ? Math.max(
                       1,
                       Math.min(
                         100,
                         (
-                          campaign.dmsSent /
-                          campaign.leadsFound
+                          campaignSent /
+                          rawCampaignLeads.length
                         ) * 100,
                       ),
                     )
@@ -3566,12 +3653,22 @@ function ActiveCampaignsCard({
 
 
 
-function OutreachSentCard({ value }: { value: number }) {
+function OutreachSentCard({
+  value,
+  running,
+}: {
+  value: number;
+  running: boolean;
+}) {
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">Outreach sent</div>
-        <span className="visitors-stat-header-badge">Live</span>
+        <span className="visitors-stat-header-badge">
+          {running
+            ? "Live"
+            : "Stopped"}
+        </span>
       </div>
 
       <div className="visitors-revenue-content">
@@ -3594,7 +3691,7 @@ function SentActivityCard({
   return (
     <Card>
       <div className="card-header">
-        <div className="card-title">Post outreach</div>
+        <div className="card-title">Automated outreach</div>
         <Link href="/campaigns" className="mini-action">
           View sent <ArrowRight/>
         </Link>
@@ -3604,12 +3701,14 @@ function SentActivityCard({
         <div className="visitors-sales-row">
           <span className="visitors-sales-value">{postsPublished}</span>
           <span className="visitors-sales-copy">
-            {postsPublished === 1 ? "message sent" : "messages sent"}
+            {postsPublished === 1
+              ? "first touch sent"
+              : "first touches sent"}
           </span>
         </div>
 
         <div className="section-summary">
-          {commentsPosted} follow-ups sent · Next outreach handled automatically
+          {commentsPosted} automated follow-ups · Next first touch handled automatically
         </div>
       </div>
     </Card>
@@ -3619,16 +3718,22 @@ function SentActivityCard({
 function AcquisitionStatusCard({
   activeCampaigns,
   leadDiscoveryRunning,
+  running,
 }: {
   activeCampaigns: number;
   leadDiscoveryRunning: boolean;
+  running: boolean;
 }) {
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">
-          DM outreach
-          <span className="card-title-muted">running</span>
+          Direct outreach
+          <span className="card-title-muted">
+            {running
+              ? "running"
+              : "stopped"}
+          </span>
         </div>
         <span className="visitors-stat-header-badge">Live</span>
       </div>
@@ -3716,7 +3821,7 @@ function ActiveConversationsCard({
         <div className="visitors-sales-row">
           <span className="visitors-sales-value">{replies}</span>
           <span className="visitors-sales-copy">
-            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} outreach {outreachSent === 1 ? "message" : "messages"} sent
+            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} {outreachSent === 1 ? "first touch" : "first touches"} sent
           </span>
         </div>
       </div>
@@ -4575,7 +4680,8 @@ function InterestedLeadsCard({
 
             <div className="reddit-profile-main">
               <div className="reddit-profile-name">
-                u/{lead.redditUsername}
+                {lead.displayName ||
+                  lead.redditUsername}
               </div>
               <div className="reddit-profile-meta">
                 {leadMeta(lead)}
@@ -4583,9 +4689,13 @@ function InterestedLeadsCard({
             </div>
 
             <div className="reddit-profile-side">
-              <span className="intent-pill">
-                {Math.round(lead.matchScore)}% match
-              </span>
+              {lead.matchScore > 0 ? (
+                <span className="intent-pill">
+                  {Math.round(
+                    lead.matchScore,
+                  )}% match
+                </span>
+              ) : null}
             </div>
           </Link>
         ))}
@@ -4609,7 +4719,7 @@ function LatestRepliesCard({
       </div>
 
       <div className="section-summary">
-        Latest replies from people contacted through DM outreach.
+        Latest replies from people contacted through direct outreach.
       </div>
 
       <div className="reddit-profile-list">
@@ -4632,7 +4742,7 @@ function LatestRepliesCard({
 
               <div className="reddit-profile-main">
                 <div className="reddit-profile-name">
-                  u/{reply.username}
+                  {reply.username}
                 </div>
                 <div className="reddit-profile-meta">
                   “{reply.copy}”
@@ -7373,7 +7483,21 @@ function CustomerDmOutreachPage() {
   } = useWorkspace();
 
   const [period, setPeriod] = useState("Today");
-  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
+  const [
+    acquisitionControl,
+    setAcquisitionControl,
+  ] = useState({
+    engineRunning: false,
+    leadDiscovery: false,
+    campaigns: false,
+    directOutreach: false,
+    postOutreach: false,
+    inboxSync: false,
+  });
+  const [
+    acquisitionControlSaving,
+    setAcquisitionControlSaving,
+  ] = useState(false);
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
@@ -7576,6 +7700,88 @@ function CustomerDmOutreachPage() {
       workspaceId
   );
 
+  const acquisitionRunning =
+    acquisitionControl.engineRunning &&
+    acquisitionControl.campaigns &&
+    acquisitionControl.directOutreach;
+
+  /*
+   * The customer DM page reflects the same persistent acquisitionControl
+   * document used by the backend. It is not a local fake Running/Stopped state.
+   */
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setAcquisitionControl({
+        engineRunning: false,
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      return;
+    }
+
+    const workspaceRef =
+      doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+      );
+
+    return onSnapshot(
+      workspaceRef,
+      (snapshot) => {
+        const data =
+          snapshot.data() as
+            | Record<string, unknown>
+            | undefined;
+
+        const raw =
+          data?.acquisitionControl &&
+          typeof data.acquisitionControl ===
+            "object" &&
+          !Array.isArray(
+            data.acquisitionControl,
+          )
+            ? data.acquisitionControl as
+                Record<string, unknown>
+            : {};
+
+        setAcquisitionControl({
+          engineRunning:
+            raw.engineRunning === true,
+          leadDiscovery:
+            raw.leadDiscovery === true,
+          campaigns:
+            raw.campaigns === true,
+          directOutreach:
+            raw.directOutreach === true,
+          postOutreach:
+            raw.postOutreach === true,
+          inboxSync:
+            raw.inboxSync === true,
+        });
+      },
+      (error) => {
+        console.error(
+          "[Bantico DM Outreach] Could not read acquisition controls:",
+          error,
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
   /*
    * Never leave one customer's data visible while WorkspaceContext switches
    * to another customer base.
@@ -7619,11 +7825,7 @@ function CustomerDmOutreachPage() {
           workspaceId,
           "Leads",
         ),
-        orderBy(
-          "lastFoundAt",
-          "desc",
-        ),
-        limit(50),
+        limit(100),
       );
 
     return onSnapshot(
@@ -7643,9 +7845,16 @@ function CustomerDmOutreachPage() {
             .filter(
               (lead) =>
                 Boolean(
-                  lead.redditUsername,
-                ) &&
-                lead.matchScore >= 80,
+                  lead.redditUsername ||
+                    lead.displayName,
+                ),
+            )
+            .sort(
+              (first, second) =>
+                second.foundAtMs -
+                  first.foundAtMs ||
+                second.matchScore -
+                  first.matchScore,
             );
 
         setDashboardLeads(
@@ -7806,7 +8015,17 @@ function CustomerDmOutreachPage() {
                       normalizeDashboardRedditUsername(
                         data.redditUsername ||
                           data.username ||
-                          data.displayName,
+                          data.linkedinPublicIdentifier ||
+                          data.publicIdentifier ||
+                          data.displayName ||
+                          data.fullName ||
+                          data.name ||
+                          [
+                            data.firstName,
+                            data.lastName,
+                          ]
+                            .filter(Boolean)
+                            .join(" "),
                       );
 
                     if (!username) {
@@ -7833,7 +8052,19 @@ function CustomerDmOutreachPage() {
                         dashboardToMillis(
                           data.outreachSentAt ||
                             data.sentAt ||
-                            data.lastOutreachAt,
+                            data.lastOutreachAt ||
+                            data.everContactedAt ||
+                            data.linkedinInviteSentAt ||
+                            data.connectionRequestSentAt ||
+                            data.inviteSentAt ||
+                            data.requestedAt ||
+                            (
+                              isDashboardSentOutreachStatus(
+                                data.outreachStatus,
+                              )
+                                ? data.updatedAt
+                                : null
+                            ),
                         ),
                       foundAtMs:
                         dashboardToMillis(
@@ -7953,6 +8184,10 @@ function CustomerDmOutreachPage() {
                       dashboardToMillis(
                         data.sentAt ||
                           data.outreachSentAt ||
+                          data.linkedinInviteSentAt ||
+                          data.connectionRequestSentAt ||
+                          data.inviteSentAt ||
+                          data.requestedAt ||
                           data.createdAt ||
                           data.updatedAt,
                       );
@@ -7975,8 +8210,9 @@ function CustomerDmOutreachPage() {
                   })
                   .filter(
                     (item) =>
-                      item.status ===
-                        "sent" &&
+                      isDashboardSentOutreachStatus(
+                        item.status,
+                      ) &&
                       item.sentAtMs > 0,
                   );
 
@@ -8865,7 +9101,9 @@ function CustomerDmOutreachPage() {
     .flat()
     .forEach((outreach) => {
       if (
-        outreach.status !== "sent" ||
+        !isDashboardSentOutreachStatus(
+          outreach.status,
+        ) ||
         !outreach.sentAtMs
       ) {
         return;
@@ -8933,7 +9171,9 @@ function CustomerDmOutreachPage() {
     .forEach((lead) => {
       if (
         !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
+        !isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
       ) {
         return;
       }
@@ -9192,6 +9432,210 @@ function CustomerDmOutreachPage() {
         : 0,
   };
 
+  const setCustomerDirectOutreachRunning =
+    async (
+      nextRunning: boolean,
+    ) => {
+      if (
+        !canEdit ||
+        !user ||
+        !organisationId ||
+        !workspaceId ||
+        acquisitionControlSaving
+      ) {
+        return;
+      }
+
+      setAcquisitionControlSaving(
+        true,
+      );
+
+      const workspaceRef =
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        );
+
+      try {
+        /*
+         * Persist the same acquisition gates used by the backend.
+         * Stop also pauses the campaign documents because the LinkedIn
+         * campaign worker itself uses campaign active/status as its send gate.
+         */
+        await setDoc(
+          workspaceRef,
+          {
+            acquisitionControl: nextRunning
+              ? {
+                  engineRunning: true,
+                  leadDiscovery: true,
+                  campaigns: true,
+                  directOutreach: true,
+                  inboxSync: true,
+                  updatedAt:
+                    serverTimestamp(),
+                  updatedBy:
+                    user.uid,
+                }
+              : {
+                  engineRunning:
+                    acquisitionControl
+                      .postOutreach,
+                  leadDiscovery: false,
+                  campaigns: false,
+                  directOutreach: false,
+                  inboxSync: true,
+                  updatedAt:
+                    serverTimestamp(),
+                  updatedBy:
+                    user.uid,
+                },
+            updatedAt:
+              serverTimestamp(),
+          },
+          {
+            merge: true,
+          },
+        );
+
+        const campaignsToChange =
+          dashboardCampaigns.filter(
+            (campaign) =>
+              campaign.status !==
+              "completed",
+          );
+
+        await Promise.all(
+          campaignsToChange.map(
+            (campaign) =>
+              setDoc(
+                doc(
+                  db,
+                  "Organisation",
+                  organisationId,
+                  "WorkSpace",
+                  workspaceId,
+                  "Campaigns",
+                  campaign.id,
+                ),
+                {
+                  status:
+                    nextRunning
+                      ? "active"
+                      : "paused",
+                  active:
+                    nextRunning,
+                  automationEnabled:
+                    nextRunning,
+                  outreachEnabled:
+                    nextRunning,
+                  updatedAt:
+                    serverTimestamp(),
+                },
+                {
+                  merge: true,
+                },
+              ),
+          ),
+        );
+
+        if (!nextRunning) {
+          return;
+        }
+
+        /*
+         * Run one first-touch attempt immediately for existing campaigns.
+         * LinkedIn uses the callable that sends the connection request +
+         * personalized note. Reddit keeps its existing run-now endpoint.
+         */
+        const linkedinCampaigns =
+          campaignsToChange.filter(
+            (campaign) =>
+              campaign.sourcePlatform ===
+              "linkedin",
+          );
+
+        const redditCampaigns =
+          campaignsToChange.filter(
+            (campaign) =>
+              campaign.sourcePlatform ===
+              "reddit",
+          );
+
+        if (
+          linkedinCampaigns.length > 0
+        ) {
+          const functions =
+            getFunctions(
+              auth.app,
+              "europe-west3",
+            );
+
+          const runLinkedInNow =
+            httpsCallable<
+              {
+                organisationId: string;
+                workspaceId: string;
+                campaignId: string;
+              },
+              {
+                sent?: boolean;
+                sentCount?: number;
+                attemptedCount?: number;
+                reason?: string;
+              }
+            >(
+              functions,
+              "runLinkedInCampaignOutreachNow",
+              {
+                timeout:
+                  570_000,
+              },
+            );
+
+          await Promise.allSettled(
+            linkedinCampaigns.map(
+              (campaign) =>
+                runLinkedInNow({
+                  organisationId,
+                  workspaceId,
+                  campaignId:
+                    campaign.id,
+                }),
+            ),
+          );
+        }
+
+        if (
+          redditCampaigns.length > 0
+        ) {
+          await Promise.allSettled(
+            redditCampaigns.map(
+              (campaign) =>
+                callAdminRunRedditCampaignOutreachNow(
+                  user,
+                  organisationId,
+                  workspaceId,
+                  campaign.id,
+                ),
+            ),
+          );
+        }
+      } catch (error) {
+        console.error(
+          "[Bantico DM Outreach] Could not update direct outreach:",
+          error,
+        );
+      } finally {
+        setAcquisitionControlSaving(
+          false,
+        );
+      }
+    };
+
   const openCampaignModal = () => {
     setCampaignModalResetKey((current) => current + 1);
     setCampaignModalOpen(true);
@@ -9322,7 +9766,7 @@ function CustomerDmOutreachPage() {
       values: leadBuckets,
     },
     {
-      label: "DMs sent",
+      label: "Outreach sent",
       value: String(dashboardStats.dmsSent),
       values: dmBuckets,
     },
@@ -9378,7 +9822,7 @@ function CustomerDmOutreachPage() {
                 </h1>
 
                 <p className="dm-page-subtitle">
-                  Run Reddit outreach, monitor conversations, and see what converts.
+                  Monitor LinkedIn and Reddit outreach, conversations, and results.
                 </p>
               </div>
 
@@ -9402,7 +9846,7 @@ function CustomerDmOutreachPage() {
                     strokeLinecap="round"
                   />
                 </svg>
-                Start campaign
+                New campaign
               </button>
             </header>
 
@@ -9464,9 +9908,13 @@ function CustomerDmOutreachPage() {
                           : ""
                       }`}
                       onClick={() =>
-                        setAcquisitionRunning(
+                        void setCustomerDirectOutreachRunning(
                           true,
                         )
+                      }
+                      disabled={
+                        acquisitionRunning ||
+                        acquisitionControlSaving
                       }
                       aria-pressed={
                         acquisitionRunning
@@ -9489,9 +9937,13 @@ function CustomerDmOutreachPage() {
                           : ""
                       }`}
                       onClick={() =>
-                        setAcquisitionRunning(
+                        void setCustomerDirectOutreachRunning(
                           false,
                         )
+                      }
+                      disabled={
+                        !acquisitionRunning ||
+                        acquisitionControlSaving
                       }
                       aria-pressed={
                         !acquisitionRunning
@@ -9697,6 +10149,9 @@ function CustomerDmOutreachPage() {
                     leadDiscoveryRunning={
                       dashboardLeadDiscoveryRunning
                     }
+                    running={
+                      acquisitionRunning
+                    }
                   />
 
                   <SentActivityCard
@@ -9709,6 +10164,9 @@ function CustomerDmOutreachPage() {
                   <OutreachSentCard
                     value={
                       dashboardStats.dmsSent
+                    }
+                    running={
+                      acquisitionRunning
                     }
                   />
 
@@ -9724,9 +10182,9 @@ function CustomerDmOutreachPage() {
                   <PerformanceStatCard
                     title="Queue"
                     value={String(
-                      dashboardLeads.length,
+                      canonicalCampaignLeadEvents.length,
                     )}
-                    detail="Prospects selected for upcoming DM outreach"
+                    detail="Prospects currently in direct-outreach campaigns"
                   />
 
                   <InterestedLeadsCard

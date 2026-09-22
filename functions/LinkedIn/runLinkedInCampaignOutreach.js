@@ -56,9 +56,9 @@ const LINKEDIN_MAX_SENDS_PER_WORKSPACE_RUN = 1;
 const LINKEDIN_MAX_ATTEMPTS_PER_WORKSPACE_RUN = 1;
 const LINKEDIN_OUTREACH_LEASE_MS = 10 * 60 * 1000;
 
-const DEFAULT_DAILY_LIMIT = 30;
-const DEFAULT_WEEKLY_LIMIT = 150;
-const HARD_DAILY_MAX = 50;
+const DEFAULT_DAILY_LIMIT = 28;
+const DEFAULT_WEEKLY_LIMIT = 196;
+const HARD_DAILY_MAX = 28;
 const HARD_WEEKLY_MAX = 250;
 
 const BANTICO_INTERNAL_ORGANISATION_ID =
@@ -1256,8 +1256,32 @@ async function startLinkedInConversation({
 async function sendLinkedInConnectionRequest({
   accountId,
   linkedinProviderId,
+  message,
   apiKey,
 }) {
+  /*
+   * Unipile's LinkedIn invitation endpoint accepts an optional `message`
+   * (LinkedIn connection note) with a maximum of 300 characters.
+   *
+   * Bantico's automated first touch is the CONNECTION REQUEST + this note.
+   * It is not a separate DM.
+   */
+  const invitationMessage =
+    readString(message)
+      .replace(/\\s+/g, " ")
+      .trim()
+      .slice(0, 300);
+
+  if (!invitationMessage) {
+    const error =
+      new Error(
+        "The LinkedIn connection request note is empty.",
+      );
+
+    error.status = 400;
+    throw error;
+  }
+
   const response =
     await fetch(
       `${UNIPILE_DSN}/api/v1/users/invite`,
@@ -1277,6 +1301,8 @@ async function sendLinkedInConnectionRequest({
               accountId,
             provider_id:
               linkedinProviderId,
+            message:
+              invitationMessage,
           }),
       },
     );
@@ -1356,6 +1382,7 @@ async function markConnectionRequested({
   leadData,
   linkedinAccountId,
   linkedinProviderId,
+  message,
   inviteAlreadyExisted = false,
 }) {
   const now =
@@ -1404,6 +1431,35 @@ async function markConnectionRequested({
 
     linkedinInviteAlreadyExisted:
       inviteAlreadyExisted,
+
+    /*
+     * A successful LinkedIn invitation + note IS the automated opener.
+     * Persist it exactly like any other successful outreach action so Bantico
+     * never treats this person as untouched again.
+     */
+    outreachMessage:
+      readString(message),
+
+    outreachSentAt:
+      now,
+
+    everContactedAt:
+      now,
+
+    everContactedCampaignId:
+      campaignRef.id,
+
+    automatedOpenerOnly:
+      true,
+
+    automatedMessagesPerLead:
+      1,
+
+    autoFollowUpsEnabled:
+      false,
+
+    requiresHumanFollowUp:
+      true,
 
     lastConnectionCheckAt:
       now,
@@ -1487,7 +1543,7 @@ async function markConnectionRequested({
         profileUrl || null,
 
       message:
-        "",
+        readString(message),
 
       status:
         "connection_requested",
@@ -1547,8 +1603,23 @@ async function markConnectionRequested({
       outreachEnabled:
         true,
 
+      /*
+       * The connection request WITH the note is the finished automated first
+       * touch. Bantico does not automatically send a second opener after the
+       * connection is accepted.
+       */
       waitingForConnections:
-        true,
+        false,
+
+      sent:
+        inviteAlreadyExisted
+          ? FieldValue.increment(0)
+          : FieldValue.increment(1),
+
+      dmsSent:
+        inviteAlreadyExisted
+          ? FieldValue.increment(0)
+          : FieldValue.increment(1),
 
       lastConnectionRequestAt:
         now,
@@ -1560,7 +1631,7 @@ async function markConnectionRequested({
         now,
 
       lastOutreachAction:
-        "connection_request",
+        "connection_request_with_note",
 
       updatedAt:
         FieldValue.serverTimestamp(),
@@ -1754,7 +1825,6 @@ function getCampaignLeadOutreachState(
     !status ||
     status === "not_started" ||
     status === "rate_limited" ||
-    status === "connection_requested" ||
     (
       status === "failed" &&
       outreachError.includes(
@@ -1784,6 +1854,10 @@ function getCampaignLeadOutreachState(
 
   if (
     [
+      "connection_requested",
+      "connection_request_sent",
+      "invite_sent",
+      "invitation_sent",
       "sent",
       "replied",
       "interested",
@@ -1818,6 +1892,10 @@ function getCampaignLeadOutreachState(
 
 function isCampaignOutreachTerminalStatus(status) {
   return [
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
     "sent",
     "replied",
     "interested",
@@ -2768,6 +2846,9 @@ async function repairIncorrectlyCompletedLinkedInCampaigns({
 async function loadRunnableCampaigns(
   workspaceDocumentRef,
   requestedCampaignId = "",
+  {
+    forceImmediate = false,
+  } = {},
 ) {
   const campaignId =
     readString(
@@ -2791,8 +2872,11 @@ async function loadRunnableCampaigns(
       !isCampaignRunnable(
         campaignData,
       ) ||
-      !isCampaignCadenceReady(
-        campaignData,
+      (
+        !forceImmediate &&
+        !isCampaignCadenceReady(
+          campaignData,
+        )
       )
     ) {
       return [];
@@ -2822,8 +2906,11 @@ async function loadRunnableCampaigns(
           isCampaignRunnable(
             campaignData,
           ) &&
-          isCampaignCadenceReady(
-            campaignData,
+          (
+            forceImmediate ||
+            isCampaignCadenceReady(
+              campaignData,
+            )
           )
         );
       },
@@ -2967,8 +3054,18 @@ async function loadCampaignLeadCandidates(
                 document.ref,
               priority:
                 0,
+              // Oldest untouched prospect first. This guarantees leads that
+              // were already in the customer's queue are processed before
+              // leads discovered/refilled later.
               activityAtMs:
-                0,
+                Math.max(
+                  0,
+                  Number(data.autopilotQueuedAtMs) ||
+                  getTimestampMillis(data.createdAt) ||
+                  getTimestampMillis(data.foundAt) ||
+                  getTimestampMillis(data.discoveredAt) ||
+                  0,
+                ),
               score:
                 Number(
                   data.matchScore,
@@ -4368,8 +4465,12 @@ async function processCampaignCandidate({
   }
 
   const template =
-    getCampaignMessageBody(
-      campaignData,
+    firstString(
+      leadData.outreachMessage,
+      leadData.openerDraft,
+      getCampaignMessageBody(
+        campaignData,
+      ),
     );
 
   if (!template) {
@@ -4380,7 +4481,7 @@ async function processCampaignCandidate({
         claimed.mainLeadRef,
       error:
         new Error(
-          "The campaign does not contain an opener message.",
+          "The lead and campaign do not contain an opener message.",
         ),
       status:
         "failed",
@@ -4472,6 +4573,49 @@ async function processCampaignCandidate({
     null;
 
   try {
+    /*
+     * IMPORTANT:
+     * Bantico LinkedIn first-touch outreach is NOT "try a DM first".
+     *
+     * The automated opener is:
+     *   LinkedIn connection request + personalized note.
+     *
+     * This means clicking Run now immediately sends the invite to the first
+     * eligible untouched lead and attaches rendered.message as the note.
+     */
+    if (
+      automationSettings?.capabilities
+        ?.connectionOutreach !== true
+    ) {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef:
+          claimed.mainLeadRef,
+        error:
+          new Error(
+            "LinkedIn connection outreach is disabled in Integrations.",
+          ),
+        status:
+          "connection_required",
+        pauseCampaign:
+          false,
+      });
+
+      return {
+        sent:
+          false,
+        skipped:
+          false,
+        reason:
+          "connection_outreach_disabled",
+        stopRun:
+          true,
+        leadId:
+          campaignLeadRef.id,
+      };
+    }
+
     reservation =
       await reserveQuotaInternal({
         organisationId,
@@ -4486,8 +4630,8 @@ async function processCampaignCandidate({
           "scheduler",
       });
 
-    const unipileResult =
-      await startLinkedInConversation({
+    const inviteResult =
+      await sendLinkedInConnectionRequest({
         accountId:
           linkedinAccountId,
         linkedinProviderId,
@@ -4496,238 +4640,15 @@ async function processCampaignCandidate({
         apiKey,
       });
 
-    await markOutreachSuccess({
-      organisationId,
-      workspaceId,
-      workspaceDocumentRef,
-      campaignRef,
-      campaignData,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      linkedinAccountId,
-      linkedinProviderId,
-      leadData,
-      message:
-        rendered.message,
-      unipileResult,
-      reservation,
-    });
-
-    return {
-      sent:
-        true,
-      reason:
-        "sent",
-      stopRun:
-        false,
-      leadId:
-        campaignLeadRef.id,
-      chatId:
-        unipileResult.chatId,
-      messageId:
-        unipileResult.messageId,
-    };
-  } catch (error) {
-    const errorStatus =
-      Number(
-        error?.status,
-      ) || 0;
-
     /*
-     * Normal LinkedIn DMs can only start with an existing relation.
-     * For cold prospects Unipile returns 422. In that case:
-     * 1. release the DM quota reservation (no DM was sent),
-     * 2. send a LinkedIn connection request once,
-     * 3. keep the campaign ACTIVE,
-     * 4. retry the actual DM on later scheduler runs after acceptance.
+     * If LinkedIn says an invitation was already pending, no new provider
+     * action happened now, so give the quota slot back. We still normalize the
+     * Lead to connection_requested so it is never retried as untouched.
      */
     if (
-      isLinkedInRecipientUnreachableError(
-        error,
-      )
-    ) {
-      if (reservation) {
-        await releaseQuotaInternal({
-          organisationId,
-          workspaceId,
-          linkedinAccountId,
-          reservationId:
-            reservation.reservationId,
-          uid:
-            actorUid ||
-            "scheduler",
-        }).catch(
-          (releaseError) => {
-            logger.error(
-              "Failed to release LinkedIn DM quota before connection request",
-              {
-                organisationId,
-                workspaceId,
-                campaignId:
-                  campaignRef.id,
-                leadId:
-                  campaignLeadRef.id,
-                error:
-                  String(
-                    releaseError?.message ||
-                    releaseError,
-                  ),
-              },
-            );
-          },
-        );
-      }
-
-      const auditStatus =
-        readString(
-          claimed
-            .outreachAuditData
-            ?.status,
-        ).toLowerCase();
-
-      const alreadyRequested =
-        Boolean(
-          leadData.linkedinInviteSentAt,
-        ) ||
-        isCampaignWaitingForConnectionStatus(
-          auditStatus,
-        ) ||
-        isCampaignWaitingForConnectionStatus(
-          leadData.outreachStatus,
-        );
-
-      if (alreadyRequested) {
-        await markConnectionCheckWaiting({
-          campaignLeadRef,
-          mainLeadRef:
-            claimed.mainLeadRef,
-          campaignRef,
-          linkedinAccountId,
-        });
-
-        return {
-          sent:
-            false,
-          skipped:
-            false,
-          reason:
-            "waiting_for_connection_acceptance",
-          stopRun:
-            true,
-          leadId:
-            campaignLeadRef.id,
-        };
-      }
-
-      if (
-        automationSettings?.capabilities
-          ?.connectionOutreach !== true
-      ) {
-        await markOutreachFailure({
-          campaignRef,
-          campaignLeadRef,
-          mainLeadRef:
-            claimed.mainLeadRef,
-          error:
-            new Error(
-              "LinkedIn connection outreach is disabled in Integrations.",
-            ),
-          status:
-            "connection_required",
-          pauseCampaign:
-            false,
-        });
-
-        return {
-          sent:
-            false,
-          skipped:
-            false,
-          reason:
-            "connection_outreach_disabled",
-          stopRun:
-            true,
-          leadId:
-            campaignLeadRef.id,
-        };
-      }
-
-      try {
-        const inviteResult =
-          await sendLinkedInConnectionRequest({
-            accountId:
-              linkedinAccountId,
-            linkedinProviderId,
-            apiKey,
-          });
-
-        await markConnectionRequested({
-          campaignLeadRef,
-          mainLeadRef:
-            claimed.mainLeadRef,
-          campaignRef,
-          campaignData,
-          leadData,
-          linkedinAccountId,
-          linkedinProviderId,
-          inviteAlreadyExisted:
-            inviteResult.alreadyPending ===
-            true,
-        });
-
-        return {
-          sent:
-            false,
-          skipped:
-            false,
-          reason:
-            "connection_requested",
-          stopRun:
-            true,
-          leadId:
-            campaignLeadRef.id,
-        };
-      } catch (inviteError) {
-        await markOutreachFailure({
-          campaignRef,
-          campaignLeadRef,
-          mainLeadRef:
-            claimed.mainLeadRef,
-          error:
-            inviteError,
-          status:
-            "connection_request_failed",
-          pauseCampaign:
-            false,
-        });
-
-        return {
-          sent:
-            false,
-          skipped:
-            false,
-          reason:
-            "connection_request_failed",
-          stopRun:
-            true,
-          error:
-            String(
-              inviteError?.message ||
-              inviteError,
-            ),
-        };
-      }
-    }
-
-    const classification =
-      classifySendFailure(
-        error,
-      );
-
-    if (
-      reservation &&
-      classification.releaseQuota
+      inviteResult.alreadyPending ===
+      true &&
+      reservation
     ) {
       await releaseQuotaInternal({
         organisationId,
@@ -4741,7 +4662,81 @@ async function processCampaignCandidate({
       }).catch(
         (releaseError) => {
           logger.error(
-            "Failed to release LinkedIn quota after campaign send failure",
+            "Failed to release LinkedIn quota for an already-pending invitation",
+            {
+              organisationId,
+              workspaceId,
+              campaignId:
+                campaignRef.id,
+              leadId:
+                campaignLeadRef.id,
+              error:
+                String(
+                  releaseError?.message ||
+                  releaseError,
+                ),
+            },
+          );
+        },
+      );
+
+      reservation = null;
+    }
+
+    await markConnectionRequested({
+      campaignLeadRef,
+      mainLeadRef:
+        claimed.mainLeadRef,
+      campaignRef,
+      campaignData,
+      leadData,
+      linkedinAccountId,
+      linkedinProviderId,
+      message:
+        inviteResult.alreadyPending === true
+          ? ""
+          : rendered.message,
+      inviteAlreadyExisted:
+        inviteResult.alreadyPending ===
+        true,
+    });
+
+    return {
+      sent:
+        inviteResult.alreadyPending !==
+        true,
+      skipped:
+        false,
+      reason:
+        inviteResult.alreadyPending ===
+        true
+          ? "connection_already_pending"
+          : "connection_requested_with_note",
+      stopRun:
+        false,
+      leadId:
+        campaignLeadRef.id,
+      message:
+        inviteResult.alreadyPending ===
+        true
+          ? ""
+          : rendered.message,
+    };
+  } catch (error) {
+    if (reservation) {
+      await releaseQuotaInternal({
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        reservationId:
+          reservation.reservationId,
+        uid:
+          actorUid ||
+          "scheduler",
+      }).catch(
+        (releaseError) => {
+          logger.error(
+            "Failed to release LinkedIn quota after invitation failure",
             {
               organisationId,
               workspaceId,
@@ -4760,6 +4755,16 @@ async function processCampaignCandidate({
       );
     }
 
+    const classification =
+      classifySendFailure(
+        error,
+      );
+
+    const leadStatus =
+      Number(error?.status) === 429
+        ? "rate_limited"
+        : "connection_request_failed";
+
     await markOutreachFailure({
       campaignRef,
       campaignLeadRef,
@@ -4767,11 +4772,10 @@ async function processCampaignCandidate({
         claimed.mainLeadRef,
       error,
       status:
-        classification
-          .leadStatus,
+        leadStatus,
       pauseCampaign:
-        classification
-          .pauseCampaign,
+        Number(error?.status) === 401 ||
+        Number(error?.status) === 403,
     });
 
     return {
@@ -4780,16 +4784,18 @@ async function processCampaignCandidate({
       skipped:
         false,
       reason:
-        classification
-          .leadStatus,
+        leadStatus,
       stopRun:
-        classification
-          .stopRun,
+        true,
       error:
         String(
           error?.message ||
           error,
         ),
+      providerStatus:
+        Number(
+          error?.status,
+        ) || 0,
     };
   }
 }
@@ -4799,6 +4805,7 @@ async function processWorkspaceLinkedInCampaignOutreach({
   apiKey,
   campaignId = "",
   actorUid = "",
+  forceImmediate = false,
 }) {
   const {
     organisationId,
@@ -4845,6 +4852,9 @@ async function processWorkspaceLinkedInCampaignOutreach({
     await loadRunnableCampaigns(
       workspaceDocumentRef,
       campaignId,
+      {
+        forceImmediate,
+      },
     );
 
   if (campaigns.length === 0) {
@@ -4861,6 +4871,7 @@ async function processWorkspaceLinkedInCampaignOutreach({
           : {};
 
       if (
+        !forceImmediate &&
         requestedCampaignSnapshot.exists &&
         isCampaignRunnable(
           requestedCampaignData,
@@ -5403,6 +5414,11 @@ const runLinkedInCampaignOutreachNow =
         campaignId,
         actorUid:
           request.auth.uid,
+
+        // Manual "Run now" means exactly that: try the first eligible
+        // untouched lead immediately instead of waiting for campaign cadence.
+        forceImmediate:
+          true,
       });
     },
   );
@@ -5410,4 +5426,9 @@ const runLinkedInCampaignOutreachNow =
 module.exports = {
   runLinkedInCampaignOutreach,
   runLinkedInCampaignOutreachNow,
+
+  // Internal helpers used by AcquisitionAutopilot.
+  resolveConnectedLinkedInAccount,
+  resolveRequestedWorkspaceContext,
+  processWorkspaceLinkedInCampaignOutreach,
 };

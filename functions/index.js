@@ -181,11 +181,17 @@ const {
   runRedditCampaignOutreachNow,
 } = require("./Reddit/redditOutreach/runCampaignOutreach");
 
-// Automation
+// Reddit Automation
 const {
   automationOutreach_runAutomationFlows,
   automationOutreach_runAutomationFlowsNow,
 } = require("./Reddit/automation_outreach/automation");
+
+// Bantico monthly acquisition autopilot
+const {
+  runAcquisitionAutopilot,
+  runAcquisitionAutopilotNow,
+} = require("./Acquisition/AcquisitionAutopilot");
 
 // Reddit Post Outreach community discovery
 // IMPORTANT: communities.js exports findPostOutreachCommunities only.
@@ -281,7 +287,6 @@ const {
   generateWebsiteCampaignImage,
 } = require("./ContentGeneration/WebsiteCampaignGenerator");
 
-
 // Exports
 module.exports = {
   // Content generation
@@ -295,6 +300,10 @@ module.exports = {
   getIntegrationAutomationSettings,
   updateIntegrationAutomationSettings,
   isIntegrationAutomationAllowed,
+
+  // Bantico monthly acquisition autopilot
+  runAcquisitionAutopilot,
+  runAcquisitionAutopilotNow,
 
   // LinkedIn message/outreach follow-ups
   setLinkedInCampaignFollowUps,
@@ -351,7 +360,7 @@ module.exports = {
   runRedditCampaignOutreach,
   runRedditCampaignOutreachNow,
 
-  // Automation
+  // Reddit Automation
   automationOutreach_runAutomationFlows,
   automationOutreach_runAutomationFlowsNow,
 

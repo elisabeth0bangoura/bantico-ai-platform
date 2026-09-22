@@ -7,6 +7,10 @@ const {
   FieldValue,
   Timestamp,
 } = require("firebase-admin/firestore");
+const {
+  assertAcquisitionAllowed,
+  isAcquisitionAllowed,
+} = require("../Acquisition/AcquisitionRuntime");
 
 if (!getApps().length) {
   initializeApp();
@@ -23,7 +27,7 @@ const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 // - Automated outreach is opener-only: Bantico sends one first-touch message,
 //   then the customer handles replies and every follow-up manually.
 const DEFAULT_DAILY_LIMIT = 28;
-const DEFAULT_WEEKLY_LIMIT = 150;
+const DEFAULT_WEEKLY_LIMIT = 196;
 const HARD_DAILY_MAX = 28;
 const HARD_WEEKLY_MAX = 250;
 const MAX_AUTOMATED_MESSAGES_PER_CONVERSATION = 1;
@@ -1645,6 +1649,14 @@ const sendLinkedInMessage = onCall(
         workspaceId,
         "dmOutreach",
       );
+
+      // The dashboard/customer Stop control is authoritative for automation.
+      // Manual replies remain available even when the acquisition engine is stopped.
+      await assertAcquisitionAllowed(
+        { organisationId, workspaceId },
+        "directOutreach",
+        "linkedin",
+      );
     }
 
     const linkedinAccountId =
@@ -1727,6 +1739,35 @@ const sendLinkedInMessage = onCall(
       });
 
     try {
+      if (automated) {
+        // Re-check immediately before the external LinkedIn side effect.
+        // If Stop was clicked after quota reservation, release the reservation
+        // and do not hand the message to Unipile.
+        const gate =
+          await isAcquisitionAllowed(
+            { organisationId, workspaceId },
+            "directOutreach",
+            "linkedin",
+          );
+
+        if (!gate.allowed) {
+          await releaseQuotaInternal({
+            organisationId,
+            workspaceId,
+            linkedinAccountId,
+            reservationId:
+              reservation.reservationId,
+            uid:
+              request.auth.uid,
+          }).catch(() => undefined);
+
+          throw new HttpsError(
+            "cancelled",
+            `LinkedIn opener cancelled because Bantico was stopped (${gate.reason}).`,
+          );
+        }
+      }
+
       const form =
         new FormData();
 

@@ -14,7 +14,6 @@ import {
   onSnapshot,
   serverTimestamp,
   setDoc,
-  updateDoc,
 } from "firebase/firestore";
 import {
   getFunctions,
@@ -333,6 +332,40 @@ function countryCodeForFlag(country: string) {
 function dashboardNumber(value: unknown) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+/*
+ * Customer-visible outreach actions.
+ *
+ * LinkedIn's automated first touch is a connection request + personalized
+ * note, so connection_requested is a real sent action and must be counted
+ * exactly like a successful DM for Dashboard totals.
+ */
+const DASHBOARD_SENT_OUTREACH_STATUSES =
+  new Set([
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "delivered",
+    "success",
+    "succeeded",
+    "completed",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ]);
+
+function isDashboardSentOutreachStatus(
+  value: unknown,
+) {
+  return DASHBOARD_SENT_OUTREACH_STATUSES.has(
+    cleanDashboardString(value)
+      .toLowerCase(),
+  );
 }
 
 function dashboardOptionalNumber(
@@ -4047,7 +4080,7 @@ function Metrics({
   stats: DashboardStats;
 }) {
   const metrics = [
-    ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
+    ["Outreach sent", String(stats.dmsSent), "", "green", "positive"],
     ["Posts published", String(stats.postsPublished), "", "purple", "neutral"],
     ["Comments posted", String(stats.commentsPosted), "", "gray", "neutral"],
     ["Replies", String(stats.replies), "", "gray", "positive"],
@@ -5705,12 +5738,19 @@ function OperatorControlCard({
 
 export default function BanticoVisitorsFull() {
   const [period, setPeriod] = useState("All time");
-  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
-  const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(true);
-  const [campaignsEnabled, setCampaignsEnabled] = useState(true);
-  const [directOutreachEnabled, setDirectOutreachEnabled] = useState(true);
-  const [postOutreachEnabled, setPostOutreachEnabled] = useState(true);
-  const [inboxSyncEnabled, setInboxSyncEnabled] = useState(true);
+  const [acquisitionRunning, setAcquisitionRunning] = useState(false);
+  const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(false);
+  const [campaignsEnabled, setCampaignsEnabled] = useState(false);
+  const [directOutreachEnabled, setDirectOutreachEnabled] = useState(false);
+  const [postOutreachEnabled, setPostOutreachEnabled] = useState(false);
+  const [inboxSyncEnabled, setInboxSyncEnabled] = useState(false);
+  const [plannedAcquisitionSystems, setPlannedAcquisitionSystems] = useState({
+    leadDiscovery: false,
+    campaigns: false,
+    directOutreach: false,
+    postOutreach: false,
+    inboxSync: false,
+  });
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
@@ -5836,6 +5876,362 @@ export default function BanticoVisitorsFull() {
       organisationId &&
       workspaceId
   );
+
+  const applyAcquisitionControl = (
+    control: Record<string, unknown>,
+  ) => {
+    setAcquisitionRunning(control.engineRunning === true);
+    setLeadDiscoveryEnabled(control.leadDiscovery === true);
+    setCampaignsEnabled(control.campaigns === true);
+    setDirectOutreachEnabled(control.directOutreach === true);
+    setPostOutreachEnabled(control.postOutreach === true);
+    setInboxSyncEnabled(control.inboxSync === true);
+  };
+
+  const persistAcquisitionControl = async (
+    patch: Record<string, boolean>,
+  ) => {
+    if (!organisationId || !workspaceId) return;
+
+    const workspaceReference = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    await setDoc(
+      workspaceReference,
+      {
+        acquisitionControl: {
+          ...patch,
+          updatedAt: serverTimestamp(),
+          updatedBy: user?.uid || null,
+        },
+      },
+      { merge: true },
+    );
+  };
+
+  const runLinkedInAcquisitionNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    const functions = getFunctions(
+      auth.app,
+      "europe-west3",
+    );
+
+    const runNow = httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+      },
+      {
+        success?: boolean;
+        campaignId?: string | null;
+        prepared?: unknown;
+        outreach?: unknown;
+        senderReason?: string | null;
+        sentCount?: number;
+        attemptedCount?: number;
+      }
+    >(
+      functions,
+      "runAcquisitionAutopilotNow",
+      {
+        timeout: 570_000,
+      },
+    );
+
+    const response =
+      await runNow({
+        organisationId,
+        workspaceId,
+      });
+
+    console.info(
+      "[Bantico Dashboard] Direct outreach RUN NOW result:",
+      response.data,
+    );
+
+    if (
+      response.data?.senderReason &&
+      response.data.senderReason !== "sent"
+    ) {
+      console.info(
+        "[Bantico Dashboard] First LinkedIn outreach result:",
+        {
+          reason:
+            response.data.senderReason,
+          sentCount:
+            response.data.sentCount || 0,
+          attemptedCount:
+            response.data.attemptedCount || 0,
+          campaignId:
+            response.data.campaignId || null,
+        },
+      );
+    }
+  };
+
+  const setOperatorSystem = async (
+    key:
+      | "engineRunning"
+      | "leadDiscovery"
+      | "campaigns"
+      | "directOutreach"
+      | "postOutreach"
+      | "inboxSync",
+    enabled: boolean,
+  ) => {
+    let patch: Record<string, boolean> = {
+      [key]: enabled,
+    };
+
+    /*
+     * A subsystem cannot actually run while the master engine is stopped.
+     * Starting any child therefore starts the engine too.
+     *
+     * Direct outreach is a complete DM acquisition chain:
+     * existing untouched leads -> campaign queue -> outreach -> inbox sync.
+     * Lead discovery is enabled as well, but the backend only refills after
+     * existing unsent leads have been worked first.
+     */
+    if (enabled) {
+      if (key === "engineRunning") {
+        patch = {
+          engineRunning: true,
+          leadDiscovery: plannedAcquisitionSystems.leadDiscovery,
+          campaigns: plannedAcquisitionSystems.campaigns,
+          directOutreach: plannedAcquisitionSystems.directOutreach,
+          postOutreach: plannedAcquisitionSystems.postOutreach,
+          inboxSync: plannedAcquisitionSystems.inboxSync,
+        };
+      } else if (key === "directOutreach") {
+        patch = {
+          engineRunning: true,
+          leadDiscovery: true,
+          campaigns: true,
+          directOutreach: true,
+          inboxSync: true,
+        };
+      } else {
+        patch = {
+          engineRunning: true,
+          [key]: true,
+        };
+      }
+    } else if (key === "engineRunning") {
+      patch = {
+        engineRunning: false,
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      };
+    } else if (key === "directOutreach") {
+      patch = {
+        directOutreach: false,
+        campaigns: false,
+        leadDiscovery: false,
+        inboxSync: false,
+      };
+    }
+
+    // Optimistic UI update so the button visibly responds immediately.
+    if ("engineRunning" in patch) {
+      setAcquisitionRunning(patch.engineRunning === true);
+    }
+    if ("leadDiscovery" in patch) {
+      setLeadDiscoveryEnabled(patch.leadDiscovery === true);
+    }
+    if ("campaigns" in patch) {
+      setCampaignsEnabled(patch.campaigns === true);
+    }
+    if ("directOutreach" in patch) {
+      setDirectOutreachEnabled(patch.directOutreach === true);
+    }
+    if ("postOutreach" in patch) {
+      setPostOutreachEnabled(patch.postOutreach === true);
+    }
+    if ("inboxSync" in patch) {
+      setInboxSyncEnabled(patch.inboxSync === true);
+    }
+
+    try {
+      await persistAcquisitionControl(patch);
+
+      if (
+        enabled &&
+        key === "directOutreach"
+      ) {
+        await runLinkedInAcquisitionNow();
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not start/persist acquisition control:",
+        error,
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) {
+      applyAcquisitionControl({});
+      setPlannedAcquisitionSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      return;
+    }
+
+    const workspaceReference = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    return onSnapshot(
+      workspaceReference,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          applyAcquisitionControl({});
+          setPlannedAcquisitionSystems({
+            leadDiscovery: false,
+            campaigns: false,
+            directOutreach: false,
+            postOutreach: false,
+            inboxSync: false,
+          });
+          return;
+        }
+
+        const workspaceData =
+          snapshot.data() as Record<string, unknown>;
+
+        const acquisitionPlan =
+          workspaceData.acquisitionPlan &&
+          typeof workspaceData.acquisitionPlan === "object" &&
+          !Array.isArray(workspaceData.acquisitionPlan)
+            ? workspaceData.acquisitionPlan as Record<string, unknown>
+            : {};
+
+        const linkedinPlan =
+          acquisitionPlan.linkedin &&
+          typeof acquisitionPlan.linkedin === "object" &&
+          !Array.isArray(acquisitionPlan.linkedin)
+            ? acquisitionPlan.linkedin as Record<string, unknown>
+            : {};
+
+        const redditPlan =
+          acquisitionPlan.reddit &&
+          typeof acquisitionPlan.reddit === "object" &&
+          !Array.isArray(acquisitionPlan.reddit)
+            ? acquisitionPlan.reddit as Record<string, unknown>
+            : {};
+
+        const linkedinDm =
+          linkedinPlan.dmOutreach &&
+          typeof linkedinPlan.dmOutreach === "object" &&
+          !Array.isArray(linkedinPlan.dmOutreach)
+            ? linkedinPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const linkedinPosting =
+          linkedinPlan.posting &&
+          typeof linkedinPlan.posting === "object" &&
+          !Array.isArray(linkedinPlan.posting)
+            ? linkedinPlan.posting as Record<string, unknown>
+            : {};
+
+        const redditDm =
+          redditPlan.dmOutreach &&
+          typeof redditPlan.dmOutreach === "object" &&
+          !Array.isArray(redditPlan.dmOutreach)
+            ? redditPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const redditPosting =
+          redditPlan.posting &&
+          typeof redditPlan.posting === "object" &&
+          !Array.isArray(redditPlan.posting)
+            ? redditPlan.posting as Record<string, unknown>
+            : {};
+
+        const dmSelected =
+          linkedinDm.enabled === true ||
+          redditDm.enabled === true;
+
+        const postingSelected =
+          linkedinPosting.enabled === true ||
+          redditPosting.enabled === true;
+
+        const plannedSystems = {
+          leadDiscovery: dmSelected,
+          campaigns: dmSelected,
+          directOutreach: dmSelected,
+          postOutreach: postingSelected,
+          inboxSync: dmSelected,
+        };
+
+        setPlannedAcquisitionSystems(plannedSystems);
+
+        const control =
+          workspaceData.acquisitionControl &&
+          typeof workspaceData.acquisitionControl === "object" &&
+          !Array.isArray(workspaceData.acquisitionControl)
+            ? workspaceData.acquisitionControl as Record<string, unknown>
+            : {};
+
+        /*
+         * New bases write acquisitionControl directly. For older bases that
+         * already have an acquisitionPlan but no runtime control yet, derive
+         * the initial runtime state from the saved plan instead of showing
+         * every system as Running or every system as Stopped incorrectly.
+         */
+        if (Object.keys(control).length === 0) {
+          const planEnabled =
+            acquisitionPlan.enabled === true &&
+            acquisitionPlan.autopilot !== false;
+
+          applyAcquisitionControl({
+            engineRunning: planEnabled,
+            ...plannedSystems,
+          });
+          return;
+        }
+
+        applyAcquisitionControl(control);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not watch acquisition control:",
+          error,
+        );
+        applyAcquisitionControl({});
+        setPlannedAcquisitionSystems({
+          leadDiscovery: false,
+          campaigns: false,
+          directOutreach: false,
+          postOutreach: false,
+          inboxSync: false,
+        });
+      },
+    );
+  }, [organisationId, workspaceId]);
 
   useEffect(() => {
     if (
@@ -6901,16 +7297,13 @@ export default function BanticoVisitorsFull() {
                           data.sentAt ||
                           data.lastOutreachAt ||
                           data.everContactedAt ||
+                          data.linkedinInviteSentAt ||
+                          data.connectionRequestSentAt ||
+                          data.inviteSentAt ||
                           data.outreachCompletedAt ||
                           data.deliveredAt ||
                           (
-                            [
-                              "sent",
-                              "delivered",
-                              "success",
-                              "succeeded",
-                              "completed",
-                            ].includes(
+                            isDashboardSentOutreachStatus(
                               outreachStatus,
                             )
                               ? data.updatedAt
@@ -7082,13 +7475,7 @@ export default function BanticoVisitorsFull() {
                       item.sentAtMs > 0 &&
                       (
                         !item.status ||
-                        [
-                          "sent",
-                          "delivered",
-                          "success",
-                          "succeeded",
-                          "completed",
-                        ].includes(
+                        isDashboardSentOutreachStatus(
                           item.status,
                         )
                       ),
@@ -8126,6 +8513,140 @@ export default function BanticoVisitorsFull() {
           first.foundAtMs,
     );
 
+  /*
+   * Base-control counters must reflect the actual campaign queue, not only
+   * Reddit-style high-intent Lead documents or synced chat messages.
+   *
+   * This is especially important for LinkedIn autopilot:
+   * - all 49 queued Campaign/Leads are real prospects;
+   * - connection_requested means the connection request + note was sent;
+   * - a LinkedIn first touch does not need to exist in redditChats.
+   */
+  const operationalProspectIds =
+    new Set<string>();
+
+  dashboardLeads.forEach((lead) => {
+    if (lead.id) {
+      operationalProspectIds.add(
+        lead.id,
+      );
+    }
+  });
+
+  const operationalDirectOutreachSentLeadIds =
+    new Set<string>();
+
+  const operationalDirectOutreachReplyLeadIds =
+    new Set<string>();
+
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (lead.id) {
+        operationalProspectIds.add(
+          lead.id,
+        );
+      }
+
+      if (
+        lead.outreachSentAtMs > 0 ||
+        isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
+      ) {
+        operationalDirectOutreachSentLeadIds.add(
+          lead.id,
+        );
+      }
+
+      const status =
+        lead.outreachStatus
+          .trim()
+          .toLowerCase();
+
+      if (
+        status.includes("replied") ||
+        status.includes("reply") ||
+        status.includes("interested") ||
+        status.includes("qualified") ||
+        status.includes("meeting") ||
+        status.includes("booked")
+      ) {
+        operationalDirectOutreachReplyLeadIds.add(
+          lead.id,
+        );
+      }
+    });
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        outreach.leadId &&
+        outreach.sentAtMs > 0 &&
+        (
+          !outreach.status ||
+          isDashboardSentOutreachStatus(
+            outreach.status,
+          )
+        )
+      ) {
+        operationalDirectOutreachSentLeadIds.add(
+          outreach.leadId,
+        );
+      }
+    });
+
+  dashboardLeads.forEach((lead) => {
+    if (
+      lead.id &&
+      (
+        lead.outreachSentAtMs > 0 ||
+        isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
+      )
+    ) {
+      operationalDirectOutreachSentLeadIds.add(
+        lead.id,
+      );
+    }
+
+    const status =
+      lead.outreachStatus
+        .trim()
+        .toLowerCase();
+
+    if (
+      lead.id &&
+      (
+        status.includes("replied") ||
+        status.includes("reply") ||
+        status.includes("interested") ||
+        status.includes("qualified") ||
+        status.includes("meeting") ||
+        status.includes("booked")
+      )
+    ) {
+      operationalDirectOutreachReplyLeadIds.add(
+        lead.id,
+      );
+    }
+  });
+
+  const operationalProspectCount =
+    operationalProspectIds.size;
+
+  const operationalDirectOutreachSent =
+    operationalDirectOutreachSentLeadIds.size;
+
+  const operationalDirectOutreachReplies =
+    operationalDirectOutreachReplyLeadIds.size;
+
   const interestedLeadIds =
     new Set<string>();
 
@@ -8216,13 +8737,7 @@ export default function BanticoVisitorsFull() {
     new Map<string, string>();
 
   const successfulOutreachStatuses =
-    new Set([
-      "sent",
-      "delivered",
-      "success",
-      "succeeded",
-      "completed",
-    ]);
+    DASHBOARD_SENT_OUTREACH_STATUSES;
 
   Object.values(
     dashboardCampaignOutreachByCampaign,
@@ -9232,23 +9747,72 @@ export default function BanticoVisitorsFull() {
     companySpace.offering ||
     "Your company profile, acquisition activity and customer signals in one space.";
 
-  const runAllBaseSystems = () => {
-    setAcquisitionRunning(true);
-    setLeadDiscoveryEnabled(true);
-    setCampaignsEnabled(true);
-    setDirectOutreachEnabled(true);
-    setPostOutreachEnabled(true);
-    setInboxSyncEnabled(true);
+  const runAllBaseSystems = async () => {
+    const nextControl = {
+      engineRunning: true,
+      leadDiscovery: plannedAcquisitionSystems.leadDiscovery,
+      campaigns: plannedAcquisitionSystems.campaigns,
+      directOutreach: plannedAcquisitionSystems.directOutreach,
+      postOutreach: plannedAcquisitionSystems.postOutreach,
+      inboxSync: plannedAcquisitionSystems.inboxSync,
+    };
+
+    applyAcquisitionControl(nextControl);
+
+    try {
+      await persistAcquisitionControl(nextControl);
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not start acquisition plan:",
+        error,
+      );
+    }
   };
 
-  const stopAllBaseSystems = () => {
+  const stopAllBaseSystems = async () => {
+    // Stop the UI immediately, then persist the backend kill switch.
     setAcquisitionRunning(false);
     setLeadDiscoveryEnabled(false);
     setCampaignsEnabled(false);
     setDirectOutreachEnabled(false);
     setPostOutreachEnabled(false);
     setInboxSyncEnabled(false);
+
+    try {
+      await persistAcquisitionControl({
+        engineRunning: false,
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not stop all systems:",
+        error,
+      );
+    }
   };
+
+  const effectiveLeadDiscoveryRunning =
+    acquisitionRunning && leadDiscoveryEnabled;
+  const effectiveCampaignsRunning =
+    acquisitionRunning && campaignsEnabled;
+  const effectiveDirectOutreachRunning =
+    acquisitionRunning && directOutreachEnabled;
+  const effectivePostOutreachRunning =
+    acquisitionRunning && postOutreachEnabled;
+  const effectiveInboxSyncRunning =
+    acquisitionRunning && inboxSyncEnabled;
+
+  const effectiveSystemsRunningCount = [
+    effectiveLeadDiscoveryRunning,
+    effectiveCampaignsRunning,
+    effectiveDirectOutreachRunning,
+    effectivePostOutreachRunning,
+    effectiveInboxSyncRunning,
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -9445,56 +10009,56 @@ export default function BanticoVisitorsFull() {
                   description="Master acquisition process for this base."
                   running={acquisitionRunning}
                   meta={`${dashboardCampaigns.filter((campaign) => campaign.active).length} active campaigns`}
-                  onStart={() => setAcquisitionRunning(true)}
-                  onStop={() => setAcquisitionRunning(false)}
+                  onStart={() => void setOperatorSystem("engineRunning", true)}
+                  onStop={() => void setOperatorSystem("engineRunning", false)}
                 />
 
                 <OperatorControlCard
                   title="Lead discovery"
-                  description="Find and score new Reddit opportunities."
-                  running={leadDiscoveryEnabled}
+                  description="Find and score new prospects for the enabled acquisition channels."
+                  running={effectiveLeadDiscoveryRunning}
                   busy={dashboardLeadDiscoveryRunning}
-                  meta={`${currentHighIntentLeads.length} high-intent prospects`}
-                  onStart={() => setLeadDiscoveryEnabled(true)}
-                  onStop={() => setLeadDiscoveryEnabled(false)}
+                  meta={`${operationalProspectCount} prospects available`}
+                  onStart={() => void setOperatorSystem("leadDiscovery", true)}
+                  onStop={() => void setOperatorSystem("leadDiscovery", false)}
                   onRunOnce={runLeadDiscovery}
-                  runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning || !leadDiscoveryEnabled}
+                  runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning || !effectiveLeadDiscoveryRunning}
                 />
 
                 <OperatorControlCard
                   title="Campaigns"
                   description="Allow campaign automations to process this base."
-                  running={campaignsEnabled}
+                  running={effectiveCampaignsRunning}
                   meta={`${dashboardCampaigns.filter((campaign) => campaign.active).length} active · ${dashboardCampaigns.length} total`}
-                  onStart={() => setCampaignsEnabled(true)}
-                  onStop={() => setCampaignsEnabled(false)}
+                  onStart={() => void setOperatorSystem("campaigns", true)}
+                  onStop={() => void setOperatorSystem("campaigns", false)}
                 />
 
                 <OperatorControlCard
                   title="Direct outreach"
-                  description="One-to-one Reddit outreach and follow-ups."
-                  running={directOutreachEnabled}
-                  meta={`${directOutreachSent} sent · ${directOutreachReplies} replies`}
-                  onStart={() => setDirectOutreachEnabled(true)}
-                  onStop={() => setDirectOutreachEnabled(false)}
+                  description="One-to-one outreach across the enabled DM channels."
+                  running={effectiveDirectOutreachRunning}
+                  meta={`${operationalDirectOutreachSent} sent · ${operationalDirectOutreachReplies} replies`}
+                  onStart={() => void setOperatorSystem("directOutreach", true)}
+                  onStop={() => void setOperatorSystem("directOutreach", false)}
                 />
 
                 <OperatorControlCard
                   title="Post outreach"
-                  description="Publishing and scheduled Reddit post outreach."
-                  running={postOutreachEnabled}
+                  description="Publishing and scheduled posts across the enabled channels."
+                  running={effectivePostOutreachRunning}
                   meta={`${dashboardStats.postsPublished} published · ${periodScheduledPosts.length} scheduled`}
-                  onStart={() => setPostOutreachEnabled(true)}
-                  onStop={() => setPostOutreachEnabled(false)}
+                  onStart={() => void setOperatorSystem("postOutreach", true)}
+                  onStop={() => void setOperatorSystem("postOutreach", false)}
                 />
 
                 <OperatorControlCard
                   title="Inbox sync"
                   description="Sync replies and conversation activity into Bantico."
-                  running={inboxSyncEnabled}
+                  running={effectiveInboxSyncRunning}
                   meta={`${activeConversationUsers.size} active conversations`}
-                  onStart={() => setInboxSyncEnabled(true)}
-                  onStop={() => setInboxSyncEnabled(false)}
+                  onStart={() => void setOperatorSystem("inboxSync", true)}
+                  onStop={() => void setOperatorSystem("inboxSync", false)}
                 />
               </div>
             </section>
@@ -9523,7 +10087,7 @@ export default function BanticoVisitorsFull() {
                 <div className="sb-admin-status-card">
                   <span className="sb-admin-status-label">Systems running</span>
                   <strong className="sb-admin-status-number">
-                    {[leadDiscoveryEnabled, campaignsEnabled, directOutreachEnabled, postOutreachEnabled, inboxSyncEnabled].filter(Boolean).length}/5
+                    {effectiveSystemsRunningCount}/5
                   </strong>
                   <span className="sb-admin-status-detail">Independent base systems</span>
                 </div>

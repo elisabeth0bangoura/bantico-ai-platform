@@ -80,6 +80,16 @@ type CustomerConnectionState = {
   existingBilling: Record<string, unknown>;
 };
 
+type AcquisitionDraft = {
+  durationDays: 30;
+  autopilot: true;
+  startWhenReady: true;
+  linkedinDmOutreach: boolean;
+  linkedinPosting: boolean;
+  redditDmOutreach: boolean;
+  redditPosting: boolean;
+};
+
 type CreateBaseDraft = {
   firstName: string;
   lastName: string;
@@ -91,6 +101,7 @@ type CreateBaseDraft = {
   offering: OfferingState;
   tools: string[];
   workspaceName: string;
+  acquisition: AcquisitionDraft;
   billing: BillingDraft;
 };
 
@@ -156,6 +167,7 @@ const BASE_STEPS = [
   { id: "offering", label: "Offering" },
   { id: "tools", label: "Tools" },
   { id: "workspace", label: "Workspace" },
+  { id: "acquisition", label: "Acquisition" },
 ] as const;
 
 const CREATE_STEPS = [
@@ -214,6 +226,18 @@ function emptyConnectionState(): CustomerConnectionState {
   };
 }
 
+function emptyAcquisition(): AcquisitionDraft {
+  return {
+    durationDays: 30,
+    autopilot: true,
+    startWhenReady: true,
+    linkedinDmOutreach: false,
+    linkedinPosting: false,
+    redditDmOutreach: false,
+    redditPosting: false,
+  };
+}
+
 function emptyCreateBaseDraft(): CreateBaseDraft {
   return {
     firstName: "",
@@ -226,6 +250,7 @@ function emptyCreateBaseDraft(): CreateBaseDraft {
     offering: emptyOffering(),
     tools: [],
     workspaceName: "",
+    acquisition: emptyAcquisition(),
     billing: emptyBilling(),
   };
 }
@@ -381,6 +406,11 @@ export default function CreateCustomerBasePanel({
         description:
           "Choose the name that will appear when you or the customer enter this base.",
       },
+      acquisition: {
+        title: "What should Bantico run?",
+        description:
+          "Choose the acquisition channels for this customer. Bantico will use this plan for a 30-day autopilot run once the required accounts are ready.",
+      },
       billing: {
         title: "Connect the paid Stripe subscription",
         description:
@@ -474,6 +504,35 @@ export default function CreateCustomerBasePanel({
 
         const existingBilling =
           readRecord(workspaceData.billing);
+
+        const workspaceAcquisition =
+          readRecord(workspaceData.acquisitionPlan);
+
+        const organisationAcquisition =
+          readRecord(organisationData.acquisitionPlan);
+
+        const existingAcquisition =
+          Object.keys(workspaceAcquisition).length > 0
+            ? workspaceAcquisition
+            : organisationAcquisition;
+
+        const existingLinkedInAcquisition =
+          readRecord(existingAcquisition.linkedin);
+
+        const existingRedditAcquisition =
+          readRecord(existingAcquisition.reddit);
+
+        const existingLinkedInDm =
+          readRecord(existingLinkedInAcquisition.dmOutreach);
+
+        const existingLinkedInPosting =
+          readRecord(existingLinkedInAcquisition.posting);
+
+        const existingRedditDm =
+          readRecord(existingRedditAcquisition.dmOutreach);
+
+        const existingRedditPosting =
+          readRecord(existingRedditAcquisition.posting);
 
         const rawOffering =
           Object.keys(workspaceOffering).length > 0
@@ -631,6 +690,19 @@ export default function CreateCustomerBasePanel({
               ? storedWorkspaceName
               : businessName;
           })(),
+          acquisition: {
+            durationDays: 30,
+            autopilot: true,
+            startWhenReady: true,
+            linkedinDmOutreach:
+              existingLinkedInDm.enabled === true,
+            linkedinPosting:
+              existingLinkedInPosting.enabled === true,
+            redditDmOutreach:
+              existingRedditDm.enabled === true,
+            redditPosting:
+              existingRedditPosting.enabled === true,
+          },
           billing: {
             stripeCustomerId:
               cleanString(existingBilling.stripeCustomerId),
@@ -660,10 +732,9 @@ export default function CreateCustomerBasePanel({
             existingBilling,
           });
 
-          // Editing an existing base is primarily an admin maintenance flow.
-          // Jump straight to Billing so legacy bases do not force the admin to
-          // re-enter onboarding fields that were never stored in Firestore.
-          setStep(EDIT_STEPS.findIndex((item) => item.id === "billing"));
+          // Acquisition is now the primary admin control for an existing base.
+          // Open here so the admin can immediately start/stop the selected channels.
+          setStep(EDIT_STEPS.findIndex((item) => item.id === "acquisition"));
         }
       } catch (cause) {
         if (!cancelled) {
@@ -709,6 +780,14 @@ export default function CreateCustomerBasePanel({
     setDraft((current) => ({
       ...current,
       offering: { ...current.offering, ...patch },
+    }));
+    if (error) setError("");
+  }
+
+  function patchAcquisition(patch: Partial<AcquisitionDraft>) {
+    setDraft((current) => ({
+      ...current,
+      acquisition: { ...current.acquisition, ...patch },
     }));
     if (error) setError("");
   }
@@ -820,6 +899,21 @@ export default function CreateCustomerBasePanel({
           return false;
         }
         return true;
+
+      case "acquisition": {
+        const selected =
+          draft.acquisition.linkedinDmOutreach ||
+          draft.acquisition.linkedinPosting ||
+          draft.acquisition.redditDmOutreach ||
+          draft.acquisition.redditPosting;
+
+        if (!selected) {
+          setError("Choose at least one acquisition channel for this customer.");
+          return false;
+        }
+
+        return true;
+      }
 
       case "billing": {
         if (!hasAnyBillingValue(draft.billing)) {
@@ -1040,6 +1134,83 @@ export default function CreateCustomerBasePanel({
       updatedBy: user.uid,
     };
 
+    const acquisitionEnabled =
+      draft.acquisition.linkedinDmOutreach ||
+      draft.acquisition.linkedinPosting ||
+      draft.acquisition.redditDmOutreach ||
+      draft.acquisition.redditPosting;
+
+    const acquisitionPlan = {
+      enabled: acquisitionEnabled,
+      autopilot: true,
+      controllerMode: "monthly_autopilot",
+      durationDays: 30,
+      startMode: "when_ready",
+      startWhenReady: true,
+      linkedin: {
+        dmOutreach: {
+          enabled: draft.acquisition.linkedinDmOutreach,
+
+          // LinkedIn first touch = connection request + personalized note.
+          // The first untouched lead is attempted immediately when outreach
+          // starts; the campaign worker continues with one new lead every
+          // 30 minutes, up to 28 outreach actions per day.
+          firstTouchMode: "connection_request_with_note",
+          immediateFirstTouch: true,
+          cadenceMinutes: 30,
+          dailyLimit: 28,
+
+          // Existing untouched leads are always worked before the autopilot
+          // discovers/refills additional prospects.
+          existingLeadsFirst: true,
+          refillWhenQueueLow: true,
+          refillThreshold: 28,
+          discoveryBatchSize: 30,
+
+          // One automated opener only. Once the invite + note is sent, Bantico
+          // records that person as contacted and leaves replies/follow-up manual.
+          automatedMessagesPerLead: 1,
+          autoFollowUpsEnabled: false,
+          manualFollowUps: true,
+          connectionNoteMaxChars: 300,
+        },
+        posting: {
+          enabled: draft.acquisition.linkedinPosting,
+        },
+      },
+      reddit: {
+        dmOutreach: {
+          enabled: draft.acquisition.redditDmOutreach,
+        },
+        posting: {
+          enabled: draft.acquisition.redditPosting,
+        },
+      },
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
+    const acquisitionControl = {
+      engineRunning: acquisitionEnabled,
+      leadDiscovery:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      campaigns:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      directOutreach:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      postOutreach:
+        draft.acquisition.linkedinPosting ||
+        draft.acquisition.redditPosting,
+      inboxSync:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
     setCreating(true);
     setError("");
 
@@ -1098,6 +1269,8 @@ export default function CreateCustomerBasePanel({
         createdByInternalAdmin: true,
         createdByUid: user.uid,
         customerOnboarding: onboarding,
+        acquisitionPlan,
+        acquisitionControl,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1133,6 +1306,8 @@ export default function CreateCustomerBasePanel({
         createdByInternalAdmin: true,
         createdByUid: user.uid,
         customerOnboarding: onboarding,
+        acquisitionPlan,
+        acquisitionControl,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1222,6 +1397,83 @@ export default function CreateCustomerBasePanel({
       researchProvider: offering.provider,
       researchModel: offering.model,
       researchedAt: offering.analyzed ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
+    const acquisitionEnabled =
+      draft.acquisition.linkedinDmOutreach ||
+      draft.acquisition.linkedinPosting ||
+      draft.acquisition.redditDmOutreach ||
+      draft.acquisition.redditPosting;
+
+    const acquisitionPlan = {
+      enabled: acquisitionEnabled,
+      autopilot: true,
+      controllerMode: "monthly_autopilot",
+      durationDays: 30,
+      startMode: "when_ready",
+      startWhenReady: true,
+      linkedin: {
+        dmOutreach: {
+          enabled: draft.acquisition.linkedinDmOutreach,
+
+          // LinkedIn first touch = connection request + personalized note.
+          // The first untouched lead is attempted immediately when outreach
+          // starts; the campaign worker continues with one new lead every
+          // 30 minutes, up to 28 outreach actions per day.
+          firstTouchMode: "connection_request_with_note",
+          immediateFirstTouch: true,
+          cadenceMinutes: 30,
+          dailyLimit: 28,
+
+          // Existing untouched leads are always worked before the autopilot
+          // discovers/refills additional prospects.
+          existingLeadsFirst: true,
+          refillWhenQueueLow: true,
+          refillThreshold: 28,
+          discoveryBatchSize: 30,
+
+          // One automated opener only. Once the invite + note is sent, Bantico
+          // records that person as contacted and leaves replies/follow-up manual.
+          automatedMessagesPerLead: 1,
+          autoFollowUpsEnabled: false,
+          manualFollowUps: true,
+          connectionNoteMaxChars: 300,
+        },
+        posting: {
+          enabled: draft.acquisition.linkedinPosting,
+        },
+      },
+      reddit: {
+        dmOutreach: {
+          enabled: draft.acquisition.redditDmOutreach,
+        },
+        posting: {
+          enabled: draft.acquisition.redditPosting,
+        },
+      },
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
+    const acquisitionControl = {
+      engineRunning: acquisitionEnabled,
+      leadDiscovery:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      campaigns:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      directOutreach:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
+      postOutreach:
+        draft.acquisition.linkedinPosting ||
+        draft.acquisition.redditPosting,
+      inboxSync:
+        draft.acquisition.linkedinDmOutreach ||
+        draft.acquisition.redditDmOutreach,
       updatedAt: serverTimestamp(),
       updatedBy: user.uid,
     };
@@ -1390,6 +1642,8 @@ export default function CreateCustomerBasePanel({
           industry: offering.industry || null,
           tools: draft.tools,
           usesNoTools,
+          acquisitionPlan,
+          acquisitionControl,
           ...(billingConfigured
             ? {
                 customerOnboarding:
@@ -1424,6 +1678,8 @@ export default function CreateCustomerBasePanel({
           industry: offering.industry || null,
           tools: draft.tools,
           usesNoTools,
+          acquisitionPlan,
+          acquisitionControl,
           ...(billingConfigured
             ? {
                 billing: nextBilling,
@@ -1645,6 +1901,12 @@ export default function CreateCustomerBasePanel({
                     ) : null}
                     {currentStep.id === "workspace" ? (
                       <WorkspaceStep draft={draft} patchDraft={patchDraft} />
+                    ) : null}
+                    {currentStep.id === "acquisition" ? (
+                      <AcquisitionStep
+                        draft={draft}
+                        patchAcquisition={patchAcquisition}
+                      />
                     ) : null}
                     {currentStep.id === "billing" ? (
                       <BillingStep
@@ -2252,6 +2514,155 @@ function WorkspaceStep({
   );
 }
 
+function AcquisitionStep({
+  draft,
+  patchAcquisition,
+}: {
+  draft: CreateBaseDraft;
+  patchAcquisition: (patch: Partial<AcquisitionDraft>) => void;
+}) {
+  const acquisition = draft.acquisition;
+
+  const options: Array<{
+    key:
+      | "linkedinDmOutreach"
+      | "linkedinPosting"
+      | "redditDmOutreach"
+      | "redditPosting";
+    title: string;
+    description: string;
+    badge: string;
+  }> = [
+    {
+      key: "linkedinDmOutreach",
+      title: "LinkedIn connection outreach",
+      description:
+        "Send a LinkedIn connection request with a personalized first-touch note. The first lead is attempted immediately, then one new lead every 30 minutes. Replies and follow-ups stay manual.",
+      badge: "28/day · 30m",
+    },
+    {
+      key: "linkedinPosting",
+      title: "LinkedIn posting",
+      description:
+        "Keep the customer's LinkedIn content pipeline running automatically during the monthly acquisition period.",
+      badge: "Automatic",
+    },
+    {
+      key: "redditDmOutreach",
+      title: "Reddit DM outreach",
+      description:
+        "Find relevant Reddit prospects and run direct first-touch outreach from the configured account.",
+      badge: "Automatic",
+    },
+    {
+      key: "redditPosting",
+      title: "Reddit posting",
+      description:
+        "Generate and publish or schedule targeted Reddit content for the customer's selected communities.",
+      badge: "Automatic",
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="rounded-[10px] border border-[#DDDDF0] bg-[#F8F8FF] p-4">
+        <div className="flex items-start gap-3">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[8px] bg-white text-[#625DDF] shadow-[0_0_0_1px_rgba(98,93,223,0.12)]">
+            <Sparkles className="h-4 w-4" />
+          </span>
+          <div>
+            <p className="text-[12.5px] font-[600] text-[#3D3B78]">
+              30-day acquisition autopilot
+            </p>
+            <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
+              Configure this customer once. Bantico will use the selected channels
+              for the full month and the backend controller can refill prospects
+              automatically when the ready queue gets low.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <FieldLabel>Channels Bantico should run</FieldLabel>
+        <div className="mt-2 grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+          {options.map((option) => {
+            const selected = acquisition[option.key];
+
+            return (
+              <button
+                key={option.key}
+                type="button"
+                aria-pressed={selected}
+                onClick={() =>
+                  patchAcquisition({
+                    [option.key]: !selected,
+                  } as Partial<AcquisitionDraft>)
+                }
+                className={`min-h-[132px] rounded-[10px] border p-4 text-left transition ${
+                  selected
+                    ? "border-[#B9B6FF] bg-[#F8F8FF] shadow-[0_0_0_1px_rgba(98,93,223,0.05)]"
+                    : "border-[#E5E5E8] bg-white hover:border-[#D4D4D8] hover:bg-[#FCFCFC]"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <span
+                    className={`grid h-5 w-5 shrink-0 place-items-center rounded-[5px] border ${
+                      selected
+                        ? "border-[#6D68E8] bg-[#6D68E8] text-white"
+                        : "border-[#D4D4D8] bg-white text-transparent"
+                    }`}
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="rounded-[5px] bg-[#F2F2F3] px-2 py-0.5 text-[10px] font-[550] text-[#85868B]">
+                    {option.badge}
+                  </span>
+                </div>
+
+                <p className="mt-3 text-[12.5px] font-[600] text-[#36373B]">
+                  {option.title}
+                </p>
+                <p className="mt-1 text-[11.5px] leading-[17px] text-[#85868B]">
+                  {option.description}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+        <div className="rounded-[9px] border border-[#E7E7E9] bg-white p-3.5">
+          <p className="text-[10px] font-[650] uppercase tracking-[0.06em] text-[#A0A1A6]">
+            Duration
+          </p>
+          <p className="mt-1.5 text-[12.5px] font-[550] text-[#3A3B40]">
+            30 days
+          </p>
+        </div>
+
+        <div className="rounded-[9px] border border-[#E7E7E9] bg-white p-3.5">
+          <p className="text-[10px] font-[650] uppercase tracking-[0.06em] text-[#A0A1A6]">
+            Start mode
+          </p>
+          <p className="mt-1.5 text-[12.5px] font-[550] text-[#3A3B40]">
+            Automatically when ready
+          </p>
+        </div>
+      </div>
+
+      <div className="rounded-[9px] border border-[#ECECEE] bg-[#FAFAFA] px-3.5 py-3 text-[11.5px] leading-[18px] text-[#85868B]">
+        This step stores the monthly acquisition plan on the customer Organisation
+        and WorkSpace. For LinkedIn connection outreach, Bantico uses existing
+        untouched leads first, sends the first connection request + note immediately
+        when outreach starts, then continues at the configured 30-minute cadence.
+        The backend controller refills the queue only when needed.
+      </div>
+    </div>
+  );
+}
+
 function BillingStep({
   draft,
   patchBilling,
@@ -2420,6 +2831,16 @@ function ReviewStep({
         />
         <SummaryCard label="Role" value={roleLabel(draft.professionalRole)} />
         <SummaryCard label="Team" value={teamSizeLabel(draft.teamSize)} />
+        <SummaryCard
+          label="Acquisition"
+          value={[
+            draft.acquisition.linkedinDmOutreach ? "LinkedIn DMs" : "",
+            draft.acquisition.linkedinPosting ? "LinkedIn posts" : "",
+            draft.acquisition.redditDmOutreach ? "Reddit DMs" : "",
+            draft.acquisition.redditPosting ? "Reddit posts" : "",
+          ].filter(Boolean).join(", ")}
+        />
+        <SummaryCard label="Autopilot" value="30 days" />
         {editing && hasAnyBillingValue(draft.billing) ? (
           <>
             <SummaryCard
@@ -2461,6 +2882,11 @@ function ReviewStep({
         <div className="mt-3 flex flex-col gap-2">
           <StatusRow label="Profile & business data" done />
           <StatusRow label="Workspace created" done />
+          <StatusRow
+            label="30-day acquisition autopilot"
+            done
+            copy="Starts when required accounts are ready"
+          />
           <StatusRow
             label="Customer access"
             done={

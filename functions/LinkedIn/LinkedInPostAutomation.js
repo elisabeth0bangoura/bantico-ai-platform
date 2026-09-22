@@ -31,6 +31,9 @@ const {
 const {
   onSchedule,
 } = require("firebase-functions/v2/scheduler");
+const {
+  isAcquisitionAllowed,
+} = require("../Acquisition/AcquisitionRuntime");
 
 if (!getApps().length) {
   initializeApp();
@@ -1583,6 +1586,34 @@ async function publishStoredPost({
   }
 
   try {
+    if (source === "scheduled") {
+      const gate =
+        await isAcquisitionAllowed(
+          ids,
+          "postOutreach",
+          "linkedin",
+        );
+
+      if (!gate.allowed) {
+        await postRef.set(
+          {
+            status: "scheduled",
+            publishLeaseExpiresAtMs: 0,
+            lastSkipReason: gate.reason,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        return {
+          success: false,
+          skipped: true,
+          reason: gate.reason,
+          postId: postRef.id,
+        };
+      }
+    }
+
     const result =
       await unipileCreateLinkedInPost({
         accountId,
@@ -2481,6 +2512,22 @@ const runLinkedInScheduledPosts =
         }
 
         try {
+          const acquisitionGate =
+            await isAcquisitionAllowed(
+              ids,
+              "postOutreach",
+              "linkedin",
+            );
+
+          if (!acquisitionGate.allowed) {
+            results.push({
+              postId: document.id,
+              skipped: true,
+              reason: acquisitionGate.reason,
+            });
+            continue;
+          }
+
           const automation =
             await getLinkedInPostAutomationState(
               ids,

@@ -2079,6 +2079,520 @@ async function saveLead(ids, leadId, leadData) {
   };
 }
 
+async function discoverLinkedInLeadsForWorkspace({
+  uid,
+  data = {},
+}) {
+  const request = {
+    data:
+      data && typeof data === "object"
+        ? data
+        : {},
+  };
+
+const ids = readWorkspaceIds(request.data);
+
+const workspaceSnapshot =
+  await checkWorkspaceAccess(uid, ids);
+
+const workspaceData =
+  workspaceSnapshot.data() || {};
+
+const profile =
+  normalizeBusinessProfile(
+    workspaceData,
+  );
+
+if (!hasUsefulKnowledge(profile)) {
+  throw new HttpsError(
+    "failed-precondition",
+    "Add your business and ideal customer information in Settings > Knowledge first.",
+  );
+}
+
+const {
+  accountId,
+  usingAdminAccount,
+  connectionWorkspaceIds,
+} = await resolveLinkedInDiscoveryAccount(
+  uid,
+  ids,
+);
+
+const strategy =
+  buildSearchStrategy(profile);
+
+if (!strategy.searches.length) {
+  throw new HttpsError(
+    "failed-precondition",
+    "Bantico could not build a LinkedIn search from the saved Knowledge.",
+  );
+}
+
+const maxSearches =
+  clampInteger(
+    request.data?.maxSearches,
+    DEFAULT_MAX_SEARCHES,
+    1,
+    24,
+  );
+
+const maxResults =
+  clampInteger(
+    request.data?.maxResults,
+    DEFAULT_MAX_RESULTS,
+    1,
+    50,
+  );
+
+const selectedSearches =
+  strategy.searches.slice(
+    0,
+    maxSearches,
+  );
+
+// Discovery is cumulative. A run should add up to `maxResults` NEW people,
+// not keep re-processing the same first 30 LinkedIn profiles forever.
+// The Leads page itself has no 30-person cap; this set lets discovery skip
+// documents already saved in this workspace before spending enrichment calls.
+const existingLeadsSnapshot =
+  await leadsCollectionRef(ids).get();
+
+const existingLeadIds = new Set(
+  existingLeadsSnapshot.docs.map(
+    (document) => document.id,
+  ),
+);
+
+const existingLeadCountAtStart =
+  existingLeadIds.size;
+
+const runRef =
+  discoveryRunsCollectionRef(ids).doc();
+
+await runRef.set({
+  source: "linkedin",
+  provider: "unipile",
+  status: "running",
+  createdAt:
+    FieldValue.serverTimestamp(),
+  updatedAt:
+    FieldValue.serverTimestamp(),
+  createdByUid: uid,
+
+  // Keep discovery attribution clear: Admin mode can search LinkedIn
+  // through Bantico's connected admin account while saving leads into
+  // this customer's workspace.
+  linkedInConnectionScope:
+    usingAdminAccount ? "admin" : "workspace",
+  linkedInConnectionOrganisationId:
+    connectionWorkspaceIds.organisationId,
+  linkedInConnectionWorkspaceId:
+    connectionWorkspaceIds.workspaceId,
+
+  searchSignals: selectedSearches,
+  targetCustomers:
+    profile.targetCustomers,
+  targetDetails:
+    profile.targetDetails,
+  countries: profile.countries,
+  countryFilterRequired:
+    profile.countries.length > 0,
+  decisionMakerRoles:
+    strategy.roles,
+  qualificationVersion:
+    "knowledge-segment-current-role-v4-cumulative",
+  requestedNewResultCount:
+    maxResults,
+  existingLeadCountAtStart,
+
+  rawResultCount: 0,
+  resultCount: 0,
+  existingCandidatesSkipped: 0,
+});
+
+try {
+  const locationIds =
+    await resolveLocationIds(
+      accountId,
+      profile.countries,
+    );
+
+  const locationFilterApplied =
+    locationIds.length > 0;
+
+  const rawResults = [];
+  const seenRaw = new Set();
+  let existingCandidatesSkipped = 0;
+  let raceDuplicatesSkipped = 0;
+
+  const rawResultLimit =
+    Math.max(
+      maxResults * MAX_RAW_RESULT_MULTIPLIER,
+      50,
+    );
+
+  for (const searchQuery of selectedSearches) {
+    if (
+      rawResults.length >=
+      rawResultLimit
+    ) {
+      break;
+    }
+
+    const searchItems =
+      await searchClassicPeoplePages({
+        accountId,
+        keywords: searchQuery,
+        locationIds,
+        maxPages:
+          DEFAULT_SEARCH_PAGES,
+      });
+
+    for (const item of searchItems) {
+      const key =
+        clean(item.id) ||
+        clean(item.profile_url) ||
+        clean(
+          item.public_profile_url,
+        ) ||
+        `${clean(item.name)}|${clean(item.headline)}`;
+
+      if (!key || seenRaw.has(key)) {
+        continue;
+      }
+
+      seenRaw.add(key);
+
+      const leadId =
+        linkedinLeadId(item);
+
+      if (existingLeadIds.has(leadId)) {
+        existingCandidatesSkipped += 1;
+        continue;
+      }
+
+      const rawMatch =
+        calculateMatch({
+          item,
+          strategy,
+          profile,
+          countries:
+            profile.countries,
+          locationFilterApplied,
+        });
+
+      rawResults.push({
+        item,
+        searchQuery,
+        rawMatch,
+      });
+
+      if (
+        rawResults.length >=
+        rawResultLimit
+      ) {
+        break;
+      }
+    }
+  }
+
+  // Do NOT reject candidates before profile enrichment.
+  // LinkedIn Classic search results are sparse and often do not include the
+  // current company/current_positions. The previous code applied the strict
+  // target gate here, which discarded valid principals/directors before we
+  // ever loaded their actual profile.
+  rawResults.sort(
+    (a, b) =>
+      b.rawMatch.score -
+      a.rawMatch.score,
+  );
+
+  const enrichmentLimit =
+    Math.min(
+      rawResults.length,
+      Math.max(
+        maxResults *
+          MAX_ENRICHMENT_MULTIPLIER,
+        40,
+      ),
+    );
+
+  const candidates =
+    rawResults.slice(
+      0,
+      enrichmentLimit,
+    );
+
+  const saved = [];
+  const companyCache = new Map();
+
+  for (const candidate of candidates) {
+    if (saved.length >= maxResults) {
+      break;
+    }
+
+    const leadId =
+      linkedinLeadId(
+        candidate.item,
+      );
+
+    // This is normally already filtered above. Keep the guard here too so
+    // a lead added while the run is in progress never consumes a new-lead slot.
+    if (existingLeadIds.has(leadId)) {
+      existingCandidatesSkipped += 1;
+      continue;
+    }
+
+    const linkedInProfile =
+      await retrieveClassicLinkedInProfile(
+        accountId,
+        candidate.item,
+      );
+
+    const companyIdentifier =
+      currentCompanyIdentifier(
+        candidate.item,
+        linkedInProfile &&
+          typeof linkedInProfile === "object"
+          ? linkedInProfile
+          : {},
+      );
+
+    let linkedInCompany = null;
+
+    if (companyIdentifier) {
+      if (
+        companyCache.has(
+          companyIdentifier,
+        )
+      ) {
+        linkedInCompany =
+          companyCache.get(
+            companyIdentifier,
+          );
+      } else {
+        linkedInCompany =
+          await retrieveClassicLinkedInCompany(
+            accountId,
+            companyIdentifier,
+          );
+
+        companyCache.set(
+          companyIdentifier,
+          linkedInCompany,
+        );
+      }
+    }
+
+    const finalMatch =
+      calculateMatch({
+        item: candidate.item,
+        strategy,
+        profile,
+        countries:
+          profile.countries,
+        locationFilterApplied,
+        profileData:
+          linkedInProfile &&
+          typeof linkedInProfile === "object"
+            ? linkedInProfile
+            : null,
+        companyData:
+          linkedInCompany &&
+          typeof linkedInCompany === "object"
+            ? linkedInCompany
+            : null,
+      });
+
+    // Strict quality gate: the person must currently be a relevant
+    // decision-maker, work at the target organisation type, and match the
+    // workspace country when one is configured.
+    if (
+      strategy.roles.length &&
+      !finalMatch.roleMatch
+    ) {
+      continue;
+    }
+
+    if (
+      strategy.targets.length &&
+      !finalMatch.targetMatch
+    ) {
+      continue;
+    }
+
+    if (
+      profile.countries.length &&
+      !finalMatch.countryMatch
+    ) {
+      continue;
+    }
+
+    const leadData =
+      normalizedLeadFromItem({
+        item: candidate.item,
+        profile:
+          linkedInProfile,
+        companyProfile:
+          linkedInCompany,
+        match: finalMatch,
+        searchQuery:
+          candidate.searchQuery,
+        discoveryRunId:
+          runRef.id,
+      });
+
+    const writeResult =
+      await saveLead(
+        ids,
+        leadId,
+        leadData,
+      );
+
+    // `maxResults` means NEW leads. If another request created this same
+    // document between our initial snapshot and this write, do not count it
+    // toward the 30-new-leads target.
+    if (!writeResult.created) {
+      existingLeadIds.add(leadId);
+      raceDuplicatesSkipped += 1;
+      continue;
+    }
+
+    existingLeadIds.add(leadId);
+
+    saved.push({
+      id: leadId,
+      created: true,
+      displayName:
+        leadData.displayName,
+      headline:
+        leadData.headline,
+      location:
+        leadData.location,
+      linkedinProfileUrl:
+        leadData.linkedinProfileUrl,
+      avatarUrl:
+        leadData.avatarUrl,
+      jobTitle:
+        leadData.jobTitle,
+      companyName:
+        leadData.companyName,
+      companyIndustry:
+        leadData.companyIndustry,
+      targetSegment:
+        leadData.targetSegment,
+      summary:
+        leadData.summary,
+      matchScore:
+        leadData.matchScore,
+      whyTheyMatch:
+        leadData.whyTheyMatch,
+      searchQuery:
+        candidate.searchQuery,
+    });
+  }
+
+  await runRef.set(
+    {
+      status: "completed",
+      rawResultCount:
+        rawResults.length,
+      // resultCount is intentionally NEW leads created in this run.
+      resultCount:
+        saved.length,
+      newResultCount:
+        saved.length,
+      existingCandidatesSkipped,
+      raceDuplicatesSkipped,
+      totalLeadCountAfterRun:
+        existingLeadIds.size,
+      locationIds,
+      locationFilterApplied,
+      countries:
+        profile.countries,
+      completedAt:
+        FieldValue.serverTimestamp(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
+  return {
+    success: true,
+    source: "linkedin",
+    discoveryRunId:
+      runRef.id,
+
+    knowledge: {
+      offering:
+        profile.offering,
+      targetCustomers:
+        profile.targetCustomers,
+      targetDetails:
+        profile.targetDetails,
+      countries:
+        profile.countries,
+      decisionMakerRoles:
+        strategy.roles,
+    },
+
+    searches:
+      selectedSearches,
+
+    rawResultCount:
+      rawResults.length,
+
+    // Number of NEW Firestore lead documents created in this run.
+    resultCount:
+      saved.length,
+    newResultCount:
+      saved.length,
+    requestedNewResultCount:
+      maxResults,
+    existingLeadCountAtStart,
+    existingCandidatesSkipped,
+    raceDuplicatesSkipped,
+    totalLeadCountAfterRun:
+      existingLeadIds.size,
+
+    leads: saved,
+  };
+} catch (error) {
+  console.error(
+    "discoverLinkedInLeads failed",
+    error,
+  );
+
+  await runRef.set(
+    {
+      status: "failed",
+      error:
+        error instanceof Error
+          ? error.message
+          : "Unknown error",
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
+  if (error instanceof HttpsError) {
+    throw error;
+  }
+
+  throw new HttpsError(
+    "internal",
+    "Bantico could not discover LinkedIn leads.",
+  );
+}
+}
+
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
@@ -2088,506 +2602,13 @@ exports.discoverLinkedInLeads = onCall(
   },
   async (request) => {
     const uid = requireUser(request);
-    const ids = readWorkspaceIds(request.data);
 
-    const workspaceSnapshot =
-      await checkWorkspaceAccess(uid, ids);
-
-    const workspaceData =
-      workspaceSnapshot.data() || {};
-
-    const profile =
-      normalizeBusinessProfile(
-        workspaceData,
-      );
-
-    if (!hasUsefulKnowledge(profile)) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Add your business and ideal customer information in Settings > Knowledge first.",
-      );
-    }
-
-    const {
-      accountId,
-      usingAdminAccount,
-      connectionWorkspaceIds,
-    } = await resolveLinkedInDiscoveryAccount(
+    return discoverLinkedInLeadsForWorkspace({
       uid,
-      ids,
-    );
-
-    const strategy =
-      buildSearchStrategy(profile);
-
-    if (!strategy.searches.length) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Bantico could not build a LinkedIn search from the saved Knowledge.",
-      );
-    }
-
-    const maxSearches =
-      clampInteger(
-        request.data?.maxSearches,
-        DEFAULT_MAX_SEARCHES,
-        1,
-        24,
-      );
-
-    const maxResults =
-      clampInteger(
-        request.data?.maxResults,
-        DEFAULT_MAX_RESULTS,
-        1,
-        50,
-      );
-
-    const selectedSearches =
-      strategy.searches.slice(
-        0,
-        maxSearches,
-      );
-
-    // Discovery is cumulative. A run should add up to `maxResults` NEW people,
-    // not keep re-processing the same first 30 LinkedIn profiles forever.
-    // The Leads page itself has no 30-person cap; this set lets discovery skip
-    // documents already saved in this workspace before spending enrichment calls.
-    const existingLeadsSnapshot =
-      await leadsCollectionRef(ids).get();
-
-    const existingLeadIds = new Set(
-      existingLeadsSnapshot.docs.map(
-        (document) => document.id,
-      ),
-    );
-
-    const existingLeadCountAtStart =
-      existingLeadIds.size;
-
-    const runRef =
-      discoveryRunsCollectionRef(ids).doc();
-
-    await runRef.set({
-      source: "linkedin",
-      provider: "unipile",
-      status: "running",
-      createdAt:
-        FieldValue.serverTimestamp(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-      createdByUid: uid,
-
-      // Keep discovery attribution clear: Admin mode can search LinkedIn
-      // through Bantico's connected admin account while saving leads into
-      // this customer's workspace.
-      linkedInConnectionScope:
-        usingAdminAccount ? "admin" : "workspace",
-      linkedInConnectionOrganisationId:
-        connectionWorkspaceIds.organisationId,
-      linkedInConnectionWorkspaceId:
-        connectionWorkspaceIds.workspaceId,
-
-      searchSignals: selectedSearches,
-      targetCustomers:
-        profile.targetCustomers,
-      targetDetails:
-        profile.targetDetails,
-      countries: profile.countries,
-      countryFilterRequired:
-        profile.countries.length > 0,
-      decisionMakerRoles:
-        strategy.roles,
-      qualificationVersion:
-        "knowledge-segment-current-role-v4-cumulative",
-      requestedNewResultCount:
-        maxResults,
-      existingLeadCountAtStart,
-
-      rawResultCount: 0,
-      resultCount: 0,
-      existingCandidatesSkipped: 0,
+      data: request.data,
     });
-
-    try {
-      const locationIds =
-        await resolveLocationIds(
-          accountId,
-          profile.countries,
-        );
-
-      const locationFilterApplied =
-        locationIds.length > 0;
-
-      const rawResults = [];
-      const seenRaw = new Set();
-      let existingCandidatesSkipped = 0;
-      let raceDuplicatesSkipped = 0;
-
-      const rawResultLimit =
-        Math.max(
-          maxResults * MAX_RAW_RESULT_MULTIPLIER,
-          50,
-        );
-
-      for (const searchQuery of selectedSearches) {
-        if (
-          rawResults.length >=
-          rawResultLimit
-        ) {
-          break;
-        }
-
-        const searchItems =
-          await searchClassicPeoplePages({
-            accountId,
-            keywords: searchQuery,
-            locationIds,
-            maxPages:
-              DEFAULT_SEARCH_PAGES,
-          });
-
-        for (const item of searchItems) {
-          const key =
-            clean(item.id) ||
-            clean(item.profile_url) ||
-            clean(
-              item.public_profile_url,
-            ) ||
-            `${clean(item.name)}|${clean(item.headline)}`;
-
-          if (!key || seenRaw.has(key)) {
-            continue;
-          }
-
-          seenRaw.add(key);
-
-          const leadId =
-            linkedinLeadId(item);
-
-          if (existingLeadIds.has(leadId)) {
-            existingCandidatesSkipped += 1;
-            continue;
-          }
-
-          const rawMatch =
-            calculateMatch({
-              item,
-              strategy,
-              profile,
-              countries:
-                profile.countries,
-              locationFilterApplied,
-            });
-
-          rawResults.push({
-            item,
-            searchQuery,
-            rawMatch,
-          });
-
-          if (
-            rawResults.length >=
-            rawResultLimit
-          ) {
-            break;
-          }
-        }
-      }
-
-      // Do NOT reject candidates before profile enrichment.
-      // LinkedIn Classic search results are sparse and often do not include the
-      // current company/current_positions. The previous code applied the strict
-      // target gate here, which discarded valid principals/directors before we
-      // ever loaded their actual profile.
-      rawResults.sort(
-        (a, b) =>
-          b.rawMatch.score -
-          a.rawMatch.score,
-      );
-
-      const enrichmentLimit =
-        Math.min(
-          rawResults.length,
-          Math.max(
-            maxResults *
-              MAX_ENRICHMENT_MULTIPLIER,
-            40,
-          ),
-        );
-
-      const candidates =
-        rawResults.slice(
-          0,
-          enrichmentLimit,
-        );
-
-      const saved = [];
-      const companyCache = new Map();
-
-      for (const candidate of candidates) {
-        if (saved.length >= maxResults) {
-          break;
-        }
-
-        const leadId =
-          linkedinLeadId(
-            candidate.item,
-          );
-
-        // This is normally already filtered above. Keep the guard here too so
-        // a lead added while the run is in progress never consumes a new-lead slot.
-        if (existingLeadIds.has(leadId)) {
-          existingCandidatesSkipped += 1;
-          continue;
-        }
-
-        const linkedInProfile =
-          await retrieveClassicLinkedInProfile(
-            accountId,
-            candidate.item,
-          );
-
-        const companyIdentifier =
-          currentCompanyIdentifier(
-            candidate.item,
-            linkedInProfile &&
-              typeof linkedInProfile === "object"
-              ? linkedInProfile
-              : {},
-          );
-
-        let linkedInCompany = null;
-
-        if (companyIdentifier) {
-          if (
-            companyCache.has(
-              companyIdentifier,
-            )
-          ) {
-            linkedInCompany =
-              companyCache.get(
-                companyIdentifier,
-              );
-          } else {
-            linkedInCompany =
-              await retrieveClassicLinkedInCompany(
-                accountId,
-                companyIdentifier,
-              );
-
-            companyCache.set(
-              companyIdentifier,
-              linkedInCompany,
-            );
-          }
-        }
-
-        const finalMatch =
-          calculateMatch({
-            item: candidate.item,
-            strategy,
-            profile,
-            countries:
-              profile.countries,
-            locationFilterApplied,
-            profileData:
-              linkedInProfile &&
-              typeof linkedInProfile === "object"
-                ? linkedInProfile
-                : null,
-            companyData:
-              linkedInCompany &&
-              typeof linkedInCompany === "object"
-                ? linkedInCompany
-                : null,
-          });
-
-        // Strict quality gate: the person must currently be a relevant
-        // decision-maker, work at the target organisation type, and match the
-        // workspace country when one is configured.
-        if (
-          strategy.roles.length &&
-          !finalMatch.roleMatch
-        ) {
-          continue;
-        }
-
-        if (
-          strategy.targets.length &&
-          !finalMatch.targetMatch
-        ) {
-          continue;
-        }
-
-        if (
-          profile.countries.length &&
-          !finalMatch.countryMatch
-        ) {
-          continue;
-        }
-
-        const leadData =
-          normalizedLeadFromItem({
-            item: candidate.item,
-            profile:
-              linkedInProfile,
-            companyProfile:
-              linkedInCompany,
-            match: finalMatch,
-            searchQuery:
-              candidate.searchQuery,
-            discoveryRunId:
-              runRef.id,
-          });
-
-        const writeResult =
-          await saveLead(
-            ids,
-            leadId,
-            leadData,
-          );
-
-        // `maxResults` means NEW leads. If another request created this same
-        // document between our initial snapshot and this write, do not count it
-        // toward the 30-new-leads target.
-        if (!writeResult.created) {
-          existingLeadIds.add(leadId);
-          raceDuplicatesSkipped += 1;
-          continue;
-        }
-
-        existingLeadIds.add(leadId);
-
-        saved.push({
-          id: leadId,
-          created: true,
-          displayName:
-            leadData.displayName,
-          headline:
-            leadData.headline,
-          location:
-            leadData.location,
-          linkedinProfileUrl:
-            leadData.linkedinProfileUrl,
-          avatarUrl:
-            leadData.avatarUrl,
-          jobTitle:
-            leadData.jobTitle,
-          companyName:
-            leadData.companyName,
-          companyIndustry:
-            leadData.companyIndustry,
-          targetSegment:
-            leadData.targetSegment,
-          summary:
-            leadData.summary,
-          matchScore:
-            leadData.matchScore,
-          whyTheyMatch:
-            leadData.whyTheyMatch,
-          searchQuery:
-            candidate.searchQuery,
-        });
-      }
-
-      await runRef.set(
-        {
-          status: "completed",
-          rawResultCount:
-            rawResults.length,
-          // resultCount is intentionally NEW leads created in this run.
-          resultCount:
-            saved.length,
-          newResultCount:
-            saved.length,
-          existingCandidatesSkipped,
-          raceDuplicatesSkipped,
-          totalLeadCountAfterRun:
-            existingLeadIds.size,
-          locationIds,
-          locationFilterApplied,
-          countries:
-            profile.countries,
-          completedAt:
-            FieldValue.serverTimestamp(),
-          updatedAt:
-            FieldValue.serverTimestamp(),
-        },
-        {
-          merge: true,
-        },
-      );
-
-      return {
-        success: true,
-        source: "linkedin",
-        discoveryRunId:
-          runRef.id,
-
-        knowledge: {
-          offering:
-            profile.offering,
-          targetCustomers:
-            profile.targetCustomers,
-          targetDetails:
-            profile.targetDetails,
-          countries:
-            profile.countries,
-          decisionMakerRoles:
-            strategy.roles,
-        },
-
-        searches:
-          selectedSearches,
-
-        rawResultCount:
-          rawResults.length,
-
-        // Number of NEW Firestore lead documents created in this run.
-        resultCount:
-          saved.length,
-        newResultCount:
-          saved.length,
-        requestedNewResultCount:
-          maxResults,
-        existingLeadCountAtStart,
-        existingCandidatesSkipped,
-        raceDuplicatesSkipped,
-        totalLeadCountAfterRun:
-          existingLeadIds.size,
-
-        leads: saved,
-      };
-    } catch (error) {
-      console.error(
-        "discoverLinkedInLeads failed",
-        error,
-      );
-
-      await runRef.set(
-        {
-          status: "failed",
-          error:
-            error instanceof Error
-              ? error.message
-              : "Unknown error",
-          updatedAt:
-            FieldValue.serverTimestamp(),
-        },
-        {
-          merge: true,
-        },
-      );
-
-      if (error instanceof HttpsError) {
-        throw error;
-      }
-
-      throw new HttpsError(
-        "internal",
-        "Bantico could not discover LinkedIn leads.",
-      );
-    }
   },
 );
+
+exports.discoverLinkedInLeadsForWorkspace =
+  discoverLinkedInLeadsForWorkspace;

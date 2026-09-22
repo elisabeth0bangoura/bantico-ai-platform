@@ -332,6 +332,37 @@ function dashboardNumber(value: unknown) {
   return Number.isFinite(number) && number >= 0 ? number : 0;
 }
 
+/*
+ * A LinkedIn connection request + personalized note is Bantico's successful
+ * automated first touch, so it counts as sent outreach just like a DM.
+ */
+const DASHBOARD_SENT_OUTREACH_STATUSES =
+  new Set([
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "delivered",
+    "success",
+    "succeeded",
+    "completed",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ]);
+
+function isDashboardSentOutreachStatus(
+  value: unknown,
+) {
+  return DASHBOARD_SENT_OUTREACH_STATUSES.has(
+    cleanDashboardString(value)
+      .toLowerCase(),
+  );
+}
+
 function dashboardOptionalNumber(
   ...values: unknown[]
 ): number | null {
@@ -623,6 +654,17 @@ function toDashboardLead(
   const username = String(
     raw.redditUsername ||
       raw.username ||
+      raw.linkedinPublicIdentifier ||
+      raw.publicIdentifier ||
+      raw.displayName ||
+      raw.fullName ||
+      raw.name ||
+      [
+        raw.firstName,
+        raw.lastName,
+      ]
+        .filter(Boolean)
+        .join(" ") ||
       "",
   )
     .trim()
@@ -640,7 +682,18 @@ function toDashboardLead(
     id,
     redditUsername: username,
     displayName:
-      String(raw.displayName || username).trim() || username,
+      String(
+        raw.displayName ||
+          raw.fullName ||
+          raw.name ||
+          [
+            raw.firstName,
+            raw.lastName,
+          ]
+            .filter(Boolean)
+            .join(" ") ||
+          username,
+      ).trim() || username,
     avatarUrl:
       typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
         ? raw.avatarUrl.trim()
@@ -674,7 +727,18 @@ function toDashboardLead(
       dashboardToMillis(
         raw.outreachSentAt ||
           raw.sentAt ||
-          raw.lastOutreachAt,
+          raw.lastOutreachAt ||
+          raw.everContactedAt ||
+          raw.linkedinInviteSentAt ||
+          raw.connectionRequestSentAt ||
+          raw.inviteSentAt ||
+          (
+            isDashboardSentOutreachStatus(
+              raw.outreachStatus,
+            )
+              ? raw.updatedAt
+              : null
+          ),
       ),
     lastReplyText,
     lastReplyAtMs: dashboardToMillis(
@@ -3895,7 +3959,7 @@ function Metrics({
   stats: DashboardStats;
 }) {
   const metrics = [
-    ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
+    ["Outreach sent", String(stats.dmsSent), "", "green", "positive"],
     ["Posts published", String(stats.postsPublished), "", "purple", "neutral"],
     ["Comments posted", String(stats.commentsPosted), "", "gray", "neutral"],
     ["Replies", String(stats.replies), "", "gray", "positive"],
@@ -6527,9 +6591,9 @@ export default function BanticoVisitorsFull() {
             .filter(
               (lead) =>
                 Boolean(
-                  lead.redditUsername,
-                ) &&
-                lead.matchScore >= 80,
+                  lead.redditUsername ||
+                  lead.displayName,
+                ),
             )
             .sort(
               (first, second) =>
@@ -6695,7 +6759,17 @@ export default function BanticoVisitorsFull() {
                       normalizeDashboardRedditUsername(
                         data.redditUsername ||
                           data.username ||
-                          data.displayName,
+                          data.linkedinPublicIdentifier ||
+                          data.publicIdentifier ||
+                          data.displayName ||
+                          data.fullName ||
+                          data.name ||
+                          [
+                            data.firstName,
+                            data.lastName,
+                          ]
+                            .filter(Boolean)
+                            .join(" "),
                       );
 
                     if (!username) {
@@ -6722,7 +6796,19 @@ export default function BanticoVisitorsFull() {
                         dashboardToMillis(
                           data.outreachSentAt ||
                             data.sentAt ||
-                            data.lastOutreachAt,
+                            data.lastOutreachAt ||
+                            data.everContactedAt ||
+                            data.linkedinInviteSentAt ||
+                            data.connectionRequestSentAt ||
+                            data.inviteSentAt ||
+                            data.requestedAt ||
+                            (
+                              isDashboardSentOutreachStatus(
+                                data.outreachStatus,
+                              )
+                                ? data.updatedAt
+                                : null
+                            ),
                         ),
                     };
                   })
@@ -6854,8 +6940,9 @@ export default function BanticoVisitorsFull() {
                   })
                   .filter(
                     (item) =>
-                      item.status ===
-                        "sent" &&
+                      isDashboardSentOutreachStatus(
+                        item.status,
+                      ) &&
                       item.sentAtMs > 0,
                   );
 
@@ -7984,7 +8071,9 @@ export default function BanticoVisitorsFull() {
     .flat()
     .forEach((outreach) => {
       if (
-        outreach.status !== "sent" ||
+        !isDashboardSentOutreachStatus(
+          outreach.status,
+        ) ||
         !outreach.sentAtMs
       ) {
         return;
@@ -8052,7 +8141,9 @@ export default function BanticoVisitorsFull() {
     .forEach((lead) => {
       if (
         !lead.outreachSentAtMs &&
-        lead.outreachStatus !== "sent"
+        !isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
       ) {
         return;
       }
@@ -9443,27 +9534,27 @@ export default function BanticoVisitorsFull() {
               <div className="sb-channel-grid">
                 <ChannelPerformanceCard
                   title="Direct outreach"
-                  description="One-to-one Reddit outreach that mentions your brand, product or website."
+                  description="One-to-one outreach across the enabled acquisition channels."
                   href="/inbox/chats"
                   actionLabel="Open inbox"
                   metrics={[
                     {
-                      label: "DMs sent",
+                      label: "Outreach sent",
                       value: String(
-                        directOutreachSent,
+                        dashboardStats.prospectsContacted,
                       ),
                     },
                     {
                       label: "Replies",
                       value: String(
-                        directOutreachReplies,
+                        dashboardStats.replies,
                       ),
                     },
                     {
                       label: "Reply rate",
                       value: `${
-                        directOutreachReplyRate.toFixed(
-                          directOutreachReplyRate % 1 === 0
+                        dashboardStats.replyRate.toFixed(
+                          dashboardStats.replyRate % 1 === 0
                             ? 0
                             : 1,
                         )
@@ -9472,7 +9563,7 @@ export default function BanticoVisitorsFull() {
                     {
                       label: "Interested",
                       value: String(
-                        directOutreachInterested,
+                        dashboardStats.interested,
                       ),
                     },
                   ]}

@@ -380,7 +380,13 @@ export default function LeadDecisionPanel({
 
           {lead.whyTheyMatch ? (
             <DetailSection title="Why Bantico selected this person">
-              {lead.whyTheyMatch}
+              {isLinkedIn && roleLine ? (
+                <p className="m-0 mb-2 text-black/55">
+                  Current LinkedIn role: {roleLine}
+                  {lead.location ? ` · ${lead.location}` : ""}
+                </p>
+              ) : null}
+              <p className="m-0">{lead.whyTheyMatch}</p>
             </DetailSection>
           ) : null}
 

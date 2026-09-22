@@ -53,6 +53,86 @@ type LeadEvidence = {
   matchScore?: number;
 };
 
+type LinkedInKeyPerson = {
+  leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
+};
+
+
+type ImportLinkedInPerson = {
+  id: string;
+  linkedinId?: string | null;
+  linkedinPublicIdentifier?: string | null;
+  linkedinProfileUrl?: string | null;
+  profileUrl?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  displayName: string;
+  headline?: string | null;
+  location?: string | null;
+  summary?: string | null;
+  about?: string | null;
+  jobTitle?: string | null;
+  companyName?: string | null;
+  companyId?: string | null;
+  companyLogoUrl?: string | null;
+  avatarUrl?: string | null;
+  publicPictureUrl?: string | null;
+  profilePictureUrl?: string | null;
+  followerCount?: number | null;
+  connectionsCount?: number | null;
+  networkDistance?: string | null;
+  websites?: string[];
+  currentRole?: Record<string, unknown> | null;
+  workExperience?: Array<Record<string, unknown>>;
+  education?: Array<Record<string, unknown>>;
+  matchScore?: number;
+  whyTheyMatch?: string | null;
+  matchedSearchQuery?: string | null;
+  sourceRowIndex: number;
+  sourceFacilityName: string;
+  sourceOrganisationLocation?: string | null;
+  sourceOrganisationWebsite?: string | null;
+  enrichmentType?: string;
+  sourceType?: string | null;
+  contactSource?: string | null;
+  sourceUrl?: string | null;
+  emailAddress?: string | null;
+  phoneNumber?: string | null;
+  hasLinkedIn?: boolean;
+};
+
+type ImportEnrichmentOrganisation = {
+  sourceRowIndex: number;
+  organisationName: string;
+  location?: string | null;
+  website?: string | null;
+  people: ImportLinkedInPerson[];
+  searchesRun?: number;
+  profileLookups?: number;
+};
+
+type ImportLinkedInEnrichmentResponse = {
+  success?: boolean;
+  source?: string;
+  mode?: string;
+  organisationsProcessed?: number;
+  peopleFound?: number;
+  organisationsWithoutMatch?: number;
+  searchesRun?: number;
+  profileLookups?: number;
+  organisations?: ImportEnrichmentOrganisation[];
+  people?: ImportLinkedInPerson[];
+  failedFacilities?: number;
+  failedFacilityNames?: string[];
+};
+
+type ImportEnrichmentProgress = {
+  processed: number;
+  total: number;
+  peopleFound: number;
+  failed: number;
+};
+
 type RedditLead = {
   id: string;
   username: string;
@@ -115,6 +195,13 @@ type RedditLead = {
   website?: string;
   phoneNumber?: string;
   importedData?: Record<string, string>;
+  keyPeople?: LinkedInKeyPerson[];
+  keyPeopleCount?: number;
+  keyPeopleEnrichmentStatus?: string;
+  keyPeopleEnrichedAtMs?: number;
+  keyPersonForLeadId?: string;
+  sourceFacilityName?: string;
+  enrichmentType?: string;
 
   interactionEvents?: LeadInteractionEvent[];
 };
@@ -1700,6 +1787,97 @@ img {
   line-height:16px;
 }
 
+
+.prospect-import-enrichment-result {
+  margin-top:10px;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:8px;
+  overflow:hidden;
+  background:#fff;
+}
+
+.prospect-import-enrichment-summary {
+  padding:10px 12px;
+  border-bottom:1px solid rgba(24,25,37,.07);
+  background:#fafafa;
+  color:#55555c;
+  font-size:11px;
+  line-height:17px;
+}
+
+.prospect-import-enrichment-list {
+  max-height:180px;
+  overflow:auto;
+}
+
+.prospect-import-enrichment-person {
+  display:flex;
+  align-items:center;
+  gap:9px;
+  padding:9px 12px;
+  border-top:1px solid rgba(24,25,37,.055);
+}
+
+.prospect-import-enrichment-person:first-child {
+  border-top:0;
+}
+
+.prospect-import-enrichment-avatar {
+  width:26px;
+  height:26px;
+  flex:0 0 26px;
+  overflow:hidden;
+  border-radius:999px;
+  background:#f1f1f1;
+  object-fit:cover;
+}
+
+.prospect-import-enrichment-copy {
+  min-width:0;
+  flex:1;
+}
+
+.prospect-import-enrichment-name {
+  overflow:hidden;
+  color:#24242a;
+  font-size:11px;
+  line-height:15px;
+  font-weight:600;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.prospect-import-enrichment-meta {
+  overflow:hidden;
+  margin-top:1px;
+  color:#84848a;
+  font-size:10px;
+  line-height:14px;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.prospect-import-enrich {
+  height:34px;
+  padding:0 13px;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:7px;
+  background:#181925;
+  color:#fff;
+  font-size:12px;
+  font-weight:550;
+  cursor:pointer;
+}
+
+.prospect-import-enrich:hover:not(:disabled) {
+  background:#2b2c38;
+}
+
+.prospect-import-enrich:disabled {
+  cursor:not-allowed;
+  opacity:.5;
+}
+
 .prospect-import-footer {
   display:flex;
   align-items:center;
@@ -2515,6 +2693,23 @@ function mapRedditLeadDocument(
     sourceLeadId:
       readString(data.sourceLeadId) ||
       snapshot.id,
+    imported: data.imported === true,
+    importedSource: readString(data.importedSource) || undefined,
+    importListName: readString(data.importListName) || undefined,
+    priorContacted: typeof data.priorContacted === "boolean" ? data.priorContacted : undefined,
+    facilityName: readString(data.facilityName) || undefined,
+    address: readString(data.address) || undefined,
+    emailAddress: readString(data.emailAddress) || undefined,
+    website: readString(data.website) || undefined,
+    phoneNumber: readString(data.phoneNumber) || undefined,
+    importedData: data.importedData && typeof data.importedData === "object" ? (data.importedData as Record<string, string>) : undefined,
+    keyPeople: Array.isArray(data.keyPeople) ? (data.keyPeople as LinkedInKeyPerson[]) : undefined,
+    keyPeopleCount: readNumber(data.keyPeopleCount) || undefined,
+    keyPeopleEnrichmentStatus: readString(data.keyPeopleEnrichmentStatus) || undefined,
+    keyPeopleEnrichedAtMs: toMillis(data.keyPeopleEnrichedAt),
+    keyPersonForLeadId: readString(data.keyPersonForLeadId) || undefined,
+    sourceFacilityName: readString(data.sourceFacilityName) || undefined,
+    enrichmentType: readString(data.enrichmentType) || undefined,
   };
 }
 
@@ -3172,12 +3367,16 @@ function LeadRow({
               lead.emailAddress) ? (
               <div className="lead-subline">
                 {isImported
-                  ? [
-                      lead.address,
-                      lead.emailAddress,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")
+                  ? lead.jobTitle || lead.companyName
+                    ? [lead.jobTitle, lead.companyName]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : [
+                        lead.address,
+                        lead.emailAddress,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
                   : lead.jobTitle || lead.companyName
                     ? [lead.jobTitle, lead.companyName]
                         .filter(Boolean)
@@ -3811,7 +4010,15 @@ async function setAdminLeadDiscoveryEnabled({
 type DiscoverLinkedInLeadsResponse = {
   success?: boolean;
   resultCount?: number;
+  newResultCount?: number;
+  requestedNewResultCount?: number;
+  existingLeadCountAtStart?: number;
+  existingCandidatesSkipped?: number;
+  totalLeadCountAfterRun?: number;
   rawResultCount?: number;
+  broadLinkedInLeadCount?: number;
+  importedOrganisationsEnriched?: number;
+  keyPeopleFound?: number;
 };
 
 async function runLinkedInLeadDiscovery({
@@ -3838,19 +4045,33 @@ async function runLinkedInLeadDiscovery({
       workspaceId: string;
       maxSearches?: number;
       maxResults?: number;
+      enrichImportedOrganizations?: boolean;
+      maxImportedOrganizations?: number;
+      maxKeyPeoplePerOrganization?: number;
+      importedLeadIds?: string[];
     },
     DiscoverLinkedInLeadsResponse
   >(
     functions,
     "discoverLinkedInLeads",
     {
-      timeout: 190_000,
+      timeout: 310_000,
     },
   );
 
   const response = await discoverLinkedInLeads({
     organisationId,
     workspaceId,
+    // Add up to 30 NEW qualified LinkedIn leads per click. The backend skips
+    // people already stored in this workspace, so repeated runs grow the list
+    // 30 -> 60 -> 90 instead of re-processing the same first 30.
+    maxResults: 30,
+    // Main Leads "Run" stays broad discovery only. CSV/TSV enrichment now
+    // happens exclusively inside the Import modal so one click cannot spend
+    // credits on two unrelated jobs.
+    enrichImportedOrganizations: false,
+    maxImportedOrganizations: 20,
+    maxKeyPeoplePerOrganization: 3,
   });
 
   if (response.data?.success === false) {
@@ -3860,6 +4081,262 @@ async function runLinkedInLeadDiscovery({
   return response.data || {};
 }
 
+async function loadWorkspaceLeadsNow(
+  workspaceContext: BanticoWorkspaceContext,
+) {
+  const snapshot = await getDocs(
+    collection(
+      getWorkspaceRef(workspaceContext),
+      "Leads",
+    ),
+  );
+
+  return snapshot.docs
+    .map(mapRedditLeadDocument)
+    .filter(
+      (lead) =>
+        !isRedditSystemLead(lead) &&
+        !lead.excluded,
+    )
+    .sort(
+      (first, second) =>
+        second.foundAtMs -
+          first.foundAtMs ||
+        second.matchScore -
+          first.matchScore ||
+        first.username.localeCompare(
+          second.username,
+        ),
+    );
+}
+
+
+async function runLinkedInImportEnrichment({
+  organisationId,
+  workspaceId,
+  organisations,
+  onProgress,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  organisations: Array<{
+    sourceRowIndex: number;
+    organisationName: string;
+    location?: string;
+    website?: string;
+  }>;
+  onProgress?: (
+    progress: ImportEnrichmentProgress,
+  ) => void;
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  const functions = getFunctions(
+    auth.app,
+    "europe-west3",
+  );
+
+  const enrichLinkedInImport = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      mode: "import_enrichment";
+      importOrganizations: Array<{
+        sourceRowIndex: number;
+        organisationName: string;
+        location?: string;
+        website?: string;
+      }>;
+      maxKeyPeoplePerOrganization: number;
+    },
+    ImportLinkedInEnrichmentResponse
+  >(
+    functions,
+    "discoverLinkedInLeads",
+    {
+      // A single facility can involve AI web research + multiple LinkedIn
+      // verification calls. Give each small batch enough time without ever
+      // making the entire 100-row file depend on one long request.
+      timeout: 520_000,
+    },
+  );
+
+  const merged: ImportLinkedInEnrichmentResponse = {
+    success: true,
+    source: "linkedin",
+    mode: "import_enrichment",
+    organisationsProcessed: 0,
+    peopleFound: 0,
+    organisationsWithoutMatch: 0,
+    searchesRun: 0,
+    profileLookups: 0,
+    organisations: [],
+    people: [],
+    failedFacilities: 0,
+    failedFacilityNames: [],
+  };
+
+  const progress: ImportEnrichmentProgress = {
+    processed: 0,
+    total: organisations.length,
+    peopleFound: 0,
+    failed: 0,
+  };
+
+  const emitProgress = () => {
+    onProgress?.({ ...progress });
+  };
+
+  const mergeResult = (
+    data: ImportLinkedInEnrichmentResponse,
+    processedCount: number,
+  ) => {
+    merged.organisationsProcessed =
+      (merged.organisationsProcessed || 0) +
+      (data.organisationsProcessed || processedCount);
+    merged.peopleFound =
+      (merged.peopleFound || 0) +
+      (data.peopleFound || 0);
+    merged.organisationsWithoutMatch =
+      (merged.organisationsWithoutMatch || 0) +
+      (data.organisationsWithoutMatch || 0);
+    merged.searchesRun =
+      (merged.searchesRun || 0) +
+      (data.searchesRun || 0);
+    merged.profileLookups =
+      (merged.profileLookups || 0) +
+      (data.profileLookups || 0);
+    merged.organisations?.push(
+      ...(data.organisations || []),
+    );
+    merged.people?.push(
+      ...(data.people || []),
+    );
+
+    progress.processed += processedCount;
+    progress.peopleFound = merged.people?.length || 0;
+    emitProgress();
+  };
+
+  const callBatch = async (
+    batch: typeof organisations,
+  ) => {
+    const response = await enrichLinkedInImport({
+      organisationId,
+      workspaceId,
+      mode: "import_enrichment",
+      importOrganizations: batch,
+      maxKeyPeoplePerOrganization: 3,
+    });
+
+    if (response.data?.success === false) {
+      throw new Error(
+        "LinkedIn import enrichment failed.",
+      );
+    }
+
+    return response.data || {};
+  };
+
+  // Two facilities per backend request means a slow facility cannot hold up
+  // 25-100 others. Run three small batches at once for reasonable throughput.
+  const batchSize = 2;
+  const concurrentBatches = 3;
+  const batches: typeof organisations[] = [];
+
+  for (
+    let index = 0;
+    index < organisations.length;
+    index += batchSize
+  ) {
+    batches.push(
+      organisations.slice(index, index + batchSize),
+    );
+  }
+
+  emitProgress();
+
+  for (
+    let index = 0;
+    index < batches.length;
+    index += concurrentBatches
+  ) {
+    const wave = batches.slice(
+      index,
+      index + concurrentBatches,
+    );
+
+    const settled = await Promise.allSettled(
+      wave.map((batch) => callBatch(batch)),
+    );
+
+    for (
+      let resultIndex = 0;
+      resultIndex < settled.length;
+      resultIndex += 1
+    ) {
+      const result = settled[resultIndex];
+      const batch = wave[resultIndex];
+
+      if (result.status === "fulfilled") {
+        mergeResult(result.value, batch.length);
+        continue;
+      }
+
+      console.warn(
+        "[Bantico Leads] Small enrichment batch failed; retrying facilities individually.",
+        result.reason,
+      );
+
+      // Never throw away the entire 100-row run because one facility or one
+      // provider request was slow. Retry each facility from the failed batch
+      // on its own, then keep all successful partial results.
+      for (const organisation of batch) {
+        try {
+          const singleResult = await callBatch([
+            organisation,
+          ]);
+          mergeResult(singleResult, 1);
+        } catch (singleError) {
+          console.error(
+            "[Bantico Leads] Facility enrichment failed:",
+            organisation.organisationName,
+            singleError,
+          );
+
+          merged.failedFacilities =
+            (merged.failedFacilities || 0) + 1;
+          merged.failedFacilityNames?.push(
+            organisation.organisationName,
+          );
+          merged.organisationsWithoutMatch =
+            (merged.organisationsWithoutMatch || 0) + 1;
+          merged.organisations?.push({
+            sourceRowIndex:
+              organisation.sourceRowIndex,
+            organisationName:
+              organisation.organisationName,
+            location:
+              organisation.location || null,
+            website:
+              organisation.website || null,
+            people: [],
+          });
+
+          progress.processed += 1;
+          progress.failed += 1;
+          emitProgress();
+        }
+      }
+    }
+  }
+
+  return merged;
+}
 
 function isUnavailableLeadDiscoveryChannelError(
   message: string,
@@ -5305,6 +5782,19 @@ function CustomerLeadsPage() {
   ] = useState(false);
   const [importSaving, setImportSaving] =
     useState(false);
+  const [importEnriching, setImportEnriching] =
+    useState(false);
+  const [importEnrichment, setImportEnrichment] =
+    useState<ImportLinkedInEnrichmentResponse | null>(null);
+  const [
+    importEnrichmentProgress,
+    setImportEnrichmentProgress,
+  ] = useState<ImportEnrichmentProgress>({
+    processed: 0,
+    total: 0,
+    peopleFound: 0,
+    failed: 0,
+  });
   const [importError, setImportError] =
     useState("");
 
@@ -5360,7 +5850,7 @@ function CustomerLeadsPage() {
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
-    if (!currentUserId || !workspaceContext) return;
+    if (!workspaceContext) return;
 
     const leadsReference = collection(
       getWorkspaceRef(workspaceContext),
@@ -5392,7 +5882,6 @@ function CustomerLeadsPage() {
       },
     );
   }, [
-    currentUserId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);
@@ -6550,6 +7039,7 @@ function CustomerLeadsPage() {
       const content = await file.text();
       setImportText(content);
       setImportFileName(file.name);
+      setImportEnrichment(null);
 
       if (
         importListName === "Imported prospects"
@@ -6573,10 +7063,10 @@ function CustomerLeadsPage() {
     }
   };
 
-  const importProspects = async () => {
+  const enrichImportProspects = async () => {
     if (
       !workspaceContext ||
-      !currentUserId ||
+      importEnriching ||
       importSaving
     ) {
       return;
@@ -6593,32 +7083,158 @@ function CustomerLeadsPage() {
       return;
     }
 
+    const organisations = rows
+      .map((row, sourceRowIndex) => {
+        const organisationName =
+          importedRowValue(row, [
+            "facility name",
+            "facility",
+            "school name",
+            "company name",
+            "company",
+            "organization",
+            "organisation",
+          ]);
+
+        const location =
+          importedRowValue(row, [
+            "address city and state included",
+            "address",
+            "location",
+            "city state",
+          ]);
+
+        const website =
+          importedRowValue(row, [
+            "website",
+            "website url",
+            "url",
+            "company website",
+          ]);
+
+        return {
+          sourceRowIndex,
+          organisationName,
+          location,
+          website,
+        };
+      })
+      .filter(
+        (organisation) =>
+          Boolean(
+            organisation.organisationName,
+          ),
+      );
+
+    if (!organisations.length) {
+      setImportError(
+        "Bantico could not find a facility/company/organisation name column in this file.",
+      );
+      return;
+    }
+
+    setImportEnriching(true);
+    setImportEnrichment(null);
+    setImportEnrichmentProgress({
+      processed: 0,
+      total: organisations.length,
+      peopleFound: 0,
+      failed: 0,
+    });
+
+    try {
+      const result =
+        await runLinkedInImportEnrichment({
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          organisations,
+          onProgress: (progress) => {
+            setImportEnrichmentProgress(
+              progress,
+            );
+          },
+        });
+
+      setImportEnrichment(result);
+
+      if (!(result.people?.length || 0)) {
+        setImportError(
+          "Enrichment finished, but Bantico did not find a verified decision-maker on the organisations’ websites or LinkedIn for this list.",
+        );
+      } else if (result.failedFacilities) {
+        setImportError(
+          `${result.failedFacilities} facilit${result.failedFacilities === 1 ? "y" : "ies"} could not be enriched, but the successful people below are ready to import.`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Import enrichment failed:",
+        error,
+      );
+
+      setImportError(
+        error instanceof Error
+          ? error.message
+          : "Bantico could not enrich this import.",
+      );
+    } finally {
+      setImportEnriching(false);
+    }
+  };
+
+  const importProspects = async () => {
+    if (
+      !workspaceContext ||
+      !currentUserId ||
+      importSaving ||
+      importEnriching
+    ) {
+      return;
+    }
+
+    setImportError("");
+
+    const people = importEnrichment?.people || [];
+
+    if (!people.length) {
+      setImportError(
+        "Click Enrich first. Bantico will find the key decision-makers for these organisations, with LinkedIn when available, before anything is imported.",
+      );
+      return;
+    }
+
     setImportSaving(true);
 
     try {
       const workspaceReference =
         getWorkspaceRef(workspaceContext);
 
-      const chunks: Array<
-        Record<string, string>[]
-      > = [];
+      const chunks: ImportLinkedInPerson[][] = [];
 
       for (
         let index = 0;
-        index < rows.length;
+        index < people.length;
         index += 400
       ) {
         chunks.push(
-          rows.slice(index, index + 400),
+          people.slice(index, index + 400),
         );
       }
 
       for (const chunk of chunks) {
         const batch = writeBatch(db);
 
-        chunk.forEach((row, rowIndex) => {
+        chunk.forEach((person, personIndex) => {
+          const originalRow =
+            parsedImport.rows[
+              person.sourceRowIndex
+            ] || {};
+
           const facilityName =
-            importedRowValue(row, [
+            person.sourceFacilityName ||
+            importedRowValue(originalRow, [
               "facility name",
               "facility",
               "school name",
@@ -6628,97 +7244,81 @@ function CustomerLeadsPage() {
               "organisation",
             ]);
 
-          const firstName =
-            importedRowValue(row, [
-              "first name",
-              "firstname",
-              "contact first name",
-            ]);
-
-          const lastName =
-            importedRowValue(row, [
-              "last name",
-              "lastname",
-              "contact last name",
-            ]);
-
-          const contactName =
-            importedRowValue(row, [
-              "contact name",
-              "full name",
-              "name",
-            ]) ||
-            [firstName, lastName]
-              .filter(Boolean)
-              .join(" ");
-
-          const address =
-            importedRowValue(row, [
+          const sourceAddress =
+            person.sourceOrganisationLocation ||
+            importedRowValue(originalRow, [
               "address city and state included",
               "address",
               "location",
               "city state",
             ]);
 
-          const emailAddress =
-            importedRowValue(row, [
-              "email address",
-              "email",
-              "contact email",
-            ]);
-
-          const website =
-            importedRowValue(row, [
+          const sourceWebsite =
+            person.sourceOrganisationWebsite ||
+            importedRowValue(originalRow, [
               "website",
               "website url",
               "url",
               "company website",
             ]);
 
-          const phoneNumber =
-            importedRowValue(row, [
+          const sourceEmail =
+            importedRowValue(originalRow, [
+              "email address",
+              "email",
+              "contact email",
+            ]);
+
+          const sourcePhone =
+            importedRowValue(originalRow, [
               "phone number",
               "phone",
               "telephone",
             ]);
 
-          const jobTitle =
-            importedRowValue(row, [
-              "job title",
-              "title",
-              "role",
-            ]);
+          const hasLinkedIn = Boolean(
+            person.hasLinkedIn ||
+            person.linkedinProfileUrl ||
+            person.linkedinId,
+          );
 
-          const linkedinProfileUrl =
-            importedRowValue(row, [
-              "linkedin",
-              "linkedin url",
-              "linkedin profile",
-              "linkedin profile url",
-            ]);
+          const contactPlatform = hasLinkedIn
+            ? "linkedin"
+            : "imported";
 
-          const displayName =
-            contactName ||
-            facilityName ||
-            emailAddress ||
-            website ||
-            `Imported prospect ${rowIndex + 1}`;
+          const contactSource = hasLinkedIn
+            ? "linkedin"
+            : "website";
 
-          const identitySeed = [
-            emailAddress,
-            linkedinProfileUrl,
-            website,
-            facilityName,
-            contactName,
-            address,
-          ]
-            .filter(Boolean)
-            .join("|")
-            .toLowerCase();
+          const contactProfileUrl =
+            person.linkedinProfileUrl ||
+            person.profileUrl ||
+            person.sourceUrl ||
+            sourceWebsite ||
+            null;
+
+          const identitySeed =
+            person.linkedinProfileUrl ||
+            person.linkedinId ||
+            person.profileUrl ||
+            person.sourceUrl ||
+            [
+              person.displayName,
+              facilityName,
+              person.jobTitle,
+              person.sourceRowIndex,
+              personIndex,
+            ]
+              .filter(
+                (value) =>
+                  value !== undefined &&
+                  value !== null &&
+                  String(value).trim(),
+              )
+              .join("|");
 
           const leadId = importedLeadId(
-            identitySeed ||
-              JSON.stringify(row),
+            `key-person-enriched|${identitySeed}`,
           );
 
           const leadReference = doc(
@@ -6730,10 +7330,8 @@ function CustomerLeadsPage() {
           batch.set(
             leadReference,
             {
-              source: "imported",
-              platform: linkedinProfileUrl
-                ? "linkedin"
-                : "imported",
+              source: contactSource,
+              platform: contactPlatform,
               imported: true,
               importedSource:
                 importFileName ||
@@ -6741,47 +7339,128 @@ function CustomerLeadsPage() {
               importListName:
                 importListName.trim() ||
                 "Imported prospects",
-              importedData: row,
+              importedData: originalRow,
+              sourceRowIndex:
+                person.sourceRowIndex,
               priorContacted:
                 importPreviouslyContacted,
 
               facilityName:
                 facilityName || null,
-              companyName:
+              sourceFacilityName:
                 facilityName || null,
+              sourceOrganisationLocation:
+                sourceAddress || null,
+              sourceOrganisationWebsite:
+                sourceWebsite || null,
+
               firstName:
-                firstName || null,
+                person.firstName || null,
               lastName:
-                lastName || null,
-              displayName,
-              username: displayName,
-              address:
-                address || null,
-              location:
-                address || null,
-              emailAddress:
-                emailAddress || null,
-              website:
-                website || null,
-              phoneNumber:
-                phoneNumber || null,
+                person.lastName || null,
+              displayName:
+                person.displayName ||
+                `Key contact ${personIndex + 1}`,
+              username:
+                person.displayName ||
+                "Key contact",
+              headline:
+                person.headline || null,
               jobTitle:
-                jobTitle || null,
-              linkedinProfileUrl:
-                linkedinProfileUrl || null,
-              profileUrl:
-                linkedinProfileUrl ||
-                website ||
+                person.jobTitle || null,
+              companyName:
+                person.companyName ||
+                facilityName ||
                 null,
+              companyId:
+                person.companyId || null,
+              companyLogoUrl:
+                person.companyLogoUrl || null,
+
+              linkedinId:
+                person.linkedinId || null,
+              linkedinPublicIdentifier:
+                person.linkedinPublicIdentifier ||
+                null,
+              linkedinProfileUrl:
+                person.linkedinProfileUrl ||
+                null,
+              profileUrl:
+                contactProfileUrl,
+              avatarUrl:
+                person.avatarUrl ||
+                person.profilePictureUrl ||
+                person.publicPictureUrl ||
+                null,
+
+              location:
+                person.location ||
+                sourceAddress ||
+                null,
+              address:
+                sourceAddress || null,
+              website:
+                sourceWebsite || null,
+              emailAddress:
+                person.emailAddress ||
+                sourceEmail ||
+                null,
+              phoneNumber:
+                person.phoneNumber ||
+                sourcePhone ||
+                null,
+              summary:
+                person.summary || null,
+              about:
+                person.about ||
+                person.summary ||
+                null,
+              websites:
+                person.websites || [],
+              currentRole:
+                person.currentRole || null,
+              workExperience:
+                person.workExperience || [],
+              education:
+                person.education || [],
+              followerCount:
+                person.followerCount ?? null,
+              connectionsCount:
+                person.connectionsCount ?? null,
+              networkDistance:
+                person.networkDistance || null,
+
+              matchScore:
+                person.matchScore || 0,
+              whyTheyMatch:
+                person.whyTheyMatch ||
+                `Key person found for ${facilityName || "the imported organisation"}.`,
+              matchedSearchQuery:
+                person.matchedSearchQuery || null,
+              enrichmentType:
+                person.enrichmentType ||
+                "import_modal_key_person",
+              contactSource:
+                person.contactSource ||
+                contactSource,
+              sourceType:
+                person.sourceType ||
+                contactSource,
+              sourceUrl:
+                person.sourceUrl ||
+                contactProfileUrl ||
+                null,
+              profileEnriched: hasLinkedIn,
 
               status: "found",
               outreachStatus:
                 "not_started",
               excluded: false,
               excludedFromOutreach: false,
-              matchScore: 0,
               bestSourceType:
-                "imported_list",
+                hasLinkedIn
+                  ? "linkedin_import_enrichment"
+                  : "official_website_key_person",
 
               importedBy:
                 currentUserId,
@@ -6808,6 +7487,7 @@ function CustomerLeadsPage() {
       setImportOpen(false);
       setImportText("");
       setImportFileName("");
+      setImportEnrichment(null);
       setImportError("");
     } catch (error) {
       console.error(
@@ -6957,18 +7637,18 @@ function CustomerLeadsPage() {
       setLeadDiscoveryError("");
 
       const shouldUseReddit =
-        leadSource === "all" || leadSource === "reddit";
+        leadSource === "all" ||
+        leadSource === "reddit";
 
       const shouldUseLinkedIn =
-        leadSource === "all" || leadSource === "linkedin";
+        leadSource === "all" ||
+        leadSource === "linkedin";
 
       if (!nextRunning) {
         setLeadDiscoveryRunning(false);
         setLeadDiscoverySaving(true);
 
         try {
-          // LinkedIn discovery is a one-shot callable, so there is no persistent
-          // LinkedIn flag to disable. Only stop Reddit when Reddit is selected.
           if (shouldUseReddit) {
             await setAdminLeadDiscoveryEnabled({
               organisationId:
@@ -7002,6 +7682,9 @@ function CustomerLeadsPage() {
       setLeadDiscoverySaving(true);
 
       const errors: string[] = [];
+      let linkedInResult:
+        | DiscoverLinkedInLeadsResponse
+        | null = null;
 
       try {
         const tasks: Array<{
@@ -7047,60 +7730,54 @@ function CustomerLeadsPage() {
         let successfulChannels = 0;
         const unavailableChannels: string[] = [];
 
-        results.forEach(
-          (result, index) => {
-            const source =
-              tasks[index]?.source ||
-              "reddit";
+        // Use a normal loop instead of forEach. TypeScript does not reliably
+        // track assignments to linkedInResult that happen inside a callback,
+        // which caused linkedInResult to narrow to `never` below.
+        for (let index = 0; index < results.length; index += 1) {
+          const result = results[index];
+          const source = tasks[index]?.source || "reddit";
 
-            if (
-              result.status ===
-              "fulfilled"
-            ) {
-              successfulChannels += 1;
-              return;
+          if (!result) continue;
+
+          if (result.status === "fulfilled") {
+            successfulChannels += 1;
+
+            if (source === "linkedin") {
+              linkedInResult = (
+                result.value || {}
+              ) as DiscoverLinkedInLeadsResponse;
             }
 
-            const reason =
-              result.reason;
+            continue;
+          }
 
-            const message =
-              reason instanceof Error
-                ? reason.message
-                : String(
-                    reason ||
-                      "Lead discovery failed.",
-                  );
+          const reason = result.reason;
+          const message =
+            reason instanceof Error
+              ? reason.message
+              : String(
+                  reason ||
+                    "Lead discovery failed.",
+                );
 
-            /*
-             * "All" means all AVAILABLE channels. A customer should not see a
-             * red error just because LinkedIn (or Reddit) has not been enabled
-             * in Integrations yet, as long as another selected channel ran.
-             *
-             * If the user explicitly selected Reddit or LinkedIn, preserve the
-             * error so the missing integration is still clear.
-             */
-            if (
-              leadSource === "all" &&
-              isUnavailableLeadDiscoveryChannelError(
-                message,
-              )
-            ) {
-              unavailableChannels.push(
-                source,
-              );
+          if (
+            leadSource === "all" &&
+            isUnavailableLeadDiscoveryChannelError(
+              message,
+            )
+          ) {
+            unavailableChannels.push(source);
 
-              console.debug(
-                `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
-                message,
-              );
+            console.debug(
+              `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
+              message,
+            );
 
-              return;
-            }
+            continue;
+          }
 
-            errors.push(message);
-          },
-        );
+          errors.push(message);
+        }
 
         if (
           leadSource === "all" &&
@@ -7109,28 +7786,92 @@ function CustomerLeadsPage() {
           errors.length === 0
         ) {
           errors.push(
-            "No enabled lead discovery channel is available for this base. Connect or enable Reddit or LinkedIn in Integrations.",
+            "No connected lead discovery channel is available for this customer base.",
           );
         }
-      } finally {
-        if (shouldUseReddit) {
+
+        /*
+         * The LinkedIn callable persists leads in:
+         * Organisation/{org}/WorkSpace/{workspace}/Leads.
+         * Pull that collection immediately after the callable resolves so the UI
+         * cannot stay empty just because the onSnapshot listener has not fired yet.
+         */
+        if (
+          shouldUseLinkedIn &&
+          linkedInResult
+        ) {
           try {
-            await setAdminLeadDiscoveryEnabled({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-              enabled: false,
-              runNow: false,
-            });
-          } catch (stopError) {
+            const freshLeads =
+              await loadWorkspaceLeadsNow(
+                workspaceContext,
+              );
+
+            setRedditLeads(
+              freshLeads,
+            );
+
+            const linkedInLeads =
+              freshLeads.filter(
+                (lead) =>
+                  (
+                    lead.platform ||
+                    ""
+                  ).toLowerCase() ===
+                  "linkedin",
+              );
+
+            if (
+              leadSource ===
+              "linkedin"
+            ) {
+              setLeadSource(
+                "linkedin",
+              );
+            }
+
+            const reportedCount =
+              Number(
+                linkedInResult.resultCount ??
+                  linkedInResult.broadLinkedInLeadCount ??
+                  0,
+              );
+
+            if (
+              reportedCount > 0 &&
+              linkedInLeads.length ===
+                0
+            ) {
+              errors.push(
+                `LinkedIn discovery reported ${reportedCount} lead${reportedCount === 1 ? "" : "s"}, but no LinkedIn documents were found in this workspace Leads collection.`,
+              );
+            } else if (
+              reportedCount === 0 &&
+              linkedInLeads.length ===
+                0
+            ) {
+              errors.push(
+                "LinkedIn discovery completed but returned 0 leads for this workspace Knowledge.",
+              );
+            }
+          } catch (refreshError) {
             console.error(
-              "[Bantico Leads] Could not clear Reddit discovery enabled state:",
-              stopError,
+              "[Bantico Leads] LinkedIn finished, but refreshing Leads failed:",
+              refreshError,
+            );
+
+            errors.push(
+              refreshError instanceof Error
+                ? `LinkedIn ran, but Bantico could not refresh the Leads list: ${refreshError.message}`
+                : "LinkedIn ran, but Bantico could not refresh the Leads list.",
             );
           }
         }
-
+      } finally {
+        /*
+         * This page's Run action is a one-shot discovery call.
+         * Do NOT automatically disable Reddit here: that was turning the
+         * persistent lead-discovery setting off after every successful run.
+         */
         setLeadDiscoveryRunning(false);
         setLeadDiscoverySaving(false);
       }
@@ -7240,7 +7981,7 @@ function CustomerLeadsPage() {
                         : leadSource === "linkedin"
                           ? "Running LinkedIn…"
                           : "Running Reddit…"
-                      : "Stopped"}
+                      : "Ready"}
                   </div>
 
                   <div
@@ -7277,7 +8018,7 @@ function CustomerLeadsPage() {
                         leadDiscoveryRunning
                       }
                       aria-label="Run lead discovery"
-                      title="Run lead discovery once"
+                      title="Find leads now"
                     >
                       <Play
                         className="h-[14px] w-[14px]"
@@ -7305,8 +8046,8 @@ function CustomerLeadsPage() {
                       aria-pressed={
                         !leadDiscoveryRunning
                       }
-                      aria-label="Stop lead discovery"
-                      title="Stop lead discovery"
+                      aria-label="Reset lead discovery state"
+                      title="Reset lead discovery state"
                     >
                       <Square
                         className="h-[13px] w-[13px]"
@@ -7780,7 +8521,7 @@ function CustomerLeadsPage() {
                 </h2>
 
                 <p className="prospect-import-subtitle">
-                  Paste directly from Google Sheets or upload CSV / TSV. Bantico keeps every original column.
+                  Upload the organisation list, click Enrich to find the key decision-makers, then import them into Leads. LinkedIn is attached when available.
                 </p>
               </div>
 
@@ -7853,6 +8594,7 @@ function CustomerLeadsPage() {
                       event.target.value,
                     );
                     setImportFileName("");
+                    setImportEnrichment(null);
                     setImportError("");
                   }}
                   placeholder={"Facility name\tAddress (city and state included)\tEmail address\tWebsite\tPhone number\nLightbridge Academy...\t295 West Grand Avenue...\t...\t...\t..."}
@@ -7878,10 +8620,53 @@ function CustomerLeadsPage() {
               </label>
 
               <div className="prospect-import-preview">
-                {parsedImport.rows.length
-                  ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected`
-                  : "No rows detected yet."}
+                {importEnriching
+                  ? `${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length} facilities checked · ${importEnrichmentProgress.peopleFound} people found${importEnrichmentProgress.failed ? ` · ${importEnrichmentProgress.failed} failed` : ""}`
+                  : importEnrichment
+                    ? `${importEnrichment.organisationsProcessed || 0} organisations checked · ${importEnrichment.peopleFound || 0} key people found · ${importEnrichment.organisationsWithoutMatch || 0} without a match`
+                    : parsedImport.rows.length
+                      ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected · click Enrich before importing`
+                      : "No rows detected yet."}
               </div>
+
+              {importEnrichment?.people?.length ? (
+                <div className="prospect-import-enrichment-result">
+                  <div className="prospect-import-enrichment-summary">
+                    Ready to import {importEnrichment.people.length} key {importEnrichment.people.length === 1 ? "person" : "people"} from this list. LinkedIn is included when available, and the original organisation row stays attached to each person.
+                  </div>
+
+                  <div className="prospect-import-enrichment-list">
+                    {importEnrichment.people
+                      .map((person) => (
+                        <div
+                          className="prospect-import-enrichment-person"
+                          key={`${person.sourceRowIndex}-${person.id}`}
+                        >
+                          {person.avatarUrl ? (
+                            <img
+                              className="prospect-import-enrichment-avatar"
+                              src={person.avatarUrl}
+                              alt=""
+                            />
+                          ) : (
+                            <div className="prospect-import-enrichment-avatar" />
+                          )}
+
+                          <div className="prospect-import-enrichment-copy">
+                            <div className="prospect-import-enrichment-name">
+                              {person.displayName}
+                            </div>
+                            <div className="prospect-import-enrichment-meta">
+                              {[person.jobTitle, person.sourceFacilityName]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              ) : null}
 
               {importError ? (
                 <div className="prospect-import-error">
@@ -7897,9 +8682,32 @@ function CustomerLeadsPage() {
                 onClick={() =>
                   setImportOpen(false)
                 }
-                disabled={importSaving}
+                disabled={
+                  importSaving ||
+                  importEnriching
+                }
               >
                 Cancel
+              </button>
+
+              <button
+                type="button"
+                className="prospect-import-enrich"
+                disabled={
+                  importSaving ||
+                  importEnriching ||
+                  !workspaceContext ||
+                  !parsedImport.rows.length
+                }
+                onClick={() =>
+                  void enrichImportProspects()
+                }
+              >
+                {importEnriching
+                  ? `Enriching ${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length}…`
+                  : importEnrichment
+                    ? "Enrich again"
+                    : `Enrich ${parsedImport.rows.length || ""}`}
               </button>
 
               <button
@@ -7907,8 +8715,9 @@ function CustomerLeadsPage() {
                 className="prospect-import-primary"
                 disabled={
                   importSaving ||
+                  importEnriching ||
                   !workspaceContext ||
-                  !parsedImport.rows.length
+                  !(importEnrichment?.people?.length)
                 }
                 onClick={() =>
                   void importProspects()
@@ -7916,7 +8725,7 @@ function CustomerLeadsPage() {
               >
                 {importSaving
                   ? "Importing…"
-                  : `Import ${parsedImport.rows.length || ""} prospect${parsedImport.rows.length === 1 ? "" : "s"}`}
+                  : `Import ${importEnrichment?.people?.length || ""} ${importEnrichment?.people?.length === 1 ? "person" : "people"}`}
               </button>
             </div>
           </div>

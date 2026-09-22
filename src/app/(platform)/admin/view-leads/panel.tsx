@@ -3,6 +3,10 @@
 import React, { useMemo } from "react";
 import { MapPin, User as UserIcon, X } from "lucide-react";
 
+type LinkedInKeyPerson = {
+  leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
+};
+
 type LeadLike = {
   id: string;
   username: string;
@@ -33,6 +37,12 @@ type LeadLike = {
   website?: string;
   phoneNumber?: string;
   importedData?: Record<string, string>;
+  keyPeople?: LinkedInKeyPerson[];
+  keyPeopleCount?: number;
+  keyPeopleEnrichmentStatus?: string;
+  keyPersonForLeadId?: string;
+  sourceFacilityName?: string;
+  enrichmentType?: string;
 
   lastActivityAt: number;
   foundAtMs: number;
@@ -461,6 +471,31 @@ export default function LeadDecisionPanel({
                   </div>
                 </div>
               ) : null}
+            </DetailSection>
+          ) : null}
+
+          {isImported ? (
+            <DetailSection title={`Key people${lead.keyPeopleCount ? ` · ${lead.keyPeopleCount}` : ""}`}>
+              {lead.keyPeople?.length ? (
+                <div className="space-y-2">
+                  {lead.keyPeople.map((person) => (
+                    <a key={person.leadId} href={person.linkedinProfileUrl || undefined} target={person.linkedinProfileUrl ? "_blank" : undefined} rel={person.linkedinProfileUrl ? "noreferrer" : undefined} className="flex items-center gap-3 rounded-[8px] border border-black/[0.06] bg-white px-3 py-2.5 no-underline transition hover:bg-black/[0.018]">
+                      {person.avatarUrl ? <img src={person.avatarUrl} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" /> : <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/[0.045] text-[10px] font-[600] text-black/45">{initials(person.displayName || "LinkedIn")}</span>}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5"><span className="truncate text-[12px] font-[600] leading-[17px] text-black/72">{person.displayName || "LinkedIn contact"}</span><LinkedInMark /></span>
+                        <span className="mt-[1px] block truncate text-[11px] leading-[16px] text-black/42">{[person.jobTitle, person.companyName].filter(Boolean).join(" · ") || "Decision maker"}</span>
+                      </span>
+                      {typeof person.matchScore === "number" ? <span className="text-[10px] font-[600] text-black/34">{Math.round(person.matchScore)}</span> : null}
+                    </a>
+                  ))}
+                </div>
+              ) : <div className="text-[12px] leading-[18px] text-black/42">{lead.keyPeopleEnrichmentStatus === "no_match" ? "LinkedIn was searched, but no matching decision maker was found yet." : "Run LinkedIn lead discovery to find the best people to message at this organisation."}</div>}
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && lead.sourceFacilityName ? (
+            <DetailSection title="Enriched from imported lead">
+              <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
             </DetailSection>
           ) : null}
 

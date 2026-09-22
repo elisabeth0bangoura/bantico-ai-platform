@@ -25,8 +25,12 @@ const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
 const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 
-const DEFAULT_MAX_SEARCHES = 6;
+const DEFAULT_MAX_SEARCHES = 16;
+// Number of NEW qualified LinkedIn leads to add per discovery run.
 const DEFAULT_MAX_RESULTS = 30;
+const DEFAULT_SEARCH_PAGES = 5;
+const MAX_RAW_RESULT_MULTIPLIER = 12;
+const MAX_ENRICHMENT_MULTIPLIER = 6;
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -212,76 +216,38 @@ function internalAdminWorkspaceIds() {
 }
 
 async function resolveLinkedInDiscoveryAccount(uid, targetWorkspaceIds) {
-  const internalAdmin = await isInternalAdmin(uid);
+  const usingAdminAccount = await isInternalAdmin(uid);
 
-  /*
-   * Prefer the LinkedIn account connected to the selected customer workspace.
-   * This is especially important in Bantico Admin mode: opening Howard's
-   * customer base should use Howard's connected LinkedIn account when one is
-   * available, not silently switch to the internal Bantico admin account.
-   */
-  const targetIntegrationSnapshot =
-    await linkedinIntegrationRef(targetWorkspaceIds).get();
+  // In Bantico Admin mode, always search through the LinkedIn account
+  // connected to the internal admin workspace. Leads are still saved into
+  // the selected customer's workspace and use that customer's Knowledge.
+  const connectionWorkspaceIds = usingAdminAccount
+    ? internalAdminWorkspaceIds()
+    : targetWorkspaceIds;
 
-  const targetIntegration =
-    targetIntegrationSnapshot.exists
-      ? targetIntegrationSnapshot.data() || {}
-      : {};
+  const integrationSnapshot =
+    await linkedinIntegrationRef(connectionWorkspaceIds).get();
 
-  const targetAccountId =
-    clean(targetIntegration.accountId);
+  const integration = integrationSnapshot.exists
+    ? integrationSnapshot.data() || {}
+    : {};
 
-  if (
-    targetAccountId &&
-    targetIntegration.connected !== false
-  ) {
-    return {
-      accountId: targetAccountId,
-      usingAdminAccount: false,
-      connectionWorkspaceIds: targetWorkspaceIds,
-    };
+  const accountId = clean(integration.accountId);
+
+  if (!accountId || integration.connected === false) {
+    throw new HttpsError(
+      "failed-precondition",
+      usingAdminAccount
+        ? "Connect LinkedIn in your Bantico admin workspace first."
+        : "Connect LinkedIn in Settings > Integrations first.",
+    );
   }
 
-  /*
-   * Internal admin may fall back to the Bantico operator LinkedIn account
-   * only when the selected customer does not have its own account connected.
-   */
-  if (internalAdmin) {
-    const adminWorkspaceIds =
-      internalAdminWorkspaceIds();
-
-    const adminIntegrationSnapshot =
-      await linkedinIntegrationRef(
-        adminWorkspaceIds,
-      ).get();
-
-    const adminIntegration =
-      adminIntegrationSnapshot.exists
-        ? adminIntegrationSnapshot.data() || {}
-        : {};
-
-    const adminAccountId =
-      clean(adminIntegration.accountId);
-
-    if (
-      adminAccountId &&
-      adminIntegration.connected !== false
-    ) {
-      return {
-        accountId: adminAccountId,
-        usingAdminAccount: true,
-        connectionWorkspaceIds:
-          adminWorkspaceIds,
-      };
-    }
-  }
-
-  throw new HttpsError(
-    "failed-precondition",
-    internalAdmin
-      ? "Connect LinkedIn for this customer base or in the Bantico admin workspace first."
-      : "Connect LinkedIn in Settings > Integrations first.",
-  );
+  return {
+    accountId,
+    usingAdminAccount,
+    connectionWorkspaceIds,
+  };
 }
 
 function leadsCollectionRef(ids) {
@@ -366,18 +332,35 @@ async function checkWorkspaceAccess(uid, ids) {
 }
 
 function normalizeBusinessProfile(workspaceData = {}) {
-  const raw =
+  const savedBusinessProfile =
     workspaceData.businessProfile &&
-    typeof workspaceData.businessProfile === "object"
+    typeof workspaceData.businessProfile === "object" &&
+    !Array.isArray(workspaceData.businessProfile)
       ? workspaceData.businessProfile
       : {};
 
+  const analyzedOffering =
+    workspaceData.offering &&
+    typeof workspaceData.offering === "object" &&
+    !Array.isArray(workspaceData.offering)
+      ? workspaceData.offering
+      : {};
+
+  // Prefer the analyzed Knowledge stored in workspace.offering.
+  const raw = {
+    ...savedBusinessProfile,
+    ...analyzedOffering,
+  };
+
   return {
     offering:
+      clean(raw.name) ||
       clean(raw.offering) ||
       clean(raw.productOrService) ||
       clean(raw.product) ||
-      clean(raw.service),
+      clean(raw.service) ||
+      clean(workspaceData.businessName) ||
+      clean(workspaceData.companyName),
 
     description:
       clean(raw.description) ||
@@ -391,6 +374,7 @@ function normalizeBusinessProfile(workspaceData = {}) {
 
     customerProblems: unique([
       ...asStringArray(raw.customerProblems),
+      ...asStringArray(raw.problemsSolved),
       ...asStringArray(raw.problems),
     ]),
 
@@ -409,6 +393,7 @@ function normalizeBusinessProfile(workspaceData = {}) {
       ...asStringArray(raw.countries),
       ...asStringArray(raw.targetCountries),
       ...asStringArray(raw.locations),
+      ...asStringArray(workspaceData.country),
     ]),
 
     decisionMakers: unique([
@@ -423,8 +408,14 @@ function normalizeBusinessProfile(workspaceData = {}) {
       clean(workspaceData.industry),
 
     offeringType:
+      clean(raw.type) ||
       clean(raw.offeringType) ||
+      clean(workspaceData.companyType) ||
       clean(workspaceData.offeringType),
+
+    websiteUrl:
+      clean(raw.websiteUrl) ||
+      clean(workspaceData.websiteUrl),
   };
 }
 
@@ -464,9 +455,52 @@ const ROLE_PATTERNS = [
       "ceo",
       "chief executive officer",
       "president",
-      "principal",
     ],
-    test: /\b(ceo|chief executive officer|president|principal)\b/i,
+    test: /\b(ceo|chief executive officer|president)\b/i,
+  },
+  {
+    key: "principal",
+    labels: [
+      "principal",
+      "school principal",
+      "head of school",
+      "headteacher",
+      "head teacher",
+    ],
+    test:
+      /\b(principal|school principal|head of school|headteacher|head teacher)\b/i,
+  },
+  {
+    key: "superintendent",
+    labels: [
+      "superintendent",
+      "school superintendent",
+      "district superintendent",
+    ],
+    test: /\b(superintendent)\b/i,
+  },
+  {
+    key: "administrator",
+    labels: [
+      "school administrator",
+      "administrator",
+    ],
+    test:
+      /\b(school administrator|administrator)\b/i,
+  },
+  {
+    key: "admissions",
+    labels: [
+      "admissions director",
+      "director of admissions",
+      "head of admissions",
+      "admissions manager",
+      "enrollment director",
+      "director of enrollment",
+      "enrolment director",
+    ],
+    test:
+      /\b(admissions?|enrollment|enrolment)\b.*\b(director|manager|head|lead)\b|\b(director|manager|head|lead)\b.*\b(admissions?|enrollment|enrolment)\b/i,
   },
   {
     key: "partner",
@@ -480,9 +514,16 @@ const ROLE_PATTERNS = [
     key: "director",
     labels: [
       "director",
+      "school director",
+      "preschool director",
+      "center director",
+      "centre director",
+      "executive director",
+      "program director",
       "medical director",
     ],
-    test: /\b(director|medical director)\b/i,
+    test:
+      /\b(director|school director|preschool director|center director|centre director|executive director|program director|medical director)\b/i,
   },
   {
     key: "manager",
@@ -491,7 +532,8 @@ const ROLE_PATTERNS = [
       "practice manager",
       "general manager",
     ],
-    test: /\b(manager|practice manager|general manager)\b/i,
+    test:
+      /\b(manager|practice manager|general manager)\b/i,
   },
 ];
 
@@ -512,42 +554,94 @@ const GENERIC_TARGET_WORDS = new Set([
   "organisations",
 ]);
 
-function roleLabelsFromKnowledge(profile) {
-  const explicit = unique(profile.decisionMakers);
-
-  if (explicit.length) {
-    return explicit.slice(0, 5);
-  }
-
-  const text = [
+function isEducationTarget(profile) {
+  const customerText = [
     ...profile.targetCustomers,
     ...profile.targetDetails,
+    ...profile.customerProblems,
+    ...profile.buyingSignals,
+    profile.industry,
     profile.description,
   ]
     .filter(Boolean)
     .join(" ");
 
+  return /\b(school|schools|preschool|preschools|academy|academies|education|childcare|daycare|kindergarten|nursery|school district|k-?12|admissions|enrollment|enrolment)\b/i.test(
+    customerText,
+  );
+}
+
+function roleLabelsFromKnowledge(profile) {
+  const explicit = unique(
+    profile.decisionMakers.flatMap((value) =>
+      clean(value)
+        .split(/[,;/]|\s+\band\b\s+|\s+\bor\b\s+/i)
+        .map((item) => clean(item))
+        .filter(Boolean),
+    ),
+  );
+
+  if (explicit.length) {
+    return explicit.slice(0, 10);
+  }
+
+  const customerText = [
+    ...profile.targetCustomers,
+    ...profile.targetDetails,
+    ...profile.customerProblems,
+    ...profile.buyingSignals,
+    profile.industry,
+    profile.description,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  if (isEducationTarget(profile)) {
+    const roles = [
+      "principal",
+      "head of school",
+      "school administrator",
+      "admissions director",
+      "enrollment director",
+      "school director",
+      "preschool director",
+      "executive director",
+    ];
+
+    // Preschools / childcare centers are often owner-operated, so owners are
+    // valid buyers only when the saved Knowledge actually includes that segment.
+    if (
+      /\b(preschool|preschools|childcare|daycare|kindergarten|nursery)\b/i.test(
+        customerText,
+      )
+    ) {
+      roles.push("owner");
+    }
+
+    return unique(roles).slice(0, 10);
+  }
+
   const discovered = [];
 
   for (const role of ROLE_PATTERNS) {
-    if (role.test.test(text)) {
+    if (role.test.test(customerText)) {
       discovered.push(role.labels[0]);
     }
   }
 
   if (discovered.length) {
-    return unique(discovered).slice(0, 5);
+    return unique(discovered).slice(0, 10);
   }
 
   const looksLikeOrganisationTarget =
-    ORGANISATION_TARGET_WORDS.test(text);
+    ORGANISATION_TARGET_WORDS.test(customerText);
 
   if (looksLikeOrganisationTarget) {
     return [
       "owner",
       "founder",
       "CEO",
-      "partner",
+      "director",
     ];
   }
 
@@ -575,63 +669,198 @@ function simplifyTargetPhrase(value) {
 }
 
 function targetPhrasesFromKnowledge(profile) {
+  if (isEducationTarget(profile)) {
+    // Avoid the generic "education" keyword here. It pulls teachers,
+    // universities, consultants and ed-tech employees. These phrases describe
+    // the organisations TourTheSchool-like products actually sell to.
+    return [
+      "school",
+      "preschool",
+      "school district",
+      "academy",
+      "kindergarten",
+      "childcare",
+    ];
+  }
+
   const raw = unique([
     ...profile.targetCustomers,
-    ...profile.targetDetails,
     profile.industry,
   ]);
 
   const phrases = [];
 
   for (const item of raw) {
-    const phrase = simplifyTargetPhrase(item);
+    const phrase =
+      simplifyTargetPhrase(item);
+
     if (!phrase) continue;
 
-    const lower = phrase.toLowerCase();
+    const lower =
+      phrase.toLowerCase();
 
-    if (GENERIC_TARGET_WORDS.has(lower)) {
+    if (
+      GENERIC_TARGET_WORDS.has(lower)
+    ) {
       continue;
     }
 
     phrases.push(phrase);
   }
 
-  if (!phrases.length && profile.offering) {
+  if (
+    !phrases.length &&
+    profile.description
+  ) {
     phrases.push(
-      simplifyTargetPhrase(profile.offering),
+      simplifyTargetPhrase(
+        profile.description,
+      ),
     );
   }
 
-  return unique(phrases).slice(0, 5);
+  return unique(phrases).slice(0, 6);
 }
 
-function buildSearchStrategy(profile) {
-  const targets = targetPhrasesFromKnowledge(profile);
-  const roles = roleLabelsFromKnowledge(profile);
+function educationSearchesFromKnowledge(profile) {
+  const knowledgeText = [
+    ...profile.targetCustomers,
+    ...profile.targetDetails,
+    ...profile.customerProblems,
+    ...profile.buyingSignals,
+    profile.description,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const tourOrAdmissionsLed =
+    /\b(tour|tours|admissions|enrollment|enrolment|prospective families|prospective parents)\b/i.test(
+      knowledgeText,
+    );
+
+  const explicitlyTargetsPreschool =
+    /\b(preschool|preschools|childcare|daycare|kindergarten|nursery|montessori|early childhood)\b/i.test(
+      knowledgeText,
+    );
+
+  const explicitlyTargetsSchools =
+    /\b(school|schools|academy|academies|school district|k-?12)\b/i.test(
+      knowledgeText,
+    );
 
   const searches = [];
 
-  for (const target of targets) {
-    if (roles.length) {
-      for (const role of roles) {
-        searches.push(`${target} ${role}`);
-      }
+  // Respect the actual customer segments in Knowledge instead of collapsing
+  // all education organisations into the generic keyword "school". When
+  // preschool is explicitly listed, search that segment first so it cannot be
+  // crowded out by broad K-12 results.
+  if (explicitlyTargetsPreschool) {
+    searches.push(
+      "preschool director",
+      "preschool owner",
+      "preschool admissions director",
+      "preschool enrollment director",
+      "preschool administrator",
+      "early childhood director",
+      "childcare center director",
+      "daycare director",
+      "montessori preschool director",
+      "kindergarten director",
+    );
+  }
+
+  if (explicitlyTargetsSchools || !explicitlyTargetsPreschool) {
+    if (tourOrAdmissionsLed) {
+      searches.push(
+        "school admissions director",
+        "school enrollment director",
+        "director of admissions school",
+        "director of enrollment school",
+        "head of school",
+        "school principal",
+        "school administrator",
+        "school director",
+      );
     } else {
-      searches.push(target);
+      searches.push(
+        "school principal",
+        "head of school",
+        "school administrator",
+        "school director",
+        "school admissions director",
+        "school enrollment director",
+      );
     }
   }
 
-  // Fallback if knowledge is sparse.
-  if (!searches.length && profile.description) {
+  return unique(searches);
+}
+
+function buildSearchStrategy(profile) {
+  const targets =
+    targetPhrasesFromKnowledge(profile);
+
+  const roles =
+    roleLabelsFromKnowledge(profile);
+
+  let searches = [];
+
+  if (isEducationTarget(profile)) {
+    searches = educationSearchesFromKnowledge(profile);
+  } else if (
+    targets.length &&
+    roles.length
+  ) {
+    // Search the most buyer-like role/target combinations first instead of
+    // pairing two arrays by index and accidentally missing the best roles.
+    for (const role of roles.slice(0, 6)) {
+      for (const target of targets.slice(0, 3)) {
+        searches.push(`${target} ${role}`);
+      }
+    }
+
+    searches.push(...roles);
+    searches.push(...targets);
+  } else if (targets.length) {
+    searches.push(...targets);
+  } else if (roles.length) {
+    searches.push(...roles);
+  }
+
+  if (
+    !searches.length &&
+    profile.description
+  ) {
     searches.push(
-      simplifyTargetPhrase(profile.description),
+      simplifyTargetPhrase(
+        profile.description,
+      ),
     );
   }
+
+  const knowledgeText = [
+    ...profile.targetCustomers,
+    ...profile.targetDetails,
+    ...profile.customerProblems,
+    ...profile.buyingSignals,
+    profile.description,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return {
     targets,
     roles,
-    searches: unique(searches).filter(Boolean),
+    educationTarget:
+      isEducationTarget(profile),
+    preschoolTarget:
+      /\b(preschool|preschools|childcare|daycare|kindergarten|nursery|montessori|early childhood)\b/i.test(
+        knowledgeText,
+      ),
+    searches:
+      unique(searches)
+        .filter(Boolean)
+        .slice(0, 24),
   };
 }
 
@@ -643,41 +872,31 @@ function headlineHasRole(headline, roles) {
   if (!value) return false;
 
   return roles.some((roleLabel) => {
-    const lower = roleLabel.toLowerCase();
+    const lower =
+      roleLabel.toLowerCase();
 
-    if (
-      lower === "owner" ||
-      lower.includes("owner")
-    ) {
-      return ROLE_PATTERNS[0].test.test(value);
-    }
+    const matchingPattern =
+      ROLE_PATTERNS.find(
+        (pattern) =>
+          pattern.labels.some(
+            (label) => {
+              const labelLower =
+                label.toLowerCase();
 
-    if (
-      lower === "founder" ||
-      lower.includes("founder")
-    ) {
-      return ROLE_PATTERNS[1].test.test(value);
-    }
+              return (
+                lower === labelLower ||
+                lower.includes(labelLower) ||
+                labelLower.includes(lower)
+              );
+            },
+          ) ||
+          pattern.test.test(roleLabel),
+      );
 
-    if (
-      lower === "ceo" ||
-      lower.includes("chief executive") ||
-      lower === "president" ||
-      lower === "principal"
-    ) {
-      return ROLE_PATTERNS[2].test.test(value);
-    }
-
-    if (lower.includes("partner")) {
-      return ROLE_PATTERNS[3].test.test(value);
-    }
-
-    if (lower.includes("director")) {
-      return ROLE_PATTERNS[4].test.test(value);
-    }
-
-    if (lower.includes("manager")) {
-      return ROLE_PATTERNS[5].test.test(value);
+    if (matchingPattern) {
+      return matchingPattern.test.test(
+        value,
+      );
     }
 
     return value
@@ -722,8 +941,31 @@ function tokenizeTarget(value) {
     );
 }
 
+function singularizeSearchWord(value) {
+  const word =
+    clean(value).toLowerCase();
+
+  if (
+    word.endsWith("ies") &&
+    word.length > 4
+  ) {
+    return `${word.slice(0, -3)}y`;
+  }
+
+  if (
+    word.endsWith("s") &&
+    !word.endsWith("ss") &&
+    word.length > 4
+  ) {
+    return word.slice(0, -1);
+  }
+
+  return word;
+}
+
 function headlineMatchesTarget(headline, targets) {
-  const value = clean(headline).toLowerCase();
+  const value =
+    clean(headline).toLowerCase();
 
   if (!targets.length) {
     return true;
@@ -734,28 +976,30 @@ function headlineMatchesTarget(headline, targets) {
   }
 
   for (const target of targets) {
-    const targetLower = target.toLowerCase();
+    const targetLower =
+      target.toLowerCase();
 
-    if (value.includes(targetLower)) {
+    if (
+      value.includes(targetLower)
+    ) {
       return true;
     }
 
-    const words = tokenizeTarget(target);
+    const words =
+      tokenizeTarget(target);
 
     if (
       words.some((word) => {
-        if (
-          word === "vet" ||
-          word === "vets" ||
-          word.startsWith("veterin")
-        ) {
-          return (
-            value.includes("vet ") ||
-            value.includes("veterin")
-          );
-        }
+        const singular =
+          singularizeSearchWord(word);
 
-        return value.includes(word);
+        return (
+          value.includes(word) ||
+          (
+            singular &&
+            value.includes(singular)
+          )
+        );
       })
     ) {
       return true;
@@ -765,52 +1009,385 @@ function headlineMatchesTarget(headline, targets) {
   return false;
 }
 
-function locationMatchesCountries(location, countries) {
-  if (!countries.length) return true;
+const US_STATE_NAMES = [
+  "alabama",
+  "alaska",
+  "arizona",
+  "arkansas",
+  "california",
+  "colorado",
+  "connecticut",
+  "delaware",
+  "florida",
+  "georgia",
+  "hawaii",
+  "idaho",
+  "illinois",
+  "indiana",
+  "iowa",
+  "kansas",
+  "kentucky",
+  "louisiana",
+  "maine",
+  "maryland",
+  "massachusetts",
+  "michigan",
+  "minnesota",
+  "mississippi",
+  "missouri",
+  "montana",
+  "nebraska",
+  "nevada",
+  "new hampshire",
+  "new jersey",
+  "new mexico",
+  "new york",
+  "north carolina",
+  "north dakota",
+  "ohio",
+  "oklahoma",
+  "oregon",
+  "pennsylvania",
+  "rhode island",
+  "south carolina",
+  "south dakota",
+  "tennessee",
+  "texas",
+  "utah",
+  "vermont",
+  "virginia",
+  "washington",
+  "west virginia",
+  "wisconsin",
+  "wyoming",
+  "district of columbia",
+];
 
-  const value = clean(location).toLowerCase();
+const US_STATE_ABBREVIATIONS = new Set([
+  "al","ak","az","ar","ca","co","ct","de","fl","ga",
+  "hi","id","il","in","ia","ks","ky","la","me","md",
+  "ma","mi","mn","ms","mo","mt","ne","nv","nh","nj",
+  "nm","ny","nc","nd","oh","ok","or","pa","ri","sc",
+  "sd","tn","tx","ut","vt","va","wa","wv","wi","wy","dc",
+]);
+
+function normalizeLocationText(value) {
+  return clean(value)
+    .toLowerCase()
+    .replace(/\./g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function looksLikeUnitedStatesLocation(location) {
+  const value =
+    normalizeLocationText(location);
 
   if (!value) return false;
 
-  return countries.some((country) =>
-    value.includes(country.toLowerCase()),
+  if (
+    value.includes("united states") ||
+    value.includes("usa") ||
+    value.includes("u s a")
+  ) {
+    return true;
+  }
+
+  if (
+    US_STATE_NAMES.some((state) =>
+      value.includes(state),
+    )
+  ) {
+    return true;
+  }
+
+  const commaParts = value
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  return commaParts.some((part) =>
+    US_STATE_ABBREVIATIONS.has(part),
   );
+}
+
+function locationMatchesCountries(location, countries) {
+  if (!countries.length) return true;
+
+  const value =
+    normalizeLocationText(location);
+
+  if (!value) return false;
+
+  return countries.some((country) => {
+    const normalizedCountry =
+      normalizeLocationText(country);
+
+    if (
+      normalizedCountry === "united states" ||
+      normalizedCountry === "united states of america" ||
+      normalizedCountry === "usa" ||
+      normalizedCountry === "us"
+    ) {
+      return looksLikeUnitedStatesLocation(
+        value,
+      );
+    }
+
+    return value.includes(
+      normalizedCountry,
+    );
+  });
+}
+
+function currentRoleFromProfile(
+  item,
+  profileData = {},
+) {
+  const workExperience =
+    compactWorkExperience(
+      profileData.work_experience ||
+        item.current_positions,
+    );
+
+  return (
+    workExperience.find(
+      (entry) => !entry.end,
+    ) ||
+    workExperience[0] ||
+    null
+  );
+}
+
+function currentRoleQualificationText(
+  item,
+  profileData = {},
+) {
+  const currentRole =
+    currentRoleFromProfile(
+      item,
+      profileData,
+    );
+
+  return [
+    clean(
+      profileData.headline ||
+        item.headline ||
+        item.occupation ||
+        item.title,
+    ),
+    clean(currentRole?.position),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function currentCompanyQualificationText(
+  item,
+  profileData = {},
+  companyData = {},
+) {
+  const currentRole =
+    currentRoleFromProfile(
+      item,
+      profileData,
+    );
+
+  return [
+    clean(currentRole?.company),
+    clean(
+      companyData.name ||
+        companyData.company_name ||
+        companyData.title,
+    ),
+    clean(
+      companyData.industry ||
+        companyData.industry_name,
+    ),
+    clean(
+      companyData.description ||
+        companyData.summary ||
+        companyData.tagline,
+    ),
+    clean(
+      profileData.headline ||
+        item.headline ||
+        item.occupation ||
+        item.title,
+    ),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function educationCompanySegment(companyText) {
+  const value = clean(companyText).toLowerCase();
+
+  if (!value) return "unknown";
+
+  if (
+    /\b(preschool|preschools|childcare|daycare|kindergarten|nursery|montessori|early childhood|early learning|pre-k|prekindergarten)\b/i.test(
+      value,
+    )
+  ) {
+    return "preschool";
+  }
+
+  if (
+    /\b(school|schools|academy|academies|school district|district school|elementary|primary school|secondary school|high school|middle school|k-?12)\b/i.test(
+      value,
+    )
+  ) {
+    return "school";
+  }
+
+  return "unknown";
+}
+
+function educationCompanyMatches(
+  companyText,
+  profile,
+) {
+  const value =
+    clean(companyText).toLowerCase();
+
+  if (!value) return false;
+
+  const wanted =
+    /\b(school|schools|preschool|preschools|academy|academies|school district|district school|elementary|primary school|secondary school|high school|middle school|k-?12|kindergarten|nursery|montessori|childcare|daycare|early childhood|education administration programs|primary\/secondary education)\b/i.test(
+      value,
+    );
+
+  if (!wanted) return false;
+
+  const knowledgeText = [
+    ...profile.targetCustomers,
+    ...profile.targetDetails,
+    ...profile.customerProblems,
+    ...profile.buyingSignals,
+    profile.description,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const explicitlyTargetsHigherEd =
+    /\b(university|universities|college|colleges|higher education)\b/i.test(
+      knowledgeText,
+    );
+
+  if (
+    !explicitlyTargetsHigherEd &&
+    /\b(university|universities|college|colleges|higher education)\b/i.test(
+      value,
+    )
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 function calculateMatch({
   item,
   strategy,
+  profile,
   countries,
   locationFilterApplied,
+  profileData = null,
+  companyData = null,
 }) {
-  const headline = clean(
-    item.headline ||
-    item.occupation ||
-    item.title,
-  );
+  const safeProfileData =
+    profileData &&
+    typeof profileData === "object"
+      ? profileData
+      : {};
 
-  const location = clean(item.location);
+  const safeCompanyData =
+    companyData &&
+    typeof companyData === "object"
+      ? companyData
+      : {};
 
-  const roleMatch = headlineHasRole(
-    headline,
-    strategy.roles,
-  );
+  // IMPORTANT: role qualification is based on the CURRENT role/headline only.
+  // We intentionally do not scan the About/summary text because a person can
+  // mention an old "principal" or "director" role there and become a false lead.
+  const roleText =
+    currentRoleQualificationText(
+      item,
+      safeProfileData,
+    );
 
-  const targetMatch = headlineMatchesTarget(
-    headline,
-    strategy.targets,
-  );
+  const roleMatch =
+    headlineHasRole(
+      roleText,
+      strategy.roles,
+    );
+
+  // Target qualification is based on the CURRENT employer/company context.
+  // For education buyers we use a stricter organisation gate so "education"
+  // employees, university staff, consultants, teachers, etc. do not pass just
+  // because their profile contains the word "school".
+  const companyText =
+    currentCompanyQualificationText(
+      item,
+      safeProfileData,
+      safeCompanyData,
+    );
+
+  const targetMatch =
+    strategy.educationTarget
+      ? educationCompanyMatches(
+          companyText,
+          profile,
+        )
+      : headlineMatchesTarget(
+          companyText,
+          strategy.targets,
+        );
+
+  const targetSegment =
+    strategy.educationTarget
+      ? educationCompanySegment(companyText)
+      : "unknown";
+
+  const actualLocation =
+    clean(
+      safeProfileData.location ||
+        item.location ||
+        safeCompanyData.location,
+    );
 
   const countryMatch =
-    locationFilterApplied ||
-    locationMatchesCountries(location, countries);
+    actualLocation
+      ? locationMatchesCountries(
+          actualLocation,
+          countries,
+        )
+      : (
+          locationFilterApplied ||
+          countries.length === 0
+        );
 
   let score = 0;
 
-  if (targetMatch) score += 40;
-  if (roleMatch) score += 45;
-  if (countryMatch) score += 10;
-  if (clean(item.profile_url || item.public_profile_url)) {
+  if (targetMatch) score += 45;
+  if (roleMatch) score += 40;
+  if (countryMatch) score += 5;
+
+  // If Knowledge explicitly includes preschool/childcare, rank those exact
+  // organisations above broad K-12 school results while keeping both valid.
+  if (
+    strategy.preschoolTarget &&
+    targetSegment === "preschool"
+  ) {
+    score += 5;
+  }
+  if (
+    clean(
+      item.profile_url ||
+        item.public_profile_url,
+    )
+  ) {
     score += 5;
   }
 
@@ -818,17 +1395,25 @@ function calculateMatch({
 
   if (targetMatch) {
     reasons.push(
-      "Profile matches the target customer or industry.",
+      strategy.educationTarget
+        ? "Current employer appears to be a school, preschool, district, academy, kindergarten or childcare organisation."
+        : "Current employer matches the saved target customer or industry.",
     );
   }
 
-  if (roleMatch && strategy.roles.length) {
+  if (
+    roleMatch &&
+    strategy.roles.length
+  ) {
     reasons.push(
-      `Decision-maker role matches: ${strategy.roles.join(", ")}.`,
+      "Current role is a target decision-maker role.",
     );
   }
 
-  if (countryMatch && countries.length) {
+  if (
+    countryMatch &&
+    countries.length
+  ) {
     reasons.push(
       `Location matches: ${countries.join(", ")}.`,
     );
@@ -839,7 +1424,11 @@ function calculateMatch({
     roleMatch,
     targetMatch,
     countryMatch,
-    whyTheyMatch: reasons.join(" "),
+    roleText,
+    companyText,
+    targetSegment,
+    whyTheyMatch:
+      reasons.join(" "),
   };
 }
 
@@ -915,22 +1504,47 @@ async function resolveLocationIds(
         ? body
         : [];
 
+    const normalizedCountry =
+      normalizeLocationText(country);
+
     const best =
       items.find((item) => {
-        const label = clean(
-          item.title ||
-          item.name ||
-          item.text ||
-          item.label,
-        ).toLowerCase();
+        const label =
+          normalizeLocationText(
+            item.title ||
+            item.name ||
+            item.text ||
+            item.label,
+          );
+
+        if (
+          normalizedCountry === "united states" ||
+          normalizedCountry === "united states of america" ||
+          normalizedCountry === "usa" ||
+          normalizedCountry === "us"
+        ) {
+          return (
+            label === "united states" ||
+            label === "united states of america" ||
+            label === "usa"
+          );
+        }
 
         return (
-          label === country.toLowerCase() ||
+          label === normalizedCountry ||
           label.includes(
-            country.toLowerCase(),
+            normalizedCountry,
           )
         );
-      }) || items[0];
+      });
+
+    if (!best) {
+      console.warn(
+        "No exact LinkedIn country parameter found",
+        country,
+      );
+      continue;
+    }
 
     const id =
       best?.id ??
@@ -952,11 +1566,16 @@ async function searchClassicPeople({
   accountId,
   keywords,
   locationIds,
+  cursor = "",
 }) {
   const query = new URLSearchParams({
     account_id: accountId,
     limit: "10",
   });
+
+  if (cursor) {
+    query.set("cursor", cursor);
+  }
 
   const body = {
     api: "classic",
@@ -1001,6 +1620,40 @@ async function searchClassicPeople({
       result.body?.next_cursor,
     ),
   };
+}
+
+async function searchClassicPeoplePages({
+  accountId,
+  keywords,
+  locationIds,
+  maxPages = DEFAULT_SEARCH_PAGES,
+}) {
+  const items = [];
+  let cursor = "";
+
+  for (
+    let page = 0;
+    page < maxPages;
+    page += 1
+  ) {
+    const result =
+      await searchClassicPeople({
+        accountId,
+        keywords,
+        locationIds,
+        cursor,
+      });
+
+    items.push(...result.items);
+
+    if (!result.cursor) {
+      break;
+    }
+
+    cursor = result.cursor;
+  }
+
+  return items;
 }
 
 
@@ -1089,6 +1742,71 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
   }
 }
 
+async function retrieveClassicLinkedInCompany(
+  accountId,
+  identifier,
+) {
+  const companyIdentifier =
+    clean(identifier);
+
+  if (!companyIdentifier) return null;
+
+  const query = new URLSearchParams({
+    account_id: accountId,
+  });
+
+  try {
+    const { response, body } = await unipile(
+      `/api/v1/linkedin/company/${encodeURIComponent(companyIdentifier)}?${query.toString()}`,
+    );
+
+    if (
+      !response.ok ||
+      !body ||
+      typeof body !== "object"
+    ) {
+      console.warn(
+        "Unipile LinkedIn company enrichment failed",
+        companyIdentifier,
+        response.status,
+      );
+      return null;
+    }
+
+    return body;
+  } catch (error) {
+    console.warn(
+      "Unipile LinkedIn company enrichment error",
+      companyIdentifier,
+      error instanceof Error
+        ? error.message
+        : error,
+    );
+    return null;
+  }
+}
+
+function currentCompanyIdentifier(
+  item,
+  profileData = {},
+) {
+  const currentRole =
+    currentRoleFromProfile(
+      item,
+      profileData,
+    );
+
+  return (
+    clean(currentRole?.companyId) ||
+    clean(
+      profileData.current_company_id ||
+        profileData.company_id,
+    ) ||
+    ""
+  );
+}
+
+
 function linkedinLeadId(item) {
   const seed =
     clean(item.id) ||
@@ -1105,12 +1823,19 @@ function linkedinLeadId(item) {
 function normalizedLeadFromItem({
   item,
   profile,
+  companyProfile,
   match,
   searchQuery,
   discoveryRunId,
 }) {
   const profileData =
     profile && typeof profile === "object" ? profile : {};
+
+  const companyData =
+    companyProfile &&
+    typeof companyProfile === "object"
+      ? companyProfile
+      : {};
 
   const publicIdentifier =
     clean(profileData.public_identifier) ||
@@ -1225,7 +1950,26 @@ function normalizedLeadFromItem({
     jobTitle: currentRole?.position || null,
     companyName: currentRole?.company || null,
     companyId: currentRole?.companyId || null,
-    companyLogoUrl: currentRole?.companyPictureUrl || null,
+    companyLogoUrl:
+      currentRole?.companyPictureUrl ||
+      clean(
+        companyData.logo_url ||
+          companyData.profile_picture_url ||
+          companyData.picture_url,
+      ) ||
+      null,
+    companyIndustry:
+      clean(
+        companyData.industry ||
+          companyData.industry_name,
+      ) || null,
+    companyLinkedInUrl:
+      clean(
+        companyData.profile_url ||
+          companyData.linkedin_url,
+      ) || null,
+    companyLocation:
+      clean(companyData.location) || null,
     currentRole,
     workExperience,
     education,
@@ -1251,10 +1995,15 @@ function normalizedLeadFromItem({
         profileData.network_distance || item.network_distance,
       ) || null,
 
-    matchScore: match.score,
+    targetSegment:
+      match.targetSegment || null,
+    matchScore: Math.min(100, match.score),
     whyTheyMatch:
       match.whyTheyMatch ||
       "Matched the workspace LinkedIn targeting.",
+    qualificationVersion:
+      "knowledge-segment-current-role-v3",
+    qualityGatePassed: true,
 
     matchedSearchQuery: searchQuery,
 
@@ -1334,8 +2083,8 @@ exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
     secrets: [UNIPILE_API_KEY],
-    timeoutSeconds: 180,
-    memory: "512MiB",
+    timeoutSeconds: 300,
+    memory: "1GiB",
   },
   async (request) => {
     const uid = requireUser(request);
@@ -1343,18 +2092,6 @@ exports.discoverLinkedInLeads = onCall(
 
     const workspaceSnapshot =
       await checkWorkspaceAccess(uid, ids);
-
-    /*
-     * This callable is the explicit/manual "run lead discovery now" action.
-     * A connected LinkedIn account is required below, but automationEnabled
-     * is intentionally NOT required here. Turning automation off should stop
-     * autonomous/scheduled work, not make a manual Run button claim that a
-     * healthy connected LinkedIn account is unavailable.
-     *
-     * Any future scheduled LinkedIn discovery worker should gate itself with
-     * requireLinkedInAutomationCapability(..., "leadDiscovery") before calling
-     * the discovery logic.
-     */
 
     const workspaceData =
       workspaceSnapshot.data() || {};
@@ -1395,7 +2132,7 @@ exports.discoverLinkedInLeads = onCall(
         request.data?.maxSearches,
         DEFAULT_MAX_SEARCHES,
         1,
-        10,
+        24,
       );
 
     const maxResults =
@@ -1411,6 +2148,22 @@ exports.discoverLinkedInLeads = onCall(
         0,
         maxSearches,
       );
+
+    // Discovery is cumulative. A run should add up to `maxResults` NEW people,
+    // not keep re-processing the same first 30 LinkedIn profiles forever.
+    // The Leads page itself has no 30-person cap; this set lets discovery skip
+    // documents already saved in this workspace before spending enrichment calls.
+    const existingLeadsSnapshot =
+      await leadsCollectionRef(ids).get();
+
+    const existingLeadIds = new Set(
+      existingLeadsSnapshot.docs.map(
+        (document) => document.id,
+      ),
+    );
+
+    const existingLeadCountAtStart =
+      existingLeadIds.size;
 
     const runRef =
       discoveryRunsCollectionRef(ids).doc();
@@ -1441,11 +2194,19 @@ exports.discoverLinkedInLeads = onCall(
       targetDetails:
         profile.targetDetails,
       countries: profile.countries,
+      countryFilterRequired:
+        profile.countries.length > 0,
       decisionMakerRoles:
         strategy.roles,
+      qualificationVersion:
+        "knowledge-segment-current-role-v4-cumulative",
+      requestedNewResultCount:
+        maxResults,
+      existingLeadCountAtStart,
 
       rawResultCount: 0,
       resultCount: 0,
+      existingCandidatesSkipped: 0,
     });
 
     try {
@@ -1460,23 +2221,33 @@ exports.discoverLinkedInLeads = onCall(
 
       const rawResults = [];
       const seenRaw = new Set();
+      let existingCandidatesSkipped = 0;
+      let raceDuplicatesSkipped = 0;
+
+      const rawResultLimit =
+        Math.max(
+          maxResults * MAX_RAW_RESULT_MULTIPLIER,
+          50,
+        );
 
       for (const searchQuery of selectedSearches) {
         if (
           rawResults.length >=
-          maxResults * 3
+          rawResultLimit
         ) {
           break;
         }
 
-        const search =
-          await searchClassicPeople({
+        const searchItems =
+          await searchClassicPeoplePages({
             accountId,
             keywords: searchQuery,
             locationIds,
+            maxPages:
+              DEFAULT_SEARCH_PAGES,
           });
 
-        for (const item of search.items) {
+        for (const item of searchItems) {
           const key =
             clean(item.id) ||
             clean(item.profile_url) ||
@@ -1491,81 +2262,179 @@ exports.discoverLinkedInLeads = onCall(
 
           seenRaw.add(key);
 
+          const leadId =
+            linkedinLeadId(item);
+
+          if (existingLeadIds.has(leadId)) {
+            existingCandidatesSkipped += 1;
+            continue;
+          }
+
+          const rawMatch =
+            calculateMatch({
+              item,
+              strategy,
+              profile,
+              countries:
+                profile.countries,
+              locationFilterApplied,
+            });
+
           rawResults.push({
             item,
             searchQuery,
+            rawMatch,
           });
+
+          if (
+            rawResults.length >=
+            rawResultLimit
+          ) {
+            break;
+          }
         }
       }
 
-      const qualified = [];
+      // Do NOT reject candidates before profile enrichment.
+      // LinkedIn Classic search results are sparse and often do not include the
+      // current company/current_positions. The previous code applied the strict
+      // target gate here, which discarded valid principals/directors before we
+      // ever loaded their actual profile.
+      rawResults.sort(
+        (a, b) =>
+          b.rawMatch.score -
+          a.rawMatch.score,
+      );
 
-      for (const result of rawResults) {
-        const match =
+      const enrichmentLimit =
+        Math.min(
+          rawResults.length,
+          Math.max(
+            maxResults *
+              MAX_ENRICHMENT_MULTIPLIER,
+            40,
+          ),
+        );
+
+      const candidates =
+        rawResults.slice(
+          0,
+          enrichmentLimit,
+        );
+
+      const saved = [];
+      const companyCache = new Map();
+
+      for (const candidate of candidates) {
+        if (saved.length >= maxResults) {
+          break;
+        }
+
+        const leadId =
+          linkedinLeadId(
+            candidate.item,
+          );
+
+        // This is normally already filtered above. Keep the guard here too so
+        // a lead added while the run is in progress never consumes a new-lead slot.
+        if (existingLeadIds.has(leadId)) {
+          existingCandidatesSkipped += 1;
+          continue;
+        }
+
+        const linkedInProfile =
+          await retrieveClassicLinkedInProfile(
+            accountId,
+            candidate.item,
+          );
+
+        const companyIdentifier =
+          currentCompanyIdentifier(
+            candidate.item,
+            linkedInProfile &&
+              typeof linkedInProfile === "object"
+              ? linkedInProfile
+              : {},
+          );
+
+        let linkedInCompany = null;
+
+        if (companyIdentifier) {
+          if (
+            companyCache.has(
+              companyIdentifier,
+            )
+          ) {
+            linkedInCompany =
+              companyCache.get(
+                companyIdentifier,
+              );
+          } else {
+            linkedInCompany =
+              await retrieveClassicLinkedInCompany(
+                accountId,
+                companyIdentifier,
+              );
+
+            companyCache.set(
+              companyIdentifier,
+              linkedInCompany,
+            );
+          }
+        }
+
+        const finalMatch =
           calculateMatch({
-            item: result.item,
+            item: candidate.item,
             strategy,
+            profile,
             countries:
               profile.countries,
             locationFilterApplied,
+            profileData:
+              linkedInProfile &&
+              typeof linkedInProfile === "object"
+                ? linkedInProfile
+                : null,
+            companyData:
+              linkedInCompany &&
+              typeof linkedInCompany === "object"
+                ? linkedInCompany
+                : null,
           });
 
-        // If Bantico inferred decision-maker roles,
-        // do not keep ordinary employees.
+        // Strict quality gate: the person must currently be a relevant
+        // decision-maker, work at the target organisation type, and match the
+        // workspace country when one is configured.
         if (
           strategy.roles.length &&
-          !match.roleMatch
+          !finalMatch.roleMatch
         ) {
           continue;
         }
 
-        // Also require the profile to look relevant to
-        // the target customer/industry when we have targets.
         if (
           strategy.targets.length &&
-          !match.targetMatch
+          !finalMatch.targetMatch
         ) {
           continue;
         }
 
         if (
           profile.countries.length &&
-          !match.countryMatch
+          !finalMatch.countryMatch
         ) {
           continue;
         }
 
-        qualified.push({
-          ...result,
-          match,
-        });
-
-        if (
-          qualified.length >= maxResults
-        ) {
-          break;
-        }
-      }
-
-      const saved = [];
-
-      for (const candidate of qualified) {
-        const leadId =
-          linkedinLeadId(
-            candidate.item,
-          );
-
-        const profile =
-          await retrieveClassicLinkedInProfile(
-            accountId,
-            candidate.item,
-          );
-
         const leadData =
           normalizedLeadFromItem({
             item: candidate.item,
-            profile,
-            match: candidate.match,
+            profile:
+              linkedInProfile,
+            companyProfile:
+              linkedInCompany,
+            match: finalMatch,
             searchQuery:
               candidate.searchQuery,
             discoveryRunId:
@@ -1579,10 +2448,20 @@ exports.discoverLinkedInLeads = onCall(
             leadData,
           );
 
+        // `maxResults` means NEW leads. If another request created this same
+        // document between our initial snapshot and this write, do not count it
+        // toward the 30-new-leads target.
+        if (!writeResult.created) {
+          existingLeadIds.add(leadId);
+          raceDuplicatesSkipped += 1;
+          continue;
+        }
+
+        existingLeadIds.add(leadId);
+
         saved.push({
           id: leadId,
-          created:
-            writeResult.created,
+          created: true,
           displayName:
             leadData.displayName,
           headline:
@@ -1597,6 +2476,10 @@ exports.discoverLinkedInLeads = onCall(
             leadData.jobTitle,
           companyName:
             leadData.companyName,
+          companyIndustry:
+            leadData.companyIndustry,
+          targetSegment:
+            leadData.targetSegment,
           summary:
             leadData.summary,
           matchScore:
@@ -1613,9 +2496,19 @@ exports.discoverLinkedInLeads = onCall(
           status: "completed",
           rawResultCount:
             rawResults.length,
+          // resultCount is intentionally NEW leads created in this run.
           resultCount:
             saved.length,
+          newResultCount:
+            saved.length,
+          existingCandidatesSkipped,
+          raceDuplicatesSkipped,
+          totalLeadCountAfterRun:
+            existingLeadIds.size,
           locationIds,
+          locationFilterApplied,
+          countries:
+            profile.countries,
           completedAt:
             FieldValue.serverTimestamp(),
           updatedAt:
@@ -1651,8 +2544,18 @@ exports.discoverLinkedInLeads = onCall(
         rawResultCount:
           rawResults.length,
 
+        // Number of NEW Firestore lead documents created in this run.
         resultCount:
           saved.length,
+        newResultCount:
+          saved.length,
+        requestedNewResultCount:
+          maxResults,
+        existingLeadCountAtStart,
+        existingCandidatesSkipped,
+        raceDuplicatesSkipped,
+        totalLeadCountAfterRun:
+          existingLeadIds.size,
 
         leads: saved,
       };

@@ -3295,7 +3295,13 @@ async function setAdminLeadDiscoveryEnabled({
 type DiscoverLinkedInLeadsResponse = {
   success?: boolean;
   resultCount?: number;
+  newResultCount?: number;
+  requestedNewResultCount?: number;
+  existingLeadCountAtStart?: number;
+  existingCandidatesSkipped?: number;
+  totalLeadCountAfterRun?: number;
   rawResultCount?: number;
+  broadLinkedInLeadCount?: number;
 };
 
 async function runLinkedInLeadDiscovery({
@@ -3328,13 +3334,17 @@ async function runLinkedInLeadDiscovery({
     functions,
     "discoverLinkedInLeads",
     {
-      timeout: 190_000,
+      timeout: 310_000,
     },
   );
 
   const response = await discoverLinkedInLeads({
     organisationId,
     workspaceId,
+    // Each click asks for up to 30 NEW qualified LinkedIn leads. The backend
+    // skips people already stored in this workspace, so Howard's list can grow
+    // 30 -> 60 -> 90 -> 120 instead of being capped at 30 total.
+    maxResults: 30,
   });
 
   if (response.data?.success === false) {
@@ -3342,6 +3352,36 @@ async function runLinkedInLeadDiscovery({
   }
 
   return response.data || {};
+}
+
+
+async function loadWorkspaceLeadsNow(
+  workspaceContext: BanticoWorkspaceContext,
+) {
+  const snapshot = await getDocs(
+    collection(
+      getWorkspaceRef(workspaceContext),
+      "Leads",
+    ),
+  );
+
+  return snapshot.docs
+    .map(mapRedditLeadDocument)
+    .filter(
+      (lead) =>
+        !isRedditSystemLead(lead) &&
+        !lead.excluded,
+    )
+    .sort(
+      (first, second) =>
+        second.foundAtMs -
+          first.foundAtMs ||
+        second.matchScore -
+          first.matchScore ||
+        first.username.localeCompare(
+          second.username,
+        ),
+    );
 }
 
 
@@ -6095,6 +6135,9 @@ function CustomerLeadsPage() {
       setLeadDiscoverySaving(true);
 
       const errors: string[] = [];
+      let linkedInResult:
+        | DiscoverLinkedInLeadsResponse
+        | null = null;
 
       try {
         const tasks: Array<{
@@ -6140,59 +6183,70 @@ function CustomerLeadsPage() {
         let successfulChannels = 0;
         const unavailableChannels: string[] = [];
 
-        results.forEach(
-          (result, index) => {
-            const source =
-              tasks[index]?.source ||
-              "reddit";
+        // Use a normal loop so TypeScript tracks the LinkedIn result correctly.
+        for (let index = 0; index < results.length; index += 1) {
+          const result = results[index];
+          const source =
+            tasks[index]?.source ||
+            "reddit";
+
+          if (!result) {
+            continue;
+          }
+
+          if (
+            result.status ===
+            "fulfilled"
+          ) {
+            successfulChannels += 1;
 
             if (
-              result.status ===
-              "fulfilled"
+              source === "linkedin"
             ) {
-              successfulChannels += 1;
-              return;
+              linkedInResult =
+                (result.value ||
+                  {}) as DiscoverLinkedInLeadsResponse;
             }
 
-            const reason =
-              result.reason;
+            continue;
+          }
 
-            const message =
-              reason instanceof Error
-                ? reason.message
-                : String(
-                    reason ||
-                      "Lead discovery failed.",
-                  );
+          const reason =
+            result.reason;
 
-            /*
-             * When "All" is selected, one unavailable channel should not make
-             * the whole run look broken if the other selected channel
-             * completed successfully.
-             *
-             * If Reddit-only or LinkedIn-only is selected, keep the real error.
-             */
-            if (
-              leadSource === "all" &&
-              isUnavailableLeadDiscoveryChannelError(
-                message,
-              )
-            ) {
-              unavailableChannels.push(
-                source,
-              );
+          const message =
+            reason instanceof Error
+              ? reason.message
+              : String(
+                  reason ||
+                    "Lead discovery failed.",
+                );
 
-              console.debug(
-                `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
-                message,
-              );
+          /*
+           * When "All" is selected, one unavailable channel should not make
+           * the whole run look broken if the other selected channel
+           * completed successfully.
+           */
+          if (
+            leadSource === "all" &&
+            isUnavailableLeadDiscoveryChannelError(
+              message,
+            )
+          ) {
+            unavailableChannels.push(
+              source,
+            );
 
-              return;
-            }
+            console.debug(
+              `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
+              message,
+            );
 
-            errors.push(message);
-          },
-        );
+            continue;
+          }
+
+          errors.push(message);
+        }
 
         if (
           leadSource === "all" &&
@@ -6203,6 +6257,83 @@ function CustomerLeadsPage() {
           errors.push(
             "No connected lead discovery channel is available for this customer base.",
           );
+        }
+
+        /*
+         * The LinkedIn callable writes directly to this workspace's Leads
+         * collection. Refresh immediately when it finishes so Howard sees the
+         * cumulative total without waiting for the realtime listener.
+         */
+        if (
+          shouldUseLinkedIn &&
+          linkedInResult
+        ) {
+          try {
+            const freshLeads =
+              await loadWorkspaceLeadsNow(
+                workspaceContext,
+              );
+
+            setRedditLeads(
+              freshLeads,
+            );
+
+            const linkedInLeads =
+              freshLeads.filter(
+                (lead) =>
+                  (
+                    lead.platform ||
+                    ""
+                  ).toLowerCase() ===
+                  "linkedin",
+              );
+
+            if (
+              leadSource ===
+              "linkedin"
+            ) {
+              setLeadSource(
+                "linkedin",
+              );
+            }
+
+            const reportedCount =
+              Number(
+                linkedInResult.newResultCount ??
+                  linkedInResult.resultCount ??
+                  linkedInResult.broadLinkedInLeadCount ??
+                  0,
+              );
+
+            if (
+              reportedCount > 0 &&
+              linkedInLeads.length ===
+                0
+            ) {
+              errors.push(
+                `LinkedIn discovery reported ${reportedCount} new lead${reportedCount === 1 ? "" : "s"}, but no LinkedIn documents were found in this workspace Leads collection.`,
+              );
+            } else if (
+              reportedCount === 0 &&
+              linkedInLeads.length ===
+                0
+            ) {
+              errors.push(
+                "LinkedIn discovery completed but returned 0 leads for this workspace Knowledge.",
+              );
+            }
+          } catch (refreshError) {
+            console.error(
+              "[Bantico Leads] LinkedIn finished, but refreshing Leads failed:",
+              refreshError,
+            );
+
+            errors.push(
+              refreshError instanceof Error
+                ? `LinkedIn ran, but Bantico could not refresh the Leads list: ${refreshError.message}`
+                : "LinkedIn ran, but Bantico could not refresh the Leads list.",
+            );
+          }
         }
       } finally {
         if (shouldUseReddit) {

@@ -60,8 +60,24 @@ type RedditLead = {
   displayName?: string;
   avatarUrl?: string;
   profileUrl?: string;
+
   linkedinId?: string;
+  linkedinProfileUrl?: string;
+  linkedinPublicIdentifier?: string;
+  firstName?: string;
+  lastName?: string;
+  headline?: string;
+  location?: string;
+  summary?: string;
+  about?: string;
+  jobTitle?: string;
+  companyName?: string;
+  currentRole?: Record<string, unknown>;
+  workExperience?: Array<Record<string, unknown>>;
+  education?: Array<Record<string, unknown>>;
+
   lastActivityAt: number;
+  foundAtMs: number;
   messageCount: number;
   stage: LeadStage;
   outreachStatus: string;
@@ -1485,6 +1501,65 @@ function mapRedditLeadDocument(
         data.provider_id,
       ) ||
       undefined,
+    linkedinProfileUrl:
+      linkedinProfileUrl || undefined,
+    linkedinPublicIdentifier:
+      readString(
+        data.linkedinPublicIdentifier ||
+        data.publicIdentifier ||
+        data.public_identifier,
+      ) || undefined,
+    firstName:
+      readString(
+        data.firstName ||
+        data.first_name,
+      ) || undefined,
+    lastName:
+      readString(
+        data.lastName ||
+        data.last_name,
+      ) || undefined,
+    headline:
+      readString(
+        data.headline ||
+        data.occupation,
+      ) || undefined,
+    location:
+      readString(data.location) || undefined,
+    summary:
+      readString(
+        data.summary ||
+        data.about,
+      ) || undefined,
+    about:
+      readString(
+        data.about ||
+        data.summary,
+      ) || undefined,
+    jobTitle:
+      readString(
+        data.jobTitle ||
+        data.job_title,
+      ) || undefined,
+    companyName:
+      readString(
+        data.companyName ||
+        data.company_name,
+      ) || undefined,
+    currentRole:
+      data.currentRole &&
+      typeof data.currentRole === "object" &&
+      !Array.isArray(data.currentRole)
+        ? data.currentRole as Record<string, unknown>
+        : undefined,
+    workExperience:
+      Array.isArray(data.workExperience)
+        ? data.workExperience as Array<Record<string, unknown>>
+        : undefined,
+    education:
+      Array.isArray(data.education)
+        ? data.education as Array<Record<string, unknown>>
+        : undefined,
     avatarUrl:
       normalizeAvatarUrl(readString(data.avatarUrl)) ||
       extractStoredAvatarUrl(data),
@@ -1499,6 +1574,10 @@ function mapRedditLeadDocument(
       toMillis(data.lastFoundAt) ||
       toMillis(data.updatedAt) ||
       toMillis(data.createdAt),
+    foundAtMs:
+      toMillis(data.lastFoundAt) ||
+      toMillis(data.createdAt) ||
+      toMillis(data.updatedAt),
     messageCount:
       readNumber(data.evidenceCount) ||
       readNumber(data.messageCount) ||
@@ -1552,8 +1631,11 @@ function mapRedditLeadDocument(
         : undefined,
     evidence,
     outreachMessage:
-      readString(data.outreachMessage) ||
-      undefined,
+      readString(
+        data.outreachMessage ||
+        data.openerDraft ||
+        data.connectionNote,
+      ) || undefined,
     sourceLeadId:
       readString(data.sourceLeadId) ||
       snapshot.id,
@@ -3094,6 +3176,43 @@ export default function CampaignLeadsPage() {
         avatarUrl: lead.avatarUrl || canonical.avatarUrl,
         profileUrl: lead.profileUrl || canonical.profileUrl,
         platform: lead.platform || canonical.platform,
+
+        linkedinId:
+          lead.linkedinId || canonical.linkedinId,
+        linkedinProfileUrl:
+          lead.linkedinProfileUrl || canonical.linkedinProfileUrl,
+        linkedinPublicIdentifier:
+          lead.linkedinPublicIdentifier ||
+          canonical.linkedinPublicIdentifier,
+        firstName:
+          lead.firstName || canonical.firstName,
+        lastName:
+          lead.lastName || canonical.lastName,
+        headline:
+          lead.headline || canonical.headline,
+        location:
+          lead.location || canonical.location,
+        summary:
+          lead.summary || canonical.summary,
+        about:
+          lead.about || canonical.about,
+        jobTitle:
+          lead.jobTitle || canonical.jobTitle,
+        companyName:
+          lead.companyName || canonical.companyName,
+        currentRole:
+          lead.currentRole || canonical.currentRole,
+        workExperience:
+          lead.workExperience?.length
+            ? lead.workExperience
+            : canonical.workExperience,
+        education:
+          lead.education?.length
+            ? lead.education
+            : canonical.education,
+        foundAtMs:
+          lead.foundAtMs || canonical.foundAtMs,
+
         matchScore: lead.matchScore || canonical.matchScore,
         signal: canonical.signal || lead.signal,
         whyTheyMatch: canonical.whyTheyMatch || lead.whyTheyMatch,

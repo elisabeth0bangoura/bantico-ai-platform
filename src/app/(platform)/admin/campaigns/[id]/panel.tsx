@@ -1,117 +1,84 @@
 "use client";
 
+import React, { useMemo } from "react";
+import { MapPin, User as UserIcon, X } from "lucide-react";
 
-import React, { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
-import { X } from "lucide-react";
+type LinkedInKeyPerson = {
+  leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
+};
 
-export type LeadDecisionPanelLead = {
+type LeadLike = {
   id: string;
   username: string;
   displayName?: string;
   avatarUrl?: string;
   profileUrl?: string;
   platform?: string;
-  stage?: string;
-  outreachStatus?: string;
-  matchScore?: number;
-  signal?: string;
+
+  headline?: string;
+  location?: string;
+  linkedinProfileUrl?: string;
+  firstName?: string;
+  lastName?: string;
+  summary?: string;
+  about?: string;
+  jobTitle?: string;
+  companyName?: string;
+  currentRole?: Record<string, unknown>;
+  workExperience?: Array<Record<string, unknown>>;
+  education?: Array<Record<string, unknown>>;
+
+  imported?: boolean;
+  importedSource?: string;
+  importListName?: string;
+  priorContacted?: boolean;
+  facilityName?: string;
+  address?: string;
+  emailAddress?: string;
+  website?: string;
+  phoneNumber?: string;
+  importedData?: Record<string, string>;
+  keyPeople?: LinkedInKeyPerson[];
+  keyPeopleCount?: number;
+  keyPeopleEnrichmentStatus?: string;
+  keyPersonForLeadId?: string;
+  sourceFacilityName?: string;
+  enrichmentType?: string;
+
+  lastActivityAt: number;
+  foundAtMs: number;
+  messageCount: number;
+  stage: string;
+  outreachStatus: string;
+  campaignId?: string;
+  matchScore: number;
   whyTheyMatch?: string;
   buyingSignal?: string;
   sourceText?: string;
   sourceTitle?: string;
   sourceUrl?: string;
-  sourceSubreddit?: string;
-  evidence?: Array<{
-    sourceType?: string;
-    subreddit?: string;
-    text?: string;
-    title?: string;
-    url?: string;
-    whyTheyMatch?: string;
-    buyingSignal?: string;
-    matchScore?: number;
-  }>;
   outreachMessage?: string;
-  sourceLeadId?: string;
-  campaignId?: string;
-  lastActivityAt?: number;
   interactionEvents?: Array<{
     atMs: number;
-    type:
-      | "found"
-      | "outreach"
-      | "reply"
-      | "interested"
-      | "meeting";
+    type: string;
     label: string;
   }>;
 };
 
-type LeadDecisionPanelProps = {
+type Props = {
   open: boolean;
   onClose: () => void;
-  lead: LeadDecisionPanelLead | null;
+  lead: LeadLike | null;
   campaignName?: string;
 };
 
-function getFallbackAvatar(username: string) {
-  let hash = 0;
-
-  for (const character of username) {
-    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
-  }
-
-  return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+function cleanText(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function getLeadStatus(
-  stage?: string,
-  outreachStatus?: string,
-) {
-  const value =
-    `${stage || ""} ${outreachStatus || ""}`
-      .trim()
-      .toLowerCase();
-
-  if (
-    value.includes("meeting") ||
-    value.includes("booked")
-  ) {
-    return "Meeting";
-  }
-
-  if (
-    value.includes("qualified") ||
-    value.includes("interested") ||
-    value.includes("positive")
-  ) {
-    return "Interested";
-  }
-
-  if (
-    value.includes("replied") ||
-    value.includes("reply")
-  ) {
-    return "Replied";
-  }
-
-  if (value.includes("sent")) {
-    return "Sent";
-  }
-
-  if (value.includes("failed")) {
-    return "Failed";
-  }
-
-  return "Not sent";
-}
-
-function formatAge(timestamp?: number) {
-  if (!timestamp) return "—";
-
-  const diff = Math.max(0, Date.now() - timestamp);
+function timeAgo(value: number) {
+  if (!value) return "";
+  const diff = Math.max(0, Date.now() - value);
   const minutes = Math.floor(diff / 60_000);
 
   if (minutes < 1) return "now";
@@ -120,102 +87,96 @@ function formatAge(timestamp?: number) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
 
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d`;
-
-  return `${Math.floor(days / 30)}mo`;
+  return `${Math.floor(hours / 24)}d`;
 }
 
-function isGenericDiscoveryExplanation(value?: string) {
-  const normalized = String(value || "")
-    .trim()
-    .toLowerCase();
-
-  if (!normalized) return false;
-
+function initials(name: string) {
   return (
-    normalized ===
-      "matched the reddit search and contains direct help-seeking evidence." ||
-    normalized.includes("matched the reddit search") ||
-    normalized.includes("direct help-seeking evidence")
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase())
+      .join("") || "?"
   );
 }
 
-function extractBuyingSignalSnippet(text?: string) {
-  const value = String(text || "").trim();
 
-  if (!value) return "";
+function buildLinkedInOpenerPreview(lead: LeadLike) {
+  const firstName =
+    cleanText(lead.firstName) ||
+    cleanText(lead.displayName).split(/\s+/)[0] ||
+    "there";
 
-  const sentences = value
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((sentence) => sentence.trim())
-    .filter(Boolean);
+  const jobTitle = cleanText(lead.jobTitle);
+  const companyName =
+    cleanText(lead.companyName) ||
+    cleanText(lead.sourceFacilityName) ||
+    cleanText(lead.facilityName);
 
-  const keywords = [
-    "customer",
-    "customers",
-    "client",
-    "clients",
-    "lead",
-    "leads",
-    "user",
-    "users",
-    "signup",
-    "sign up",
-    "sales",
-    "selling",
-    "market",
-    "marketing",
-    "outbound",
-    "prospect",
-    "prospects",
-    "acquisition",
-    "growth",
-    "grow",
-  ];
+  const context = `${jobTitle} ${companyName}`.toLowerCase();
 
-  const ranked = sentences
-    .map((sentence, index) => {
-      const lower = sentence.toLowerCase();
-      const score = keywords.reduce(
-        (total, keyword) =>
-          total + (lower.includes(keyword) ? 1 : 0),
-        0,
-      );
+  if (/admissions?|enrollment|enrolment/.test(context)) {
+    const roleContext = jobTitle
+      ? `you handle ${jobTitle.toLowerCase()}${companyName ? ` at ${companyName}` : ""}`
+      : companyName
+        ? `you’re with ${companyName}`
+        : "you work in admissions";
 
-      return {
-        sentence,
-        score,
-        index,
-      };
-    })
-    .filter((item) => item.score > 0)
-    .sort(
-      (first, second) =>
-        second.score - first.score ||
-        first.index - second.index,
-    );
+    return `Hi ${firstName}, noticed ${roleContext}. Quick question: how are you currently scheduling prospective-family tours?`;
+  }
 
-  const best = ranked[0]?.sentence || value;
+  if (/preschool|pre-school|childcare|child care|daycare|day care|montessori|early childhood|early learning|nursery/.test(context)) {
+    const roleContext = jobTitle && companyName
+      ? `you’re the ${jobTitle} at ${companyName}`
+      : companyName
+        ? `you’re with ${companyName}`
+        : jobTitle
+          ? `you’re a ${jobTitle}`
+          : "you work with a preschool";
 
-  return best.length > 320
-    ? `${best.slice(0, 317).trimEnd()}...`
-    : best;
+    return `Hi ${firstName}, saw ${roleContext}. Quick question: how are you currently handling prospective-family tour bookings?`;
+  }
+
+  if (jobTitle && companyName) {
+    return `Hi ${firstName}, saw you’re the ${jobTitle} at ${companyName}. Quick question: how are you currently handling school tour bookings?`;
+  }
+
+  if (companyName) {
+    return `Hi ${firstName}, came across ${companyName}. Quick question: how are you currently handling prospective-family tour bookings?`;
+  }
+
+  return `Hi ${firstName}, quick question: how are you currently handling prospective-family tour bookings?`;
 }
 
-function SourceArrow() {
+function LinkedInMark() {
+  return (
+    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[2px] bg-[#0A66C2] text-[9px] font-[700] leading-none text-white">
+      in
+    </span>
+  );
+}
+
+function RedditMark() {
+  return (
+    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-[#FF4500] text-[9px] font-[700] leading-none text-white">
+      r
+    </span>
+  );
+}
+
+function ArrowIcon() {
   return (
     <svg
-      width="16"
-      height="16"
-      fill="none"
       viewBox="0 0 16 16"
       aria-hidden="true"
+      className="h-[13px] w-[13px]"
+      fill="none"
     >
       <path
-        d="M9.17647 4L13 8L9.17647 12M3 8H12.1176"
+        d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"
         stroke="currentColor"
-        strokeWidth="1.5"
+        strokeWidth="1.25"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -223,7 +184,32 @@ function SourceArrow() {
   );
 }
 
-function ContentSection({
+function ActivityDots({
+  events,
+}: {
+  events: LeadLike["interactionEvents"];
+}) {
+  const eventCount = Math.max(0, events?.length || 0);
+
+  return (
+    <div className="mt-3 grid grid-cols-[repeat(22,10px)] gap-x-[6px] gap-y-[6px]">
+      {Array.from({ length: 88 }).map((_, index) => (
+        <span
+          key={index}
+          title={index < eventCount ? events?.[index]?.label : undefined}
+          className={[
+            "h-[10px] w-[10px] rounded-full border",
+            index < eventCount
+              ? "border-[#8bd7b3] bg-[#dff7eb]"
+              : "border-black/[0.14] bg-white",
+          ].join(" ")}
+        />
+      ))}
+    </div>
+  );
+}
+
+function DetailSection({
   title,
   children,
 }: {
@@ -231,15 +217,15 @@ function ContentSection({
   children: React.ReactNode;
 }) {
   return (
-    <div className="w-full flex flex-col gap-2">
-      <h6 className="text-sm font-medium text-[#181925]">
+    <section className="mt-7">
+      <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
         {title}
-      </h6>
+      </h3>
 
-      <p className="text-sm leading-[1.625] text-[#999] whitespace-pre-wrap">
+      <div className="mt-2 text-[12px] leading-[20px] text-black/48">
         {children}
-      </p>
-    </div>
+      </div>
+    </section>
   );
 }
 
@@ -248,631 +234,541 @@ export default function LeadDecisionPanel({
   onClose,
   lead,
   campaignName,
-}: LeadDecisionPanelProps) {
-  const router = useRouter();
+}: Props) {
+  const isLinkedIn =
+    cleanText(lead?.platform).toLowerCase() === "linkedin";
 
-  const [hoveredActivityKey, setHoveredActivityKey] =
-    useState<string | null>(null);
+  const isImported =
+    cleanText(lead?.platform).toLowerCase() === "imported" ||
+    lead?.imported === true;
 
-  useEffect(() => {
-    if (!open) return;
+  const displayName = useMemo(() => {
+    if (!lead) return "";
 
-    const previousOverflow =
-      document.body.style.overflow;
-
-    const handleKeyDown = (
-      event: KeyboardEvent,
-    ) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-
-    document.body.style.overflow = "hidden";
-    window.addEventListener(
-      "keydown",
-      handleKeyDown,
-    );
-
-    return () => {
-      document.body.style.overflow =
-        previousOverflow;
-
-      window.removeEventListener(
-        "keydown",
-        handleKeyDown,
+    if (isLinkedIn || isImported) {
+      return (
+        cleanText(lead.displayName) ||
+        [cleanText(lead.firstName), cleanText(lead.lastName)]
+          .filter(Boolean)
+          .join(" ") ||
+        cleanText(lead.facilityName) ||
+        cleanText(lead.username) ||
+        (isImported
+          ? "Imported prospect"
+          : "LinkedIn prospect")
       );
-    };
-  }, [open, onClose]);
+    }
 
-  useEffect(() => {
-    setHoveredActivityKey(null);
-  }, [open, lead?.id]);
+    const username = cleanText(lead.username).replace(/^u\//i, "");
+    return username ? `u/${username}` : "Reddit user";
+  }, [lead, isLinkedIn, isImported]);
 
-  if (!open || !lead) {
-    return null;
-  }
+  if (!open || !lead) return null;
 
-  const username =
-    lead.username ||
-    lead.displayName ||
-    "Reddit user";
+  const profileUrl = isLinkedIn
+    ? lead.linkedinProfileUrl || lead.profileUrl
+    : isImported
+      ? lead.website || lead.profileUrl
+      : lead.profileUrl;
 
-  const avatarUrl =
-    lead.avatarUrl ||
-    getFallbackAvatar(username);
+  const activityTime = lead.lastActivityAt || lead.foundAtMs;
 
-  const redditProfileUrl =
-    lead.profileUrl ||
-    `https://www.reddit.com/user/${encodeURIComponent(username)}`;
+  const about =
+    cleanText(lead.about) ||
+    cleanText(lead.summary);
 
-  const openChat = () => {
-    router.push(
-      `/inbox/chats?username=${encodeURIComponent(username)}`,
-    );
-  };
+  const experience = Array.isArray(
+    lead.workExperience,
+  )
+    ? lead.workExperience
+    : [];
 
-  const status =
-    getLeadStatus(
-      lead.stage,
-      lead.outreachStatus,
-    );
+  const currentRole =
+    lead.currentRole &&
+    typeof lead.currentRole === "object" &&
+    !Array.isArray(lead.currentRole)
+      ? lead.currentRole
+      : experience[0] || {};
 
-  const score =
-    Math.max(
-      0,
-      Math.min(
-        100,
-        Math.round(
-          Number(lead.matchScore) || 0,
-        ),
-      ),
-    );
+  const currentRoleTitle =
+    cleanText(lead.jobTitle) ||
+    cleanText(currentRole.position) ||
+    cleanText(currentRole.title) ||
+    cleanText(currentRole.role);
 
-  const bestEvidence =
-    [...(lead.evidence || [])].sort(
-      (first, second) =>
-        (second.matchScore || 0) -
-        (first.matchScore || 0),
-    )[0];
+  const currentRoleCompany =
+    cleanText(lead.companyName) ||
+    cleanText(currentRole.company) ||
+    cleanText(currentRole.companyName);
 
-  const sourceText =
-    bestEvidence?.text ||
-    lead.sourceText ||
-    "";
+  const roleLine =
+    [currentRoleTitle, currentRoleCompany]
+      .filter(Boolean)
+      .join(" at ");
 
-  const storedWhyTheyMatch =
-    bestEvidence?.whyTheyMatch ||
-    lead.whyTheyMatch ||
-    lead.signal ||
-    "";
+  const headlineLine =
+    cleanText(lead.headline);
 
-  const whyTheyMatch =
-    storedWhyTheyMatch &&
-    !isGenericDiscoveryExplanation(storedWhyTheyMatch)
-      ? storedWhyTheyMatch
-      : sourceText
-        ? `Bantico found relevant buying intent in this Reddit post: “${extractBuyingSignalSnippet(sourceText)}”`
-        : storedWhyTheyMatch ||
-          "No AI explanation was stored for this lead.";
-
-  const sourceTextForSignal = sourceText;
-
-  const sourceTitle =
-    bestEvidence?.title ||
-    lead.sourceTitle ||
-    "";
-
-  const sourceUrl =
-    bestEvidence?.url ||
-    lead.sourceUrl ||
-    "";
-
-  const sourceSubreddit =
-    bestEvidence?.subreddit ||
-    lead.sourceSubreddit ||
-    "";
-
-  const explicitBuyingSignal =
-    bestEvidence?.buyingSignal ||
-    lead.buyingSignal ||
-    "";
-
-  const sourceBuyingSignal =
-    extractBuyingSignalSnippet(sourceTextForSignal);
-
-  const nonDuplicateSignal =
-    lead.signal &&
-    lead.signal.trim() !== whyTheyMatch.trim()
-      ? lead.signal
-      : "";
-
-  const buyingSignal =
-    explicitBuyingSignal ||
-    sourceBuyingSignal ||
-    nonDuplicateSignal ||
-    "No buying signal was stored for this lead.";
-
-  const outreachMessage =
-    lead.outreachMessage ||
-    "No outreach message stored yet.";
-
-  const activityDays = 90;
-  const now = new Date();
-  now.setHours(23, 59, 59, 999);
-
-  const activityStart = new Date(now);
-  activityStart.setDate(
-    activityStart.getDate() -
-      (activityDays - 1),
-  );
-  activityStart.setHours(0, 0, 0, 0);
-
-  const activityEvents =
-    (lead.interactionEvents || [])
-      .filter(
-        (event) =>
-          event.atMs >=
-            activityStart.getTime() &&
-          event.atMs <= now.getTime(),
+  const linkedInMessagePreview = isLinkedIn
+    ? (
+        cleanText(lead.outreachMessage)
+          .replace(/\s*[—–]\s*/g, ", ") ||
+        buildLinkedInOpenerPreview(lead)
       )
-      .sort(
-        (first, second) =>
-          first.atMs -
-          second.atMs,
-      );
+    : "";
 
-  const dayKey = (date: Date) =>
-    [
-      date.getFullYear(),
-      String(
-        date.getMonth() + 1,
-      ).padStart(2, "0"),
-      String(
-        date.getDate(),
-      ).padStart(2, "0"),
-    ].join("-");
-
-  const eventsByDay = new Map<
-    string,
-    typeof activityEvents
-  >();
-
-  activityEvents.forEach(
-    (event) => {
-      const date = new Date(
-        event.atMs,
-      );
-      const key = dayKey(date);
-      const current =
-        eventsByDay.get(key) || [];
-
-      eventsByDay.set(
-        key,
-        [...current, event],
-      );
-    },
-  );
-
-  const activityDayItems =
-    Array.from({
-      length: activityDays,
-    }).map((_, index) => {
-      const date =
-        new Date(activityStart);
-
-      date.setDate(
-        activityStart.getDate() +
-          index,
-      );
-
-      const key = dayKey(date);
-      const events =
-        eventsByDay.get(key) || [];
-
-      const eventRank = {
-        found: 1,
-        outreach: 2,
-        reply: 3,
-        interested: 4,
-        meeting: 5,
-      } as const;
-
-      const strongestEvent =
-        [...events].sort(
-          (first, second) =>
-            eventRank[second.type] -
-            eventRank[first.type],
-        )[0];
-
-      return {
-        key,
-        date,
-        events,
-        strongestEvent,
-      };
-    });
-
-  const formatActivityDate = (
-    date: Date,
-  ) =>
-    date.toLocaleDateString(
-      "en-US",
-      {
-        month: "short",
-        day: "numeric",
-      },
-    );
-
-  const hoveredActivityDay =
-    hoveredActivityKey === null
-      ? null
-      : activityDayItems.find(
-          (item) =>
-            item.key ===
-            hoveredActivityKey,
-        ) ?? null;
-
-  const hoveredActivityText =
-    hoveredActivityDay === null
-      ? null
-      : hoveredActivityDay.events.length > 0
-        ? (() => {
-            const replyCount =
-              hoveredActivityDay.events.filter(
-                (event) =>
-                  event.type === "reply",
-              ).length;
-
-            const nonReplyLabels =
-              hoveredActivityDay.events
-                .filter(
-                  (event) =>
-                    event.type !== "reply",
-                )
-                .map(
-                  (event) =>
-                    event.label,
-                );
-
-            const labels = [
-              ...nonReplyLabels,
-              ...(replyCount > 0
-                ? [
-                    `${replyCount} ${
-                      replyCount === 1
-                        ? "reply"
-                        : "replies"
-                    }`,
-                  ]
-                : []),
-            ];
-
-            return `${formatActivityDate(
-              hoveredActivityDay.date,
-            )} · ${labels.join(", ")}`;
-          })()
-        : `${formatActivityDate(
-            hoveredActivityDay.date,
-          )} · No activity`;
-
-  const activityDotClass = (
-    type:
-      | "found"
-      | "outreach"
-      | "reply"
-      | "interested"
-      | "meeting"
-      | undefined,
-  ) => {
-    if (type === "meeting") {
-      return "bg-[#181925]";
-    }
-
-    if (type === "interested") {
-      return "bg-[#D6FE51]";
-    }
-
-    if (type === "reply") {
-      return "bg-[#D6FE51]";
-    }
-
-    if (type === "outreach") {
-      return "bg-[#F6FFD8]";
-    }
-
-    if (type === "found") {
-      return "bg-[#f0f0f0]";
-    }
-
-    return "bg-white";
-  };
+  const education = Array.isArray(lead.education)
+    ? lead.education
+    : [];
 
   return (
-    <AnimatePresence>
-      {open ? (
-        <>
-          <motion.button
-            type="button"
-            aria-label="Close lead details backdrop"
-            onClick={onClose}
-            className="fixed inset-0 z-[99999]"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{
-              duration: 0.18,
-              ease: "easeOut",
-            }}
-          />
+    <div className="fixed inset-0 z-[100] pointer-events-none">
+      <div
+        className="absolute inset-0 bg-black/[0.02] pointer-events-auto"
+        onClick={onClose}
+        aria-hidden="true"
+      />
 
-          {/* KEEP THE EXISTING PANEL SHELL / WIDTH / POSITION */}
-          <motion.aside
-            className="fixed inset-y-0 right-0 z-[999998] mr-[8px] mt-[5px] h-[98.8%] w-full max-w-[460px] overflow-hidden rounded-[12px] border-l border-[#E6E6E8] bg-white text-[#666] shadow-[0_20px_80px_rgba(15,23,42,0.10)]"
-            initial={{
-              x: "100%",
-              opacity: 0,
-            }}
-            animate={{
-              x: 0,
-              opacity: 1,
-            }}
-            exit={{
-              x: "100%",
-              opacity: 0,
-            }}
-            transition={{
-              type: "spring",
-              stiffness: 360,
-              damping: 34,
-              mass: 0.8,
-            }}
-          >
-            <div className="relative flex h-full w-full flex-col overflow-hidden">
-              {/* KEEP PANEL HEADER */}
-              <div className="absolute inset-x-0 top-0 z-10 flex h-[73px] items-center justify-between border-b border-[#ECECEE] bg-white px-6">
-                <h2 className="text-base font-medium text-[#575757]">
-                  Lead details
-                </h2>
+      <aside className="pointer-events-auto absolute right-0 top-0 flex h-full w-full max-w-[416px] flex-col border-l border-black/[0.08] bg-white shadow-[-18px_0_40px_rgba(0,0,0,0.04)]">
+        <header className="flex h-[64px] shrink-0 items-center justify-between border-b border-black/[0.07] px-5">
+          <div className="text-[15px] font-[500] leading-5 text-black/80">
+            Lead details
+          </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="relative inline-flex items-center justify-center whitespace-nowrap rounded-[8px] bg-white px-3.5 py-2 text-sm font-medium text-gray-600 shadow-[0_1px_2px_rgba(24,39,75,0.04)] ring-1 ring-inset ring-gray-200 transition duration-200 ease-out hover:bg-gray-50 hover:text-gray-900 hover:shadow-none"
-                  >
-                    Close
-                  </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-[36px] items-center justify-center rounded-[9px] border border-black/[0.10] bg-white px-4 text-[13px] font-[500] text-black/65 transition hover:bg-black/[0.025]"
+            >
+              Close
+            </button>
 
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    aria-label="Close"
-                    className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[#575757] opacity-70 transition hover:bg-gray-50 hover:opacity-100"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-transparent text-black/38 transition hover:bg-black/[0.035] hover:text-black/65"
+              aria-label="Close lead details"
+            >
+              <X className="h-[15px] w-[15px]" strokeWidth={1.55} />
+            </button>
+          </div>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-10 pt-5">
+          <section>
+            <div className="flex items-start gap-3">
+              {lead.avatarUrl ? (
+                <img
+                  src={lead.avatarUrl}
+                  alt={displayName}
+                  className="h-[54px] w-[54px] shrink-0 rounded-full border border-black/[0.06] object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              ) : isLinkedIn ? (
+                <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
+                  <UserIcon
+                    className="h-5 w-5"
+                    strokeWidth={1.5}
+                    aria-hidden="true"
+                  />
                 </div>
-              </div>
+              ) : (
+                <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#EEF5FC] text-[15px] font-[600] text-[#0A66C2]">
+                  {initials(displayName)}
+                </div>
+              )}
 
-              {/* VISITORS.NOW UI — ONE COLUMN ONLY */}
-              <div className="h-full w-full overflow-y-auto px-6 pb-10 pt-[97px] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                <div className="w-full max-w-[430px] mx-auto flex flex-col items-start justify-start gap-8">
-                  {/* AVATAR + NAME */}
-                  <div className="w-full flex flex-col gap-4">
-                    <div
-                      style={{
-                        width: 60,
-                        height: 60,
-                      }}
-                    >
-                      <img
-                        src={avatarUrl}
-                        alt={`u/${username}`}
-                        className="h-[60px] w-[60px] rounded-full object-cover"
-                        referrerPolicy="no-referrer"
-                      />
-                    </div>
+              <div className="min-w-0 flex-1 pt-[1px]">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h2 className="m-0 truncate text-[15px] font-[600] leading-[20px] text-black/85">
+                    {displayName}
+                  </h2>
 
-                    <div className="flex flex-col gap-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <h1 className="font-medium text-[#181925]">
-                          u/{username}
-                        </h1>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <div className="h-2.5 w-2.5 rounded-full bg-[#f0f0f0] shadow-[inset_0_0_0_1px_rgba(0,0,0,0.15)]" />
-
-                        <p className="text-xs text-[#999]">
-                          {formatAge(
-                            lead.lastActivityAt,
-                          )}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* SOURCE PILL */}
-                  <div className="w-full flex items-center gap-2">
-                    <span className="max-w-full text-xs inline-flex h-6 pl-1.5 pr-2.5 gap-1 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#999]">
-                      <div className="shrink-0">
-                        <SourceArrow />
-                      </div>
-
-                      <div className="truncate text-[#999]">
-                        Reddit
-                      </div>
+                  {isLinkedIn ? (
+                    <LinkedInMark />
+                  ) : isImported ? (
+                    <span className="inline-flex h-[15px] items-center justify-center rounded-[3px] border border-black/[0.10] bg-white px-1 text-[8px] font-[700] leading-none text-black/45">
+                      IMP
                     </span>
+                  ) : (
+                    <RedditMark />
+                  )}
+                </div>
 
-                    <a
-                      href={redditProfileUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="max-w-full text-xs inline-flex h-6 px-2.5 gap-1 transition-colors rounded-full items-center bg-white border border-[#1819251a] bg-clip-padding text-[#999] hover:text-[#181925]"
-                    >
-                      Profile
-                    </a>
+                {isLinkedIn && roleLine ? (
+                  <p className="mt-[3px] line-clamp-2 text-[12px] font-[500] leading-[17px] text-black/55">
+                    {roleLine}
+                  </p>
+                ) : null}
 
-                  </div>
+                {isLinkedIn &&
+                headlineLine &&
+                headlineLine !== roleLine ? (
+                  <p className="mt-[2px] line-clamp-2 text-[11px] leading-[16px] text-black/38">
+                    {headlineLine}
+                  </p>
+                ) : null}
 
-                  {/* VISITORS 3-COLUMN STATS ROW */}
-                  <div className="w-full flex flex-col">
-                    <div className="flex gap-4">
-                      <div className="flex-1 flex flex-col">
-                        <h4 className="flex-1 text-sm font-medium text-[#181925]">
-                          Match score
-                        </h4>
-
-                        <span className="flex-1 text-sm text-[#999]">
-                          {score}/100
-                        </span>
-                      </div>
-
-                      <div className="flex-1 flex flex-col">
-                        <h4 className="flex-1 text-sm font-medium text-[#181925]">
-                          Status
-                        </h4>
-
-                        <span className="flex-1 text-sm text-[#999]">
-                          {status}
-                        </span>
-                      </div>
-
-                      <div className="flex-1 flex flex-col min-w-0">
-                        <h4 className="flex-1 text-sm font-medium text-[#181925]">
-                          Campaign
-                        </h4>
-
-                        <span className="flex-1 truncate text-sm text-[#999]">
-                          {campaignName ||
-                            lead.campaignId ||
-                            "—"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* VISITORS ACTIVITY-STYLE HISTORY GRID */}
-                  <div className="w-full flex flex-col gap-6">
-                    <div className="w-full flex flex-col gap-3">
-                      <div className="flex flex-col gap-0.5">
-                        <h6 className="text-sm font-medium text-[#181925]">
-                          Activity
-                        </h6>
-
-                        <p className="text-xs text-[#666]">
-                          {hoveredActivityText !== null ? (
-                            hoveredActivityText
-                          ) : (
-                            <>
-                              {activityEvents.length}{" "}
-                              {activityEvents.length === 1
-                                ? "event"
-                                : "events"}{" "}
-                              <span className="text-[#999]">
-                                in the last 90 days
-                              </span>
-                            </>
-                          )}
-                        </p>
-                      </div>
-
-                      <div className="-mx-[3px] grid grid-cols-24 sm:grid-cols-48 md:grid-cols-22">
-                        {activityDayItems.map(
-                          (item) => {
-                            const tooltip =
-                              item.events.length
-                                ? `${formatActivityDate(
-                                    item.date,
-                                  )} — ${item.events
-                                    .map(
-                                      (event) =>
-                                        event.label,
-                                    )
-                                    .join(", ")}`
-                                : formatActivityDate(
-                                    item.date,
-                                  );
-
-                            return (
-                              <div
-                                key={item.key}
-                                className="group p-[3px] cursor-pointer"
-                                title={tooltip}
-                                onPointerEnter={() => {
-                                  setHoveredActivityKey(
-                                    item.key,
-                                  );
-                                }}
-                                onPointerLeave={() => {
-                                  setHoveredActivityKey(
-                                    null,
-                                  );
-                                }}
-                              >
-                                <div
-                                  className={`w-full shrink-0 aspect-square max-w-4 max-h-4 rounded-full transition-colors duration-150 ease-out shadow-[inset_0_0_0_1px_rgba(0,0,0,0.15)] group-hover:shadow-[inset_0_0_0_1px_rgba(0,0,0,0.3)] ${activityDotClass(
-                                    item
-                                      .strongestEvent
-                                      ?.type,
-                                  )}`}
-                                />
-                              </div>
-                            );
-                          },
-                        )}
-                      </div>
-                    </div>
-
-                    {/* ALL CONTENT CONTINUES IN SAME ONE COLUMN */}
-                    <ContentSection title="Why Bantico selected this person">
-                      {whyTheyMatch}
-                    </ContentSection>
-
-                    <ContentSection title="Buying signal">
-                      {buyingSignal}
-                    </ContentSection>
-
-                    {sourceTitle || sourceUrl ? (
-                      <div className="w-full flex flex-col gap-2">
-                        <h6 className="text-sm font-medium text-[#181925]">
-                          Source
-                        </h6>
-
-                        {sourceUrl ? (
-                          <a
-                            href={sourceUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-sm leading-[1.625] text-[#999] transition-colors hover:text-[#181925]"
-                          >
-                            {sourceTitle || "View Reddit source"}
-                            {sourceSubreddit
-                              ? ` · r/${sourceSubreddit}`
-                              : ""}
-                          </a>
-                        ) : (
-                          <p className="text-sm leading-[1.625] text-[#999]">
-                            {sourceTitle}
-                            {sourceSubreddit
-                              ? ` · r/${sourceSubreddit}`
-                              : ""}
-                          </p>
-                        )}
-                      </div>
-                    ) : null}
-
-                    <ContentSection title="Outreach message">
-                      {outreachMessage}
-                    </ContentSection>
-                  </div>
+                <div className="mt-[7px] flex items-center gap-1.5 text-[11px] leading-4 text-black/38">
+                  <span className="h-[8px] w-[8px] rounded-full border border-black/[0.17] bg-white" />
+                  <span>{timeAgo(activityTime)}</span>
                 </div>
               </div>
             </div>
-          </motion.aside>
-        </>
-      ) : null}
-    </AnimatePresence>
+
+            <div className="mt-5 flex flex-wrap gap-2">
+              {profileUrl ? (
+                <a
+                  href={profileUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
+                >
+                  <ArrowIcon />
+                  {isLinkedIn
+                    ? "Open LinkedIn"
+                    : isImported
+                      ? "Open website"
+                      : "Open profile"}
+                </a>
+              ) : null}
+
+              {lead.sourceUrl && lead.sourceUrl !== profileUrl ? (
+                <a
+                  href={lead.sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
+                >
+                  <ArrowIcon />
+                  {isLinkedIn ? "Open source" : "Open post"}
+                </a>
+              ) : null}
+            </div>
+          </section>
+
+          {isLinkedIn && (lead.location || roleLine) ? (
+            <section className="mt-5 border-t border-black/[0.06] pt-5">
+              {roleLine ? (
+                <div className="text-[12px] leading-[19px] text-black/55">
+                  {roleLine}
+                </div>
+              ) : null}
+
+              {lead.location ? (
+                <div className="mt-3 flex items-center gap-2 text-[12px] leading-[18px] text-black/42">
+                  <MapPin className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                  <span>{lead.location}</span>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+
+          <section className="mt-5 grid grid-cols-3 gap-4 border-t border-black/[0.06] pt-5">
+            <div>
+              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+                Match score
+              </div>
+              <div className="mt-[2px] text-[12px] leading-[17px] text-black/48">
+                {Math.round(lead.matchScore || 0)}/100
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+                Status
+              </div>
+              <div className="mt-[2px] text-[12px] leading-[17px] text-black/48">
+                {lead.stage || "Not sent"}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+                Campaign
+              </div>
+              <div className="mt-[2px] truncate text-[12px] leading-[17px] text-black/48">
+                {campaignName || "—"}
+              </div>
+            </div>
+          </section>
+
+          {isLinkedIn ? (
+            <section className="mt-5 border-t border-black/[0.06] pt-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                    Message preview
+                  </h3>
+                  <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                    First-touch opener only · replies and follow-ups stay manual
+                  </p>
+                </div>
+
+                <span className="inline-flex shrink-0 items-center rounded-full border border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] px-2 py-1 text-[10px] font-[600] text-[#0A66C2]">
+                  Not sent yet
+                </span>
+              </div>
+
+              <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+                <div className="mb-2 flex items-center gap-2">
+                  <LinkedInMark />
+                  <span className="text-[10px] font-[600] uppercase tracking-[0.08em] text-black/32">
+                    From connected LinkedIn account
+                  </span>
+                </div>
+
+                <div className="rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  {linkedInMessagePreview}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
+                  <span>1 message maximum for this lead</span>
+                  <span>{linkedInMessagePreview.length} characters</span>
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {isImported ? (
+            <DetailSection title="Imported prospect data">
+              <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-white">
+                {[
+                  ["Facility", lead.facilityName || lead.companyName],
+                  ["Address", lead.address || lead.location],
+                  ["Email", lead.emailAddress],
+                  ["Website", lead.website],
+                  ["Phone", lead.phoneNumber],
+                  ["List", lead.importListName],
+                  [
+                    "Previously contacted",
+                    lead.priorContacted === true
+                      ? "Yes"
+                      : lead.priorContacted === false
+                        ? "No"
+                        : "",
+                  ],
+                  ["Imported from", lead.importedSource],
+                ]
+                  .filter((entry) => cleanText(entry[1]))
+                  .map(([label, value], index) => (
+                    <div
+                      key={`${label}-${index}`}
+                      className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2.5 last:border-b-0"
+                    >
+                      <div className="text-[11px] font-[600] leading-[17px] text-black/45">
+                        {label}
+                      </div>
+
+                      <div className="min-w-0 break-words text-[12px] leading-[17px] text-black/68">
+                        {String(value)}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+
+              {lead.importedData &&
+              Object.keys(lead.importedData).length ? (
+                <div className="mt-4">
+                  <div className="mb-2 text-[11px] font-[600] leading-[16px] text-black/45">
+                    Original row
+                  </div>
+
+                  <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-[#fafafa]">
+                    {Object.entries(
+                      lead.importedData,
+                    ).map(([label, value]) => (
+                      <div
+                        key={label}
+                        className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2 last:border-b-0"
+                      >
+                        <div className="break-words text-[10px] font-[600] leading-[15px] text-black/40">
+                          {label}
+                        </div>
+
+                        <div className="min-w-0 break-words text-[11px] leading-[16px] text-black/60">
+                          {value || "—"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </DetailSection>
+          ) : null}
+
+          {isImported ? (
+            <DetailSection title={`Key people${lead.keyPeopleCount ? ` · ${lead.keyPeopleCount}` : ""}`}>
+              {lead.keyPeople?.length ? (
+                <div className="space-y-2">
+                  {lead.keyPeople.map((person) => (
+                    <a key={person.leadId} href={person.linkedinProfileUrl || undefined} target={person.linkedinProfileUrl ? "_blank" : undefined} rel={person.linkedinProfileUrl ? "noreferrer" : undefined} className="flex items-center gap-3 rounded-[8px] border border-black/[0.06] bg-white px-3 py-2.5 no-underline transition hover:bg-black/[0.018]">
+                      {person.avatarUrl ? <img src={person.avatarUrl} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" /> : <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/[0.045] text-[10px] font-[600] text-black/45">{initials(person.displayName || "LinkedIn")}</span>}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5"><span className="truncate text-[12px] font-[600] leading-[17px] text-black/72">{person.displayName || "LinkedIn contact"}</span><LinkedInMark /></span>
+                        <span className="mt-[1px] block truncate text-[11px] leading-[16px] text-black/42">{[person.jobTitle, person.companyName].filter(Boolean).join(" · ") || "Decision maker"}</span>
+                      </span>
+                      {typeof person.matchScore === "number" ? <span className="text-[10px] font-[600] text-black/34">{Math.round(person.matchScore)}</span> : null}
+                    </a>
+                  ))}
+                </div>
+              ) : <div className="text-[12px] leading-[18px] text-black/42">{lead.keyPeopleEnrichmentStatus === "no_match" ? "LinkedIn was searched, but no matching decision maker was found yet." : "Run LinkedIn lead discovery to find the best people to message at this organisation."}</div>}
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && lead.sourceFacilityName ? (
+            <DetailSection title="Enriched from imported lead">
+              <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
+            </DetailSection>
+          ) : null}
+
+          <section className="mt-7">
+            <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+              Activity
+            </h3>
+
+            <div className="mt-[2px] text-[11px] leading-[16px] text-black/42">
+              {lead.interactionEvents?.length || 0}{" "}
+              {(lead.interactionEvents?.length || 0) === 1 ? "event" : "events"} in the last 90 days
+            </div>
+
+            <ActivityDots events={lead.interactionEvents} />
+          </section>
+
+          {lead.whyTheyMatch ? (
+            <DetailSection title="Why Bantico selected this person">
+              {lead.whyTheyMatch}
+            </DetailSection>
+          ) : null}
+
+          {lead.buyingSignal ? (
+            <DetailSection title="Buying signal">
+              {lead.buyingSignal}
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && about ? (
+            <DetailSection title="About">
+              <p className="m-0 whitespace-pre-line">{about}</p>
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && experience.length ? (
+            <DetailSection title="Experience">
+              <div className="space-y-4">
+                {experience.slice(0, 4).map((item, index) => {
+                  const position =
+                    cleanText(item.position) ||
+                    cleanText(item.title) ||
+                    cleanText(item.role);
+
+                  const company =
+                    cleanText(item.company) ||
+                    cleanText(item.companyName);
+
+                  const location =
+                    cleanText(item.location);
+
+                  if (!position && !company && !location) {
+                    return null;
+                  }
+
+                  return (
+                    <div key={`${company}-${position}-${index}`}>
+                      {position ? (
+                        <div className="text-[12px] font-[600] leading-[18px] text-black/68">
+                          {position}
+                        </div>
+                      ) : null}
+
+                      {company ? (
+                        <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
+                          {company}
+                        </div>
+                      ) : null}
+
+                      {location ? (
+                        <div className="mt-[1px] text-[11px] leading-[17px] text-black/38">
+                          {location}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && education.length ? (
+            <DetailSection title="Education">
+              <div className="space-y-4">
+                {education.slice(0, 3).map((item, index) => {
+                  const school =
+                    cleanText(item.school) ||
+                    cleanText(item.schoolName);
+
+                  const degree =
+                    cleanText(item.degree) ||
+                    cleanText(item.degreeName);
+
+                  const field =
+                    cleanText(item.fieldOfStudy) ||
+                    cleanText(item.field);
+
+                  if (!school && !degree && !field) {
+                    return null;
+                  }
+
+                  return (
+                    <div key={`${school}-${index}`}>
+                      {school ? (
+                        <div className="text-[12px] font-[600] leading-[18px] text-black/68">
+                          {school}
+                        </div>
+                      ) : null}
+
+                      {[degree, field].filter(Boolean).length ? (
+                        <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
+                          {[degree, field].filter(Boolean).join(" · ")}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </DetailSection>
+          ) : null}
+
+          {lead.sourceText || lead.sourceTitle ? (
+            <DetailSection title="Source">
+              <div className="flex items-start justify-between gap-3">
+                <span>{lead.sourceText || lead.sourceTitle}</span>
+
+                {lead.sourceUrl ? (
+                  <a
+                    href={lead.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-[3px] shrink-0 text-black/50 transition hover:text-black/75"
+                    aria-label="Open source"
+                  >
+                    <ArrowIcon />
+                  </a>
+                ) : null}
+              </div>
+            </DetailSection>
+          ) : null}
+
+          {!isLinkedIn ? (
+            <DetailSection title="Outreach message">
+              <p className="m-0 whitespace-pre-line">
+                {lead.outreachMessage || "No outreach message stored yet."}
+              </p>
+            </DetailSection>
+          ) : null}
+        </div>
+      </aside>
+    </div>
   );
 }

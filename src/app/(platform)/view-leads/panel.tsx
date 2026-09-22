@@ -256,9 +256,51 @@ export default function LeadDecisionPanel({
     cleanText(lead.headline);
 
   const linkedInMessagePreview = isLinkedIn
-    ? cleanLinkedInPreviewMessage(lead.outreachMessage) ||
-      buildLinkedInOpenerPreview(lead)
+    ? (
+        cleanLinkedInPreviewMessage(
+          lead.outreachMessage,
+        ) ||
+        buildLinkedInOpenerPreview(
+          lead,
+        )
+      ).slice(0, 300)
     : "";
+
+  const linkedInRequestAlreadySent =
+    isLinkedIn &&
+    (
+      cleanText(
+        lead.outreachStatus,
+      )
+        .toLowerCase()
+        .includes(
+          "connection_requested",
+        ) ||
+      cleanText(
+        lead.outreachStatus,
+      )
+        .toLowerCase()
+        .includes(
+          "request_sent",
+        ) ||
+      cleanText(
+        lead.outreachStatus,
+      )
+        .toLowerCase()
+        .includes(
+          "invite_sent",
+        ) ||
+      cleanText(
+        lead.stage,
+      )
+        .toLowerCase() ===
+          "request sent" ||
+      cleanText(
+        lead.stage,
+      )
+        .toLowerCase() ===
+          "sent"
+    );
 
   const experience = Array.isArray(lead.workExperience)
     ? lead.workExperience

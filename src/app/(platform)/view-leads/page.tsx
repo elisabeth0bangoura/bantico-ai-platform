@@ -1717,12 +1717,25 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   }
 
   /*
-   * LinkedIn outreach often starts with a connection request rather than a DM.
-   * Treat any persisted "request sent/requested/connection requested" state as
-   * real outbound activity instead of falling through to "Not sent".
+   * LinkedIn's automated first touch is the connection request + personalized
+   * note. A persisted connection/invitation request therefore means real
+   * outreach was sent and must never fall through to "Not sent".
    */
   if (
-    outreachStatus.includes("request") &&
+    (
+      outreachStatus.includes(
+        "connection",
+      ) ||
+      outreachStatus.includes(
+        "request",
+      ) ||
+      outreachStatus.includes(
+        "invite",
+      ) ||
+      outreachStatus.includes(
+        "invitation",
+      )
+    ) &&
     (
       outreachStatus.includes("sent") ||
       outreachStatus.includes("requested") ||
@@ -1753,6 +1766,9 @@ function deriveLeadStage(data: DocumentData): LeadStage {
 
   if (
     outreachStatus === "failed" ||
+    outreachStatus.includes(
+      "failed",
+    ) ||
     outreachStatus === "send_blocked" ||
     outreachStatus === "send_unknown" ||
     outreachStatus === "rate_limited"
@@ -1831,6 +1847,14 @@ function mapRedditLeadDocument(
     readString(data.authorDisplayName) ||
     readString(data.profileDisplayName) ||
     readString(data.participantDisplayName) ||
+    [
+      readString(data.firstName),
+      readString(data.lastName),
+    ]
+      .filter(Boolean)
+      .join(" ") ||
+    readString(data.linkedinPublicIdentifier) ||
+    readString(data.publicIdentifier) ||
     readNestedString(data, [
       ["author", "displayName"],
       ["profile", "displayName"],
@@ -1992,7 +2016,38 @@ function mapRedditLeadDocument(
       toMillis(
         data.outreachSentAt ||
           data.sentAt ||
-          data.lastOutreachAt,
+          data.lastOutreachAt ||
+          data.everContactedAt ||
+          data.linkedinInviteSentAt ||
+          data.connectionRequestSentAt ||
+          data.inviteSentAt ||
+          data.requestedAt ||
+          (
+            (
+              readString(
+                data.outreachStatus,
+              ).toLowerCase() ===
+                "connection_requested" ||
+              readString(
+                data.outreachStatus,
+              ).toLowerCase() ===
+                "connection_request_sent" ||
+              readString(
+                data.outreachStatus,
+              ).toLowerCase() ===
+                "invite_sent" ||
+              readString(
+                data.outreachStatus,
+              ).toLowerCase() ===
+                "invitation_sent" ||
+              readString(
+                data.outreachStatus,
+              ).toLowerCase() ===
+                "sent"
+            )
+              ? data.updatedAt
+              : null
+          ),
       ),
     createdAtMs:
       toMillis(data.createdAt),
@@ -2037,6 +2092,8 @@ function mapRedditLeadDocument(
     evidence,
     outreachMessage:
       readString(data.outreachMessage) ||
+      readString(data.openerDraft) ||
+      readString(data.connectionNote) ||
       undefined,
     sourceLeadId:
       readString(data.sourceLeadId) ||
@@ -5924,7 +5981,7 @@ function CustomerLeadsPage() {
         ),
     },
     {
-      label: "DMs sent",
+      label: "Outreach sent",
       value: String(
         leadsSent.length,
       ),
@@ -6399,7 +6456,7 @@ function CustomerLeadsPage() {
                 </h1>
 
                 <p className="leads-supabase-subtitle">
-                  People Bantico found on Reddit and LinkedIn. Open any LinkedIn lead to review the first-touch message before outreach starts.
+                  People Bantico found on Reddit and LinkedIn, including who has already been contacted. Open any LinkedIn lead to review the connection-request note.
                 </p>
               </div>
             </header>
@@ -6676,8 +6733,8 @@ function CustomerLeadsPage() {
 
                       <button
                         type="button"
-                        title="DMs sent"
-                        aria-label="DMs sent"
+                        title="Outreach sent"
+                        aria-label="Outreach sent"
                         className={`segment-button ${
                           view ===
                           "sent"

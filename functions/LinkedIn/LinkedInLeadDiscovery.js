@@ -212,38 +212,76 @@ function internalAdminWorkspaceIds() {
 }
 
 async function resolveLinkedInDiscoveryAccount(uid, targetWorkspaceIds) {
-  const usingAdminAccount = await isInternalAdmin(uid);
+  const internalAdmin = await isInternalAdmin(uid);
 
-  // In Bantico Admin mode, always search through the LinkedIn account
-  // connected to the internal admin workspace. Leads are still saved into
-  // the selected customer's workspace and use that customer's Knowledge.
-  const connectionWorkspaceIds = usingAdminAccount
-    ? internalAdminWorkspaceIds()
-    : targetWorkspaceIds;
+  /*
+   * Prefer the LinkedIn account connected to the selected customer workspace.
+   * This is especially important in Bantico Admin mode: opening Howard's
+   * customer base should use Howard's connected LinkedIn account when one is
+   * available, not silently switch to the internal Bantico admin account.
+   */
+  const targetIntegrationSnapshot =
+    await linkedinIntegrationRef(targetWorkspaceIds).get();
 
-  const integrationSnapshot =
-    await linkedinIntegrationRef(connectionWorkspaceIds).get();
+  const targetIntegration =
+    targetIntegrationSnapshot.exists
+      ? targetIntegrationSnapshot.data() || {}
+      : {};
 
-  const integration = integrationSnapshot.exists
-    ? integrationSnapshot.data() || {}
-    : {};
+  const targetAccountId =
+    clean(targetIntegration.accountId);
 
-  const accountId = clean(integration.accountId);
-
-  if (!accountId || integration.connected === false) {
-    throw new HttpsError(
-      "failed-precondition",
-      usingAdminAccount
-        ? "Connect LinkedIn in your Bantico admin workspace first."
-        : "Connect LinkedIn in Settings > Integrations first.",
-    );
+  if (
+    targetAccountId &&
+    targetIntegration.connected !== false
+  ) {
+    return {
+      accountId: targetAccountId,
+      usingAdminAccount: false,
+      connectionWorkspaceIds: targetWorkspaceIds,
+    };
   }
 
-  return {
-    accountId,
-    usingAdminAccount,
-    connectionWorkspaceIds,
-  };
+  /*
+   * Internal admin may fall back to the Bantico operator LinkedIn account
+   * only when the selected customer does not have its own account connected.
+   */
+  if (internalAdmin) {
+    const adminWorkspaceIds =
+      internalAdminWorkspaceIds();
+
+    const adminIntegrationSnapshot =
+      await linkedinIntegrationRef(
+        adminWorkspaceIds,
+      ).get();
+
+    const adminIntegration =
+      adminIntegrationSnapshot.exists
+        ? adminIntegrationSnapshot.data() || {}
+        : {};
+
+    const adminAccountId =
+      clean(adminIntegration.accountId);
+
+    if (
+      adminAccountId &&
+      adminIntegration.connected !== false
+    ) {
+      return {
+        accountId: adminAccountId,
+        usingAdminAccount: true,
+        connectionWorkspaceIds:
+          adminWorkspaceIds,
+      };
+    }
+  }
+
+  throw new HttpsError(
+    "failed-precondition",
+    internalAdmin
+      ? "Connect LinkedIn for this customer base or in the Bantico admin workspace first."
+      : "Connect LinkedIn in Settings > Integrations first.",
+  );
 }
 
 function leadsCollectionRef(ids) {
@@ -1306,11 +1344,17 @@ exports.discoverLinkedInLeads = onCall(
     const workspaceSnapshot =
       await checkWorkspaceAccess(uid, ids);
 
-    await requireLinkedInAutomationCapability(
-      ids.organisationId,
-      ids.workspaceId,
-      "leadDiscovery",
-    );
+    /*
+     * This callable is the explicit/manual "run lead discovery now" action.
+     * A connected LinkedIn account is required below, but automationEnabled
+     * is intentionally NOT required here. Turning automation off should stop
+     * autonomous/scheduled work, not make a manual Run button claim that a
+     * healthy connected LinkedIn account is unavailable.
+     *
+     * Any future scheduled LinkedIn discovery worker should gate itself with
+     * requireLinkedInAutomationCapability(..., "leadDiscovery") before calling
+     * the discovery logic.
+     */
 
     const workspaceData =
       workspaceSnapshot.data() || {};

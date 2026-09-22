@@ -23,6 +23,17 @@ type LeadLike = {
   workExperience?: Array<Record<string, unknown>>;
   education?: Array<Record<string, unknown>>;
 
+  imported?: boolean;
+  importedSource?: string;
+  importListName?: string;
+  priorContacted?: boolean;
+  facilityName?: string;
+  address?: string;
+  emailAddress?: string;
+  website?: string;
+  phoneNumber?: string;
+  importedData?: Record<string, string>;
+
   lastActivityAt: number;
   foundAtMs: number;
   messageCount: number;
@@ -168,29 +179,38 @@ export default function LeadDecisionPanel({
   const isLinkedIn =
     cleanText(lead?.platform).toLowerCase() === "linkedin";
 
+  const isImported =
+    cleanText(lead?.platform).toLowerCase() === "imported" ||
+    lead?.imported === true;
+
   const displayName = useMemo(() => {
     if (!lead) return "";
 
-    if (isLinkedIn) {
+    if (isLinkedIn || isImported) {
       return (
         cleanText(lead.displayName) ||
         [cleanText(lead.firstName), cleanText(lead.lastName)]
           .filter(Boolean)
           .join(" ") ||
+        cleanText(lead.facilityName) ||
         cleanText(lead.username) ||
-        "LinkedIn prospect"
+        (isImported
+          ? "Imported prospect"
+          : "LinkedIn prospect")
       );
     }
 
     const username = cleanText(lead.username).replace(/^u\//i, "");
     return username ? `u/${username}` : "Reddit user";
-  }, [lead, isLinkedIn]);
+  }, [lead, isLinkedIn, isImported]);
 
   if (!open || !lead) return null;
 
   const profileUrl = isLinkedIn
     ? lead.linkedinProfileUrl || lead.profileUrl
-    : lead.profileUrl;
+    : isImported
+      ? lead.website || lead.profileUrl
+      : lead.profileUrl;
 
   const activityTime = lead.lastActivityAt || lead.foundAtMs;
 
@@ -276,7 +296,15 @@ export default function LeadDecisionPanel({
                     {displayName}
                   </h2>
 
-                  {isLinkedIn ? <LinkedInMark /> : <RedditMark />}
+                  {isLinkedIn ? (
+                    <LinkedInMark />
+                  ) : isImported ? (
+                    <span className="inline-flex h-[15px] items-center justify-center rounded-[3px] border border-black/[0.10] bg-white px-1 text-[8px] font-[700] leading-none text-black/45">
+                      IMP
+                    </span>
+                  ) : (
+                    <RedditMark />
+                  )}
                 </div>
 
                 {isLinkedIn && (lead.headline || roleLine) ? (
@@ -301,7 +329,11 @@ export default function LeadDecisionPanel({
                   className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
                 >
                   <ArrowIcon />
-                  {isLinkedIn ? "Open LinkedIn" : "Open profile"}
+                  {isLinkedIn
+                    ? "Open LinkedIn"
+                    : isImported
+                      ? "Open website"
+                      : "Open profile"}
                 </a>
               ) : null}
 
@@ -364,6 +396,73 @@ export default function LeadDecisionPanel({
               </div>
             </div>
           </section>
+
+          {isImported ? (
+            <DetailSection title="Imported prospect data">
+              <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-white">
+                {[
+                  ["Facility", lead.facilityName || lead.companyName],
+                  ["Address", lead.address || lead.location],
+                  ["Email", lead.emailAddress],
+                  ["Website", lead.website],
+                  ["Phone", lead.phoneNumber],
+                  ["List", lead.importListName],
+                  [
+                    "Previously contacted",
+                    lead.priorContacted === true
+                      ? "Yes"
+                      : lead.priorContacted === false
+                        ? "No"
+                        : "",
+                  ],
+                  ["Imported from", lead.importedSource],
+                ]
+                  .filter((entry) => cleanText(entry[1]))
+                  .map(([label, value], index) => (
+                    <div
+                      key={`${label}-${index}`}
+                      className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2.5 last:border-b-0"
+                    >
+                      <div className="text-[11px] font-[600] leading-[17px] text-black/45">
+                        {label}
+                      </div>
+
+                      <div className="min-w-0 break-words text-[12px] leading-[17px] text-black/68">
+                        {String(value)}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+
+              {lead.importedData &&
+              Object.keys(lead.importedData).length ? (
+                <div className="mt-4">
+                  <div className="mb-2 text-[11px] font-[600] leading-[16px] text-black/45">
+                    Original row
+                  </div>
+
+                  <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-[#fafafa]">
+                    {Object.entries(
+                      lead.importedData,
+                    ).map(([label, value]) => (
+                      <div
+                        key={label}
+                        className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2 last:border-b-0"
+                      >
+                        <div className="break-words text-[10px] font-[600] leading-[15px] text-black/40">
+                          {label}
+                        </div>
+
+                        <div className="min-w-0 break-words text-[11px] leading-[16px] text-black/60">
+                          {value || "—"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </DetailSection>
+          ) : null}
 
           <section className="mt-7">
             <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">

@@ -3345,6 +3345,32 @@ async function runLinkedInLeadDiscovery({
 }
 
 
+function isUnavailableLeadDiscoveryChannelError(
+  message: string,
+) {
+  const normalized = String(message || "")
+    .trim()
+    .toLowerCase();
+
+  if (!normalized) {
+    return false;
+  }
+
+  return [
+    "not connected",
+    "connect linkedin",
+    "connect reddit",
+    "reddit is not connected",
+    "linkedin is not connected",
+    "automation is disabled",
+    "integration is disabled",
+    "integration not connected",
+  ].some((candidate) =>
+    normalized.includes(candidate),
+  );
+}
+
+
 const adminLeadsCss = `
 .admin-leads-page {
   width:100%;
@@ -4567,7 +4593,7 @@ function AdminLeadsOverview() {
                           ? "Scanning"
                           : base.running
                             ? "Running"
-                            : "Stopped"}
+                            : "Ready"}
                       </span>
 
                       <span className="admin-leads-number">
@@ -6071,44 +6097,113 @@ function CustomerLeadsPage() {
       const errors: string[] = [];
 
       try {
-        const tasks: Promise<unknown>[] = [];
+        const tasks: Array<{
+          source: "reddit" | "linkedin";
+          promise: Promise<unknown>;
+        }> = [];
 
         if (shouldUseReddit) {
-          tasks.push(
-            setAdminLeadDiscoveryEnabled({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-              enabled: true,
-              runNow: true,
-            }),
-          );
+          tasks.push({
+            source: "reddit",
+            promise:
+              setAdminLeadDiscoveryEnabled({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+                enabled: true,
+                runNow: true,
+              }),
+          });
         }
 
         if (shouldUseLinkedIn) {
-          tasks.push(
-            runLinkedInLeadDiscovery({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-            }),
-          );
+          tasks.push({
+            source: "linkedin",
+            promise:
+              runLinkedInLeadDiscovery({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+              }),
+          });
         }
 
-        const results = await Promise.allSettled(tasks);
+        const results =
+          await Promise.allSettled(
+            tasks.map(
+              (task) => task.promise,
+            ),
+          );
 
-        results.forEach((result) => {
-          if (result.status === "rejected") {
-            const reason = result.reason;
-            errors.push(
+        let successfulChannels = 0;
+        const unavailableChannels: string[] = [];
+
+        results.forEach(
+          (result, index) => {
+            const source =
+              tasks[index]?.source ||
+              "reddit";
+
+            if (
+              result.status ===
+              "fulfilled"
+            ) {
+              successfulChannels += 1;
+              return;
+            }
+
+            const reason =
+              result.reason;
+
+            const message =
               reason instanceof Error
                 ? reason.message
-                : String(reason || "Lead discovery failed."),
-            );
-          }
-        });
+                : String(
+                    reason ||
+                      "Lead discovery failed.",
+                  );
+
+            /*
+             * When "All" is selected, one unavailable channel should not make
+             * the whole run look broken if the other selected channel
+             * completed successfully.
+             *
+             * If Reddit-only or LinkedIn-only is selected, keep the real error.
+             */
+            if (
+              leadSource === "all" &&
+              isUnavailableLeadDiscoveryChannelError(
+                message,
+              )
+            ) {
+              unavailableChannels.push(
+                source,
+              );
+
+              console.debug(
+                `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
+                message,
+              );
+
+              return;
+            }
+
+            errors.push(message);
+          },
+        );
+
+        if (
+          leadSource === "all" &&
+          successfulChannels === 0 &&
+          unavailableChannels.length > 0 &&
+          errors.length === 0
+        ) {
+          errors.push(
+            "No connected lead discovery channel is available for this customer base.",
+          );
+        }
       } finally {
         if (shouldUseReddit) {
           try {
@@ -6279,8 +6374,8 @@ function CustomerLeadsPage() {
                       aria-pressed={
                         !leadDiscoveryRunning
                       }
-                      aria-label="Stop lead discovery"
-                      title="Stop lead discovery"
+                      aria-label="Reset lead discovery"
+                      title="Reset lead discovery state"
                     >
                       <Square
                         className="h-[13px] w-[13px]"

@@ -12,6 +12,7 @@ import {
   onSnapshot,
   serverTimestamp,
   updateDoc,
+  writeBatch,
   query as firestoreQuery,
   type DocumentData,
   type QueryDocumentSnapshot,
@@ -101,6 +102,20 @@ type RedditLead = {
   evidence?: LeadEvidence[];
   outreachMessage?: string;
   sourceLeadId?: string;
+
+  // Imported prospect/list data. Keep the original row as well as normalized
+  // fields so Google Sheets / CSV data is never lost.
+  imported?: boolean;
+  importedSource?: string;
+  importListName?: string;
+  priorContacted?: boolean;
+  facilityName?: string;
+  address?: string;
+  emailAddress?: string;
+  website?: string;
+  phoneNumber?: string;
+  importedData?: Record<string, string>;
+
   interactionEvents?: LeadInteractionEvent[];
 };
 
@@ -1465,6 +1480,265 @@ img {
   margin:0 0 18px;
 }
 
+
+.leads-header-actions {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-shrink:0;
+}
+
+.leads-action-button {
+  height:34px;
+  padding:0 13px;
+  border-radius:7px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  font-size:12px;
+  line-height:18px;
+  font-weight:550;
+  cursor:pointer;
+  transition:background .14s ease,border-color .14s ease,box-shadow .14s ease,opacity .14s ease;
+}
+
+.leads-action-button:disabled {
+  cursor:not-allowed;
+  opacity:.5;
+}
+
+.leads-action-button.import {
+  background:#3ecf8e;
+  color:#083b2a;
+  box-shadow:0 0 0 1px rgba(18,124,83,.12),0 1px 2px rgba(0,0,0,.05);
+}
+
+.leads-action-button.import:hover:not(:disabled) {
+  background:#35c587;
+}
+
+.leads-action-button.export {
+  border:1px solid rgba(24,25,37,.11);
+  background:#fff;
+  color:#4f4f55;
+  box-shadow:0 1px 2px rgba(0,0,0,.025);
+}
+
+.leads-action-button.export:hover:not(:disabled) {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.17);
+}
+
+.prospect-import-backdrop {
+  position:fixed;
+  inset:0;
+  z-index:130;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:24px;
+  background:rgba(15,15,18,.18);
+  backdrop-filter:blur(2px);
+}
+
+.prospect-import-modal {
+  width:min(720px,100%);
+  max-height:min(760px,calc(100dvh - 48px));
+  overflow:auto;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:12px;
+  background:#fff;
+  box-shadow:0 24px 70px rgba(0,0,0,.17);
+}
+
+.prospect-import-header {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:18px;
+  padding:20px 22px 16px;
+  border-bottom:1px solid rgba(24,25,37,.08);
+}
+
+.prospect-import-title {
+  margin:0;
+  color:#181925;
+  font-size:18px;
+  line-height:24px;
+  font-weight:600;
+  letter-spacing:-.025em;
+}
+
+.prospect-import-subtitle {
+  margin:4px 0 0;
+  color:#7c7c83;
+  font-size:12px;
+  line-height:18px;
+}
+
+.prospect-import-close {
+  width:30px;
+  height:30px;
+  border-radius:7px;
+  background:#fff;
+  color:#77777e;
+  cursor:pointer;
+  font-size:20px;
+  line-height:28px;
+}
+
+.prospect-import-close:hover {
+  background:#f5f5f5;
+  color:#24242a;
+}
+
+.prospect-import-body {
+  padding:18px 22px 20px;
+}
+
+.prospect-import-field {
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  margin-bottom:16px;
+}
+
+.prospect-import-label {
+  color:#4f4f55;
+  font-size:12px;
+  line-height:17px;
+  font-weight:550;
+}
+
+.prospect-import-input,
+.prospect-import-textarea {
+  width:100%;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:#181925;
+  outline:none;
+  font-size:12px;
+  line-height:18px;
+  transition:border-color .14s ease,box-shadow .14s ease;
+}
+
+.prospect-import-input {
+  height:36px;
+  padding:0 10px;
+}
+
+.prospect-import-textarea {
+  min-height:190px;
+  resize:vertical;
+  padding:10px 11px;
+  font-family:SFMono-Regular,Consolas,"Liberation Mono",monospace;
+  font-size:11px;
+  line-height:17px;
+}
+
+.prospect-import-input:focus,
+.prospect-import-textarea:focus {
+  border-color:#3ecf8e;
+  box-shadow:0 0 0 3px rgba(62,207,142,.13);
+}
+
+.prospect-import-upload {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  padding:11px 12px;
+  border:1px dashed rgba(24,25,37,.17);
+  border-radius:8px;
+  background:#fafafa;
+}
+
+.prospect-import-upload-copy {
+  min-width:0;
+  color:#6f6f76;
+  font-size:11px;
+  line-height:16px;
+}
+
+.prospect-import-file {
+  max-width:230px;
+  color:#4f4f55;
+  font-size:11px;
+}
+
+.prospect-import-check {
+  display:flex;
+  align-items:flex-start;
+  gap:9px;
+  color:#57575e;
+  font-size:12px;
+  line-height:18px;
+  cursor:pointer;
+}
+
+.prospect-import-check input {
+  margin-top:2px;
+}
+
+.prospect-import-preview {
+  margin-top:16px;
+  padding:11px 12px;
+  border:1px solid rgba(24,25,37,.08);
+  border-radius:8px;
+  background:#fafafa;
+  color:#717178;
+  font-size:11px;
+  line-height:17px;
+}
+
+.prospect-import-error {
+  margin-top:12px;
+  color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
+}
+
+.prospect-import-footer {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  padding:14px 22px;
+  border-top:1px solid rgba(24,25,37,.08);
+}
+
+.prospect-import-secondary,
+.prospect-import-primary {
+  height:34px;
+  padding:0 13px;
+  border-radius:7px;
+  font-size:12px;
+  font-weight:550;
+  cursor:pointer;
+}
+
+.prospect-import-secondary {
+  border:1px solid rgba(24,25,37,.11);
+  background:#fff;
+  color:#55555c;
+}
+
+.prospect-import-primary {
+  background:#3ecf8e;
+  color:#083b2a;
+}
+
+.prospect-import-primary:hover:not(:disabled) {
+  background:#35c587;
+}
+
+.prospect-import-primary:disabled {
+  cursor:not-allowed;
+  opacity:.5;
+}
+
 @media (max-width:900px) {
   .leads-supabase-shell {
     padding-left:18px;
@@ -1521,6 +1795,195 @@ function getWorkspaceRef(context: BanticoWorkspaceContext) {
     "WorkSpace",
     context.workspaceId,
   );
+}
+
+
+function normalizeImportHeader(value: string) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function parseDelimitedRow(line: string, delimiter: string) {
+  const cells: string[] = [];
+  let current = "";
+  let quoted = false;
+
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index];
+
+    if (character === '"') {
+      if (quoted && line[index + 1] === '"') {
+        current += '"';
+        index += 1;
+      } else {
+        quoted = !quoted;
+      }
+      continue;
+    }
+
+    if (character === delimiter && !quoted) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+
+    current += character;
+  }
+
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseImportedProspects(value: string) {
+  const normalized = String(value || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+
+  if (!normalized) {
+    return {
+      headers: [] as string[],
+      rows: [] as Record<string, string>[],
+    };
+  }
+
+  const lines = normalized
+    .split("\n")
+    .filter((line) => line.trim().length > 0);
+
+  if (!lines.length) {
+    return {
+      headers: [] as string[],
+      rows: [] as Record<string, string>[],
+    };
+  }
+
+  const delimiter =
+    lines[0].includes("\t") ? "\t" : ",";
+
+  const headers = parseDelimitedRow(
+    lines[0],
+    delimiter,
+  ).map((header, index) =>
+    header.trim() || `Column ${index + 1}`,
+  );
+
+  const rows = lines
+    .slice(1)
+    .map((line) => {
+      const cells = parseDelimitedRow(
+        line,
+        delimiter,
+      );
+
+      const row: Record<string, string> = {};
+
+      headers.forEach((header, index) => {
+        row[header] = String(
+          cells[index] ?? "",
+        ).trim();
+      });
+
+      return row;
+    })
+    .filter((row) =>
+      Object.values(row).some(Boolean),
+    );
+
+  return { headers, rows };
+}
+
+function importedRowValue(
+  row: Record<string, string>,
+  aliases: string[],
+) {
+  const aliasSet = new Set(
+    aliases.map(normalizeImportHeader),
+  );
+
+  for (const [key, value] of Object.entries(row)) {
+    if (
+      aliasSet.has(normalizeImportHeader(key)) &&
+      String(value || "").trim()
+    ) {
+      return String(value).trim();
+    }
+  }
+
+  return "";
+}
+
+function importedLeadId(seed: string) {
+  let hash = 2166136261;
+
+  for (let index = 0; index < seed.length; index += 1) {
+    hash ^= seed.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return `imported_${(hash >>> 0).toString(16)}`;
+}
+
+function escapeCsvValue(value: unknown) {
+  const text = String(value ?? "");
+
+  if (
+    text.includes(",") ||
+    text.includes('"') ||
+    text.includes("\n")
+  ) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+
+  return text;
+}
+
+function downloadCsv(
+  filename: string,
+  rows: Record<string, unknown>[],
+) {
+  if (!rows.length) return;
+
+  const headers = Array.from(
+    rows.reduce((keys, row) => {
+      Object.keys(row).forEach((key) =>
+        keys.add(key),
+      );
+      return keys;
+    }, new Set<string>()),
+  );
+
+  const content = [
+    headers.map(escapeCsvValue).join(","),
+    ...rows.map((row) =>
+      headers
+        .map((header) =>
+          escapeCsvValue(row[header]),
+        )
+        .join(","),
+    ),
+  ].join("\n");
+
+  const blob = new Blob(
+    [content],
+    {
+      type: "text/csv;charset=utf-8",
+    },
+  );
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 function normalizeRedditUsername(value: string) {
@@ -1824,6 +2287,9 @@ function mapRedditLeadDocument(
   ).toLowerCase();
 
   const isLinkedIn = platform === "linkedin";
+  const isImported =
+    platform === "imported" ||
+    data.imported === true;
 
   const rawDisplayName =
     readString(data.displayName) ||
@@ -1840,12 +2306,18 @@ function mapRedditLeadDocument(
 
   const username = isLinkedIn
     ? rawDisplayName || "LinkedIn prospect"
-    : normalizeRedditUsername(
-        readString(data.redditUsername) ||
-          readString(data.username) ||
-          rawDisplayName ||
-          "Unknown Reddit user",
-      );
+    : isImported
+      ? rawDisplayName ||
+        readString(data.facilityName) ||
+        readString(data.companyName) ||
+        readString(data.emailAddress) ||
+        "Imported prospect"
+      : normalizeRedditUsername(
+          readString(data.redditUsername) ||
+            readString(data.username) ||
+            rawDisplayName ||
+            "Unknown Reddit user",
+        );
 
   const evidence = mapLeadEvidence(data.evidence);
   const bestEvidence =
@@ -1883,10 +2355,12 @@ function mapRedditLeadDocument(
     profileUrl:
       isLinkedIn
         ? linkedinProfileUrl || undefined
-        : redditProfileUrl ||
-          (username
-            ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
-            : undefined),
+        : isImported
+          ? readString(data.website) || undefined
+          : redditProfileUrl ||
+            (username
+              ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+              : undefined),
     platform,
     headline:
       readString(data.headline) ||
@@ -2596,8 +3070,14 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
   }, [lead.avatarUrl]);
 
   const isLinkedIn = lead.platform === "linkedin";
+  const isImported =
+    lead.platform === "imported" ||
+    lead.imported === true;
 
-  if (isLinkedIn && (!lead.avatarUrl || failed)) {
+  if (
+    (isLinkedIn || isImported) &&
+    (!lead.avatarUrl || failed)
+  ) {
     return (
       <div
         className="linkedin-avatar-fallback"
@@ -2624,12 +3104,12 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
       className="lead-avatar"
       src={src}
       alt={
-        isLinkedIn
+        isLinkedIn || isImported
           ? lead.displayName || lead.username
           : `u/${lead.username}`
       }
       title={
-        isLinkedIn
+        isLinkedIn || isImported
           ? lead.displayName || lead.username
           : `u/${lead.username}`
       }
@@ -2653,9 +3133,14 @@ function LeadRow({
   excluding: boolean;
 }) {
   const isLinkedIn = lead.platform === "linkedin";
-  const leadLabel = isLinkedIn
-    ? lead.displayName || lead.username
-    : `u/${lead.username}`;
+  const isImported =
+    lead.platform === "imported" ||
+    lead.imported === true;
+
+  const leadLabel =
+    isLinkedIn || isImported
+      ? lead.displayName || lead.username
+      : `u/${lead.username}`;
 
   return (
     <div
@@ -2679,13 +3164,25 @@ function LeadRow({
 
           <div className="lead-name-wrap">
             <h2 className="lead-name">{leadLabel}</h2>
-            {isLinkedIn && (lead.jobTitle || lead.companyName || lead.headline) ? (
+            {(isLinkedIn || isImported) &&
+            (lead.jobTitle ||
+              lead.companyName ||
+              lead.headline ||
+              lead.address ||
+              lead.emailAddress) ? (
               <div className="lead-subline">
-                {lead.jobTitle || lead.companyName
-                  ? [lead.jobTitle, lead.companyName]
+                {isImported
+                  ? [
+                      lead.address,
+                      lead.emailAddress,
+                    ]
                       .filter(Boolean)
                       .join(" · ")
-                  : lead.headline}
+                  : lead.jobTitle || lead.companyName
+                    ? [lead.jobTitle, lead.companyName]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : lead.headline}
               </div>
             ) : null}
           </div>
@@ -2694,9 +3191,28 @@ function LeadRow({
         <div className="source-column">
           <span className="reddit-pill">
             <span className={isLinkedIn ? "linkedin-mark" : "reddit-mark"}>
-              {isLinkedIn ? <LinkedInIcon /> : <RedditListIcon />}
+              {isLinkedIn ? (
+                <LinkedInIcon />
+              ) : isImported ? (
+                <span
+                  style={{
+                    fontSize: 9,
+                    fontWeight: 700,
+                  }}
+                >
+                  I
+                </span>
+              ) : (
+                <RedditListIcon />
+              )}
             </span>
-            <span>{isLinkedIn ? "LinkedIn" : "Reddit"}</span>
+            <span>
+              {isLinkedIn
+                ? "LinkedIn"
+                : isImported
+                  ? "Imported"
+                  : "Reddit"}
+            </span>
           </span>
         </div>
 
@@ -3342,6 +3858,35 @@ async function runLinkedInLeadDiscovery({
   }
 
   return response.data || {};
+}
+
+
+function isUnavailableLeadDiscoveryChannelError(
+  message: string,
+) {
+  const normalized = String(message || "")
+    .trim()
+    .toLowerCase();
+
+  if (!normalized) {
+    return false;
+  }
+
+  return [
+    "automation is disabled in integrations",
+    "linkedin automation is disabled",
+    "reddit automation is disabled",
+    "linkedin is not connected",
+    "linkedin account is not connected",
+    "linkedin_not_connected",
+    "reddit is not connected",
+    "reddit account is not connected",
+    "reddit_not_connected",
+    "integration is disabled",
+    "integration not connected",
+  ].some((candidate) =>
+    normalized.includes(candidate),
+  );
 }
 
 
@@ -4746,6 +5291,23 @@ function CustomerLeadsPage() {
   const [excludeLeadError, setExcludeLeadError] =
     useState("");
 
+  const [importOpen, setImportOpen] =
+    useState(false);
+  const [importText, setImportText] =
+    useState("");
+  const [importFileName, setImportFileName] =
+    useState("");
+  const [importListName, setImportListName] =
+    useState("Imported prospects");
+  const [
+    importPreviouslyContacted,
+    setImportPreviouslyContacted,
+  ] = useState(false);
+  const [importSaving, setImportSaving] =
+    useState(false);
+  const [importError, setImportError] =
+    useState("");
+
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
@@ -4791,6 +5353,10 @@ function CustomerLeadsPage() {
     setLeadDiscoveryError("");
     setExcludingLeadId("");
     setExcludeLeadError("");
+    setImportOpen(false);
+    setImportText("");
+    setImportFileName("");
+    setImportError("");
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
@@ -5538,6 +6104,12 @@ function CustomerLeadsPage() {
           lead.headline,
           lead.location,
           lead.whyTheyMatch,
+          lead.facilityName,
+          lead.address,
+          lead.emailAddress,
+          lead.website,
+          lead.phoneNumber,
+          lead.importListName,
         ]
           .filter(Boolean)
           .join(" ")
@@ -5959,6 +6531,367 @@ function CustomerLeadsPage() {
     );
   };
 
+
+  const parsedImport = useMemo(
+    () => parseImportedProspects(importText),
+    [importText],
+  );
+
+  const handleImportFile = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+
+    if (!file) return;
+
+    setImportError("");
+
+    try {
+      const content = await file.text();
+      setImportText(content);
+      setImportFileName(file.name);
+
+      if (
+        importListName === "Imported prospects"
+      ) {
+        setImportListName(
+          file.name.replace(
+            /\.(csv|tsv|txt)$/i,
+            "",
+          ) || "Imported prospects",
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Could not read import file:",
+        error,
+      );
+
+      setImportError(
+        "Bantico could not read this file.",
+      );
+    }
+  };
+
+  const importProspects = async () => {
+    if (
+      !workspaceContext ||
+      !currentUserId ||
+      importSaving
+    ) {
+      return;
+    }
+
+    setImportError("");
+
+    const rows = parsedImport.rows;
+
+    if (!rows.length) {
+      setImportError(
+        "Paste rows from Google Sheets or upload a CSV/TSV file first.",
+      );
+      return;
+    }
+
+    setImportSaving(true);
+
+    try {
+      const workspaceReference =
+        getWorkspaceRef(workspaceContext);
+
+      const chunks: Array<
+        Record<string, string>[]
+      > = [];
+
+      for (
+        let index = 0;
+        index < rows.length;
+        index += 400
+      ) {
+        chunks.push(
+          rows.slice(index, index + 400),
+        );
+      }
+
+      for (const chunk of chunks) {
+        const batch = writeBatch(db);
+
+        chunk.forEach((row, rowIndex) => {
+          const facilityName =
+            importedRowValue(row, [
+              "facility name",
+              "facility",
+              "school name",
+              "company name",
+              "company",
+              "organization",
+              "organisation",
+            ]);
+
+          const firstName =
+            importedRowValue(row, [
+              "first name",
+              "firstname",
+              "contact first name",
+            ]);
+
+          const lastName =
+            importedRowValue(row, [
+              "last name",
+              "lastname",
+              "contact last name",
+            ]);
+
+          const contactName =
+            importedRowValue(row, [
+              "contact name",
+              "full name",
+              "name",
+            ]) ||
+            [firstName, lastName]
+              .filter(Boolean)
+              .join(" ");
+
+          const address =
+            importedRowValue(row, [
+              "address city and state included",
+              "address",
+              "location",
+              "city state",
+            ]);
+
+          const emailAddress =
+            importedRowValue(row, [
+              "email address",
+              "email",
+              "contact email",
+            ]);
+
+          const website =
+            importedRowValue(row, [
+              "website",
+              "website url",
+              "url",
+              "company website",
+            ]);
+
+          const phoneNumber =
+            importedRowValue(row, [
+              "phone number",
+              "phone",
+              "telephone",
+            ]);
+
+          const jobTitle =
+            importedRowValue(row, [
+              "job title",
+              "title",
+              "role",
+            ]);
+
+          const linkedinProfileUrl =
+            importedRowValue(row, [
+              "linkedin",
+              "linkedin url",
+              "linkedin profile",
+              "linkedin profile url",
+            ]);
+
+          const displayName =
+            contactName ||
+            facilityName ||
+            emailAddress ||
+            website ||
+            `Imported prospect ${rowIndex + 1}`;
+
+          const identitySeed = [
+            emailAddress,
+            linkedinProfileUrl,
+            website,
+            facilityName,
+            contactName,
+            address,
+          ]
+            .filter(Boolean)
+            .join("|")
+            .toLowerCase();
+
+          const leadId = importedLeadId(
+            identitySeed ||
+              JSON.stringify(row),
+          );
+
+          const leadReference = doc(
+            workspaceReference,
+            "Leads",
+            leadId,
+          );
+
+          batch.set(
+            leadReference,
+            {
+              source: "imported",
+              platform: linkedinProfileUrl
+                ? "linkedin"
+                : "imported",
+              imported: true,
+              importedSource:
+                importFileName ||
+                "Google Sheets / pasted data",
+              importListName:
+                importListName.trim() ||
+                "Imported prospects",
+              importedData: row,
+              priorContacted:
+                importPreviouslyContacted,
+
+              facilityName:
+                facilityName || null,
+              companyName:
+                facilityName || null,
+              firstName:
+                firstName || null,
+              lastName:
+                lastName || null,
+              displayName,
+              username: displayName,
+              address:
+                address || null,
+              location:
+                address || null,
+              emailAddress:
+                emailAddress || null,
+              website:
+                website || null,
+              phoneNumber:
+                phoneNumber || null,
+              jobTitle:
+                jobTitle || null,
+              linkedinProfileUrl:
+                linkedinProfileUrl || null,
+              profileUrl:
+                linkedinProfileUrl ||
+                website ||
+                null,
+
+              status: "found",
+              outreachStatus:
+                "not_started",
+              excluded: false,
+              excludedFromOutreach: false,
+              matchScore: 0,
+              bestSourceType:
+                "imported_list",
+
+              importedBy:
+                currentUserId,
+              importedAt:
+                serverTimestamp(),
+              foundAt:
+                serverTimestamp(),
+              lastFoundAt:
+                serverTimestamp(),
+              updatedAt:
+                serverTimestamp(),
+              createdAt:
+                serverTimestamp(),
+            },
+            {
+              merge: true,
+            },
+          );
+        });
+
+        await batch.commit();
+      }
+
+      setImportOpen(false);
+      setImportText("");
+      setImportFileName("");
+      setImportError("");
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Import failed:",
+        error,
+      );
+
+      setImportError(
+        error instanceof Error
+          ? error.message
+          : "Bantico could not import these prospects.",
+      );
+    } finally {
+      setImportSaving(false);
+    }
+  };
+
+  const exportProspects = () => {
+    if (!enrichedLeads.length) {
+      return;
+    }
+
+    const exportRows =
+      enrichedLeads.map((lead) => ({
+        Name:
+          lead.displayName ||
+          lead.username,
+        Source:
+          lead.imported
+            ? "Imported"
+            : lead.platform || "",
+        "Facility name":
+          lead.facilityName ||
+          lead.companyName ||
+          "",
+        "First name":
+          lead.firstName || "",
+        "Last name":
+          lead.lastName || "",
+        "Job title":
+          lead.jobTitle || "",
+        Address:
+          lead.address ||
+          lead.location ||
+          "",
+        Email:
+          lead.emailAddress || "",
+        Website:
+          lead.website || "",
+        "Phone number":
+          lead.phoneNumber || "",
+        LinkedIn:
+          lead.linkedinProfileUrl ||
+          "",
+        Status:
+          lead.stage || "",
+        "Outreach status":
+          lead.outreachStatus || "",
+        "Previously contacted":
+          lead.priorContacted === true
+            ? "Yes"
+            : lead.priorContacted === false
+              ? "No"
+              : "",
+        "Import list":
+          lead.importListName || "",
+        ...Object.fromEntries(
+          Object.entries(
+            lead.importedData || {},
+          ).map(([key, value]) => [
+            `Original: ${key}`,
+            value,
+          ]),
+        ),
+      }));
+
+    downloadCsv(
+      `bantico-prospects-${new Date()
+        .toISOString()
+        .slice(0, 10)}.csv`,
+      exportRows,
+    );
+  };
+
   const excludeLeadFromOutreach = async (lead: RedditLead) => {
     if (!workspaceContext || excludingLeadId) {
       return;
@@ -6071,44 +7004,114 @@ function CustomerLeadsPage() {
       const errors: string[] = [];
 
       try {
-        const tasks: Promise<unknown>[] = [];
+        const tasks: Array<{
+          source: "reddit" | "linkedin";
+          promise: Promise<unknown>;
+        }> = [];
 
         if (shouldUseReddit) {
-          tasks.push(
-            setAdminLeadDiscoveryEnabled({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-              enabled: true,
-              runNow: true,
-            }),
-          );
+          tasks.push({
+            source: "reddit",
+            promise:
+              setAdminLeadDiscoveryEnabled({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+                enabled: true,
+                runNow: true,
+              }),
+          });
         }
 
         if (shouldUseLinkedIn) {
-          tasks.push(
-            runLinkedInLeadDiscovery({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-            }),
-          );
+          tasks.push({
+            source: "linkedin",
+            promise:
+              runLinkedInLeadDiscovery({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+              }),
+          });
         }
 
-        const results = await Promise.allSettled(tasks);
+        const results =
+          await Promise.allSettled(
+            tasks.map(
+              (task) => task.promise,
+            ),
+          );
 
-        results.forEach((result) => {
-          if (result.status === "rejected") {
-            const reason = result.reason;
-            errors.push(
+        let successfulChannels = 0;
+        const unavailableChannels: string[] = [];
+
+        results.forEach(
+          (result, index) => {
+            const source =
+              tasks[index]?.source ||
+              "reddit";
+
+            if (
+              result.status ===
+              "fulfilled"
+            ) {
+              successfulChannels += 1;
+              return;
+            }
+
+            const reason =
+              result.reason;
+
+            const message =
               reason instanceof Error
                 ? reason.message
-                : String(reason || "Lead discovery failed."),
-            );
-          }
-        });
+                : String(
+                    reason ||
+                      "Lead discovery failed.",
+                  );
+
+            /*
+             * "All" means all AVAILABLE channels. A customer should not see a
+             * red error just because LinkedIn (or Reddit) has not been enabled
+             * in Integrations yet, as long as another selected channel ran.
+             *
+             * If the user explicitly selected Reddit or LinkedIn, preserve the
+             * error so the missing integration is still clear.
+             */
+            if (
+              leadSource === "all" &&
+              isUnavailableLeadDiscoveryChannelError(
+                message,
+              )
+            ) {
+              unavailableChannels.push(
+                source,
+              );
+
+              console.debug(
+                `[Bantico Leads] Skipping unavailable ${source} discovery channel:`,
+                message,
+              );
+
+              return;
+            }
+
+            errors.push(message);
+          },
+        );
+
+        if (
+          leadSource === "all" &&
+          successfulChannels === 0 &&
+          unavailableChannels.length > 0 &&
+          errors.length === 0
+        ) {
+          errors.push(
+            "No enabled lead discovery channel is available for this base. Connect or enable Reddit or LinkedIn in Integrations.",
+          );
+        }
       } finally {
         if (shouldUseReddit) {
           try {
@@ -6173,8 +7176,31 @@ function CustomerLeadsPage() {
                 </h1>
 
                 <p className="leads-supabase-subtitle">
-                  People Bantico found on Reddit and LinkedIn, and their outreach progress.
+                  People Bantico found or imported, and their outreach progress.
                 </p>
+              </div>
+
+              <div className="leads-header-actions">
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  disabled={!enrichedLeads.length}
+                  onClick={exportProspects}
+                >
+                  Export
+                </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button import"
+                  disabled={!workspaceContext}
+                  onClick={() => {
+                    setImportError("");
+                    setImportOpen(true);
+                  }}
+                >
+                  Import
+                </button>
               </div>
             </header>
 
@@ -6724,6 +7750,178 @@ function CustomerLeadsPage() {
           </main>
         </div>
       </div>
+
+      {importOpen ? (
+        <div
+          className="prospect-import-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (
+              event.target ===
+              event.currentTarget
+            ) {
+              setImportOpen(false);
+            }
+          }}
+        >
+          <div
+            className="prospect-import-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="prospect-import-title"
+          >
+            <div className="prospect-import-header">
+              <div>
+                <h2
+                  id="prospect-import-title"
+                  className="prospect-import-title"
+                >
+                  Import prospects
+                </h2>
+
+                <p className="prospect-import-subtitle">
+                  Paste directly from Google Sheets or upload CSV / TSV. Bantico keeps every original column.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="prospect-import-close"
+                onClick={() =>
+                  setImportOpen(false)
+                }
+                aria-label="Close import"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="prospect-import-body">
+              <div className="prospect-import-field">
+                <label className="prospect-import-label">
+                  List name
+                </label>
+
+                <input
+                  className="prospect-import-input"
+                  value={importListName}
+                  onChange={(event) =>
+                    setImportListName(
+                      event.target.value,
+                    )
+                  }
+                  placeholder="Howard — already contacted facilities"
+                />
+              </div>
+
+              <div className="prospect-import-field">
+                <label className="prospect-import-label">
+                  Upload file
+                </label>
+
+                <div className="prospect-import-upload">
+                  <div className="prospect-import-upload-copy">
+                    CSV, TSV or text exported from Google Sheets.
+                    {importFileName
+                      ? ` Selected: ${importFileName}`
+                      : ""}
+                  </div>
+
+                  <input
+                    className="prospect-import-file"
+                    type="file"
+                    accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+                    onChange={(event) =>
+                      void handleImportFile(
+                        event,
+                      )
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="prospect-import-field">
+                <label className="prospect-import-label">
+                  Or paste from Google Sheets
+                </label>
+
+                <textarea
+                  className="prospect-import-textarea"
+                  value={importText}
+                  onChange={(event) => {
+                    setImportText(
+                      event.target.value,
+                    );
+                    setImportFileName("");
+                    setImportError("");
+                  }}
+                  placeholder={"Facility name\tAddress (city and state included)\tEmail address\tWebsite\tPhone number\nLightbridge Academy...\t295 West Grand Avenue...\t...\t...\t..."}
+                />
+              </div>
+
+              <label className="prospect-import-check">
+                <input
+                  type="checkbox"
+                  checked={
+                    importPreviouslyContacted
+                  }
+                  onChange={(event) =>
+                    setImportPreviouslyContacted(
+                      event.target.checked,
+                    )
+                  }
+                />
+
+                <span>
+                  These prospects were already contacted before this Bantico import.
+                </span>
+              </label>
+
+              <div className="prospect-import-preview">
+                {parsedImport.rows.length
+                  ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected`
+                  : "No rows detected yet."}
+              </div>
+
+              {importError ? (
+                <div className="prospect-import-error">
+                  {importError}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="prospect-import-footer">
+              <button
+                type="button"
+                className="prospect-import-secondary"
+                onClick={() =>
+                  setImportOpen(false)
+                }
+                disabled={importSaving}
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                className="prospect-import-primary"
+                disabled={
+                  importSaving ||
+                  !workspaceContext ||
+                  !parsedImport.rows.length
+                }
+                onClick={() =>
+                  void importProspects()
+                }
+              >
+                {importSaving
+                  ? "Importing…"
+                  : `Import ${parsedImport.rows.length || ""} prospect${parsedImport.rows.length === 1 ? "" : "s"}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <LeadDecisionPanel
         open={Boolean(

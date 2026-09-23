@@ -65,6 +65,7 @@ type DashboardCampaign = {
   name: string;
   status: string;
   active: boolean;
+  sourcePlatform: string;
   leadsFound: number;
   dmsSent: number;
   replies: number;
@@ -120,6 +121,7 @@ type CompanySpaceProfile = {
 
 type DashboardPostOutreachPost = {
   id: string;
+  platform: string;
   status: string;
   publishedAtMs: number;
   scheduledForMs: number;
@@ -268,6 +270,7 @@ type FindLeadsAutomaticallyResponse = {
   searchSignals?: string[];
   runId?: string;
   aiCreditsBypassed?: boolean;
+  sourcingCreditsBypassed?: boolean;
   creditsCharged?: number;
   leads?: Array<Record<string, unknown>>;
 };
@@ -438,6 +441,14 @@ function toDashboardPostOutreachPost(
 
   return {
     id,
+    platform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source ||
+          raw.channel,
+      ).toLowerCase() ||
+      "reddit",
     status,
     publishedAtMs,
     scheduledForMs:
@@ -757,6 +768,13 @@ function toDashboardCampaign(
       ) || "Untitled campaign",
     status,
     active,
+    sourcePlatform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source,
+      ).toLowerCase() ||
+      "reddit",
     leadsFound:
       dashboardNumber(
         raw.leadsFound ??
@@ -3736,6 +3754,34 @@ svg {
 .sb-operator-action:hover { background: var(--bg-a1); }
 .sb-operator-action.stop { color: var(--fg-3); }
 
+.sb-operator-channel {
+  width: 100%;
+}
+
+.sb-operator-channel + .sb-operator-channel {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-operator-channel-heading {
+  margin-bottom: 10px;
+}
+
+.sb-operator-channel-name {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.sb-operator-channel-detail {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .sb-operator-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0,1fr));
@@ -5744,6 +5790,8 @@ export default function BanticoVisitorsFull() {
   const [directOutreachEnabled, setDirectOutreachEnabled] = useState(false);
   const [postOutreachEnabled, setPostOutreachEnabled] = useState(false);
   const [inboxSyncEnabled, setInboxSyncEnabled] = useState(false);
+
+  // Existing acquisitionControl fields are the LinkedIn runtime controls.
   const [plannedAcquisitionSystems, setPlannedAcquisitionSystems] = useState({
     leadDiscovery: false,
     campaigns: false,
@@ -5751,6 +5799,27 @@ export default function BanticoVisitorsFull() {
     postOutreach: false,
     inboxSync: false,
   });
+
+  // Reddit runs independently from LinkedIn.
+  const [redditAcquisitionRunning, setRedditAcquisitionRunning] = useState(false);
+  const [redditLeadDiscoveryEnabled, setRedditLeadDiscoveryEnabled] = useState(false);
+  const [redditCampaignsEnabled, setRedditCampaignsEnabled] = useState(false);
+  const [redditDirectOutreachEnabled, setRedditDirectOutreachEnabled] = useState(false);
+  const [redditPostOutreachEnabled, setRedditPostOutreachEnabled] = useState(false);
+  const [redditInboxSyncEnabled, setRedditInboxSyncEnabled] = useState(false);
+
+  const [plannedRedditSystems, setPlannedRedditSystems] = useState({
+    leadDiscovery: false,
+    campaigns: false,
+    directOutreach: false,
+    postOutreach: false,
+    inboxSync: false,
+  });
+
+  const [linkedInLeadDiscoveryRunning, setLinkedInLeadDiscoveryRunning] =
+    useState(false);
+  const [redditOutreachRunning, setRedditOutreachRunning] =
+    useState(false);
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
@@ -5880,12 +5949,21 @@ export default function BanticoVisitorsFull() {
   const applyAcquisitionControl = (
     control: Record<string, unknown>,
   ) => {
+    // Existing fields remain LinkedIn for backend compatibility.
     setAcquisitionRunning(control.engineRunning === true);
     setLeadDiscoveryEnabled(control.leadDiscovery === true);
     setCampaignsEnabled(control.campaigns === true);
     setDirectOutreachEnabled(control.directOutreach === true);
     setPostOutreachEnabled(control.postOutreach === true);
     setInboxSyncEnabled(control.inboxSync === true);
+
+    // Reddit has its own independent runtime flags.
+    setRedditAcquisitionRunning(control.redditEngineRunning === true);
+    setRedditLeadDiscoveryEnabled(control.redditLeadDiscovery === true);
+    setRedditCampaignsEnabled(control.redditCampaigns === true);
+    setRedditDirectOutreachEnabled(control.redditDirectOutreach === true);
+    setRedditPostOutreachEnabled(control.redditPostOutreach === true);
+    setRedditInboxSyncEnabled(control.redditInboxSync === true);
   };
 
   const persistAcquisitionControl = async (
@@ -5912,6 +5990,59 @@ export default function BanticoVisitorsFull() {
       },
       { merge: true },
     );
+  };
+
+  const runLinkedInLeadDiscovery = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      linkedInLeadDiscoveryRunning
+    ) {
+      return;
+    }
+
+    setLinkedInLeadDiscoveryRunning(true);
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west3",
+      );
+
+      const discoverLinkedInLeads =
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+          },
+          Record<string, unknown>
+        >(
+          functions,
+          "discoverLinkedInLeads",
+          {
+            timeout: 330_000,
+          },
+        );
+
+      const response =
+        await discoverLinkedInLeads({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] LinkedIn lead discovery RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] LinkedIn lead discovery failed:",
+        error,
+      );
+    } finally {
+      setLinkedInLeadDiscoveryRunning(false);
+    }
   };
 
   const runLinkedInAcquisitionNow = async () => {
@@ -6083,10 +6214,131 @@ export default function BanticoVisitorsFull() {
     }
   };
 
+  const setRedditOperatorSystem = async (
+    key:
+      | "redditEngineRunning"
+      | "redditLeadDiscovery"
+      | "redditCampaigns"
+      | "redditDirectOutreach"
+      | "redditPostOutreach"
+      | "redditInboxSync",
+    enabled: boolean,
+  ) => {
+    let patch: Record<string, boolean> = {
+      [key]: enabled,
+    };
+
+    if (enabled) {
+      if (key === "redditEngineRunning") {
+        patch = {
+          redditEngineRunning: true,
+          redditLeadDiscovery: plannedRedditSystems.leadDiscovery,
+          redditCampaigns: plannedRedditSystems.campaigns,
+          redditDirectOutreach: plannedRedditSystems.directOutreach,
+          redditPostOutreach: plannedRedditSystems.postOutreach,
+          redditInboxSync: plannedRedditSystems.inboxSync,
+        };
+      } else if (key === "redditDirectOutreach") {
+        patch = {
+          redditEngineRunning: true,
+          redditLeadDiscovery: true,
+          redditCampaigns: true,
+          redditDirectOutreach: true,
+          redditInboxSync: true,
+        };
+      } else {
+        patch = {
+          redditEngineRunning: true,
+          [key]: true,
+        };
+      }
+    } else if (key === "redditEngineRunning") {
+      patch = {
+        redditEngineRunning: false,
+        redditLeadDiscovery: false,
+        redditCampaigns: false,
+        redditDirectOutreach: false,
+        redditPostOutreach: false,
+        redditInboxSync: false,
+      };
+    } else if (key === "redditDirectOutreach") {
+      patch = {
+        redditDirectOutreach: false,
+        redditCampaigns: false,
+        redditLeadDiscovery: false,
+        redditInboxSync: false,
+      };
+    }
+
+    if ("redditEngineRunning" in patch) {
+      setRedditAcquisitionRunning(patch.redditEngineRunning === true);
+    }
+    if ("redditLeadDiscovery" in patch) {
+      setRedditLeadDiscoveryEnabled(patch.redditLeadDiscovery === true);
+    }
+    if ("redditCampaigns" in patch) {
+      setRedditCampaignsEnabled(patch.redditCampaigns === true);
+    }
+    if ("redditDirectOutreach" in patch) {
+      setRedditDirectOutreachEnabled(patch.redditDirectOutreach === true);
+    }
+    if ("redditPostOutreach" in patch) {
+      setRedditPostOutreachEnabled(patch.redditPostOutreach === true);
+    }
+    if ("redditInboxSync" in patch) {
+      setRedditInboxSyncEnabled(patch.redditInboxSync === true);
+    }
+
+    try {
+      await persistAcquisitionControl(patch);
+
+      if (
+        enabled &&
+        key === "redditDirectOutreach"
+      ) {
+        await runRedditCampaignOutreachNow();
+      }
+
+      if (
+        enabled &&
+        key === "redditInboxSync" &&
+        user &&
+        organisationId &&
+        workspaceId
+      ) {
+        await syncDashboardRedditChats(
+          user,
+          organisationId,
+          workspaceId,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not persist Reddit acquisition control:",
+        error,
+      );
+    }
+  };
+
+
   useEffect(() => {
     if (!organisationId || !workspaceId) {
       applyAcquisitionControl({});
       setPlannedAcquisitionSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      setPlannedRedditSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      setPlannedRedditSystems({
         leadDiscovery: false,
         campaigns: false,
         directOutreach: false,
@@ -6110,6 +6362,13 @@ export default function BanticoVisitorsFull() {
         if (!snapshot.exists()) {
           applyAcquisitionControl({});
           setPlannedAcquisitionSystems({
+            leadDiscovery: false,
+            campaigns: false,
+            directOutreach: false,
+            postOutreach: false,
+            inboxSync: false,
+          });
+          setPlannedRedditSystems({
             leadDiscovery: false,
             campaigns: false,
             directOutreach: false,
@@ -6171,23 +6430,36 @@ export default function BanticoVisitorsFull() {
             ? redditPlan.posting as Record<string, unknown>
             : {};
 
-        const dmSelected =
-          linkedinDm.enabled === true ||
+        const linkedinDmSelected =
+          linkedinDm.enabled === true;
+
+        const linkedinPostingSelected =
+          linkedinPosting.enabled === true;
+
+        const redditDmSelected =
           redditDm.enabled === true;
 
-        const postingSelected =
-          linkedinPosting.enabled === true ||
+        const redditPostingSelected =
           redditPosting.enabled === true;
 
         const plannedSystems = {
-          leadDiscovery: dmSelected,
-          campaigns: dmSelected,
-          directOutreach: dmSelected,
-          postOutreach: postingSelected,
-          inboxSync: dmSelected,
+          leadDiscovery: linkedinDmSelected,
+          campaigns: linkedinDmSelected,
+          directOutreach: linkedinDmSelected,
+          postOutreach: linkedinPostingSelected,
+          inboxSync: linkedinDmSelected,
+        };
+
+        const redditPlannedSystems = {
+          leadDiscovery: redditDmSelected,
+          campaigns: redditDmSelected,
+          directOutreach: redditDmSelected,
+          postOutreach: redditPostingSelected,
+          inboxSync: redditDmSelected,
         };
 
         setPlannedAcquisitionSystems(plannedSystems);
+        setPlannedRedditSystems(redditPlannedSystems);
 
         const control =
           workspaceData.acquisitionControl &&
@@ -6208,8 +6480,23 @@ export default function BanticoVisitorsFull() {
             acquisitionPlan.autopilot !== false;
 
           applyAcquisitionControl({
-            engineRunning: planEnabled,
+            engineRunning:
+              planEnabled &&
+              Object.values(plannedSystems).some(Boolean),
             ...plannedSystems,
+            redditEngineRunning:
+              planEnabled &&
+              Object.values(redditPlannedSystems).some(Boolean),
+            redditLeadDiscovery:
+              redditPlannedSystems.leadDiscovery,
+            redditCampaigns:
+              redditPlannedSystems.campaigns,
+            redditDirectOutreach:
+              redditPlannedSystems.directOutreach,
+            redditPostOutreach:
+              redditPlannedSystems.postOutreach,
+            redditInboxSync:
+              redditPlannedSystems.inboxSync,
           });
           return;
         }
@@ -7112,7 +7399,7 @@ export default function BanticoVisitorsFull() {
                 Boolean(
                   lead.redditUsername,
                 ) &&
-                lead.matchScore >= 80,
+                lead.matchScore >= 40,
             )
             .sort(
               (first, second) =>
@@ -7927,7 +8214,7 @@ export default function BanticoVisitorsFull() {
     workspaceId,
   ]);
 
-  const runLeadDiscovery = async () => {
+  const runRedditLeadDiscovery = async () => {
     if (
       !leadDiscoveryReady ||
       !user ||
@@ -7941,7 +8228,7 @@ export default function BanticoVisitorsFull() {
     setDashboardLeadDiscoveryRunning(true);
     setDashboardLeadsError("");
     setDashboardLeadsStatus(
-      "Scanning Reddit posts and comments for 80%+ matches…",
+      "Scanning Reddit posts for qualified prospects…",
     );
 
     try {
@@ -8015,7 +8302,7 @@ export default function BanticoVisitorsFull() {
             .filter(
               (lead) =>
                 Boolean(lead.redditUsername) &&
-                lead.matchScore >= 80,
+                lead.matchScore >= 40,
             )
         : [];
 
@@ -8072,7 +8359,9 @@ export default function BanticoVisitorsFull() {
         Number(backendData.postCandidateCount || 0) +
         Number(backendData.commentCandidateCount || 0);
 
-      const creditCopy = backendData.aiCreditsBypassed
+      const creditCopy =
+        backendData.sourcingCreditsBypassed ||
+        backendData.aiCreditsBypassed
         ? "Admin run — no credit used."
         : `${Number(
             backendData.creditsCharged ?? 1,
@@ -8084,7 +8373,7 @@ export default function BanticoVisitorsFull() {
         );
       } else if (scannedEvidence > 0) {
         setDashboardLeadsStatus(
-          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
+          `Run finished. No qualified new Reddit prospects were found (${scannedEvidence} candidates checked). ${creditCopy}`,
         );
       } else {
         setDashboardLeadsStatus(
@@ -8117,6 +8406,67 @@ export default function BanticoVisitorsFull() {
       setDashboardLeadsStatus("");
     } finally {
       setDashboardLeadDiscoveryRunning(false);
+    }
+  };
+
+  const runRedditCampaignOutreachNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      redditOutreachRunning
+    ) {
+      return;
+    }
+
+    setRedditOutreachRunning(true);
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const runNow = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+          campaignId?: string;
+        },
+        {
+          sent?: boolean;
+          sentCount?: number;
+          failedCount?: number;
+          completed?: boolean;
+          reason?: string;
+          campaignId?: string;
+          results?: unknown[];
+        }
+      >(
+        functions,
+        "runRedditCampaignOutreachNow",
+        {
+          timeout: 150_000,
+        },
+      );
+
+      const response =
+        await runNow({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] Reddit direct outreach RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Reddit direct outreach failed:",
+        error,
+      );
+    } finally {
+      setRedditOutreachRunning(false);
     }
   };
 
@@ -9747,14 +10097,221 @@ export default function BanticoVisitorsFull() {
     companySpace.offering ||
     "Your company profile, acquisition activity and customer signals in one space.";
 
+  const linkedInCampaigns =
+    dashboardCampaigns.filter(
+      (campaign) =>
+        campaign.sourcePlatform === "linkedin",
+    );
+
+  const redditCampaigns =
+    dashboardCampaigns.filter(
+      (campaign) =>
+        campaign.sourcePlatform === "reddit",
+    );
+
+  const linkedInCampaignIds =
+    new Set(linkedInCampaigns.map((campaign) => campaign.id));
+
+  const redditCampaignIds =
+    new Set(redditCampaigns.map((campaign) => campaign.id));
+
+  const channelStats = (
+    campaignIds: Set<string>,
+    includeWorkspaceRedditData = false,
+  ) => {
+    const prospects = new Set<string>();
+    const sent = new Set<string>();
+    const replies = new Set<string>();
+
+    Object.entries(
+      dashboardCampaignAudienceByCampaign,
+    ).forEach(([campaignId, audience]) => {
+      if (!campaignIds.has(campaignId)) return;
+
+      audience.forEach((lead) => {
+        if (lead.id) prospects.add(lead.id);
+
+        if (
+          lead.id &&
+          (
+            lead.outreachSentAtMs > 0 ||
+            isDashboardSentOutreachStatus(
+              lead.outreachStatus,
+            )
+          )
+        ) {
+          sent.add(lead.id);
+        }
+
+        const status =
+          lead.outreachStatus
+            .trim()
+            .toLowerCase();
+
+        if (
+          lead.id &&
+          (
+            status.includes("reply") ||
+            status.includes("interested") ||
+            status.includes("qualified") ||
+            status.includes("meeting") ||
+            status.includes("booked")
+          )
+        ) {
+          replies.add(lead.id);
+        }
+      });
+    });
+
+    Object.entries(
+      dashboardCampaignOutreachByCampaign,
+    ).forEach(([campaignId, outreach]) => {
+      if (!campaignIds.has(campaignId)) return;
+
+      outreach.forEach((item) => {
+        if (item.leadId) prospects.add(item.leadId);
+
+        if (
+          item.leadId &&
+          item.sentAtMs > 0 &&
+          (
+            !item.status ||
+            isDashboardSentOutreachStatus(
+              item.status,
+            )
+          )
+        ) {
+          sent.add(item.leadId);
+        }
+      });
+    });
+
+    if (includeWorkspaceRedditData) {
+      dashboardLeads.forEach((lead) => {
+        if (lead.id) prospects.add(lead.id);
+
+        if (
+          lead.id &&
+          (
+            lead.outreachSentAtMs > 0 ||
+            isDashboardSentOutreachStatus(
+              lead.outreachStatus,
+            )
+          )
+        ) {
+          sent.add(lead.id);
+        }
+
+        const status =
+          lead.outreachStatus
+            .trim()
+            .toLowerCase();
+
+        if (
+          lead.id &&
+          (
+            status.includes("reply") ||
+            status.includes("interested") ||
+            status.includes("qualified") ||
+            status.includes("meeting") ||
+            status.includes("booked")
+          )
+        ) {
+          replies.add(lead.id);
+        }
+      });
+
+      Object.values(
+        dashboardChatActivity,
+      ).forEach((chat) => {
+        if (
+          chat.messages.some(
+            (message) =>
+              message.direction === "incoming",
+          )
+        ) {
+          replies.add(
+            chat.leadId ||
+              chat.username,
+          );
+        }
+      });
+    }
+
+    return {
+      prospects: prospects.size,
+      sent: sent.size,
+      replies: replies.size,
+    };
+  };
+
+  const linkedInOperationalStats =
+    channelStats(
+      linkedInCampaignIds,
+      false,
+    );
+
+  const redditOperationalStats =
+    channelStats(
+      redditCampaignIds,
+      true,
+    );
+
+  const linkedInPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.platform === "linkedin",
+    );
+
+  const redditPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.platform === "reddit",
+    );
+
+  const linkedInPublishedPosts =
+    linkedInPosts.filter(
+      (post) =>
+        post.status === "published" ||
+        post.publishedAtMs > 0,
+    ).length;
+
+  const linkedInScheduledPosts =
+    linkedInPosts.filter(
+      (post) =>
+        post.status === "scheduled",
+    ).length;
+
+  const redditPublishedPosts =
+    redditPosts.filter(
+      (post) =>
+        post.status === "published" ||
+        post.publishedAtMs > 0,
+    ).length;
+
+  const redditScheduledPosts =
+    redditPosts.filter(
+      (post) =>
+        post.status === "scheduled",
+    ).length;
+
   const runAllBaseSystems = async () => {
     const nextControl = {
+      // LinkedIn
       engineRunning: true,
       leadDiscovery: plannedAcquisitionSystems.leadDiscovery,
       campaigns: plannedAcquisitionSystems.campaigns,
       directOutreach: plannedAcquisitionSystems.directOutreach,
       postOutreach: plannedAcquisitionSystems.postOutreach,
       inboxSync: plannedAcquisitionSystems.inboxSync,
+
+      // Reddit
+      redditEngineRunning: true,
+      redditLeadDiscovery: plannedRedditSystems.leadDiscovery,
+      redditCampaigns: plannedRedditSystems.campaigns,
+      redditDirectOutreach: plannedRedditSystems.directOutreach,
+      redditPostOutreach: plannedRedditSystems.postOutreach,
+      redditInboxSync: plannedRedditSystems.inboxSync,
     };
 
     applyAcquisitionControl(nextControl);
@@ -9778,14 +10335,30 @@ export default function BanticoVisitorsFull() {
     setPostOutreachEnabled(false);
     setInboxSyncEnabled(false);
 
+    setRedditAcquisitionRunning(false);
+    setRedditLeadDiscoveryEnabled(false);
+    setRedditCampaignsEnabled(false);
+    setRedditDirectOutreachEnabled(false);
+    setRedditPostOutreachEnabled(false);
+    setRedditInboxSyncEnabled(false);
+
     try {
       await persistAcquisitionControl({
+        // LinkedIn
         engineRunning: false,
         leadDiscovery: false,
         campaigns: false,
         directOutreach: false,
         postOutreach: false,
         inboxSync: false,
+
+        // Reddit
+        redditEngineRunning: false,
+        redditLeadDiscovery: false,
+        redditCampaigns: false,
+        redditDirectOutreach: false,
+        redditPostOutreach: false,
+        redditInboxSync: false,
       });
     } catch (error) {
       console.error(
@@ -9806,13 +10379,33 @@ export default function BanticoVisitorsFull() {
   const effectiveInboxSyncRunning =
     acquisitionRunning && inboxSyncEnabled;
 
+  const effectiveRedditLeadDiscoveryRunning =
+    redditAcquisitionRunning && redditLeadDiscoveryEnabled;
+  const effectiveRedditCampaignsRunning =
+    redditAcquisitionRunning && redditCampaignsEnabled;
+  const effectiveRedditDirectOutreachRunning =
+    redditAcquisitionRunning && redditDirectOutreachEnabled;
+  const effectiveRedditPostOutreachRunning =
+    redditAcquisitionRunning && redditPostOutreachEnabled;
+  const effectiveRedditInboxSyncRunning =
+    redditAcquisitionRunning && redditInboxSyncEnabled;
+
   const effectiveSystemsRunningCount = [
     effectiveLeadDiscoveryRunning,
     effectiveCampaignsRunning,
     effectiveDirectOutreachRunning,
     effectivePostOutreachRunning,
     effectiveInboxSyncRunning,
+    effectiveRedditLeadDiscoveryRunning,
+    effectiveRedditCampaignsRunning,
+    effectiveRedditDirectOutreachRunning,
+    effectiveRedditPostOutreachRunning,
+    effectiveRedditInboxSyncRunning,
   ].filter(Boolean).length;
+
+  const anyAcquisitionRunning =
+    acquisitionRunning ||
+    redditAcquisitionRunning;
 
   return (
     <>
@@ -9987,7 +10580,7 @@ export default function BanticoVisitorsFull() {
                   <div className="sb-operator-kicker">Bantico admin</div>
                   <div className="sb-operator-title">Base controls</div>
                   <div className="sb-operator-subtitle">
-                    Control each acquisition system for this customer base independently.
+                    LinkedIn and Reddit run independently. Control each channel system separately.
                   </div>
                 </div>
 
@@ -10003,63 +10596,147 @@ export default function BanticoVisitorsFull() {
                 </div>
               </div>
 
-              <div className="sb-operator-grid">
-                <OperatorControlCard
-                  title="Acquisition engine"
-                  description="Master acquisition process for this base."
-                  running={acquisitionRunning}
-                  meta={`${dashboardCampaigns.filter((campaign) => campaign.active).length} active campaigns`}
-                  onStart={() => void setOperatorSystem("engineRunning", true)}
-                  onStop={() => void setOperatorSystem("engineRunning", false)}
-                />
+              <div className="sb-operator-channel">
+                <div className="sb-operator-channel-heading">
+                  <div className="sb-operator-channel-name">LinkedIn</div>
+                  <div className="sb-operator-channel-detail">
+                    LinkedIn acquisition controls and runtime state.
+                  </div>
+                </div>
 
-                <OperatorControlCard
-                  title="Lead discovery"
-                  description="Find and score new prospects for the enabled acquisition channels."
-                  running={effectiveLeadDiscoveryRunning}
-                  busy={dashboardLeadDiscoveryRunning}
-                  meta={`${operationalProspectCount} prospects available`}
-                  onStart={() => void setOperatorSystem("leadDiscovery", true)}
-                  onStop={() => void setOperatorSystem("leadDiscovery", false)}
-                  onRunOnce={runLeadDiscovery}
-                  runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning || !effectiveLeadDiscoveryRunning}
-                />
+                <div className="sb-operator-grid">
+                  <OperatorControlCard
+                    title="Acquisition engine"
+                    description="Master LinkedIn acquisition process for this base."
+                    running={acquisitionRunning}
+                    meta={`${linkedInCampaigns.filter((campaign) => campaign.active).length} active campaigns`}
+                    onStart={() => void setOperatorSystem("engineRunning", true)}
+                    onStop={() => void setOperatorSystem("engineRunning", false)}
+                  />
 
-                <OperatorControlCard
-                  title="Campaigns"
-                  description="Allow campaign automations to process this base."
-                  running={effectiveCampaignsRunning}
-                  meta={`${dashboardCampaigns.filter((campaign) => campaign.active).length} active · ${dashboardCampaigns.length} total`}
-                  onStart={() => void setOperatorSystem("campaigns", true)}
-                  onStop={() => void setOperatorSystem("campaigns", false)}
-                />
+                  <OperatorControlCard
+                    title="Lead discovery"
+                    description="Find and score new LinkedIn prospects."
+                    running={effectiveLeadDiscoveryRunning}
+                    busy={linkedInLeadDiscoveryRunning}
+                    meta={`${linkedInOperationalStats.prospects} LinkedIn prospects available`}
+                    onStart={() => void setOperatorSystem("leadDiscovery", true)}
+                    onStop={() => void setOperatorSystem("leadDiscovery", false)}
+                    onRunOnce={runLinkedInLeadDiscovery}
+                    runOnceDisabled={!leadDiscoveryReady || linkedInLeadDiscoveryRunning || !effectiveLeadDiscoveryRunning}
+                  />
 
-                <OperatorControlCard
-                  title="Direct outreach"
-                  description="One-to-one outreach across the enabled DM channels."
-                  running={effectiveDirectOutreachRunning}
-                  meta={`${operationalDirectOutreachSent} sent · ${operationalDirectOutreachReplies} replies`}
-                  onStart={() => void setOperatorSystem("directOutreach", true)}
-                  onStop={() => void setOperatorSystem("directOutreach", false)}
-                />
+                  <OperatorControlCard
+                    title="Campaigns"
+                    description="Allow LinkedIn campaign automations to process this base."
+                    running={effectiveCampaignsRunning}
+                    meta={`${linkedInCampaigns.filter((campaign) => campaign.active).length} active · ${linkedInCampaigns.length} total`}
+                    onStart={() => void setOperatorSystem("campaigns", true)}
+                    onStop={() => void setOperatorSystem("campaigns", false)}
+                  />
 
-                <OperatorControlCard
-                  title="Post outreach"
-                  description="Publishing and scheduled posts across the enabled channels."
-                  running={effectivePostOutreachRunning}
-                  meta={`${dashboardStats.postsPublished} published · ${periodScheduledPosts.length} scheduled`}
-                  onStart={() => void setOperatorSystem("postOutreach", true)}
-                  onStop={() => void setOperatorSystem("postOutreach", false)}
-                />
+                  <OperatorControlCard
+                    title="Direct outreach"
+                    description="LinkedIn connection-request outreach and first touches."
+                    running={effectiveDirectOutreachRunning}
+                    meta={`${linkedInOperationalStats.sent} sent · ${linkedInOperationalStats.replies} replies`}
+                    onStart={() => void setOperatorSystem("directOutreach", true)}
+                    onStop={() => void setOperatorSystem("directOutreach", false)}
+                  />
 
-                <OperatorControlCard
-                  title="Inbox sync"
-                  description="Sync replies and conversation activity into Bantico."
-                  running={effectiveInboxSyncRunning}
-                  meta={`${activeConversationUsers.size} active conversations`}
-                  onStart={() => void setOperatorSystem("inboxSync", true)}
-                  onStop={() => void setOperatorSystem("inboxSync", false)}
-                />
+                  <OperatorControlCard
+                    title="Post outreach"
+                    description="LinkedIn publishing and scheduled posts."
+                    running={effectivePostOutreachRunning}
+                    meta={`${linkedInPublishedPosts} published · ${linkedInScheduledPosts} scheduled`}
+                    onStart={() => void setOperatorSystem("postOutreach", true)}
+                    onStop={() => void setOperatorSystem("postOutreach", false)}
+                  />
+
+                  <OperatorControlCard
+                    title="Inbox sync"
+                    description="Sync LinkedIn replies and conversation activity into Bantico."
+                    running={effectiveInboxSyncRunning}
+                    meta={`${linkedInOperationalStats.replies} replies tracked`}
+                    onStart={() => void setOperatorSystem("inboxSync", true)}
+                    onStop={() => void setOperatorSystem("inboxSync", false)}
+                  />
+                </div>
+              </div>
+
+              <div className="sb-operator-channel">
+                <div className="sb-operator-channel-heading">
+                  <div className="sb-operator-channel-name">Reddit</div>
+                  <div className="sb-operator-channel-detail">
+                    Reddit acquisition controls, discovery, outreach and inbox runtime state.
+                  </div>
+                </div>
+
+                <div className="sb-operator-grid">
+                  <OperatorControlCard
+                    title="Acquisition engine"
+                    description="Master Reddit acquisition process for this base."
+                    running={redditAcquisitionRunning}
+                    meta={`${redditCampaigns.filter((campaign) => campaign.active).length} active campaigns`}
+                    onStart={() => void setRedditOperatorSystem("redditEngineRunning", true)}
+                    onStop={() => void setRedditOperatorSystem("redditEngineRunning", false)}
+                  />
+
+                  <OperatorControlCard
+                    title="Lead discovery"
+                    description="Find and score qualified Reddit prospects from relevant posts."
+                    running={effectiveRedditLeadDiscoveryRunning}
+                    busy={dashboardLeadDiscoveryRunning}
+                    meta={`${redditOperationalStats.prospects} Reddit prospects available`}
+                    onStart={() => void setRedditOperatorSystem("redditLeadDiscovery", true)}
+                    onStop={() => void setRedditOperatorSystem("redditLeadDiscovery", false)}
+                    onRunOnce={runRedditLeadDiscovery}
+                    runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning || !effectiveRedditLeadDiscoveryRunning}
+                  />
+
+                  <OperatorControlCard
+                    title="Campaigns"
+                    description="Allow Reddit campaign automations to process this base."
+                    running={effectiveRedditCampaignsRunning}
+                    meta={`${redditCampaigns.filter((campaign) => campaign.active).length} active · ${redditCampaigns.length} total`}
+                    onStart={() => void setRedditOperatorSystem("redditCampaigns", true)}
+                    onStop={() => void setRedditOperatorSystem("redditCampaigns", false)}
+                  />
+
+                  <OperatorControlCard
+                    title="Direct outreach"
+                    description="One first-touch Reddit DM per run. Existing untouched prospects are worked before automatic refill."
+                    running={effectiveRedditDirectOutreachRunning}
+                    busy={redditOutreachRunning}
+                    meta={`${redditOperationalStats.sent} sent · ${redditOperationalStats.replies} replies`}
+                    onStart={() => void setRedditOperatorSystem("redditDirectOutreach", true)}
+                    onStop={() => void setRedditOperatorSystem("redditDirectOutreach", false)}
+                    onRunOnce={runRedditCampaignOutreachNow}
+                    runOnceDisabled={
+                      !workspaceReady ||
+                      redditOutreachRunning ||
+                      !effectiveRedditDirectOutreachRunning
+                    }
+                  />
+
+                  <OperatorControlCard
+                    title="Post outreach"
+                    description="Reddit publishing and scheduled posts."
+                    running={effectiveRedditPostOutreachRunning}
+                    meta={`${redditPublishedPosts} published · ${redditScheduledPosts} scheduled`}
+                    onStart={() => void setRedditOperatorSystem("redditPostOutreach", true)}
+                    onStop={() => void setRedditOperatorSystem("redditPostOutreach", false)}
+                  />
+
+                  <OperatorControlCard
+                    title="Inbox sync"
+                    description="Sync Reddit replies and conversation activity into Bantico."
+                    running={effectiveRedditInboxSyncRunning}
+                    meta={`${activeConversationUsers.size} active conversations`}
+                    onStart={() => void setRedditOperatorSystem("redditInboxSync", true)}
+                    onStop={() => void setRedditOperatorSystem("redditInboxSync", false)}
+                  />
+                </div>
               </div>
             </section>
 
@@ -10078,8 +10755,8 @@ export default function BanticoVisitorsFull() {
                 <div className="sb-admin-status-card">
                   <span className="sb-admin-status-label">Base</span>
                   <div className="sb-admin-status-value-row">
-                    <span className={`sb-admin-status-dot ${acquisitionRunning ? "running" : "stopped"}`} aria-hidden="true" />
-                    <strong>{acquisitionRunning ? "Running" : "Stopped"}</strong>
+                    <span className={`sb-admin-status-dot ${anyAcquisitionRunning ? "running" : "stopped"}`} aria-hidden="true" />
+                    <strong>{anyAcquisitionRunning ? "Running" : "Stopped"}</strong>
                   </div>
                   <span className="sb-admin-status-detail">Master acquisition engine</span>
                 </div>
@@ -10087,9 +10764,9 @@ export default function BanticoVisitorsFull() {
                 <div className="sb-admin-status-card">
                   <span className="sb-admin-status-label">Systems running</span>
                   <strong className="sb-admin-status-number">
-                    {effectiveSystemsRunningCount}/5
+                    {effectiveSystemsRunningCount}/10
                   </strong>
-                  <span className="sb-admin-status-detail">Independent base systems</span>
+                  <span className="sb-admin-status-detail">LinkedIn + Reddit channel systems</span>
                 </div>
 
                 <div className="sb-admin-status-card">

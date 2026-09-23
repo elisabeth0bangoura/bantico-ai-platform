@@ -1172,7 +1172,7 @@ export default function CreateCustomerBasePanel({
           automatedMessagesPerLead: 1,
           autoFollowUpsEnabled: false,
           manualFollowUps: true,
-          connectionNoteMaxChars: 300,
+          connectionNoteMaxChars: 120,
         },
         posting: {
           enabled: draft.acquisition.linkedinPosting,
@@ -1181,6 +1181,27 @@ export default function CreateCustomerBasePanel({
       reddit: {
         dmOutreach: {
           enabled: draft.acquisition.redditDmOutreach,
+
+          // Reddit first touch = one direct DM.
+          // The worker sends at most one successful new DM per 30-minute run
+          // and keeps a hard account-level ceiling of 48 successful DMs/day.
+          firstTouchMode: "reddit_dm",
+          immediateFirstTouch: true,
+          cadenceMinutes: 30,
+          dailyLimit: 48,
+
+          // Work the existing untouched queue first. When the queue is
+          // exhausted, the Reddit autopilot refills this SAME monthly campaign
+          // with newly discovered prospects instead of completing it.
+          existingLeadsFirst: true,
+          refillWhenQueueLow: true,
+          refillThreshold: 10,
+          discoveryBatchSize: 10,
+
+          // One automated opener only. Replies and any follow-up remain manual.
+          automatedMessagesPerLead: 1,
+          autoFollowUpsEnabled: false,
+          manualFollowUps: true,
         },
         posting: {
           enabled: draft.acquisition.redditPosting,
@@ -1190,23 +1211,37 @@ export default function CreateCustomerBasePanel({
       updatedBy: user.uid,
     };
 
+    const linkedinAcquisitionEnabled =
+      draft.acquisition.linkedinDmOutreach ||
+      draft.acquisition.linkedinPosting;
+
+    const redditAcquisitionEnabled =
+      draft.acquisition.redditDmOutreach ||
+      draft.acquisition.redditPosting;
+
     const acquisitionControl = {
-      engineRunning: acquisitionEnabled,
-      leadDiscovery:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      campaigns:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      directOutreach:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      postOutreach:
-        draft.acquisition.linkedinPosting ||
-        draft.acquisition.redditPosting,
-      inboxSync:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
+      /*
+       * Existing generic fields are the LinkedIn runtime controls.
+       * Keep these names for compatibility with the LinkedIn backend/dashboard.
+       */
+      engineRunning: linkedinAcquisitionEnabled,
+      leadDiscovery: draft.acquisition.linkedinDmOutreach,
+      campaigns: draft.acquisition.linkedinDmOutreach,
+      directOutreach: draft.acquisition.linkedinDmOutreach,
+      postOutreach: draft.acquisition.linkedinPosting,
+      inboxSync: draft.acquisition.linkedinDmOutreach,
+
+      /*
+       * Reddit runs independently from LinkedIn.
+       * The dashboard and Reddit backend read these channel-specific flags.
+       */
+      redditEngineRunning: redditAcquisitionEnabled,
+      redditLeadDiscovery: draft.acquisition.redditDmOutreach,
+      redditCampaigns: draft.acquisition.redditDmOutreach,
+      redditDirectOutreach: draft.acquisition.redditDmOutreach,
+      redditPostOutreach: draft.acquisition.redditPosting,
+      redditInboxSync: draft.acquisition.redditDmOutreach,
+
       updatedAt: serverTimestamp(),
       updatedBy: user.uid,
     };
@@ -1439,7 +1474,7 @@ export default function CreateCustomerBasePanel({
           automatedMessagesPerLead: 1,
           autoFollowUpsEnabled: false,
           manualFollowUps: true,
-          connectionNoteMaxChars: 300,
+          connectionNoteMaxChars: 120,
         },
         posting: {
           enabled: draft.acquisition.linkedinPosting,
@@ -1448,6 +1483,27 @@ export default function CreateCustomerBasePanel({
       reddit: {
         dmOutreach: {
           enabled: draft.acquisition.redditDmOutreach,
+
+          // Reddit first touch = one direct DM.
+          // The worker sends at most one successful new DM per 30-minute run
+          // and keeps a hard account-level ceiling of 48 successful DMs/day.
+          firstTouchMode: "reddit_dm",
+          immediateFirstTouch: true,
+          cadenceMinutes: 30,
+          dailyLimit: 48,
+
+          // Work the existing untouched queue first. When the queue is
+          // exhausted, the Reddit autopilot refills this SAME monthly campaign
+          // with newly discovered prospects instead of completing it.
+          existingLeadsFirst: true,
+          refillWhenQueueLow: true,
+          refillThreshold: 10,
+          discoveryBatchSize: 10,
+
+          // One automated opener only. Replies and any follow-up remain manual.
+          automatedMessagesPerLead: 1,
+          autoFollowUpsEnabled: false,
+          manualFollowUps: true,
         },
         posting: {
           enabled: draft.acquisition.redditPosting,
@@ -1457,23 +1513,37 @@ export default function CreateCustomerBasePanel({
       updatedBy: user.uid,
     };
 
+    const linkedinAcquisitionEnabled =
+      draft.acquisition.linkedinDmOutreach ||
+      draft.acquisition.linkedinPosting;
+
+    const redditAcquisitionEnabled =
+      draft.acquisition.redditDmOutreach ||
+      draft.acquisition.redditPosting;
+
     const acquisitionControl = {
-      engineRunning: acquisitionEnabled,
-      leadDiscovery:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      campaigns:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      directOutreach:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
-      postOutreach:
-        draft.acquisition.linkedinPosting ||
-        draft.acquisition.redditPosting,
-      inboxSync:
-        draft.acquisition.linkedinDmOutreach ||
-        draft.acquisition.redditDmOutreach,
+      /*
+       * Existing generic fields are the LinkedIn runtime controls.
+       * Keep these names for compatibility with the LinkedIn backend/dashboard.
+       */
+      engineRunning: linkedinAcquisitionEnabled,
+      leadDiscovery: draft.acquisition.linkedinDmOutreach,
+      campaigns: draft.acquisition.linkedinDmOutreach,
+      directOutreach: draft.acquisition.linkedinDmOutreach,
+      postOutreach: draft.acquisition.linkedinPosting,
+      inboxSync: draft.acquisition.linkedinDmOutreach,
+
+      /*
+       * Reddit runs independently from LinkedIn.
+       * The dashboard and Reddit backend read these channel-specific flags.
+       */
+      redditEngineRunning: redditAcquisitionEnabled,
+      redditLeadDiscovery: draft.acquisition.redditDmOutreach,
+      redditCampaigns: draft.acquisition.redditDmOutreach,
+      redditDirectOutreach: draft.acquisition.redditDmOutreach,
+      redditPostOutreach: draft.acquisition.redditPosting,
+      redditInboxSync: draft.acquisition.redditDmOutreach,
+
       updatedAt: serverTimestamp(),
       updatedBy: user.uid,
     };
@@ -2551,8 +2621,8 @@ function AcquisitionStep({
       key: "redditDmOutreach",
       title: "Reddit DM outreach",
       description:
-        "Find relevant Reddit prospects and run direct first-touch outreach from the configured account.",
-      badge: "Automatic",
+        "Send one first-touch Reddit DM at a time from the configured account. Bantico works existing untouched prospects first, then refills the same 30-day campaign automatically when the queue is exhausted. Replies and follow-ups stay manual.",
+      badge: "48/day · 30m",
     },
     {
       key: "redditPosting",
@@ -2575,9 +2645,9 @@ function AcquisitionStep({
               30-day acquisition autopilot
             </p>
             <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
-              Configure this customer once. Bantico will use the selected channels
-              for the full month and the backend controller can refill prospects
-              automatically when the ready queue gets low.
+              Configure this customer once. LinkedIn and Reddit run as separate
+              channel systems for the full month. Each outreach queue can refill
+              automatically without resetting the original 30-day run.
             </p>
           </div>
         </div>
@@ -2834,7 +2904,7 @@ function ReviewStep({
         <SummaryCard
           label="Acquisition"
           value={[
-            draft.acquisition.linkedinDmOutreach ? "LinkedIn DMs" : "",
+            draft.acquisition.linkedinDmOutreach ? "LinkedIn outreach" : "",
             draft.acquisition.linkedinPosting ? "LinkedIn posts" : "",
             draft.acquisition.redditDmOutreach ? "Reddit DMs" : "",
             draft.acquisition.redditPosting ? "Reddit posts" : "",

@@ -66,6 +66,7 @@ type DashboardCampaign = {
   name: string;
   status: string;
   active: boolean;
+  sourcePlatform: string;
   leadsFound: number;
   dmsSent: number;
   replies: number;
@@ -118,6 +119,7 @@ type RedditConnectionState = "loading" | "connected" | "disconnected";
 
 type DashboardPostOutreachPost = {
   id: string;
+  platform: string;
   status: string;
   publishedAtMs: number;
   scheduledForMs: number;
@@ -266,6 +268,7 @@ type FindLeadsAutomaticallyResponse = {
   searchSignals?: string[];
   runId?: string;
   aiCreditsBypassed?: boolean;
+  sourcingCreditsBypassed?: boolean;
   creditsCharged?: number;
   leads?: Array<Record<string, unknown>>;
 };
@@ -433,6 +436,14 @@ function toDashboardPostOutreachPost(
 
   return {
     id,
+    platform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source ||
+          raw.channel,
+      ).toLowerCase() ||
+      "reddit",
     status,
     publishedAtMs,
     scheduledForMs:
@@ -728,7 +739,6 @@ function toDashboardLead(
         raw.outreachSentAt ||
           raw.sentAt ||
           raw.lastOutreachAt ||
-          raw.everContactedAt ||
           raw.linkedinInviteSentAt ||
           raw.connectionRequestSentAt ||
           raw.inviteSentAt ||
@@ -785,6 +795,13 @@ function toDashboardCampaign(
       ) || "Untitled campaign",
     status,
     active,
+    sourcePlatform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source,
+      ).toLowerCase() ||
+      "reddit",
     leadsFound:
       dashboardNumber(
         raw.leadsFound ??
@@ -5529,7 +5546,28 @@ function LatestRepliesCard({
 
 export default function BanticoVisitorsFull() {
   const [period, setPeriod] = useState("Today");
-  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
+
+  // Acquisition is persisted per channel. The old dashboard toggle was local
+  // state only, so refreshing the page could disagree with the backend.
+  const [linkedinAcquisitionRunning, setLinkedinAcquisitionRunning] =
+    useState(false);
+  const [redditAcquisitionRunning, setRedditAcquisitionRunning] =
+    useState(false);
+  const [acquisitionControlBusy, setAcquisitionControlBusy] =
+    useState(false);
+
+  const [plannedAcquisitionChannels, setPlannedAcquisitionChannels] =
+    useState({
+      linkedinDm: false,
+      linkedinPosting: false,
+      redditDm: false,
+      redditPosting: false,
+    });
+
+  const acquisitionRunning =
+    linkedinAcquisitionRunning ||
+    redditAcquisitionRunning;
+
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
@@ -5658,6 +5696,171 @@ export default function BanticoVisitorsFull() {
       organisationId &&
       workspaceId
   );
+
+  useEffect(() => {
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      setLinkedinAcquisitionRunning(false);
+      setRedditAcquisitionRunning(false);
+      setPlannedAcquisitionChannels({
+        linkedinDm: false,
+        linkedinPosting: false,
+        redditDm: false,
+        redditPosting: false,
+      });
+      return;
+    }
+
+    const workspaceRef = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    return onSnapshot(
+      workspaceRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setLinkedinAcquisitionRunning(false);
+          setRedditAcquisitionRunning(false);
+          return;
+        }
+
+        const data =
+          snapshot.data() as Record<string, unknown>;
+
+        const acquisitionPlan =
+          data.acquisitionPlan &&
+          typeof data.acquisitionPlan === "object" &&
+          !Array.isArray(data.acquisitionPlan)
+            ? data.acquisitionPlan as Record<string, unknown>
+            : {};
+
+        const linkedinPlan =
+          acquisitionPlan.linkedin &&
+          typeof acquisitionPlan.linkedin === "object" &&
+          !Array.isArray(acquisitionPlan.linkedin)
+            ? acquisitionPlan.linkedin as Record<string, unknown>
+            : {};
+
+        const redditPlan =
+          acquisitionPlan.reddit &&
+          typeof acquisitionPlan.reddit === "object" &&
+          !Array.isArray(acquisitionPlan.reddit)
+            ? acquisitionPlan.reddit as Record<string, unknown>
+            : {};
+
+        const linkedinDm =
+          linkedinPlan.dmOutreach &&
+          typeof linkedinPlan.dmOutreach === "object" &&
+          !Array.isArray(linkedinPlan.dmOutreach)
+            ? linkedinPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const linkedinPosting =
+          linkedinPlan.posting &&
+          typeof linkedinPlan.posting === "object" &&
+          !Array.isArray(linkedinPlan.posting)
+            ? linkedinPlan.posting as Record<string, unknown>
+            : {};
+
+        const redditDm =
+          redditPlan.dmOutreach &&
+          typeof redditPlan.dmOutreach === "object" &&
+          !Array.isArray(redditPlan.dmOutreach)
+            ? redditPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const redditPosting =
+          redditPlan.posting &&
+          typeof redditPlan.posting === "object" &&
+          !Array.isArray(redditPlan.posting)
+            ? redditPlan.posting as Record<string, unknown>
+            : {};
+
+        const nextPlan = {
+          linkedinDm:
+            linkedinDm.enabled === true,
+          linkedinPosting:
+            linkedinPosting.enabled === true,
+          redditDm:
+            redditDm.enabled === true,
+          redditPosting:
+            redditPosting.enabled === true,
+        };
+
+        setPlannedAcquisitionChannels(
+          nextPlan,
+        );
+
+        const control =
+          data.acquisitionControl &&
+          typeof data.acquisitionControl === "object" &&
+          !Array.isArray(data.acquisitionControl)
+            ? data.acquisitionControl as Record<string, unknown>
+            : {};
+
+        const hasRedditControlFields =
+          "redditEngineRunning" in control ||
+          "redditLeadDiscovery" in control ||
+          "redditCampaigns" in control ||
+          "redditDirectOutreach" in control ||
+          "redditPostOutreach" in control ||
+          "redditInboxSync" in control;
+
+        if (hasRedditControlFields) {
+          setLinkedinAcquisitionRunning(
+            control.engineRunning === true,
+          );
+          setRedditAcquisitionRunning(
+            control.redditEngineRunning === true,
+          );
+          return;
+        }
+
+        /*
+         * Migration fallback for bases created before LinkedIn/Reddit controls
+         * were split. The old generic engine controlled all selected channels.
+         */
+        const legacyRunning =
+          control.engineRunning === true;
+
+        const hasLinkedinPlan =
+          nextPlan.linkedinDm ||
+          nextPlan.linkedinPosting;
+
+        const hasRedditPlan =
+          nextPlan.redditDm ||
+          nextPlan.redditPosting;
+
+        setLinkedinAcquisitionRunning(
+          legacyRunning &&
+          (
+            hasLinkedinPlan ||
+            !hasRedditPlan
+          ),
+        );
+
+        setRedditAcquisitionRunning(
+          legacyRunning &&
+          hasRedditPlan,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not read acquisition control:",
+          error,
+        );
+      },
+    );
+  }, [
+    organisationId,
+    workspaceId,
+  ]);
 
   useEffect(() => {
     if (
@@ -7392,6 +7595,239 @@ export default function BanticoVisitorsFull() {
     workspaceId,
   ]);
 
+  const runLinkedInAcquisitionNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west3",
+      );
+
+      const runNow = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+        },
+        {
+          success?: boolean;
+          campaignId?: string | null;
+          senderReason?: string | null;
+          sentCount?: number;
+          attemptedCount?: number;
+        }
+      >(
+        functions,
+        "runAcquisitionAutopilotNow",
+        {
+          timeout: 570_000,
+        },
+      );
+
+      const response =
+        await runNow({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] LinkedIn acquisition RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] LinkedIn acquisition RUN NOW failed:",
+        error,
+      );
+    }
+  };
+
+  const runRedditCampaignOutreachNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const runNow = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+          campaignId?: string;
+        },
+        {
+          sent?: boolean;
+          sentCount?: number;
+          failedCount?: number;
+          completed?: boolean;
+          reason?: string;
+          campaignId?: string;
+        }
+      >(
+        functions,
+        "runRedditCampaignOutreachNow",
+        {
+          timeout: 150_000,
+        },
+      );
+
+      const response =
+        await runNow({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] Reddit acquisition RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Reddit acquisition RUN NOW failed:",
+        error,
+      );
+    }
+  };
+
+  const setMasterAcquisitionRunning =
+    async (
+      enabled: boolean,
+    ) => {
+      if (
+        !user ||
+        !organisationId ||
+        !workspaceId ||
+        acquisitionControlBusy
+      ) {
+        return;
+      }
+
+      setAcquisitionControlBusy(true);
+
+      const linkedinEngineRunning =
+        enabled &&
+        (
+          plannedAcquisitionChannels.linkedinDm ||
+          plannedAcquisitionChannels.linkedinPosting
+        );
+
+      const redditEngineRunning =
+        enabled &&
+        (
+          plannedAcquisitionChannels.redditDm ||
+          plannedAcquisitionChannels.redditPosting
+        );
+
+      /*
+       * Generic acquisitionControl fields remain LinkedIn for backend
+       * compatibility. Reddit has its own independent fields.
+       */
+      const patch = {
+        "acquisitionControl.engineRunning":
+          linkedinEngineRunning,
+        "acquisitionControl.leadDiscovery":
+          enabled &&
+          plannedAcquisitionChannels.linkedinDm,
+        "acquisitionControl.campaigns":
+          enabled &&
+          plannedAcquisitionChannels.linkedinDm,
+        "acquisitionControl.directOutreach":
+          enabled &&
+          plannedAcquisitionChannels.linkedinDm,
+        "acquisitionControl.postOutreach":
+          enabled &&
+          plannedAcquisitionChannels.linkedinPosting,
+        "acquisitionControl.inboxSync":
+          enabled &&
+          plannedAcquisitionChannels.linkedinDm,
+
+        "acquisitionControl.redditEngineRunning":
+          redditEngineRunning,
+        "acquisitionControl.redditLeadDiscovery":
+          enabled &&
+          plannedAcquisitionChannels.redditDm,
+        "acquisitionControl.redditCampaigns":
+          enabled &&
+          plannedAcquisitionChannels.redditDm,
+        "acquisitionControl.redditDirectOutreach":
+          enabled &&
+          plannedAcquisitionChannels.redditDm,
+        "acquisitionControl.redditPostOutreach":
+          enabled &&
+          plannedAcquisitionChannels.redditPosting,
+        "acquisitionControl.redditInboxSync":
+          enabled &&
+          plannedAcquisitionChannels.redditDm,
+
+        "acquisitionControl.updatedAt":
+          serverTimestamp(),
+        "acquisitionControl.updatedBy":
+          user.uid,
+      };
+
+      // Update immediately in the UI; the workspace listener remains canonical.
+      setLinkedinAcquisitionRunning(
+        linkedinEngineRunning,
+      );
+      setRedditAcquisitionRunning(
+        redditEngineRunning,
+      );
+
+      try {
+        const workspaceRef = doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        );
+
+        await updateDoc(
+          workspaceRef,
+          patch,
+        );
+
+        if (enabled) {
+          /*
+           * Kick off one immediate first-touch cycle for each enabled direct
+           * outreach channel. The scheduled backends continue from there.
+           */
+          if (
+            plannedAcquisitionChannels.linkedinDm
+          ) {
+            void runLinkedInAcquisitionNow();
+          }
+
+          if (
+            plannedAcquisitionChannels.redditDm
+          ) {
+            void runRedditCampaignOutreachNow();
+          }
+        }
+      } catch (error) {
+        console.error(
+          "[Bantico Dashboard] Could not update acquisition control:",
+          error,
+        );
+      } finally {
+        setAcquisitionControlBusy(false);
+      }
+    };
+
   const runLeadDiscovery = async () => {
     if (
       !leadDiscoveryReady ||
@@ -7406,7 +7842,7 @@ export default function BanticoVisitorsFull() {
     setDashboardLeadDiscoveryRunning(true);
     setDashboardLeadsError("");
     setDashboardLeadsStatus(
-      "Scanning Reddit posts and comments for 80%+ matches…",
+      "Scanning Reddit posts for qualified prospects…",
     );
 
     try {
@@ -7480,7 +7916,7 @@ export default function BanticoVisitorsFull() {
             .filter(
               (lead) =>
                 Boolean(lead.redditUsername) &&
-                lead.matchScore >= 80,
+                lead.matchScore >= 40,
             )
         : [];
 
@@ -7537,7 +7973,9 @@ export default function BanticoVisitorsFull() {
         Number(backendData.postCandidateCount || 0) +
         Number(backendData.commentCandidateCount || 0);
 
-      const creditCopy = backendData.aiCreditsBypassed
+      const creditCopy =
+        backendData.sourcingCreditsBypassed ||
+        backendData.aiCreditsBypassed
         ? "Admin run — no credit used."
         : `${Number(
             backendData.creditsCharged ?? 1,
@@ -7549,7 +7987,7 @@ export default function BanticoVisitorsFull() {
         );
       } else if (scannedEvidence > 0) {
         setDashboardLeadsStatus(
-          `Run finished. No prospects scored 80% or higher (${scannedEvidence} candidates checked). ${creditCopy}`,
+          `Run finished. No qualified new Reddit prospects were found (${scannedEvidence} candidates checked). ${creditCopy}`,
         );
       } else {
         setDashboardLeadsStatus(
@@ -8853,12 +9291,31 @@ export default function BanticoVisitorsFull() {
     dashboardStats.replies > 0 ||
     dashboardStats.interested > 0;
 
+  const hasLinkedinPlan =
+    plannedAcquisitionChannels.linkedinDm ||
+    plannedAcquisitionChannels.linkedinPosting;
+
+  const hasRedditPlan =
+    plannedAcquisitionChannels.redditDm ||
+    plannedAcquisitionChannels.redditPosting;
+
   const dashboardMetricEmptyText =
-    redditConnectionState === "loading"
-      ? "Checking activity…"
-      : redditConnected
+    acquisitionControlBusy
+      ? "Updating acquisition…"
+      : acquisitionRunning
         ? "Waiting for activity"
-        : "Connect Reddit to start";
+        : (
+            hasRedditPlan &&
+            !redditConnected &&
+            !hasLinkedinPlan
+          )
+          ? "Connect Reddit to activate this acquisition channel"
+          : (
+              hasLinkedinPlan ||
+              hasRedditPlan
+            )
+            ? "Acquisition is stopped"
+            : "No acquisition channel is enabled";
 
   const openCampaignModal = () => {
     setCampaignModalResetKey((current) => current + 1);
@@ -9103,7 +9560,7 @@ export default function BanticoVisitorsFull() {
                         ? "Checking Reddit connection"
                         : redditConnected
                           ? "Reddit connected"
-                          : "Connect Reddit to start customer acquisition"}
+                          : "Connect Reddit to activate the Reddit channel"}
                     </div>
 
                     <div className="sb-customer-status-description">
@@ -9111,7 +9568,7 @@ export default function BanticoVisitorsFull() {
                         ? "Bantico is checking this workspace connection."
                         : redditConnected
                           ? "Bantico can source prospects, run Reddit outreach and sync replies for this workspace."
-                          : "Use Connect in the top bar to connect the Reddit account this company wants Bantico to use."}
+                          : "Use Connect in the top bar to connect the Reddit account this company wants Bantico to use. LinkedIn can continue independently when enabled."}
                     </div>
                   </div>
                 </div>
@@ -9209,7 +9666,11 @@ export default function BanticoVisitorsFull() {
                             : "var(--gray-3)",
                         }}
                       />
-                      {acquisitionRunning ? "Running" : "Stopped"}
+                      {acquisitionControlBusy
+                        ? "Updating…"
+                        : acquisitionRunning
+                          ? "Running"
+                          : "Stopped"}
                     </div>
 
                     <div
@@ -9229,10 +9690,11 @@ export default function BanticoVisitorsFull() {
                         className={`acquisition-switch-button ${
                           acquisitionRunning ? "active" : ""
                         }`}
-                        onClick={() => setAcquisitionRunning(true)}
+                        onClick={() => void setMasterAcquisitionRunning(true)}
+                        disabled={acquisitionControlBusy || !workspaceReady}
                         aria-pressed={acquisitionRunning}
-                        aria-label="Run acquisition"
-                        title="Run acquisition"
+                        aria-label="Run enabled acquisition channels"
+                        title="Run enabled acquisition channels"
                       >
                         <Play
                           className="h-[14px] w-[14px]"
@@ -9246,10 +9708,11 @@ export default function BanticoVisitorsFull() {
                         className={`acquisition-switch-button ${
                           !acquisitionRunning ? "active" : ""
                         }`}
-                        onClick={() => setAcquisitionRunning(false)}
+                        onClick={() => void setMasterAcquisitionRunning(false)}
+                        disabled={acquisitionControlBusy || !workspaceReady}
                         aria-pressed={!acquisitionRunning}
-                        aria-label="Stop acquisition"
-                        title="Stop acquisition"
+                        aria-label="Stop all acquisition channels"
+                        title="Stop all acquisition channels"
                       >
                         <Square
                           className="h-[13px] w-[13px]"
@@ -9469,11 +9932,7 @@ export default function BanticoVisitorsFull() {
                 </div>
               ) : (
                 <div className="sb-chart-empty">
-                  {redditConnectionState === "loading"
-                    ? "Checking acquisition activity…"
-                    : redditConnected
-                      ? "No acquisition activity in this period yet. Results will appear here as Bantico finds and contacts prospects."
-                      : "Connect Reddit to start acquisition reporting for this workspace."}
+                  {dashboardMetricEmptyText}
                 </div>
               )}
             </section>
@@ -9571,7 +10030,7 @@ export default function BanticoVisitorsFull() {
 
                 <ChannelPerformanceCard
                   title="Post outreach"
-                  description="Performance from Reddit posts published through Bantico."
+                  description="Performance from posts published through Bantico across enabled channels."
                   href="/post-outreach"
                   actionLabel="View posts"
                   metrics={[
@@ -9685,7 +10144,7 @@ export default function BanticoVisitorsFull() {
                   value={String(
                     currentHighIntentLeads.length,
                   )}
-                  detail="Unique qualified prospects currently scoring 80%+ match"
+                  detail="Unique prospects currently qualified by Bantico targeting"
                   period="Current"
                 />
 

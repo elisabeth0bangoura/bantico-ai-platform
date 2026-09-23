@@ -26,6 +26,10 @@ const {
   onCall,
 } = require("firebase-functions/v2/https");
 
+const {
+  onSchedule,
+} = require("firebase-functions/v2/scheduler");
+
 if (getApps().length === 0) {
   initializeApp();
 }
@@ -109,6 +113,16 @@ const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 50;
 // One Run should return a useful shortlist, not an unbounded feed.
 const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 10;
 const AUTOMATIC_LEAD_MAX_RESULTS = 10;
+
+const REDDIT_AUTOPILOT_REFILL_SCHEDULE =
+  "every 5 minutes";
+const REDDIT_AUTOPILOT_REFILL_COOLDOWN_MS =
+  30 * 60 * 1000;
+const REDDIT_AUTOPILOT_REFILL_LEASE_MS =
+  15 * 60 * 1000;
+const REDDIT_AUTOPILOT_REFILL_SCAN_LIMIT = 40;
+const REDDIT_AUTOPILOT_DURATION_MS =
+  30 * 24 * 60 * 60 * 1000;
 
 // Prefer 60+ customer-facing Leads. If a Run cannot fill all 10 slots with
 // 60+ prospects, allow strictly validated 40-59 target-market prospects to
@@ -3116,6 +3130,38 @@ function getRedditIntegrationRef(
     );
 }
 
+function getRedditRuntimeLeadDiscoveryControl(
+  workspaceData,
+) {
+  const control =
+    workspaceData?.acquisitionControl &&
+    typeof workspaceData.acquisitionControl === "object" &&
+    !Array.isArray(workspaceData.acquisitionControl)
+      ? workspaceData.acquisitionControl
+      : {};
+
+  const configured =
+    Object.prototype.hasOwnProperty.call(
+      control,
+      "redditEngineRunning",
+    ) ||
+    Object.prototype.hasOwnProperty.call(
+      control,
+      "redditLeadDiscovery",
+    );
+
+  return {
+    configured,
+    enabled:
+      configured
+        ? (
+            control.redditEngineRunning === true &&
+            control.redditLeadDiscovery === true
+          )
+        : true,
+  };
+}
+
 function normalizeRedditAutomationCapabilities(
   value,
 ) {
@@ -3201,6 +3247,11 @@ async function getRedditLeadDiscoveryAutomationState({
         .automationCapabilities,
     );
 
+  const runtimeControl =
+    getRedditRuntimeLeadDiscoveryControl(
+      workspaceData,
+    );
+
   /*
    * integrations/reddit is the canonical source. Workspace fields remain
    * only as a migration fallback for older connected workspaces.
@@ -3218,12 +3269,17 @@ async function getRedditLeadDiscoveryAutomationState({
     automationEnabled:
       integrationData
         .automationEnabled ===
-      true,
+      true &&
+      runtimeControl.enabled,
 
     leadDiscoveryEnabled:
       capabilities
         .leadDiscovery ===
-      true,
+      true &&
+      runtimeControl.enabled,
+
+    runtimeEnabled:
+      runtimeControl.enabled,
 
     accountId:
       cleanString(
@@ -3417,6 +3473,25 @@ async function setRedditLeadDiscoveryAutomationState({
         {
           merge:
             true,
+        },
+      );
+
+
+      transaction.update(
+        workspaceRef,
+        {
+          "acquisitionControl.redditLeadDiscovery":
+            enabled,
+          ...(enabled
+            ? {
+                "acquisitionControl.redditEngineRunning":
+                  true,
+              }
+            : {}),
+          "acquisitionControl.updatedAt":
+            FieldValue.serverTimestamp(),
+          "acquisitionControl.updatedBy":
+            uid,
         },
       );
 
@@ -9687,6 +9762,629 @@ async function saveDiscoveredRedditLeads({
   await writer.close();
 }
 
+function redditLeadIsUntouchedForRefill(
+  data,
+) {
+  if (
+    data?.everContactedAt ||
+    data?.outreachSentAt ||
+    data?.zernioConversationId ||
+    data?.zernioMessageId
+  ) {
+    return false;
+  }
+
+  const status =
+    cleanString(
+      data?.outreachStatus,
+    ).toLowerCase();
+
+  return (
+    !status ||
+    status === "not_started"
+  );
+}
+
+function redditAutopilotEndMs(
+  campaignData,
+) {
+  const startMs =
+    Math.max(
+      0,
+      Number(campaignData?.autopilotStartedAtMs) ||
+      valueToMillis(campaignData?.autopilotStartedAt) ||
+      valueToMillis(campaignData?.startedAt) ||
+      valueToMillis(campaignData?.createdAt) ||
+      Date.now(),
+    );
+
+  return (
+    Math.max(
+      0,
+      Number(campaignData?.autopilotEndsAtMs) ||
+      valueToMillis(campaignData?.autopilotEndsAt),
+    ) ||
+    startMs + REDDIT_AUTOPILOT_DURATION_MS
+  );
+}
+
+function getRefillCampaignContext(
+  campaignDocument,
+) {
+  const campaignCollection =
+    campaignDocument?.ref?.parent || null;
+
+  const workspaceRef =
+    campaignCollection?.parent || null;
+
+  const organisationRef =
+    workspaceRef?.parent?.parent || null;
+
+  if (
+    !workspaceRef ||
+    workspaceRef.parent?.id !== "WorkSpace" ||
+    !organisationRef ||
+    organisationRef.parent?.id !== "Organisation"
+  ) {
+    return null;
+  }
+
+  return {
+    campaignRef:
+      campaignDocument.ref,
+    workspaceRef,
+    organisationRef,
+    organisationId:
+      organisationRef.id,
+    workspaceId:
+      workspaceRef.id,
+  };
+}
+
+async function assignWorkspaceLeadRefsToCampaign({
+  campaignRef,
+  leadSnapshots,
+  reason,
+}) {
+  if (!leadSnapshots.length) {
+    return 0;
+  }
+
+  const writer =
+    db.bulkWriter();
+
+  let assigned = 0;
+
+  writer.onWriteError(
+    (error) =>
+      error.failedAttempts < 2,
+  );
+
+  for (const leadSnapshot of leadSnapshots) {
+    if (!leadSnapshot?.exists) {
+      continue;
+    }
+
+    const data =
+      leadSnapshot.data() || {};
+
+    if (!redditLeadIsUntouchedForRefill(data)) {
+      continue;
+    }
+
+    const existingCampaignId =
+      cleanString(data.campaignId);
+
+    if (
+      existingCampaignId &&
+      existingCampaignId !== campaignRef.id
+    ) {
+      continue;
+    }
+
+    const campaignLeadRef =
+      campaignRef
+        .collection("Leads")
+        .doc(leadSnapshot.id);
+
+    writer.set(
+      campaignLeadRef,
+      {
+        ...data,
+        campaignId:
+          campaignRef.id,
+        sourceLeadId:
+          leadSnapshot.id,
+        platform: "reddit",
+        sourcePlatform: "reddit",
+        outreachStatus: "not_started",
+        refillAddedReason:
+          reason,
+        refillAddedAt:
+          FieldValue.serverTimestamp(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    writer.set(
+      leadSnapshot.ref,
+      {
+        campaignId:
+          campaignRef.id,
+        platform: "reddit",
+        sourcePlatform: "reddit",
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    assigned += 1;
+  }
+
+  await writer.close();
+  return assigned;
+}
+
+async function assignExistingUntouchedRedditLeads({
+  workspaceRef,
+  campaignRef,
+}) {
+  const snapshot =
+    await workspaceRef
+      .collection("Leads")
+      .limit(500)
+      .get();
+
+  const candidates =
+    snapshot.docs
+      .filter((document) => {
+        const data =
+          document.data() || {};
+
+        const platform =
+          cleanString(
+            data.platform ||
+            data.sourcePlatform,
+          ).toLowerCase();
+
+        const username =
+          normalizeRedditUsername(
+            data.redditUsername ||
+            data.username,
+          );
+
+        const existingCampaignId =
+          cleanString(data.campaignId);
+
+        return (
+          Boolean(username) &&
+          (!platform || platform === "reddit") &&
+          redditLeadIsUntouchedForRefill(data) &&
+          (
+            !existingCampaignId ||
+            existingCampaignId === campaignRef.id
+          )
+        );
+      })
+      .sort(
+        (first, second) =>
+          Number((second.data() || {}).matchScore || 0) -
+          Number((first.data() || {}).matchScore || 0),
+      )
+      .slice(
+        0,
+        AUTOMATIC_LEAD_MAX_RESULTS,
+      );
+
+  return assignWorkspaceLeadRefsToCampaign({
+    campaignRef,
+    leadSnapshots:
+      candidates,
+    reason:
+      "existing_workspace_queue",
+  });
+}
+
+async function assignDiscoveredLeadsToCampaign({
+  workspaceRef,
+  campaignRef,
+  leads,
+}) {
+  const refs =
+    (Array.isArray(leads) ? leads : [])
+      .map((lead) =>
+        normalizeRedditUsername(
+          lead?.redditUsername ||
+          lead?.username,
+        ),
+      )
+      .filter(Boolean)
+      .map((username) =>
+        getRedditLeadRef(
+          workspaceRef,
+          username,
+        ),
+      );
+
+  if (!refs.length) {
+    return 0;
+  }
+
+  const snapshots =
+    await db.getAll(...refs);
+
+  return assignWorkspaceLeadRefsToCampaign({
+    campaignRef,
+    leadSnapshots:
+      snapshots,
+    reason:
+      "automatic_discovery_refill",
+  });
+}
+
+async function claimRedditRefillCampaign(
+  campaignRef,
+) {
+  return db.runTransaction(
+    async (transaction) => {
+      const snapshot =
+        await transaction.get(
+          campaignRef,
+        );
+
+      if (!snapshot.exists) {
+        return {
+          claimed: false,
+          reason:
+            "campaign_missing",
+        };
+      }
+
+      const data =
+        snapshot.data() || {};
+
+      if (
+        data.needsRefill !== true ||
+        data.active === false ||
+        data.automationEnabled === false ||
+        data.outreachEnabled === false
+      ) {
+        return {
+          claimed: false,
+          reason:
+            "refill_not_needed",
+        };
+      }
+
+      const platform =
+        cleanString(
+          data.sourcePlatform ||
+          data.platform ||
+          data.source,
+        ).toLowerCase();
+
+      if (
+        platform &&
+        platform !== "reddit"
+      ) {
+        return {
+          claimed: false,
+          reason:
+            "not_reddit",
+        };
+      }
+
+      const nowMs = Date.now();
+      const endMs =
+        redditAutopilotEndMs(data);
+
+      if (nowMs >= endMs) {
+        transaction.set(
+          campaignRef,
+          {
+            status: "completed",
+            active: false,
+            automationEnabled: false,
+            outreachEnabled: false,
+            needsRefill: false,
+            refillInProgress: false,
+            completionReason:
+              "autopilot_window_ended",
+            completedAt:
+              FieldValue.serverTimestamp(),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        return {
+          claimed: false,
+          reason:
+            "autopilot_window_ended",
+        };
+      }
+
+      const leaseExpiresAtMs =
+        Math.max(
+          0,
+          Number(data.refillLeaseExpiresAtMs) || 0,
+        );
+
+      if (
+        data.refillInProgress === true &&
+        leaseExpiresAtMs > nowMs
+      ) {
+        return {
+          claimed: false,
+          reason:
+            "refill_in_progress",
+        };
+      }
+
+      const lastDiscoveryAtMs =
+        Math.max(
+          0,
+          Number(data.lastRefillDiscoveryAtMs) || 0,
+        );
+
+      if (
+        lastDiscoveryAtMs > 0 &&
+        nowMs - lastDiscoveryAtMs <
+          REDDIT_AUTOPILOT_REFILL_COOLDOWN_MS
+      ) {
+        return {
+          claimed: false,
+          reason:
+            "refill_cooldown",
+        };
+      }
+
+      transaction.set(
+        campaignRef,
+        {
+          refillInProgress: true,
+          refillLeaseExpiresAtMs:
+            nowMs +
+            REDDIT_AUTOPILOT_REFILL_LEASE_MS,
+          refillStartedAt:
+            FieldValue.serverTimestamp(),
+          refillStartedAtMs:
+            nowMs,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      return {
+        claimed: true,
+        data,
+      };
+    },
+  );
+}
+
+async function finishRedditCampaignRefill({
+  campaignRef,
+  assignedCount,
+  discoveryResult = null,
+  error = null,
+}) {
+  const nowMs = Date.now();
+
+  const success =
+    assignedCount > 0;
+
+  await campaignRef.set(
+    {
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      needsRefill:
+        !success,
+      refillInProgress: false,
+      refillLeaseExpiresAtMs:
+        FieldValue.delete(),
+      lastRefillResultCount:
+        assignedCount,
+      lastRefillDiscoveryAtMs:
+        discoveryResult
+          ? nowMs
+          : FieldValue.delete(),
+      refillResolvedAt:
+        success
+          ? FieldValue.serverTimestamp()
+          : FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        success
+          ? FieldValue.delete()
+          : nowMs +
+            REDDIT_AUTOPILOT_REFILL_COOLDOWN_MS,
+      refillError:
+        error
+          ? getErrorMessage(error).slice(0, 2000)
+          : FieldValue.delete(),
+      completionReason:
+        FieldValue.delete(),
+      completedAt:
+        FieldValue.delete(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
+async function processRedditAutopilotRefillCampaign(
+  campaignDocument,
+) {
+  const context =
+    getRefillCampaignContext(
+      campaignDocument,
+    );
+
+  if (!context) {
+    return {
+      skipped: true,
+      reason:
+        "invalid_campaign_path",
+    };
+  }
+
+  const {
+    campaignRef,
+    workspaceRef,
+    organisationId,
+    workspaceId,
+  } = context;
+
+  const claim =
+    await claimRedditRefillCampaign(
+      campaignRef,
+    );
+
+  if (!claim.claimed) {
+    return {
+      skipped: true,
+      reason:
+        claim.reason,
+      organisationId,
+      workspaceId,
+      campaignId:
+        campaignRef.id,
+    };
+  }
+
+  try {
+    const automationState =
+      await getRedditLeadDiscoveryAutomationState({
+        workspaceRef,
+      });
+
+    if (
+      !automationState.automationEnabled ||
+      !automationState.leadDiscoveryEnabled
+    ) {
+      await finishRedditCampaignRefill({
+        campaignRef,
+        assignedCount: 0,
+        error: new Error(
+          "Reddit lead discovery runtime is stopped.",
+        ),
+      });
+
+      return {
+        skipped: true,
+        reason:
+          "reddit_lead_discovery_stopped",
+        organisationId,
+        workspaceId,
+        campaignId:
+          campaignRef.id,
+      };
+    }
+
+    // Rule #1: exhaust already-existing untouched workspace leads first.
+    const existingAssigned =
+      await assignExistingUntouchedRedditLeads({
+        workspaceRef,
+        campaignRef,
+      });
+
+    if (existingAssigned > 0) {
+      await finishRedditCampaignRefill({
+        campaignRef,
+        assignedCount:
+          existingAssigned,
+      });
+
+      return {
+        success: true,
+        source:
+          "existing_workspace_leads",
+        assignedCount:
+          existingAssigned,
+        organisationId,
+        workspaceId,
+        campaignId:
+          campaignRef.id,
+      };
+    }
+
+    // Only discover after the existing untouched queue is empty.
+    const discoveryResult =
+      await runAutomaticLeadDiscovery({
+        organisationId,
+        workspaceId,
+        workspaceRef,
+        bypassSourcingCredits: false,
+      });
+
+    if (discoveryResult?.skipped) {
+      await finishRedditCampaignRefill({
+        campaignRef,
+        assignedCount: 0,
+        discoveryResult,
+        error: new Error(
+          `Reddit discovery skipped: ${cleanString(discoveryResult.reason) || "unknown"}`,
+        ),
+      });
+
+      return {
+        skipped: true,
+        reason:
+          discoveryResult.reason ||
+          "discovery_skipped",
+        organisationId,
+        workspaceId,
+        campaignId:
+          campaignRef.id,
+      };
+    }
+
+    const assignedCount =
+      await assignDiscoveredLeadsToCampaign({
+        workspaceRef,
+        campaignRef,
+        leads:
+          discoveryResult?.leads || [],
+      });
+
+    await finishRedditCampaignRefill({
+      campaignRef,
+      assignedCount,
+      discoveryResult,
+    });
+
+    return {
+      success:
+        assignedCount > 0,
+      source:
+        "automatic_discovery",
+      assignedCount,
+      discoveryResultCount:
+        Number(discoveryResult?.resultCount || 0),
+      organisationId,
+      workspaceId,
+      campaignId:
+        campaignRef.id,
+    };
+  } catch (error) {
+    await finishRedditCampaignRefill({
+      campaignRef,
+      assignedCount: 0,
+      error,
+    });
+
+    throw error;
+  }
+}
+
 async function runAutomaticLeadDiscovery({
   organisationId,
   workspaceId,
@@ -12509,9 +13207,103 @@ const enrichRedditProfiles =
     },
   );
 
+const refillRedditAutopilotCampaigns =
+  onSchedule(
+    {
+      region: "europe-west1",
+      schedule:
+        REDDIT_AUTOPILOT_REFILL_SCHEDULE,
+      timeZone: "UTC",
+      timeoutSeconds: 540,
+      memory: "1GiB",
+      maxInstances: 1,
+      secrets: [
+        ZERNIO_API_KEY,
+        OPENAI_API_KEY,
+      ],
+    },
+    async () => {
+      let snapshot;
+
+      try {
+        snapshot =
+          await db
+            .collectionGroup("Campaigns")
+            .where(
+              "needsRefill",
+              "==",
+              true,
+            )
+            .limit(
+              REDDIT_AUTOPILOT_REFILL_SCAN_LIMIT,
+            )
+            .get();
+      } catch (error) {
+        logger.error(
+          "Could not scan Reddit autopilot campaigns needing refill",
+          {
+            error:
+              getErrorMessage(error),
+          },
+        );
+        return;
+      }
+
+      const results = [];
+
+      for (const campaignDocument of snapshot.docs) {
+        try {
+          results.push(
+            await processRedditAutopilotRefillCampaign(
+              campaignDocument,
+            ),
+          );
+        } catch (error) {
+          logger.error(
+            "Reddit autopilot campaign refill failed",
+            {
+              campaignPath:
+                campaignDocument.ref.path,
+              error:
+                getErrorMessage(error),
+            },
+          );
+
+          results.push({
+            success: false,
+            campaignId:
+              campaignDocument.id,
+            error:
+              getErrorMessage(error),
+          });
+        }
+      }
+
+      logger.info(
+        "Finished Reddit autopilot refill scan",
+        {
+          campaignCount:
+            snapshot.size,
+          assignedCount:
+            results.reduce(
+              (total, result) =>
+                total +
+                Number(result?.assignedCount || 0),
+              0,
+            ),
+          results,
+        },
+      );
+    },
+  );
+
 module.exports = {
   // New Bantico: business-profile-driven people discovery
   findLeadsAutomatically,
+  refillRedditAutopilotCampaigns,
+
+  // Server-side helper exported for composition/testing.
+  runAutomaticLeadDiscovery,
 
   // Persistent Start / Stop control used by Bantico admin + customer workspace UI
   setLeadDiscoveryEnabled,

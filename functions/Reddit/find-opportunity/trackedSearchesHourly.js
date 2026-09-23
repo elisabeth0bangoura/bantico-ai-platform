@@ -1840,8 +1840,24 @@ async function getRedditLeadDiscoveryAutomationState(
     .collection("Integrations")
     .doc("reddit");
 
+  const lowercaseIntegrationRef = workspaceRef
+    .collection("integrations")
+    .doc("reddit");
+
+  const [
+    uppercaseSnapshot,
+    lowercaseSnapshot,
+    workspaceSnapshot,
+  ] = await Promise.all([
+    integrationRef.get(),
+    lowercaseIntegrationRef.get(),
+    workspaceRef.get(),
+  ]);
+
   const snapshot =
-    await integrationRef.get();
+    lowercaseSnapshot.exists
+      ? lowercaseSnapshot
+      : uppercaseSnapshot;
 
   if (!snapshot.exists) {
     return {
@@ -1852,6 +1868,41 @@ async function getRedditLeadDiscoveryAutomationState(
 
   const data =
     snapshot.data() || {};
+
+  const workspaceData =
+    workspaceSnapshot.exists
+      ? workspaceSnapshot.data() || {}
+      : {};
+
+  const acquisitionControl =
+    workspaceData.acquisitionControl &&
+    typeof workspaceData.acquisitionControl === "object" &&
+    !Array.isArray(workspaceData.acquisitionControl)
+      ? workspaceData.acquisitionControl
+      : {};
+
+  const runtimeConfigured =
+    Object.prototype.hasOwnProperty.call(
+      acquisitionControl,
+      "redditEngineRunning",
+    ) ||
+    Object.prototype.hasOwnProperty.call(
+      acquisitionControl,
+      "redditLeadDiscovery",
+    );
+
+  if (
+    runtimeConfigured &&
+    !(
+      acquisitionControl.redditEngineRunning === true &&
+      acquisitionControl.redditLeadDiscovery === true
+    )
+  ) {
+    return {
+      enabled: false,
+      reason: "reddit_runtime_stopped",
+    };
+  }
 
   const connectionStatus =
     readString(

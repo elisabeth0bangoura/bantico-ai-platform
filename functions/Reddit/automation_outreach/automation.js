@@ -69,6 +69,17 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
 
+/*
+ * Reddit monthly acquisition autopilot.
+ * Queue exhaustion is NOT campaign completion. The same campaign stays active
+ * for its original 30-day window and asks discovery for a refill.
+ */
+const REDDIT_AUTOPILOT_DURATION_DAYS = 30;
+const REDDIT_AUTOPILOT_DURATION_MS =
+  REDDIT_AUTOPILOT_DURATION_DAYS * 24 * 60 * 60 * 1000;
+const REDDIT_REFILL_RETRY_MS = 5 * 60 * 1000;
+
+
 function sleep(milliseconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, milliseconds);
@@ -87,6 +98,81 @@ function readString(value) {
   return typeof value === "string"
     ? value.trim()
     : "";
+}
+
+
+function readPlainObject(value) {
+  return (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  )
+    ? value
+    : {};
+}
+
+function getRedditRuntimeControlFromWorkspaceData(
+  workspaceData
+) {
+  const control =
+    readPlainObject(
+      workspaceData?.acquisitionControl
+    );
+
+  const explicitlyConfigured =
+    Object.prototype.hasOwnProperty.call(
+      control,
+      "redditEngineRunning"
+    ) ||
+    Object.prototype.hasOwnProperty.call(
+      control,
+      "redditCampaigns"
+    ) ||
+    Object.prototype.hasOwnProperty.call(
+      control,
+      "redditDirectOutreach"
+    );
+
+  /*
+   * Migration behavior: old workspaces without the new per-channel fields keep
+   * their existing integration-driven behavior. Once the new Dashboard writes
+   * Reddit control fields, those fields become authoritative.
+   */
+  return {
+    explicitlyConfigured,
+    engineRunning:
+      explicitlyConfigured
+        ? control.redditEngineRunning === true
+        : true,
+    campaigns:
+      explicitlyConfigured
+        ? control.redditCampaigns === true
+        : true,
+    directOutreach:
+      explicitlyConfigured
+        ? control.redditDirectOutreach === true
+        : true,
+  };
+}
+
+async function loadRedditRuntimeControl(
+  workspaceRef
+) {
+  const snapshot =
+    await workspaceRef.get();
+
+  if (!snapshot.exists) {
+    return {
+      explicitlyConfigured: true,
+      engineRunning: false,
+      campaigns: false,
+      directOutreach: false,
+    };
+  }
+
+  return getRedditRuntimeControlFromWorkspaceData(
+    snapshot.data() || {}
+  );
 }
 
 
@@ -2361,6 +2447,7 @@ function isCampaignRunnable(campaignData) {
   return (
     status === "active" &&
     !campaignData.completedAt &&
+    isRedditCampaignMetadata(campaignData) &&
     campaignData.active !== false &&
     campaignData.automationEnabled !== false &&
     campaignData.outreachEnabled !== false
@@ -2608,6 +2695,367 @@ async function reactivateRetryablePausedCampaign(
   );
 
   return campaignSnapshot.ref.get();
+}
+
+
+function isRedditAutopilotCampaign(
+  campaignData
+) {
+  return campaignData?.autopilot !== false;
+}
+
+function isRedditCampaignMetadata(
+  campaignData
+) {
+  const platform =
+    readString(
+      campaignData?.sourcePlatform ||
+      campaignData?.platform ||
+      campaignData?.source
+    ).toLowerCase();
+
+  // Legacy Reddit campaigns may not have platform metadata yet.
+  return !platform || platform === "reddit";
+}
+
+function resolveRedditAutopilotWindow(
+  campaignData,
+  nowMs = Date.now()
+) {
+  const rawDurationDays =
+    Number(
+      campaignData?.durationDays ||
+      campaignData?.acquisitionDurationDays ||
+      REDDIT_AUTOPILOT_DURATION_DAYS
+    );
+
+  const durationDays =
+    Math.max(
+      1,
+      Math.min(
+        31,
+        Number.isFinite(rawDurationDays)
+          ? Math.floor(rawDurationDays)
+          : REDDIT_AUTOPILOT_DURATION_DAYS
+      )
+    );
+
+  const startMs =
+    Math.max(
+      0,
+      Number(campaignData?.autopilotStartedAtMs) ||
+      getTimestampMillis(campaignData?.autopilotStartedAt) ||
+      getTimestampMillis(campaignData?.startedAt) ||
+      getTimestampMillis(campaignData?.createdAt) ||
+      nowMs
+    );
+
+  const endMs =
+    Math.max(
+      0,
+      Number(campaignData?.autopilotEndsAtMs) ||
+      getTimestampMillis(campaignData?.autopilotEndsAt) ||
+      (
+        startMs +
+        durationDays * 24 * 60 * 60 * 1000
+      )
+    );
+
+  return {
+    durationDays,
+    startMs,
+    endMs,
+    expired:
+      endMs > 0 && nowMs >= endMs,
+  };
+}
+
+async function ensureRedditAutopilotWindow({
+  campaignRef,
+  campaignData,
+}) {
+  if (!isRedditAutopilotCampaign(campaignData)) {
+    return {
+      autopilot: false,
+      expired: false,
+      durationDays: 0,
+      startMs: 0,
+      endMs: 0,
+    };
+  }
+
+  const window =
+    resolveRedditAutopilotWindow(
+      campaignData
+    );
+
+  const patch = {
+    source: "Reddit",
+    sourcePlatform: "reddit",
+    autopilot: true,
+    durationDays:
+      window.durationDays,
+    autopilotStartedAtMs:
+      window.startMs,
+    autopilotEndsAtMs:
+      window.endMs,
+    automatedMessagesPerLead: 1,
+    autoFollowUpsEnabled: false,
+    manualFollowUps: true,
+    updatedAt:
+      FieldValue.serverTimestamp(),
+  };
+
+  if (!window.expired) {
+    patch.status = "active";
+    patch.active = true;
+    patch.automationEnabled = true;
+    patch.outreachEnabled = true;
+    patch.completionReason =
+      FieldValue.delete();
+    patch.completedAt =
+      FieldValue.delete();
+  }
+
+  await campaignRef.set(
+    patch,
+    { merge: true }
+  );
+
+  Object.assign(
+    campaignData,
+    {
+      autopilot: true,
+      durationDays:
+        window.durationDays,
+      autopilotStartedAtMs:
+        window.startMs,
+      autopilotEndsAtMs:
+        window.endMs,
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      sourcePlatform: "reddit",
+    }
+  );
+
+  if (window.expired) {
+    await completeCampaignForOutreach({
+      campaignRef,
+      reason:
+        "autopilot_window_ended",
+    });
+  }
+
+  return {
+    autopilot: true,
+    ...window,
+  };
+}
+
+async function requestCampaignRefill({
+  campaignRef,
+  progress,
+  reason = "queue_exhausted",
+}) {
+  const nowMs = Date.now();
+
+  await campaignRef.set(
+    {
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      autopilot: true,
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      needsRefill: true,
+      refillReason: reason,
+      refillRequestedAt:
+        FieldValue.serverTimestamp(),
+      refillRequestedAtMs:
+        nowMs,
+      nextRefillEligibleAtMs:
+        nowMs,
+      nextOutreachAtMs:
+        nowMs + REDDIT_REFILL_RETRY_MS,
+      refillQueueSnapshot: {
+        total:
+          Number(progress?.total || 0),
+        pending:
+          Number(progress?.pending || 0),
+        inProgress:
+          Number(progress?.inProgress || 0),
+        terminal:
+          Number(progress?.terminal || 0),
+        blocked:
+          Number(progress?.blocked || 0),
+      },
+      completionReason:
+        FieldValue.delete(),
+      completedAt:
+        FieldValue.delete(),
+      outreachPauseReason:
+        FieldValue.delete(),
+      outreachPauseDetails:
+        FieldValue.delete(),
+      outreachPausedAt:
+        FieldValue.delete(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+function campaignQueueIsExhausted(
+  progress
+) {
+  return (
+    Number(progress?.pending || 0) === 0 &&
+    Number(progress?.inProgress || 0) === 0 &&
+    Number(progress?.blocked || 0) === 0
+  );
+}
+
+async function handleExhaustedCampaignQueue({
+  campaignRef,
+  campaignData,
+  progress,
+}) {
+  if (isRedditAutopilotCampaign(campaignData)) {
+    await requestCampaignRefill({
+      campaignRef,
+      progress,
+      reason:
+        "no_remaining_sendable_leads",
+    });
+
+    return {
+      completed: false,
+      needsRefill: true,
+      reason: "refill_requested",
+    };
+  }
+
+  await completeCampaignForOutreach({
+    campaignRef,
+  });
+
+  return {
+    completed: true,
+    needsRefill: false,
+    reason: "campaign_completed",
+  };
+}
+
+async function repairPrematurelyCompletedRedditCampaigns(
+  workspaceRef
+) {
+  let snapshot;
+
+  try {
+    snapshot =
+      await workspaceRef
+        .collection("Campaigns")
+        .where(
+          "completionReason",
+          "==",
+          "no_remaining_sendable_leads"
+        )
+        .limit(10)
+        .get();
+  } catch (error) {
+    logger.warn(
+      "Could not scan prematurely completed Reddit campaigns",
+      {
+        workspacePath:
+          workspaceRef.path,
+        error:
+          getErrorMessage(error),
+      }
+    );
+    return;
+  }
+
+  for (const campaignDocument of snapshot.docs) {
+    const data =
+      campaignDocument.data() || {};
+
+    if (!isRedditCampaignMetadata(data)) {
+      continue;
+    }
+
+    const oneLead =
+      await campaignDocument.ref
+        .collection("Leads")
+        .limit(1)
+        .get();
+
+    const looksReddit =
+      oneLead.empty ||
+      oneLead.docs.some((document) => {
+        const lead = document.data() || {};
+        return (
+          readString(lead.platform).toLowerCase() === "reddit" ||
+          Boolean(
+            readString(
+              lead.redditUsername ||
+              lead.username
+            )
+          )
+        );
+      });
+
+    if (!looksReddit) {
+      continue;
+    }
+
+    const window =
+      resolveRedditAutopilotWindow(data);
+
+    if (window.expired) {
+      continue;
+    }
+
+    await campaignDocument.ref.set(
+      {
+        source: "Reddit",
+        sourcePlatform: "reddit",
+        autopilot: true,
+        durationDays:
+          window.durationDays,
+        autopilotStartedAtMs:
+          window.startMs,
+        autopilotEndsAtMs:
+          window.endMs,
+        automatedMessagesPerLead: 1,
+        autoFollowUpsEnabled: false,
+        manualFollowUps: true,
+        status: "active",
+        active: true,
+        automationEnabled: true,
+        outreachEnabled: true,
+        needsRefill: true,
+        refillReason:
+          "repair_premature_completion",
+        refillRequestedAt:
+          FieldValue.serverTimestamp(),
+        refillRequestedAtMs:
+          Date.now(),
+        completionReason:
+          FieldValue.delete(),
+        completedAt:
+          FieldValue.delete(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
 }
 
 async function loadRunnableCampaigns(
@@ -4014,6 +4462,36 @@ async function processWorkspaceRedditCampaignOutreach({
     };
   }
 
+  const runtimeControl =
+    await loadRedditRuntimeControl(
+      workspaceRef
+    );
+
+  if (
+    !runtimeControl.engineRunning ||
+    !runtimeControl.campaigns ||
+    !runtimeControl.directOutreach
+  ) {
+    return {
+      sent: false,
+      sentCount: 0,
+      failedCount: 0,
+      completedCount: 0,
+      skipped: true,
+      reason: "reddit_runtime_stopped",
+      campaignId:
+        campaignId || undefined,
+      organisationId,
+      workspaceId,
+      accountId,
+      results: [],
+    };
+  }
+
+  await repairPrematurelyCompletedRedditCampaigns(
+    workspaceRef
+  );
+
   const campaigns =
     await loadRunnableCampaigns(
       workspaceRef,
@@ -4048,6 +4526,25 @@ async function processWorkspaceRedditCampaignOutreach({
 
     const campaignData =
       campaignDocument.data() || {};
+
+    const autopilotWindow =
+      await ensureRedditAutopilotWindow({
+        campaignRef,
+        campaignData,
+      });
+
+    if (autopilotWindow.expired) {
+      completedCount += 1;
+      results.push({
+        sent: false,
+        completed: true,
+        reason:
+          "autopilot_window_ended",
+        campaignId:
+          campaignRef.id,
+      });
+      continue;
+    }
 
     /*
      * Campaign-local Leads are the source of truth for first outreach.
@@ -4101,22 +4598,21 @@ async function processWorkspaceRedditCampaignOutreach({
      * to return no next candidate.
      */
     if (candidates.length === 0) {
-      if (
-        isCampaignOutreachComplete(
-          progress
-        )
-      ) {
-        await completeCampaignForOutreach({
-          campaignRef,
-        });
+      if (campaignQueueIsExhausted(progress)) {
+        const exhausted =
+          await handleExhaustedCampaignQueue({
+            campaignRef,
+            campaignData,
+            progress,
+          });
 
-        completedCount += 1;
+        if (exhausted.completed) {
+          completedCount += 1;
+        }
 
         results.push({
           sent: false,
-          completed: true,
-          reason:
-            "campaign_completed",
+          ...exhausted,
           campaignId:
             campaignRef.id,
           progress,
@@ -4178,22 +4674,21 @@ async function processWorkspaceRedditCampaignOutreach({
          * campaign immediately. Otherwise keep it ACTIVE for the next
          * 30-minute scheduler invocation.
          */
-        if (
-          isCampaignOutreachComplete(
-            progress
-          )
-        ) {
-          await completeCampaignForOutreach({
-            campaignRef,
-          });
+        if (campaignQueueIsExhausted(progress)) {
+          const exhausted =
+            await handleExhaustedCampaignQueue({
+              campaignRef,
+              campaignData,
+              progress,
+            });
 
-          completedCount += 1;
+          if (exhausted.completed) {
+            completedCount += 1;
+          }
 
           results.push({
             sent: false,
-            completed: true,
-            reason:
-              "campaign_completed",
+            ...exhausted,
             campaignId:
               campaignRef.id,
             progress,
@@ -4204,9 +4699,12 @@ async function processWorkspaceRedditCampaignOutreach({
             sentCount,
             failedCount,
             completedCount,
-            completed: true,
+            completed:
+              exhausted.completed,
+            needsRefill:
+              exhausted.needsRefill === true,
             reason:
-              "campaign_completed",
+              exhausted.reason,
             campaignId:
               campaignId ||
               campaignRef.id,
@@ -4344,22 +4842,21 @@ async function processWorkspaceRedditCampaignOutreach({
         campaignRef
       );
 
-    if (
-      isCampaignOutreachComplete(
-        progress
-      )
-    ) {
-      await completeCampaignForOutreach({
-        campaignRef,
-      });
+    if (campaignQueueIsExhausted(progress)) {
+      const exhausted =
+        await handleExhaustedCampaignQueue({
+          campaignRef,
+          campaignData,
+          progress,
+        });
 
-      completedCount += 1;
+      if (exhausted.completed) {
+        completedCount += 1;
+      }
 
       results.push({
         sent: false,
-        completed: true,
-        reason:
-          "campaign_completed",
+        ...exhausted,
         campaignId:
           campaignRef.id,
         progress,
@@ -4864,6 +5361,14 @@ async function automationOutreach_buildExecutionForFirstOutreach({
   redditUsername,
   zernioResult,
 }) {
+  if (
+    campaignData?.autoFollowUpsEnabled === false ||
+    Number(campaignData?.automatedMessagesPerLead) === 1 ||
+    campaignData?.manualFollowUps === true
+  ) {
+    return null;
+  }
+
   const flow =
     await automationOutreach_resolveFlowForCampaign({
       workspaceRef,
@@ -5792,6 +6297,29 @@ async function automationOutreach_processWorkspaceExecutions({
       workspaceId,
     });
 
+  const runtimeControl =
+    await loadRedditRuntimeControl(
+      workspaceRef
+    );
+
+  if (
+    !runtimeControl.engineRunning ||
+    !runtimeControl.campaigns ||
+    !runtimeControl.directOutreach
+  ) {
+    return {
+      organisationId,
+      workspaceId,
+      accountId,
+      runnableCount: 0,
+      processed: 0,
+      failed: 0,
+      skipped: true,
+      reason:
+        "reddit_runtime_stopped",
+    };
+  }
+
   if (!automationSettings.platformEnabled) {
     return {
       organisationId,
@@ -5868,6 +6396,48 @@ async function automationOutreach_processWorkspaceExecutions({
 
   for (const execution of runnable) {
     try {
+      const executionData =
+        execution.data() || {};
+
+      const executionCampaignId =
+        readString(
+          executionData.campaignId
+        );
+
+      if (executionCampaignId) {
+        const executionCampaignSnapshot =
+          await workspaceRef
+            .collection("Campaigns")
+            .doc(executionCampaignId)
+            .get();
+
+        const executionCampaignData =
+          executionCampaignSnapshot.exists
+            ? executionCampaignSnapshot.data() || {}
+            : {};
+
+        if (
+          executionCampaignData.autoFollowUpsEnabled === false ||
+          Number(executionCampaignData.automatedMessagesPerLead) === 1 ||
+          executionCampaignData.manualFollowUps === true
+        ) {
+          await automationOutreach_persistExecution(
+            execution.ref,
+            {
+              status: "manual_followup",
+              nextRunAtMs: null,
+              automationStoppedReason:
+                "one_touch_campaign",
+              automationStoppedAt:
+                FieldValue.serverTimestamp(),
+            }
+          );
+
+          processed += 1;
+          continue;
+        }
+      }
+
       await automationOutreach_advanceExecution({
         workspaceRef,
         executionRef:

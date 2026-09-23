@@ -6184,13 +6184,13 @@ export default function BanticoVisitorsFull() {
      */
     if (enabled) {
       if (key === "engineRunning") {
+        /*
+         * The master engine must never reset child controls from acquisitionPlan.
+         * Older customer bases may not have a populated acquisitionPlan, which
+         * previously caused Play on the engine to write every child back to false.
+         */
         patch = {
           engineRunning: true,
-          leadDiscovery: plannedAcquisitionSystems.leadDiscovery,
-          campaigns: plannedAcquisitionSystems.campaigns,
-          directOutreach: plannedAcquisitionSystems.directOutreach,
-          postOutreach: plannedAcquisitionSystems.postOutreach,
-          inboxSync: plannedAcquisitionSystems.inboxSync,
         };
       } else if (key === "directOutreach") {
         patch = {
@@ -6272,13 +6272,14 @@ export default function BanticoVisitorsFull() {
 
     if (enabled) {
       if (key === "redditEngineRunning") {
+        /*
+         * Do not derive live child controls from acquisitionPlan here.
+         * Snapbook and other older bases can have an empty/legacy plan while
+         * their runtime controls are valid. Starting the master engine should
+         * only start the master engine, never turn outreach back off.
+         */
         patch = {
           redditEngineRunning: true,
-          redditLeadDiscovery: plannedRedditSystems.leadDiscovery,
-          redditCampaigns: plannedRedditSystems.campaigns,
-          redditDirectOutreach: plannedRedditSystems.directOutreach,
-          redditPostOutreach: plannedRedditSystems.postOutreach,
-          redditInboxSync: plannedRedditSystems.inboxSync,
         };
       } else if (key === "redditDirectOutreach") {
         patch = {
@@ -10685,6 +10686,8 @@ export default function BanticoVisitorsFull() {
                     meta={`${linkedInOperationalStats.sent} sent · ${linkedInOperationalStats.replies} replies`}
                     onStart={() => void setOperatorSystem("directOutreach", true)}
                     onStop={() => void setOperatorSystem("directOutreach", false)}
+                    onRunOnce={runLinkedInAcquisitionNow}
+                    runOnceDisabled={!workspaceReady}
                   />
 
                   <OperatorControlCard

@@ -9896,15 +9896,11 @@ async function assignWorkspaceLeadRefsToCampaign({
       continue;
     }
 
-    const existingCampaignId =
-      cleanString(data.campaignId);
-
-    if (
-      existingCampaignId &&
-      existingCampaignId !== campaignRef.id
-    ) {
-      continue;
-    }
+    /*
+     * A stale campaignId does not mean the prospect was contacted.
+     * redditLeadIsUntouchedForRefill() is the duplicate-safety gate, so an
+     * untouched lead may be reassigned to the current durable autopilot queue.
+     */
 
     const campaignLeadRef =
       campaignRef
@@ -9980,17 +9976,10 @@ async function assignExistingUntouchedRedditLeads({
             data.username,
           );
 
-        const existingCampaignId =
-          cleanString(data.campaignId);
-
         return (
           Boolean(username) &&
           (!platform || platform === "reddit") &&
-          redditLeadIsUntouchedForRefill(data) &&
-          (
-            !existingCampaignId ||
-            existingCampaignId === campaignRef.id
-          )
+          redditLeadIsUntouchedForRefill(data)
         );
       })
       .sort(

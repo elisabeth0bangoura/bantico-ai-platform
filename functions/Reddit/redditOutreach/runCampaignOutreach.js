@@ -70,8 +70,7 @@ const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 60 * 60 * 1000;
  * Applies across campaigns using the same connected Reddit account.
  */
 const REDDIT_OUTBOUND_DAILY_LIMIT = 48;
-const REDDIT_OUTREACH_SCHEDULE = "every 5 minutes";
-const REDDIT_OUTREACH_MIN_SUCCESS_INTERVAL_MS = 30 * 60 * 1000;
+const REDDIT_OUTREACH_SCHEDULE = "every 30 minutes";
 const OUTREACH_CANDIDATE_SCAN_LIMIT = 50;
 const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 
@@ -82,9 +81,8 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
  *
  * - Campaign creation calls runRedditCampaignOutreachNow immediately, so
  *   prospect #1 is contacted right away.
- * - The scheduler wakes every 5 minutes so transient provider/generation failures
- *   can retry quickly. A separate success-cadence gate guarantees that successful
- *   DMs remain at least 30 minutes apart.
+ * - The scheduler runs every 30 minutes, so prospect #2, #3, ... are contacted
+ *   one per scheduled run.
  * - The 48/day value above remains the hard account-level ceiling.
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
@@ -4228,11 +4226,6 @@ function isWorkspaceRedditLeadEligibleForAutopilot(
       data?.status
     ).toLowerCase();
 
-  const existingCampaignId =
-    readString(
-      data?.campaignId
-    );
-
   if (
     data?.excluded === true ||
     data?.excludedFromOutreach === true ||
@@ -4253,12 +4246,12 @@ function isWorkspaceRedditLeadEligibleForAutopilot(
     return false;
   }
 
-  if (
-    existingCampaignId &&
-    existingCampaignId !== campaignId
-  ) {
-    return false;
-  }
+  /*
+   * An old campaignId is NOT proof that a prospect was contacted.
+   * Untouched prospects from completed/legacy campaigns may be safely moved
+   * into the durable Reddit autopilot campaign. Permanent duplicate protection
+   * is enforced below by isLeadEligibleForFirstOutreach().
+   */
 
   return isLeadEligibleForFirstOutreach(
     data
@@ -5785,34 +5778,6 @@ async function processCampaignOutreachCandidate({
   }
 }
 
-function getMostRecentCampaignOutreachAtMs(campaigns) {
-  return campaigns.reduce((latest, campaignDocument) => {
-    const data = campaignDocument?.data?.() || {};
-    return Math.max(
-      latest,
-      getTimestampMillis(data.lastOutreachAt)
-    );
-  }, 0);
-}
-
-function getRedditSuccessfulSendCadenceWaitMs(
-  campaigns,
-  nowMs = Date.now()
-) {
-  const lastSuccessAtMs =
-    getMostRecentCampaignOutreachAtMs(campaigns);
-
-  if (!lastSuccessAtMs) {
-    return 0;
-  }
-
-  return Math.max(
-    0,
-    REDDIT_OUTREACH_MIN_SUCCESS_INTERVAL_MS -
-      (nowMs - lastSuccessAtMs)
-  );
-}
-
 async function processWorkspaceRedditCampaignOutreach({
   context,
   apiKey,
@@ -5940,40 +5905,6 @@ async function processWorkspaceRedditCampaignOutreach({
     };
   }
 
-  /*
-   * The scheduled worker wakes every 5 minutes so temporary provider or AI
-   * failures do not cost a full 30-minute cycle. Successful sends are still
-   * hard-gated to one per 30 minutes for this workspace. This also prevents
-   * repeated Run-now clicks from accidentally accelerating outreach.
-   */
-  const cadenceWaitMs =
-    getRedditSuccessfulSendCadenceWaitMs(
-      campaigns
-    );
-
-  if (cadenceWaitMs > 0) {
-    return {
-      sent: false,
-      sentCount: 0,
-      failedCount: 0,
-      completedCount: 0,
-      skipped: true,
-      reason: "reddit_success_cadence_wait",
-      retryAfterMs: cadenceWaitMs,
-      nextEligibleAtMs:
-        Date.now() + cadenceWaitMs,
-      campaignId:
-        campaignId ||
-        campaigns[0]?.id ||
-        undefined,
-      organisationId,
-      workspaceId,
-      accountId,
-      bootstrap,
-      results: [],
-    };
-  }
-
   const results = [];
   let sentCount = 0;
   let failedCount = 0;
@@ -6038,6 +5969,31 @@ async function processWorkspaceRedditCampaignOutreach({
       await loadCampaignLeadProgress(
         campaignRef
       );
+
+    /*
+     * A durable autopilot campaign may already exist but have zero local Leads
+     * (for example after migration from older campaigns). Before asking the
+     * refill worker to wait for another scheduler tick, immediately pull any
+     * untouched workspace Reddit prospects into this campaign.
+     */
+    if (
+      isRedditAutopilotCampaign(campaignData) &&
+      Number(progress?.pending || 0) === 0 &&
+      Number(progress?.inProgress || 0) === 0
+    ) {
+      const existingQueue =
+        await queueExistingWorkspaceRedditLeads({
+          workspaceRef,
+          campaignRef,
+        });
+
+      if (existingQueue.queued > 0) {
+        progress =
+          await loadCampaignLeadProgress(
+            campaignRef
+          );
+      }
+    }
 
     const candidates =
       await loadCampaignLeadCandidates(

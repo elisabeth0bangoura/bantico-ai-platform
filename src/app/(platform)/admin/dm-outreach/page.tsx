@@ -74,6 +74,8 @@ type DashboardCampaign = {
   active: boolean;
   leadsFound: number;
   dmsSent: number;
+  alreadyContacted: number;
+  couldNotSend: number;
   replies: number;
   positiveReplies: number;
   interested: number;
@@ -825,6 +827,8 @@ function toDashboardCampaign(
         raw.dmsSent ??
           raw.sent,
       ),
+    alreadyContacted: 0,
+    couldNotSend: 0,
     replies:
       dashboardNumber(
         raw.replies,
@@ -4551,12 +4555,14 @@ svg {
 
 .dm-campaign-table .post-table-head,
 .dm-campaign-table .post-table-row {
-  min-width:860px;
+  min-width:1060px;
   grid-template-columns:
     minmax(220px,2fr)
     minmax(110px,.72fr)
     76px
     76px
+    108px
+    106px
     82px
     88px
     96px;
@@ -4609,12 +4615,14 @@ svg {
 @media (max-width:1120px) {
   .dm-campaign-table .post-table-head,
   .dm-campaign-table .post-table-row {
-    min-width:860px;
+    min-width:1060px;
     grid-template-columns:
       minmax(220px,2fr)
       minmax(110px,.72fr)
       76px
       76px
+      108px
+      106px
       82px
       88px
       96px;
@@ -10254,6 +10262,15 @@ function CustomerDmOutreachPage() {
             const successfulLeadIds =
               new Set<string>();
 
+            const alreadyContactedLeadIds =
+              new Set<string>();
+
+            const couldNotSendLeadIds =
+              new Set<string>();
+
+            const canonicalLeadIds =
+              new Set<string>();
+
             const outreach =
               dashboardCampaignOutreachByCampaign[
                 campaign.id
@@ -10261,6 +10278,14 @@ function CustomerDmOutreachPage() {
 
             outreach.forEach(
               (item) => {
+                const leadId =
+                  item.leadId ||
+                  item.id;
+
+                canonicalLeadIds.add(
+                  leadId,
+                );
+
                 if (
                   isCustomerVisibleOutreachSentStatus(
                     item.status,
@@ -10268,8 +10293,32 @@ function CustomerDmOutreachPage() {
                   item.sentAtMs > 0
                 ) {
                   successfulLeadIds.add(
-                    item.leadId ||
-                      item.id,
+                    leadId,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerAlreadyContactedStatus(
+                    item.status,
+                    item.failureCode,
+                  )
+                ) {
+                  alreadyContactedLeadIds.add(
+                    leadId,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    item.status,
+                    item.permanent,
+                    item.failureCode,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
+                    leadId,
                   );
                 }
               },
@@ -10282,6 +10331,10 @@ function CustomerDmOutreachPage() {
 
             audience.forEach(
               (lead) => {
+                canonicalLeadIds.add(
+                  lead.id,
+                );
+
                 if (
                   lead.outreachSentAtMs >
                     0 ||
@@ -10290,6 +10343,31 @@ function CustomerDmOutreachPage() {
                   )
                 ) {
                   successfulLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerAlreadyContactedStatus(
+                    lead.outreachStatus,
+                  ) ||
+                  lead.linkedinPreviouslyInvited ||
+                  lead.linkedinDoNotResend
+                ) {
+                  alreadyContactedLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    lead.outreachStatus,
+                    lead.outreachFailurePermanent,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
                     lead.id,
                   );
                 }
@@ -10304,76 +10382,92 @@ function CustomerDmOutreachPage() {
                   lead.everContactedCampaignId ===
                     campaign.id;
 
+                if (!belongs) {
+                  return;
+                }
+
+                canonicalLeadIds.add(
+                  lead.id,
+                );
+
                 if (
-                  belongs &&
-                  (
-                    lead.outreachSentAtMs >
-                      0 ||
-                    isCustomerVisibleOutreachSentStatus(
-                      lead.outreachStatus,
-                    )
+                  lead.outreachSentAtMs >
+                    0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    lead.outreachStatus,
                   )
                 ) {
                   successfulLeadIds.add(
                     lead.id,
                   );
+                  return;
                 }
-              },
-            );
 
-            const hasCanonicalEvidence =
-              outreach.length > 0 ||
-              audience.length > 0 ||
-              dashboardLeads.some(
-                (lead) =>
-                  lead.campaignId ===
-                    campaign.id ||
-                  lead.everContactedCampaignId ===
-                    campaign.id,
-              );
-
-            const visibleSent =
-              hasCanonicalEvidence
-                ? successfulLeadIds.size
-                : campaign.dmsSent;
-
-            const canonicalLeadIds =
-              new Set<string>();
-
-            audience.forEach(
-              (lead) =>
-                canonicalLeadIds.add(
-                  lead.id,
-                ),
-            );
-
-            outreach.forEach(
-              (item) =>
-                canonicalLeadIds.add(
-                  item.leadId ||
-                    item.id,
-                ),
-            );
-
-            dashboardLeads.forEach(
-              (lead) => {
                 if (
-                  lead.campaignId ===
-                    campaign.id ||
-                  lead.everContactedCampaignId ===
-                    campaign.id
+                  isCustomerAlreadyContactedStatus(
+                    lead.outreachStatus,
+                  ) ||
+                  lead.linkedinPreviouslyInvited ||
+                  lead.linkedinDoNotResend
                 ) {
-                  canonicalLeadIds.add(
+                  alreadyContactedLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    lead.outreachStatus,
+                    lead.outreachFailurePermanent,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
                     lead.id,
                   );
                 }
               },
             );
 
+            // One lead belongs to exactly one visible outcome bucket.
+            successfulLeadIds.forEach(
+              (leadId) => {
+                alreadyContactedLeadIds.delete(
+                  leadId,
+                );
+                couldNotSendLeadIds.delete(
+                  leadId,
+                );
+              },
+            );
+
+            alreadyContactedLeadIds.forEach(
+              (leadId) => {
+                couldNotSendLeadIds.delete(
+                  leadId,
+                );
+              },
+            );
+
+            /*
+             * Never let newer failure/no-resend audit records erase an
+             * already-persisted successful campaign send count.
+             */
+            const visibleSent =
+              Math.max(
+                successfulLeadIds.size,
+                campaign.dmsSent,
+              );
+
             const visibleLeads =
               canonicalLeadIds.size > 0
                 ? canonicalLeadIds.size
-                : campaign.leadsFound;
+                : Math.max(
+                    campaign.leadsFound,
+                    visibleSent +
+                      alreadyContactedLeadIds.size +
+                      couldNotSendLeadIds.size,
+                  );
 
             return {
               ...campaign,
@@ -10381,6 +10475,10 @@ function CustomerDmOutreachPage() {
                 visibleLeads,
               dmsSent:
                 visibleSent,
+              alreadyContacted:
+                alreadyContactedLeadIds.size,
+              couldNotSend:
+                couldNotSendLeadIds.size,
             };
           },
         ),
@@ -11999,6 +12097,12 @@ function CustomerDmOutreachPage() {
                     Sent
                   </span>
                   <span>
+                    Already contacted
+                  </span>
+                  <span>
+                    Could not send
+                  </span>
+                  <span>
                     Replies
                   </span>
                   <span>
@@ -12076,6 +12180,18 @@ function CustomerDmOutreachPage() {
                           <span className="post-table-number">
                             {
                               campaign.dmsSent
+                            }
+                          </span>
+
+                          <span className="post-table-number">
+                            {
+                              campaign.alreadyContacted
+                            }
+                          </span>
+
+                          <span className="post-table-number">
+                            {
+                              campaign.couldNotSend
                             }
                           </span>
 

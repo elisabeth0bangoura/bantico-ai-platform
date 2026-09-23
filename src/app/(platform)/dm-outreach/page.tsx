@@ -78,6 +78,8 @@ type DashboardCampaign = {
   sourcePlatform: string;
   leadsFound: number;
   dmsSent: number;
+  alreadyContacted: number;
+  couldNotSend: number;
   replies: number;
   positiveReplies: number;
   interested: number;
@@ -855,6 +857,8 @@ function toDashboardCampaign(
         raw.dmsSent ??
           raw.sent,
       ),
+    alreadyContacted: 0,
+    couldNotSend: 0,
     replies:
       dashboardNumber(
         raw.replies,
@@ -3729,7 +3733,7 @@ function ActiveCampaignsCard({
                   }),
                 );
 
-              const campaignSent =
+              const canonicalCampaignSent =
                 rawCampaignLeads.filter(
                   (lead) =>
                     lead.outreachSentAtMs > 0 ||
@@ -3738,15 +3742,28 @@ function ActiveCampaignsCard({
                     ),
                 ).length;
 
+              const campaignSent =
+                Math.max(
+                  canonicalCampaignSent,
+                  campaign.dmsSent,
+                );
+
+              const campaignLeadCount =
+                Math.max(
+                  rawCampaignLeads.length,
+                  campaign.leadsFound,
+                  campaignSent,
+                );
+
               const progress =
-                rawCampaignLeads.length > 0
+                campaignLeadCount > 0
                   ? Math.max(
                       1,
                       Math.min(
                         100,
                         (
                           campaignSent /
-                          rawCampaignLeads.length
+                          campaignLeadCount
                         ) * 100,
                       ),
                     )
@@ -5097,6 +5114,8 @@ type AdminDmOutreachRow = {
   status: string;
   active: boolean;
   sent: number;
+  alreadyContacted: number;
+  couldNotSend: number;
   replies: number;
   interested: number;
   updatedAtMs: number;
@@ -5111,6 +5130,8 @@ type AdminDmOutreachBaseRow = {
   campaignCount: number;
   activeCampaignCount: number;
   sent: number;
+  alreadyContacted: number;
+  couldNotSend: number;
   replies: number;
   interested: number;
   updatedAtMs: number;
@@ -6005,6 +6026,8 @@ const adminDmCss = `
     minmax(105px,.7fr)
     minmax(92px,.6fr)
     64px
+    104px
+    100px
     64px
     78px
     82px
@@ -6132,7 +6155,7 @@ const adminDmCss = `
 
   .admin-dm-table-head,
   .admin-dm-row {
-    min-width:980px;
+    min-width:1180px;
   }
 
   .admin-dm-best-head,
@@ -6337,11 +6360,45 @@ function AdminDmOutreachOverview() {
                 ),
               ]);
 
-            const workspaceSentLeadIdsByCampaign =
+            type AdminLeadOutcomeSets = {
+              sent: Set<string>;
+              alreadyContacted: Set<string>;
+              couldNotSend: Set<string>;
+            };
+
+            const workspaceOutcomeByCampaign =
               new Map<
                 string,
-                Set<string>
+                AdminLeadOutcomeSets
               >();
+
+            const getWorkspaceOutcomeSets = (
+              campaignId: string,
+            ) => {
+              const existing =
+                workspaceOutcomeByCampaign.get(
+                  campaignId,
+                );
+
+              if (existing) {
+                return existing;
+              }
+
+              const created: AdminLeadOutcomeSets = {
+                sent: new Set<string>(),
+                alreadyContacted:
+                  new Set<string>(),
+                couldNotSend:
+                  new Set<string>(),
+              };
+
+              workspaceOutcomeByCampaign.set(
+                campaignId,
+                created,
+              );
+
+              return created;
+            };
 
             workspaceLeadsSnapshot.docs.forEach(
               (leadDocument) => {
@@ -6351,9 +6408,27 @@ function AdminDmOutreachOverview() {
                     unknown
                   >;
 
+                const campaignId =
+                  cleanDashboardString(
+                    data.campaignId,
+                  ) ||
+                  cleanDashboardString(
+                    data.everContactedCampaignId,
+                  );
+
+                if (!campaignId) {
+                  return;
+                }
+
                 const status =
                   normalizeDashboardOutreachStatus(
                     data.outreachStatus,
+                  );
+
+                const failureCode =
+                  cleanDashboardString(
+                    data.outreachFailureCode ||
+                      data.failureCode,
                   );
 
                 const actualSendAtMs =
@@ -6374,41 +6449,51 @@ function AdminDmOutreachOverview() {
                       ),
                   );
 
+                const outcome =
+                  getWorkspaceOutcomeSets(
+                    campaignId,
+                  );
+
                 if (
-                  actualSendAtMs <= 0 &&
-                  !isDashboardSentOutreachStatus(
+                  actualSendAtMs > 0 ||
+                  isDashboardSentOutreachStatus(
                     status,
                   )
                 ) {
-                  return;
-                }
-
-                const campaignId =
-                  cleanDashboardString(
-                    data.campaignId,
-                  ) ||
-                  cleanDashboardString(
-                    data.everContactedCampaignId,
+                  outcome.sent.add(
+                    leadDocument.id,
                   );
-
-                if (!campaignId) {
                   return;
                 }
 
-                const ids =
-                  workspaceSentLeadIdsByCampaign.get(
-                    campaignId,
+                if (
+                  isDashboardAlreadyContactedStatus(
+                    status,
+                    failureCode,
                   ) ||
-                  new Set<string>();
+                  data.linkedinPreviouslyInvited ===
+                    true ||
+                  data.linkedinDoNotResend ===
+                    true
+                ) {
+                  outcome.alreadyContacted.add(
+                    leadDocument.id,
+                  );
+                  return;
+                }
 
-                ids.add(
-                  leadDocument.id,
-                );
-
-                workspaceSentLeadIdsByCampaign.set(
-                  campaignId,
-                  ids,
-                );
+                if (
+                  isDashboardCouldNotSendStatus(
+                    status,
+                    data.outreachFailurePermanent ===
+                      true,
+                    failureCode,
+                  )
+                ) {
+                  outcome.couldNotSend.add(
+                    leadDocument.id,
+                  );
+                }
               },
             );
 
@@ -6456,12 +6541,24 @@ function AdminDmOutreachOverview() {
                   ),
                 ]);
 
+              const workspaceOutcome =
+                getWorkspaceOutcomeSets(
+                  campaign.id,
+                );
+
               const canonicalSentLeadIds =
                 new Set<string>(
-                  workspaceSentLeadIdsByCampaign.get(
-                    campaign.id,
-                  ) ||
-                    [],
+                  workspaceOutcome.sent,
+                );
+
+              const alreadyContactedLeadIds =
+                new Set<string>(
+                  workspaceOutcome.alreadyContacted,
+                );
+
+              const couldNotSendLeadIds =
+                new Set<string>(
+                  workspaceOutcome.couldNotSend,
                 );
 
               campaignLeadsSnapshot.docs.forEach(
@@ -6475,6 +6572,12 @@ function AdminDmOutreachOverview() {
                   const status =
                     normalizeDashboardOutreachStatus(
                       data.outreachStatus,
+                    );
+
+                  const failureCode =
+                    cleanDashboardString(
+                      data.outreachFailureCode ||
+                        data.failureCode,
                     );
 
                   const actualSendAtMs =
@@ -6504,6 +6607,36 @@ function AdminDmOutreachOverview() {
                     canonicalSentLeadIds.add(
                       leadDocument.id,
                     );
+                    return;
+                  }
+
+                  if (
+                    isDashboardAlreadyContactedStatus(
+                      status,
+                      failureCode,
+                    ) ||
+                    data.linkedinPreviouslyInvited ===
+                      true ||
+                    data.linkedinDoNotResend ===
+                      true
+                  ) {
+                    alreadyContactedLeadIds.add(
+                      leadDocument.id,
+                    );
+                    return;
+                  }
+
+                  if (
+                    isDashboardCouldNotSendStatus(
+                      status,
+                      data.outreachFailurePermanent ===
+                        true,
+                      failureCode,
+                    )
+                  ) {
+                    couldNotSendLeadIds.add(
+                      leadDocument.id,
+                    );
                   }
                 },
               );
@@ -6516,40 +6649,92 @@ function AdminDmOutreachOverview() {
                       unknown
                     >;
 
-                  if (
-                    !isDashboardSentOutreachStatus(
-                      data.status ||
-                        data.outreachStatus,
-                    )
-                  ) {
-                    return;
-                  }
-
-                  canonicalSentLeadIds.add(
+                  const leadId =
                     cleanDashboardString(
                       data.leadId,
                     ) ||
-                      outreachDocument.id,
+                    outreachDocument.id;
+
+                  const status =
+                    normalizeDashboardOutreachStatus(
+                      data.status ||
+                        data.outreachStatus,
+                    );
+
+                  const failureCode =
+                    cleanDashboardString(
+                      data.failureCode,
+                    );
+
+                  if (
+                    isDashboardSentOutreachStatus(
+                      status,
+                    )
+                  ) {
+                    canonicalSentLeadIds.add(
+                      leadId,
+                    );
+                    return;
+                  }
+
+                  if (
+                    isDashboardAlreadyContactedStatus(
+                      status,
+                      failureCode,
+                    )
+                  ) {
+                    alreadyContactedLeadIds.add(
+                      leadId,
+                    );
+                    return;
+                  }
+
+                  if (
+                    isDashboardCouldNotSendStatus(
+                      status,
+                      data.permanent === true ||
+                        data.outreachFailurePermanent ===
+                          true,
+                      failureCode,
+                    )
+                  ) {
+                    couldNotSendLeadIds.add(
+                      leadId,
+                    );
+                  }
+                },
+              );
+
+              // One lead can only count once.
+              canonicalSentLeadIds.forEach(
+                (leadId) => {
+                  alreadyContactedLeadIds.delete(
+                    leadId,
+                  );
+                  couldNotSendLeadIds.delete(
+                    leadId,
                   );
                 },
               );
 
-              const hasCanonicalEvidence =
-                campaignLeadsSnapshot.size >
-                  0 ||
-                campaignOutreachSnapshot.size >
-                  0 ||
-                (
-                  workspaceSentLeadIdsByCampaign.get(
-                    campaign.id,
-                  )?.size ||
-                  0
-                ) > 0;
+              alreadyContactedLeadIds.forEach(
+                (leadId) => {
+                  couldNotSendLeadIds.delete(
+                    leadId,
+                  );
+                },
+              );
 
+              /*
+               * Critical fix:
+               * canonical audit state must never erase an already-persisted
+               * successful campaign count.
+               */
               const canonicalSent =
-                hasCanonicalEvidence
-                  ? canonicalSentLeadIds.size
-                  : campaign.dmsSent;
+                Math.max(
+                  canonicalSentLeadIds.size,
+                  campaign.dmsSent,
+                );
 
               nextRows.push({
                 id:
@@ -6569,6 +6754,10 @@ function AdminDmOutreachOverview() {
                   campaign.active,
                 sent:
                   canonicalSent,
+                alreadyContacted:
+                  alreadyContactedLeadIds.size,
+                couldNotSend:
+                  couldNotSendLeadIds.size,
                 replies:
                   campaign.replies,
                 interested:
@@ -6576,6 +6765,7 @@ function AdminDmOutreachOverview() {
                 updatedAtMs:
                   campaign.updatedAtMs,
               });
+
             }
           }
         }
@@ -6665,6 +6855,10 @@ function AdminDmOutreachOverview() {
               activeCampaignCount:
                 row.active ? 1 : 0,
               sent: row.sent,
+              alreadyContacted:
+                row.alreadyContacted,
+              couldNotSend:
+                row.couldNotSend,
               replies: row.replies,
               interested:
                 row.interested,
@@ -6682,6 +6876,10 @@ function AdminDmOutreachOverview() {
         current.activeCampaignCount +=
           row.active ? 1 : 0;
         current.sent += row.sent;
+        current.alreadyContacted +=
+          row.alreadyContacted;
+        current.couldNotSend +=
+          row.couldNotSend;
         current.replies += row.replies;
         current.interested +=
           row.interested;
@@ -7575,6 +7773,8 @@ function AdminDmOutreachOverview() {
               <span>Campaigns</span>
               <span>Status</span>
               <span>Sent</span>
+              <span>Already contacted</span>
+              <span>Could not send</span>
               <span>Replies</span>
               <span>Interested</span>
               <span>Reply rate</span>
@@ -7653,6 +7853,14 @@ function AdminDmOutreachOverview() {
 
                       <span className="admin-dm-number">
                         {base.sent}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {base.alreadyContacted}
+                      </span>
+
+                      <span className="admin-dm-number">
+                        {base.couldNotSend}
                       </span>
 
                       <span className="admin-dm-number">

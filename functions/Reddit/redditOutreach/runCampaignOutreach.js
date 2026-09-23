@@ -70,7 +70,8 @@ const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 60 * 60 * 1000;
  * Applies across campaigns using the same connected Reddit account.
  */
 const REDDIT_OUTBOUND_DAILY_LIMIT = 48;
-const REDDIT_OUTREACH_SCHEDULE = "every 30 minutes";
+const REDDIT_OUTREACH_SCHEDULE = "every 5 minutes";
+const REDDIT_OUTREACH_MIN_SUCCESS_INTERVAL_MS = 30 * 60 * 1000;
 const OUTREACH_CANDIDATE_SCAN_LIMIT = 50;
 const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 
@@ -81,8 +82,9 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
  *
  * - Campaign creation calls runRedditCampaignOutreachNow immediately, so
  *   prospect #1 is contacted right away.
- * - The scheduler runs every 30 minutes, so prospect #2, #3, ... are contacted
- *   one per scheduled run.
+ * - The scheduler wakes every 5 minutes so transient provider/generation failures
+ *   can retry quickly. A separate success-cadence gate guarantees that successful
+ *   DMs remain at least 30 minutes apart.
  * - The 48/day value above remains the hard account-level ceiling.
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
@@ -5783,6 +5785,34 @@ async function processCampaignOutreachCandidate({
   }
 }
 
+function getMostRecentCampaignOutreachAtMs(campaigns) {
+  return campaigns.reduce((latest, campaignDocument) => {
+    const data = campaignDocument?.data?.() || {};
+    return Math.max(
+      latest,
+      getTimestampMillis(data.lastOutreachAt)
+    );
+  }, 0);
+}
+
+function getRedditSuccessfulSendCadenceWaitMs(
+  campaigns,
+  nowMs = Date.now()
+) {
+  const lastSuccessAtMs =
+    getMostRecentCampaignOutreachAtMs(campaigns);
+
+  if (!lastSuccessAtMs) {
+    return 0;
+  }
+
+  return Math.max(
+    0,
+    REDDIT_OUTREACH_MIN_SUCCESS_INTERVAL_MS -
+      (nowMs - lastSuccessAtMs)
+  );
+}
+
 async function processWorkspaceRedditCampaignOutreach({
   context,
   apiKey,
@@ -5901,6 +5931,40 @@ async function processWorkspaceRedditCampaignOutreach({
       campaignId:
         campaignId ||
         bootstrap?.campaignRef?.id ||
+        undefined,
+      organisationId,
+      workspaceId,
+      accountId,
+      bootstrap,
+      results: [],
+    };
+  }
+
+  /*
+   * The scheduled worker wakes every 5 minutes so temporary provider or AI
+   * failures do not cost a full 30-minute cycle. Successful sends are still
+   * hard-gated to one per 30 minutes for this workspace. This also prevents
+   * repeated Run-now clicks from accidentally accelerating outreach.
+   */
+  const cadenceWaitMs =
+    getRedditSuccessfulSendCadenceWaitMs(
+      campaigns
+    );
+
+  if (cadenceWaitMs > 0) {
+    return {
+      sent: false,
+      sentCount: 0,
+      failedCount: 0,
+      completedCount: 0,
+      skipped: true,
+      reason: "reddit_success_cadence_wait",
+      retryAfterMs: cadenceWaitMs,
+      nextEligibleAtMs:
+        Date.now() + cadenceWaitMs,
+      campaignId:
+        campaignId ||
+        campaigns[0]?.id ||
         undefined,
       organisationId,
       workspaceId,

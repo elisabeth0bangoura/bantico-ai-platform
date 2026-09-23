@@ -236,6 +236,7 @@ const {
 // LinkedIn lead discovery
 const {
   discoverLinkedInLeads,
+  runLinkedInLeadDiscoveryAutopilot,
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // LinkedIn send message
@@ -244,6 +245,7 @@ const {
   releaseLinkedInMessageQuota,
   getLinkedInMessageQuota,
   sendLinkedInMessage,
+  runLinkedInDirectOutreachAutopilot,
 } = require("./LinkedIn/LinkedinSendMessage");
 
 // LinkedIn inbox
@@ -333,14 +335,16 @@ module.exports = {
   // LinkedIn Inbox
   syncLinkedInInbox,
 
-  // LinkedIn Send message
+  // LinkedIn Send message + continuous direct-outreach worker
   reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
   getLinkedInMessageQuota,
   sendLinkedInMessage,
+  runLinkedInDirectOutreachAutopilot,
 
-  // LinkedIn Discover
+  // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,
+  runLinkedInLeadDiscoveryAutopilot,
 
   // LinkedIn account
   connectLinkedInAccount,

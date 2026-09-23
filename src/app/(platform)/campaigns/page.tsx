@@ -43,6 +43,7 @@ type Campaign = {
   platform: CampaignPlatform;
   description: string;
   status: CampaignStatus;
+  autopilot: boolean;
   leads: number;
   sent: number;
   replies: number;
@@ -744,6 +745,8 @@ function mapCampaignDocument(
       readString(data.goal) ||
       `${platform === "linkedin" ? "LinkedIn" : "Reddit"} customer acquisition campaign`,
     status,
+    autopilot:
+      data.autopilot === true,
     leads: readCampaignNumber(
       data.leadsFound ??
       data.leads ??
@@ -786,6 +789,150 @@ type CampaignLeadProfile = {
 };
 
 
+type WorkspaceLeadContactState = {
+  id: string;
+  campaignId: string;
+  everContactedCampaignId: string;
+  outreachStatus: string;
+  outreachSentAtMs: number;
+  everContactedAtMs: number;
+  linkedinInviteSentAtMs: number;
+  automatedOpenerSentAtMs: number;
+  lastOutgoingMessageAtMs: number;
+  linkedinDoNotResend: boolean;
+  linkedinPreviouslyInvited: boolean;
+};
+
+type CampaignOutreachState = {
+  loaded: boolean;
+  total: number;
+  auditedLeadIds: string[];
+  sentLeadIds: string[];
+  skippedLeadIds: string[];
+  lastActiveAtMs: number;
+};
+
+function normalizeOutreachStatus(
+  value: unknown,
+) {
+  return readString(value)
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function isSuccessfulFirstTouchStatus(
+  value: unknown,
+) {
+  const status =
+    normalizeOutreachStatus(
+      value,
+    );
+
+  if (!status) return false;
+
+  return [
+    "sent",
+    "delivered",
+    "success",
+    "succeeded",
+    "message_sent",
+    "dm_sent",
+    "request_sent",
+    "requested",
+    "connection_requested",
+    "connection_request_sent",
+    "invitation_sent",
+    "invite_sent",
+    "connection_pending",
+    "awaiting_reply",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ].includes(status);
+}
+
+function isSkippedOutreachStatus(
+  value: unknown,
+) {
+  const status =
+    normalizeOutreachStatus(
+      value,
+    );
+
+  return (
+    status === "skipped" ||
+    status === "skipped_already_contacted" ||
+    status === "already_contacted" ||
+    status === "connection_request_failed"
+  );
+}
+
+function mapWorkspaceLeadContactState(
+  id: string,
+  data: DocumentData,
+): WorkspaceLeadContactState {
+  return {
+    id,
+    campaignId:
+      readString(data.campaignId),
+    everContactedCampaignId:
+      readString(
+        data.everContactedCampaignId,
+      ),
+    outreachStatus:
+      normalizeOutreachStatus(
+        data.outreachStatus,
+      ),
+    outreachSentAtMs:
+      toMillis(
+        data.outreachSentAt ||
+          data.sentAt ||
+          data.lastOutreachAt,
+      ),
+    everContactedAtMs:
+      toMillis(data.everContactedAt),
+    linkedinInviteSentAtMs:
+      toMillis(
+        data.linkedinInviteSentAt,
+      ),
+    automatedOpenerSentAtMs:
+      toMillis(
+        data.automatedOpenerSentAt,
+      ),
+    lastOutgoingMessageAtMs:
+      toMillis(
+        data.lastOutgoingMessageAt,
+      ),
+    linkedinDoNotResend:
+      data.linkedinDoNotResend === true,
+    linkedinPreviouslyInvited:
+      data.linkedinPreviouslyInvited ===
+      true,
+  };
+}
+
+function workspaceLeadWasContacted(
+  lead:
+    | WorkspaceLeadContactState
+    | undefined,
+) {
+  if (!lead) return false;
+
+  return (
+    lead.outreachSentAtMs > 0 ||
+    lead.everContactedAtMs > 0 ||
+    lead.linkedinInviteSentAtMs > 0 ||
+    lead.automatedOpenerSentAtMs > 0 ||
+    lead.lastOutgoingMessageAtMs > 0 ||
+    lead.linkedinPreviouslyInvited ||
+    isSuccessfulFirstTouchStatus(
+      lead.outreachStatus,
+    )
+  );
+}
+
 type CampaignChatMessage = {
   id: string;
   text: string;
@@ -811,41 +958,13 @@ type CampaignOutreachCompletion = {
   total: number;
   sent: number;
   complete: boolean;
+  leadIds: string[];
+  contactedLeadIds: string[];
 };
 
 function isCampaignLeadContactedStatus(value: unknown) {
-  const status = readString(value)
-    .toLowerCase()
-    .replace(/[\s-]+/g, "_");
-
-  if (!status) return false;
-
-  if (
-    status === "sent" ||
-    status === "replied" ||
-    status === "interested" ||
-    status === "qualified" ||
-    status === "meeting" ||
-    status === "booked" ||
-    status === "message_sent" ||
-    status === "dm_sent" ||
-    status === "request_sent" ||
-    status === "requested" ||
-    status === "connection_requested" ||
-    status === "connection_request_sent" ||
-    status === "invitation_sent" ||
-    status === "invite_sent"
-  ) {
-    return true;
-  }
-
-  return (
-    status.includes("request") &&
-    (
-      status.includes("sent") ||
-      status.includes("requested") ||
-      status.includes("pending")
-    )
+  return isSuccessfulFirstTouchStatus(
+    value,
   );
 }
 
@@ -4334,6 +4453,16 @@ export default function CampaignsPage() {
     useState<CampaignLeadProfile[]>([]);
 
   const [
+    workspaceLeadContactById,
+    setWorkspaceLeadContactById,
+  ] = useState<Record<string, WorkspaceLeadContactState>>({});
+
+  const [
+    campaignOutreachByCampaign,
+    setCampaignOutreachByCampaign,
+  ] = useState<Record<string, CampaignOutreachState>>({});
+
+  const [
     campaignLocalLeadsByCampaign,
     setCampaignLocalLeadsByCampaign,
   ] = useState<Record<string, CampaignLeadProfile[]>>({});
@@ -4497,6 +4626,8 @@ export default function CampaignsPage() {
     setCampaigns([]);
     setPayments([]);
     setCampaignLeadProfiles([]);
+    setWorkspaceLeadContactById({});
+    setCampaignOutreachByCampaign({});
     setCampaignLocalLeadsByCampaign({});
     setCampaignCompletionByCampaign({});
     setCampaignChatActivity({});
@@ -4956,11 +5087,28 @@ export default function CampaignsPage() {
           .map((document) => mapCampaignLeadDocument(document))
           .filter(Boolean) as CampaignLeadProfile[];
 
+        const contactById =
+          Object.fromEntries(
+            snapshot.docs.map(
+              (document) => [
+                document.id,
+                mapWorkspaceLeadContactState(
+                  document.id,
+                  document.data(),
+                ),
+              ],
+            ),
+          );
+
         setCampaignLeadProfiles(profiles);
+        setWorkspaceLeadContactById(
+          contactById,
+        );
       },
       (error) => {
         console.error("Could not load campaign lead profiles:", error);
         setCampaignLeadProfiles([]);
+        setWorkspaceLeadContactById({});
       },
     );
   }, [
@@ -4969,113 +5117,413 @@ export default function CampaignsPage() {
     workspaceContext?.workspaceId,
   ]);
 
-  /*
-   * Campaign completion source of truth:
-   *
-   * /Organisation/{OrganisationId}
-   * /WorkSpace/{WorkSpaceId}
-   * /Campaigns/{CampaignId}
-   * /Leads/{LeadId}
-   *
-   * IMPORTANT:
-   * Outreach contains only messages that have already been sent. After the
-   * first successful DM it therefore contains exactly one "sent" document,
-   * which must NOT make a multi-lead campaign complete.
-   *
-   * A campaign is complete only when EVERY campaign-local Lead has reached a
-   * real terminal outreachStatus. Failed/connection-required, pending, sending,
-   * rate-limited, blocked, or unknown-send Leads must NOT complete a campaign.
-   */
   useEffect(() => {
-    if (!currentUserId || !workspaceContext || campaigns.length === 0) {
-      setCampaignCompletionByCampaign({});
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      campaigns.length === 0
+    ) {
+      setCampaignOutreachByCampaign({});
       return;
     }
 
-    const terminalStatuses = new Set([
-      "sent",
-      "replied",
-      "interested",
-      "meeting",
-      "booked",
-      "skipped",
-    ]);
-
-    const unsubscribers = campaigns.map((campaign) => {
-      const campaignLeadsReference = collection(
-        getWorkspaceRef(workspaceContext),
-        "Campaigns",
-        campaign.id,
-        "Leads",
-      );
-
-      return onSnapshot(
-        campaignLeadsReference,
-        (snapshot) => {
-          const statuses = snapshot.docs.map((document) => {
-            const data = document.data() as DocumentData;
-
-            return readString(
-              data.outreachStatus,
-            ).toLowerCase() || "not_started";
-          });
-
-          const total = statuses.length;
-
-          const contacted = statuses.filter(
-            (status) =>
-              isCampaignLeadContactedStatus(status),
-          ).length;
-
-          const finished = statuses.filter(
-            (status) => terminalStatuses.has(status),
-          ).length;
-
-          const complete =
-            total > 0 &&
-            statuses.every(
-              (status) => terminalStatuses.has(status),
+    const unsubscribers =
+      campaigns.map(
+        (campaign) => {
+          const outreachReference =
+            collection(
+              getWorkspaceRef(
+                workspaceContext,
+              ),
+              "Campaigns",
+              campaign.id,
+              "Outreach",
             );
 
-          setCampaignCompletionByCampaign((current) => ({
-            ...current,
-            [campaign.id]: {
-              loaded: true,
-              total,
-              sent: contacted,
-              complete,
-            },
-          }));
+          return onSnapshot(
+            outreachReference,
+            (snapshot) => {
+              const auditedLeadIds =
+                new Set<string>();
 
-          console.debug(
-            "[Bantico Campaigns] Lead completion check",
-            {
-              campaignId: campaign.id,
-              campaignLeadDocuments: total,
-              contactedCampaignLeads: contacted,
-              finishedCampaignLeads: finished,
-              statuses,
-              complete,
+              const sentLeadIds =
+                new Set<string>();
+
+              const skippedLeadIds =
+                new Set<string>();
+
+              let lastActiveAtMs = 0;
+
+              snapshot.docs.forEach(
+                (document) => {
+                  const data =
+                    document.data() as
+                      DocumentData;
+
+                  const leadId =
+                    readString(
+                      data.leadId,
+                    ) ||
+                    document.id;
+
+                  if (leadId) {
+                    auditedLeadIds.add(
+                      leadId,
+                    );
+                  }
+
+                  const status =
+                    normalizeOutreachStatus(
+                      data.status ||
+                        data.outreachStatus,
+                    );
+
+                  if (
+                    leadId &&
+                    isSuccessfulFirstTouchStatus(
+                      status,
+                    )
+                  ) {
+                    sentLeadIds.add(
+                      leadId,
+                    );
+                  }
+
+                  if (
+                    leadId &&
+                    isSkippedOutreachStatus(
+                      status,
+                    )
+                  ) {
+                    skippedLeadIds.add(
+                      leadId,
+                    );
+                  }
+
+                  lastActiveAtMs =
+                    Math.max(
+                      lastActiveAtMs,
+                      toMillis(
+                        data.requestedAt ||
+                          data.sentAt ||
+                          data.outreachSentAt ||
+                          data.failedAt ||
+                          data.skippedAt ||
+                          data.updatedAt ||
+                          data.createdAt,
+                      ),
+                    );
+                },
+              );
+
+              setCampaignOutreachByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]: {
+                    loaded: true,
+                    total:
+                      auditedLeadIds.size,
+                    auditedLeadIds:
+                      Array.from(
+                        auditedLeadIds,
+                      ),
+                    sentLeadIds:
+                      Array.from(
+                        sentLeadIds,
+                      ),
+                    skippedLeadIds:
+                      Array.from(
+                        skippedLeadIds,
+                      ),
+                    lastActiveAtMs,
+                  },
+                }),
+              );
             },
-          );
-        },
-        (error) => {
-          console.error(
-            `Could not load campaign Leads for ${campaign.id}:`,
-            error,
+            (error) => {
+              console.error(
+                `Could not load campaign Outreach for ${campaign.id}:`,
+                error,
+              );
+            },
           );
         },
       );
-    });
 
     return () => {
-      unsubscribers.forEach((unsubscribe) => unsubscribe());
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
     };
   }, [
     currentUserId,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
     campaigns,
+  ]);
+
+  /*
+   * Canonical campaign metrics.
+   *
+   * We intentionally merge THREE sources:
+   * 1) Campaign/Leads: current queue.
+   * 2) Workspace/Leads: durable contact history that survives campaign delete.
+   * 3) Campaign/Outreach: provider/audit history for the campaign.
+   *
+   * This prevents the UI from dropping back to 0 after the autopilot campaign
+   * is stopped/recreated while the workspace still correctly remembers who was
+   * already contacted.
+   */
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      campaigns.length === 0
+    ) {
+      setCampaignCompletionByCampaign({});
+      setCampaignLocalLeadsByCampaign({});
+      return;
+    }
+
+    const unsubscribers =
+      campaigns.map(
+        (campaign) => {
+          const campaignLeadsReference =
+            collection(
+              getWorkspaceRef(
+                workspaceContext,
+              ),
+              "Campaigns",
+              campaign.id,
+              "Leads",
+            );
+
+          return onSnapshot(
+            campaignLeadsReference,
+            (snapshot) => {
+              const localProfiles =
+                snapshot.docs
+                  .map((document) =>
+                    mapCampaignLeadDocument(
+                      document,
+                      campaign.id,
+                    ),
+                  )
+                  .filter(Boolean) as
+                  CampaignLeadProfile[];
+
+              setCampaignLocalLeadsByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    localProfiles,
+                }),
+              );
+
+              const outreach =
+                campaignOutreachByCampaign[
+                  campaign.id
+                ];
+
+              const allLeadIds =
+                new Set<string>();
+
+              const contactedLeadIds =
+                new Set<string>();
+
+              const terminalLeadIds =
+                new Set<string>();
+
+              // Current campaign queue.
+              snapshot.docs.forEach(
+                (document) => {
+                  const leadId =
+                    document.id;
+
+                  const data =
+                    document.data() as
+                      DocumentData;
+
+                  const localStatus =
+                    normalizeOutreachStatus(
+                      data.outreachStatus ||
+                        data.status,
+                    );
+
+                  allLeadIds.add(
+                    leadId,
+                  );
+
+                  const workspaceLead =
+                    workspaceLeadContactById[
+                      leadId
+                    ];
+
+                  const contacted =
+                    isCampaignLeadContactedStatus(
+                      localStatus,
+                    ) ||
+                    toMillis(
+                      data.outreachSentAt ||
+                        data.sentAt ||
+                        data.linkedinInviteSentAt ||
+                        data.everContactedAt,
+                    ) > 0 ||
+                    workspaceLeadWasContacted(
+                      workspaceLead,
+                    );
+
+                  if (contacted) {
+                    contactedLeadIds.add(
+                      leadId,
+                    );
+                  }
+
+                  const terminal =
+                    contacted ||
+                    localStatus ===
+                      "skipped" ||
+                    localStatus ===
+                      "skipped_already_contacted" ||
+                    localStatus ===
+                      "already_contacted" ||
+                    (
+                      localStatus ===
+                        "connection_request_failed" &&
+                      data.outreachFailurePermanent ===
+                        true
+                    );
+
+                  if (terminal) {
+                    terminalLeadIds.add(
+                      leadId,
+                    );
+                  }
+                },
+              );
+
+              // Durable workspace history related to this persistent campaign.
+              Object.values(
+                workspaceLeadContactById,
+              ).forEach(
+                (lead) => {
+                  const belongsToCampaign =
+                    lead.everContactedCampaignId ===
+                      campaign.id ||
+                    lead.campaignId ===
+                      campaign.id;
+
+                  if (!belongsToCampaign) {
+                    return;
+                  }
+
+                  allLeadIds.add(
+                    lead.id,
+                  );
+
+                  if (
+                    workspaceLeadWasContacted(
+                      lead,
+                    )
+                  ) {
+                    contactedLeadIds.add(
+                      lead.id,
+                    );
+                    terminalLeadIds.add(
+                      lead.id,
+                    );
+                  }
+                },
+              );
+
+              // Campaign audit history.
+              outreach?.auditedLeadIds.forEach(
+                (leadId) =>
+                  allLeadIds.add(
+                    leadId,
+                  ),
+              );
+
+              outreach?.sentLeadIds.forEach(
+                (leadId) => {
+                  contactedLeadIds.add(
+                    leadId,
+                  );
+                  terminalLeadIds.add(
+                    leadId,
+                  );
+                },
+              );
+
+              outreach?.skippedLeadIds.forEach(
+                (leadId) => {
+                  terminalLeadIds.add(
+                    leadId,
+                  );
+                },
+              );
+
+              const total =
+                allLeadIds.size;
+
+              const sent =
+                contactedLeadIds.size;
+
+              /*
+               * An autopilot campaign is persistent for the monthly run.
+               * Finishing the CURRENT batch must not make the frontend mark the
+               * campaign completed. The backend refills it.
+               */
+              const complete =
+                !campaign.autopilot &&
+                total > 0 &&
+                terminalLeadIds.size >=
+                  total;
+
+              setCampaignCompletionByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]: {
+                    loaded: true,
+                    total,
+                    sent,
+                    complete,
+                    leadIds:
+                      Array.from(
+                        allLeadIds,
+                      ),
+                    contactedLeadIds:
+                      Array.from(
+                        contactedLeadIds,
+                      ),
+                  },
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `Could not load campaign Leads for ${campaign.id}:`,
+                error,
+              );
+            },
+          );
+        },
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    currentUserId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+    campaigns,
+    workspaceLeadContactById,
+    campaignOutreachByCampaign,
   ]);
 
   const campaignsWithRealOutcomes =
@@ -5289,19 +5737,45 @@ export default function CampaignsPage() {
 
             const resolvedStatus: CampaignStatus =
               campaign.status === "completed" ||
-              finishedByLeadState
+              (
+                !campaign.autopilot &&
+                finishedByLeadState
+              )
                 ? "completed"
                 : campaign.status;
+
+            const liveLeadCount =
+              completionCheck?.loaded
+                ? completionCheck.total
+                : campaign.leads;
 
             const liveSentCount =
               completionCheck?.loaded
                 ? completionCheck.sent
                 : campaign.sent;
 
+            const outreachLastActiveAtMs =
+              campaignOutreachByCampaign[
+                campaign.id
+              ]?.lastActiveAtMs || 0;
+
+            const resolvedUpdatedAtMs =
+              Math.max(
+                campaign.updatedAtMs,
+                outreachLastActiveAtMs,
+              );
+
             return {
               ...campaign,
               status: resolvedStatus,
+              leads: liveLeadCount,
               sent: liveSentCount,
+              updatedAtMs:
+                resolvedUpdatedAtMs,
+              lastActive:
+                formatCampaignRelativeTime(
+                  resolvedUpdatedAtMs,
+                ),
               replies:
                 repliedByCampaign.get(
                   campaign.id,
@@ -5323,6 +5797,7 @@ export default function CampaignsPage() {
         campaignLeadProfiles,
         campaignCompletionByCampaign,
         campaignChatActivity,
+        campaignOutreachByCampaign,
       ],
     );
 
@@ -5340,6 +5815,7 @@ export default function CampaignsPage() {
     const newlyCompleted =
       campaignsWithRealOutcomes.filter(
         (campaign) =>
+          !campaign.autopilot &&
           campaign.status ===
             "completed" &&
           rawStatusByCampaignId.get(
@@ -5395,8 +5871,21 @@ export default function CampaignsPage() {
   ]);
 
   const profilesForCampaign = (campaignId: string) => {
-    return campaignLeadProfiles
-      .filter((profile) => profile.campaignId === campaignId)
+    const localProfiles =
+      campaignLocalLeadsByCampaign[
+        campaignId
+      ] || [];
+
+    const profiles =
+      localProfiles.length > 0
+        ? localProfiles
+        : campaignLeadProfiles.filter(
+            (profile) =>
+              profile.campaignId ===
+              campaignId,
+          );
+
+    return profiles
       .sort(
         (first, second) =>
           second.lastActivityAt - first.lastActivityAt,

@@ -83,6 +83,13 @@ type RedditLead = {
   outreachStatus: string;
   campaignId?: string;
   outreachSentAtMs: number;
+  everContactedAtMs: number;
+  linkedinInviteSentAtMs: number;
+  automatedOpenerSentAtMs: number;
+  lastOutgoingMessageAtMs: number;
+  linkedinDoNotResend: boolean;
+  linkedinPreviouslyInvited: boolean;
+  outreachFailurePermanent: boolean;
   createdAtMs: number;
   interactionEvents?: LeadInteractionEvent[];
   matchScore: number;
@@ -96,6 +103,15 @@ type RedditLead = {
   evidence?: LeadEvidence[];
   outreachMessage?: string;
   sourceLeadId?: string;
+};
+
+type CampaignOutreachAudit = {
+  leadId: string;
+  status: string;
+  failureCode: string;
+  permanent: boolean;
+  sentAtMs: number;
+  updatedAtMs: number;
 };
 
 type LeadChatMessage = {
@@ -1179,6 +1195,22 @@ function getCampaignLeadsRef(
   );
 }
 
+function getCampaignOutreachRef(
+  context: BanticoWorkspaceContext,
+  campaignId: string,
+) {
+  return collection(
+    db,
+    "Organisation",
+    context.organisationId,
+    "WorkSpace",
+    context.workspaceId,
+    "Campaigns",
+    campaignId,
+    "Outreach",
+  );
+}
+
 function normalizeRedditUsername(value: string) {
   return value.replace(/^\/?u\//i, "").trim();
 }
@@ -1326,9 +1358,81 @@ function getRedditFallbackAvatar(username: string) {
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
 }
 
+function normalizeOutreachStatus(
+  value: unknown,
+) {
+  return readString(value)
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function isSuccessfulFirstTouchStatus(
+  value: unknown,
+) {
+  const status =
+    normalizeOutreachStatus(
+      value,
+    );
+
+  if (!status) return false;
+
+  return [
+    "sent",
+    "message_sent",
+    "dm_sent",
+    "request_sent",
+    "requested",
+    "connection_requested",
+    "connection_request_sent",
+    "invitation_sent",
+    "invite_sent",
+    "connection_pending",
+    "awaiting_reply",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ].includes(status);
+}
+
+function leadHasDurableContactHistory(
+  lead:
+    | Partial<RedditLead>
+    | null
+    | undefined,
+) {
+  if (!lead) return false;
+
+  return (
+    Number(
+      lead.outreachSentAtMs || 0,
+    ) > 0 ||
+    Number(
+      lead.everContactedAtMs || 0,
+    ) > 0 ||
+    Number(
+      lead.linkedinInviteSentAtMs || 0,
+    ) > 0 ||
+    Number(
+      lead.automatedOpenerSentAtMs || 0,
+    ) > 0 ||
+    Number(
+      lead.lastOutgoingMessageAtMs || 0,
+    ) > 0 ||
+    lead.linkedinPreviouslyInvited ===
+      true ||
+    isSuccessfulFirstTouchStatus(
+      lead.outreachStatus,
+    )
+  );
+}
+
 function deriveLeadStage(data: DocumentData): LeadStage {
   const outreachStatus =
-    readString(data.outreachStatus).toLowerCase();
+    normalizeOutreachStatus(
+      data.outreachStatus,
+    );
 
   if (
     outreachStatus.includes("meeting") ||
@@ -1352,7 +1456,13 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Replied";
   }
 
-  if (outreachStatus === "sent") {
+  if (
+    [
+      "sent",
+      "message_sent",
+      "dm_sent",
+    ].includes(outreachStatus)
+  ) {
     return "Sent";
   }
 
@@ -1360,23 +1470,63 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Sending";
   }
 
-  if (outreachStatus === "connection_requested") {
+  if (
+    [
+      "request_sent",
+      "requested",
+      "connection_requested",
+      "connection_request_sent",
+      "invitation_sent",
+      "invite_sent",
+      "connection_pending",
+    ].includes(outreachStatus)
+  ) {
     return "Connection request sent";
+  }
+
+  if (
+    outreachStatus ===
+      "already_contacted" ||
+    outreachStatus ===
+      "skipped_already_contacted" ||
+    data.linkedinPreviouslyInvited ===
+      true ||
+    data.linkedinDoNotResend ===
+      true
+  ) {
+    return "Already contacted";
+  }
+
+  if (
+    outreachStatus === "skipped" ||
+    outreachStatus === "could_not_send" ||
+    (
+      outreachStatus ===
+        "connection_request_failed" &&
+      data.outreachFailurePermanent ===
+        true
+    )
+  ) {
+    return "Could not send";
   }
 
   /*
    * Provider/transport failures are technical states, not customer-facing
-   * lifecycle stages. Keep the real outreachStatus on the Lead for backend
-   * retry/debugging, but show the prospect as Not sent until a DM is actually
-   * confirmed sent.
+   * lifecycle stages. Keep the real outreachStatus for backend debugging but
+   * do not mislabel them as a successful send.
    */
   if (
     outreachStatus === "failed" ||
-    outreachStatus === "connection_required" ||
-    outreachStatus === "connection_request_failed" ||
-    outreachStatus === "send_blocked" ||
-    outreachStatus === "send_unknown" ||
-    outreachStatus === "rate_limited"
+    outreachStatus ===
+      "connection_required" ||
+    outreachStatus ===
+      "connection_request_failed" ||
+    outreachStatus ===
+      "send_blocked" ||
+    outreachStatus ===
+      "send_unknown" ||
+    outreachStatus ===
+      "rate_limited"
   ) {
     return "Not sent";
   }
@@ -1594,6 +1744,30 @@ function mapRedditLeadDocument(
           data.sentAt ||
           data.lastOutreachAt,
       ),
+    everContactedAtMs:
+      toMillis(
+        data.everContactedAt,
+      ),
+    linkedinInviteSentAtMs:
+      toMillis(
+        data.linkedinInviteSentAt,
+      ),
+    automatedOpenerSentAtMs:
+      toMillis(
+        data.automatedOpenerSentAt,
+      ),
+    lastOutgoingMessageAtMs:
+      toMillis(
+        data.lastOutgoingMessageAt,
+      ),
+    linkedinDoNotResend:
+      data.linkedinDoNotResend === true,
+    linkedinPreviouslyInvited:
+      data.linkedinPreviouslyInvited ===
+      true,
+    outreachFailurePermanent:
+      data.outreachFailurePermanent ===
+      true,
     createdAtMs:
       toMillis(data.createdAt),
     matchScore:
@@ -1968,32 +2142,70 @@ function normalizeStage(stage: LeadStage) {
 }
 
 function displayStage(stage: LeadStage) {
-  const normalized = normalizeStage(stage);
+  const normalized =
+    normalizeStage(stage);
 
-  if (normalized === "qualified") return "Interested";
-  if (normalized === "meeting") return "Meeting";
-  if (normalized === "replied") return "Replied";
-  if (normalized === "sent") return "Sent";
-  if (normalized === "sending") return "Sending";
+  if (normalized === "qualified") {
+    return "Interested";
+  }
+
+  if (normalized === "meeting") {
+    return "Meeting";
+  }
+
+  if (normalized === "replied") {
+    return "Replied";
+  }
+
+  if (normalized === "sent") {
+    return "Sent";
+  }
+
+  if (normalized === "sending") {
+    return "Sending";
+  }
+
   if (
-    normalized === "connection requested" ||
-    normalized === "connection request sent"
+    normalized ===
+      "connection requested" ||
+    normalized ===
+      "connection request sent"
   ) {
     return "Connection request sent";
   }
+
+  if (
+    normalized ===
+      "already contacted"
+  ) {
+    return "Already contacted";
+  }
+
+  if (
+    normalized === "skipped" ||
+    normalized === "could not send"
+  ) {
+    return "Could not send";
+  }
+
   if (
     normalized === "failed" ||
-    normalized === "send_blocked" ||
-    normalized === "send_unknown" ||
-    normalized === "rate_limited"
+    normalized ===
+      "send_blocked" ||
+    normalized ===
+      "send_unknown" ||
+    normalized ===
+      "rate_limited"
   ) {
     return "Not sent";
   }
+
   if (
     normalized === "new lead" ||
     normalized === "new" ||
     normalized === "found" ||
-    normalized === "not_started" ||
+    normalized ===
+      "not_started" ||
     normalized === "not started" ||
     normalized === "not sent"
   ) {
@@ -2009,7 +2221,17 @@ function outreachLifecycleRank(stage: LeadStage) {
   if (normalized === "meeting") return 6;
   if (normalized === "qualified" || normalized === "interested") return 5;
   if (normalized === "replied") return 4;
-  if (normalized === "sent") return 3;
+  if (
+    normalized === "sent" ||
+    normalized ===
+      "connection requested" ||
+    normalized ===
+      "connection request sent" ||
+    normalized ===
+      "already contacted"
+  ) {
+    return 3;
+  }
   if (normalized === "sending") return 2;
   /* Technical failure states never promote the visible sales lifecycle. */
   return 0;
@@ -2422,6 +2644,13 @@ export default function CampaignLeadsPage() {
   >({});
 
   const [
+    campaignOutreachByLeadId,
+    setCampaignOutreachByLeadId,
+  ] = useState<
+    Record<string, CampaignOutreachAudit>
+  >({});
+
+  const [
     leadChatActivity,
     setLeadChatActivity,
   ] = useState<
@@ -2468,6 +2697,7 @@ export default function CampaignLeadsPage() {
     setCanonicalLeadDetails({});
     setSelectedLead(null);
     setRelationshipStages({});
+    setCampaignOutreachByLeadId({});
     setLeadChatActivity({});
 
     if (
@@ -2681,6 +2911,99 @@ export default function CampaignLeadsPage() {
           error,
         );
         setRedditLeads([]);
+      },
+    );
+  }, [
+    currentUserId,
+    campaignId,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !workspaceContext ||
+      !campaignId
+    ) {
+      setCampaignOutreachByLeadId({});
+      return;
+    }
+
+    const outreachReference =
+      getCampaignOutreachRef(
+        workspaceContext,
+        campaignId,
+      );
+
+    return onSnapshot(
+      outreachReference,
+      (snapshot) => {
+        const next:
+          Record<
+            string,
+            CampaignOutreachAudit
+          > = {};
+
+        snapshot.docs.forEach(
+          (document) => {
+            const data =
+              document.data() as
+                DocumentData;
+
+            const leadId =
+              readString(data.leadId) ||
+              document.id;
+
+            if (!leadId) {
+              return;
+            }
+
+            next[leadId] = {
+              leadId,
+              status:
+                normalizeOutreachStatus(
+                  data.status ||
+                    data.outreachStatus,
+                ),
+              failureCode:
+                readString(
+                  data.failureCode,
+                ),
+              permanent:
+                data.permanent ===
+                  true ||
+                data.outreachFailurePermanent ===
+                  true,
+              sentAtMs:
+                toMillis(
+                  data.requestedAt ||
+                    data.sentAt ||
+                    data.outreachSentAt,
+                ),
+              updatedAtMs:
+                toMillis(
+                  data.sentAt ||
+                    data.requestedAt ||
+                    data.failedAt ||
+                    data.skippedAt ||
+                    data.updatedAt ||
+                    data.createdAt,
+                ),
+            };
+          },
+        );
+
+        setCampaignOutreachByLeadId(
+          next,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaign Leads] Could not load campaign Outreach:",
+          error,
+        );
+        setCampaignOutreachByLeadId({});
       },
     );
   }, [
@@ -3170,6 +3493,40 @@ export default function CampaignLeadsPage() {
         return lead;
       }
 
+      const canonicalContacted =
+        leadHasDurableContactHistory(
+          canonical,
+        );
+
+      const mergedOutreachStatus =
+        isSuccessfulFirstTouchStatus(
+          lead.outreachStatus,
+        )
+          ? lead.outreachStatus
+          : canonicalContacted
+            ? (
+                canonical.outreachStatus &&
+                canonical.outreachStatus !==
+                  "not_started"
+                  ? canonical.outreachStatus
+                  : "already_contacted"
+              )
+            : lead.outreachStatus;
+
+      const mergedStage =
+        canonicalContacted
+          ? deriveLeadStage({
+              outreachStatus:
+                mergedOutreachStatus,
+              linkedinPreviouslyInvited:
+                canonical.linkedinPreviouslyInvited,
+              linkedinDoNotResend:
+                canonical.linkedinDoNotResend,
+              outreachFailurePermanent:
+                canonical.outreachFailurePermanent,
+            })
+          : lead.stage;
+
       return {
         ...lead,
         displayName: lead.displayName || canonical.displayName,
@@ -3228,6 +3585,64 @@ export default function CampaignLeadsPage() {
             : lead.evidence,
         outreachMessage:
           lead.outreachMessage || canonical.outreachMessage,
+
+        stage:
+          mergedStage,
+
+        outreachStatus:
+          mergedOutreachStatus,
+
+        outreachSentAtMs:
+          Math.max(
+            lead.outreachSentAtMs || 0,
+            canonical.outreachSentAtMs || 0,
+          ),
+
+        everContactedAtMs:
+          Math.max(
+            lead.everContactedAtMs || 0,
+            canonical.everContactedAtMs || 0,
+          ),
+
+        linkedinInviteSentAtMs:
+          Math.max(
+            lead.linkedinInviteSentAtMs || 0,
+            canonical.linkedinInviteSentAtMs || 0,
+          ),
+
+        automatedOpenerSentAtMs:
+          Math.max(
+            lead.automatedOpenerSentAtMs || 0,
+            canonical.automatedOpenerSentAtMs || 0,
+          ),
+
+        lastOutgoingMessageAtMs:
+          Math.max(
+            lead.lastOutgoingMessageAtMs || 0,
+            canonical.lastOutgoingMessageAtMs || 0,
+          ),
+
+        linkedinDoNotResend:
+          lead.linkedinDoNotResend ||
+          canonical.linkedinDoNotResend,
+
+        linkedinPreviouslyInvited:
+          lead.linkedinPreviouslyInvited ||
+          canonical.linkedinPreviouslyInvited,
+
+        outreachFailurePermanent:
+          lead.outreachFailurePermanent ||
+          canonical.outreachFailurePermanent,
+
+        lastActivityAt:
+          Math.max(
+            lead.lastActivityAt || 0,
+            canonical.lastActivityAt || 0,
+            canonical.outreachSentAtMs || 0,
+            canonical.everContactedAtMs || 0,
+            canonical.linkedinInviteSentAtMs || 0,
+          ),
+
         sourceLeadId:
           lead.sourceLeadId || canonical.sourceLeadId || canonical.id,
       };
@@ -3241,6 +3656,91 @@ export default function CampaignLeadsPage() {
       );
 
     return evidenceMergedLeads.map((lead) => {
+      const campaignAudit =
+        campaignOutreachByLeadId[
+          lead.sourceLeadId ||
+          lead.id
+        ] ||
+        campaignOutreachByLeadId[
+          lead.id
+        ];
+
+      let auditMergedLead =
+        lead;
+
+      if (campaignAudit) {
+        const auditStatus =
+          campaignAudit.status;
+
+        const auditSaysSent =
+          isSuccessfulFirstTouchStatus(
+            auditStatus,
+          );
+
+        const auditSaysAlreadyContacted =
+          auditStatus ===
+            "skipped_already_contacted" ||
+          auditStatus ===
+            "already_contacted" ||
+          campaignAudit.failureCode ===
+            "linkedin_cannot_resend_yet";
+
+        const auditSaysSkipped =
+          auditStatus === "skipped" ||
+          (
+            auditStatus ===
+              "connection_request_failed" &&
+            campaignAudit.permanent
+          );
+
+        const effectiveStatus =
+          auditSaysSent
+            ? auditStatus
+            : auditSaysAlreadyContacted
+              ? "already_contacted"
+              : auditSaysSkipped
+                ? "could_not_send"
+                : lead.outreachStatus;
+
+        if (
+          auditSaysSent ||
+          auditSaysAlreadyContacted ||
+          auditSaysSkipped
+        ) {
+          auditMergedLead = {
+            ...lead,
+            outreachStatus:
+              effectiveStatus,
+            stage:
+              deriveLeadStage({
+                outreachStatus:
+                  effectiveStatus,
+                linkedinPreviouslyInvited:
+                  auditSaysAlreadyContacted ||
+                  lead.linkedinPreviouslyInvited,
+                linkedinDoNotResend:
+                  auditSaysAlreadyContacted ||
+                  lead.linkedinDoNotResend,
+                outreachFailurePermanent:
+                  auditSaysSkipped ||
+                  lead.outreachFailurePermanent,
+              }),
+            outreachSentAtMs:
+              Math.max(
+                auditMergedLead.outreachSentAtMs || 0,
+                auditSaysSent
+                  ? campaignAudit.sentAtMs
+                  : 0,
+              ),
+            lastActivityAt:
+              Math.max(
+                lead.lastActivityAt || 0,
+                campaignAudit.updatedAtMs || 0,
+              ),
+          };
+        }
+      }
+
       const matchingChat =
         chats
           .filter(
@@ -3265,7 +3765,7 @@ export default function CampaignLeadsPage() {
                 chat.leadId ===
                   lead.id ||
                 chat.username.toLowerCase() ===
-                  lead.username.toLowerCase()
+                  auditMergedLead.username.toLowerCase()
               );
             },
           )
@@ -3300,8 +3800,8 @@ export default function CampaignLeadsPage() {
 
       const realState =
         realLeadStageFromChat(
-          lead,
-          lead.platform === "reddit"
+          auditMergedLead,
+          auditMergedLead.platform === "reddit"
             ? relationshipStages[
                 lead.username.toLowerCase()
               ]
@@ -3311,9 +3811,9 @@ export default function CampaignLeadsPage() {
 
       const interactionEvents: LeadInteractionEvent[] = [];
 
-      if (lead.createdAtMs) {
+      if (auditMergedLead.createdAtMs) {
         interactionEvents.push({
-          atMs: lead.createdAtMs,
+          atMs: auditMergedLead.createdAtMs,
           type: "found",
           label: "Bantico found this lead",
         });
@@ -3332,9 +3832,9 @@ export default function CampaignLeadsPage() {
                 message.source ===
                   "campaign_outreach" ||
                 message.campaignId ===
-                  lead.campaignId ||
+                  auditMergedLead.campaignId ||
                 message.leadId ===
-                  lead.id
+                  auditMergedLead.id
               ),
           )
           .sort(
@@ -3355,10 +3855,10 @@ export default function CampaignLeadsPage() {
 
       if (
         !campaignOutgoingMessages.length &&
-        lead.outreachSentAtMs
+        auditMergedLead.outreachSentAtMs
       ) {
         interactionEvents.push({
-          atMs: lead.outreachSentAtMs,
+          atMs: auditMergedLead.outreachSentAtMs,
           type: "outreach",
           label: "Outreach sent",
         });
@@ -3468,7 +3968,7 @@ export default function CampaignLeadsPage() {
         );
 
       return {
-        ...lead,
+        ...auditMergedLead,
         stage:
           realState.stage,
         outreachStatus:
@@ -3485,6 +3985,7 @@ export default function CampaignLeadsPage() {
     evidenceMergedLeads,
     relationshipStages,
     leadChatActivity,
+    campaignOutreachByLeadId,
   ]);
 
   const filteredLeads = useMemo(() => {
@@ -3501,6 +4002,12 @@ export default function CampaignLeadsPage() {
         view === "sent" &&
         ![
           "sent",
+          "request",
+          "requested",
+          "connection",
+          "invite",
+          "already_contacted",
+          "already contacted",
           "replied",
           "interested",
           "qualified",
@@ -3646,6 +4153,37 @@ export default function CampaignLeadsPage() {
     );
   }
 
+  const campaignSentCount =
+    enrichedLeads.filter(
+      (lead) =>
+        isSuccessfulFirstTouchStatus(
+          lead.outreachStatus,
+        ) ||
+        normalizeStage(
+          lead.stage,
+        ) ===
+          "connection request sent" ||
+        normalizeStage(
+          lead.stage,
+        ) ===
+          "already contacted",
+    ).length;
+
+  const campaignCouldNotSendCount =
+    enrichedLeads.filter(
+      (lead) => {
+        const stage =
+          normalizeStage(
+            lead.stage,
+          );
+
+        return (
+          stage === "skipped" ||
+          stage === "could not send"
+        );
+      },
+    ).length;
+
   const searchInput = (
     <div className="search-wrap">
       <span className="search-icon">
@@ -3719,6 +4257,11 @@ export default function CampaignLeadsPage() {
                 {enrichedLeads.length === 1
                   ? "lead"
                   : "leads"}
+                {" · "}
+                {campaignSentCount} sent
+                {campaignCouldNotSendCount > 0
+                  ? ` · ${campaignCouldNotSendCount} could not send`
+                  : ""}
               </div>
             </div>
           </div>
@@ -3831,6 +4374,9 @@ export default function CampaignLeadsPage() {
                           {[
                             "All stages",
                             "Not sent",
+                            "Connection request sent",
+                            "Already contacted",
+                            "Could not send",
                             "Replied",
                             "Interested",
                             "Meeting",

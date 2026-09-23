@@ -34,6 +34,7 @@ const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const AUTOPILOT_SCHEDULE = "*/5 * * * *";
 const CONTROLLER_LEASE_MS = 12 * 60 * 1000;
 const DISCOVERY_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+const EMPTY_QUEUE_DISCOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const LINKEDIN_CAMPAIGN_ID = "autopilot_linkedin_dm";
 
 function clean(value) {
@@ -76,21 +77,31 @@ function isExcluded(data = {}) {
 
 function isTerminallyContacted(data = {}) {
   const status = clean(data.outreachStatus).toLowerCase();
+
   if (
     data.automatedOpenerSentAt ||
     data.outreachSentAt ||
     data.everContactedAt ||
-    data.lastOutgoingMessageAt
+    data.lastOutgoingMessageAt ||
+    data.linkedinInviteSentAt ||
+    data.linkedinPreviouslyInvited === true ||
+    data.linkedinDoNotResend === true
   ) return true;
 
   return [
     "sent",
     "opener_sent",
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "connection_pending",
     "awaiting_reply",
     "replied",
     "interested",
     "completed",
     "done",
+    "already_contacted",
   ].includes(status);
 }
 
@@ -191,7 +202,15 @@ async function ensureLinkedInCampaign(ids, state) {
     .collection("Campaigns")
     .doc(LINKEDIN_CAMPAIGN_ID);
 
-  await ref.set({
+  const existingSnapshot =
+    await ref.get();
+
+  const existingData =
+    existingSnapshot.exists
+      ? existingSnapshot.data() || {}
+      : {};
+
+  const payload = {
     name: "Bantico LinkedIn Autopilot",
     source: "LinkedIn",
     sourcePlatform: "linkedin",
@@ -209,8 +228,20 @@ async function ensureLinkedInCampaign(ids, state) {
     completedAt: FieldValue.delete(),
     completionReason: FieldValue.delete(),
     updatedAt: FieldValue.serverTimestamp(),
-    createdAt: FieldValue.serverTimestamp(),
-  }, { merge: true });
+  };
+
+  if (
+    !existingSnapshot.exists ||
+    !existingData.createdAt
+  ) {
+    payload.createdAt =
+      FieldValue.serverTimestamp();
+  }
+
+  await ref.set(
+    payload,
+    { merge: true },
+  );
 
   return ref;
 }
@@ -333,18 +364,50 @@ async function countUntouchedCampaignLinkedInLeads(campaignRef) {
   return untouched;
 }
 
-async function maybeDiscoverLinkedIn(ids, state, eligibleCount) {
+async function maybeDiscoverLinkedIn(
+  ids,
+  state,
+  eligibleCount,
+  { forceRefill = false } = {},
+) {
   const gate = await isAcquisitionAllowed(ids, "leadDiscovery", "linkedin");
   if (!gate.allowed) return { ran: false, reason: gate.reason };
 
   const threshold = state.plan.linkedin.dmOutreach.refillThreshold;
-  if (eligibleCount >= threshold) {
-    return { ran: false, reason: "queue_healthy" };
+
+  if (
+    !forceRefill &&
+    eligibleCount >= threshold
+  ) {
+    return {
+      ran: false,
+      reason: "queue_healthy",
+    };
   }
 
-  const lastDiscoveryAtMs = Number(state.autopilot.lastLinkedInDiscoveryAtMs || 0);
-  if (lastDiscoveryAtMs && Date.now() - lastDiscoveryAtMs < DISCOVERY_COOLDOWN_MS) {
-    return { ran: false, reason: "discovery_cooldown" };
+  const lastDiscoveryAtMs =
+    Number(
+      state.autopilot.lastLinkedInDiscoveryAtMs || 0,
+    );
+
+  const cooldownMs =
+    forceRefill
+      ? EMPTY_QUEUE_DISCOVERY_COOLDOWN_MS
+      : DISCOVERY_COOLDOWN_MS;
+
+  if (
+    lastDiscoveryAtMs &&
+    Date.now() -
+      lastDiscoveryAtMs <
+      cooldownMs
+  ) {
+    return {
+      ran: false,
+      reason:
+        forceRefill
+          ? "empty_queue_discovery_cooldown"
+          : "discovery_cooldown",
+    };
   }
 
   const actorUid = clean(
@@ -444,14 +507,50 @@ async function processLinkedInDm(ids, state) {
       untouchedCount,
     };
   } else {
-    discovery = await maybeDiscoverLinkedIn(ids, state, queueResult.eligible);
+    discovery = await maybeDiscoverLinkedIn(
+      ids,
+      state,
+      0,
+      {
+        forceRefill: true,
+      },
+    );
 
     if (discovery.ran) {
-      const refreshedState = await readAcquisitionState(ids);
-      queueResult = await queueLinkedInLeads(ids, refreshedState, campaignRef);
-      untouchedCount = await countUntouchedCampaignLinkedInLeads(campaignRef);
+      const refreshedState =
+        await readAcquisitionState(
+          ids,
+        );
+
+      queueResult =
+        await queueLinkedInLeads(
+          ids,
+          refreshedState,
+          campaignRef,
+        );
+
+      untouchedCount =
+        await countUntouchedCampaignLinkedInLeads(
+          campaignRef,
+        );
     }
   }
+
+  await campaignRef.set(
+    {
+      needsRefill:
+        untouchedCount === 0,
+
+      refillResolvedAt:
+        untouchedCount > 0
+          ? FieldValue.serverTimestamp()
+          : FieldValue.delete(),
+
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
 
   await writeAutopilotPatch(ids, {
     linkedinDmStatus: "running",

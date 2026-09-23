@@ -46,15 +46,18 @@ const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
  *   when the campaign is created.
  * - The scheduled worker polls every minute so repaired/resumed campaigns
  *   do not have to wait for the next 30-minute cron boundary.
- * - A strict 30-minute cooldown is enforced after EVERY outreach attempt,
- *   so Lead #2+ can never run before 30 minutes have passed.
- * - Only ONE campaign lead is attempted per workspace per worker run.
+ * - The strict 30-minute cadence is between SUCCESSFUL first-touch actions.
+ *   A recipient-specific failure must not burn the customer's next 30 minutes.
+ * - A failed/unreachable recipient is marked and skipped, then the worker can
+ *   continue to another untouched lead in the same run.
+ * - Only ONE successful connection request is allowed per workspace per run.
  */
 const LINKEDIN_OUTREACH_SCHEDULE = "* * * * *";
 const LINKEDIN_OUTREACH_INTERVAL_MS = 30 * 60 * 1000;
 const LINKEDIN_MAX_SENDS_PER_WORKSPACE_RUN = 1;
-const LINKEDIN_MAX_ATTEMPTS_PER_WORKSPACE_RUN = 1;
+const LINKEDIN_MAX_ATTEMPTS_PER_WORKSPACE_RUN = 12;
 const LINKEDIN_OUTREACH_LEASE_MS = 10 * 60 * 1000;
+const LINKEDIN_TRANSIENT_RETRY_MS = 5 * 60 * 1000;
 
 const DEFAULT_DAILY_LIMIT = 28;
 const DEFAULT_WEEKLY_LIMIT = 196;
@@ -919,14 +922,24 @@ async function readResponseBody(response) {
 }
 
 
-function getCampaignLastAttemptMillis(campaignData) {
+function getCampaignLastSuccessfulOutreachMillis(
+  campaignData,
+) {
   return Math.max(
-    getTimestampMillis(
-      campaignData?.lastOutreachAttemptAt,
-    ),
     getTimestampMillis(
       campaignData?.lastOutreachAt,
     ),
+    getTimestampMillis(
+      campaignData?.lastConnectionRequestAt,
+    ),
+  );
+}
+
+function getCampaignNextOutreachMillis(
+  campaignData,
+) {
+  return getTimestampMillis(
+    campaignData?.nextOutreachAt,
   );
 }
 
@@ -934,17 +947,29 @@ function isCampaignCadenceReady(
   campaignData,
   nowMs = Date.now(),
 ) {
-  const lastAttemptMs =
-    getCampaignLastAttemptMillis(
+  const nextOutreachMs =
+    getCampaignNextOutreachMillis(
       campaignData || {},
     );
 
-  if (!lastAttemptMs) {
+  if (
+    nextOutreachMs &&
+    nextOutreachMs > nowMs
+  ) {
+    return false;
+  }
+
+  const lastSuccessfulMs =
+    getCampaignLastSuccessfulOutreachMillis(
+      campaignData || {},
+    );
+
+  if (!lastSuccessfulMs) {
     return true;
   }
 
   return (
-    nowMs - lastAttemptMs >=
+    nowMs - lastSuccessfulMs >=
     LINKEDIN_OUTREACH_INTERVAL_MS
   );
 }
@@ -1253,24 +1278,205 @@ async function startLinkedInConversation({
 }
 
 
+const LINKEDIN_CONNECTION_NOTE_MAX_CHARS = 120;
+const LINKEDIN_CONNECTION_NOTE_RETRY_MAX_CHARS = 100;
+
+function normalizeLinkedInConnectionNoteText(
+  value,
+) {
+  return readString(value)
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function firstNameForConnectionNote(
+  leadData = {},
+) {
+  const candidate =
+    firstString(
+      leadData.firstName,
+      leadData.displayName,
+      leadData.name,
+    );
+
+  return (
+    normalizeLinkedInConnectionNoteText(
+      candidate,
+    )
+      .split(/\s+/)
+      .filter(Boolean)[0] ||
+    "there"
+  );
+}
+
+function trimConnectionNoteToLimit(
+  value,
+  maxChars,
+) {
+  const normalized =
+    normalizeLinkedInConnectionNoteText(
+      value,
+    );
+
+  if (!normalized) {
+    return "";
+  }
+
+  let result = "";
+
+  for (const character of normalized) {
+    const candidate =
+      result + character;
+
+    if (
+      Array.from(candidate).length >
+        maxChars ||
+      Buffer.byteLength(
+        candidate,
+        "utf8",
+      ) > maxChars
+    ) {
+      break;
+    }
+
+    result =
+      candidate;
+  }
+
+  result =
+    result.trim();
+
+  if (
+    result.length <
+    normalized.length
+  ) {
+    const lastSpace =
+      result.lastIndexOf(" ");
+
+    if (
+      lastSpace >=
+      Math.floor(
+        result.length * 0.68,
+      )
+    ) {
+      result =
+        result
+          .slice(0, lastSpace)
+          .replace(
+            /[,:;\-]+$/g,
+            "",
+          )
+          .trim();
+    }
+  }
+
+  return result;
+}
+
+function buildCompactLinkedInConnectionNote({
+  message,
+  leadData = {},
+  maxChars =
+    LINKEDIN_CONNECTION_NOTE_MAX_CHARS,
+}) {
+  const normalized =
+    normalizeLinkedInConnectionNoteText(
+      message,
+    );
+
+  if (!normalized) {
+    return "";
+  }
+
+  const firstName =
+    firstNameForConnectionNote(
+      leadData,
+    );
+
+  const quickQuestionMatch =
+    normalized.match(
+      /quick\s+question\s*:\s*(.+)$/i,
+    );
+
+  let compactMessage;
+
+  if (
+    quickQuestionMatch &&
+    normalizeLinkedInConnectionNoteText(
+      quickQuestionMatch[1],
+    )
+  ) {
+    compactMessage =
+      `Hi ${firstName}, quick question: ${normalizeLinkedInConnectionNoteText(
+        quickQuestionMatch[1],
+      )}`;
+  } else {
+    compactMessage =
+      normalized.replace(
+        /^hi\s+[^,]+,/i,
+        `Hi ${firstName},`,
+      );
+  }
+
+  return trimConnectionNoteToLimit(
+    compactMessage,
+    maxChars,
+  );
+}
+
 async function sendLinkedInConnectionRequest({
   accountId,
   linkedinProviderId,
   message,
+  leadData = {},
   apiKey,
 }) {
-  /*
-   * Unipile's LinkedIn invitation endpoint accepts an optional `message`
-   * (LinkedIn connection note) with a maximum of 300 characters.
-   *
-   * Bantico's automated first touch is the CONNECTION REQUEST + this note.
-   * It is not a separate DM.
-   */
-  const invitationMessage =
-    readString(message)
-      .replace(/\\s+/g, " ")
-      .trim()
-      .slice(0, 300);
+  async function sendInvite(
+    invitationMessage,
+  ) {
+    const response =
+      await fetch(
+        `${UNIPILE_DSN}/api/v1/users/invite`,
+        {
+          method: "POST",
+          headers: {
+            accept:
+              "application/json",
+            "content-type":
+              "application/json",
+            "X-API-KEY":
+              apiKey,
+          },
+          body:
+            JSON.stringify({
+              account_id:
+                accountId,
+              provider_id:
+                linkedinProviderId,
+              message:
+                invitationMessage,
+            }),
+        },
+      );
+
+    const body =
+      await readResponseBody(
+        response,
+      );
+
+    return {
+      response,
+      body,
+    };
+  }
+
+  let invitationMessage =
+    buildCompactLinkedInConnectionNote({
+      message,
+      leadData,
+      maxChars:
+        LINKEDIN_CONNECTION_NOTE_MAX_CHARS,
+    });
 
   if (!invitationMessage) {
     const error =
@@ -1282,38 +1488,66 @@ async function sendLinkedInConnectionRequest({
     throw error;
   }
 
-  const response =
-    await fetch(
-      `${UNIPILE_DSN}/api/v1/users/invite`,
-      {
-        method: "POST",
-        headers: {
-          accept:
-            "application/json",
-          "content-type":
-            "application/json",
-          "X-API-KEY":
-            apiKey,
-        },
-        body:
-          JSON.stringify({
-            account_id:
-              accountId,
-            provider_id:
-              linkedinProviderId,
-            message:
-              invitationMessage,
-          }),
-      },
-    );
-
-  const body =
-    await readResponseBody(
-      response,
+  let {
+    response,
+    body,
+  } =
+    await sendInvite(
+      invitationMessage,
     );
 
   if (!response.ok) {
-    const message =
+    const firstProviderError =
+      extractUnipileError(
+        body,
+        response.status,
+      );
+
+    const normalizedError =
+      readString(
+        firstProviderError,
+      ).toLowerCase();
+
+    if (
+      response.status === 400 &&
+      (
+        normalizedError.includes(
+          "too many characters",
+        ) ||
+        normalizedError.includes(
+          "too_many_characters",
+        )
+      )
+    ) {
+      const retryMessage =
+        buildCompactLinkedInConnectionNote({
+          message,
+          leadData,
+          maxChars:
+            LINKEDIN_CONNECTION_NOTE_RETRY_MAX_CHARS,
+        });
+
+      if (
+        retryMessage &&
+        retryMessage !==
+          invitationMessage
+      ) {
+        invitationMessage =
+          retryMessage;
+
+        ({
+          response,
+          body,
+        } =
+          await sendInvite(
+            invitationMessage,
+          ));
+      }
+    }
+  }
+
+  if (!response.ok) {
+    const providerMessage =
       extractUnipileError(
         body,
         response.status,
@@ -1321,13 +1555,9 @@ async function sendLinkedInConnectionRequest({
 
     const normalized =
       readString(
-        message,
+        providerMessage,
       ).toLowerCase();
 
-    /*
-     * If LinkedIn/Unipile says an invitation already exists, that is still
-     * the state we want: wait for the relation to be accepted, then DM.
-     */
     if (
       response.status === 409 ||
       normalized.includes(
@@ -1348,6 +1578,8 @@ async function sendLinkedInConnectionRequest({
           true,
         alreadyPending:
           true,
+        sentMessage:
+          "",
         responseBody:
           body,
       };
@@ -1355,11 +1587,25 @@ async function sendLinkedInConnectionRequest({
 
     const error =
       new Error(
-        message,
+        providerMessage,
       );
 
     error.status =
       response.status;
+
+    error.invitationMessage =
+      invitationMessage;
+
+    error.invitationMessageLength =
+      Array.from(
+        invitationMessage,
+      ).length;
+
+    error.invitationMessageBytes =
+      Buffer.byteLength(
+        invitationMessage,
+        "utf8",
+      );
 
     throw error;
   }
@@ -1369,6 +1615,8 @@ async function sendLinkedInConnectionRequest({
       true,
     alreadyPending:
       false,
+    sentMessage:
+      invitationMessage,
     responseBody:
       body,
   };
@@ -1875,6 +2123,15 @@ function getCampaignLeadOutreachState(
    * These must keep the campaign from being marked Completed.
    */
   if (
+    status ===
+      "connection_request_failed" &&
+    data?.outreachFailurePermanent ===
+      true
+  ) {
+    return "terminal";
+  }
+
+  if (
     [
       "failed",
       "connection_required",
@@ -1945,13 +2202,57 @@ function hasActiveOutreachLease(data, nowMs = Date.now()) {
   );
 }
 
+function hasGlobalLinkedInContactHistory(
+  data = {},
+) {
+  const status =
+    readString(
+      data.outreachStatus,
+    ).toLowerCase();
+
+  if (
+    data.automatedOpenerSentAt ||
+    data.outreachSentAt ||
+    data.everContactedAt ||
+    data.lastOutgoingMessageAt ||
+    data.linkedinInviteSentAt ||
+    data.linkedinPreviouslyInvited === true ||
+    data.linkedinDoNotResend === true ||
+    readString(
+      data.unipileChatId,
+    ) ||
+    readString(
+      data.unipileMessageId,
+    ) ||
+    readString(
+      data.linkedinConversationId,
+    )
+  ) {
+    return true;
+  }
+
+  return [
+    "sent",
+    "opener_sent",
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "connection_pending",
+    "awaiting_reply",
+    "replied",
+    "interested",
+    "completed",
+    "done",
+    "already_contacted",
+  ].includes(status);
+}
+
 function isLeadEligibleForOutreach(data) {
   if (
-    data?.everContactedAt ||
-    data?.outreachSentAt ||
-    data?.unipileChatId ||
-    data?.unipileMessageId ||
-    data?.linkedinConversationId
+    hasGlobalLinkedInContactHistory(
+      data,
+    )
   ) {
     return false;
   }
@@ -2104,7 +2405,10 @@ function renderCampaignOutreachMessage({
 
   return {
     message:
-      message.trim(),
+      buildCompactLinkedInConnectionNote({
+        message,
+        leadData,
+      }),
     unresolvedVariables:
       Array.from(
         new Set(
@@ -3433,6 +3737,117 @@ async function claimCampaignLeadForOutreach({
   );
 }
 
+async function markAlreadyContactedSkip({
+  campaignRef,
+  campaignLeadRef,
+  mainLeadRef,
+  reason = "already_contacted",
+  providerMessage = "",
+  inferredFromProvider = false,
+}) {
+  const batch =
+    db.batch();
+
+  const now =
+    FieldValue.serverTimestamp();
+
+  const campaignLeadPatch = {
+    outreachStatus:
+      "already_contacted",
+
+    outreachLeaseId:
+      FieldValue.delete(),
+
+    outreachLeaseExpiresAtMs:
+      FieldValue.delete(),
+
+    linkedinDoNotResend:
+      true,
+
+    updatedAt:
+      now,
+  };
+
+  if (inferredFromProvider) {
+    campaignLeadPatch.linkedinPreviouslyInvited =
+      true;
+    campaignLeadPatch.everContactedAt =
+      now;
+    campaignLeadPatch.outreachError =
+      providerMessage || reason;
+  }
+
+  batch.set(
+    campaignLeadRef,
+    campaignLeadPatch,
+    { merge: true },
+  );
+
+  const mainLeadPatch = {
+    linkedinDoNotResend:
+      true,
+    updatedAt:
+      now,
+  };
+
+  if (inferredFromProvider) {
+    mainLeadPatch.linkedinPreviouslyInvited =
+      true;
+    mainLeadPatch.outreachStatus =
+      "already_contacted";
+    mainLeadPatch.everContactedAt =
+      now;
+    mainLeadPatch.outreachError =
+      providerMessage || reason;
+  }
+
+  batch.set(
+    mainLeadRef,
+    mainLeadPatch,
+    { merge: true },
+  );
+
+  batch.set(
+    campaignRef
+      .collection("Outreach")
+      .doc(campaignLeadRef.id),
+    {
+      leadId:
+        campaignLeadRef.id,
+
+      campaignId:
+        campaignRef.id,
+
+      provider:
+        "unipile",
+
+      platform:
+        "linkedin",
+
+      status:
+        "skipped_already_contacted",
+
+      failureCode:
+        reason,
+
+      error:
+        providerMessage,
+
+      permanent:
+        true,
+
+      skippedAt:
+        now,
+
+      updatedAt:
+        now,
+    },
+    { merge: true },
+  );
+
+  await batch.commit();
+}
+
 async function markOutreachFailure({
   campaignRef,
   campaignLeadRef,
@@ -3440,23 +3855,47 @@ async function markOutreachFailure({
   error,
   status = "failed",
   pauseCampaign = false,
+  auditStatus = "",
+  failureCode = "",
+  permanent = false,
 }) {
   const batch =
     db.batch();
+
+  const errorText =
+    String(
+      error?.message ||
+      error ||
+      "LinkedIn outreach failed.",
+    ).slice(
+      0,
+      2000,
+    );
+
+  const normalizedFailureCode =
+    readString(
+      failureCode,
+    ) ||
+    readString(
+      status,
+    ) ||
+    "failed";
 
   const payload = {
     outreachStatus:
       status,
 
     outreachError:
-      String(
-        error?.message ||
-        error ||
-        "LinkedIn outreach failed.",
-      ).slice(
-        0,
-        2000,
-      ),
+      errorText,
+
+    outreachFailureCode:
+      normalizedFailureCode,
+
+    outreachFailurePermanent:
+      permanent === true,
+
+    outreachFailedAt:
+      FieldValue.serverTimestamp(),
 
     outreachLeaseId:
       FieldValue.delete(),
@@ -3484,6 +3923,53 @@ async function markOutreachFailure({
     },
   );
 
+  /*
+   * Campaign/Outreach is authoritative for whether THIS campaign has already
+   * attempted this lead. The previous implementation did not create an audit
+   * record on failure, which made the same failed person look untouched on
+   * every scheduler run.
+   */
+  batch.set(
+    campaignRef
+      .collection("Outreach")
+      .doc(campaignLeadRef.id),
+    {
+      leadId:
+        campaignLeadRef.id,
+
+      campaignId:
+        campaignRef.id,
+
+      provider:
+        "unipile",
+
+      platform:
+        "linkedin",
+
+      status:
+        readString(auditStatus) ||
+        status,
+
+      failureCode:
+        normalizedFailureCode,
+
+      error:
+        errorText,
+
+      permanent:
+        permanent === true,
+
+      failedAt:
+        FieldValue.serverTimestamp(),
+
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    {
+      merge: true,
+    },
+  );
+
   if (pauseCampaign) {
     batch.set(
       campaignRef,
@@ -3504,7 +3990,7 @@ async function markOutreachFailure({
           "linkedin_send_error",
 
         outreachPauseDetails:
-          payload.outreachError,
+          errorText,
 
         outreachPausedAt:
           FieldValue.serverTimestamp(),
@@ -3646,6 +4132,174 @@ function classifySendFailure(error) {
       true,
   };
 }
+
+function classifyConnectionRequestFailure(
+  error,
+) {
+  const status =
+    Number(
+      error?.status,
+    ) || 0;
+
+  const message =
+    readString(
+      error?.message,
+    ).toLowerCase();
+
+  if (status === 429) {
+    return {
+      leadStatus:
+        "rate_limited",
+      auditStatus:
+        "rate_limited",
+      failureCode:
+        "rate_limited",
+      permanent:
+        false,
+      pauseCampaign:
+        false,
+      stopRun:
+        true,
+      retryAfterMs:
+        LINKEDIN_OUTREACH_INTERVAL_MS,
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403
+  ) {
+    return {
+      leadStatus:
+        "send_blocked",
+      auditStatus:
+        "send_blocked",
+      failureCode:
+        "linkedin_account_blocked",
+      permanent:
+        false,
+      pauseCampaign:
+        true,
+      stopRun:
+        true,
+      retryAfterMs:
+        0,
+    };
+  }
+
+  if (
+    status === 422 &&
+    message.includes(
+      "cannot resend yet",
+    )
+  ) {
+    return {
+      leadStatus:
+        "already_contacted",
+      auditStatus:
+        "skipped_already_contacted",
+      failureCode:
+        "linkedin_cannot_resend_yet",
+      permanent:
+        true,
+      pauseCampaign:
+        false,
+      stopRun:
+        false,
+      retryAfterMs:
+        0,
+      alreadyContacted:
+        true,
+    };
+  }
+
+  const recipientSpecific =
+    status === 404 ||
+    status === 422 ||
+    (
+      status === 400 &&
+      (
+        message.includes("recipient") ||
+        message.includes("provider_id") ||
+        message.includes("provider id") ||
+        message.includes("user not found") ||
+        message.includes("profile") ||
+        message.includes("cannot be invited") ||
+        message.includes("can't be invited") ||
+        message.includes("not accepting")
+      )
+    );
+
+  if (recipientSpecific) {
+    return {
+      leadStatus:
+        "connection_request_failed",
+      /*
+       * The audit is terminal so this exact person is never selected again.
+       * The Campaign/Lead keeps the more useful failure status for the UI.
+       */
+      auditStatus:
+        "skipped",
+      failureCode:
+        "connection_request_failed",
+      permanent:
+        true,
+      pauseCampaign:
+        false,
+      stopRun:
+        false,
+      retryAfterMs:
+        0,
+    };
+  }
+
+  if (
+    error?.sendStatusUnknown ===
+      true ||
+    status >= 500 ||
+    status === 0
+  ) {
+    return {
+      leadStatus:
+        "send_unknown",
+      auditStatus:
+        "send_unknown",
+      failureCode:
+        "connection_request_unknown",
+      permanent:
+        false,
+      pauseCampaign:
+        false,
+      stopRun:
+        true,
+      retryAfterMs:
+        LINKEDIN_TRANSIENT_RETRY_MS,
+    };
+  }
+
+  return {
+    leadStatus:
+      "failed",
+    auditStatus:
+      "failed",
+    failureCode:
+      "connection_request_failed",
+    permanent:
+      false,
+    pauseCampaign:
+      false,
+    /*
+     * A generic provider failure is not assumed to be recipient-specific.
+     * Stop this worker run, but because failed attempts no longer consume the
+     * 30-minute success cadence, the scheduler can try again shortly.
+     */
+    stopRun:
+      true,
+    retryAfterMs:
+      LINKEDIN_TRANSIENT_RETRY_MS,
+  };
+}
+
 
 async function markOutreachSuccess({
   organisationId,
@@ -4284,8 +4938,43 @@ async function pauseCampaignForBlockedLeads({
 async function keepCampaignRunning({
   campaignRef,
 }) {
+  const snapshot =
+    await campaignRef.get();
+
+  const campaignData =
+    snapshot.exists
+      ? snapshot.data() || {}
+      : {};
+
   const nowMs =
     Date.now();
+
+  const lastSuccessfulMs =
+    getCampaignLastSuccessfulOutreachMillis(
+      campaignData,
+    );
+
+  const currentNextMs =
+    getCampaignNextOutreachMillis(
+      campaignData,
+    );
+
+  /*
+   * Preserve a real success cadence or an explicit transient-error backoff.
+   * If the last candidate merely failed permanently, the campaign can be
+   * eligible again immediately so the next untouched lead is not delayed.
+   */
+  const nextOutreachMs =
+    Math.max(
+      nowMs,
+      lastSuccessfulMs
+        ? lastSuccessfulMs +
+          LINKEDIN_OUTREACH_INTERVAL_MS
+        : 0,
+      currentNextMs > nowMs
+        ? currentNextMs
+        : 0,
+    );
 
   await campaignRef.set(
     {
@@ -4318,8 +5007,7 @@ async function keepCampaignRunning({
 
       nextOutreachAt:
         Timestamp.fromMillis(
-          nowMs +
-            LINKEDIN_OUTREACH_INTERVAL_MS,
+          nextOutreachMs,
         ),
 
       updatedAt:
@@ -4331,13 +5019,110 @@ async function keepCampaignRunning({
   );
 }
 
+async function requestAutopilotCampaignRefill({
+  campaignRef,
+  progress,
+}) {
+  await campaignRef.set(
+    {
+      status:
+        "active",
+
+      active:
+        true,
+
+      automationEnabled:
+        true,
+
+      outreachEnabled:
+        true,
+
+      completedAt:
+        FieldValue.delete(),
+
+      completionReason:
+        FieldValue.delete(),
+
+      outreachPauseReason:
+        FieldValue.delete(),
+
+      outreachPauseDetails:
+        FieldValue.delete(),
+
+      outreachPausedAt:
+        FieldValue.delete(),
+
+      needsRefill:
+        true,
+
+      refillRequestedAt:
+        FieldValue.serverTimestamp(),
+
+      refillReason:
+        "no_remaining_sendable_leads",
+
+      blockedLeads:
+        Number(
+          progress?.blocked || 0,
+        ),
+
+      nextOutreachAt:
+        Timestamp.fromMillis(
+          Date.now() +
+            5 * 60 * 1000,
+        ),
+
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
 async function finalizeCampaignStateAfterAttempt({
   campaignRef,
 }) {
-  const progress =
-    await loadCampaignLeadProgress(
+  const [
+    progress,
+    campaignSnapshot,
+  ] =
+    await Promise.all([
+      loadCampaignLeadProgress(
+        campaignRef,
+      ),
+      campaignRef.get(),
+    ]);
+
+  const campaignData =
+    campaignSnapshot.exists
+      ? campaignSnapshot.data() || {}
+      : {};
+
+  const isAutopilotCampaign =
+    campaignData.autopilot === true;
+
+  const noSendableLeadsRemain =
+    progress.total > 0 &&
+    progress.pending === 0 &&
+    progress.inProgress === 0;
+
+  if (
+    isAutopilotCampaign &&
+    noSendableLeadsRemain
+  ) {
+    await requestAutopilotCampaignRefill({
       campaignRef,
-    );
+      progress,
+    });
+
+    return {
+      finalized:
+        false,
+      status:
+        "awaiting_refill",
+      progress,
+    };
+  }
 
   if (
     isCampaignComplete(
@@ -4377,11 +5162,6 @@ async function finalizeCampaignStateAfterAttempt({
     };
   }
 
-  /*
-   * There is still work left. Never leave the campaign in a stale paused state.
-   * Keep it explicitly ACTIVE so the scheduler can pick it up again after the
-   * strict 30-minute cadence window.
-   */
   await keepCampaignRunning({
     campaignRef,
   });
@@ -4432,6 +5212,38 @@ async function processCampaignCandidate({
     ...claimed.campaignLeadData,
     ...claimed.mainLeadData,
   };
+
+  /*
+   * Never trust campaign-local history alone. Campaigns can be deleted.
+   * The workspace Lead is the durable source of truth.
+   */
+  if (
+    hasGlobalLinkedInContactHistory(
+      claimed.mainLeadData,
+    )
+  ) {
+    await markAlreadyContactedSkip({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef:
+        claimed.mainLeadRef,
+      reason:
+        "global_contact_history",
+    });
+
+    return {
+      sent:
+        false,
+      skipped:
+        true,
+      reason:
+        "already_contacted_skipped",
+      stopRun:
+        false,
+      leadId:
+        campaignLeadRef.id,
+    };
+  }
 
   const linkedinProviderId =
     getLeadProviderId(
@@ -4637,6 +5449,7 @@ async function processCampaignCandidate({
         linkedinProviderId,
         message:
           rendered.message,
+        leadData,
         apiKey,
       });
 
@@ -4695,7 +5508,7 @@ async function processCampaignCandidate({
       message:
         inviteResult.alreadyPending === true
           ? ""
-          : rendered.message,
+          : inviteResult.sentMessage,
       inviteAlreadyExisted:
         inviteResult.alreadyPending ===
         true,
@@ -4720,7 +5533,7 @@ async function processCampaignCandidate({
         inviteResult.alreadyPending ===
         true
           ? ""
-          : rendered.message,
+          : inviteResult.sentMessage,
     };
   } catch (error) {
     if (reservation) {
@@ -4756,27 +5569,48 @@ async function processCampaignCandidate({
     }
 
     const classification =
-      classifySendFailure(
+      classifyConnectionRequestFailure(
         error,
       );
 
-    const leadStatus =
-      Number(error?.status) === 429
-        ? "rate_limited"
-        : "connection_request_failed";
-
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      error,
-      status:
-        leadStatus,
-      pauseCampaign:
-        Number(error?.status) === 401 ||
-        Number(error?.status) === 403,
-    });
+    if (
+      classification.alreadyContacted ===
+      true
+    ) {
+      await markAlreadyContactedSkip({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef:
+          claimed.mainLeadRef,
+        reason:
+          classification.failureCode ||
+          "already_contacted",
+        providerMessage:
+          readString(
+            error?.message,
+          ),
+        inferredFromProvider:
+          true,
+      });
+    } else {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef:
+          claimed.mainLeadRef,
+        error,
+        status:
+          classification.leadStatus,
+        auditStatus:
+          classification.auditStatus,
+        failureCode:
+          classification.failureCode,
+        permanent:
+          classification.permanent,
+        pauseCampaign:
+          classification.pauseCampaign,
+      });
+    }
 
     return {
       sent:
@@ -4784,9 +5618,22 @@ async function processCampaignCandidate({
       skipped:
         false,
       reason:
-        leadStatus,
+        classification.alreadyContacted === true
+          ? "already_contacted_skipped"
+          : classification.permanent
+            ? "connection_request_failed_skipped"
+            : classification.leadStatus,
       stopRun:
+        classification.stopRun,
+      retryAfterMs:
+        Number(
+          classification.retryAfterMs,
+        ) || 0,
+      permanentFailure:
+        classification.permanent ===
         true,
+      leadId:
+        campaignLeadRef.id,
       error:
         String(
           error?.message ||
@@ -4880,9 +5727,23 @@ async function processWorkspaceLinkedInCampaignOutreach({
           requestedCampaignData,
         )
       ) {
-        const lastAttemptMs =
-          getCampaignLastAttemptMillis(
+        const nextOutreachMs =
+          getCampaignNextOutreachMillis(
             requestedCampaignData,
+          );
+
+        const lastSuccessfulMs =
+          getCampaignLastSuccessfulOutreachMillis(
+            requestedCampaignData,
+          );
+
+        const cadenceReadyAtMs =
+          Math.max(
+            nextOutreachMs || 0,
+            lastSuccessfulMs
+              ? lastSuccessfulMs +
+                LINKEDIN_OUTREACH_INTERVAL_MS
+              : 0,
           );
 
         return {
@@ -4895,8 +5756,8 @@ async function processWorkspaceLinkedInCampaignOutreach({
           retryAfterMs:
             Math.max(
               0,
-              LINKEDIN_OUTREACH_INTERVAL_MS -
-                (Date.now() - lastAttemptMs),
+              cadenceReadyAtMs -
+                Date.now(),
             ),
           organisationId,
           workspaceId,
@@ -4988,25 +5849,78 @@ async function processWorkspaceLinkedInCampaignOutreach({
         result.reason !==
         "waiting_connection_skipped_for_untouched_lead"
       ) {
+        const attemptPatch = {
+          lastOutreachAttemptAt:
+            attemptAt,
+
+          lastOutreachAttemptReason:
+            readString(
+              result.reason,
+            ) || "attempted",
+
+          lastOutreachAttemptLeadId:
+            readString(
+              result.leadId,
+            ) || campaignLeadRef.id,
+
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        };
+
+        if (
+          readString(
+            result.error,
+          )
+        ) {
+          attemptPatch.lastOutreachAttemptError =
+            readString(
+              result.error,
+            ).slice(
+              0,
+              2000,
+            );
+
+          attemptPatch.lastOutreachAttemptProviderStatus =
+            Number(
+              result.providerStatus,
+            ) || 0;
+        } else {
+          attemptPatch.lastOutreachAttemptError =
+            FieldValue.delete();
+
+          attemptPatch.lastOutreachAttemptProviderStatus =
+            FieldValue.delete();
+        }
+
+        if (result.sent) {
+          attemptPatch.nextOutreachAt =
+            Timestamp.fromMillis(
+              attemptAt.toMillis() +
+                LINKEDIN_OUTREACH_INTERVAL_MS,
+            );
+        } else if (
+          Number(
+            result.retryAfterMs,
+          ) > 0
+        ) {
+          attemptPatch.nextOutreachAt =
+            Timestamp.fromMillis(
+              attemptAt.toMillis() +
+                Number(
+                  result.retryAfterMs,
+                ),
+            );
+        } else {
+          /*
+           * Permanent recipient failure: no 30-minute penalty.
+           * The current worker can continue immediately to another candidate.
+           */
+          attemptPatch.nextOutreachAt =
+            FieldValue.delete();
+        }
+
         await campaignRef.set(
-          {
-            lastOutreachAttemptAt:
-              attemptAt,
-
-            lastOutreachAttemptReason:
-              readString(
-                result.reason,
-              ) || "attempted",
-
-            nextOutreachAt:
-              Timestamp.fromMillis(
-                attemptAt.toMillis() +
-                  LINKEDIN_OUTREACH_INTERVAL_MS,
-              ),
-
-            updatedAt:
-              FieldValue.serverTimestamp(),
-          },
+          attemptPatch,
           {
             merge: true,
           },
@@ -5216,9 +6130,9 @@ async function resolveRequestedWorkspaceContext({
 
 /*
  * Scheduled worker:
- * polls every minute, but campaign cadence is strictly limited to one
- * outreach attempt every 30 minutes after the first immediate attempt.
- * The account-level 30/day + 150/week quota stays authoritative.
+ * polls every minute. Successful first-touch actions remain 30 minutes apart.
+ * Recipient-specific failures are skipped without burning a 30-minute slot.
+ * The account-level daily/weekly quota stays authoritative.
  */
 const runLinkedInCampaignOutreach =
   onSchedule(

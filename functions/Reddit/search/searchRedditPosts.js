@@ -110,9 +110,15 @@ const AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT = 25;
 const AUTOMATIC_LEAD_COMMENTS_PER_POST = 30;
 const AUTOMATIC_LEAD_MAX_POST_CANDIDATES = 300;
 const AUTOMATIC_LEAD_MAX_COMMENT_CANDIDATES = 50;
-// One Run should return a useful shortlist, not an unbounded feed.
-const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 10;
-const AUTOMATIC_LEAD_MAX_RESULTS = 10;
+// Build a real outreach queue in one run.
+// Prefer to return at least 50 qualified NEW people when the retrieved pool
+// contains enough matches, and allow up to 100 new people in one run.
+//
+// Existing workspace Leads are excluded before this cap is applied, so every
+// new run APPENDS new prospects to the existing workspace list. It never
+// replaces the previous batch.
+const AUTOMATIC_LEAD_TARGET_MIN_RESULTS = 50;
+const AUTOMATIC_LEAD_MAX_RESULTS = 100;
 
 const REDDIT_AUTOPILOT_REFILL_SCHEDULE =
   "every 5 minutes";
@@ -124,9 +130,9 @@ const REDDIT_AUTOPILOT_REFILL_SCAN_LIMIT = 40;
 const REDDIT_AUTOPILOT_DURATION_MS =
   30 * 24 * 60 * 60 * 1000;
 
-// Prefer 60+ customer-facing Leads. If a Run cannot fill all 10 slots with
+// Prefer 60+ customer-facing Leads. If a Run cannot fill the queue with
 // 60+ prospects, allow strictly validated 40-59 target-market prospects to
-// top up the shortlist. Country/topic/business-context hard gates still apply.
+// top up the queue. Country/topic/business-context hard gates still apply.
 const AUTOMATIC_LEAD_MIN_SCORE = 60;
 const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 40;
 const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = 40;
@@ -3150,15 +3156,23 @@ function getRedditRuntimeLeadDiscoveryControl(
       "redditLeadDiscovery",
     );
 
+  const engineRunning =
+    configured
+      ? control.redditEngineRunning === true
+      : true;
+
+  const leadDiscovery =
+    configured
+      ? control.redditLeadDiscovery === true
+      : true;
+
   return {
     configured,
+    engineRunning,
+    leadDiscovery,
     enabled:
-      configured
-        ? (
-            control.redditEngineRunning === true &&
-            control.redditLeadDiscovery === true
-          )
-        : true,
+      engineRunning &&
+      leadDiscovery,
   };
 }
 
@@ -3266,17 +3280,25 @@ async function getRedditLeadDiscoveryAutomationState({
   return {
     connected,
 
+    /*
+     * New channel controls are authoritative once they exist.
+     * integrations/reddit remains the connection/account source and the
+     * automationEnabled/capability fields are only a migration fallback for
+     * older workspaces that do not have acquisitionControl.reddit* yet.
+     */
     automationEnabled:
-      integrationData
-        .automationEnabled ===
-      true &&
-      runtimeControl.enabled,
+      runtimeControl.configured
+        ? runtimeControl.engineRunning
+        : integrationData
+            .automationEnabled ===
+          true,
 
     leadDiscoveryEnabled:
-      capabilities
-        .leadDiscovery ===
-      true &&
-      runtimeControl.enabled,
+      runtimeControl.configured
+        ? runtimeControl.leadDiscovery
+        : capabilities
+            .leadDiscovery ===
+          true,
 
     runtimeEnabled:
       runtimeControl.enabled,
@@ -9368,10 +9390,12 @@ function aggregateRankedEvidenceIntoLeads({
         first.matchScore,
     );
 
-  // Fill the Run to 10 whenever the retrieved pool contains enough valid people.
+  // Build a long queue whenever the retrieved pool contains enough valid people.
   // 1) Always prefer 60+ prospects.
-  // 2) If fewer than 10 survive, top up with 40-59 prospects that STILL passed
-  //    all hard business/topic/country validation above.
+  // 2) If fewer than the maximum survive, top up with 40-59 prospects that
+  //    STILL passed all hard business/topic/country validation above.
+  // 3) Existing workspace usernames were already excluded, so this list is
+  //    additive and cannot replace the previous discovery batch.
   const strongLeads =
     rankedLeads.filter(
       (lead) =>
@@ -11036,6 +11060,9 @@ async function runAutomaticLeadDiscovery({
         workspaceRef,
       );
 
+    const existingLeadCountBeforeRun =
+      existingRedditUsernames.size;
+
     const leads =
       aggregateRankedEvidenceIntoLeads({
         rankedItems:
@@ -11067,6 +11094,23 @@ async function runAutomaticLeadDiscovery({
       runId,
       leads,
     });
+
+    logger.info(
+      "Automatic Reddit lead discovery appended prospects",
+      {
+        organisationId,
+        workspaceId,
+        runId,
+        existingLeadCountBeforeRun,
+        newLeadCount:
+          leads.length,
+        totalStoredLeadCount:
+          existingLeadCountBeforeRun +
+          leads.length,
+        maximumResultsPerRun:
+          AUTOMATIC_LEAD_MAX_RESULTS,
+      },
+    );
 
     await workspaceRef
       .collection(
@@ -11123,6 +11167,15 @@ async function runAutomaticLeadDiscovery({
 
         resultCount:
           leads.length,
+
+        existingLeadCountBeforeRun,
+
+        totalStoredLeadCount:
+          existingLeadCountBeforeRun +
+          leads.length,
+
+        additiveDiscovery:
+          true,
 
         minimumMatchScore:
           AUTOMATIC_LEAD_MIN_SCORE,
@@ -11190,6 +11243,15 @@ async function runAutomaticLeadDiscovery({
 
       resultCount:
         leads.length,
+
+      existingLeadCountBeforeRun,
+
+      totalStoredLeadCount:
+        existingLeadCountBeforeRun +
+        leads.length,
+
+      additiveDiscovery:
+        true,
 
       targetMinimumResults:
         AUTOMATIC_LEAD_TARGET_MIN_RESULTS,

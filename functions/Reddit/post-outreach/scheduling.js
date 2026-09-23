@@ -2930,56 +2930,6 @@ const refreshPostOutreachStatus = onCall(
   },
 );
 
-async function redditPostOutreachRuntimeEnabledForPostRef(
-  postRef,
-) {
-  const workspaceRef =
-    postRef?.parent?.parent || null;
-
-  if (
-    !workspaceRef ||
-    workspaceRef.parent?.id !== "WorkSpace"
-  ) {
-    return true;
-  }
-
-  const snapshot =
-    await workspaceRef.get();
-
-  if (!snapshot.exists) {
-    return false;
-  }
-
-  const data =
-    snapshot.data() || {};
-
-  const control =
-    data.acquisitionControl &&
-    typeof data.acquisitionControl === "object" &&
-    !Array.isArray(data.acquisitionControl)
-      ? data.acquisitionControl
-      : {};
-
-  const configured =
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditEngineRunning"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditPostOutreach"
-    );
-
-  if (!configured) {
-    return true;
-  }
-
-  return (
-    control.redditEngineRunning === true &&
-    control.redditPostOutreach === true
-  );
-}
-
 const retryRateLimitedPostOutreachPosts = onSchedule(
   {
     schedule: "every 5 minutes",
@@ -3039,19 +2989,6 @@ const retryRateLimitedPostOutreachPosts = onSchedule(
 
       const settled = await Promise.allSettled(
         batch.map(async (document) => {
-          const runtimeEnabled =
-            await redditPostOutreachRuntimeEnabledForPostRef(
-              document.ref,
-            );
-
-          if (!runtimeEnabled) {
-            return {
-              postId: document.id,
-              skipped: true,
-              reason: "reddit_post_outreach_stopped",
-            };
-          }
-
           const existing = document.data() || {};
 
           /*

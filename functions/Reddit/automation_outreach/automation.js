@@ -120,29 +120,36 @@ function getRedditRuntimeControlFromWorkspaceData(
     );
 
   const explicitlyConfigured =
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditEngineRunning"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditCampaigns"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditDirectOutreach"
+    [
+      "redditEngineRunning",
+      "redditLeadDiscovery",
+      "redditCampaigns",
+      "redditDirectOutreach",
+      "redditPostOutreach",
+      "redditInboxSync",
+    ].some((key) =>
+      Object.prototype.hasOwnProperty.call(
+        control,
+        key
+      )
     );
 
   /*
-   * Migration behavior: old workspaces without the new per-channel fields keep
-   * their existing integration-driven behavior. Once the new Dashboard writes
-   * Reddit control fields, those fields become authoritative.
+   * Migration behavior:
+   * - old workspaces without acquisitionControl.reddit* keep the previous
+   *   integrations/reddit automation settings
+   * - once the new per-channel fields exist, acquisitionControl is the runtime
+   *   source of truth and integrations/reddit is only connection/account data
    */
   return {
     explicitlyConfigured,
     engineRunning:
       explicitlyConfigured
         ? control.redditEngineRunning === true
+        : true,
+    leadDiscovery:
+      explicitlyConfigured
+        ? control.redditLeadDiscovery === true
         : true,
     campaigns:
       explicitlyConfigured
@@ -151,6 +158,14 @@ function getRedditRuntimeControlFromWorkspaceData(
     directOutreach:
       explicitlyConfigured
         ? control.redditDirectOutreach === true
+        : true,
+    postOutreach:
+      explicitlyConfigured
+        ? control.redditPostOutreach === true
+        : true,
+    inboxSync:
+      explicitlyConfigured
+        ? control.redditInboxSync === true
         : true,
   };
 }
@@ -165,8 +180,11 @@ async function loadRedditRuntimeControl(
     return {
       explicitlyConfigured: true,
       engineRunning: false,
+      leadDiscovery: false,
       campaigns: false,
       directOutreach: false,
+      postOutreach: false,
+      inboxSync: false,
     };
   }
 
@@ -203,15 +221,34 @@ async function loadRedditAutomationSettings({
   organisationId,
   workspaceId,
 }) {
-  const snapshot =
-    await redditAutomationIntegrationRef({
-      organisationId,
-      workspaceId,
-    }).get();
+  const workspaceRef =
+    db
+      .collection("Organisation")
+      .doc(organisationId)
+      .collection("WorkSpace")
+      .doc(workspaceId);
+
+  const [
+    integrationSnapshot,
+    workspaceSnapshot,
+  ] =
+    await Promise.all([
+      redditAutomationIntegrationRef({
+        organisationId,
+        workspaceId,
+      }).get(),
+
+      workspaceRef.get(),
+    ]);
 
   const data =
-    snapshot.exists
-      ? snapshot.data() || {}
+    integrationSnapshot.exists
+      ? integrationSnapshot.data() || {}
+      : {};
+
+  const workspaceData =
+    workspaceSnapshot.exists
+      ? workspaceSnapshot.data() || {}
       : {};
 
   const rawCapabilities =
@@ -221,30 +258,63 @@ async function loadRedditAutomationSettings({
       ? data.automationCapabilities
       : {};
 
-  return {
-    connected:
-      data.connected === true,
+  const runtimeControl =
+    getRedditRuntimeControlFromWorkspaceData(
+      workspaceData
+    );
 
+  const connected =
+    integrationSnapshot.exists
+      ? data.connected === true
+      : workspaceData.redditConnected === true;
+
+  const useRuntime =
+    runtimeControl.explicitlyConfigured;
+
+  return {
+    connected,
+
+    /*
+     * Once acquisitionControl.reddit* exists, it is the runtime source of
+     * truth. integrations/reddit remains the canonical connection/account
+     * record and its old automation flags are migration fallback only.
+     */
     platformEnabled:
-      data.connected === true &&
-      data.automationEnabled === true,
+      connected &&
+      (
+        useRuntime
+          ? runtimeControl.engineRunning
+          : data.automationEnabled === true
+      ),
 
     capabilities: {
       leadDiscovery:
-        rawCapabilities.leadDiscovery === true,
+        useRuntime
+          ? runtimeControl.leadDiscovery
+          : rawCapabilities.leadDiscovery === true,
 
       dmOutreach:
-        rawCapabilities.dmOutreach === true,
+        useRuntime
+          ? runtimeControl.directOutreach
+          : rawCapabilities.dmOutreach === true,
 
       posts:
-        rawCapabilities.posts === true,
+        useRuntime
+          ? runtimeControl.postOutreach
+          : rawCapabilities.posts === true,
 
       comments:
-        rawCapabilities.comments === true,
+        useRuntime
+          ? runtimeControl.postOutreach
+          : rawCapabilities.comments === true,
 
       replyMonitoring:
-        rawCapabilities.replyMonitoring === true,
+        useRuntime
+          ? runtimeControl.inboxSync
+          : rawCapabilities.replyMonitoring === true,
     },
+
+    runtimeControl,
   };
 }
 
@@ -269,7 +339,7 @@ async function requireRedditAutomationCapability({
   if (!settings.platformEnabled) {
     throw new HttpsError(
       "failed-precondition",
-      "Reddit automation is disabled in Integrations."
+      "Reddit automation is disabled for this workspace."
     );
   }
 
@@ -279,7 +349,7 @@ async function requireRedditAutomationCapability({
   ) {
     throw new HttpsError(
       "failed-precondition",
-      `Reddit ${capability} automation is disabled in Integrations.`
+      `Reddit ${capability} automation is disabled for this workspace.`
     );
   }
 
@@ -306,7 +376,7 @@ async function requireRedditPlatformAutomation({
   if (!settings.platformEnabled) {
     throw new HttpsError(
       "failed-precondition",
-      "Reddit automation is disabled in Integrations."
+      "Reddit automation is disabled for this workspace."
     );
   }
 

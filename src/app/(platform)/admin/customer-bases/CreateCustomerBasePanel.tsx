@@ -1182,10 +1182,28 @@ export default function CreateCustomerBasePanel({
         dmOutreach: {
           enabled: draft.acquisition.redditDmOutreach,
 
-          // Reddit first touch = one direct DM.
-          // The worker sends at most one successful new DM per 30-minute run
-          // and keeps a hard account-level ceiling of 48 successful DMs/day.
+          // Reddit first touch = opener ONLY.
+          // The customer product/business is hidden context for deciding what
+          // relevant question to ask. The first DM must not pitch, explain, or
+          // introduce the customer's brand/product to the prospect.
+          //
+          // Keep firstTouchMode="reddit_dm" for compatibility with existing
+          // dashboard/backend readers. firstTouchStyle carries the new behavior.
           firstTouchMode: "reddit_dm",
+          firstTouchStyle: "opener_only",
+          firstTouchGoal: "start_conversation",
+          mentionCustomerBrandInFirstTouch: false,
+          describeCustomerProductInFirstTouch: false,
+          pitchCustomerProductInFirstTouch: false,
+          allowLinkInFirstTouch: false,
+          allowCallOrDemoCtaInFirstTouch: false,
+          firstTouchQuestionOnly: true,
+          firstTouchMaxWords: 30,
+          productIntroductionStage: "after_reply_manual",
+
+          // The worker attempts the first untouched lead immediately, then sends
+          // at most one successful new opener per 30-minute run with a hard
+          // account-level ceiling of 48 successful DMs/day.
           immediateFirstTouch: true,
           cadenceMinutes: 30,
           dailyLimit: 48,
@@ -1198,8 +1216,10 @@ export default function CreateCustomerBasePanel({
           refillThreshold: 10,
           discoveryBatchSize: 10,
 
-          // One automated opener only. Replies and any follow-up remain manual.
+          // Only the opener is automated. Product introduction, replies and all
+          // follow-up stay manual after the prospect answers.
           automatedMessagesPerLead: 1,
+          automatedOpenerOnly: true,
           autoFollowUpsEnabled: false,
           manualFollowUps: true,
         },
@@ -1484,10 +1504,28 @@ export default function CreateCustomerBasePanel({
         dmOutreach: {
           enabled: draft.acquisition.redditDmOutreach,
 
-          // Reddit first touch = one direct DM.
-          // The worker sends at most one successful new DM per 30-minute run
-          // and keeps a hard account-level ceiling of 48 successful DMs/day.
+          // Reddit first touch = opener ONLY.
+          // The customer product/business is hidden context for deciding what
+          // relevant question to ask. The first DM must not pitch, explain, or
+          // introduce the customer's brand/product to the prospect.
+          //
+          // Keep firstTouchMode="reddit_dm" for compatibility with existing
+          // dashboard/backend readers. firstTouchStyle carries the new behavior.
           firstTouchMode: "reddit_dm",
+          firstTouchStyle: "opener_only",
+          firstTouchGoal: "start_conversation",
+          mentionCustomerBrandInFirstTouch: false,
+          describeCustomerProductInFirstTouch: false,
+          pitchCustomerProductInFirstTouch: false,
+          allowLinkInFirstTouch: false,
+          allowCallOrDemoCtaInFirstTouch: false,
+          firstTouchQuestionOnly: true,
+          firstTouchMaxWords: 30,
+          productIntroductionStage: "after_reply_manual",
+
+          // The worker attempts the first untouched lead immediately, then sends
+          // at most one successful new opener per 30-minute run with a hard
+          // account-level ceiling of 48 successful DMs/day.
           immediateFirstTouch: true,
           cadenceMinutes: 30,
           dailyLimit: 48,
@@ -1500,8 +1538,10 @@ export default function CreateCustomerBasePanel({
           refillThreshold: 10,
           discoveryBatchSize: 10,
 
-          // One automated opener only. Replies and any follow-up remain manual.
+          // Only the opener is automated. Product introduction, replies and all
+          // follow-up stay manual after the prospect answers.
           automatedMessagesPerLead: 1,
+          automatedOpenerOnly: true,
           autoFollowUpsEnabled: false,
           manualFollowUps: true,
         },
@@ -2621,7 +2661,7 @@ function AcquisitionStep({
       key: "redditDmOutreach",
       title: "Reddit DM outreach",
       description:
-        "Send one first-touch Reddit DM at a time from the configured account. Bantico works existing untouched prospects first, then refills the same 30-day campaign automatically when the queue is exhausted. Replies and follow-ups stay manual.",
+        "Send one short opener question at a time from the configured Reddit account. The first DM does not mention or pitch the customer's brand/product. Bantico works existing untouched prospects first, then refills the same 30-day campaign automatically. Product introduction, replies and follow-ups stay manual.",
       badge: "48/day · 30m",
     },
     {
@@ -2906,7 +2946,7 @@ function ReviewStep({
           value={[
             draft.acquisition.linkedinDmOutreach ? "LinkedIn outreach" : "",
             draft.acquisition.linkedinPosting ? "LinkedIn posts" : "",
-            draft.acquisition.redditDmOutreach ? "Reddit DMs" : "",
+            draft.acquisition.redditDmOutreach ? "Reddit opener DMs" : "",
             draft.acquisition.redditPosting ? "Reddit posts" : "",
           ].filter(Boolean).join(", ")}
         />

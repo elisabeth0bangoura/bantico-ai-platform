@@ -1927,6 +1927,19 @@ async function getRedditLeadDiscoveryAutomationState(
     };
   }
 
+  /*
+   * acquisitionControl.reddit* is authoritative for new workspaces.
+   * Do not require the older integrations/reddit automation flags as a second
+   * gate after the dashboard already enabled Reddit discovery.
+   */
+  if (runtimeConfigured) {
+    return {
+      enabled: true,
+      reason: "",
+    };
+  }
+
+  // Legacy workspaces still use integrations/reddit automation flags.
   if (data.automationEnabled !== true) {
     return {
       enabled: false,

@@ -57,10 +57,16 @@ const {
 // Bantico lead discovery
 const {
   findLeadsAutomatically,
+  refillRedditAutopilotCampaigns,
   setLeadDiscoveryEnabled,
   searchRedditPostsFromZernio,
   enrichRedditProfiles,
 } = require("./Reddit/search/searchRedditPosts");
+
+// Reddit tracked-search scheduler
+const {
+  refreshTrackedRedditSearchesHourly,
+} = require("./Reddit/find-opportunity/trackedSearchesHourly");
 
 // Stripe
 const {
@@ -210,6 +216,7 @@ const {
   schedulePostOutreachPost,
   publishPostOutreachPostNow,
   refreshPostOutreachStatus,
+  retryRateLimitedPostOutreachPosts,
 } = require("./Reddit/post-outreach/scheduling");
 
 // Invite customer to their base
@@ -354,6 +361,7 @@ module.exports = {
   schedulePostOutreachPost,
   publishPostOutreachPostNow,
   refreshPostOutreachStatus,
+  retryRateLimitedPostOutreachPosts,
 
   // Reddit inbox / campaign outreach
   syncRedditChatsFromZernio,
@@ -364,9 +372,13 @@ module.exports = {
   automationOutreach_runAutomationFlows,
   automationOutreach_runAutomationFlowsNow,
 
+  // Reddit tracked-search scheduler
+  refreshTrackedRedditSearchesHourly,
+
   // Bantico
   analyzeOfferingWebsite,
   findLeadsAutomatically,
+  refillRedditAutopilotCampaigns,
   setLeadDiscoveryEnabled,
   searchRedditPostsFromZernio,
   enrichRedditProfiles,

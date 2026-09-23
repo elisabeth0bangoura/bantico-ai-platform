@@ -3847,6 +3847,27 @@ svg {
 .sb-operator-status.running .sb-operator-status-dot { background: var(--green-4); }
 .sb-operator-status.busy .sb-operator-status-dot { background: var(--amber-4); }
 
+.sb-operator-feedback {
+  margin-top: -8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.sb-operator-feedback.success {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.sb-operator-feedback.error {
+  background: var(--red-1);
+  color: var(--red-4);
+}
+
 .sb-operator-meta {
   min-width: 0;
   color: var(--fg-2);
@@ -5699,10 +5720,12 @@ type OperatorControlCardProps = {
   running: boolean;
   busy?: boolean;
   meta: string;
-  onStart: () => void;
-  onStop: () => void;
-  onRunOnce?: () => void;
+  onStart: () => void | Promise<void>;
+  onStop: () => void | Promise<void>;
+  onRunOnce?: () => void | Promise<void>;
   runOnceDisabled?: boolean;
+  feedback?: string;
+  feedbackTone?: "neutral" | "success" | "error";
 };
 
 function OperatorControlCard({
@@ -5715,8 +5738,30 @@ function OperatorControlCard({
   onStop,
   onRunOnce,
   runOnceDisabled = false,
+  feedback = "",
+  feedbackTone = "neutral",
 }: OperatorControlCardProps) {
   const statusLabel = busy ? "Running now" : running ? "Running" : "Stopped";
+
+  const handlePlay = async () => {
+    if (busy || runOnceDisabled) {
+      return;
+    }
+
+    /*
+     * One Play button only:
+     * - if stopped, enable the system first
+     * - if the card has a manual run action, execute it immediately after
+     * - if there is no manual run action, Play simply starts the system
+     */
+    if (!running) {
+      await onStart();
+    }
+
+    if (onRunOnce) {
+      await onRunOnce();
+    }
+  };
 
   return (
     <div className="sb-operator-card">
@@ -5735,21 +5780,21 @@ function OperatorControlCard({
         </div>
       </div>
 
+      {feedback ? (
+        <div
+          className={`sb-operator-feedback ${feedbackTone}`}
+          role={feedbackTone === "error" ? "alert" : "status"}
+          aria-live="polite"
+          title={feedback}
+        >
+          {feedback}
+        </div>
+      ) : null}
+
       <div className="sb-operator-card-bottom">
         <div className="sb-operator-meta" title={meta}>{meta}</div>
 
         <div className="sb-operator-control-wrap">
-          {onRunOnce ? (
-            <button
-              type="button"
-              className="sb-operator-run-once"
-              onClick={onRunOnce}
-              disabled={runOnceDisabled}
-            >
-              Run now
-            </button>
-          ) : null}
-
           <div className="acquisition-switch" role="group" aria-label={`${title} control`}>
             <span
               className={`acquisition-switch-pill ${running ? "run" : "stop"}`}
@@ -5758,17 +5803,19 @@ function OperatorControlCard({
             <button
               type="button"
               className={`acquisition-switch-button ${running ? "active" : ""}`}
-              onClick={onStart}
+              onClick={() => void handlePlay()}
+              disabled={busy || runOnceDisabled}
               aria-pressed={running}
-              aria-label={`Start ${title}`}
-              title={`Start ${title}`}
+              aria-label={onRunOnce ? `Run ${title} now` : `Start ${title}`}
+              title={onRunOnce ? `Run ${title} now` : `Start ${title}`}
             >
               <Play className="h-[14px] w-[14px]" strokeWidth={1.8} aria-hidden="true" />
             </button>
             <button
               type="button"
               className={`acquisition-switch-button ${!running ? "active" : ""}`}
-              onClick={onStop}
+              onClick={() => void onStop()}
+              disabled={busy}
               aria-pressed={!running}
               aria-label={`Stop ${title}`}
               title={`Stop ${title}`}
@@ -6200,12 +6247,7 @@ export default function BanticoVisitorsFull() {
     try {
       await persistAcquisitionControl(patch);
 
-      if (
-        enabled &&
-        key === "directOutreach"
-      ) {
-        await runLinkedInAcquisitionNow();
-      }
+      // Play/Run is handled by the card's single Play button.
     } catch (error) {
       console.error(
         "[Bantico Dashboard] Could not start/persist acquisition control:",
@@ -6292,12 +6334,7 @@ export default function BanticoVisitorsFull() {
     try {
       await persistAcquisitionControl(patch);
 
-      if (
-        enabled &&
-        key === "redditDirectOutreach"
-      ) {
-        await runRedditCampaignOutreachNow();
-      }
+      // Play/Run is handled by the card's single Play button.
 
       if (
         enabled &&
@@ -8270,13 +8307,19 @@ export default function BanticoVisitorsFull() {
         const message =
           reason === "reddit_not_connected"
             ? "Reddit is not connected. Connect Reddit before running lead discovery."
-            : reason === "business_profile_missing"
-              ? "Complete your Business Profile in Settings before running."
-              : reason === "no_search_signals"
-                ? "Bantico could not create search signals from your Business Profile."
-                : reason === "workspace_not_found"
-                  ? "The Bantico workspace could not be found."
-                  : "Lead discovery was skipped.";
+            : reason === "reddit_automation_disabled"
+              ? "Reddit lead discovery is disabled for this workspace."
+              : reason === "lead_discovery_stopped"
+                ? "Reddit Lead discovery is stopped."
+                : reason === "business_profile_missing"
+                  ? "Complete the Business Profile before running Reddit lead discovery."
+                  : reason === "no_search_signals"
+                    ? "Bantico could not create Reddit search signals from this Business Profile."
+                    : reason === "workspace_not_found"
+                      ? "The Bantico workspace could not be found."
+                      : reason
+                        ? `Lead discovery was skipped: ${reason}.`
+                        : "Lead discovery was skipped.";
 
         setDashboardLeadsError(message);
         setDashboardLeadsStatus("");
@@ -10620,10 +10663,10 @@ export default function BanticoVisitorsFull() {
                     running={effectiveLeadDiscoveryRunning}
                     busy={linkedInLeadDiscoveryRunning}
                     meta={`${linkedInOperationalStats.prospects} LinkedIn prospects available`}
-                    onStart={() => void setOperatorSystem("leadDiscovery", true)}
-                    onStop={() => void setOperatorSystem("leadDiscovery", false)}
+                    onStart={() => setOperatorSystem("leadDiscovery", true)}
+                    onStop={() => setOperatorSystem("leadDiscovery", false)}
                     onRunOnce={runLinkedInLeadDiscovery}
-                    runOnceDisabled={!leadDiscoveryReady || linkedInLeadDiscoveryRunning || !effectiveLeadDiscoveryRunning}
+                    runOnceDisabled={!leadDiscoveryReady || linkedInLeadDiscoveryRunning}
                   />
 
                   <OperatorControlCard
@@ -10688,10 +10731,23 @@ export default function BanticoVisitorsFull() {
                     running={effectiveRedditLeadDiscoveryRunning}
                     busy={dashboardLeadDiscoveryRunning}
                     meta={`${redditOperationalStats.prospects} Reddit prospects available`}
-                    onStart={() => void setRedditOperatorSystem("redditLeadDiscovery", true)}
-                    onStop={() => void setRedditOperatorSystem("redditLeadDiscovery", false)}
+                    feedback={
+                      dashboardLeadsError ||
+                      dashboardLeadsStatus
+                    }
+                    feedbackTone={
+                      dashboardLeadsError
+                        ? "error"
+                        : dashboardLeadDiscoveryRunning
+                          ? "neutral"
+                          : dashboardLeadsStatus.startsWith("Run finished.")
+                            ? "success"
+                            : "neutral"
+                    }
+                    onStart={() => setRedditOperatorSystem("redditLeadDiscovery", true)}
+                    onStop={() => setRedditOperatorSystem("redditLeadDiscovery", false)}
                     onRunOnce={runRedditLeadDiscovery}
-                    runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning || !effectiveRedditLeadDiscoveryRunning}
+                    runOnceDisabled={!leadDiscoveryReady || dashboardLeadDiscoveryRunning}
                   />
 
                   <OperatorControlCard
@@ -10709,13 +10765,12 @@ export default function BanticoVisitorsFull() {
                     running={effectiveRedditDirectOutreachRunning}
                     busy={redditOutreachRunning}
                     meta={`${redditOperationalStats.sent} sent · ${redditOperationalStats.replies} replies`}
-                    onStart={() => void setRedditOperatorSystem("redditDirectOutreach", true)}
-                    onStop={() => void setRedditOperatorSystem("redditDirectOutreach", false)}
+                    onStart={() => setRedditOperatorSystem("redditDirectOutreach", true)}
+                    onStop={() => setRedditOperatorSystem("redditDirectOutreach", false)}
                     onRunOnce={runRedditCampaignOutreachNow}
                     runOnceDisabled={
                       !workspaceReady ||
-                      redditOutreachRunning ||
-                      !effectiveRedditDirectOutreachRunning
+                      redditOutreachRunning
                     }
                   />
 

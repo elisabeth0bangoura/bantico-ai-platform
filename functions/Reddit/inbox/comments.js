@@ -2418,53 +2418,6 @@ async function replyToRedditComment({
   };
 }
 
-async function requireRedditInboxRuntimeForCommentSync(
-  workspaceRef
-) {
-  const snapshot =
-    await workspaceRef.get();
-
-  if (!snapshot.exists) {
-    throw new HttpsError(
-      "not-found",
-      "The Bantico workspace could not be found."
-    );
-  }
-
-  const data =
-    snapshot.data() || {};
-
-  const control =
-    data.acquisitionControl &&
-    typeof data.acquisitionControl === "object" &&
-    !Array.isArray(data.acquisitionControl)
-      ? data.acquisitionControl
-      : {};
-
-  const configured =
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditEngineRunning"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditInboxSync"
-    );
-
-  if (
-    configured &&
-    !(
-      control.redditEngineRunning === true &&
-      control.redditInboxSync === true
-    )
-  ) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Reddit inbox sync is stopped in Base controls."
-    );
-  }
-}
-
 const syncRedditCommentsFromZernio =
   onCall(
     {
@@ -2722,10 +2675,6 @@ const syncRedditCommentsFromZernio =
           `Unsupported Reddit comments action: ${action}`
         );
       }
-
-      await requireRedditInboxRuntimeForCommentSync(
-        workspaceRef
-      );
 
       const bulkWriter =
         db.bulkWriter();

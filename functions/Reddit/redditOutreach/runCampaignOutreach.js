@@ -30,6 +30,12 @@ const {
 } = require("firebase-functions/v2/scheduler");
 
 
+const {
+  OPENAI_API_KEY,
+  callOpenAiJson,
+} = require("../post-outreach/shared");
+
+
 if (getApps().length === 0) {
   initializeApp();
 }
@@ -82,6 +88,16 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
 
 /*
+ * First-touch copy is generated per Lead from the selected customer's saved
+ * business profile + the actual Reddit evidence that caused the match.
+ *
+ * No industry-specific copy belongs in this sender. The same code must work
+ * for every customer base.
+ */
+const REDDIT_FIRST_TOUCH_MODEL = "gpt-5-mini";
+const REDDIT_FIRST_TOUCH_MAX_CHARS = 220;
+
+/*
  * Reddit monthly acquisition autopilot.
  * Queue exhaustion is NOT campaign completion. The same campaign stays active
  * for its original 30-day window and asks discovery for a refill.
@@ -90,6 +106,12 @@ const REDDIT_AUTOPILOT_DURATION_DAYS = 30;
 const REDDIT_AUTOPILOT_DURATION_MS =
   REDDIT_AUTOPILOT_DURATION_DAYS * 24 * 60 * 60 * 1000;
 const REDDIT_REFILL_RETRY_MS = 5 * 60 * 1000;
+
+// One durable Reddit direct-outreach campaign per workspace.
+// The sender creates/reopens this automatically when Direct outreach is running
+// but the workspace has no active Reddit campaign yet.
+const REDDIT_AUTOPILOT_CAMPAIGN_ID = "autopilot_reddit_dm";
+const REDDIT_AUTOPILOT_BOOTSTRAP_LEAD_LIMIT = 500;
 
 
 function sleep(milliseconds) {
@@ -123,6 +145,536 @@ function readPlainObject(value) {
     : {};
 }
 
+function normalizeStringList(value) {
+  if (Array.isArray(value)) {
+    return Array.from(
+      new Set(
+        value
+          .map((item) => readString(item))
+          .filter(Boolean)
+      )
+    ).slice(0, 30);
+  }
+
+  const single = readString(value);
+  return single ? [single] : [];
+}
+
+function firstNonEmptyList(...values) {
+  for (const value of values) {
+    const normalized =
+      normalizeStringList(value);
+
+    if (normalized.length > 0) {
+      return normalized;
+    }
+  }
+
+  return [];
+}
+
+function buildRedditFirstTouchBusinessContext({
+  workspaceData,
+  campaignData,
+  leadData,
+}) {
+  const profile =
+    readPlainObject(
+      workspaceData?.businessProfile
+    );
+
+  const leadContext =
+    readPlainObject(
+      leadData?.businessContext
+    );
+
+  const campaignContext =
+    readPlainObject(
+      campaignData?.businessContext
+    );
+
+  return {
+    businessName:
+      readString(
+        profile.businessName ||
+        workspaceData?.businessName ||
+        workspaceData?.companyName ||
+        workspaceData?.name ||
+        campaignData?.businessName
+      ),
+
+    offering:
+      readString(
+        profile.offering ||
+        leadContext.offering ||
+        campaignContext.offering ||
+        campaignData?.offering
+      ),
+
+    description:
+      readString(
+        profile.description ||
+        leadContext.description ||
+        campaignContext.description ||
+        campaignData?.description
+      ),
+
+    industry:
+      readString(
+        profile.industry ||
+        leadContext.industry ||
+        campaignContext.industry ||
+        campaignData?.industry
+      ),
+
+    offeringType:
+      readString(
+        profile.offeringType ||
+        leadContext.offeringType ||
+        campaignContext.offeringType
+      ),
+
+    websiteUrl:
+      readString(
+        profile.websiteUrl ||
+        workspaceData?.website ||
+        workspaceData?.websiteUrl ||
+        campaignData?.websiteUrl
+      ),
+
+    targetCustomers:
+      firstNonEmptyList(
+        profile.targetCustomers,
+        leadContext.targetCustomers,
+        campaignContext.targetCustomers,
+        campaignData?.targetCustomers
+      ),
+
+    customerProblems:
+      firstNonEmptyList(
+        profile.customerProblems,
+        leadContext.customerProblems,
+        campaignContext.customerProblems,
+        campaignData?.customerProblems
+      ),
+
+    buyingSignals:
+      firstNonEmptyList(
+        profile.buyingSignals,
+        leadContext.buyingSignals,
+        campaignContext.buyingSignals,
+        campaignData?.buyingSignals
+      ),
+
+    targeting:
+      firstNonEmptyList(
+        profile.targetDetails,
+        profile.targeting,
+        leadContext.targeting,
+        campaignContext.targeting,
+        campaignData?.targeting
+      ),
+
+    targetCountries:
+      firstNonEmptyList(
+        profile.targetCountries,
+        leadContext.targetCountries,
+        campaignContext.targetCountries,
+        campaignData?.targetCountries
+      ),
+
+    campaignName:
+      readString(
+        campaignData?.name ||
+        campaignData?.campaignName
+      ),
+
+    campaignMessageGuidance:
+      getCampaignMessageBody(
+        campaignData
+      ),
+  };
+}
+
+function normalizeGeneratedRedditMessage(value) {
+  const message =
+    readString(value)
+      .replace(/[—–]/g, ",")
+      .replace(/\s*,\s*,+/g, ", ")
+      .replace(/\s+([,.;!?])/g, "$1")
+      .replace(/([,.;!?])(?=\S)/g, "$1 ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  if (!message) {
+    return "";
+  }
+
+  return message
+    .slice(
+      0,
+      REDDIT_FIRST_TOUCH_MAX_CHARS
+    )
+    .trim();
+}
+
+function generatedMessageContainsUnexpectedLink({
+  message,
+  campaignGuidance,
+}) {
+  const containsLink =
+    /https?:\/\/|www\./i.test(
+      readString(message)
+    );
+
+  if (!containsLink) {
+    return false;
+  }
+
+  /*
+   * Links are only allowed when the customer/campaign explicitly put a link
+   * into the campaign guidance. AI may never invent a first-touch URL.
+   */
+  return !/https?:\/\/|www\./i.test(
+    readString(campaignGuidance)
+  );
+}
+
+function generatedMessageViolatesOpenerOnlyRule({
+  message,
+  business,
+}) {
+  const text =
+    readString(message);
+
+  if (!text) return true;
+
+  const lower =
+    text.toLowerCase();
+
+  // First touch is an opener, never a sender/product introduction.
+  const forbiddenPatterns = [
+    /\b(?:i|we)\s+(?:work|worked|build|built|made|created|founded|run|help|sell|offer)\b/i,
+    /\b(?:i'm|i’m|i am)\s+(?:the\s+)?(?:founder|builder|creator|owner|with|from|working)\b/i,
+    /\b(?:our|my)\s+(?:product|platform|tool|company|startup|service|app|software|solution)\b/i,
+    /\bwould you be open to\b/i,
+    /\bquick chat\b/i,
+    /\b(?:book|schedule)\s+(?:a\s+)?(?:call|demo|meeting)\b/i,
+    /\b(?:demo|meeting|call)\b.*\b(?:with us|with me)\b/i,
+  ];
+
+  if (
+    forbiddenPatterns.some(
+      (pattern) => pattern.test(text)
+    )
+  ) {
+    return true;
+  }
+
+  const businessName =
+    readString(
+      business?.businessName
+    );
+
+  if (
+    businessName.length >= 3 &&
+    lower.includes(
+      businessName.toLowerCase()
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function generateRedditFirstTouchMessage({
+  openAiApiKey,
+  workspaceData,
+  campaignData,
+  leadData,
+}) {
+  const business =
+    buildRedditFirstTouchBusinessContext({
+      workspaceData,
+      campaignData,
+      leadData,
+    });
+
+  const leadEvidence = {
+    redditUsername:
+      normalizeRedditUsernameForOutreach(
+        leadData?.redditUsername ||
+        leadData?.username
+      ),
+
+    matchScore:
+      Number(
+        leadData?.matchScore
+      ) || 0,
+
+    leadTier:
+      readString(
+        leadData?.leadTier
+      ),
+
+    whyTheyMatch:
+      readString(
+        leadData?.whyTheyMatch
+      ),
+
+    signal:
+      readString(
+        leadData?.signal
+      ),
+
+    sourceType:
+      readString(
+        leadData?.bestSourceType
+      ) ||
+      (
+        leadData?.foundFromComments === true
+          ? "reddit_comment"
+          : leadData?.foundFromPosts === true
+            ? "reddit_post"
+            : ""
+      ),
+
+    sourceTitle:
+      readString(
+        leadData?.sourceTitle
+      ),
+
+    sourceText:
+      readString(
+        leadData?.sourceText
+      ).slice(0, 3500),
+
+    subreddit:
+      readString(
+        leadData?.subreddit
+      ),
+
+    sourceUrl:
+      readString(
+        leadData?.sourceUrl
+      ),
+  };
+
+  const result =
+    await callOpenAiJson({
+      apiKey:
+        openAiApiKey,
+
+      model:
+        REDDIT_FIRST_TOUCH_MODEL,
+
+      name:
+        "reddit_first_touch_message",
+
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          message: {
+            type: "string",
+            minLength: 1,
+            maxLength:
+              REDDIT_FIRST_TOUCH_MAX_CHARS,
+          },
+          evidenceUsed: {
+            type: "array",
+            maxItems: 4,
+            items: {
+              type: "string",
+              maxLength: 180,
+            },
+          },
+        },
+        required: [
+          "message",
+          "evidenceUsed",
+        ],
+      },
+
+      system: [
+        "You write ONLY a first-touch opener for a one-to-one Reddit DM.",
+        "The purpose of this message is to start a natural conversation, NOT to pitch, explain, introduce, or sell the customer's product yet.",
+        "Use the customer's saved business profile only as hidden context to understand which problem, workflow, use case, or question is relevant to this prospect.",
+        "Use the specific Reddit lead evidence to decide what simple question to ask this person.",
+        "CRITICAL: Do not mention the customer's business name, brand name, product name, website, company, or offer in the first message. The prospect does not know the customer yet.",
+        "CRITICAL: Do not describe what the customer builds, sells, offers, or helps with. Do not write a product summary or value proposition.",
+        "CRITICAL: Do not use first-person selling language. Do not write I work on, I built, I am building, we built, we help, our product, our platform, my company, or similar phrases.",
+        "The opener should be about the PROSPECT and their current setup, workflow, need, product, problem, or behavior, based only on the supplied evidence.",
+        "Ask one simple concrete question that a normal Reddit user could answer without needing context about the sender.",
+        "Prefer a single sentence. Two very short sentences are acceptable only when the first is a tiny greeting such as Hey or Hey, quick question.",
+        "Usually write 8-30 words total. Shorter is better when the question is clear.",
+        "Natural examples of the SHAPE only: 'Hey, does Lumen already support multi-room playback?' 'How are you handling multi-room audio right now?' 'Do you already have a way to manage that from one place?'",
+        "Do not copy those examples unless the supplied evidence actually supports them.",
+        "Do not ask for a call, demo, meeting, integration discussion, partnership, introduction, or permission to pitch.",
+        "Never write phrases such as would you be open to, quick chat, I'd love to connect, I wanted to reach out, I came across, explore, synergy, touch base, looks interesting, looks neat, love what you're building, or impressive.",
+        "Do not compliment the prospect unless there is a genuinely necessary factual reason. Usually skip compliments entirely.",
+        "Do not mention a subreddit unless it is necessary to make the question understandable.",
+        "Do not say you saw or read their post or comment unless that wording is necessary and the source evidence is actually supplied. Prefer simply asking the question.",
+        "Do not use the Reddit username as if it were the person's real name.",
+        "Never include a link in this opener.",
+        "Never use em dashes or en dashes. Do not use the characters — or – anywhere. Use normal punctuation.",
+        "Do not invent a fact about the person, their company, their product, their setup, their job, their intent, or their problem.",
+        "If the evidence is weak, ask a broader neutral question connected to the customer's problem space instead of pretending the prospect has a specific pain point.",
+        "campaignMessageGuidance is context only. Never copy a sales CTA or product introduction from it into the opener.",
+        `Hard maximum: ${REDDIT_FIRST_TOUCH_MAX_CHARS} characters.`,
+        "Return only the structured result.",
+      ].join(" "),
+
+      input: {
+        business,
+        leadEvidence,
+      },
+    });
+
+  const message =
+    normalizeGeneratedRedditMessage(
+      result?.message
+    );
+
+  if (!message) {
+    throw new Error(
+      "OpenAI returned an empty Reddit first-touch message."
+    );
+  }
+
+  if (
+    generatedMessageContainsUnexpectedLink({
+      message,
+      campaignGuidance:
+        business.campaignMessageGuidance,
+    })
+  ) {
+    throw new Error(
+      "OpenAI generated a first-touch link. Reddit openers may not contain links."
+    );
+  }
+
+  if (
+    generatedMessageViolatesOpenerOnlyRule({
+      message,
+      business,
+    })
+  ) {
+    throw new Error(
+      "OpenAI generated a pitch/product introduction instead of an opener-only Reddit message."
+    );
+  }
+
+  return {
+    message,
+    source:
+      "ai_per_lead",
+    model:
+      REDDIT_FIRST_TOUCH_MODEL,
+    evidenceUsed:
+      Array.isArray(
+        result?.evidenceUsed
+      )
+        ? result.evidenceUsed
+            .map((item) =>
+              readString(item)
+            )
+            .filter(Boolean)
+            .slice(0, 4)
+        : [],
+    businessContext:
+      business,
+  };
+}
+
+function renderTemplateFallbackMessage({
+  campaignData,
+  leadData,
+}) {
+  const template =
+    getCampaignMessageBody(
+      campaignData
+    );
+
+  if (!template) {
+    return null;
+  }
+
+  const rendered =
+    renderCampaignOutreachMessage({
+      template,
+      leadData,
+    });
+
+  if (
+    !rendered.message ||
+    rendered.unresolvedVariables.length > 0
+  ) {
+    return null;
+  }
+
+  return {
+    message:
+      normalizeGeneratedRedditMessage(
+        rendered.message
+      ),
+    source:
+      "campaign_template_fallback",
+    model:
+      null,
+    evidenceUsed: [],
+    businessContext: null,
+  };
+}
+
+async function resolveRedditFirstTouchMessage({
+  openAiApiKey,
+  workspaceData,
+  campaignData,
+  leadData,
+}) {
+  if (openAiApiKey) {
+    try {
+      return await generateRedditFirstTouchMessage({
+        openAiApiKey,
+        workspaceData,
+        campaignData,
+        leadData,
+      });
+    } catch (error) {
+      logger.warn(
+        "Per-lead Reddit AI message generation failed",
+        {
+          redditUsername:
+            normalizeRedditUsernameForOutreach(
+              leadData?.redditUsername ||
+              leadData?.username
+            ),
+          error:
+            getErrorMessage(error),
+          fallbackAvailable:
+            Boolean(
+              getCampaignMessageBody(
+                campaignData
+              )
+            ),
+        }
+      );
+    }
+  }
+
+  /*
+   * First touch is opener-only. Do NOT fall back to an old campaign template,
+   * because an existing template may contain a pitch, brand introduction, CTA,
+   * or sender identity claim. Failing closed is safer than sending the wrong
+   * message from the customer's connected Reddit account.
+   */
+  throw new Error(
+    "Could not generate a safe opener-only Reddit first-touch message."
+  );
+}
+
 function getRedditRuntimeControlFromWorkspaceData(
   workspaceData
 ) {
@@ -132,29 +684,36 @@ function getRedditRuntimeControlFromWorkspaceData(
     );
 
   const explicitlyConfigured =
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditEngineRunning"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditCampaigns"
-    ) ||
-    Object.prototype.hasOwnProperty.call(
-      control,
-      "redditDirectOutreach"
+    [
+      "redditEngineRunning",
+      "redditLeadDiscovery",
+      "redditCampaigns",
+      "redditDirectOutreach",
+      "redditPostOutreach",
+      "redditInboxSync",
+    ].some((key) =>
+      Object.prototype.hasOwnProperty.call(
+        control,
+        key
+      )
     );
 
   /*
-   * Migration behavior: old workspaces without the new per-channel fields keep
-   * their existing integration-driven behavior. Once the new Dashboard writes
-   * Reddit control fields, those fields become authoritative.
+   * Migration behavior:
+   * - old workspaces without acquisitionControl.reddit* keep the previous
+   *   integrations/reddit automation settings
+   * - once the new per-channel fields exist, acquisitionControl is the runtime
+   *   source of truth and integrations/reddit is only connection/account data
    */
   return {
     explicitlyConfigured,
     engineRunning:
       explicitlyConfigured
         ? control.redditEngineRunning === true
+        : true,
+    leadDiscovery:
+      explicitlyConfigured
+        ? control.redditLeadDiscovery === true
         : true,
     campaigns:
       explicitlyConfigured
@@ -163,6 +722,14 @@ function getRedditRuntimeControlFromWorkspaceData(
     directOutreach:
       explicitlyConfigured
         ? control.redditDirectOutreach === true
+        : true,
+    postOutreach:
+      explicitlyConfigured
+        ? control.redditPostOutreach === true
+        : true,
+    inboxSync:
+      explicitlyConfigured
+        ? control.redditInboxSync === true
         : true,
   };
 }
@@ -177,8 +744,11 @@ async function loadRedditRuntimeControl(
     return {
       explicitlyConfigured: true,
       engineRunning: false,
+      leadDiscovery: false,
       campaigns: false,
       directOutreach: false,
+      postOutreach: false,
+      inboxSync: false,
     };
   }
 
@@ -209,15 +779,34 @@ async function loadRedditAutomationSettings({
   organisationId,
   workspaceId,
 }) {
-  const snapshot =
-    await redditAutomationIntegrationRef({
-      organisationId,
-      workspaceId,
-    }).get();
+  const workspaceRef =
+    db
+      .collection("Organisation")
+      .doc(organisationId)
+      .collection("WorkSpace")
+      .doc(workspaceId);
+
+  const [
+    integrationSnapshot,
+    workspaceSnapshot,
+  ] =
+    await Promise.all([
+      redditAutomationIntegrationRef({
+        organisationId,
+        workspaceId,
+      }).get(),
+
+      workspaceRef.get(),
+    ]);
 
   const data =
-    snapshot.exists
-      ? snapshot.data() || {}
+    integrationSnapshot.exists
+      ? integrationSnapshot.data() || {}
+      : {};
+
+  const workspaceData =
+    workspaceSnapshot.exists
+      ? workspaceSnapshot.data() || {}
       : {};
 
   const rawCapabilities =
@@ -227,30 +816,63 @@ async function loadRedditAutomationSettings({
       ? data.automationCapabilities
       : {};
 
-  return {
-    connected:
-      data.connected === true,
+  const runtimeControl =
+    getRedditRuntimeControlFromWorkspaceData(
+      workspaceData
+    );
 
+  const connected =
+    integrationSnapshot.exists
+      ? data.connected === true
+      : workspaceData.redditConnected === true;
+
+  const useRuntime =
+    runtimeControl.explicitlyConfigured;
+
+  return {
+    connected,
+
+    /*
+     * Once acquisitionControl.reddit* exists, it is the runtime source of
+     * truth. integrations/reddit remains the canonical connection/account
+     * record and its old automation flags are migration fallback only.
+     */
     platformEnabled:
-      data.connected === true &&
-      data.automationEnabled === true,
+      connected &&
+      (
+        useRuntime
+          ? runtimeControl.engineRunning
+          : data.automationEnabled === true
+      ),
 
     capabilities: {
       leadDiscovery:
-        rawCapabilities.leadDiscovery === true,
+        useRuntime
+          ? runtimeControl.leadDiscovery
+          : rawCapabilities.leadDiscovery === true,
 
       dmOutreach:
-        rawCapabilities.dmOutreach === true,
+        useRuntime
+          ? runtimeControl.directOutreach
+          : rawCapabilities.dmOutreach === true,
 
       posts:
-        rawCapabilities.posts === true,
+        useRuntime
+          ? runtimeControl.postOutreach
+          : rawCapabilities.posts === true,
 
       comments:
-        rawCapabilities.comments === true,
+        useRuntime
+          ? runtimeControl.postOutreach
+          : rawCapabilities.comments === true,
 
       replyMonitoring:
-        rawCapabilities.replyMonitoring === true,
+        useRuntime
+          ? runtimeControl.inboxSync
+          : rawCapabilities.replyMonitoring === true,
     },
+
+    runtimeControl,
   };
 }
 
@@ -275,7 +897,7 @@ async function requireRedditAutomationCapability({
   if (!settings.platformEnabled) {
     throw new HttpsError(
       "failed-precondition",
-      "Reddit automation is disabled in Integrations."
+      "Reddit automation is disabled for this workspace."
     );
   }
 
@@ -285,7 +907,7 @@ async function requireRedditAutomationCapability({
   ) {
     throw new HttpsError(
       "failed-precondition",
-      `Reddit ${capability} automation is disabled in Integrations.`
+      `Reddit ${capability} automation is disabled for this workspace.`
     );
   }
 
@@ -2727,7 +3349,7 @@ function automationFirstResumeNode(flowData) {
   }
 
   /*
-   * The campaign sender already sends the Flow's first outreach message.
+   * The campaign sender already sends the AI-generated first outreach message.
    * Resume AFTER that first message node so the Flow never duplicates it.
    */
   const firstNode = automationNodeById(steps, firstNodeId);
@@ -2800,20 +3422,15 @@ async function validateCampaignAutomationSelection({
   const mode = getCampaignSelectionMode(campaignData);
 
   if (mode === "message") {
+    /*
+     * Standalone Reddit outreach no longer requires a hand-written opener.
+     * The first-touch message is generated per Lead from business + Reddit
+     * context at send time.
+     */
     return {
-      ok: Boolean(getCampaignMessageBody(campaignData)),
+      ok: true,
       mode,
-      reason: getCampaignMessageBody(campaignData)
-        ? ""
-        : "missing_opener_message",
-    };
-  }
-
-  if (!getCampaignMessageBody(campaignData)) {
-    return {
-      ok: false,
-      mode,
-      reason: "missing_flow_opener_message",
+      reason: "",
     };
   }
 
@@ -3587,6 +4204,399 @@ function isLeadEligibleForFirstOutreach(data) {
   );
 }
 
+function isWorkspaceRedditLeadEligibleForAutopilot(
+  data,
+  campaignId = REDDIT_AUTOPILOT_CAMPAIGN_ID
+) {
+  const platform =
+    readString(
+      data?.platform ||
+      data?.sourcePlatform ||
+      data?.source
+    ).toLowerCase();
+
+  const redditUsername =
+    normalizeRedditUsernameForOutreach(
+      data?.redditUsername ||
+      data?.username
+    );
+
+  const status =
+    readString(
+      data?.status
+    ).toLowerCase();
+
+  const existingCampaignId =
+    readString(
+      data?.campaignId
+    );
+
+  if (
+    data?.excluded === true ||
+    data?.excludedFromOutreach === true ||
+    status === "excluded" ||
+    status === "do_not_contact"
+  ) {
+    return false;
+  }
+
+  if (
+    platform &&
+    platform !== "reddit"
+  ) {
+    return false;
+  }
+
+  if (!redditUsername) {
+    return false;
+  }
+
+  if (
+    existingCampaignId &&
+    existingCampaignId !== campaignId
+  ) {
+    return false;
+  }
+
+  return isLeadEligibleForFirstOutreach(
+    data
+  );
+}
+
+async function queueExistingWorkspaceRedditLeads({
+  workspaceRef,
+  campaignRef,
+}) {
+  const snapshot =
+    await workspaceRef
+      .collection("Leads")
+      .limit(
+        REDDIT_AUTOPILOT_BOOTSTRAP_LEAD_LIMIT
+      )
+      .get();
+
+  const candidates =
+    snapshot.docs
+      .filter((document) =>
+        isWorkspaceRedditLeadEligibleForAutopilot(
+          document.data() || {},
+          campaignRef.id
+        )
+      )
+      .sort((first, second) =>
+        Number((second.data() || {}).matchScore || 0) -
+        Number((first.data() || {}).matchScore || 0)
+      );
+
+  if (!candidates.length) {
+    return {
+      queued: 0,
+      totalCampaignLeads: 0,
+    };
+  }
+
+  const writer = db.bulkWriter();
+  let queued = 0;
+
+  writer.onWriteError(
+    (error) =>
+      error.failedAttempts < 2
+  );
+
+  for (const leadDocument of candidates) {
+    const leadData =
+      leadDocument.data() || {};
+
+    const campaignLeadRef =
+      campaignRef
+        .collection("Leads")
+        .doc(leadDocument.id);
+
+    writer.set(
+      campaignLeadRef,
+      {
+        ...leadData,
+        campaignId:
+          campaignRef.id,
+        sourceLeadId:
+          leadDocument.id,
+        platform: "reddit",
+        sourcePlatform: "reddit",
+        outreachStatus: "not_started",
+        autopilotQueuedAt:
+          FieldValue.serverTimestamp(),
+        automatedOpenerOnly: true,
+        automatedMessagesPerLead: 1,
+        autoFollowUpsEnabled: false,
+        manualFollowUps: true,
+        requiresHumanFollowUp: true,
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    writer.set(
+      leadDocument.ref,
+      {
+        campaignId:
+          campaignRef.id,
+        platform: "reddit",
+        sourcePlatform: "reddit",
+        automatedOpenerOnly: true,
+        automatedMessagesPerLead: 1,
+        autoFollowUpsEnabled: false,
+        manualFollowUps: true,
+        requiresHumanFollowUp: true,
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    queued += 1;
+  }
+
+  await writer.close();
+
+  const campaignLeadsSnapshot =
+    await campaignRef
+      .collection("Leads")
+      .get();
+
+  return {
+    queued,
+    totalCampaignLeads:
+      campaignLeadsSnapshot.size,
+  };
+}
+
+function resolveWorkspaceAutopilotStartMs(
+  workspaceData,
+  existingCampaignData
+) {
+  const workspaceAutopilot =
+    readPlainObject(
+      workspaceData?.acquisitionAutopilot
+    );
+
+  const existingWindow =
+    resolveRedditAutopilotWindow(
+      existingCampaignData || {}
+    );
+
+  const workspaceStartMs =
+    Math.max(
+      0,
+      Number(workspaceAutopilot.startedAtMs) ||
+      getTimestampMillis(workspaceAutopilot.startedAt)
+    );
+
+  const workspaceEndMs =
+    Math.max(
+      0,
+      Number(workspaceAutopilot.endsAtMs) ||
+      getTimestampMillis(workspaceAutopilot.endsAt)
+    );
+
+  const nowMs = Date.now();
+
+  // Reuse a still-live workspace acquisition window when one exists.
+  if (
+    workspaceStartMs > 0 &&
+    workspaceEndMs > nowMs
+  ) {
+    return {
+      startMs: workspaceStartMs,
+      endMs: workspaceEndMs,
+    };
+  }
+
+  // Reuse a still-live Reddit autopilot window if this deterministic campaign
+  // already existed and was merely paused/stopped.
+  if (
+    existingCampaignData &&
+    existingWindow.endMs > nowMs
+  ) {
+    return {
+      startMs: existingWindow.startMs,
+      endMs: existingWindow.endMs,
+    };
+  }
+
+  return {
+    startMs: nowMs,
+    endMs:
+      nowMs + REDDIT_AUTOPILOT_DURATION_MS,
+  };
+}
+
+async function ensureRedditDirectOutreachAutopilotCampaign({
+  workspaceRef,
+  workspaceData,
+}) {
+  const campaignRef =
+    workspaceRef
+      .collection("Campaigns")
+      .doc(
+        REDDIT_AUTOPILOT_CAMPAIGN_ID
+      );
+
+  const existingSnapshot =
+    await campaignRef.get();
+
+  const existingCampaignData =
+    existingSnapshot.exists
+      ? existingSnapshot.data() || {}
+      : {};
+
+  const window =
+    resolveWorkspaceAutopilotStartMs(
+      workspaceData,
+      existingSnapshot.exists
+        ? existingCampaignData
+        : null
+    );
+
+  const createPayload =
+    existingSnapshot.exists
+      ? {}
+      : {
+          createdAt:
+            FieldValue.serverTimestamp(),
+          sent: 0,
+          dmsSent: 0,
+          replies: 0,
+          interested: 0,
+          positiveReplies: 0,
+          meetings: 0,
+        };
+
+  await campaignRef.set(
+    {
+      ...createPayload,
+      id:
+        campaignRef.id,
+      campaignId:
+        campaignRef.id,
+      name:
+        "Bantico Reddit Autopilot",
+      description:
+        "Automatic first-touch Reddit outreach from qualified workspace leads.",
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      platform: "reddit",
+      channel: "reddit",
+      campaignType: "outreach",
+      campaignMode:
+        "reddit_customer_acquisition",
+      selectionMode: "message",
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      autopilot: true,
+      durationDays:
+        REDDIT_AUTOPILOT_DURATION_DAYS,
+      autopilotStartedAtMs:
+        window.startMs,
+      autopilotEndsAtMs:
+        window.endMs,
+      startedAt:
+        existingCampaignData.startedAt ||
+        FieldValue.serverTimestamp(),
+      automatedOpenerOnly: true,
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      needsRefill: false,
+      refillInProgress: false,
+      completionReason:
+        FieldValue.delete(),
+      completedAt:
+        FieldValue.delete(),
+      outreachPauseReason:
+        FieldValue.delete(),
+      outreachPauseDetails:
+        FieldValue.delete(),
+      outreachPausedAt:
+        FieldValue.delete(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  const queueResult =
+    await queueExistingWorkspaceRedditLeads({
+      workspaceRef,
+      campaignRef,
+    });
+
+  const needsRefill =
+    queueResult.totalCampaignLeads === 0;
+
+  await campaignRef.set(
+    {
+      targetedLeads:
+        queueResult.totalCampaignLeads,
+      leadsFound:
+        queueResult.totalCampaignLeads,
+      leads:
+        queueResult.totalCampaignLeads,
+      needsRefill,
+      refillReason:
+        needsRefill
+          ? "autopilot_bootstrap_empty"
+          : FieldValue.delete(),
+      refillRequestedAt:
+        needsRefill
+          ? FieldValue.serverTimestamp()
+          : FieldValue.delete(),
+      refillRequestedAtMs:
+        needsRefill
+          ? Date.now()
+          : FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        needsRefill
+          ? Date.now()
+          : FieldValue.delete(),
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  const snapshot =
+    await campaignRef.get();
+
+  logger.info(
+    "Ensured Reddit direct-outreach autopilot campaign",
+    {
+      workspacePath:
+        workspaceRef.path,
+      campaignId:
+        campaignRef.id,
+      queuedExistingLeads:
+        queueResult.queued,
+      totalCampaignLeads:
+        queueResult.totalCampaignLeads,
+      needsRefill,
+    }
+  );
+
+  return {
+    campaignRef,
+    campaignDocument:
+      snapshot,
+    queuedExistingLeads:
+      queueResult.queued,
+    totalCampaignLeads:
+      queueResult.totalCampaignLeads,
+    needsRefill,
+  };
+}
+
 function getSelectedCampaignLeadIds(campaignData) {
   const raw = Array.isArray(campaignData?.selectedLeadIds)
     ? campaignData.selectedLeadIds
@@ -4097,6 +5107,7 @@ async function markOutreachSuccess({
   accountId,
   redditUsername,
   message,
+  messageMeta = null,
   zernioResult,
 }) {
   const outreachRef =
@@ -4172,6 +5183,25 @@ async function markOutreachSuccess({
     zernioMessageId:
       zernioResult.messageId,
     outreachMessage: message,
+    outreachMessageSource:
+      readString(
+        messageMeta?.source
+      ) || "unknown",
+    outreachMessageModel:
+      readString(
+        messageMeta?.model
+      ) || null,
+    outreachMessageEvidenceUsed:
+      Array.isArray(
+        messageMeta?.evidenceUsed
+      )
+        ? messageMeta.evidenceUsed
+            .map((item) =>
+              readString(item)
+            )
+            .filter(Boolean)
+            .slice(0, 4)
+        : [],
     outreachSentAt:
       FieldValue.serverTimestamp(),
     everContactedAt:
@@ -4538,6 +5568,8 @@ async function processCampaignOutreachCandidate({
   campaignLeadRef,
   accountId,
   apiKey,
+  openAiApiKey,
+  workspaceData,
 }) {
   const claimed =
     await claimCampaignLeadForOutreach({
@@ -4590,10 +5622,21 @@ async function processCampaignOutreachCandidate({
     };
   }
 
-  const template =
-    getCampaignMessageBody(campaignData);
+  let messageResult;
 
-  if (!template) {
+  try {
+    messageResult =
+      await resolveRedditFirstTouchMessage({
+        openAiApiKey,
+        workspaceData,
+        campaignData,
+        leadData,
+      });
+  } catch (error) {
+    /*
+     * No message has been sent, so return this Lead to not_started instead of
+     * permanently burning it. A later scheduler run can retry generation.
+     */
     await markOutreachFailure({
       campaignRef,
       campaignLeadRef,
@@ -4601,73 +5644,24 @@ async function processCampaignOutreachCandidate({
         claimed.mainLeadRef,
       usageRef:
         claimed.usageRef,
-      error:
-        new Error(
-          "The campaign does not contain an opener message."
-        ),
-      status: "failed",
-      pauseCampaign: true,
+      error,
+      status: "not_started",
+      pauseCampaign: false,
     });
 
     return {
       sent: false,
-      skipped: true,
-      reason: "missing_opener_message",
-    };
-  }
-
-  const rendered =
-    renderCampaignOutreachMessage({
-      template,
-      leadData,
-    });
-
-  if (!rendered.message) {
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      usageRef:
-        claimed.usageRef,
-      error:
-        new Error(
-          "The campaign opener message rendered to an empty message."
-        ),
-      status: "failed",
-      pauseCampaign: true,
-    });
-
-    return {
-      sent: false,
-      skipped: true,
-      reason: "empty_message",
-    };
-  }
-
-  if (
-    rendered.unresolvedVariables.length > 0
-  ) {
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      usageRef:
-        claimed.usageRef,
-      error:
-        new Error(
-          `Unresolved message variables: ${rendered.unresolvedVariables.join(", ")}`
-        ),
-      status: "failed",
-      pauseCampaign: true,
-    });
-
-    return {
-      sent: false,
-      skipped: true,
+      failed: true,
+      retryable: true,
       reason:
-        "unresolved_message_variables",
+        "message_generation_failed",
+      campaignId:
+        campaignRef.id,
+      leadId:
+        campaignLeadRef.id,
+      redditUsername,
+      error:
+        getErrorMessage(error),
     };
   }
 
@@ -4677,7 +5671,8 @@ async function processCampaignOutreachCandidate({
         accountId,
         apiKey,
         redditUsername,
-        message: rendered.message,
+        message:
+          messageResult.message,
       });
 
     await markOutreachSuccess({
@@ -4691,7 +5686,10 @@ async function processCampaignOutreachCandidate({
         claimed.usageRef,
       accountId,
       redditUsername,
-      message: rendered.message,
+      message:
+        messageResult.message,
+      messageMeta:
+        messageResult,
       zernioResult,
     });
 
@@ -4788,6 +5786,7 @@ async function processCampaignOutreachCandidate({
 async function processWorkspaceRedditCampaignOutreach({
   context,
   apiKey,
+  openAiApiKey,
   campaignId = "",
 }) {
   const {
@@ -4795,6 +5794,7 @@ async function processWorkspaceRedditCampaignOutreach({
     accountId,
     organisationId,
     workspaceId,
+    workspaceData,
   } = context;
 
   const automationSettings =
@@ -4857,11 +5857,38 @@ async function processWorkspaceRedditCampaignOutreach({
     workspaceRef
   );
 
-  const campaigns =
+  let campaigns =
     await loadRunnableCampaigns(
       workspaceRef,
       campaignId
     );
+
+  let bootstrap = null;
+
+  /*
+   * Direct Outreach is an autonomous system. A customer should not need to
+   * manually create a Campaign before pressing Play. If the workspace has no
+   * active Reddit campaign, create/reopen the durable Reddit autopilot campaign
+   * and immediately queue the untouched Reddit Leads already in the workspace.
+   *
+   * This is the missing bridge that previously produced:
+   * Running + 57 prospects + 0 active campaigns + 0 sent.
+   */
+  if (
+    campaigns.length === 0 &&
+    !campaignId
+  ) {
+    bootstrap =
+      await ensureRedditDirectOutreachAutopilotCampaign({
+        workspaceRef,
+        workspaceData,
+      });
+
+    campaigns =
+      await loadRunnableCampaigns(
+        workspaceRef
+      );
+  }
 
   if (campaigns.length === 0) {
     return {
@@ -4870,12 +5897,15 @@ async function processWorkspaceRedditCampaignOutreach({
       reason:
         campaignId
           ? "campaign_not_active"
-          : "no_active_campaigns",
+          : "autopilot_campaign_bootstrap_failed",
       campaignId:
-        campaignId || undefined,
+        campaignId ||
+        bootstrap?.campaignRef?.id ||
+        undefined,
       organisationId,
       workspaceId,
       accountId,
+      bootstrap,
       results: [],
     };
   }
@@ -5046,6 +6076,8 @@ async function processWorkspaceRedditCampaignOutreach({
           campaignLeadRef,
           accountId,
           apiKey,
+          openAiApiKey,
+          workspaceData,
         });
 
       results.push(result);
@@ -5398,11 +6430,15 @@ const runRedditCampaignOutreach =
       maxInstances: 1,
       secrets: [
         ZERNIO_API_KEY,
+        OPENAI_API_KEY,
       ],
     },
     async () => {
       const apiKey =
         ZERNIO_API_KEY.value();
+
+      const openAiApiKey =
+        OPENAI_API_KEY.value();
 
       if (!apiKey) {
         throw new Error(
@@ -5427,6 +6463,7 @@ const runRedditCampaignOutreach =
             await processWorkspaceRedditCampaignOutreach({
               context,
               apiKey,
+              openAiApiKey,
             })
           );
         } catch (error) {
@@ -5488,6 +6525,7 @@ const runRedditCampaignOutreachNow =
       maxInstances: 3,
       secrets: [
         ZERNIO_API_KEY,
+        OPENAI_API_KEY,
       ],
     },
     async (request) => {
@@ -5506,6 +6544,9 @@ const runRedditCampaignOutreachNow =
 
       const apiKey =
         ZERNIO_API_KEY.value();
+
+      const openAiApiKey =
+        OPENAI_API_KEY.value();
 
       if (!apiKey) {
         throw new HttpsError(
@@ -5552,6 +6593,7 @@ const runRedditCampaignOutreachNow =
       return processWorkspaceRedditCampaignOutreach({
         context,
         apiKey,
+        openAiApiKey,
         campaignId:
           requestedCampaignId,
       });

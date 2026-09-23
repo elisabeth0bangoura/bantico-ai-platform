@@ -53,6 +53,12 @@ type DashboardLead = {
   campaignId: string | null;
   foundAtMs: number;
   outreachSentAtMs: number;
+  everContactedAtMs: number;
+  everContactedCampaignId: string | null;
+  linkedinInviteSentAtMs: number;
+  linkedinDoNotResend: boolean;
+  linkedinPreviouslyInvited: boolean;
+  outreachFailurePermanent: boolean;
   lastReplyText: string;
   lastReplyAtMs: number;
   lastReplyStatus: string;
@@ -82,6 +88,10 @@ type CampaignAudienceProfile = {
   outreachStatus: string;
   foundAtMs: number;
   outreachSentAtMs: number;
+  everContactedAtMs: number;
+  linkedinDoNotResend: boolean;
+  linkedinPreviouslyInvited: boolean;
+  outreachFailurePermanent: boolean;
 };
 
 type DashboardCampaignOutreach = {
@@ -90,7 +100,10 @@ type DashboardCampaignOutreach = {
   leadId: string;
   platform: "reddit" | "linkedin" | "";
   status: string;
+  failureCode: string;
+  permanent: boolean;
   sentAtMs: number;
+  updatedAtMs: number;
 };
 
 type DashboardStats = {
@@ -100,6 +113,8 @@ type DashboardStats = {
   commentsPosted: number;
   replies: number;
   interested: number;
+  alreadyContacted: number;
+  couldNotSend: number;
   revenue: number;
   revenueCurrency: string;
   replyRate: number;
@@ -195,11 +210,76 @@ function cleanDashboardString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function normalizeCustomerOutreachStatus(
+  value: unknown,
+) {
+  return cleanDashboardString(
+    value,
+  )
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function isCustomerAlreadyContactedStatus(
+  value: unknown,
+  failureCode: unknown = "",
+) {
+  const status =
+    normalizeCustomerOutreachStatus(
+      value,
+    );
+
+  const code =
+    normalizeCustomerOutreachStatus(
+      failureCode,
+    );
+
+  return (
+    status === "already_contacted" ||
+    status ===
+      "skipped_already_contacted" ||
+    code ===
+      "linkedin_cannot_resend_yet"
+  );
+}
+
+function isCustomerCouldNotSendStatus(
+  value: unknown,
+  permanent = false,
+  failureCode: unknown = "",
+) {
+  if (
+    isCustomerAlreadyContactedStatus(
+      value,
+      failureCode,
+    )
+  ) {
+    return false;
+  }
+
+  const status =
+    normalizeCustomerOutreachStatus(
+      value,
+    );
+
+  return (
+    status === "skipped" ||
+    status === "could_not_send" ||
+    (
+      status ===
+        "connection_request_failed" &&
+      permanent
+    )
+  );
+}
+
 function isCustomerVisibleOutreachSentStatus(
   value: unknown,
 ) {
   const status =
-    cleanDashboardString(value).toLowerCase();
+    normalizeCustomerOutreachStatus(
+      value,
+    );
 
   return [
     "connection_requested",
@@ -576,6 +656,34 @@ function toDashboardLead(
     .trim()
     .replace(/^u\//i, "");
 
+  const normalizedOutreachStatus =
+    normalizeCustomerOutreachStatus(
+      raw.outreachStatus,
+    );
+
+  const explicitSuccessfulSendAtMs =
+    dashboardToMillis(
+      raw.outreachSentAt ||
+        raw.sentAt ||
+        raw.lastOutreachAt ||
+        raw.linkedinInviteSentAt ||
+        raw.connectionRequestSentAt ||
+        raw.inviteSentAt ||
+        raw.requestedAt,
+    );
+
+  const outreachSentAtMs =
+    explicitSuccessfulSendAtMs ||
+    (
+      isCustomerVisibleOutreachSentStatus(
+        normalizedOutreachStatus,
+      )
+        ? dashboardToMillis(
+            raw.updatedAt,
+          )
+        : 0
+    );
+
   const lastReplyText = cleanDashboardString(
     raw.lastReplyText ||
       raw.latestReplyText ||
@@ -607,7 +715,8 @@ function toDashboardLead(
         : null,
     status: cleanDashboardString(raw.status) || "found",
     outreachStatus:
-      cleanDashboardString(raw.outreachStatus) || "not_started",
+      normalizedOutreachStatus ||
+      "not_started",
     campaignId:
       cleanDashboardString(raw.campaignId) || null,
     foundAtMs:
@@ -618,12 +727,36 @@ function toDashboardLead(
           raw.createdAt ||
           raw.updatedAt,
       ),
-    outreachSentAtMs:
+    outreachSentAtMs,
+
+    everContactedAtMs:
       dashboardToMillis(
-        raw.outreachSentAt ||
-          raw.sentAt ||
-          raw.lastOutreachAt,
+        raw.everContactedAt,
       ),
+
+    everContactedCampaignId:
+      cleanDashboardString(
+        raw.everContactedCampaignId,
+      ) || null,
+
+    linkedinInviteSentAtMs:
+      dashboardToMillis(
+        raw.linkedinInviteSentAt ||
+          raw.connectionRequestSentAt ||
+          raw.inviteSentAt,
+      ),
+
+    linkedinDoNotResend:
+      raw.linkedinDoNotResend === true,
+
+    linkedinPreviouslyInvited:
+      raw.linkedinPreviouslyInvited ===
+      true,
+
+    outreachFailurePermanent:
+      raw.outreachFailurePermanent ===
+      true,
+
     lastReplyText,
     lastReplyAtMs: dashboardToMillis(
       raw.lastReplyAt ||
@@ -4759,6 +4892,14 @@ function ActiveCampaignsCard({
                         lead.outreachStatus,
                       outreachSentAtMs:
                         lead.outreachSentAtMs,
+                      everContactedAtMs:
+                        lead.everContactedAtMs,
+                      linkedinDoNotResend:
+                        lead.linkedinDoNotResend,
+                      linkedinPreviouslyInvited:
+                        lead.linkedinPreviouslyInvited,
+                      outreachFailurePermanent:
+                        lead.outreachFailurePermanent,
                     }))
                 ).map((lead) => ({
                   username:
@@ -7346,56 +7487,250 @@ function AdminDmOutreachOverview() {
                 ),
             });
 
-            const campaignsSnapshot =
-              await getDocs(
-                collection(
-                  db,
-                  "Organisation",
-                  nextOrganisationId,
-                  "WorkSpace",
-                  nextWorkspaceId,
-                  "Campaigns",
+            const [
+              campaignsSnapshot,
+              workspaceLeadsSnapshot,
+            ] =
+              await Promise.all([
+                getDocs(
+                  collection(
+                    db,
+                    "Organisation",
+                    nextOrganisationId,
+                    "WorkSpace",
+                    nextWorkspaceId,
+                    "Campaigns",
+                  ),
                 ),
-              );
+                getDocs(
+                  collection(
+                    db,
+                    "Organisation",
+                    nextOrganisationId,
+                    "WorkSpace",
+                    nextWorkspaceId,
+                    "Leads",
+                  ),
+                ),
+              ]);
 
-            campaignsSnapshot.docs.forEach(
-              (campaignDocument) => {
-                const campaign =
-                  toDashboardCampaign(
-                    campaignDocument.id,
-                    campaignDocument.data() as Record<
-                      string,
-                      unknown
-                    >,
+            const workspaceSentLeadIdsByCampaign =
+              new Map<
+                string,
+                Set<string>
+              >();
+
+            workspaceLeadsSnapshot.docs.forEach(
+              (leadDocument) => {
+                const data =
+                  leadDocument.data() as Record<
+                    string,
+                    unknown
+                  >;
+
+                const status =
+                  normalizeCustomerOutreachStatus(
+                    data.outreachStatus,
                   );
 
-                nextRows.push({
-                  id:
-                    `${nextOrganisationId}:${nextWorkspaceId}:${campaign.id}`,
-                  organisationId:
-                    nextOrganisationId,
-                  workspaceId:
-                    nextWorkspaceId,
-                  companyName,
-                  campaignId:
-                    campaign.id,
-                  campaignName:
-                    campaign.name,
-                  status:
-                    campaign.status,
-                  active:
-                    campaign.active,
-                  sent:
-                    campaign.dmsSent,
-                  replies:
-                    campaign.replies,
-                  interested:
-                    campaign.interested,
-                  updatedAtMs:
-                    campaign.updatedAtMs,
-                });
+                const successful =
+                  dashboardToMillis(
+                    data.outreachSentAt ||
+                      data.sentAt ||
+                      data.lastOutreachAt ||
+                      data.linkedinInviteSentAt ||
+                      data.connectionRequestSentAt ||
+                      data.inviteSentAt ||
+                      data.requestedAt,
+                  ) > 0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    status,
+                  );
+
+                if (!successful) {
+                  return;
+                }
+
+                const campaignId =
+                  cleanDashboardString(
+                    data.campaignId,
+                  ) ||
+                  cleanDashboardString(
+                    data.everContactedCampaignId,
+                  );
+
+                if (!campaignId) {
+                  return;
+                }
+
+                const ids =
+                  workspaceSentLeadIdsByCampaign.get(
+                    campaignId,
+                  ) ||
+                  new Set<string>();
+
+                ids.add(
+                  leadDocument.id,
+                );
+
+                workspaceSentLeadIdsByCampaign.set(
+                  campaignId,
+                  ids,
+                );
               },
             );
+
+            for (
+              const campaignDocument of
+              campaignsSnapshot.docs
+            ) {
+              const campaign =
+                toDashboardCampaign(
+                  campaignDocument.id,
+                  campaignDocument.data() as Record<
+                    string,
+                    unknown
+                  >,
+                );
+
+              const [
+                campaignLeadsSnapshot,
+                campaignOutreachSnapshot,
+              ] =
+                await Promise.all([
+                  getDocs(
+                    collection(
+                      db,
+                      "Organisation",
+                      nextOrganisationId,
+                      "WorkSpace",
+                      nextWorkspaceId,
+                      "Campaigns",
+                      campaign.id,
+                      "Leads",
+                    ),
+                  ),
+                  getDocs(
+                    collection(
+                      db,
+                      "Organisation",
+                      nextOrganisationId,
+                      "WorkSpace",
+                      nextWorkspaceId,
+                      "Campaigns",
+                      campaign.id,
+                      "Outreach",
+                    ),
+                  ),
+                ]);
+
+              const canonicalSentLeadIds =
+                new Set<string>(
+                  workspaceSentLeadIdsByCampaign.get(
+                    campaign.id,
+                  ) ||
+                    [],
+                );
+
+              campaignLeadsSnapshot.docs.forEach(
+                (leadDocument) => {
+                  const data =
+                    leadDocument.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const successful =
+                    dashboardToMillis(
+                      data.outreachSentAt ||
+                        data.sentAt ||
+                        data.lastOutreachAt ||
+                        data.linkedinInviteSentAt ||
+                        data.connectionRequestSentAt ||
+                        data.inviteSentAt ||
+                        data.requestedAt,
+                    ) > 0 ||
+                    isCustomerVisibleOutreachSentStatus(
+                      data.outreachStatus,
+                    );
+
+                  if (successful) {
+                    canonicalSentLeadIds.add(
+                      leadDocument.id,
+                    );
+                  }
+                },
+              );
+
+              campaignOutreachSnapshot.docs.forEach(
+                (outreachDocument) => {
+                  const data =
+                    outreachDocument.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  if (
+                    !isCustomerVisibleOutreachSentStatus(
+                      data.status ||
+                        data.outreachStatus,
+                    )
+                  ) {
+                    return;
+                  }
+
+                  canonicalSentLeadIds.add(
+                    cleanDashboardString(
+                      data.leadId,
+                    ) ||
+                      outreachDocument.id,
+                  );
+                },
+              );
+
+              const hasCanonicalEvidence =
+                campaignLeadsSnapshot.size >
+                  0 ||
+                campaignOutreachSnapshot.size >
+                  0 ||
+                (
+                  workspaceSentLeadIdsByCampaign.get(
+                    campaign.id,
+                  )?.size ||
+                  0
+                ) > 0;
+
+              const canonicalSent =
+                hasCanonicalEvidence
+                  ? canonicalSentLeadIds.size
+                  : campaign.dmsSent;
+
+              nextRows.push({
+                id:
+                  `${nextOrganisationId}:${nextWorkspaceId}:${campaign.id}`,
+                organisationId:
+                  nextOrganisationId,
+                workspaceId:
+                  nextWorkspaceId,
+                companyName,
+                campaignId:
+                  campaign.id,
+                campaignName:
+                  campaign.name,
+                status:
+                  campaign.status,
+                active:
+                  campaign.active,
+                sent:
+                  canonicalSent,
+                replies:
+                  campaign.replies,
+                interested:
+                  campaign.interested,
+                updatedAtMs:
+                  campaign.updatedAtMs,
+              });
+            }
           }
         }
 
@@ -9099,9 +9434,9 @@ function CustomerDmOutreachPage() {
                             data.snoovatarImg,
                         ) || null,
                       outreachStatus:
-                        cleanDashboardString(
+                        normalizeCustomerOutreachStatus(
                           data.outreachStatus,
-                        ).toLowerCase() ||
+                        ) ||
                         "not_started",
                       foundAtMs:
                         dashboardToMillis(
@@ -9117,8 +9452,32 @@ function CustomerDmOutreachPage() {
                         dashboardToMillis(
                           data.outreachSentAt ||
                             data.sentAt ||
-                            data.lastOutreachAt,
+                            data.lastOutreachAt ||
+                            data.linkedinInviteSentAt ||
+                            data.connectionRequestSentAt ||
+                            data.inviteSentAt ||
+                            data.requestedAt ||
+                            (
+                              isCustomerVisibleOutreachSentStatus(
+                                data.outreachStatus,
+                              )
+                                ? data.updatedAt
+                                : null
+                            ),
                         ),
+                      everContactedAtMs:
+                        dashboardToMillis(
+                          data.everContactedAt,
+                        ),
+                      linkedinDoNotResend:
+                        data.linkedinDoNotResend ===
+                        true,
+                      linkedinPreviouslyInvited:
+                        data.linkedinPreviouslyInvited ===
+                        true,
+                      outreachFailurePermanent:
+                        data.outreachFailurePermanent ===
+                        true,
                     };
                   })
                   .filter(
@@ -9219,9 +9578,10 @@ function CustomerDmOutreachPage() {
                         >;
 
                     const status =
-                      cleanDashboardString(
-                        data.status,
-                      ).toLowerCase();
+                      normalizeCustomerOutreachStatus(
+                        data.status ||
+                          data.outreachStatus,
+                      );
 
                     const rawPlatform =
                       cleanDashboardString(
@@ -9230,20 +9590,34 @@ function CustomerDmOutreachPage() {
                           data.source,
                       ).toLowerCase();
 
-                    /*
-                     * A LinkedIn connection request is the first real outreach
-                     * action for a cold prospect. Treat it as Sent in the
-                     * customer-facing dashboard, while the backend can keep the
-                     * precise connection_requested lifecycle state.
-                     */
+                    const successful =
+                      isCustomerVisibleOutreachSentStatus(
+                        status,
+                      );
+
                     const sentAtMs =
+                      successful
+                        ? dashboardToMillis(
+                            data.sentAt ||
+                              data.outreachSentAt ||
+                              data.requestedAt ||
+                              data.linkedinInviteSentAt ||
+                              data.connectionRequestSentAt ||
+                              data.inviteSentAt ||
+                              data.createdAt ||
+                              data.updatedAt,
+                          )
+                        : 0;
+
+                    const updatedAtMs =
                       dashboardToMillis(
                         data.sentAt ||
                           data.outreachSentAt ||
+                          data.failedAt ||
+                          data.skippedAt ||
                           data.requestedAt ||
-                          data.linkedinInviteSentAt ||
-                          data.createdAt ||
-                          data.updatedAt,
+                          data.updatedAt ||
+                          data.createdAt,
                       );
 
                     return {
@@ -9265,16 +9639,18 @@ function CustomerDmOutreachPage() {
                             ? "reddit"
                             : campaign.platform,
                       status,
+                      failureCode:
+                        cleanDashboardString(
+                          data.failureCode,
+                        ),
+                      permanent:
+                        data.permanent === true ||
+                        data.outreachFailurePermanent ===
+                          true,
                       sentAtMs,
+                      updatedAtMs,
                     };
-                  })
-                  .filter(
-                    (item) =>
-                      isCustomerVisibleOutreachSentStatus(
-                        item.status,
-                      ) &&
-                      item.sentAtMs > 0,
-                  );
+                  });
 
               setDashboardCampaignOutreachByCampaign(
                 (current) => ({
@@ -9875,43 +10251,134 @@ function CustomerDmOutreachPage() {
       () =>
         dashboardCampaigns.map(
           (campaign) => {
+            const successfulLeadIds =
+              new Set<string>();
+
             const outreach =
               dashboardCampaignOutreachByCampaign[
                 campaign.id
               ] || [];
 
-            const visibleSentFromOutreach =
-              new Set(
-                outreach
-                  .filter(
-                    (item) =>
-                      isCustomerVisibleOutreachSentStatus(
-                        item.status,
-                      ),
-                  )
-                  .map(
-                    (item) =>
-                      item.leadId ||
+            outreach.forEach(
+              (item) => {
+                if (
+                  isCustomerVisibleOutreachSentStatus(
+                    item.status,
+                  ) &&
+                  item.sentAtMs > 0
+                ) {
+                  successfulLeadIds.add(
+                    item.leadId ||
                       item.id,
-                  ),
-              ).size;
+                  );
+                }
+              },
+            );
 
-            /*
-             * LinkedIn parent campaign dmsSent remains 0 until an actual DM is
-             * possible. For the customer-facing dashboard, a successful
-             * connection request is still a sent outreach action, so use the
-             * Campaign/Outreach audit records as the visible Sent count.
-             */
-            const visibleSent =
-              campaign.platform === "linkedin"
-                ? Math.max(
-                    campaign.dmsSent,
-                    visibleSentFromOutreach,
+            const audience =
+              dashboardCampaignAudienceByCampaign[
+                campaign.id
+              ] || [];
+
+            audience.forEach(
+              (lead) => {
+                if (
+                  lead.outreachSentAtMs >
+                    0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    lead.outreachStatus,
                   )
+                ) {
+                  successfulLeadIds.add(
+                    lead.id,
+                  );
+                }
+              },
+            );
+
+            dashboardLeads.forEach(
+              (lead) => {
+                const belongs =
+                  lead.campaignId ===
+                    campaign.id ||
+                  lead.everContactedCampaignId ===
+                    campaign.id;
+
+                if (
+                  belongs &&
+                  (
+                    lead.outreachSentAtMs >
+                      0 ||
+                    isCustomerVisibleOutreachSentStatus(
+                      lead.outreachStatus,
+                    )
+                  )
+                ) {
+                  successfulLeadIds.add(
+                    lead.id,
+                  );
+                }
+              },
+            );
+
+            const hasCanonicalEvidence =
+              outreach.length > 0 ||
+              audience.length > 0 ||
+              dashboardLeads.some(
+                (lead) =>
+                  lead.campaignId ===
+                    campaign.id ||
+                  lead.everContactedCampaignId ===
+                    campaign.id,
+              );
+
+            const visibleSent =
+              hasCanonicalEvidence
+                ? successfulLeadIds.size
                 : campaign.dmsSent;
+
+            const canonicalLeadIds =
+              new Set<string>();
+
+            audience.forEach(
+              (lead) =>
+                canonicalLeadIds.add(
+                  lead.id,
+                ),
+            );
+
+            outreach.forEach(
+              (item) =>
+                canonicalLeadIds.add(
+                  item.leadId ||
+                    item.id,
+                ),
+            );
+
+            dashboardLeads.forEach(
+              (lead) => {
+                if (
+                  lead.campaignId ===
+                    campaign.id ||
+                  lead.everContactedCampaignId ===
+                    campaign.id
+                ) {
+                  canonicalLeadIds.add(
+                    lead.id,
+                  );
+                }
+              },
+            );
+
+            const visibleLeads =
+              canonicalLeadIds.size > 0
+                ? canonicalLeadIds.size
+                : campaign.leadsFound;
 
             return {
               ...campaign,
+              leadsFound:
+                visibleLeads,
               dmsSent:
                 visibleSent,
             };
@@ -9919,7 +10386,9 @@ function CustomerDmOutreachPage() {
         ),
       [
         dashboardCampaigns,
+        dashboardCampaignAudienceByCampaign,
         dashboardCampaignOutreachByCampaign,
+        dashboardLeads,
       ],
     );
 
@@ -10206,32 +10675,84 @@ function CustomerDmOutreachPage() {
    * so the Dashboard does not have to wait for redditChats to sync before the
    * "Outreach sent" / "DMs sent" number updates.
    */
-  const canonicalSendByKey = new Map<string, number>();
+  const canonicalSendByKey =
+    new Map<string, number>();
+
+  const canonicalAlreadyContactedByKey =
+    new Map<string, number>();
+
+  const canonicalCouldNotSendByKey =
+    new Map<string, number>();
 
   Object.values(
     dashboardCampaignOutreachByCampaign,
   )
     .flat()
     .forEach((outreach) => {
-      if (
-        !isCustomerVisibleOutreachSentStatus(
-          outreach.status,
-        ) ||
-        !outreach.sentAtMs
-      ) {
-        return;
-      }
-
       const key =
         outreach.leadId
           ? `lead:${outreach.leadId}`
           : `outreach:${outreach.campaignId}:${outreach.id}`;
 
-      if (!canonicalSendByKey.has(key)) {
-        canonicalSendByKey.set(
-          key,
-          outreach.sentAtMs,
-        );
+      if (
+        isCustomerVisibleOutreachSentStatus(
+          outreach.status,
+        ) &&
+        outreach.sentAtMs
+      ) {
+        if (
+          !canonicalSendByKey.has(
+            key,
+          )
+        ) {
+          canonicalSendByKey.set(
+            key,
+            outreach.sentAtMs,
+          );
+        }
+
+        return;
+      }
+
+      if (
+        isCustomerAlreadyContactedStatus(
+          outreach.status,
+          outreach.failureCode,
+        )
+      ) {
+        if (
+          !canonicalAlreadyContactedByKey.has(
+            key,
+          )
+        ) {
+          canonicalAlreadyContactedByKey.set(
+            key,
+            outreach.updatedAtMs ||
+              Date.now(),
+          );
+        }
+
+        return;
+      }
+
+      if (
+        isCustomerCouldNotSendStatus(
+          outreach.status,
+          outreach.permanent,
+          outreach.failureCode,
+        )
+      ) {
+        if (
+          !canonicalCouldNotSendByKey.has(
+            key,
+          )
+        ) {
+          canonicalCouldNotSendByKey.set(
+            key,
+            outreach.updatedAtMs ||
+              Date.now(),
+          );
+        }
       }
     });
 
@@ -10282,42 +10803,169 @@ function CustomerDmOutreachPage() {
   )
     .flat()
     .forEach((lead) => {
-      if (
-        !lead.outreachSentAtMs &&
-        !isCustomerVisibleOutreachSentStatus(
-          lead.outreachStatus,
-        )
-      ) {
-        return;
-      }
-
-      if (!lead.outreachSentAtMs) {
-        return;
-      }
-
       const key =
         `lead:${lead.id}`;
 
-      if (!canonicalSendByKey.has(key)) {
+      if (
+        lead.outreachSentAtMs > 0 ||
+        isCustomerVisibleOutreachSentStatus(
+          lead.outreachStatus,
+        )
+      ) {
+        if (
+          lead.outreachSentAtMs > 0 &&
+          !canonicalSendByKey.has(
+            key,
+          )
+        ) {
+          canonicalSendByKey.set(
+            key,
+            lead.outreachSentAtMs,
+          );
+        }
+
+        return;
+      }
+
+      if (
+        isCustomerAlreadyContactedStatus(
+          lead.outreachStatus,
+        ) ||
+        lead.linkedinPreviouslyInvited ||
+        lead.linkedinDoNotResend
+      ) {
+        if (
+          !canonicalAlreadyContactedByKey.has(
+            key,
+          )
+        ) {
+          canonicalAlreadyContactedByKey.set(
+            key,
+            lead.everContactedAtMs ||
+              lead.foundAtMs ||
+              Date.now(),
+          );
+        }
+
+        return;
+      }
+
+      if (
+        isCustomerCouldNotSendStatus(
+          lead.outreachStatus,
+          lead.outreachFailurePermanent,
+        )
+      ) {
+        if (
+          !canonicalCouldNotSendByKey.has(
+            key,
+          )
+        ) {
+          canonicalCouldNotSendByKey.set(
+            key,
+            lead.foundAtMs ||
+              Date.now(),
+          );
+        }
+      }
+    });
+
+  // Compatibility fallback #3: durable workspace Lead state.
+  dashboardLeads.forEach((lead) => {
+    const key =
+      `lead:${lead.id}`;
+
+    if (lead.outreachSentAtMs > 0) {
+      if (
+        !canonicalSendByKey.has(
+          key,
+        )
+      ) {
         canonicalSendByKey.set(
           key,
           lead.outreachSentAtMs,
         );
       }
-    });
 
-  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
-  dashboardLeads.forEach((lead) => {
-    if (!lead.outreachSentAtMs) return;
+      return;
+    }
 
-    const key = `lead:${lead.id}`;
-    if (!canonicalSendByKey.has(key)) {
-      canonicalSendByKey.set(key, lead.outreachSentAtMs);
+    if (
+      isCustomerAlreadyContactedStatus(
+        lead.outreachStatus,
+      ) ||
+      lead.linkedinPreviouslyInvited ||
+      lead.linkedinDoNotResend
+    ) {
+      if (
+        !canonicalAlreadyContactedByKey.has(
+          key,
+        )
+      ) {
+        canonicalAlreadyContactedByKey.set(
+          key,
+          lead.everContactedAtMs ||
+            lead.foundAtMs ||
+            Date.now(),
+        );
+      }
+
+      return;
+    }
+
+    if (
+      isCustomerCouldNotSendStatus(
+        lead.outreachStatus,
+        lead.outreachFailurePermanent,
+      )
+    ) {
+      if (
+        !canonicalCouldNotSendByKey.has(
+          key,
+        )
+      ) {
+        canonicalCouldNotSendByKey.set(
+          key,
+          lead.foundAtMs ||
+            Date.now(),
+        );
+      }
     }
   });
 
+  canonicalSendByKey.forEach(
+    (_value, key) => {
+      canonicalAlreadyContactedByKey.delete(
+        key,
+      );
+      canonicalCouldNotSendByKey.delete(
+        key,
+      );
+    },
+  );
+
+  canonicalAlreadyContactedByKey.forEach(
+    (_value, key) => {
+      canonicalCouldNotSendByKey.delete(
+        key,
+      );
+    },
+  );
+
   const canonicalCampaignSendTimes =
-    Array.from(canonicalSendByKey.values());
+    Array.from(
+      canonicalSendByKey.values(),
+    );
+
+  const canonicalAlreadyContactedTimes =
+    Array.from(
+      canonicalAlreadyContactedByKey.values(),
+    );
+
+  const canonicalCouldNotSendTimes =
+    Array.from(
+      canonicalCouldNotSendByKey.values(),
+    );
 
   /*
    * Canonical lead-count source for the DM Outreach dashboard:
@@ -10330,49 +10978,113 @@ function CustomerDmOutreachPage() {
    * documents have not loaded yet, fall back to the campaign's stored
    * leadsFound count so the KPI never collapses to the discovery batch size.
    */
-  const campaignLeadEvents =
-    dashboardCampaigns.flatMap(
-      (campaign) => {
-        const audience =
-          dashboardCampaignAudienceByCampaign[
-            campaign.id
-          ];
+  const canonicalCampaignLeadEventByKey =
+    new Map<
+      string,
+      {
+        atMs: number;
+        value: number;
+      }
+    >();
 
-        if (audience?.length) {
-          return audience.map((lead) => ({
-            atMs:
-              lead.foundAtMs ||
-              campaign.updatedAtMs ||
-              Date.now(),
-            value: 1,
-          }));
-        }
+  dashboardCampaigns.forEach(
+    (campaign) => {
+      const audience =
+        dashboardCampaignAudienceByCampaign[
+          campaign.id
+        ] || [];
 
-        if (campaign.leadsFound > 0) {
-          return [
+      audience.forEach(
+        (lead) => {
+          canonicalCampaignLeadEventByKey.set(
+            `${campaign.id}:${lead.id}`,
             {
               atMs:
+                lead.foundAtMs ||
                 campaign.updatedAtMs ||
                 Date.now(),
-              value: campaign.leadsFound,
+              value: 1,
             },
-          ];
-        }
+          );
+        },
+      );
 
-        return [];
-      },
-    );
+      const outreach =
+        dashboardCampaignOutreachByCampaign[
+          campaign.id
+        ] || [];
 
-  const workspaceLeadEvents =
-    dashboardLeads.map((lead) => ({
-      atMs: lead.foundAtMs,
-      value: 1,
-    }));
+      outreach.forEach(
+        (item) => {
+          const key =
+            `${campaign.id}:${item.leadId || item.id}`;
+
+          if (
+            !canonicalCampaignLeadEventByKey.has(
+              key,
+            )
+          ) {
+            canonicalCampaignLeadEventByKey.set(
+              key,
+              {
+                atMs:
+                  item.updatedAtMs ||
+                  item.sentAtMs ||
+                  campaign.updatedAtMs ||
+                  Date.now(),
+                value: 1,
+              },
+            );
+          }
+        },
+      );
+    },
+  );
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const campaignId =
+        lead.campaignId ||
+        lead.everContactedCampaignId;
+
+      if (!campaignId) {
+        return;
+      }
+
+      const key =
+        `${campaignId}:${lead.id}`;
+
+      if (
+        !canonicalCampaignLeadEventByKey.has(
+          key,
+        )
+      ) {
+        canonicalCampaignLeadEventByKey.set(
+          key,
+          {
+            atMs:
+              lead.foundAtMs ||
+              lead.everContactedAtMs ||
+              Date.now(),
+            value: 1,
+          },
+        );
+      }
+    },
+  );
 
   const canonicalLeadEvents =
-    campaignLeadEvents.length > 0
-      ? campaignLeadEvents
-      : workspaceLeadEvents;
+    canonicalCampaignLeadEventByKey.size > 0
+      ? Array.from(
+          canonicalCampaignLeadEventByKey.values(),
+        )
+      : dashboardLeads.map(
+          (lead) => ({
+            atMs:
+              lead.foundAtMs,
+            value: 1,
+          }),
+        );
 
   const earliestDashboardEventMs =
     [
@@ -10386,6 +11098,8 @@ function CustomerDmOutreachPage() {
         ],
       ),
       ...canonicalCampaignSendTimes,
+      ...canonicalAlreadyContactedTimes,
+      ...canonicalCouldNotSendTimes,
       ...dashboardReplies.map(
         (reply) =>
           reply.atMs,
@@ -10493,6 +11207,24 @@ function CustomerDmOutreachPage() {
       ),
     ).length;
 
+  const periodAlreadyContactedCount =
+    canonicalAlreadyContactedTimes.filter(
+      (atMs) =>
+        inDashboardPeriod(
+          atMs,
+          dashboardPeriodRange,
+        ),
+    ).length;
+
+  const periodCouldNotSendCount =
+    canonicalCouldNotSendTimes.filter(
+      (atMs) =>
+        inDashboardPeriod(
+          atMs,
+          dashboardPeriodRange,
+        ),
+    ).length;
+
   /*
    * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
    * period metric. A prospect who became interested yesterday is still
@@ -10536,6 +11268,10 @@ function CustomerDmOutreachPage() {
       periodReplies.length,
     interested:
       periodInterestedUsers.size,
+    alreadyContacted:
+      periodAlreadyContactedCount,
+    couldNotSend:
+      periodCouldNotSendCount,
     revenue:
       periodRevenue,
     revenueCurrency,
@@ -10650,6 +11386,24 @@ function CustomerDmOutreachPage() {
       ),
     );
 
+  const alreadyContactedBuckets =
+    buildBuckets(
+      canonicalAlreadyContactedTimes.map(
+        (atMs) => ({
+          atMs,
+        }),
+      ),
+    );
+
+  const couldNotSendBuckets =
+    buildBuckets(
+      canonicalCouldNotSendTimes.map(
+        (atMs) => ({
+          atMs,
+        }),
+      ),
+    );
+
   const replyBuckets =
     buildBuckets(
       periodReplies.map((reply) => ({
@@ -10707,6 +11461,22 @@ function CustomerDmOutreachPage() {
       ),
       values:
         dmBuckets,
+    },
+    {
+      label: "ALREADY CONTACTED",
+      value: String(
+        dashboardStats.alreadyContacted,
+      ),
+      values:
+        alreadyContactedBuckets,
+    },
+    {
+      label: "COULD NOT SEND",
+      value: String(
+        dashboardStats.couldNotSend,
+      ),
+      values:
+        couldNotSendBuckets,
     },
     {
       label: "REPLIES",

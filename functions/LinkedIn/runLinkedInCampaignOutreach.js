@@ -1427,198 +1427,84 @@ function buildCompactLinkedInConnectionNote({
 async function sendLinkedInConnectionRequest({
   accountId,
   linkedinProviderId,
-  message,
+  message = "",
   leadData = {},
   apiKey,
 }) {
-  async function sendInvite(
-    invitationMessage,
-  ) {
-    const response =
-      await fetch(
-        `${UNIPILE_DSN}/api/v1/users/invite`,
-        {
-          method: "POST",
-          headers: {
-            accept:
-              "application/json",
-            "content-type":
-              "application/json",
-            "X-API-KEY":
-              apiKey,
-          },
-          body:
-            JSON.stringify({
-              account_id:
-                accountId,
-              provider_id:
-                linkedinProviderId,
-              message:
-                invitationMessage,
-            }),
-        },
-      );
-
-    const body =
-      await readResponseBody(
-        response,
-      );
-
-    return {
-      response,
-      body,
+  async function sendInvite(invitationMessage = "") {
+    const payload = {
+      account_id: accountId,
+      provider_id: linkedinProviderId,
     };
+
+    // Empty note means a normal LinkedIn connection request with no text.
+    // Never create substitute/fallback copy here.
+    if (readString(invitationMessage)) {
+      payload.message = invitationMessage;
+    }
+
+    const response = await fetch(
+      `${UNIPILE_DSN}/api/v1/users/invite`,
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "X-API-KEY": apiKey,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+
+    const body = await readResponseBody(response);
+    return { response, body };
   }
 
-  let invitationMessage =
-    buildCompactLinkedInConnectionNote({
-      message,
-      leadData,
-      maxChars:
-        LINKEDIN_CONNECTION_NOTE_MAX_CHARS,
-    });
+  const sourceMessage = readString(message);
+  const invitationMessage = sourceMessage;
 
-  if (!invitationMessage) {
-    const error =
-      new Error(
-        "The LinkedIn connection request note is empty.",
-      );
-
+  if (Array.from(invitationMessage).length > LINKEDIN_CONNECTION_NOTE_MAX_CHARS) {
+    const error = new Error(
+      `The rendered LinkedIn connection request note exceeds ${LINKEDIN_CONNECTION_NOTE_MAX_CHARS} characters.`,
+    );
     error.status = 400;
     throw error;
   }
 
-  let {
-    response,
-    body,
-  } =
-    await sendInvite(
-      invitationMessage,
-    );
+  const { response, body } = await sendInvite(invitationMessage);
 
   if (!response.ok) {
-    const firstProviderError =
-      extractUnipileError(
-        body,
-        response.status,
-      );
-
-    const normalizedError =
-      readString(
-        firstProviderError,
-      ).toLowerCase();
-
-    if (
-      response.status === 400 &&
-      (
-        normalizedError.includes(
-          "too many characters",
-        ) ||
-        normalizedError.includes(
-          "too_many_characters",
-        )
-      )
-    ) {
-      const retryMessage =
-        buildCompactLinkedInConnectionNote({
-          message,
-          leadData,
-          maxChars:
-            LINKEDIN_CONNECTION_NOTE_RETRY_MAX_CHARS,
-        });
-
-      if (
-        retryMessage &&
-        retryMessage !==
-          invitationMessage
-      ) {
-        invitationMessage =
-          retryMessage;
-
-        ({
-          response,
-          body,
-        } =
-          await sendInvite(
-            invitationMessage,
-          ));
-      }
-    }
-  }
-
-  if (!response.ok) {
-    const providerMessage =
-      extractUnipileError(
-        body,
-        response.status,
-      );
-
-    const normalized =
-      readString(
-        providerMessage,
-      ).toLowerCase();
+    const providerMessage = extractUnipileError(body, response.status);
+    const normalized = readString(providerMessage).toLowerCase();
 
     if (
       response.status === 409 ||
-      normalized.includes(
-        "already invited",
-      ) ||
-      normalized.includes(
-        "already pending",
-      ) ||
-      normalized.includes(
-        "invitation pending",
-      ) ||
-      normalized.includes(
-        "already sent",
-      )
+      normalized.includes("already invited") ||
+      normalized.includes("already pending") ||
+      normalized.includes("invitation pending") ||
+      normalized.includes("already sent")
     ) {
       return {
-        ok:
-          true,
-        alreadyPending:
-          true,
-        sentMessage:
-          "",
-        responseBody:
-          body,
+        ok: true,
+        alreadyPending: true,
+        sentMessage: "",
+        responseBody: body,
       };
     }
 
-    const error =
-      new Error(
-        providerMessage,
-      );
-
-    error.status =
-      response.status;
-
-    error.invitationMessage =
-      invitationMessage;
-
-    error.invitationMessageLength =
-      Array.from(
-        invitationMessage,
-      ).length;
-
-    error.invitationMessageBytes =
-      Buffer.byteLength(
-        invitationMessage,
-        "utf8",
-      );
-
+    const error = new Error(providerMessage);
+    error.status = response.status;
+    error.invitationMessage = invitationMessage;
+    error.invitationMessageLength = Array.from(invitationMessage).length;
+    error.invitationMessageBytes = Buffer.byteLength(invitationMessage, "utf8");
     throw error;
   }
 
   return {
-    ok:
-      true,
-    alreadyPending:
-      false,
-    sentMessage:
-      invitationMessage,
-    responseBody:
-      body,
+    ok: true,
+    alreadyPending: false,
+    sentMessage: invitationMessage,
+    responseBody: body,
   };
 }
 
@@ -1632,264 +1518,142 @@ async function markConnectionRequested({
   linkedinProviderId,
   message,
   inviteAlreadyExisted = false,
+  waitForPostAcceptance = false,
 }) {
-  const now =
-    Timestamp.now();
-
-  const outreachRef =
-    campaignRef
-      .collection("Outreach")
-      .doc(campaignLeadRef.id);
-
+  const now = Timestamp.now();
+  const outreachRef = campaignRef.collection("Outreach").doc(campaignLeadRef.id);
   const participantName =
     firstString(
       leadData?.displayName,
       leadData?.name,
       leadData?.linkedinPublicIdentifier,
       leadData?.publicIdentifier,
-    ) ||
-    "LinkedIn member";
-
-  const publicIdentifier =
-    getLeadPublicIdentifier(
-      leadData || {},
-    );
-
-  const profileUrl =
-    getLeadProfileUrl(
-      leadData || {},
-    );
+    ) || "LinkedIn member";
+  const publicIdentifier = getLeadPublicIdentifier(leadData || {});
+  const profileUrl = getLeadProfileUrl(leadData || {});
+  const connectionNote = readString(message);
+  const leadStatus = waitForPostAcceptance ? "connection_requested" : "sent";
 
   const payload = {
-    outreachStatus:
-      "connection_requested",
-
-    provider:
-      "unipile",
-
-    platform:
-      "linkedin",
-
+    outreachStatus: leadStatus,
+    provider: "unipile",
+    platform: "linkedin",
     linkedinAccountId,
-    linkedinId:
-      linkedinProviderId,
-
-    linkedinInviteSentAt:
-      now,
-
-    linkedinInviteAlreadyExisted:
-      inviteAlreadyExisted,
-
-    /*
-     * A successful LinkedIn invitation + note IS the automated opener.
-     * Persist it exactly like any other successful outreach action so Bantico
-     * never treats this person as untouched again.
-     */
-    outreachMessage:
-      readString(message),
-
-    outreachSentAt:
-      now,
-
-    everContactedAt:
-      now,
-
-    everContactedCampaignId:
-      campaignRef.id,
-
-    automatedOpenerOnly:
-      true,
-
-    automatedMessagesPerLead:
-      1,
-
-    autoFollowUpsEnabled:
-      false,
-
-    requiresHumanFollowUp:
-      true,
-
-    lastConnectionCheckAt:
-      now,
-
-    lastConnectionCheckAtMs:
-      now.toMillis(),
-
-    outreachLeaseId:
-      FieldValue.delete(),
-
-    outreachLeaseExpiresAtMs:
-      FieldValue.delete(),
-
-    outreachError:
-      FieldValue.delete(),
-
-    updatedAt:
-      FieldValue.serverTimestamp(),
+    linkedinId: linkedinProviderId,
+    linkedinInviteSentAt: now,
+    linkedinInviteAlreadyExisted: inviteAlreadyExisted,
+    connectionRequestMessageSent: connectionNote,
+    postAcceptancePending: waitForPostAcceptance === true,
+    outreachMessage: connectionNote,
+    outreachSentAt: now,
+    everContactedAt: now,
+    everContactedCampaignId: campaignRef.id,
+    autoFollowUpsEnabled: false,
+    requiresHumanFollowUp: waitForPostAcceptance !== true,
+    lastConnectionCheckAt: now,
+    lastConnectionCheckAtMs: now.toMillis(),
+    outreachLeaseId: FieldValue.delete(),
+    outreachLeaseExpiresAtMs: FieldValue.delete(),
+    outreachError: FieldValue.delete(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 
-  const batch =
-    db.batch();
-
-  // 1. Main workspace Lead.
-  batch.set(
-    mainLeadRef,
-    payload,
-    {
-      merge:
-        true,
-    },
-  );
-
-  // 2. Campaign-local Lead.
-  batch.set(
-    campaignLeadRef,
-    payload,
-    {
-      merge:
-        true,
-    },
-  );
-
-  // 3. Campaign Outreach audit record — same location/pattern as Reddit.
+  const batch = db.batch();
+  batch.set(mainLeadRef, payload, { merge: true });
+  batch.set(campaignLeadRef, payload, { merge: true });
   batch.set(
     outreachRef,
     {
-      leadId:
-        campaignLeadRef.id,
-
-      campaignId:
-        campaignRef.id,
-
-      accountId:
-        linkedinAccountId,
-
+      leadId: campaignLeadRef.id,
+      campaignId: campaignRef.id,
+      accountId: linkedinAccountId,
       linkedinAccountId,
-
-      provider:
-        "unipile",
-
-      platform:
-        "linkedin",
-
-      linkedinId:
-        linkedinProviderId,
-
-      participantId:
-        linkedinProviderId,
-
+      provider: "unipile",
+      platform: "linkedin",
+      linkedinId: linkedinProviderId,
+      participantId: linkedinProviderId,
       participantName,
-
-      participantUsername:
-        publicIdentifier ||
-        participantName,
-
-      linkedinPublicIdentifier:
-        publicIdentifier || null,
-
-      linkedinProfileUrl:
-        profileUrl || null,
-
-      message:
-        readString(message),
-
-      status:
-        "connection_requested",
-
-      selectionMode:
-        getCampaignSelectionMode(
-          campaignData || {},
-        ),
-
-      automationFlowId:
-        getCampaignSelectionMode(
-          campaignData || {},
-        ) === "flow"
-          ? firstString(
-              campaignData?.automationFlowId,
-              campaignData?.flowId,
-            )
-          : "",
-
-      flowExecutionCreated:
-        false,
-
-      invitationAlreadyPending:
-        inviteAlreadyExisted,
-
-      requestedAt:
-        now,
-
-      updatedAt:
-        FieldValue.serverTimestamp(),
+      participantUsername: publicIdentifier || participantName,
+      linkedinPublicIdentifier: publicIdentifier || null,
+      linkedinProfileUrl: profileUrl || null,
+      connectionRequestMessage: connectionNote,
+      message: connectionNote,
+      status: waitForPostAcceptance ? "connection_requested" : "sent",
+      waitingForConnection: waitForPostAcceptance === true,
+      postAcceptancePending: waitForPostAcceptance === true,
+      selectionMode: "campaign_messaging",
+      automationFlowId: "",
+      flowExecutionCreated: false,
+      invitationAlreadyPending: inviteAlreadyExisted,
+      requestedAt: now,
+      updatedAt: FieldValue.serverTimestamp(),
     },
-    {
-      merge:
-        true,
-    },
+    { merge: true },
   );
-
-  // 4. Keep parent Campaign normalized as a LinkedIn campaign and active.
   batch.set(
     campaignRef,
     {
-      source:
-        "LinkedIn",
-
-      sourcePlatform:
-        "linkedin",
-
-      status:
-        "active",
-
-      active:
-        true,
-
-      automationEnabled:
-        true,
-
-      outreachEnabled:
-        true,
-
-      /*
-       * The connection request WITH the note is the finished automated first
-       * touch. Bantico does not automatically send a second opener after the
-       * connection is accepted.
-       */
-      waitingForConnections:
-        false,
-
-      sent:
-        inviteAlreadyExisted
-          ? FieldValue.increment(0)
-          : FieldValue.increment(1),
-
-      dmsSent:
-        inviteAlreadyExisted
-          ? FieldValue.increment(0)
-          : FieldValue.increment(1),
-
-      lastConnectionRequestAt:
-        now,
-
-      lastOutreachAt:
-        now,
-
-      lastOutreachAttemptAt:
-        now,
-
-      lastOutreachAction:
-        "connection_request_with_note",
-
-      updatedAt:
-        FieldValue.serverTimestamp(),
+      source: "LinkedIn",
+      sourcePlatform: "linkedin",
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      waitingForConnections: waitForPostAcceptance === true,
+      sent: inviteAlreadyExisted ? FieldValue.increment(0) : FieldValue.increment(1),
+      connectionRequestsSent: inviteAlreadyExisted ? FieldValue.increment(0) : FieldValue.increment(1),
+      connectionRequestNotesSent:
+        !inviteAlreadyExisted && connectionNote
+          ? FieldValue.increment(1)
+          : FieldValue.increment(0),
+      lastConnectionRequestAt: now,
+      lastOutreachAt: now,
+      lastOutreachAttemptAt: now,
+      lastOutreachAction: connectionNote
+        ? "connection_request_with_note"
+        : "connection_request",
+      updatedAt: FieldValue.serverTimestamp(),
     },
-    {
-      merge:
-        true,
-    },
+    { merge: true },
   );
+  await batch.commit();
+}
 
+async function markConnectionOnlyComplete({
+  campaignLeadRef,
+  mainLeadRef,
+  campaignRef,
+}) {
+  const outreachRef = campaignRef.collection("Outreach").doc(campaignLeadRef.id);
+  const payload = {
+    outreachStatus: "sent",
+    postAcceptancePending: false,
+    outreachLeaseId: FieldValue.delete(),
+    outreachLeaseExpiresAtMs: FieldValue.delete(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  const batch = db.batch();
+  batch.set(mainLeadRef, payload, { merge: true });
+  batch.set(campaignLeadRef, payload, { merge: true });
+  batch.set(
+    outreachRef,
+    {
+      status: "sent",
+      waitingForConnection: false,
+      postAcceptancePending: false,
+      postAcceptanceSkippedBecauseEmpty: true,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+  batch.set(
+    campaignRef,
+    {
+      lastOutreachAction: "connection_request_only",
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
   await batch.commit();
 }
 
@@ -1989,13 +1753,22 @@ async function markConnectionCheckWaiting({
   await batch.commit();
 }
 
-function getCampaignMessageBody(campaignData) {
-  return (
-    readString(
-      campaignData?.openerMessageBody,
-    ) ||
-    readString(
-      campaignData?.openerMessage?.body,
+function getConnectionRequestMessage(campaignData) {
+  return readString(campaignData?.connectionRequestMessage);
+}
+
+function getPostAcceptanceMessage(campaignData) {
+  return readString(campaignData?.postAcceptanceMessage);
+}
+
+function hasFrontendCampaignMessaging(campaignData) {
+  const source = readString(campaignData?.messagingSource).toLowerCase();
+  return Boolean(
+    campaignData?.messagingConfigured === true &&
+    source === "frontend" &&
+    (
+      getConnectionRequestMessage(campaignData) ||
+      getPostAcceptanceMessage(campaignData)
     )
   );
 }
@@ -2051,7 +1824,8 @@ function isCampaignRunnable(campaignData) {
     !campaignData.completedAt &&
     campaignData.active !== false &&
     campaignData.automationEnabled !== false &&
-    campaignData.outreachEnabled !== false
+    campaignData.outreachEnabled !== false &&
+    hasFrontendCampaignMessaging(campaignData)
   );
 }
 
@@ -2106,6 +1880,14 @@ function getCampaignLeadOutreachState(
       "connection_request_sent",
       "invite_sent",
       "invitation_sent",
+      "connection_pending",
+    ].includes(status)
+  ) {
+    return "in_progress";
+  }
+
+  if (
+    [
       "sent",
       "replied",
       "interested",
@@ -2149,19 +1931,13 @@ function getCampaignLeadOutreachState(
 
 function isCampaignOutreachTerminalStatus(status) {
   return [
-    "connection_requested",
-    "connection_request_sent",
-    "invite_sent",
-    "invitation_sent",
     "sent",
     "replied",
     "interested",
     "meeting",
     "booked",
     "skipped",
-  ].includes(
-    readString(status).toLowerCase(),
-  );
+  ].includes(readString(status).toLowerCase());
 }
 
 function isCampaignWaitingForConnectionStatus(status) {
@@ -2291,130 +2067,155 @@ function getLeadProfileUrl(leadData) {
   );
 }
 
+const CAMPAIGN_MESSAGE_VARIABLE_PATTERN = /{{\s*([a-zA-Z0-9_.-]+)\s*}}/g;
+
+const SUPPORTED_CAMPAIGN_MESSAGE_VARIABLES = new Set([
+  "firstname",
+  "first_name",
+  "lastname",
+  "last_name",
+  "fullname",
+  "full_name",
+  "name",
+  "display_name",
+  "company",
+  "companyname",
+  "company_name",
+  "jobtitle",
+  "job_title",
+  "headline",
+  "location",
+  "linkedin_url",
+  "pain_point",
+  "personalized_observation",
+  "offer",
+]);
+
+function campaignMessageVariableValue(leadData = {}, rawKey = "") {
+  const key = readString(rawKey).toLowerCase();
+  const businessContext =
+    leadData.businessContext &&
+    typeof leadData.businessContext === "object" &&
+    !Array.isArray(leadData.businessContext)
+      ? leadData.businessContext
+      : {};
+  const currentRole =
+    leadData.currentRole &&
+    typeof leadData.currentRole === "object" &&
+    !Array.isArray(leadData.currentRole)
+      ? leadData.currentRole
+      : {};
+
+  const displayName = firstString(
+    leadData.fullName,
+    leadData.displayName,
+    leadData.name,
+    [readString(leadData.firstName), readString(leadData.lastName)]
+      .filter(Boolean)
+      .join(" "),
+  );
+
+  const firstName = firstString(
+    leadData.firstName,
+    displayName.split(/\s+/)[0],
+  );
+  const lastName = firstString(
+    leadData.lastName,
+    displayName.split(/\s+/).slice(1).join(" "),
+  );
+  const companyName = firstString(
+    leadData.companyName,
+    leadData.currentCompany,
+    leadData.company,
+    currentRole.companyName,
+    currentRole.company,
+  );
+  const jobTitle = firstString(
+    leadData.jobTitle,
+    leadData.currentTitle,
+    leadData.position,
+    currentRole.position,
+    currentRole.title,
+    leadData.headline,
+  );
+
+  switch (key) {
+    case "firstname":
+    case "first_name":
+      return firstName;
+    case "lastname":
+    case "last_name":
+      return lastName;
+    case "fullname":
+    case "full_name":
+    case "name":
+    case "display_name":
+      return displayName;
+    case "company":
+    case "companyname":
+    case "company_name":
+      return companyName;
+    case "jobtitle":
+    case "job_title":
+      return jobTitle;
+    case "headline":
+      return firstString(leadData.headline, jobTitle);
+    case "location":
+      return readString(leadData.location);
+    case "linkedin_url":
+      return getLeadProfileUrl(leadData);
+    case "pain_point":
+      return firstString(leadData.signal, leadData.whyTheyMatch);
+    case "personalized_observation":
+      return firstString(leadData.whyTheyMatch, leadData.signal);
+    case "offer":
+      return firstString(
+        businessContext.offering,
+        businessContext.offer,
+        businessContext.description,
+      );
+    default:
+      return null;
+  }
+}
+
+function validateCampaignMessageTemplateVariables(template, fieldLabel) {
+  const unknown = [];
+  for (const match of readString(template).matchAll(CAMPAIGN_MESSAGE_VARIABLE_PATTERN)) {
+    const rawKey = readString(match[1]);
+    if (!SUPPORTED_CAMPAIGN_MESSAGE_VARIABLES.has(rawKey.toLowerCase())) {
+      unknown.push(`{{${rawKey}}}`);
+    }
+  }
+
+  if (unknown.length > 0) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${fieldLabel} contains unsupported personalization variables: ${Array.from(new Set(unknown)).join(", ")}`,
+    );
+  }
+}
+
 function renderCampaignOutreachMessage({
   template,
   leadData,
 }) {
-  const businessContext =
-    leadData.businessContext &&
-    typeof leadData.businessContext === "object"
-      ? leadData.businessContext
-      : {};
-
-  const displayName =
-    firstString(
-      leadData.displayName,
-      leadData.name,
-      [
-        readString(
-          leadData.firstName,
-        ),
-        readString(
-          leadData.lastName,
-        ),
-      ]
-        .filter(Boolean)
-        .join(" "),
-    );
-
-  const firstName =
-    firstString(
-      leadData.firstName,
-      displayName.split(/\s+/)[0],
-    );
-
-  const variables = {
-    first_name:
-      firstName,
-    firstName:
-      firstName,
-    last_name:
-      readString(
-        leadData.lastName,
-      ),
-    lastName:
-      readString(
-        leadData.lastName,
-      ),
-    name:
-      displayName,
-    display_name:
-      displayName,
-    headline:
-      readString(
-        leadData.headline,
-      ),
-    location:
-      readString(
-        leadData.location,
-      ),
-    company:
-      firstString(
-        leadData.companyName,
-        leadData.currentCompany,
-        leadData.company,
-      ),
-    linkedin_url:
-      getLeadProfileUrl(
-        leadData,
-      ),
-    pain_point:
-      firstString(
-        leadData.signal,
-        leadData.whyTheyMatch,
-      ),
-    personalized_observation:
-      firstString(
-        leadData.whyTheyMatch,
-        leadData.signal,
-      ),
-    offer:
-      firstString(
-        businessContext.offering,
-        businessContext.offer,
-        businessContext.description,
-      ),
-  };
-
-  let message =
-    readString(template);
-
-  for (
-    const [
-      key,
-      replacement,
-    ]
-    of Object.entries(
-      variables,
-    )
-  ) {
-    message =
-      message.replace(
-        new RegExp(
-          `{{\\s*${key}\\s*}}`,
-          "gi",
-        ),
-        replacement,
-      );
-  }
-
-  const unresolvedVariables =
-    message.match(
-      /{{\s*[a-zA-Z0-9_.-]+\s*}}/g,
-    ) || [];
+  const unresolvedVariables = [];
+  const message = readString(template).replace(
+    CAMPAIGN_MESSAGE_VARIABLE_PATTERN,
+    (match, rawKey) => {
+      const replacement = campaignMessageVariableValue(leadData, rawKey);
+      if (replacement === null || !readString(replacement)) {
+        unresolvedVariables.push(match);
+        return match;
+      }
+      return replacement;
+    },
+  );
 
   return {
-    message:
-      buildCompactLinkedInConnectionNote({
-        message,
-        leadData,
-      }),
-    unresolvedVariables:
-      Array.from(
-        new Set(
-          unresolvedVariables,
-        ),
-      ),
+    message: readString(message),
+    unresolvedVariables: Array.from(new Set(unresolvedVariables)),
   };
 }
 
@@ -3333,6 +3134,18 @@ async function loadCampaignLeadCandidates(
             return null;
           }
 
+          /*
+           * Supervised campaigns can require an explicit frontend approval for
+           * each lead. Legacy campaigns do not set requiresOperatorApproval, so
+           * they keep their existing behaviour.
+           */
+          if (
+            data.requiresOperatorApproval === true &&
+            data.operatorApproved !== true
+          ) {
+            return null;
+          }
+
           const audit =
             outreachByLeadId.get(
               document.id,
@@ -3357,7 +3170,7 @@ async function loadCampaignLeadCandidates(
               ref:
                 document.ref,
               priority:
-                0,
+                1,
               // Oldest untouched prospect first. This guarantees leads that
               // were already in the customer's queue are processed before
               // leads discovered/refilled later.
@@ -3404,7 +3217,7 @@ async function loadCampaignLeadCandidates(
               ref:
                 document.ref,
               priority:
-                1,
+                2,
               activityAtMs:
                 Number(
                   audit.updatedAtMs,
@@ -3424,8 +3237,11 @@ async function loadCampaignLeadCandidates(
             return {
               ref:
                 document.ref,
+              // Check accepted/pending connections before creating another
+              // new invitation. If they have not accepted, processing simply
+              // continues to the next untouched lead.
               priority:
-                2,
+                0,
               activityAtMs:
                 Number(
                   audit.updatedAtMs,
@@ -3477,6 +3293,19 @@ async function loadCampaignLeadCandidates(
         (candidate) =>
           candidate.ref,
       );
+  }
+
+  /*
+   * A supervised campaign must never fall back to workspace-wide lead state.
+   * Its Campaign/Leads subcollection is the operator-approved source of truth.
+   */
+  const campaignSnapshot = await campaignRef.get();
+  const campaignData = campaignSnapshot.exists
+    ? campaignSnapshot.data() || {}
+    : {};
+
+  if (campaignData.requiresOperatorLeadApproval === true) {
+    return [];
   }
 
   /*
@@ -4315,6 +4144,7 @@ async function markOutreachSuccess({
   message,
   unipileResult,
   reservation,
+  countAsNewOutreach = true,
 }) {
   const now =
     Timestamp.now();
@@ -4397,6 +4227,21 @@ async function markOutreachSuccess({
 
     outreachMessage:
       message,
+
+    postAcceptanceMessageSent:
+      message,
+
+    postAcceptanceMessageSentAt:
+      now,
+
+    postAcceptancePending:
+      false,
+
+    autoFollowUpsEnabled:
+      false,
+
+    requiresHumanFollowUp:
+      true,
 
     outreachSentAt:
       now,
@@ -4778,9 +4623,14 @@ async function markOutreachSuccess({
         false,
 
       sent:
-        FieldValue.increment(1),
+        countAsNewOutreach
+          ? FieldValue.increment(1)
+          : FieldValue.increment(0),
 
       dmsSent:
+        FieldValue.increment(1),
+
+      postAcceptanceDmsSent:
         FieldValue.increment(1),
 
       lastOutreachAt:
@@ -5187,24 +5037,31 @@ async function processCampaignCandidate({
   automationSettings,
   actorUid = "",
 }) {
-  const claimed =
-    await claimCampaignLeadForOutreach({
-      workspaceDocumentRef,
-      campaignRef,
-      campaignLeadRef,
-    });
+  if (!hasFrontendCampaignMessaging(campaignData)) {
+    return {
+      sent: false,
+      skipped: true,
+      reason: "waiting_for_campaign_messaging",
+      stopRun: true,
+      leadId: campaignLeadRef.id,
+    };
+  }
+
+  const connectionRequestTemplate = getConnectionRequestMessage(campaignData);
+  const postAcceptanceTemplate = getPostAcceptanceMessage(campaignData);
+
+  const claimed = await claimCampaignLeadForOutreach({
+    workspaceDocumentRef,
+    campaignRef,
+    campaignLeadRef,
+  });
 
   if (!claimed.claimed) {
     return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        claimed.reason ||
-        "not_claimed",
-      stopRun:
-        false,
+      sent: false,
+      skipped: true,
+      reason: claimed.reason || "not_claimed",
+      stopRun: false,
     };
   }
 
@@ -5212,328 +5069,299 @@ async function processCampaignCandidate({
     ...claimed.campaignLeadData,
     ...claimed.mainLeadData,
   };
-
-  /*
-   * Never trust campaign-local history alone. Campaigns can be deleted.
-   * The workspace Lead is the durable source of truth.
-   */
-  if (
-    hasGlobalLinkedInContactHistory(
-      claimed.mainLeadData,
-    )
-  ) {
-    await markAlreadyContactedSkip({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      reason:
-        "global_contact_history",
-    });
-
-    return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        "already_contacted_skipped",
-      stopRun:
-        false,
-      leadId:
-        campaignLeadRef.id,
-    };
-  }
-
-  const linkedinProviderId =
-    getLeadProviderId(
-      leadData,
-    );
+  const auditStatus = readString(claimed.outreachAuditData?.status).toLowerCase();
+  const waitingForConnection = isCampaignWaitingForConnectionStatus(auditStatus);
+  const linkedinProviderId = getLeadProviderId(leadData);
 
   if (!linkedinProviderId) {
     await markOutreachFailure({
       campaignRef,
       campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      error:
-        new Error(
-          "The Lead does not contain a LinkedIn provider ID.",
-        ),
-      status:
-        "failed",
+      mainLeadRef: claimed.mainLeadRef,
+      error: new Error("The Lead does not contain a LinkedIn provider ID."),
+      status: "failed",
     });
-
     return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        "missing_linkedin_provider_id",
-      stopRun:
-        false,
+      sent: false,
+      skipped: true,
+      reason: "missing_linkedin_provider_id",
+      stopRun: false,
     };
   }
 
-  const template =
-    firstString(
-      leadData.outreachMessage,
-      leadData.openerDraft,
-      getCampaignMessageBody(
-        campaignData,
-      ),
-    );
-
-  if (!template) {
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      error:
-        new Error(
-          "The lead and campaign do not contain an opener message.",
-        ),
-      status:
-        "failed",
-      pauseCampaign:
-        true,
-    });
-
-    return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        "missing_opener_message",
-      stopRun:
-        true,
-    };
-  }
-
-  const rendered =
-    renderCampaignOutreachMessage({
-      template,
-      leadData,
-    });
-
-  if (
-    !rendered.message
-  ) {
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      error:
-        new Error(
-          "The campaign opener message rendered to an empty message.",
-        ),
-      status:
-        "failed",
-      pauseCampaign:
-        true,
-    });
-
-    return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        "empty_message",
-      stopRun:
-        true,
-    };
-  }
-
-  if (
-    rendered
-      .unresolvedVariables
-      .length > 0
-  ) {
-    await markOutreachFailure({
-      campaignRef,
-      campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
-      error:
-        new Error(
-          `Unresolved message variables: ${rendered.unresolvedVariables.join(", ")}`,
-        ),
-      status:
-        "failed",
-      pauseCampaign:
-        true,
-    });
-
-    return {
-      sent:
-        false,
-      skipped:
-        true,
-      reason:
-        "unresolved_message_variables",
-      stopRun:
-        true,
-    };
-  }
-
-  let reservation =
-    null;
-
-  try {
-    /*
-     * IMPORTANT:
-     * Bantico LinkedIn first-touch outreach is NOT "try a DM first".
-     *
-     * The automated opener is:
-     *   LinkedIn connection request + personalized note.
-     *
-     * This means clicking Run now immediately sends the invite to the first
-     * eligible untouched lead and attaches rendered.message as the note.
-     */
-    if (
-      automationSettings?.capabilities
-        ?.connectionOutreach !== true
-    ) {
-      await markOutreachFailure({
-        campaignRef,
+  // STAGE 2: invitation exists. Try the post-acceptance DM. If LinkedIn still
+  // says the recipient cannot be reached, they have not accepted yet: wait.
+  if (waitingForConnection) {
+    if (!postAcceptanceTemplate) {
+      await markConnectionOnlyComplete({
         campaignLeadRef,
-        mainLeadRef:
-          claimed.mainLeadRef,
-        error:
-          new Error(
-            "LinkedIn connection outreach is disabled in Integrations.",
-          ),
-        status:
-          "connection_required",
-        pauseCampaign:
-          false,
+        mainLeadRef: claimed.mainLeadRef,
+        campaignRef,
       });
-
       return {
-        sent:
-          false,
-        skipped:
-          false,
-        reason:
-          "connection_outreach_disabled",
-        stopRun:
-          true,
-        leadId:
-          campaignLeadRef.id,
+        sent: false,
+        skipped: true,
+        reason: "post_acceptance_message_empty",
+        stopRun: false,
+        leadId: campaignLeadRef.id,
       };
     }
 
-    reservation =
-      await reserveQuotaInternal({
+    const rendered = renderCampaignOutreachMessage({
+      template: postAcceptanceTemplate,
+      leadData,
+    });
+
+    if (!rendered.message) {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        error: new Error("The post-acceptance message rendered to an empty message."),
+        status: "failed",
+        pauseCampaign: true,
+      });
+      return {
+        sent: false,
+        skipped: true,
+        reason: "empty_post_acceptance_message",
+        stopRun: true,
+      };
+    }
+
+    if (rendered.unresolvedVariables.length > 0) {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        error: new Error(
+          `Unresolved message variables: ${rendered.unresolvedVariables.join(", ")}`,
+        ),
+        status: "missing_personalization_data",
+        pauseCampaign: false,
+        failureCode: "missing_personalization_data",
+        permanent: false,
+      });
+      return {
+        sent: false,
+        skipped: true,
+        reason: "missing_personalization_data",
+        stopRun: false,
+      };
+    }
+
+    let reservation = null;
+    try {
+      reservation = await reserveQuotaInternal({
         organisationId,
         workspaceId,
         linkedinAccountId,
-        campaignId:
-          campaignRef.id,
-        amount:
-          1,
-        uid:
-          actorUid ||
-          "scheduler",
+        campaignId: campaignRef.id,
+        amount: 1,
+        uid: actorUid || "scheduler",
       });
 
-    const inviteResult =
-      await sendLinkedInConnectionRequest({
-        accountId:
-          linkedinAccountId,
+      const unipileResult = await startLinkedInConversation({
+        accountId: linkedinAccountId,
         linkedinProviderId,
-        message:
-          rendered.message,
-        leadData,
+        message: rendered.message,
         apiKey,
       });
 
-    /*
-     * If LinkedIn says an invitation was already pending, no new provider
-     * action happened now, so give the quota slot back. We still normalize the
-     * Lead to connection_requested so it is never retried as untouched.
-     */
-    if (
-      inviteResult.alreadyPending ===
-      true &&
-      reservation
-    ) {
+      await markOutreachSuccess({
+        organisationId,
+        workspaceId,
+        workspaceDocumentRef,
+        campaignRef,
+        campaignData,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        linkedinAccountId,
+        linkedinProviderId,
+        leadData,
+        message: rendered.message,
+        unipileResult,
+        reservation,
+        countAsNewOutreach: false,
+      });
+
+      return {
+        sent: true,
+        skipped: false,
+        reason: "post_acceptance_message_sent",
+        stopRun: false,
+        leadId: campaignLeadRef.id,
+        message: rendered.message,
+      };
+    } catch (error) {
+      if (reservation) {
+        await releaseQuotaInternal({
+          organisationId,
+          workspaceId,
+          linkedinAccountId,
+          reservationId: reservation.reservationId,
+          uid: actorUid || "scheduler",
+        }).catch(() => {});
+      }
+
+      if (isLinkedInRecipientUnreachableError(error)) {
+        await markConnectionCheckWaiting({
+          campaignLeadRef,
+          mainLeadRef: claimed.mainLeadRef,
+          campaignRef,
+          linkedinAccountId,
+        });
+        return {
+          sent: false,
+          skipped: true,
+          reason: "waiting_for_connection_acceptance",
+          stopRun: false,
+          leadId: campaignLeadRef.id,
+        };
+      }
+
+      const classification = classifySendFailure(error);
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        error,
+        status: classification.leadStatus,
+        pauseCampaign: classification.pauseCampaign,
+      });
+      return {
+        sent: false,
+        skipped: false,
+        reason: classification.leadStatus,
+        stopRun: classification.stopRun,
+        leadId: campaignLeadRef.id,
+        error: String(error?.message || error),
+        providerStatus: Number(error?.status) || 0,
+      };
+    }
+  }
+
+  // STAGE 1: untouched prospect. The note can be intentionally empty.
+  if (hasGlobalLinkedInContactHistory(claimed.mainLeadData)) {
+    await markAlreadyContactedSkip({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
+      reason: "global_contact_history",
+    });
+    return {
+      sent: false,
+      skipped: true,
+      reason: "already_contacted_skipped",
+      stopRun: false,
+      leadId: campaignLeadRef.id,
+    };
+  }
+
+  let connectionRequestMessage = "";
+  if (connectionRequestTemplate) {
+    const rendered = renderCampaignOutreachMessage({
+      template: connectionRequestTemplate,
+      leadData,
+    });
+
+    if (rendered.unresolvedVariables.length > 0) {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        error: new Error(
+          `Unresolved connection-request variables: ${rendered.unresolvedVariables.join(", ")}`,
+        ),
+        status: "missing_personalization_data",
+        pauseCampaign: false,
+        failureCode: "missing_personalization_data",
+        permanent: false,
+      });
+      return {
+        sent: false,
+        skipped: true,
+        reason: "missing_personalization_data",
+        stopRun: false,
+      };
+    }
+
+    connectionRequestMessage = rendered.message;
+  }
+
+  let reservation = null;
+  try {
+    if (automationSettings?.capabilities?.connectionOutreach !== true) {
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef: claimed.mainLeadRef,
+        error: new Error("LinkedIn connection outreach is disabled in Integrations."),
+        status: "connection_required",
+        pauseCampaign: false,
+      });
+      return {
+        sent: false,
+        skipped: false,
+        reason: "connection_outreach_disabled",
+        stopRun: true,
+        leadId: campaignLeadRef.id,
+      };
+    }
+
+    reservation = await reserveQuotaInternal({
+      organisationId,
+      workspaceId,
+      linkedinAccountId,
+      campaignId: campaignRef.id,
+      amount: 1,
+      uid: actorUid || "scheduler",
+    });
+
+    const inviteResult = await sendLinkedInConnectionRequest({
+      accountId: linkedinAccountId,
+      linkedinProviderId,
+      message: connectionRequestMessage,
+      leadData,
+      apiKey,
+    });
+
+    if (inviteResult.alreadyPending === true && reservation) {
       await releaseQuotaInternal({
         organisationId,
         workspaceId,
         linkedinAccountId,
-        reservationId:
-          reservation.reservationId,
-        uid:
-          actorUid ||
-          "scheduler",
-      }).catch(
-        (releaseError) => {
-          logger.error(
-            "Failed to release LinkedIn quota for an already-pending invitation",
-            {
-              organisationId,
-              workspaceId,
-              campaignId:
-                campaignRef.id,
-              leadId:
-                campaignLeadRef.id,
-              error:
-                String(
-                  releaseError?.message ||
-                  releaseError,
-                ),
-            },
-          );
-        },
-      );
-
+        reservationId: reservation.reservationId,
+        uid: actorUid || "scheduler",
+      }).catch(() => {});
       reservation = null;
     }
 
     await markConnectionRequested({
       campaignLeadRef,
-      mainLeadRef:
-        claimed.mainLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
       campaignRef,
       campaignData,
       leadData,
       linkedinAccountId,
       linkedinProviderId,
-      message:
-        inviteResult.alreadyPending === true
-          ? ""
-          : inviteResult.sentMessage,
-      inviteAlreadyExisted:
-        inviteResult.alreadyPending ===
-        true,
+      message: inviteResult.alreadyPending === true ? "" : inviteResult.sentMessage,
+      inviteAlreadyExisted: inviteResult.alreadyPending === true,
+      waitForPostAcceptance: Boolean(postAcceptanceTemplate),
     });
 
     return {
-      sent:
-        inviteResult.alreadyPending !==
-        true,
-      skipped:
-        false,
+      sent: inviteResult.alreadyPending !== true,
+      skipped: false,
       reason:
-        inviteResult.alreadyPending ===
-        true
+        inviteResult.alreadyPending === true
           ? "connection_already_pending"
-          : "connection_requested_with_note",
-      stopRun:
-        false,
-      leadId:
-        campaignLeadRef.id,
-      message:
-        inviteResult.alreadyPending ===
-        true
-          ? ""
-          : inviteResult.sentMessage,
+          : connectionRequestMessage
+            ? "connection_requested_with_note"
+            : "connection_requested_without_note",
+      stopRun: false,
+      leadId: campaignLeadRef.id,
+      message: inviteResult.alreadyPending === true ? "" : inviteResult.sentMessage,
     };
   } catch (error) {
     if (reservation) {
@@ -5541,108 +5369,39 @@ async function processCampaignCandidate({
         organisationId,
         workspaceId,
         linkedinAccountId,
-        reservationId:
-          reservation.reservationId,
-        uid:
-          actorUid ||
-          "scheduler",
-      }).catch(
-        (releaseError) => {
-          logger.error(
-            "Failed to release LinkedIn quota after invitation failure",
-            {
-              organisationId,
-              workspaceId,
-              campaignId:
-                campaignRef.id,
-              leadId:
-                campaignLeadRef.id,
-              error:
-                String(
-                  releaseError?.message ||
-                  releaseError,
-                ),
-            },
-          );
-        },
-      );
+        reservationId: reservation.reservationId,
+        uid: actorUid || "scheduler",
+      }).catch(() => {});
     }
 
-    const classification =
-      classifyConnectionRequestFailure(
-        error,
-      );
-
-    if (
-      classification.alreadyContacted ===
-      true
-    ) {
-      await markAlreadyContactedSkip({
-        campaignRef,
-        campaignLeadRef,
-        mainLeadRef:
-          claimed.mainLeadRef,
-        reason:
-          classification.failureCode ||
-          "already_contacted",
-        providerMessage:
-          readString(
-            error?.message,
-          ),
-        inferredFromProvider:
-          true,
-      });
-    } else {
-      await markOutreachFailure({
-        campaignRef,
-        campaignLeadRef,
-        mainLeadRef:
-          claimed.mainLeadRef,
-        error,
-        status:
-          classification.leadStatus,
-        auditStatus:
-          classification.auditStatus,
-        failureCode:
-          classification.failureCode,
-        permanent:
-          classification.permanent,
-        pauseCampaign:
-          classification.pauseCampaign,
-      });
-    }
+    const classification = classifyConnectionRequestFailure(error);
+    await markOutreachFailure({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
+      error,
+      status: classification.leadStatus,
+      auditStatus: classification.auditStatus,
+      failureCode: classification.failureCode,
+      permanent: classification.permanent,
+      pauseCampaign: classification.pauseCampaign,
+    });
 
     return {
-      sent:
-        false,
-      skipped:
-        false,
+      sent: false,
+      skipped: false,
       reason:
         classification.alreadyContacted === true
           ? "already_contacted_skipped"
           : classification.permanent
             ? "connection_request_failed_skipped"
             : classification.leadStatus,
-      stopRun:
-        classification.stopRun,
-      retryAfterMs:
-        Number(
-          classification.retryAfterMs,
-        ) || 0,
-      permanentFailure:
-        classification.permanent ===
-        true,
-      leadId:
-        campaignLeadRef.id,
-      error:
-        String(
-          error?.message ||
-          error,
-        ),
-      providerStatus:
-        Number(
-          error?.status,
-        ) || 0,
+      stopRun: classification.stopRun,
+      retryAfterMs: Number(classification.retryAfterMs) || 0,
+      permanentFailure: classification.permanent === true,
+      leadId: campaignLeadRef.id,
+      error: String(error?.message || error),
+      providerStatus: Number(error?.status) || 0,
     };
   }
 }
@@ -5716,6 +5475,22 @@ async function processWorkspaceLinkedInCampaignOutreach({
         requestedCampaignSnapshot.exists
           ? requestedCampaignSnapshot.data() || {}
           : {};
+
+      if (
+        requestedCampaignSnapshot.exists &&
+        isLinkedInCampaign(requestedCampaignData) &&
+        !hasFrontendCampaignMessaging(requestedCampaignData)
+      ) {
+        return {
+          sent: false,
+          sentCount: 0,
+          attemptedCount: 0,
+          reason: "waiting_for_campaign_messaging",
+          organisationId,
+          workspaceId,
+          campaignId,
+        };
+      }
 
       if (
         !forceImmediate &&
@@ -6247,8 +6022,860 @@ const runLinkedInCampaignOutreach =
   );
 
 /*
+ * Frontend campaign messaging configuration.
+ * connectionRequestMessage is optional text attached to the invite.
+ * postAcceptanceMessage is the first DM after the connection is accepted.
+ * Empty stays empty: no fallback AI/default copy is ever substituted.
+ */
+async function persistLinkedInCampaignMessaging(request, legacyMode = false) {
+  if (!request.auth) {
+    throw new HttpsError(
+      "unauthenticated",
+      "You must be signed in to save LinkedIn campaign messaging.",
+    );
+  }
+
+  const data = request.data && typeof request.data === "object"
+    ? request.data
+    : {};
+
+  const organisationId = cleanId(
+    data.organisationId || data.organizationId,
+    "organisationId",
+  );
+  const workspaceId = cleanId(
+    data.workspaceId || data.workSpaceId,
+    "workspaceId",
+  );
+  const campaignId = cleanId(data.campaignId, "campaignId");
+
+  const connectionRequestMessage = legacyMode
+    ? ""
+    : readString(data.connectionRequestMessage);
+  const postAcceptanceMessage = legacyMode
+    ? readString(data.message || data.postAcceptanceMessage || data.openerMessageBody)
+    : readString(data.postAcceptanceMessage);
+
+  validateCampaignMessageTemplateVariables(
+    connectionRequestMessage,
+    "The connection request message",
+  );
+  validateCampaignMessageTemplateVariables(
+    postAcceptanceMessage,
+    "The post-acceptance message",
+  );
+
+  const connectionMessageUsesVariables = Array.from(
+    connectionRequestMessage.matchAll(CAMPAIGN_MESSAGE_VARIABLE_PATTERN),
+  ).length > 0;
+
+  if (
+    !connectionMessageUsesVariables &&
+    Array.from(connectionRequestMessage).length > LINKEDIN_CONNECTION_NOTE_MAX_CHARS
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      `The LinkedIn connection request note must be ${LINKEDIN_CONNECTION_NOTE_MAX_CHARS} characters or fewer.`,
+    );
+  }
+
+  if (Array.from(connectionRequestMessage).length > 2000) {
+    throw new HttpsError(
+      "invalid-argument",
+      "The LinkedIn connection request template is too long.",
+    );
+  }
+
+  if (postAcceptanceMessage.length > 8000) {
+    throw new HttpsError(
+      "invalid-argument",
+      "The post-acceptance LinkedIn message is too long.",
+    );
+  }
+
+  const allowInternalAdmin = await isInternalBanticoAdmin(request.auth);
+  const workspaceDocumentRef = await assertWorkspaceAccess({
+    authData: request.auth,
+    organisationId,
+    workspaceId,
+    allowInternalAdmin,
+  });
+  const campaignRef = workspaceDocumentRef.collection("Campaigns").doc(campaignId);
+  const campaignSnapshot = await campaignRef.get();
+
+  if (!campaignSnapshot.exists) {
+    throw new HttpsError("not-found", "LinkedIn campaign not found.");
+  }
+
+  const campaignData = campaignSnapshot.data() || {};
+  if (!isLinkedInCampaign(campaignData)) {
+    throw new HttpsError(
+      "failed-precondition",
+      "This is not a LinkedIn campaign.",
+    );
+  }
+
+  const messagingConfigured = Boolean(
+    connectionRequestMessage || postAcceptanceMessage,
+  );
+
+  const wasAlreadyRunning = Boolean(
+    hasFrontendCampaignMessaging(campaignData) &&
+    readString(campaignData.status).toLowerCase() === "active" &&
+    campaignData.active !== false &&
+    campaignData.automationEnabled !== false &&
+    campaignData.outreachEnabled !== false
+  );
+
+  const patch = {
+    connectionRequestMessage,
+    postAcceptanceMessage,
+    messagingConfigured,
+    messagingSource: "frontend",
+    messagingUpdatedAt: FieldValue.serverTimestamp(),
+    messagingUpdatedBy: request.auth.uid,
+
+    // Remove the old single-opener state so it can never act as a fallback.
+    openerMessageBody: FieldValue.delete(),
+    openerMessage: FieldValue.delete(),
+    openerMessageSource: FieldValue.delete(),
+    messageApproved: FieldValue.delete(),
+    messageApprovedAt: FieldValue.delete(),
+    messageApprovedBy: FieldValue.delete(),
+    waitingForCampaignMessage: FieldValue.delete(),
+
+    waitingForCampaignMessaging: !messagingConfigured,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  if (!messagingConfigured) {
+    /*
+     * Clearing both fields immediately stops this campaign. There is no AI or
+     * legacy fallback text that can keep it running.
+     */
+    Object.assign(patch, {
+      status: "waiting_for_messaging",
+      active: false,
+      automationEnabled: false,
+      outreachEnabled: false,
+      outreachPauseReason: "campaign_messaging_required",
+      outreachPauseDetails: "Save campaign messaging before starting LinkedIn outreach.",
+      outreachPausedAt: FieldValue.serverTimestamp(),
+      requiresOperatorStart: true,
+    });
+  } else if (!wasAlreadyRunning) {
+    /*
+     * Saving messaging makes the campaign READY, not RUNNING. The GTM operator
+     * must still press Play in the frontend.
+     */
+    Object.assign(patch, {
+      status: "ready",
+      active: false,
+      automationEnabled: false,
+      outreachEnabled: false,
+      completedAt: FieldValue.delete(),
+      completionReason: FieldValue.delete(),
+      outreachPauseReason: FieldValue.delete(),
+      outreachPauseDetails: FieldValue.delete(),
+      outreachPausedAt: FieldValue.delete(),
+      requiresOperatorStart: true,
+    });
+  } else {
+    /* Editing an already-running campaign updates the copy without stopping it. */
+    Object.assign(patch, {
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      completedAt: FieldValue.delete(),
+      completionReason: FieldValue.delete(),
+      outreachPauseReason: FieldValue.delete(),
+      outreachPauseDetails: FieldValue.delete(),
+      outreachPausedAt: FieldValue.delete(),
+      requiresOperatorStart: false,
+    });
+  }
+
+  await campaignRef.set(patch, { merge: true });
+
+  return {
+    success: true,
+    campaignId,
+    messagingConfigured,
+    messagingSource: "frontend",
+    connectionRequestMessage,
+    postAcceptanceMessage,
+  };
+}
+
+
+function isLinkedInLeadRecord(data = {}) {
+  const platform =
+    firstString(
+      data.platform,
+      data.sourcePlatform,
+      data.source,
+    ).toLowerCase();
+
+  return (
+    platform === "linkedin" ||
+    Boolean(getLeadProviderId(data)) ||
+    Boolean(getLeadProfileUrl(data))
+  );
+}
+
+function isLeadExcludedFromManualRequest(data = {}) {
+  const status =
+    readString(
+      data.outreachStatus ||
+      data.status,
+    ).toLowerCase();
+
+  return (
+    data.excluded === true ||
+    data.excludedFromOutreach === true ||
+    data.isExcluded === true ||
+    status === "excluded" ||
+    status === "do_not_contact"
+  );
+}
+
+function isLeadWaitingForLinkedInConnection(data = {}) {
+  const status =
+    readString(
+      data.outreachStatus,
+    ).toLowerCase();
+
+  return (
+    [
+      "connection_requested",
+      "connection_request_sent",
+      "invite_sent",
+      "invitation_sent",
+      "connection_pending",
+      "request_sent",
+      "requested",
+    ].includes(status) ||
+    Boolean(data.linkedinInviteSentAt)
+  );
+}
+
+async function persistManualLinkedInConnectionRequest({
+  workspaceDocumentRef,
+  leadSnapshot,
+  linkedinAccountId,
+  linkedinProviderId,
+  actorUid,
+  alreadyPending = false,
+}) {
+  const leadRef = leadSnapshot.ref;
+  const leadData = leadSnapshot.data() || {};
+  const now = Timestamp.now();
+  const campaignId = readString(leadData.campaignId);
+
+  const payload = {
+    platform: "linkedin",
+    provider: "unipile",
+    linkedinAccountId,
+    linkedinId: linkedinProviderId,
+    outreachStatus: "connection_requested",
+    linkedinConnectionRequestStatus:
+      alreadyPending === true
+        ? "already_pending"
+        : "sent",
+    manualConnectionRequestLastResult:
+      alreadyPending === true
+        ? "already_pending"
+        : "sent",
+    linkedinInviteSentAt:
+      leadData.linkedinInviteSentAt || now,
+    linkedinInviteAlreadyExisted:
+      alreadyPending === true,
+    connectionRequestMessageSent: "",
+    waitingForConnection: true,
+    postAcceptancePending: true,
+    autoFollowUpsEnabled: false,
+    requiresHumanFollowUp: false,
+    manualConnectionRequest: true,
+    manualConnectionRequestSentAt: now,
+    manualConnectionRequestSentByUid:
+      actorUid || null,
+    lastConnectionCheckAt: now,
+    lastConnectionCheckAtMs: now.toMillis(),
+    outreachError: FieldValue.delete(),
+    outreachFailureCode: FieldValue.delete(),
+    outreachFailurePermanent: FieldValue.delete(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  const batch = db.batch();
+  batch.set(leadRef, payload, { merge: true });
+
+  if (campaignId) {
+    const campaignRef =
+      workspaceDocumentRef
+        .collection("Campaigns")
+        .doc(campaignId);
+
+    const campaignLeadRef =
+      campaignRef
+        .collection("Leads")
+        .doc(leadSnapshot.id);
+
+    const outreachRef =
+      campaignRef
+        .collection("Outreach")
+        .doc(leadSnapshot.id);
+
+    batch.set(
+      campaignLeadRef,
+      payload,
+      { merge: true },
+    );
+
+    batch.set(
+      outreachRef,
+      {
+        leadId: leadSnapshot.id,
+        campaignId,
+        provider: "unipile",
+        platform: "linkedin",
+        linkedinAccountId,
+        linkedinId: linkedinProviderId,
+        participantId: linkedinProviderId,
+        participantName:
+          firstString(
+            leadData.displayName,
+            leadData.name,
+            leadData.linkedinPublicIdentifier,
+            leadData.publicIdentifier,
+          ) || "LinkedIn member",
+        participantUsername:
+          getLeadPublicIdentifier(leadData) ||
+          firstString(
+            leadData.displayName,
+            leadData.name,
+          ) ||
+          "LinkedIn member",
+        linkedinPublicIdentifier:
+          getLeadPublicIdentifier(leadData) || null,
+        linkedinProfileUrl:
+          getLeadProfileUrl(leadData) || null,
+        connectionRequestMessage: "",
+        message: "",
+        status: "connection_requested",
+        waitingForConnection: true,
+        postAcceptancePending: true,
+        invitationAlreadyPending:
+          alreadyPending === true,
+        manualConnectionRequest: true,
+        requestedAt: now,
+        requestedByUid:
+          actorUid || null,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+
+  await batch.commit();
+}
+
+async function persistManualLinkedInConnectionRequestFailure({
+  leadRef,
+  error,
+  actorUid,
+}) {
+  const classification =
+    classifyConnectionRequestFailure(error);
+
+  await leadRef.set(
+    {
+      outreachStatus:
+        classification.leadStatus,
+      linkedinConnectionRequestStatus:
+        "failed",
+      manualConnectionRequestLastResult:
+        classification.leadStatus ||
+        "failed",
+      outreachError:
+        String(
+          error?.message ||
+          error ||
+          "LinkedIn connection request failed.",
+        ).slice(0, 2000),
+      outreachFailureCode:
+        classification.failureCode,
+      outreachFailurePermanent:
+        classification.permanent === true,
+      outreachFailedAt:
+        FieldValue.serverTimestamp(),
+      manualConnectionRequest: true,
+      manualConnectionRequestLastAttemptByUid:
+        actorUid || null,
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  return classification;
+}
+
+/*
+ * Explicit Prospect-page LinkedIn connection requests.
+ *
+ * - leadIds omitted: send requests to every eligible LinkedIn Lead in the
+ *   workspace, stopping automatically when the existing LinkedIn quota is hit.
+ * - leadIds provided: send only to those Lead documents.
+ * - connection requests are ALWAYS sent without a note.
+ * - no DM is sent after acceptance here. Acceptance is handled separately by
+ *   the notification/manual-message layer.
+ */
+const sendLinkedInConnectionRequests =
+  onCall(
+    {
+      region: REGION,
+      timeoutSeconds: 540,
+      memory: "512MiB",
+      maxInstances: 3,
+      secrets: [UNIPILE_API_KEY],
+    },
+    async (request) => {
+      if (!request.auth) {
+        throw new HttpsError(
+          "unauthenticated",
+          "You must be signed in to send LinkedIn connection requests.",
+        );
+      }
+
+      const data =
+        request.data &&
+        typeof request.data === "object"
+          ? request.data
+          : {};
+
+      const organisationId =
+        cleanId(
+          data.organisationId ||
+          data.organizationId,
+          "organisationId",
+        );
+
+      const workspaceId =
+        cleanId(
+          data.workspaceId ||
+          data.workSpaceId,
+          "workspaceId",
+        );
+
+      const requestedLeadIds =
+        Array.isArray(data.leadIds)
+          ? Array.from(
+              new Set(
+                data.leadIds
+                  .map((value) => readString(value))
+                  .filter(Boolean),
+              ),
+            ).slice(0, 500)
+          : [];
+
+      const apiKey =
+        UNIPILE_API_KEY.value();
+
+      if (!apiKey) {
+        throw new HttpsError(
+          "failed-precondition",
+          "The UNIPILE_API_KEY Firebase secret is missing.",
+        );
+      }
+
+      const allowInternalAdmin =
+        await isInternalBanticoAdmin(
+          request.auth,
+        );
+
+      const workspaceDocumentRef =
+        await assertWorkspaceAccess({
+          authData: request.auth,
+          organisationId,
+          workspaceId,
+          allowInternalAdmin,
+        });
+
+      const connection =
+        await resolveConnectedLinkedInAccount(
+          organisationId,
+          workspaceId,
+        );
+
+      const linkedinAccountId =
+        connection.accountId;
+
+      const leadsCollection =
+        workspaceDocumentRef.collection("Leads");
+
+      let leadSnapshots;
+
+      if (requestedLeadIds.length > 0) {
+        leadSnapshots =
+          (
+            await db.getAll(
+              ...requestedLeadIds.map(
+                (leadId) =>
+                  leadsCollection.doc(leadId),
+              ),
+            )
+          ).filter((snapshot) => snapshot.exists);
+      } else {
+        const snapshot =
+          await leadsCollection.get();
+        leadSnapshots = snapshot.docs;
+      }
+
+      const results = [];
+      let sentCount = 0;
+      let alreadyPendingCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      let stoppedByLimit = false;
+
+      for (const leadSnapshot of leadSnapshots) {
+        const leadData =
+          leadSnapshot.data() || {};
+        const leadId =
+          leadSnapshot.id;
+
+        if (!isLinkedInLeadRecord(leadData)) {
+          skippedCount += 1;
+          results.push({
+            leadId,
+            status: "skipped_not_linkedin",
+          });
+          continue;
+        }
+
+        if (isLeadExcludedFromManualRequest(leadData)) {
+          skippedCount += 1;
+          results.push({
+            leadId,
+            status: "skipped_excluded",
+          });
+          continue;
+        }
+
+        if (isLeadWaitingForLinkedInConnection(leadData)) {
+          await leadSnapshot.ref.set(
+            {
+              outreachStatus:
+                "connection_requested",
+              linkedinConnectionRequestStatus:
+                "already_pending",
+              manualConnectionRequestLastResult:
+                "already_pending",
+              waitingForConnection:
+                true,
+              updatedAt:
+                FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+
+          alreadyPendingCount += 1;
+          results.push({
+            leadId,
+            status: "already_pending",
+          });
+          continue;
+        }
+
+        if (
+          readString(
+            leadData.outreachStatus,
+          ).toLowerCase() === "request_sending"
+        ) {
+          skippedCount += 1;
+          results.push({
+            leadId,
+            status: "request_in_progress",
+          });
+          continue;
+        }
+
+        if (hasGlobalLinkedInContactHistory(leadData)) {
+          const existingStatus =
+            readString(
+              leadData.outreachStatus,
+            ).toLowerCase();
+
+          const keepExistingOutreachStatus =
+            [
+              "sent",
+              "message_sent",
+              "dm_sent",
+              "replied",
+              "interested",
+              "qualified",
+              "meeting",
+              "booked",
+              "connection_requested",
+              "connection_request_sent",
+              "invite_sent",
+              "invitation_sent",
+              "connection_pending",
+            ].includes(existingStatus);
+
+          await leadSnapshot.ref.set(
+            {
+              ...(keepExistingOutreachStatus
+                ? {}
+                : {
+                    outreachStatus:
+                      "already_contacted",
+                  }),
+              linkedinConnectionRequestStatus:
+                "already_contacted",
+              manualConnectionRequestLastResult:
+                "already_contacted",
+              linkedinContactHistoryDetectedAt:
+                FieldValue.serverTimestamp(),
+              updatedAt:
+                FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+
+          skippedCount += 1;
+          results.push({
+            leadId,
+            status: "skipped_already_contacted",
+          });
+          continue;
+        }
+
+        const linkedinProviderId =
+          getLeadProviderId(leadData);
+
+        if (!linkedinProviderId) {
+          await leadSnapshot.ref.set(
+            {
+              outreachStatus:
+                "missing_linkedin_provider_id",
+              linkedinConnectionRequestStatus:
+                "failed",
+              manualConnectionRequestLastResult:
+                "missing_linkedin_provider_id",
+              outreachError:
+                "Lead does not contain a LinkedIn provider ID.",
+              updatedAt:
+                FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+
+          failedCount += 1;
+          results.push({
+            leadId,
+            status: "missing_linkedin_provider_id",
+            error:
+              "Lead does not contain a LinkedIn provider ID.",
+          });
+          continue;
+        }
+
+        await leadSnapshot.ref.set(
+          {
+            outreachStatus: "request_sending",
+            linkedinConnectionRequestStatus:
+              "sending",
+            manualConnectionRequestLastResult:
+              "sending",
+            manualConnectionRequest: true,
+            manualConnectionRequestStartedAt:
+              FieldValue.serverTimestamp(),
+            manualConnectionRequestStartedByUid:
+              request.auth.uid,
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        let reservation = null;
+
+        try {
+          reservation =
+            await reserveQuotaInternal({
+              organisationId,
+              workspaceId,
+              linkedinAccountId,
+              campaignId:
+                readString(leadData.campaignId),
+              amount: 1,
+              uid: request.auth.uid,
+            });
+
+          const inviteResult =
+            await sendLinkedInConnectionRequest({
+              accountId:
+                linkedinAccountId,
+              linkedinProviderId,
+              message: "",
+              leadData,
+              apiKey,
+            });
+
+          if (
+            inviteResult.alreadyPending === true &&
+            reservation
+          ) {
+            await releaseQuotaInternal({
+              organisationId,
+              workspaceId,
+              linkedinAccountId,
+              reservationId:
+                reservation.reservationId,
+              uid: request.auth.uid,
+            }).catch(() => {});
+            reservation = null;
+          }
+
+          await persistManualLinkedInConnectionRequest({
+            workspaceDocumentRef,
+            leadSnapshot,
+            linkedinAccountId,
+            linkedinProviderId,
+            actorUid: request.auth.uid,
+            alreadyPending:
+              inviteResult.alreadyPending === true,
+          });
+
+          if (inviteResult.alreadyPending === true) {
+            alreadyPendingCount += 1;
+            results.push({
+              leadId,
+              status: "already_pending",
+            });
+          } else {
+            sentCount += 1;
+            results.push({
+              leadId,
+              status: "connection_requested",
+            });
+          }
+        } catch (error) {
+          if (reservation) {
+            await releaseQuotaInternal({
+              organisationId,
+              workspaceId,
+              linkedinAccountId,
+              reservationId:
+                reservation.reservationId,
+              uid: request.auth.uid,
+            }).catch(() => {});
+          }
+
+          if (
+            error instanceof HttpsError &&
+            error.code === "resource-exhausted"
+          ) {
+            stoppedByLimit = true;
+
+            await leadSnapshot.ref.set(
+              {
+                outreachStatus: "not_started",
+                linkedinConnectionRequestStatus:
+                  "not_sent",
+                manualConnectionRequestLastResult:
+                  "quota_reached",
+                outreachError: FieldValue.delete(),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+
+            results.push({
+              leadId,
+              status: "quota_reached",
+              error:
+                String(error.message || "LinkedIn limit reached."),
+            });
+            break;
+          }
+
+          const classification =
+            await persistManualLinkedInConnectionRequestFailure({
+              leadRef: leadSnapshot.ref,
+              error,
+              actorUid: request.auth.uid,
+            });
+
+          failedCount += 1;
+          results.push({
+            leadId,
+            status:
+              classification.leadStatus ||
+              "connection_request_failed",
+            error:
+              String(
+                error?.message ||
+                error ||
+                "LinkedIn connection request failed.",
+              ),
+          });
+
+          if (classification.stopRun === true) {
+            break;
+          }
+        }
+      }
+
+      return {
+        success: failedCount === 0,
+        requestedLeadCount:
+          leadSnapshots.length,
+        sentCount,
+        alreadyPendingCount,
+        skippedCount,
+        failedCount,
+        stoppedByLimit,
+        message:
+          stoppedByLimit
+            ? "LinkedIn request limit reached. Remaining eligible leads were left untouched."
+            : sentCount > 0
+              ? "LinkedIn connection request run completed."
+              : "No new LinkedIn connection requests were sent.",
+        results,
+      };
+    },
+  );
+
+const saveLinkedInCampaignMessaging = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 60,
+    memory: "256MiB",
+    maxInstances: 5,
+  },
+  async (request) => persistLinkedInCampaignMessaging(request, false),
+);
+
+// Backward compatibility: old single-message clients now save that copy as
+// POST-ACCEPTANCE text, never as a connection-request note.
+const saveLinkedInCampaignMessage = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 60,
+    memory: "256MiB",
+    maxInstances: 5,
+  },
+  async (request) => persistLinkedInCampaignMessaging(request, true),
+);
+
+/*
  * Immediate worker:
- * called when a LinkedIn campaign is created/resumed so Lead #1 goes now.
+ * called after the frontend has saved/approved the campaign message and wants
+ * the first eligible LinkedIn connection request to go now.
  */
 const runLinkedInCampaignOutreachNow =
   onCall(
@@ -6322,6 +6949,93 @@ const runLinkedInCampaignOutreachNow =
           workspaceId,
         });
 
+      /*
+       * This callable is the explicit frontend "start/play" action. A LinkedIn
+       * campaign is created as READY first; only this authenticated call may
+       * promote it to ACTIVE. That keeps platform, lead selection and messaging
+       * approval in the frontend while execution stays authoritative on the
+       * backend.
+       */
+      const campaignRef =
+        context.workspaceDocumentRef
+          .collection("Campaigns")
+          .doc(campaignId);
+
+      const campaignSnapshot =
+        await campaignRef.get();
+
+      if (!campaignSnapshot.exists) {
+        throw new HttpsError(
+          "not-found",
+          "LinkedIn campaign not found.",
+        );
+      }
+
+      const campaignData =
+        campaignSnapshot.data() || {};
+
+      if (!isLinkedInCampaign(campaignData)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "This campaign is not a LinkedIn campaign.",
+        );
+      }
+
+      if (!hasFrontendCampaignMessaging(campaignData)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Approve and save the LinkedIn campaign message in the frontend before starting outreach.",
+        );
+      }
+
+      const approvedLeadsSnapshot =
+        await campaignRef
+          .collection("Leads")
+          .get();
+
+      const approvedLeadCount =
+        approvedLeadsSnapshot.docs.filter((document) => {
+          const leadData = document.data() || {};
+          if (isCampaignLeadExplicitlyExcluded(leadData)) return false;
+          if (
+            leadData.requiresOperatorApproval === true &&
+            leadData.operatorApproved !== true
+          ) return false;
+          return true;
+        }).length;
+
+      if (approvedLeadCount === 0) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Approve at least one LinkedIn prospect in the frontend before starting this campaign.",
+        );
+      }
+
+      await campaignRef.set(
+        {
+          status: "active",
+          active: true,
+          automationEnabled: true,
+          outreachEnabled: true,
+          executionMode:
+            readString(campaignData.executionMode) || "supervised",
+          requiresOperatorStart: false,
+          operatorStartedAt: FieldValue.serverTimestamp(),
+          operatorStartedByUid: request.auth.uid,
+          operatorApprovedLeadCount: approvedLeadCount,
+          startedAt:
+            campaignData.startedAt || FieldValue.serverTimestamp(),
+          completedAt: FieldValue.delete(),
+          completionReason: FieldValue.delete(),
+          outreachPauseReason: FieldValue.delete(),
+          outreachPauseDetails: FieldValue.delete(),
+          outreachPausedAt: FieldValue.delete(),
+          nextOutreachAt: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
       return processWorkspaceLinkedInCampaignOutreach({
         context,
         apiKey,
@@ -6329,8 +7043,9 @@ const runLinkedInCampaignOutreachNow =
         actorUid:
           request.auth.uid,
 
-        // Manual "Run now" means exactly that: try the first eligible
-        // untouched lead immediately instead of waiting for campaign cadence.
+        // Explicit frontend start: try the first approved untouched lead now.
+        // The scheduled worker continues the remaining approved leads using the
+        // existing cadence and quotas.
         forceImmediate:
           true,
       });
@@ -6338,11 +7053,16 @@ const runLinkedInCampaignOutreachNow =
   );
 
 module.exports = {
+  saveLinkedInCampaignMessaging,
+  saveLinkedInCampaignMessage,
+  sendLinkedInConnectionRequests,
   runLinkedInCampaignOutreach,
   runLinkedInCampaignOutreachNow,
 
-  // Internal helpers used by AcquisitionAutopilot.
+  // Internal helpers used by AcquisitionAutopilot / connection status.
   resolveConnectedLinkedInAccount,
   resolveRequestedWorkspaceContext,
+  reserveQuotaInternal,
+  releaseQuotaInternal,
   processWorkspaceLinkedInCampaignOutreach,
 };

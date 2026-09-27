@@ -8,7 +8,7 @@ import { httpsCallable } from "firebase/functions";
 import { auth, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
 
-type PlatformId = "reddit" | "linkedin";
+type PlatformId = "reddit" | "linkedin" | "x";
 
 type ConnectionResponse = {
   connected: boolean;
@@ -39,9 +39,10 @@ type PlatformConfig = {
   name: string;
   logo: string;
   description: string;
-  startFunction: string;
-  statusFunction: string;
-  disconnectFunction: string;
+  startFunction?: string;
+  statusFunction?: string;
+  disconnectFunction?: string;
+  connectionAvailable?: boolean;
   capabilities: Capability[];
 };
 
@@ -55,6 +56,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
     startFunction: "startZernioRedditConnect",
     statusFunction: "getMyZernioRedditConnection",
     disconnectFunction: "disconnectMyZernioReddit",
+    connectionAvailable: true,
     capabilities: [
       {
         id: "leadDiscovery",
@@ -97,6 +99,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
     startFunction: "connectLinkedInAccount",
     statusFunction: "getLinkedInAccountConnection",
     disconnectFunction: "disconnectLinkedInAccount",
+    connectionAvailable: true,
     capabilities: [
       {
         id: "leadDiscovery",
@@ -127,6 +130,43 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
         label: "Monitor replies",
         description:
           "Bring replies and active LinkedIn conversations back into Bantico.",
+      },
+    ],
+  },
+  x: {
+    id: "x",
+    name: "X",
+    logo: "https://cdn.brandfetch.io/x.com/w/96/h/96",
+    description:
+      "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
+    startFunction: "startZernioXConnect",
+    statusFunction: "getMyZernioXConnection",
+    disconnectFunction: "disconnectMyZernioX",
+    connectionAvailable: true,
+    capabilities: [
+      {
+        id: "leadDiscovery",
+        label: "Discover leads",
+        description:
+          "Find people and conversations that match your target market and current campaign targeting.",
+      },
+      {
+        id: "dmOutreach",
+        label: "Automate messages",
+        description:
+          "Reach out to relevant prospects and start conversations from Bantico.",
+      },
+      {
+        id: "followUps",
+        label: "Automate follow-ups",
+        description:
+          "Continue outreach automatically when a prospect has not replied yet.",
+      },
+      {
+        id: "replyMonitoring",
+        label: "Monitor replies",
+        description:
+          "Bring replies and active X conversations back into Bantico.",
       },
     ],
   },
@@ -540,7 +580,7 @@ const STYLES = `
 }
 
 .bi-disabled-warning {
-  margin:0 16px 14px;
+  margin:14px 16px;
   padding:12px 14px;
   display:flex;
   align-items:flex-start;
@@ -593,9 +633,10 @@ const STYLES = `
 }
 
 .bi-button.primary {
-  color:#fff;
-  background:#171717;
-  border-color:#171717;
+  color:#171717;
+  background:#fff;
+  border-color:var(--bi-border-strong);
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
 }
 
 .bi-button.danger {
@@ -723,7 +764,11 @@ const STYLES = `
 function getPlatformFromParam(value: string | string[] | undefined): PlatformConfig | null {
   const raw = Array.isArray(value) ? value[0] : value;
   const normalized = (raw || "").toLowerCase();
-  if (normalized === "reddit" || normalized === "linkedin") {
+  if (
+    normalized === "reddit" ||
+    normalized === "linkedin" ||
+    normalized === "x"
+  ) {
     return PLATFORMS[normalized];
   }
   return null;
@@ -757,10 +802,13 @@ export default function IntegrationDetailPage() {
   const [platformEnabled, setPlatformEnabled] = useState(false);
   const [capabilities, setCapabilities] = useState<Record<string, boolean>>({});
 
+  const connectionAvailable = config?.connectionAvailable !== false;
+
   const callableNames = {
-    start: config?.startFunction || "startZernioRedditConnect",
-    status: config?.statusFunction || "getMyZernioRedditConnection",
-    disconnect: config?.disconnectFunction || "disconnectMyZernioReddit",
+    start: config?.startFunction || "__banticoUnavailablePlatformConnect",
+    status: config?.statusFunction || "__banticoUnavailablePlatformStatus",
+    disconnect:
+      config?.disconnectFunction || "__banticoUnavailablePlatformDisconnect",
   };
 
   const startConnection = useMemo(
@@ -793,6 +841,15 @@ export default function IntegrationDetailPage() {
   useEffect(() => {
     if (!config || workspaceLoading || !user || !organisationId || !workspaceId) {
       if (!workspaceLoading) setChecking(false);
+      return;
+    }
+
+    if (!connectionAvailable) {
+      setChecking(false);
+      setConnected(false);
+      setPlatformEnabled(false);
+      setAccountLabel("");
+      setError("");
       return;
     }
 
@@ -866,6 +923,7 @@ export default function IntegrationDetailPage() {
     };
   }, [
     config,
+    connectionAvailable,
     getConnection,
     organisationId,
     user,
@@ -893,6 +951,8 @@ export default function IntegrationDetailPage() {
   ]);
 
   async function connectAccount() {
+    if (!connectionAvailable) return;
+
     if (
       !config ||
       busy ||
@@ -939,6 +999,8 @@ export default function IntegrationDetailPage() {
   }
 
   async function disconnectAccount() {
+    if (!connectionAvailable) return;
+
     if (
       !config ||
       busy ||
@@ -974,7 +1036,7 @@ export default function IntegrationDetailPage() {
   }
 
   async function togglePlatform() {
-    if (!config || checking || busy) return;
+    if (!config || !connectionAvailable || checking || busy) return;
 
     if (!connected) {
       await connectAccount();
@@ -985,7 +1047,7 @@ export default function IntegrationDetailPage() {
   }
 
   function toggleCapability(id: string) {
-    if (!connected || checking || busy) return;
+    if (!connectionAvailable || !connected || checking || busy) return;
 
     // If the user enables an individual automation, automatically enable
     // the platform master switch as well.
@@ -1052,7 +1114,7 @@ export default function IntegrationDetailPage() {
             className="bi-top-action"
             type="button"
             onClick={connected ? disconnectAccount : connectAccount}
-            disabled={busy || checking}
+            disabled={busy || checking || !connectionAvailable}
           >
             {busy
               ? "Please wait..."
@@ -1144,9 +1206,11 @@ export default function IntegrationDetailPage() {
                       onClick={
                         connected ? disconnectAccount : connectAccount
                       }
-                      disabled={busy}
+                      disabled={busy || !connectionAvailable}
                     >
-                      {connected ? "Disconnect" : "Connect account"}
+                      {connected
+                        ? "Disconnect"
+                        : "Connect account"}
                     </button>
                   </div>
                 </section>
@@ -1400,7 +1464,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
           <span>Explore all</span>
         </Link>
 
-        <div className="bi-nav-label">CHANNELS · 2</div>
+        <div className="bi-nav-label">CHANNELS · 3</div>
 
         <Link
           className={`bi-nav-item ${
@@ -1430,6 +1494,20 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
             />
           </span>
           <span>Reddit</span>
+        </Link>
+
+        <Link
+          className={`bi-nav-item ${active === "x" ? "active" : ""}`}
+          href="/admin/integrations/x"
+          prefetch
+        >
+          <span className="bi-mini-logo">
+            <img
+              src="https://cdn.brandfetch.io/x.com/w/32/h/32"
+              alt=""
+            />
+          </span>
+          <span>X</span>
         </Link>
 
         <div className="bi-nav-label">RESOURCES</div>

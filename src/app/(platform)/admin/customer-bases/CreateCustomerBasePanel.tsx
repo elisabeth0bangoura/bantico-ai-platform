@@ -901,17 +901,9 @@ export default function CreateCustomerBasePanel({
         return true;
 
       case "acquisition": {
-        const selected =
-          draft.acquisition.linkedinDmOutreach ||
-          draft.acquisition.linkedinPosting ||
-          draft.acquisition.redditDmOutreach ||
-          draft.acquisition.redditPosting;
-
-        if (!selected) {
-          setError("Choose at least one acquisition channel for this customer.");
-          return false;
-        }
-
+        // Acquisition channels are optional during customer-base setup.
+        // If none are selected, the saved acquisition plan/control remains disabled
+        // and the admin can configure channels later.
         return true;
       }
 
@@ -2694,7 +2686,10 @@ function AcquisitionStep({
       </div>
 
       <div>
-        <FieldLabel>Channels Bantico should run</FieldLabel>
+        <FieldLabel>Channels Bantico should run · Optional</FieldLabel>
+        <p className="mt-1 text-[11px] leading-4 text-[#A0A1A6]">
+          You can continue without selecting a channel and configure this later.
+        </p>
         <div className="mt-2 grid grid-cols-2 gap-3 max-sm:grid-cols-1">
           {options.map((option) => {
             const selected = acquisition[option.key];

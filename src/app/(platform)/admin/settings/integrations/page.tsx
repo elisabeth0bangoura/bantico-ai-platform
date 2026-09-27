@@ -25,7 +25,7 @@ type WorkspaceIds = {
   workspaceId: string;
 };
 
-type IntegrationId = "reddit" | "linkedin";
+type IntegrationId = "reddit" | "linkedin" | "x";
 
 type PendingIntegrationConnect = WorkspaceIds & {
   integration: IntegrationId;
@@ -48,6 +48,14 @@ type LinkedInConnectionResponse = {
   accountId?: string | null;
   name?: string | null;
   status?: string | null;
+};
+
+type XConnectionResponse = {
+  connected?: boolean;
+  accountId?: string | null;
+  username?: string | null;
+  displayName?: string | null;
+  profileId?: string | null;
 };
 
 type DisconnectIntegrationResponse = {
@@ -397,7 +405,8 @@ function readPendingConnect(): PendingIntegrationConnect | null {
 
     if (
       (parsed.integration !== "reddit" &&
-        parsed.integration !== "linkedin") ||
+        parsed.integration !== "linkedin" &&
+        parsed.integration !== "x") ||
       !cleanStoredId(parsed.organisationId) ||
       !cleanStoredId(parsed.workspaceId) ||
       typeof parsed.startedAt !== "number"
@@ -502,6 +511,23 @@ function LinkedInIcon() {
   );
 }
 
+function XIcon() {
+  return (
+    <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border-[0.5px] border-black/[0.10] bg-white">
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        className="h-[15px] w-[15px]"
+      >
+        <path
+          d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24h-6.657l-5.214-6.817-5.967 6.817H1.68l7.73-8.835L1.254 2.25h6.826l4.713 6.231 5.451-6.231Zm-1.161 17.52h1.833L7.084 4.126H5.117L17.083 19.77Z"
+          fill="black"
+        />
+      </svg>
+    </div>
+  );
+}
+
 export default function IntegrationsPage() {
   const [currentUserId, setCurrentUserId] =
     useState<string | null>(
@@ -524,6 +550,12 @@ export default function IntegrationsPage() {
     useState(false);
 
   const [linkedinAccountName, setLinkedinAccountName] =
+    useState("");
+
+  const [xConnected, setXConnected] =
+    useState(false);
+
+  const [xUsername, setXUsername] =
     useState("");
 
   const [checkingConnections, setCheckingConnections] =
@@ -565,6 +597,21 @@ export default function IntegrationsPage() {
     [],
   );
 
+  const markXConnected = useCallback(
+    (
+      nextConnected: boolean,
+      username?: string | null,
+    ) => {
+      setXConnected(nextConnected);
+      setXUsername(
+        nextConnected && username
+          ? username.replace(/^@/, "").trim()
+          : "",
+      );
+    },
+    [],
+  );
+
   useEffect(() => {
     return onAuthStateChanged(
       auth,
@@ -576,6 +623,7 @@ export default function IntegrationsPage() {
           setWorkspaceIds(null);
           markRedditConnected(false);
           markLinkedInConnected(false);
+          markXConnected(false);
           setCheckingConnections(false);
           setIntegrationError(
             "Sign in to manage integrations.",
@@ -594,6 +642,7 @@ export default function IntegrationsPage() {
   }, [
     markRedditConnected,
     markLinkedInConnected,
+    markXConnected,
   ]);
 
   useEffect(() => {
@@ -650,13 +699,43 @@ export default function IntegrationsPage() {
             "getLinkedInAccountConnection",
           );
 
+        const getXConnection =
+          httpsCallable<
+            WorkspaceIds & {
+              accountId?: string;
+            },
+            XConnectionResponse
+          >(
+            functions,
+            "getMyZernioXConnection",
+          );
+
         const pending =
           readPendingConnect();
 
-        const [redditResult, linkedinResult] =
+        const callbackParams =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search)
+            : null;
+
+        const xCallbackAccountId =
+          callbackParams?.get("connected") === "twitter"
+            ? cleanStoredId(callbackParams.get("accountId"))
+            : "";
+
+        const [redditResult, linkedinResult, xResult] =
           await Promise.all([
             getRedditConnection(ids),
             getLinkedInConnection(ids),
+            getXConnection({
+              ...ids,
+              ...(xCallbackAccountId
+                ? {
+                    accountId:
+                      xCallbackAccountId,
+                  }
+                : {}),
+            }),
           ]);
 
         if (cancelled) return;
@@ -667,6 +746,9 @@ export default function IntegrationsPage() {
         const nextLinkedInConnected =
           linkedinResult.data?.connected === true;
 
+        const nextXConnected =
+          xResult.data?.connected === true;
+
         markRedditConnected(
           nextRedditConnected,
           redditResult.data?.username || null,
@@ -675,6 +757,13 @@ export default function IntegrationsPage() {
         markLinkedInConnected(
           nextLinkedInConnected,
           linkedinResult.data?.name || null,
+        );
+
+        markXConnected(
+          nextXConnected,
+          xResult.data?.username ||
+            xResult.data?.displayName ||
+            null,
         );
 
         const pendingMatchesWorkspace =
@@ -728,6 +817,29 @@ export default function IntegrationsPage() {
 
           clearPendingConnect();
         }
+
+        if (
+          pendingMatchesWorkspace &&
+          pending?.integration === "x" &&
+          nextXConnected
+        ) {
+          identifyMixpanelUser(uid);
+
+          trackMixpanel(
+            "Integration Connected",
+            {
+              userId: uid,
+              integration: "x",
+              source: "integrations",
+              organisationId:
+                ids.organisationId,
+              workspaceId:
+                ids.workspaceId,
+            },
+          );
+
+          clearPendingConnect();
+        }
       } catch (error) {
         if (!cancelled) {
           setIntegrationError(
@@ -755,6 +867,7 @@ export default function IntegrationsPage() {
     currentUserId,
     markRedditConnected,
     markLinkedInConnected,
+    markXConnected,
   ]);
 
   async function getReadyWorkspaceIds() {
@@ -856,6 +969,101 @@ export default function IntegrationsPage() {
           ? error.message
           : "Could not connect Reddit.",
       );
+
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleXConnect() {
+    if (busyProvider) return;
+
+    setBusyProvider("x");
+    setIntegrationError(null);
+
+    try {
+      const { ids } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const startXConnect =
+        httpsCallable<
+          WorkspaceIds & {
+            returnUrl: string;
+          },
+          StartIntegrationResponse
+        >(
+          functions,
+          "startZernioXConnect",
+        );
+
+      const returnUrl =
+        buildIntegrationReturnUrl();
+
+      writePendingConnect(
+        "x",
+        ids,
+      );
+
+      const result =
+        await startXConnect({
+          ...ids,
+          returnUrl,
+        });
+
+      const authUrl =
+        cleanStoredId(
+          result.data?.authUrl,
+        );
+
+      if (!authUrl) {
+        throw new Error(
+          "X did not return an authorization URL.",
+        );
+      }
+
+      window.location.assign(authUrl);
+    } catch (error) {
+      clearPendingConnect();
+
+      const details =
+        error &&
+        typeof error === "object" &&
+        "details" in error
+          ? (
+              error as {
+                details?: {
+                  dashboardUrl?: unknown;
+                  reason?: unknown;
+                };
+              }
+            ).details
+          : undefined;
+
+      const dashboardUrl =
+        cleanStoredId(
+          details?.dashboardUrl,
+        );
+
+      if (
+        cleanStoredId(details?.reason) ===
+          "twitter_passthrough" &&
+        dashboardUrl
+      ) {
+        setIntegrationError(
+          `X requires a payment method in Zernio before it can be connected. Add one here: ${dashboardUrl}`,
+        );
+      } else {
+        setIntegrationError(
+          error instanceof Error
+            ? error.message
+            : "Could not connect X.",
+        );
+      }
 
       setBusyProvider(null);
     }
@@ -1001,6 +1209,80 @@ export default function IntegrationsPage() {
     }
   }
 
+  async function handleXDisconnect() {
+    if (busyProvider) return;
+
+    const confirmed =
+      window.confirm(
+        "Disconnect X from Bantico?",
+      );
+
+    if (!confirmed) return;
+
+    setBusyProvider("x");
+    setIntegrationError(null);
+
+    try {
+      const {
+        userId,
+        ids,
+      } =
+        await getReadyWorkspaceIds();
+
+      const functions =
+        getFunctions(
+          auth.app,
+          FIREBASE_FUNCTIONS_REGION,
+        );
+
+      const disconnectX =
+        httpsCallable<
+          WorkspaceIds,
+          DisconnectIntegrationResponse
+        >(
+          functions,
+          "disconnectMyZernioX",
+        );
+
+      const result =
+        await disconnectX(ids);
+
+      if (
+        result.data?.success === false ||
+        result.data?.connected === true
+      ) {
+        throw new Error(
+          "X did not confirm the disconnect.",
+        );
+      }
+
+      markXConnected(false);
+
+      identifyMixpanelUser(userId);
+
+      trackMixpanel(
+        "Integration Disconnected",
+        {
+          userId,
+          integration: "x",
+          source: "integrations",
+          organisationId:
+            ids.organisationId,
+          workspaceId:
+            ids.workspaceId,
+        },
+      );
+    } catch (error) {
+      setIntegrationError(
+        error instanceof Error
+          ? error.message
+          : "Could not disconnect X.",
+      );
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
   async function handleLinkedInDisconnect() {
     if (busyProvider) return;
 
@@ -1091,7 +1373,7 @@ export default function IntegrationsPage() {
               </h2>
 
               <p className="m-0 text-[13px] font-[425] leading-[1.38] text-black/50">
-                Connect Reddit and LinkedIn so Bantico can run content and outreach from the accounts you want to use.
+                Connect Reddit, LinkedIn and X so Bantico can discover opportunities and run outreach from the accounts you want to use.
               </p>
             </header>
 
@@ -1242,6 +1524,82 @@ export default function IntegrationsPage() {
                         </span>
 
                         {!linkedinConnected ? (
+                          <ExternalLink
+                            aria-hidden="true"
+                            className="h-[13px] w-[13px]"
+                            strokeWidth={1.8}
+                          />
+                        ) : null}
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex min-h-[58px] flex-col gap-3 rounded-lg border-[0.5px] border-black/[0.12] bg-white/[0.44] px-4 py-3 md:flex-row md:items-center md:justify-between md:gap-4">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <XIcon />
+
+                  <div className="flex min-w-0 flex-1 flex-col space-y-[2px]">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-[500] leading-[1.38] text-black/85">
+                        X
+                      </span>
+
+                      {xConnected ? (
+                        <span className="rounded-full bg-[#918DEF]/10 px-2 py-[2px] text-[11px] font-[500] text-[#726DDE]">
+                          Connected
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="text-[12px] font-[425] leading-[1.4] text-black/50">
+                      {xConnected
+                        ? xUsername
+                          ? `Connected as @${xUsername}. Your X account is connected to this workspace.`
+                          : "Your X account is connected to this workspace."
+                        : "Connect X so Bantico can search X opportunities and use this account for X activity."}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void (
+                        xConnected
+                          ? handleXDisconnect()
+                          : handleXConnect()
+                      )
+                    }
+                    disabled={
+                      buttonsDisabled ||
+                      busyProvider !== null
+                    }
+                    className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md border-[0.5px] border-black/[0.08] bg-white px-2.5 text-[12px] font-[500] text-black/75 shadow-none outline-none transition hover:bg-[#fafafa] disabled:cursor-default disabled:opacity-50"
+                  >
+                    {checkingConnections ||
+                    busyProvider === "x" ? (
+                      <>
+                        <LoaderCircle className="h-[13px] w-[13px] animate-spin" />
+                        <span>
+                          {checkingConnections
+                            ? "Checking…"
+                            : xConnected
+                              ? "Disconnecting…"
+                              : "Connecting…"}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>
+                          {xConnected
+                            ? "Disconnect"
+                            : "Connect"}
+                        </span>
+
+                        {!xConnected ? (
                           <ExternalLink
                             aria-hidden="true"
                             className="h-[13px] w-[13px]"

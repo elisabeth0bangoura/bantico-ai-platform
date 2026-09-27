@@ -3,6 +3,10 @@
 import React, { useMemo } from "react";
 import { MapPin, User as UserIcon, X } from "lucide-react";
 
+type LinkedInKeyPerson = {
+  leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
+};
+
 type LeadLike = {
   id: string;
   username: string;
@@ -22,6 +26,23 @@ type LeadLike = {
   companyName?: string;
   workExperience?: Array<Record<string, unknown>>;
   education?: Array<Record<string, unknown>>;
+
+  imported?: boolean;
+  importedSource?: string;
+  importListName?: string;
+  priorContacted?: boolean;
+  facilityName?: string;
+  address?: string;
+  emailAddress?: string;
+  website?: string;
+  phoneNumber?: string;
+  importedData?: Record<string, string>;
+  keyPeople?: LinkedInKeyPerson[];
+  keyPeopleCount?: number;
+  keyPeopleEnrichmentStatus?: string;
+  keyPersonForLeadId?: string;
+  sourceFacilityName?: string;
+  enrichmentType?: string;
 
   lastActivityAt: number;
   foundAtMs: number;
@@ -79,13 +100,6 @@ function initials(name: string) {
   );
 }
 
-function cleanLinkedInPreviewMessage(value: unknown) {
-  return cleanText(value)
-    .replace(/[—–]/g, ",")
-    .replace(/\s*,\s*,+/g, ", ")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-}
 
 function buildLinkedInOpenerPreview(lead: LeadLike) {
   const firstName =
@@ -94,7 +108,11 @@ function buildLinkedInOpenerPreview(lead: LeadLike) {
     "there";
 
   const jobTitle = cleanText(lead.jobTitle);
-  const companyName = cleanText(lead.companyName);
+  const companyName =
+    cleanText(lead.companyName) ||
+    cleanText(lead.sourceFacilityName) ||
+    cleanText(lead.facilityName);
+
   const context = `${jobTitle} ${companyName}`.toLowerCase();
 
   if (/admissions?|enrollment|enrolment/.test(context)) {
@@ -142,6 +160,14 @@ function RedditMark() {
   return (
     <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-[#FF4500] text-[9px] font-[700] leading-none text-white">
       r
+    </span>
+  );
+}
+
+function XMark() {
+  return (
+    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-black text-[9px] font-[700] leading-none text-white">
+      X
     </span>
   );
 }
@@ -219,29 +245,43 @@ export default function LeadDecisionPanel({
   const isLinkedIn =
     cleanText(lead?.platform).toLowerCase() === "linkedin";
 
+  const isX =
+    cleanText(lead?.platform).toLowerCase() === "x";
+
+  const isImported =
+    cleanText(lead?.platform).toLowerCase() === "imported" ||
+    lead?.imported === true;
+
   const displayName = useMemo(() => {
     if (!lead) return "";
 
-    if (isLinkedIn) {
+    if (isLinkedIn || isX || isImported) {
       return (
         cleanText(lead.displayName) ||
         [cleanText(lead.firstName), cleanText(lead.lastName)]
           .filter(Boolean)
           .join(" ") ||
+        cleanText(lead.facilityName) ||
         cleanText(lead.username) ||
-        "LinkedIn prospect"
+        (isImported
+          ? "Imported prospect"
+          : isX
+            ? "X prospect"
+            : "LinkedIn prospect")
       );
     }
 
     const username = cleanText(lead.username).replace(/^u\//i, "");
     return username ? `u/${username}` : "Reddit user";
-  }, [lead, isLinkedIn]);
+  }, [lead, isLinkedIn, isX, isImported]);
 
   if (!open || !lead) return null;
 
   const profileUrl = isLinkedIn
     ? lead.linkedinProfileUrl || lead.profileUrl
-    : lead.profileUrl;
+    : isImported
+      ? lead.website || lead.profileUrl
+      : lead.profileUrl;
 
   const activityTime = lead.lastActivityAt || lead.foundAtMs;
 
@@ -257,50 +297,11 @@ export default function LeadDecisionPanel({
 
   const linkedInMessagePreview = isLinkedIn
     ? (
-        cleanLinkedInPreviewMessage(
-          lead.outreachMessage,
-        ) ||
-        buildLinkedInOpenerPreview(
-          lead,
-        )
-      ).slice(0, 300)
+        cleanText(lead.outreachMessage)
+          .replace(/\s*[—–]\s*/g, ", ") ||
+        buildLinkedInOpenerPreview(lead)
+      )
     : "";
-
-  const linkedInRequestAlreadySent =
-    isLinkedIn &&
-    (
-      cleanText(
-        lead.outreachStatus,
-      )
-        .toLowerCase()
-        .includes(
-          "connection_requested",
-        ) ||
-      cleanText(
-        lead.outreachStatus,
-      )
-        .toLowerCase()
-        .includes(
-          "request_sent",
-        ) ||
-      cleanText(
-        lead.outreachStatus,
-      )
-        .toLowerCase()
-        .includes(
-          "invite_sent",
-        ) ||
-      cleanText(
-        lead.stage,
-      )
-        .toLowerCase() ===
-          "request sent" ||
-      cleanText(
-        lead.stage,
-      )
-        .toLowerCase() ===
-          "sent"
-    );
 
   const experience = Array.isArray(lead.workExperience)
     ? lead.workExperience
@@ -354,7 +355,7 @@ export default function LeadDecisionPanel({
                   className="h-[54px] w-[54px] shrink-0 rounded-full border border-black/[0.06] object-cover"
                   referrerPolicy="no-referrer"
                 />
-              ) : isLinkedIn ? (
+              ) : isLinkedIn || isX ? (
                 <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
                   <UserIcon
                     className="h-5 w-5"
@@ -374,10 +375,20 @@ export default function LeadDecisionPanel({
                     {displayName}
                   </h2>
 
-                  {isLinkedIn ? <LinkedInMark /> : <RedditMark />}
+                  {isLinkedIn ? (
+                    <LinkedInMark />
+                  ) : isX ? (
+                    <XMark />
+                  ) : isImported ? (
+                    <span className="inline-flex h-[15px] items-center justify-center rounded-[3px] border border-black/[0.10] bg-white px-1 text-[8px] font-[700] leading-none text-black/45">
+                      IMP
+                    </span>
+                  ) : (
+                    <RedditMark />
+                  )}
                 </div>
 
-                {isLinkedIn && (lead.headline || roleLine) ? (
+                {(isLinkedIn || isX) && (lead.headline || roleLine) ? (
                   <p className="mt-[3px] line-clamp-2 text-[12px] leading-[17px] text-black/50">
                     {lead.headline || roleLine}
                   </p>
@@ -399,7 +410,13 @@ export default function LeadDecisionPanel({
                   className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
                 >
                   <ArrowIcon />
-                  {isLinkedIn ? "Open LinkedIn" : "Open profile"}
+                  {isLinkedIn
+                    ? "Open LinkedIn"
+                    : isX
+                      ? "Open X"
+                      : isImported
+                        ? "Open website"
+                        : "Open profile"}
                 </a>
               ) : null}
 
@@ -411,13 +428,17 @@ export default function LeadDecisionPanel({
                   className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
                 >
                   <ArrowIcon />
-                  {isLinkedIn ? "Open source" : "Open post"}
+                  {isLinkedIn
+                    ? "Open source"
+                    : isX
+                      ? "Open X post"
+                      : "Open post"}
                 </a>
               ) : null}
             </div>
           </section>
 
-          {isLinkedIn && (lead.location || roleLine) ? (
+          {(isLinkedIn || isX) && (lead.location || roleLine) ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
               {roleLine ? (
                 <div className="text-[12px] leading-[19px] text-black/55">
@@ -465,18 +486,18 @@ export default function LeadDecisionPanel({
 
           {isLinkedIn ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center justify-between gap-3">
                 <div>
                   <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
                     Message preview
                   </h3>
                   <p className="mt-1 text-[11px] leading-[16px] text-black/40">
-                    Review this first-touch opener before the LinkedIn campaign starts. Replies and follow-ups stay manual.
+                    First-touch opener only · replies and follow-ups stay manual
                   </p>
                 </div>
 
                 <span className="inline-flex shrink-0 items-center rounded-full border border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] px-2 py-1 text-[10px] font-[600] text-[#0A66C2]">
-                  Preview
+                  Not sent yet
                 </span>
               </div>
 
@@ -484,7 +505,7 @@ export default function LeadDecisionPanel({
                 <div className="mb-2 flex items-center gap-2">
                   <LinkedInMark />
                   <span className="text-[10px] font-[600] uppercase tracking-[0.08em] text-black/32">
-                    From Howard’s connected LinkedIn account
+                    From connected LinkedIn account
                   </span>
                 </div>
 
@@ -493,11 +514,103 @@ export default function LeadDecisionPanel({
                 </div>
 
                 <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
-                  <span>First-touch message only</span>
+                  <span>1 message maximum for this lead</span>
                   <span>{linkedInMessagePreview.length} characters</span>
                 </div>
               </div>
             </section>
+          ) : null}
+
+          {isImported ? (
+            <DetailSection title="Imported prospect data">
+              <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-white">
+                {[
+                  ["Facility", lead.facilityName || lead.companyName],
+                  ["Address", lead.address || lead.location],
+                  ["Email", lead.emailAddress],
+                  ["Website", lead.website],
+                  ["Phone", lead.phoneNumber],
+                  ["List", lead.importListName],
+                  [
+                    "Previously contacted",
+                    lead.priorContacted === true
+                      ? "Yes"
+                      : lead.priorContacted === false
+                        ? "No"
+                        : "",
+                  ],
+                  ["Imported from", lead.importedSource],
+                ]
+                  .filter((entry) => cleanText(entry[1]))
+                  .map(([label, value], index) => (
+                    <div
+                      key={`${label}-${index}`}
+                      className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2.5 last:border-b-0"
+                    >
+                      <div className="text-[11px] font-[600] leading-[17px] text-black/45">
+                        {label}
+                      </div>
+
+                      <div className="min-w-0 break-words text-[12px] leading-[17px] text-black/68">
+                        {String(value)}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+
+              {lead.importedData &&
+              Object.keys(lead.importedData).length ? (
+                <div className="mt-4">
+                  <div className="mb-2 text-[11px] font-[600] leading-[16px] text-black/45">
+                    Original row
+                  </div>
+
+                  <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-[#fafafa]">
+                    {Object.entries(
+                      lead.importedData,
+                    ).map(([label, value]) => (
+                      <div
+                        key={label}
+                        className="grid grid-cols-[128px_minmax(0,1fr)] gap-3 border-b border-black/[0.06] px-3 py-2 last:border-b-0"
+                      >
+                        <div className="break-words text-[10px] font-[600] leading-[15px] text-black/40">
+                          {label}
+                        </div>
+
+                        <div className="min-w-0 break-words text-[11px] leading-[16px] text-black/60">
+                          {value || "—"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </DetailSection>
+          ) : null}
+
+          {isImported ? (
+            <DetailSection title={`Key people${lead.keyPeopleCount ? ` · ${lead.keyPeopleCount}` : ""}`}>
+              {lead.keyPeople?.length ? (
+                <div className="space-y-2">
+                  {lead.keyPeople.map((person) => (
+                    <a key={person.leadId} href={person.linkedinProfileUrl || undefined} target={person.linkedinProfileUrl ? "_blank" : undefined} rel={person.linkedinProfileUrl ? "noreferrer" : undefined} className="flex items-center gap-3 rounded-[8px] border border-black/[0.06] bg-white px-3 py-2.5 no-underline transition hover:bg-black/[0.018]">
+                      {person.avatarUrl ? <img src={person.avatarUrl} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" /> : <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/[0.045] text-[10px] font-[600] text-black/45">{initials(person.displayName || "LinkedIn")}</span>}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5"><span className="truncate text-[12px] font-[600] leading-[17px] text-black/72">{person.displayName || "LinkedIn contact"}</span><LinkedInMark /></span>
+                        <span className="mt-[1px] block truncate text-[11px] leading-[16px] text-black/42">{[person.jobTitle, person.companyName].filter(Boolean).join(" · ") || "Decision maker"}</span>
+                      </span>
+                      {typeof person.matchScore === "number" ? <span className="text-[10px] font-[600] text-black/34">{Math.round(person.matchScore)}</span> : null}
+                    </a>
+                  ))}
+                </div>
+              ) : <div className="text-[12px] leading-[18px] text-black/42">{lead.keyPeopleEnrichmentStatus === "no_match" ? "LinkedIn was searched, but no matching decision maker was found yet." : "Run LinkedIn lead discovery to find the best people to message at this organisation."}</div>}
+            </DetailSection>
+          ) : null}
+
+          {isLinkedIn && lead.sourceFacilityName ? (
+            <DetailSection title="Enriched from imported lead">
+              <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
+            </DetailSection>
           ) : null}
 
           <section className="mt-7">
@@ -515,13 +628,7 @@ export default function LeadDecisionPanel({
 
           {lead.whyTheyMatch ? (
             <DetailSection title="Why Bantico selected this person">
-              {isLinkedIn && roleLine ? (
-                <p className="m-0 mb-2 text-black/55">
-                  Current LinkedIn role: {roleLine}
-                  {lead.location ? ` · ${lead.location}` : ""}
-                </p>
-              ) : null}
-              <p className="m-0">{lead.whyTheyMatch}</p>
+              {lead.whyTheyMatch}
             </DetailSection>
           ) : null}
 
@@ -531,7 +638,7 @@ export default function LeadDecisionPanel({
             </DetailSection>
           ) : null}
 
-          {isLinkedIn && about ? (
+          {(isLinkedIn || isX) && about ? (
             <DetailSection title="About">
               <p className="m-0 whitespace-pre-line">{about}</p>
             </DetailSection>

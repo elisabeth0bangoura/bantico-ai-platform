@@ -630,7 +630,7 @@ function Icon({ name, size = 16, strokeWidth = 1.7 }: { name: IconName; size?: n
 }
 
 type IntegrationItem = {
-  id: "reddit" | "linkedin";
+  id: "reddit" | "linkedin" | "x";
   name: string;
   description: string;
   kind?: "code" | "vault";
@@ -664,6 +664,14 @@ const wrappers: IntegrationItem[] = [
     name: "Reddit",
     description: "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
     logo: "https://cdn.brandfetch.io/reddit.com/w/64/h/64",
+    category: "Social",
+    type: "Channel",
+  },
+  {
+    id: "x",
+    name: "X",
+    description: "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
+    logo: "https://cdn.brandfetch.io/x.com/w/64/h/64",
     category: "Social",
     type: "Channel",
   },
@@ -734,9 +742,10 @@ function IntegrationSidebar() {
       <div className="si-subsidebar-title">Integrations</div>
       <nav className="si-subnav">
         <Link href="/admin/integrations" className="si-subnav-item is-selected"><Icon name="grid" size={13} /><span>Explore all</span></Link>
-        <div className="si-subnav-label">CHANNELS · 2</div>
+        <div className="si-subnav-label">CHANNELS · 3</div>
         <Link href="/admin/integrations/linkedin" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>LinkedIn</span></Link>
         <Link href="/admin/integrations/reddit" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/reddit.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>Reddit</span></Link>
+        <Link href="/admin/integrations/x" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/x.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>X</span></Link>
         <div className="si-subnav-label">RESOURCES</div>
         <a className="si-subnav-item"><Icon name="book" size={13} /><span>Integration docs</span><Icon name="external" size={10} /></a>
         <a className="si-subnav-item"><Icon name="plus" size={13} /><span>Request a platform</span><Icon name="external" size={10} /></a>
@@ -942,6 +951,7 @@ export default function Page() {
   >({
     linkedin: false,
     reddit: false,
+    x: false,
   });
 
   useEffect(() => {
@@ -973,13 +983,25 @@ export default function Page() {
         "getMyZernioRedditConnection",
       );
 
-      const [linkedinResult, redditResult] =
+      const getXConnection = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        ConnectionResponse
+      >(
+        functions,
+        "getMyZernioXConnection",
+      );
+
+      const [linkedinResult, redditResult, xResult] =
         await Promise.allSettled([
           getLinkedInConnection({
             organisationId,
             workspaceId,
           }),
           getRedditConnection({
+            organisationId,
+            workspaceId,
+          }),
+          getXConnection({
             organisationId,
             workspaceId,
           }),
@@ -994,6 +1016,9 @@ export default function Page() {
         reddit:
           redditResult.status === "fulfilled" &&
           redditResult.value.data.connected === true,
+        x:
+          xResult.status === "fulfilled" &&
+          xResult.value.data.connected === true,
       });
     }
 

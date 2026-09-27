@@ -37,6 +37,9 @@ import {
   Store,
   ToyBrick,
   Workflow,
+  Blend,
+  Newspaper,
+  House,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
@@ -90,6 +93,8 @@ type SidebarItem = {
   icon: LucideIcon;
   exact?: boolean;
   count?: number;
+  description?: string;
+  dividerBefore?: boolean;
   children?: SidebarSubItem[];
   trackedSearchDocumentId?: string;
   trackedSearchCanonicalId?: string;
@@ -715,6 +720,7 @@ function SimpleSidebarItem({
   onToggleMenu,
   onRename,
   onDelete,
+  onNavigate,
 }: {
   item: SidebarItem;
   active: boolean;
@@ -731,17 +737,18 @@ function SimpleSidebarItem({
   onToggleMenu?: () => void;
   onRename?: () => void;
   onDelete?: () => void;
+  onNavigate?: () => void;
 }) {
   const Icon = item.icon;
   const hasMenu = Boolean(onToggleMenu);
 
   const rowClassName = [
-    "group flex h-8 w-full items-center gap-2 overflow-hidden rounded-md text-[13px] font-[450] outline-none transition-colors duration-100",
+    "group flex h-8 w-full items-center overflow-hidden rounded-md text-[13px] font-[450] outline-none transition-colors duration-100",
     collapsed
-      ? "justify-center px-0"
+      ? "justify-start px-0"
       : hasMenu
-        ? "justify-between py-0 pl-1.5 pr-[34px]"
-        : "justify-between px-1.5",
+        ? "justify-between px-0 pr-[34px]"
+        : "justify-between px-0 pr-1.5",
     active
       ? "bg-[#f1f1f1] font-medium text-[#262626]"
       : "text-[#686b70] hover:bg-[#f5f5f5] hover:text-[#303236]",
@@ -809,24 +816,31 @@ function SimpleSidebarItem({
       <Link
         href={item.href}
         aria-current={active ? "page" : undefined}
-        title={collapsed ? item.label : undefined}
+        aria-describedby={`sidebar-help-${item.label.replace(/\\s+/g, "-").toLowerCase()}`}
+        onClick={() => {
+          onNavigate?.();
+        }}
         className={rowClassName}
       >
-        <span
-          className={[
-            "flex min-w-0 items-center",
-            collapsed ? "justify-center" : "gap-2",
-          ].join(" ")}
-        >
-          <Icon
-            className={[
-              "h-5 w-5 shrink-0",
-              active ? "text-[#303236]" : "text-[#70747a]",
-            ].join(" ")}
-            strokeWidth={1.75}
-          />
+        <span className="flex min-w-0 items-center">
+          <span
+            className="flex h-8 w-8 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            <Icon
+              className={[
+                "h-[18px] w-[18px] shrink-0",
+                active ? "text-[#303236]" : "text-[#70747a]",
+              ].join(" ")}
+              strokeWidth={1.75}
+            />
+          </span>
 
-          {!collapsed ? <span className="truncate">{item.label}</span> : null}
+          {!collapsed ? (
+            <span className="ml-1 min-w-0 truncate">
+              {item.label}
+            </span>
+          ) : null}
         </span>
 
         {!collapsed && item.count ? (
@@ -835,6 +849,29 @@ function SimpleSidebarItem({
           </span>
         ) : null}
       </Link>
+
+      <div
+        id={`sidebar-help-${item.label.replace(/\\s+/g, "-").toLowerCase()}`}
+        role="tooltip"
+        className="
+          pointer-events-none absolute left-[calc(100%+8px)] top-1/2 z-[180]
+          w-max max-w-[260px] -translate-y-1/2
+          rounded-[6px] border border-[#dedede] bg-white px-[9px] py-[7px]
+          opacity-0 shadow-[0_6px_20px_rgba(0,0,0,0.12)]
+          transition-opacity duration-100 delay-0
+          group-hover/sidebar-item:delay-300 group-hover/sidebar-item:opacity-100
+        "
+      >
+        <div className="whitespace-nowrap text-[11.5px] font-medium leading-[15px] text-[#2f3133]">
+          Go to {item.label}
+        </div>
+
+        {item.description ? (
+          <div className="mt-[2px] max-w-[240px] text-[10.5px] font-normal leading-[14px] text-[#777b80]">
+            {item.description}
+          </div>
+        ) : null}
+      </div>
 
       {!collapsed && hasMenu ? (
         <button
@@ -915,7 +952,12 @@ function LightfieldSectionHeader({
   action?: React.ReactNode;
 }) {
   if (collapsed) {
-    return <div className="h-[10px]" />;
+    return (
+      <div
+        className="mt-2 h-[29px] w-full shrink-0"
+        aria-hidden="true"
+      />
+    );
   }
 
   return (
@@ -1151,57 +1193,66 @@ function DesktopSidebar() {
       {
         label: "Overview",
         href: route("/dashboard"),
-        icon: MusicDashboard2,
+        icon: House,
         exact: true,
+        description: "See workspace performance, activity, and recent opportunities.",
       },
 
-        {
+      {
         label: "Integrations",
         href: route("/integrations"),
         icon: ToyBrick,
         exact: true,
+        description: "Connect LinkedIn, Reddit, and X to Bantico.",
       },
+
+
+           
+      {
+        label: "Opportunities",
+        href: route("/opportunities"),
+        icon: Newspaper,
+        description: "Find people already showing buying intent for what you sell.",
+      },
+      
+
+        
+      {
+        label: "Connections",
+        href: route("/connections"),
+        icon: Blend,
+        description: "Read and manage conversations from your connected platforms.",
+      },
+
 
       
       {
         label: "Campaigns",
         href: route("/campaigns"),
         icon: Send,
+        dividerBefore: true,
+        description: "Create, launch, and monitor outreach campaigns.",
       },
-      {
-        label: "Content",
-        href: route("/content"),
-        icon: NotebookPen,
-      },
+   
       {
         label: "DM Outreach",
         href: route("/dm-outreach"),
         icon: MessagesSquare,
+        description: "Run and review direct-message outreach.",
       },
-      {
-        label: "Post Outreach",
-        href: route("/post-outreach"),
-        icon: SquarePen,
-      },
+     
       {
         label: "Prospects",
         href: route("/view-leads"),
         icon: Users,
+        description: "Review the people and companies Bantico found for outreach.",
       },
+ 
       {
-        label: "Automations",
-        href: route("/automation"),
-        icon: Workflow,
-      },
-      {
-        label: "Communities",
-        href: route("/communities"),
-        icon: MessagesSquare,
-      },
-      {
-        label: "Flows",
-        href: route("/flows"),
+        label: "Messaging",
+        href: route("/messaging"),
         icon: Plug,
+        description: "See which outreach messages are getting replies.",
       },
     ];
 
@@ -1214,6 +1265,8 @@ function DesktopSidebar() {
         label: "Customer Bases",
         href: "/admin/customer-bases",
         icon: Store,
+        dividerBefore: true,
+        description: "Manage customer workspaces and switch the active customer base.",
       });
     }
 
@@ -2619,8 +2672,6 @@ function DesktopSidebar() {
   }
 
   if (collapsed) {
-    const collapsedItems = sidebarSections.flatMap((section) => section.items);
-
     return (
       <aside
         style={{
@@ -2639,77 +2690,142 @@ function DesktopSidebar() {
             title="Expand sidebar"
             className="flex h-8 w-8 items-center justify-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f4f4f4] hover:text-[#252525]"
           >
-            <PanelLeft className="h-5 w-5" strokeWidth={1.6} />
+            <PanelLeft
+              className="h-[18px] w-[18px]"
+              strokeWidth={1.6}
+            />
           </button>
         </div>
 
-        <nav
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto py-2"
-          aria-label="Base navigation"
-        >
-          {collapsedItems.map((item, index) => {
-            const Icon = item.icon;
-            const active = isSidebarHrefActive(
-              pathname,
-              item.href,
-              item.exact,
-            );
+        <SidebarNotifications
+          collapsed
+          shellTopPx={shellTopPx}
+          userId={currentUser?.uid}
+          onTriggerClick={() => setAccountMenuOpen(false)}
+        />
 
-            const showDividerAfter =
-              item.label === "DM Outreach" ||
-              item.label === "Inbox";
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
+          {sidebarSections.map((section) => {
+            const sectionCollapsed =
+              collapsedSections.has(section.label);
 
             return (
-              <React.Fragment key={`${item.label}-${item.href}`}>
-                <div className="px-2">
-                  <Link
-                    href={item.href}
-                    aria-current={active ? "page" : undefined}
-                    aria-label={item.label}
-                    title={item.label}
-                    onMouseEnter={expandSidebarFromHover}
-                    className={[
-                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors duration-100",
-                      active
-                        ? "bg-[#f1f1f1] text-[#252525]"
-                        : "text-[#6b6e72] hover:bg-[#f5f5f5] hover:text-[#252525]",
-                    ].join(" ")}
-                  >
-                    <Icon className="h-5 w-5" strokeWidth={1.6} />
-                  </Link>
-                </div>
-
-                {showDividerAfter && index < collapsedItems.length - 1 ? (
-                  <div
-                    aria-hidden="true"
-                    className="mx-2 my-2 h-px shrink-0 bg-[#e5e5e5]"
+              <React.Fragment key={section.label}>
+                {section.label !== "Base" && section.label !== "Admin" ? (
+                  <LightfieldSectionHeader
+                    label={section.label}
+                    collapsed
+                    sectionCollapsed={sectionCollapsed}
                   />
-                ) : index < collapsedItems.length - 1 ? (
-                  <div className="h-1" aria-hidden="true" />
+                ) : null}
+
+                {!sectionCollapsed ? (
+                  <nav
+                    className="space-y-[2px] px-0"
+                    aria-label={section.label}
+                  >
+                    {section.items.map((item) => {
+                      const Icon = item.icon;
+                      const active =
+                        isSidebarHrefActive(
+                          pathname,
+                          item.href,
+                          item.exact,
+                        );
+
+                      return (
+                        <React.Fragment
+                          key={`${section.label}-${item.label}-${item.href}`}
+                        >
+                          {item.dividerBefore ? (
+                            <div
+                              aria-hidden="true"
+                              className="my-2 h-px w-full bg-[#e5e5e5]"
+                            />
+                          ) : null}
+
+                          <div className="group/collapsed-item relative">
+                            <Link
+                              href={item.href}
+                              aria-current={active ? "page" : undefined}
+                              aria-label={item.label}
+                              onMouseEnter={expandSidebarFromHover}
+                              onClick={collapseSidebar}
+                              className={[
+                                "flex h-8 w-full items-center overflow-hidden rounded-md transition-colors duration-100",
+                                active
+                                  ? "bg-[#f1f1f1] text-[#252525]"
+                                  : "text-[#6b6e72] hover:bg-[#f5f5f5] hover:text-[#252525]",
+                              ].join(" ")}
+                            >
+                              <span
+                                className="flex h-8 w-8 shrink-0 items-center justify-center"
+                                aria-hidden="true"
+                              >
+                                <Icon
+                                  className="h-[18px] w-[18px]"
+                                  strokeWidth={1.75}
+                                />
+                              </span>
+                            </Link>
+
+                            <div
+                              role="tooltip"
+                              className="
+                                pointer-events-none absolute left-[calc(100%+8px)] top-1/2 z-[180]
+                                w-max max-w-[260px] -translate-y-1/2
+                                rounded-[6px] border border-[#dedede] bg-white px-[9px] py-[7px]
+                                opacity-0 shadow-[0_6px_20px_rgba(0,0,0,0.12)]
+                                transition-opacity duration-100 delay-0
+                                group-hover/collapsed-item:delay-300 group-hover/collapsed-item:opacity-100
+                              "
+                            >
+                              <div className="whitespace-nowrap text-[11.5px] font-medium leading-[15px] text-[#2f3133]">
+                                Go to {item.label}
+                              </div>
+
+                              {item.description ? (
+                                <div className="mt-[2px] max-w-[240px] text-[10.5px] font-normal leading-[14px] text-[#777b80]">
+                                  {item.description}
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        </React.Fragment>
+                      );
+                    })}
+                  </nav>
                 ) : null}
               </React.Fragment>
             );
           })}
-        </nav>
+        </div>
 
-        <div className="mx-2 h-px shrink-0 bg-[#e5e5e5]" />
-
-        <div className="flex shrink-0 flex-col items-center px-2 py-2">
+        <div className="shrink-0 border-t border-[#e9e9e9] px-2 py-2">
           <button
             type="button"
             onClick={() => setRoadmapOpen(true)}
             onMouseEnter={expandSidebarFromHover}
             aria-label="Roadmap & ideas"
             title="Roadmap & ideas"
-            className="flex h-8 w-8 items-center justify-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f5f5f5] hover:text-[#252525]"
+            className="flex h-8 w-full items-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f5f5f5] hover:text-[#252525]"
           >
-            <Lightbulb className="h-5 w-5" strokeWidth={1.6} />
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              <Lightbulb
+                className="h-[18px] w-[18px]"
+                strokeWidth={1.8}
+              />
+            </span>
           </button>
         </div>
+
+        <div className="h-10 shrink-0 border-t border-[#efefef]" />
       </aside>
     );
   }
-
   return (
     <>
       <aside
@@ -2907,13 +3023,13 @@ function DesktopSidebar() {
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
         {sidebarSections.map((section) => {
           const sectionCollapsed = collapsedSections.has(section.label);
 
           return (
           <React.Fragment key={section.label}>
-            {section.label !== "Base" ? (
+            {section.label !== "Base" && section.label !== "Admin" ? (
               <LightfieldSectionHeader
                 label={section.label}
                 collapsed={collapsed}
@@ -2984,7 +3100,7 @@ function DesktopSidebar() {
             ) : null}
 
             {!sectionCollapsed ? (
-            <nav className="space-y-1 px-0" aria-label={section.label}>
+            <nav className="space-y-[2px] px-0" aria-label={section.label}>
               {section.items.map((item) => {
                 const discoverSearchId = cleanId(item.discoverSearchId);
                 const trackedSearchDocumentId = cleanId(
@@ -3051,6 +3167,13 @@ function DesktopSidebar() {
 
                 return (
                   <React.Fragment key={`${section.label}-${item.label}-${item.href}`}>
+                    {item.dividerBefore ? (
+                      <div
+                        aria-hidden="true"
+                        className="my-2 h-px w-full bg-[#e5e5e5]"
+                      />
+                    ) : null}
+
                     <SimpleSidebarItem
                       item={item}
                       active={active}
@@ -3119,6 +3242,7 @@ function DesktopSidebar() {
                               ? () => void deleteRelationshipList(item)
                               : undefined
                       }
+                      onNavigate={collapseSidebar}
                     />
 
                     {section.label === "Base" &&
@@ -3155,23 +3279,29 @@ function DesktopSidebar() {
                               key={`${child.label}-${child.href}`}
                               href={child.href}
                               aria-current={childActive ? "page" : undefined}
+                              onClick={collapseSidebar}
                               className={[
-                                "flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-[12.5px] font-[430] transition-colors duration-100",
+                                "flex h-8 w-full items-center rounded-md pr-1.5 text-[12.5px] font-[430] transition-colors duration-100",
                                 childActive
                                   ? "bg-[#f1f1f1] font-medium text-[#303236]"
                                   : "text-[#73767b] hover:bg-[#f5f5f5] hover:text-[#3f4247]",
                               ].join(" ")}
                             >
-                              {ChildIcon ? (
-                                <ChildIcon
-                                  className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
-                                  strokeWidth={1.7}
-                                />
-                              ) : (
-                                <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
-                              )}
+                              <span
+                                className="flex h-8 w-8 shrink-0 items-center justify-center"
+                                aria-hidden="true"
+                              >
+                                {ChildIcon ? (
+                                  <ChildIcon
+                                    className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
+                                    strokeWidth={1.7}
+                                  />
+                                ) : (
+                                  <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
+                                )}
+                              </span>
 
-                              <span className="min-w-0 flex-1 truncate">
+                              <span className="ml-1 min-w-0 flex-1 truncate">
                                 {child.label}
                               </span>
 
@@ -3211,15 +3341,22 @@ function DesktopSidebar() {
           title={collapsed ? "Roadmap & ideas" : undefined}
           className={[
             "flex h-8 w-full items-center rounded-md text-[13px] font-[450] text-[#686c72] transition-colors hover:bg-[#f5f5f5] hover:text-[#303236]",
-            collapsed ? "justify-center px-0" : "gap-2 px-1.5",
+            collapsed ? "justify-start px-0" : "justify-start px-0",
             roadmapOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
           ].join(" ")}
         >
-          <Lightbulb
-            className="h-5 w-5 shrink-0 text-[#777b81]"
-            strokeWidth={1.8}
-          />
-          {!collapsed ? <span>Roadmap & ideas</span> : null}
+          <span
+            className="flex h-8 w-8 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            <Lightbulb
+              className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
+              strokeWidth={1.8}
+            />
+          </span>
+          {!collapsed ? (
+            <span className="ml-1">Roadmap & ideas</span>
+          ) : null}
         </button>
       </div>
 

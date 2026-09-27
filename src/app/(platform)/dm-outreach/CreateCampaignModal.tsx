@@ -52,11 +52,23 @@ type CampaignLeadOption = {
   redditUsername: string;
   displayName: string;
   avatarUrl: string;
+  platform: "reddit" | "linkedin" | "x" | "";
   matchScore: number;
   whyTheyMatch: string;
   signal: string;
   campaignId: string;
   outreachStatus: string;
+};
+
+type OutreachPlatform = "reddit" | "linkedin" | "x";
+
+type CampaignFlowOption = {
+  id: string;
+  name: string;
+  status: string;
+  active: boolean;
+  stepsCount: number;
+  firstMessageId: string;
 };
 
 type CampaignMessageOption = {
@@ -68,17 +80,22 @@ type CampaignMessageOption = {
   body: string;
   type: "outreach" | "conversation";
   context: "post" | "comment" | "reply" | "follow-up";
+  platform: OutreachPlatform | "";
   active: boolean;
 };
 
-type CampaignFlowOption = {
-  id: string;
-  name: string;
-  status: string;
-  active: boolean;
-  stepsCount: number;
-  firstMessageId: string;
+const CAMPAIGN_PLATFORM_LABELS: Record<OutreachPlatform, string> = {
+  reddit: "Reddit",
+  linkedin: "LinkedIn",
+  x: "X",
 };
+
+const CAMPAIGN_PLATFORM_LOGOS: Record<OutreachPlatform, string> = {
+  reddit: "https://cdn.brandfetch.io/reddit.com/w/64/h/64",
+  linkedin: "https://cdn.brandfetch.io/linkedin.com/w/64/h/64",
+  x: "https://cdn.brandfetch.io/x.com/w/64/h/64",
+};
+
 
 function readLeadString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -102,17 +119,40 @@ function normalizeLeadAvatarUrl(value: unknown) {
 }
 
 function readLeadAvatarUrl(data: Record<string, unknown>) {
+  const author =
+    data.author &&
+    typeof data.author === "object" &&
+    !Array.isArray(data.author)
+      ? (data.author as Record<string, unknown>)
+      : {};
+
   const directCandidates = [
     data.avatarUrl,
+    data.authorAvatarUrl,
     data.avatar,
     data.profileImage,
     data.profileImageUrl,
+    data.profile_image_url,
     data.profilePicture,
     data.profilePictureUrl,
+    data.profile_picture_url,
+    data.publicPictureUrl,
+    data.public_picture_url,
+    data.authorPicture,
+    data.authorPictureUrl,
     data.iconImg,
     data.icon_img,
     data.snoovatarImg,
     data.snoovatar_img,
+
+    author.avatarUrl,
+    author.avatar_url,
+    author.profileImageUrl,
+    author.profile_image_url,
+    author.profilePictureUrl,
+    author.profile_picture_url,
+    author.picture,
+    author.image,
   ];
 
   for (const candidate of directCandidates) {
@@ -123,6 +163,71 @@ function readLeadAvatarUrl(data: Record<string, unknown>) {
   return "";
 }
 
+function readLeadPlatform(
+  data: Record<string, unknown>
+): "reddit" | "linkedin" | "x" | "" {
+  const raw = readLeadString(
+    data.platform ||
+      data.sourcePlatform ||
+      data.channel ||
+      data.source ||
+      data.provider
+  ).toLowerCase();
+
+  const sourceUrl = readLeadString(
+    data.sourceUrl ||
+      data.url ||
+      data.profileUrl ||
+      data.authorProfileUrl
+  ).toLowerCase();
+
+  if (
+    raw === "x" ||
+    raw === "twitter" ||
+    raw.includes("twitter") ||
+    raw.includes("x.com") ||
+    sourceUrl.includes("x.com/") ||
+    sourceUrl.includes("twitter.com/")
+  ) {
+    return "x";
+  }
+
+  if (
+    raw === "linkedin" ||
+    raw.includes("linkedin") ||
+    sourceUrl.includes("linkedin.com/")
+  ) {
+    return "linkedin";
+  }
+
+  if (
+    raw === "reddit" ||
+    raw.includes("reddit") ||
+    sourceUrl.includes("reddit.com/")
+  ) {
+    return "reddit";
+  }
+
+  return "";
+}
+
+function normalizeLeadUsername(value: unknown) {
+  return readLeadString(value)
+    .replace(/^@+/, "")
+    .replace(/^u\//i, "")
+    .trim();
+}
+
+function getXFallbackAvatar(username: string) {
+  const normalized = normalizeLeadUsername(username);
+
+  if (!normalized) return "";
+
+  return `https://unavatar.io/x/${encodeURIComponent(
+    normalized
+  )}?fallback=false`;
+}
+
 function getRedditFallbackAvatar(username: string) {
   let hash = 0;
 
@@ -131,6 +236,28 @@ function getRedditFallbackAvatar(username: string) {
   }
 
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function getCampaignLeadAvatar(lead: CampaignLeadOption) {
+  if (lead.avatarUrl) return lead.avatarUrl;
+
+  if (lead.platform === "x") {
+    return getXFallbackAvatar(lead.redditUsername);
+  }
+
+  return getRedditFallbackAvatar(lead.redditUsername);
+}
+
+function getCampaignLeadHandle(lead: CampaignLeadOption) {
+  if (lead.platform === "x") {
+    return `@${normalizeLeadUsername(lead.redditUsername)}`;
+  }
+
+  if (lead.platform === "reddit") {
+    return `u/${normalizeLeadUsername(lead.redditUsername)}`;
+  }
+
+  return lead.displayName || lead.redditUsername;
 }
 
 function isLeadAvailableForCampaign(lead: CampaignLeadOption) {
@@ -991,7 +1118,9 @@ export default function CreateCampaignModal({
   const [campaignAudienceType] =
     useState<CampaignAudienceType>("targeted");
   const [campaignName, setCampaignName] = useState("");
-  const campaignSource = "Reddit";
+  const [selectedOutreachPlatform, setSelectedOutreachPlatform] =
+    useState<OutreachPlatform>("reddit");
+  const campaignSource = CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform];
   const campaignMedium = "";
   const [campaignContent, setCampaignContent] = useState("");
   const [campaignTerm, setCampaignTerm] = useState("");
@@ -1022,6 +1151,19 @@ export default function CreateCampaignModal({
     useState(false);
   const [campaignMessagesError, setCampaignMessagesError] = useState("");
 
+  // Standalone Message picker = the actual Messaging page/component data.
+  // This is intentionally separate from AutomationFlows/*/Messages.
+  const [messagingComponentMessages, setMessagingComponentMessages] =
+    useState<CampaignMessageOption[]>([]);
+  const [
+    messagingComponentMessagesLoading,
+    setMessagingComponentMessagesLoading,
+  ] = useState(false);
+  const [
+    messagingComponentMessagesError,
+    setMessagingComponentMessagesError,
+  ] = useState("");
+
   const [activeMetadataField, setActiveMetadataField] =
     useState<MetadataField>(null);
   const [metadataSearch, setMetadataSearch] = useState("");
@@ -1039,6 +1181,7 @@ export default function CreateCampaignModal({
     setWizardStep("intro");
     setWizardDirection(1);
     setCampaignName("");
+    setSelectedOutreachPlatform("reddit");
     setCampaignContent("");
     setCampaignTerm("");
     setProspects([]);
@@ -1171,24 +1314,56 @@ export default function CreateCampaignModal({
       (snapshot) => {
         const nextProspects = snapshot.docs
           .map((leadDocument) => {
-            const data = leadDocument.data() as Record<string, unknown>;
+            const data =
+              leadDocument.data() as Record<string, unknown>;
+
+            const platform =
+              readLeadPlatform(data);
+
             const redditUsername =
-              readLeadString(data.redditUsername) ||
-              readLeadString(data.username);
+              normalizeLeadUsername(
+                platform === "x"
+                  ? data.xUsername ||
+                      data.twitterUsername ||
+                      data.authorUsername ||
+                      data.username ||
+                      data.handle ||
+                      data.author ||
+                      data.redditUsername
+                  : data.redditUsername ||
+                      data.username ||
+                      data.authorUsername ||
+                      data.xUsername ||
+                      data.twitterUsername
+              );
+
+            const displayName =
+              readLeadString(data.displayName) ||
+              readLeadString(data.name) ||
+              readLeadString(data.fullName) ||
+              (redditUsername
+                ? platform === "x"
+                  ? `@${redditUsername}`
+                  : platform === "reddit"
+                    ? `u/${redditUsername}`
+                    : redditUsername
+                : platform === "x"
+                  ? "X prospect"
+                  : "Prospect");
 
             return {
               id: leadDocument.id,
               redditUsername,
-              displayName:
-                readLeadString(data.displayName) ||
-                (redditUsername ? `u/${redditUsername}` : "Reddit prospect"),
+              displayName,
               avatarUrl: readLeadAvatarUrl(data),
+              platform,
               matchScore: readLeadNumber(data.matchScore),
               whyTheyMatch: readLeadString(data.whyTheyMatch),
               signal: readLeadString(data.signal),
               campaignId: readLeadString(data.campaignId),
               outreachStatus:
-                readLeadString(data.outreachStatus) || "not_started",
+                readLeadString(data.outreachStatus) ||
+                "not_started",
             } satisfies CampaignLeadOption;
           })
           .filter((lead) => Boolean(lead.redditUsername))
@@ -1205,7 +1380,11 @@ export default function CreateCampaignModal({
           setSelectedLeadIds(
             new Set(
               nextProspects
-                .filter(isLeadAvailableForCampaign)
+                .filter(
+                  (lead) =>
+                    lead.platform === selectedOutreachPlatform &&
+                    isLeadAvailableForCampaign(lead)
+                )
                 .map((lead) => lead.id)
             )
           );
@@ -1220,7 +1399,13 @@ export default function CreateCampaignModal({
         );
       }
     );
-  }, [open, resetKey, organisationId, workspaceId]);
+  }, [
+    open,
+    resetKey,
+    organisationId,
+    workspaceId,
+    selectedOutreachPlatform,
+  ]);
 
   useEffect(() => {
     if (!open || !organisationId || !workspaceId) {
@@ -1253,6 +1438,9 @@ export default function CreateCampaignModal({
 
     const messageBuckets = new Map<string, CampaignMessageOption[]>();
     const messageUnsubscribes = new Map<string, () => void>();
+
+    const MESSAGE_LIBRARY_FLOW_ID = "message-library";
+    const MESSAGE_LIBRARY_LISTENER_KEY = "__message_library__";
 
     let disposed = false;
     let pendingMessageSnapshots = 0;
@@ -1298,10 +1486,110 @@ export default function CreateCampaignModal({
       }
     };
 
-    const clearMessageListeners = () => {
+    const clearFlowMessageListeners = () => {
+      messageUnsubscribes.forEach((unsubscribe, key) => {
+        if (key === MESSAGE_LIBRARY_LISTENER_KEY) return;
+        unsubscribe();
+        messageUnsubscribes.delete(key);
+      });
+
+      Array.from(messageBuckets.keys()).forEach((key) => {
+        if (key !== MESSAGE_LIBRARY_LISTENER_KEY) {
+          messageBuckets.delete(key);
+        }
+      });
+    };
+
+    const clearAllMessageListeners = () => {
       messageUnsubscribes.forEach((unsubscribe) => unsubscribe());
       messageUnsubscribes.clear();
       messageBuckets.clear();
+    };
+
+    const mapCampaignMessage = (
+      messageDocument: {
+        id: string;
+        data: () => Record<string, unknown>;
+      },
+      automationFlowId: string,
+      automationFlowName: string,
+    ): CampaignMessageOption => {
+      const data = messageDocument.data();
+
+      const name =
+        readLeadString(data.name) ||
+        readLeadString(data.title) ||
+        messageDocument.id;
+
+      const body =
+        readLeadString(data.body) ||
+        readLeadString(data.message) ||
+        readLeadString(data.text) ||
+        readLeadString(data.content);
+
+      const rawContext =
+        readLeadString(data.context).toLowerCase();
+
+      const context:
+        | "post"
+        | "comment"
+        | "reply"
+        | "follow-up" =
+        rawContext === "comment" ||
+        rawContext === "reply" ||
+        rawContext === "follow-up"
+          ? rawContext
+          : "post";
+
+      const rawType =
+        readLeadString(data.type).toLowerCase();
+
+      const type: "outreach" | "conversation" =
+        rawType === "conversation" ||
+        context === "reply" ||
+        context === "follow-up"
+          ? "conversation"
+          : "outreach";
+
+      const status =
+        readLeadString(data.status).toLowerCase();
+
+      const rawPlatform =
+        readLeadString(
+          data.platform ||
+            data.channel ||
+            data.sourcePlatform
+        ).toLowerCase();
+
+      const platform: OutreachPlatform | "" =
+        rawPlatform === "x" ||
+        rawPlatform === "twitter" ||
+        rawPlatform.includes("x.com") ||
+        rawPlatform.includes("twitter")
+          ? "x"
+          : rawPlatform.includes("linkedin")
+            ? "linkedin"
+            : rawPlatform.includes("reddit")
+              ? "reddit"
+              : "";
+
+      return {
+        id: messageDocument.id,
+        selectionKey:
+          `${automationFlowId}:${messageDocument.id}`,
+        automationFlowId,
+        automationFlowName,
+        name,
+        body,
+        type,
+        context,
+        platform,
+        active:
+          data.active !== false &&
+          status !== "disabled" &&
+          status !== "archived" &&
+          status !== "deleted",
+      } satisfies CampaignMessageOption;
     };
 
     console.debug(
@@ -1309,10 +1597,56 @@ export default function CreateCampaignModal({
       `/Organisation/${organisationId}/WorkSpace/${workspaceId}/AutomationFlows/*/Messages`
     );
 
+    const messageLibraryRef =
+      getCampaignAutomationFlowMessagesRef(
+        organisationId,
+        workspaceId,
+        MESSAGE_LIBRARY_FLOW_ID,
+      );
+
+    const unsubscribeMessageLibrary = onSnapshot(
+      messageLibraryRef,
+      (messagesSnapshot) => {
+        const libraryMessages =
+          messagesSnapshot.docs.map((messageDocument) =>
+            mapCampaignMessage(
+              messageDocument,
+              MESSAGE_LIBRARY_FLOW_ID,
+              "Messaging library",
+            ),
+          );
+
+        messageBuckets.set(
+          MESSAGE_LIBRARY_LISTENER_KEY,
+          libraryMessages,
+        );
+
+        publishMessages();
+      },
+      (error) => {
+        console.error(
+          "Could not load reusable Messaging library:",
+          error,
+        );
+
+        messageBuckets.set(
+          MESSAGE_LIBRARY_LISTENER_KEY,
+          [],
+        );
+
+        publishMessages();
+      },
+    );
+
+    messageUnsubscribes.set(
+      MESSAGE_LIBRARY_LISTENER_KEY,
+      unsubscribeMessageLibrary,
+    );
+
     const unsubscribeFlows = onSnapshot(
       automationFlowsRef,
       (flowsSnapshot) => {
-        clearMessageListeners();
+        clearFlowMessageListeners();
         pendingMessageSnapshots = flowsSnapshot.docs.length;
 
         const nextFlows = flowsSnapshot.docs
@@ -1428,6 +1762,16 @@ export default function CreateCampaignModal({
             flowDocument.data() as Record<string, unknown>;
 
           const automationFlowId = flowDocument.id;
+
+          if (automationFlowId === MESSAGE_LIBRARY_FLOW_ID) {
+            pendingMessageSnapshots = Math.max(
+              0,
+              pendingMessageSnapshots - 1,
+            );
+            settleMessageLoading();
+            return;
+          }
+
           let firstMessageSnapshotPending = true;
           const automationFlowName =
             readLeadString(flowData.name) ||
@@ -1445,65 +1789,13 @@ export default function CreateCampaignModal({
             messagesRef,
             (messagesSnapshot) => {
               const nextFlowMessages =
-                messagesSnapshot.docs.map((messageDocument) => {
-                  const data =
-                    messageDocument.data() as Record<string, unknown>;
-
-                  const name =
-                    readLeadString(data.name) ||
-                    readLeadString(data.title) ||
-                    messageDocument.id;
-
-                  const body =
-                    readLeadString(data.body) ||
-                    readLeadString(data.message) ||
-                    readLeadString(data.text) ||
-                    readLeadString(data.content);
-
-                  const rawContext =
-                    readLeadString(data.context).toLowerCase();
-
-                  const context:
-                    | "post"
-                    | "comment"
-                    | "reply"
-                    | "follow-up" =
-                    rawContext === "comment" ||
-                    rawContext === "reply" ||
-                    rawContext === "follow-up"
-                      ? rawContext
-                      : "post";
-
-                  const rawType =
-                    readLeadString(data.type).toLowerCase();
-
-                  const type: "outreach" | "conversation" =
-                    rawType === "conversation" ||
-                    context === "reply" ||
-                    context === "follow-up"
-                      ? "conversation"
-                      : "outreach";
-
-                  const status =
-                    readLeadString(data.status).toLowerCase();
-
-                  return {
-                    id: messageDocument.id,
-                    selectionKey:
-                      `${automationFlowId}:${messageDocument.id}`,
+                messagesSnapshot.docs.map((messageDocument) =>
+                  mapCampaignMessage(
+                    messageDocument,
                     automationFlowId,
                     automationFlowName,
-                    name,
-                    body,
-                    type,
-                    context,
-                    active:
-                      data.active !== false &&
-                      status !== "disabled" &&
-                      status !== "archived" &&
-                      status !== "deleted",
-                  } satisfies CampaignMessageOption;
-                });
+                  ),
+                );
 
               messageBuckets.set(
                 automationFlowId,
@@ -1558,7 +1850,7 @@ export default function CreateCampaignModal({
           error
         );
 
-        clearMessageListeners();
+        clearAllMessageListeners();
         setCampaignFlows([]);
         setSelectedCampaignFlowId("");
         setCampaignFlowsLoading(false);
@@ -1581,9 +1873,468 @@ export default function CreateCampaignModal({
     return () => {
       disposed = true;
       unsubscribeFlows();
-      clearMessageListeners();
+      clearAllMessageListeners();
     };
   }, [open, resetKey, organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!open || !organisationId || !workspaceId) {
+      setMessagingComponentMessages([]);
+      setMessagingComponentMessagesLoading(false);
+      setMessagingComponentMessagesError("");
+      return;
+    }
+
+    setMessagingComponentMessagesLoading(true);
+    setMessagingComponentMessagesError("");
+
+    type MessagingCampaignSnapshot = {
+      id: string;
+      name: string;
+      platform: OutreachPlatform | "";
+      connectionRequestMessage: string;
+      postAcceptanceMessage: string;
+    };
+
+    type MessagingLeadSnapshot = {
+      id: string;
+      campaignId: string;
+      platform: OutreachPlatform | "";
+      outreachMessage: string;
+      connectionRequestMessageSent: string;
+      postAcceptanceMessageSent: string;
+    };
+
+    type MessagingLibrarySnapshot = {
+      id: string;
+      name: string;
+      body: string;
+      platform: OutreachPlatform | "";
+      messageKind: string;
+      active: boolean;
+    };
+
+    let campaignsSnapshot: MessagingCampaignSnapshot[] = [];
+    let leadsSnapshot: MessagingLeadSnapshot[] = [];
+    let librarySnapshot: MessagingLibrarySnapshot[] = [];
+
+    let campaignsReady = false;
+    let leadsReady = false;
+    let libraryReady = false;
+    let disposed = false;
+
+    const normalizeMessageBody = (value: string) =>
+      value.replace(/\s+/g, " ").trim();
+
+    const publishMessagingComponentMessages = () => {
+      if (disposed) return;
+
+      const campaignById = new Map(
+        campaignsSnapshot.map((campaign) => [
+          campaign.id,
+          campaign,
+        ]),
+      );
+
+      const rows = new Map<
+        string,
+        CampaignMessageOption & {
+          sourcePriority: number;
+          sentCount: number;
+        }
+      >();
+
+      const addRow = ({
+        id,
+        selectionKey,
+        name,
+        body,
+        platform,
+        kind,
+        sourcePriority,
+        sentCount = 0,
+      }: {
+        id: string;
+        selectionKey: string;
+        name: string;
+        body: string;
+        platform: OutreachPlatform | "";
+        kind: "request" | "dm" | "outreach";
+        sourcePriority: number;
+        sentCount?: number;
+      }) => {
+        const normalizedBody = normalizeMessageBody(body);
+
+        if (!normalizedBody || !platform) return;
+
+        const dedupeKey = [
+          platform,
+          kind,
+          normalizedBody.toLowerCase(),
+        ].join("|");
+
+        const context:
+          | "post"
+          | "comment"
+          | "reply"
+          | "follow-up" = "post";
+
+        const next = {
+          id,
+          selectionKey,
+          automationFlowId: "messaging-component",
+          automationFlowName: "Messaging",
+          name: name || "Saved message",
+          body: normalizedBody,
+          type: "outreach" as const,
+          context,
+          platform,
+          active: true,
+          sourcePriority,
+          sentCount,
+        };
+
+        const current = rows.get(dedupeKey);
+
+        if (
+          !current ||
+          next.sourcePriority > current.sourcePriority ||
+          (
+            next.sourcePriority === current.sourcePriority &&
+            next.sentCount > current.sentCount
+          )
+        ) {
+          rows.set(dedupeKey, next);
+        }
+      };
+
+      // 1. Reusable messages explicitly created from Messaging -> Add custom message.
+      // Highest priority so the user's chosen message name is preserved.
+      librarySnapshot.forEach((message) => {
+        if (!message.active) return;
+
+        const rawKind = message.messageKind.toLowerCase();
+        const kind:
+          | "request"
+          | "dm"
+          | "outreach" =
+          rawKind === "connection_request"
+            ? "request"
+            : rawKind === "post_acceptance"
+              ? "dm"
+              : "outreach";
+
+        addRow({
+          id: message.id,
+          selectionKey: `messaging-library:${message.id}`,
+          name: message.name,
+          body: message.body,
+          platform: message.platform,
+          kind,
+          sourcePriority: 30,
+        });
+      });
+
+      // 2. Configured campaign messages that the Messaging component also shows.
+      campaignsSnapshot.forEach((campaign) => {
+        if (!campaign.platform) return;
+
+        if (campaign.connectionRequestMessage) {
+          addRow({
+            id: `${campaign.id}:request`,
+            selectionKey: `messaging-campaign:${campaign.id}:request`,
+            name: campaign.name,
+            body: campaign.connectionRequestMessage,
+            platform: campaign.platform,
+            kind: "request",
+            sourcePriority: 20,
+          });
+        }
+
+        if (campaign.postAcceptanceMessage) {
+          addRow({
+            id: `${campaign.id}:dm`,
+            selectionKey: `messaging-campaign:${campaign.id}:dm`,
+            name: campaign.name,
+            body: campaign.postAcceptanceMessage,
+            platform: campaign.platform,
+            kind: "dm",
+            sourcePriority: 20,
+          });
+        }
+      });
+
+      // 3. Message bodies already used on leads. This is how Messaging surfaces
+      // messages such as an existing Reddit DM opener even when it did not come
+      // from the reusable message-library.
+      const leadMessageCounts = new Map<string, number>();
+
+      const countLeadMessage = (
+        lead: MessagingLeadSnapshot,
+        body: string,
+        kind: "request" | "dm" | "outreach",
+      ) => {
+        const campaign = campaignById.get(lead.campaignId);
+        const platform =
+          lead.platform ||
+          campaign?.platform ||
+          "";
+
+        const normalizedBody = normalizeMessageBody(body);
+        if (!platform || !normalizedBody) return;
+
+        const key = [
+          platform,
+          kind,
+          normalizedBody.toLowerCase(),
+        ].join("|");
+
+        leadMessageCounts.set(
+          key,
+          (leadMessageCounts.get(key) || 0) + 1,
+        );
+
+        addRow({
+          id: `${lead.id}:${kind}`,
+          selectionKey: `messaging-lead:${lead.id}:${kind}`,
+          name:
+            campaign?.name ||
+            "Campaign message",
+          body: normalizedBody,
+          platform,
+          kind,
+          sourcePriority: 10,
+          sentCount: leadMessageCounts.get(key) || 1,
+        });
+      };
+
+      leadsSnapshot.forEach((lead) => {
+        if (lead.connectionRequestMessageSent) {
+          countLeadMessage(
+            lead,
+            lead.connectionRequestMessageSent,
+            "request",
+          );
+        }
+
+        if (lead.postAcceptanceMessageSent) {
+          countLeadMessage(
+            lead,
+            lead.postAcceptanceMessageSent,
+            "dm",
+          );
+        }
+
+        if (lead.outreachMessage) {
+          countLeadMessage(
+            lead,
+            lead.outreachMessage,
+            lead.platform === "linkedin"
+              ? "outreach"
+              : "dm",
+          );
+        }
+      });
+
+      const nextMessages = Array.from(rows.values())
+        .sort(
+          (first, second) =>
+            second.sentCount - first.sentCount ||
+            second.sourcePriority - first.sourcePriority ||
+            first.name.localeCompare(second.name),
+        )
+        .map(
+          ({
+            sourcePriority: _sourcePriority,
+            sentCount: _sentCount,
+            ...message
+          }) => message,
+        );
+
+      setMessagingComponentMessages(nextMessages);
+
+      if (
+        campaignsReady &&
+        leadsReady &&
+        libraryReady
+      ) {
+        setMessagingComponentMessagesLoading(false);
+      }
+    };
+
+    const workspaceRef = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    const unsubscribeCampaigns = onSnapshot(
+      collection(workspaceRef, "Campaigns"),
+      (snapshot) => {
+        campaignsSnapshot = snapshot.docs.map((campaignDocument) => {
+          const data =
+            campaignDocument.data() as Record<string, unknown>;
+
+          return {
+            id: campaignDocument.id,
+            name:
+              readLeadString(
+                data.name ||
+                  data.campaignName ||
+                  data.title,
+              ) || "Campaign",
+            platform: readLeadPlatform(data),
+            connectionRequestMessage:
+              readLeadString(
+                data.connectionRequestMessage,
+              ),
+            postAcceptanceMessage:
+              readLeadString(
+                data.postAcceptanceMessage,
+              ),
+          };
+        });
+
+        campaignsReady = true;
+        publishMessagingComponentMessages();
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaigns] Could not load Messaging campaign messages:",
+          error,
+        );
+        campaignsSnapshot = [];
+        campaignsReady = true;
+        setMessagingComponentMessagesError(
+          "Could not load saved Messaging.",
+        );
+        publishMessagingComponentMessages();
+      },
+    );
+
+    const unsubscribeLeads = onSnapshot(
+      collection(workspaceRef, "Leads"),
+      (snapshot) => {
+        leadsSnapshot = snapshot.docs.map((leadDocument) => {
+          const data =
+            leadDocument.data() as Record<string, unknown>;
+
+          return {
+            id: leadDocument.id,
+            campaignId:
+              readLeadString(data.campaignId),
+            platform: readLeadPlatform(data),
+            outreachMessage:
+              readLeadString(data.outreachMessage),
+            connectionRequestMessageSent:
+              readLeadString(
+                data.connectionRequestMessageSent ||
+                  data.connectionRequestMessage,
+              ),
+            postAcceptanceMessageSent:
+              readLeadString(
+                data.postAcceptanceMessageSent,
+              ),
+          };
+        });
+
+        leadsReady = true;
+        publishMessagingComponentMessages();
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaigns] Could not load Messaging lead messages:",
+          error,
+        );
+        leadsSnapshot = [];
+        leadsReady = true;
+        setMessagingComponentMessagesError(
+          "Could not load saved Messaging.",
+        );
+        publishMessagingComponentMessages();
+      },
+    );
+
+    const messageLibraryRef = collection(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+      "AutomationFlows",
+      "message-library",
+      "Messages",
+    );
+
+    const unsubscribeLibrary = onSnapshot(
+      messageLibraryRef,
+      (snapshot) => {
+        librarySnapshot = snapshot.docs.map((messageDocument) => {
+          const data =
+            messageDocument.data() as Record<string, unknown>;
+
+          const status =
+            readLeadString(
+              data.status,
+            ).toLowerCase();
+
+          return {
+            id: messageDocument.id,
+            name:
+              readLeadString(
+                data.name ||
+                  data.title,
+              ) || "Saved message",
+            body:
+              readLeadString(
+                data.body ||
+                  data.message ||
+                  data.text ||
+                  data.content,
+              ),
+            platform: readLeadPlatform(data),
+            messageKind:
+              readLeadString(
+                data.messageKind,
+              ),
+            active:
+              data.active !== false &&
+              status !== "disabled" &&
+              status !== "archived" &&
+              status !== "deleted",
+          };
+        });
+
+        libraryReady = true;
+        publishMessagingComponentMessages();
+      },
+      (error) => {
+        console.error(
+          "[Bantico Campaigns] Could not load Messaging library:",
+          error,
+        );
+        librarySnapshot = [];
+        libraryReady = true;
+        setMessagingComponentMessagesError(
+          "Could not load saved Messaging.",
+        );
+        publishMessagingComponentMessages();
+      },
+    );
+
+    return () => {
+      disposed = true;
+      unsubscribeCampaigns();
+      unsubscribeLeads();
+      unsubscribeLibrary();
+    };
+  }, [
+    open,
+    organisationId,
+    workspaceId,
+  ]);
 
   const selectedCampaignFlow = useMemo(
     () =>
@@ -1593,18 +2344,23 @@ export default function CreateCampaignModal({
     [campaignFlows, selectedCampaignFlowId]
   );
 
+  // The Message picker shows the same messages the Messaging page shows.
+  // We intentionally do NOT hide other-platform templates here. Clicking one
+  // switches the campaign channel to that message's platform automatically.
+  const visibleCampaignMessages = messagingComponentMessages;
+
   /*
    * Flow and Message are mutually exclusive campaign choices.
-   * A selected Flow owns its own message sequence, so the user
-   * never has to select the Flow AND its first Message separately.
+   * A selected Flow owns its own message sequence, while a standalone
+   * Message comes directly from the Messaging component/page.
    */
   const selectedCampaignMessage = useMemo(
     () =>
-      campaignMessages.find(
+      visibleCampaignMessages.find(
         (message) =>
           message.selectionKey === selectedCampaignMessageId
       ) ?? null,
-    [campaignMessages, selectedCampaignMessageId]
+    [visibleCampaignMessages, selectedCampaignMessageId]
   );
 
   const selectedFlowFirstMessage = useMemo(() => {
@@ -1612,7 +2368,8 @@ export default function CreateCampaignModal({
 
     const flowMessages = campaignMessages.filter(
       (message) =>
-        message.automationFlowId === selectedCampaignFlow.id
+        message.automationFlowId === selectedCampaignFlow.id &&
+        (!message.platform || message.platform === selectedOutreachPlatform)
     );
 
     if (selectedCampaignFlow.firstMessageId) {
@@ -1625,28 +2382,65 @@ export default function CreateCampaignModal({
     }
 
     return flowMessages[0] ?? null;
-  }, [campaignMessages, selectedCampaignFlow]);
+  }, [
+    campaignMessages,
+    selectedCampaignFlow,
+    selectedOutreachPlatform,
+  ]);
 
   const createFlow = () => {
     router.push("/automation");
   };
 
   const createMessage = () => {
-    router.push("/automation/messages");
+    router.push("/admin/messaging");
   };
 
   const effectiveTargetedLeadsValue = selectedLeadIds.size;
 
+  const selectOutreachPlatform = (platform: OutreachPlatform) => {
+    if (platform === selectedOutreachPlatform) return;
+
+    setSelectedOutreachPlatform(platform);
+    setLeadSearch("");
+    setSelectedCampaignFlowId("");
+    setSelectedCampaignMessageId("");
+    setWizardError("");
+
+    setSelectedLeadIds(
+      new Set(
+        prospects
+          .filter(
+            (lead) =>
+              lead.platform === platform &&
+              isLeadAvailableForCampaign(lead)
+          )
+          .map((lead) => lead.id)
+      )
+    );
+
+    leadSelectionInitializedRef.current = true;
+  };
+
   const selectedProspects = useMemo(
-    () => prospects.filter((lead) => selectedLeadIds.has(lead.id)),
-    [prospects, selectedLeadIds]
+    () =>
+      prospects.filter(
+        (lead) =>
+          lead.platform === selectedOutreachPlatform &&
+          selectedLeadIds.has(lead.id)
+      ),
+    [prospects, selectedLeadIds, selectedOutreachPlatform]
   );
 
   const filteredProspects = useMemo(() => {
     const q = leadSearch.trim().toLowerCase();
-    if (!q) return prospects;
+    const platformProspects = prospects.filter(
+      (lead) => lead.platform === selectedOutreachPlatform
+    );
 
-    return prospects.filter((lead) =>
+    if (!q) return platformProspects;
+
+    return platformProspects.filter((lead) =>
       [
         lead.redditUsername,
         lead.displayName,
@@ -1657,7 +2451,7 @@ export default function CreateCampaignModal({
         .toLowerCase()
         .includes(q)
     );
-  }, [prospects, leadSearch]);
+  }, [prospects, leadSearch, selectedOutreachPlatform]);
 
   const toggleLeadSelection = (lead: CampaignLeadOption) => {
     if (!isLeadAvailableForCampaign(lead)) return;
@@ -1960,7 +2754,7 @@ export default function CreateCampaignModal({
             campaignTerm.trim() ||
             campaignContent.trim() ||
             campaignMedium.trim() ||
-            "Reddit customer acquisition campaign",
+            `${CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} customer acquisition campaign`,
 
           campaignAudienceType: selectedAudienceType,
           campaignScope: isTargetedCampaign ? "specific_people" : "open",
@@ -2139,35 +2933,80 @@ export default function CreateCampaignModal({
         "europe-west1"
       );
 
-      const runCampaignOutreachNow =
-        httpsCallable<
-          {
-            organisationId: string;
-            workspaceId: string;
-            campaignId: string;
-          },
-          {
-            sent?: boolean;
-            sentCount?: number;
-            reason?: string;
-            campaignId?: string;
-          }
-        >(
-          functions,
-          "runRedditCampaignOutreachNow"
+      if (selectedOutreachPlatform === "reddit") {
+        const runCampaignOutreachNow =
+          httpsCallable<
+            {
+              organisationId: string;
+              workspaceId: string;
+              campaignId: string;
+            },
+            {
+              sent?: boolean;
+              sentCount?: number;
+              reason?: string;
+              campaignId?: string;
+            }
+          >(
+            functions,
+            "runRedditCampaignOutreachNow"
+          );
+
+        const immediateResult =
+          await runCampaignOutreachNow({
+            organisationId,
+            workspaceId,
+            campaignId,
+          });
+
+        console.info(
+          "[Bantico Campaigns] Immediate first Reddit outreach result:",
+          immediateResult.data
+        );
+      } else if (selectedOutreachPlatform === "x") {
+        const xFunctions = getFunctions(
+          getApp(),
+          "europe-west3"
         );
 
-      const immediateResult =
-        await runCampaignOutreachNow({
-          organisationId,
-          workspaceId,
-          campaignId,
-        });
+        const runXCampaignOutreachNow =
+          httpsCallable<
+            {
+              organisationId: string;
+              workspaceId: string;
+              campaignId: string;
+            },
+            {
+              sent?: boolean;
+              sentCount?: number;
+              reason?: string;
+              campaignId?: string;
+              leadId?: string;
+              xUsername?: string;
+              retryAfterMs?: number;
+              nextOutreachInMs?: number;
+            }
+          >(
+            xFunctions,
+            "runXCampaignOutreachNow"
+          );
 
-      console.info(
-        "[Bantico Campaigns] Immediate first outreach result:",
-        immediateResult.data
-      );
+        const immediateResult =
+          await runXCampaignOutreachNow({
+            organisationId,
+            workspaceId,
+            campaignId,
+          });
+
+        console.info(
+          "[Bantico Campaigns] Immediate first X outreach result:",
+          immediateResult.data
+        );
+      } else {
+        console.info(
+          `[Bantico Campaigns] ${CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} campaign created. Immediate sender is not wired here yet.`
+        );
+      }
 
       resetWizard();
       onCreated();
@@ -2380,7 +3219,7 @@ export default function CreateCampaignModal({
                         transition={CONTENT_TRANSITION}
                         className="flex flex-col items-center gap-2.5"
                       >
-                        <div className="h-10 w-12 rounded-full border border-[#FCDDF6] text-brand flex items-center justify-center mx-auto">
+                        <div className="h-10 w-12 rounded-full border border-brand text-brand flex items-center justify-center mx-auto">
                           <AlignHorizontalJustifyStart />
                         </div>
 
@@ -2572,11 +3411,63 @@ export default function CreateCampaignModal({
                               </h2>
 
                               <p className="text-zinc-600 max-w-xs text-center text-balance">
-                                Choose which Reddit prospects Bantico should
+                                Choose the channel and which {CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} prospects Bantico should
                                 include in this outreach campaign.
                               </p>
 
                               <div className="w-full pt-1">
+                                <div className="mb-3 flex items-center justify-between gap-3">
+                                  <div className="text-left text-[12px] font-medium text-zinc-500">
+                                    Channel
+                                  </div>
+
+                                  <div
+                                    className="relative inline-flex h-8 shrink-0 items-center rounded-full bg-black/[0.04] p-[2px]"
+                                    role="group"
+                                    aria-label="Outreach channel"
+                                  >
+                                    <span
+                                      className="pointer-events-none absolute left-[2px] top-[2px] h-7 w-7 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.10),0_0_0_1px_rgba(0,0,0,0.04)] transition-transform duration-200"
+                                      style={{
+                                        transform: `translateX(${
+                                          selectedOutreachPlatform === "reddit"
+                                            ? 0
+                                            : selectedOutreachPlatform === "linkedin"
+                                              ? 28
+                                              : 56
+                                        }px)`,
+                                      }}
+                                      aria-hidden="true"
+                                    />
+
+                                    {(
+                                      ["reddit", "linkedin", "x"] as OutreachPlatform[]
+                                    ).map((platform) => (
+                                      <button
+                                        key={platform}
+                                        type="button"
+                                        title={CAMPAIGN_PLATFORM_LABELS[platform]}
+                                        aria-label={`${CAMPAIGN_PLATFORM_LABELS[platform]} outreach`}
+                                        aria-pressed={
+                                          selectedOutreachPlatform === platform
+                                        }
+                                        onClick={() =>
+                                          selectOutreachPlatform(platform)
+                                        }
+                                        className="relative z-10 flex h-7 w-7 items-center justify-center rounded-full"
+                                      >
+                                        <img
+                                          src={CAMPAIGN_PLATFORM_LOGOS[platform]}
+                                          alt={`${CAMPAIGN_PLATFORM_LABELS[platform]} logo`}
+                                          className="h-[15px] w-[15px] rounded-full object-cover"
+                                          referrerPolicy="no-referrer"
+                                          loading="eager"
+                                        />
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
                                 {campaignAudienceType === "targeted" ? (
                                   <div className="mb-3">
                                     <div className="mb-2 flex items-center justify-between gap-3">
@@ -2613,7 +3504,7 @@ export default function CreateCampaignModal({
                                             </div>
                                           ) : filteredProspects.length === 0 ? (
                                             <div className="px-3.5 py-5 text-center text-[12px] text-zinc-400">
-                                              No prospects found in Leads.
+                                              No {CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} prospects found in Leads.
                                             </div>
                                           ) : (
                                             filteredProspects.map((lead) => {
@@ -2637,20 +3528,46 @@ export default function CreateCampaignModal({
                                                   }`}
                                                 >
                                                   <img
-                                                    src={
-                                                      lead.avatarUrl ||
-                                                      getRedditFallbackAvatar(
-                                                        lead.redditUsername
-                                                      )
-                                                    }
-                                                    alt={`u/${lead.redditUsername}`}
-                                                    title={`u/${lead.redditUsername}`}
+                                                    src={getCampaignLeadAvatar(
+                                                      lead
+                                                    )}
+                                                    alt={getCampaignLeadHandle(
+                                                      lead
+                                                    )}
+                                                    title={getCampaignLeadHandle(
+                                                      lead
+                                                    )}
                                                     className="h-7 w-7 shrink-0 rounded-full bg-zinc-100 object-cover"
                                                     referrerPolicy="no-referrer"
                                                     loading="lazy"
                                                     decoding="async"
                                                     onError={(event) => {
-                                                      event.currentTarget.src =
+                                                      const image =
+                                                        event.currentTarget;
+
+                                                      image.onerror = null;
+
+                                                      if (
+                                                        lead.platform ===
+                                                        "x"
+                                                      ) {
+                                                        const fallback =
+                                                          getXFallbackAvatar(
+                                                            lead.redditUsername
+                                                          );
+
+                                                        if (
+                                                          fallback &&
+                                                          image.src !==
+                                                            fallback
+                                                        ) {
+                                                          image.src =
+                                                            fallback;
+                                                          return;
+                                                        }
+                                                      }
+
+                                                      image.src =
                                                         getRedditFallbackAvatar(
                                                           lead.redditUsername
                                                         );
@@ -2865,10 +3782,10 @@ export default function CreateCampaignModal({
                                 <div>
                                   <div className="mb-2 flex items-center justify-between gap-3">
                                     <FieldLabel>Message</FieldLabel>
-                                    {campaignMessages.length > 0 ? (
+                                    {visibleCampaignMessages.length > 0 ? (
                                       <span className="text-[11px] text-zinc-400">
-                                        {campaignMessages.length}{" "}
-                                        {campaignMessages.length === 1
+                                        {visibleCampaignMessages.length}{" "}
+                                        {visibleCampaignMessages.length === 1
                                           ? "message"
                                           : "messages"}
                                       </span>
@@ -2877,18 +3794,18 @@ export default function CreateCampaignModal({
 
                                   <div className="flex flex-col rounded-lg bg-zinc-100 p-1 gap-1">
                                     <div className="overflow-hidden rounded-[8px] bg-white">
-                                      {campaignMessagesLoading ? (
+                                      {messagingComponentMessagesLoading ? (
                                         <div className="px-3.5 py-4 text-center text-[12px] text-zinc-400">
                                           Loading messages…
                                         </div>
-                                      ) : campaignMessagesError ? (
+                                      ) : messagingComponentMessagesError ? (
                                         <div className="px-3.5 py-4 text-center text-[12px] text-red-500">
-                                          {campaignMessagesError}
+                                          {messagingComponentMessagesError}
                                         </div>
-                                      ) : campaignMessages.length > 0 ? (
+                                      ) : visibleCampaignMessages.length > 0 ? (
                                         <>
                                           <div className="max-h-[180px] overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                                            {campaignMessages.map((message) => {
+                                            {visibleCampaignMessages.map((message) => {
                                               const selected =
                                                 selectedCampaignMessageId ===
                                                 message.selectionKey;
@@ -2898,6 +3815,16 @@ export default function CreateCampaignModal({
                                                   key={message.selectionKey}
                                                   type="button"
                                                   onClick={() => {
+                                                    if (
+                                                      message.platform &&
+                                                      message.platform !==
+                                                        selectedOutreachPlatform
+                                                    ) {
+                                                      selectOutreachPlatform(
+                                                        message.platform
+                                                      );
+                                                    }
+
                                                     setSelectedCampaignMessageId(
                                                       message.selectionKey
                                                     );
@@ -2906,20 +3833,34 @@ export default function CreateCampaignModal({
                                                   className="flex w-full items-center gap-3 border-b border-zinc-100 bg-white px-3 py-2.5 text-left transition-colors last:border-none hover:bg-white"
                                                 >
                                                   <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-500">
-                                                    <svg
-                                                      width="14"
-                                                      height="14"
-                                                      viewBox="0 0 16 16"
-                                                      fill="none"
-                                                      aria-hidden="true"
-                                                    >
-                                                      <path
-                                                        d="M3 4.25C3 3.55964 3.55964 3 4.25 3H11.75C12.4404 3 13 3.55964 13 4.25V9.75C13 10.4404 12.4404 11 11.75 11H7L4 13V11H4.25C3.55964 11 3 10.4404 3 9.75V4.25Z"
-                                                        stroke="currentColor"
-                                                        strokeWidth="1.3"
-                                                        strokeLinejoin="round"
+                                                    {message.platform ? (
+                                                      <img
+                                                        src={
+                                                          CAMPAIGN_PLATFORM_LOGOS[
+                                                            message.platform
+                                                          ]
+                                                        }
+                                                        alt={`${CAMPAIGN_PLATFORM_LABELS[message.platform]} logo`}
+                                                        className="h-[15px] w-[15px] rounded-full object-cover"
+                                                        referrerPolicy="no-referrer"
+                                                        loading="eager"
                                                       />
-                                                    </svg>
+                                                    ) : (
+                                                      <svg
+                                                        width="14"
+                                                        height="14"
+                                                        viewBox="0 0 16 16"
+                                                        fill="none"
+                                                        aria-hidden="true"
+                                                      >
+                                                        <path
+                                                          d="M3 4.25C3 3.55964 3.55964 3 4.25 3H11.75C12.4404 3 13 3.55964 13 4.25V9.75C13 10.4404 12.4404 11 11.75 11H7L4 13V11H4.25C3.55964 11 3 10.4404 3 9.75V4.25Z"
+                                                          stroke="currentColor"
+                                                          strokeWidth="1.3"
+                                                          strokeLinejoin="round"
+                                                        />
+                                                      </svg>
+                                                    )}
                                                   </span>
 
                                                   <span className="min-w-0 flex-1">
@@ -2974,10 +3915,10 @@ export default function CreateCampaignModal({
                                           </span>
                                           <span className="min-w-0 flex-1">
                                             <span className="block text-[13px] font-medium text-zinc-900">
-                                              Create message
+                                              Add message in Messaging
                                             </span>
                                             <span className="block text-[11px] text-zinc-400">
-                                              Create a standalone outreach message.
+                                              Save a reusable message, then use it in a campaign.
                                             </span>
                                           </span>
                                           <ChevronRightIcon />

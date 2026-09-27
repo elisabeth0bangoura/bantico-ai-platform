@@ -17,51 +17,8 @@ import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
-const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 250;
-
-function findDesktopSidebar(): HTMLElement | null {
-  if (typeof document === "undefined") {
-    return null;
-  }
-
-  // Prefer the real Bantico desktop sidebar marker.
-  const markedSidebar =
-    document.querySelector<HTMLElement>(
-      '[data-bantico-desktop-sidebar="true"]',
-    );
-
-  if (markedSidebar) {
-    return markedSidebar;
-  }
-
-  // Fallback for older sidebar versions and the settings sidebar.
-  const sidebars = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      "aside",
-    ),
-  );
-
-  return (
-    sidebars.find((element) => {
-      const styles =
-        window.getComputedStyle(
-          element,
-        );
-
-      const rect =
-        element.getBoundingClientRect();
-
-      return (
-        styles.position === "fixed" &&
-        styles.display !== "none" &&
-        styles.visibility !==
-          "hidden" &&
-        rect.left <= 1 &&
-        rect.width > 0
-      );
-    }) ?? null
-  );
-}
+const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
+const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
 function PlatformShell({
   children,
@@ -100,7 +57,9 @@ function PlatformShell({
     sidebarWidth,
     setSidebarWidth,
   ] = useState(
-    DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+    isSettingsRoute
+      ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
+      : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
   );
 
   /**
@@ -176,187 +135,44 @@ function PlatformShell({
    * sits directly beside it.
    */
   useLayoutEffect(() => {
-    let activeSidebar:
-      | HTMLElement
-      | null = null;
-
-    let sidebarResizeObserver:
-      | ResizeObserver
-      | null = null;
-
-    let bodyMutationObserver:
-      | MutationObserver
-      | null = null;
-
-    const setMeasuredWidth = (
-      nextWidth: number,
-    ) => {
-      const safeWidth =
-        window.innerWidth <
-        DESKTOP_BREAKPOINT
-          ? 0
-          : Math.max(
-              0,
-              Math.round(
-                nextWidth ||
-                  DEFAULT_DESKTOP_SIDEBAR_WIDTH,
-              ),
-            );
+    /**
+     * The main platform layout always reserves ONLY the collapsed 48px rail.
+     *
+     * When MainSidebar expands to 13rem (hovered or pinned), it stays fixed
+     * above the page as an overlay. It must never change this margin/width,
+     * otherwise the entire platform jumps sideways.
+     *
+     * Settings is the one exception because it has its own permanent 250px
+     * sidebar and should keep reserving that space.
+     */
+    const updateReservedSidebarWidth = () => {
+      if (window.innerWidth < DESKTOP_BREAKPOINT) {
+        setSidebarWidth(0);
+        return;
+      }
 
       setSidebarWidth(
-        (currentWidth) =>
-          currentWidth === safeWidth
-            ? currentWidth
-            : safeWidth,
+        isSettingsRoute
+          ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
+          : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
       );
     };
 
-    const measure = () => {
-      if (
-        window.innerWidth <
-        DESKTOP_BREAKPOINT
-      ) {
-        setMeasuredWidth(0);
-        return;
-      }
-
-      const sidebar =
-        findDesktopSidebar();
-
-      if (!sidebar) {
-        setMeasuredWidth(
-          DEFAULT_DESKTOP_SIDEBAR_WIDTH,
-        );
-        return;
-      }
-
-      const rect =
-        sidebar.getBoundingClientRect();
-
-      setMeasuredWidth(
-        rect.width,
-      );
-    };
-
-    const attachToSidebar = () => {
-      const nextSidebar =
-        findDesktopSidebar();
-
-      if (!nextSidebar) {
-        activeSidebar = null;
-
-        sidebarResizeObserver?.disconnect();
-
-        sidebarResizeObserver =
-          null;
-
-        measure();
-
-        return false;
-      }
-
-      if (
-        activeSidebar ===
-          nextSidebar &&
-        sidebarResizeObserver
-      ) {
-        measure();
-
-        return true;
-      }
-
-      activeSidebar =
-        nextSidebar;
-
-      sidebarResizeObserver?.disconnect();
-
-      sidebarResizeObserver =
-        new ResizeObserver(
-          measure,
-        );
-
-      sidebarResizeObserver.observe(
-        nextSidebar,
-      );
-
-      measure();
-
-      return true;
-    };
-
-    attachToSidebar();
-
-    bodyMutationObserver =
-      new MutationObserver(() => {
-        if (
-          !activeSidebar ||
-          !activeSidebar.isConnected
-        ) {
-          attachToSidebar();
-
-          return;
-        }
-
-        measure();
-      });
-
-    bodyMutationObserver.observe(
-      document.body,
-      {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: [
-          "class",
-          "style",
-        ],
-      },
-    );
-
-    const frame =
-      window.requestAnimationFrame(
-        () => {
-          attachToSidebar();
-          measure();
-        },
-      );
-
-    const settleTimer =
-      window.setTimeout(
-        () => {
-          attachToSidebar();
-          measure();
-        },
-        240,
-      );
+    updateReservedSidebarWidth();
 
     window.addEventListener(
       "resize",
-      measure,
-      {
-        passive: true,
-      },
+      updateReservedSidebarWidth,
+      { passive: true },
     );
 
     return () => {
-      window.cancelAnimationFrame(
-        frame,
-      );
-
-      window.clearTimeout(
-        settleTimer,
-      );
-
       window.removeEventListener(
         "resize",
-        measure,
+        updateReservedSidebarWidth,
       );
-
-      sidebarResizeObserver?.disconnect();
-
-      bodyMutationObserver?.disconnect();
     };
-  }, [pathname]);
+  }, [isSettingsRoute]);
 
   return (
     <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-white text-[#252525]">
@@ -401,7 +217,6 @@ function PlatformShell({
         className={[
           "bantico-platform-main",
           "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px] md:pt-0",
-          "transition-[margin-left,width] duration-[220ms] ease-[cubic-bezier(0.16,1,0.3,1)]",
         ].join(" ")}
         style={
           {

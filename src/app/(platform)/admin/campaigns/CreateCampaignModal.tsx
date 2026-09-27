@@ -10,7 +10,7 @@ import React, {
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
-import { AlignHorizontalJustifyStart, AlertCircle, ChevronDownIcon } from "lucide-react";
+import { AlignHorizontalJustifyStart, AlertCircle } from "lucide-react";
 import type { User } from "firebase/auth";
 import {
   collection,
@@ -27,7 +27,6 @@ import {
 } from "firebase/functions";
 
 import { db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../WorkspaceContext";
 
 export type CampaignAudienceType = "open" | "targeted";
 
@@ -53,12 +52,107 @@ type CampaignLeadOption = {
   redditUsername: string;
   displayName: string;
   avatarUrl: string;
+  platform: "reddit" | "linkedin" | "x" | "";
   matchScore: number;
   whyTheyMatch: string;
   signal: string;
   campaignId: string;
   outreachStatus: string;
 };
+
+type OutreachPlatform = "reddit" | "linkedin" | "x";
+
+const CAMPAIGN_PLATFORM_LOGOS: Record<OutreachPlatform, string> = {
+  reddit: "https://cdn.brandfetch.io/reddit.com/w/64/h/64",
+  linkedin: "https://cdn.brandfetch.io/linkedin.com/w/64/h/64",
+  x: "https://cdn.brandfetch.io/x.com/w/64/h/64",
+};
+
+const CAMPAIGN_PLATFORM_LABELS: Record<OutreachPlatform, string> = {
+  reddit: "Reddit",
+  linkedin: "LinkedIn",
+  x: "X",
+};
+
+function CampaignPlatformLogo({
+  platform,
+  size = 16,
+}: {
+  platform: OutreachPlatform;
+  size?: number;
+}) {
+  if (platform === "reddit") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        className="shrink-0"
+      >
+        <circle cx="12" cy="12" r="11" fill="#FF4500" />
+        <path
+          d="M7.3 12.3c0-2 2.1-3.6 4.7-3.6s4.7 1.6 4.7 3.6-2.1 3.7-4.7 3.7-4.7-1.7-4.7-3.7Z"
+          fill="#fff"
+        />
+        <circle cx="9.8" cy="12.2" r="1" fill="#FF4500" />
+        <circle cx="14.2" cy="12.2" r="1" fill="#FF4500" />
+        <path
+          d="M9.6 14c.7.5 1.5.7 2.4.7s1.7-.2 2.4-.7"
+          fill="none"
+          stroke="#FF4500"
+          strokeWidth="1.1"
+          strokeLinecap="round"
+        />
+        <path
+          d="M12.3 8.7 13 6.1l2 .4"
+          fill="none"
+          stroke="#fff"
+          strokeWidth="1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="15.7" cy="6.7" r="1.15" fill="#fff" />
+      </svg>
+    );
+  }
+
+  if (platform === "linkedin") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        className="shrink-0"
+      >
+        <circle cx="12" cy="12" r="11" fill="#0A66C2" />
+        <rect x="7.2" y="10.1" width="2.1" height="6.5" rx=".35" fill="#fff" />
+        <circle cx="8.25" cy="7.7" r="1.2" fill="#fff" />
+        <path
+          d="M11 10.1h2v.9c.7-.8 1.5-1.2 2.6-1.2 2 0 3.2 1.3 3.2 3.8v3h-2.1v-2.8c0-1.4-.5-2.1-1.6-2.1-1.2 0-1.9.8-1.9 2.4v2.5H11v-6.5Z"
+          fill="#fff"
+        />
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <circle cx="12" cy="12" r="11" fill="#000" />
+      <path
+        d="M7.1 6.9h3.2l2.4 3.2 2.8-3.2h1.4l-3.6 4.2 4.4 6h-3.2l-2.8-3.8-3.2 3.8H7l4-4.8-3.9-5.4Zm2.1 1.1 6 8h1.3l-6-8H9.2Z"
+        fill="#fff"
+      />
+    </svg>
+  );
+}
 
 type CampaignMessageOption = {
   id: string;
@@ -69,6 +163,7 @@ type CampaignMessageOption = {
   body: string;
   type: "outreach" | "conversation";
   context: "post" | "comment" | "reply" | "follow-up";
+  platform: OutreachPlatform | "";
   active: boolean;
 };
 
@@ -103,17 +198,40 @@ function normalizeLeadAvatarUrl(value: unknown) {
 }
 
 function readLeadAvatarUrl(data: Record<string, unknown>) {
+  const author =
+    data.author &&
+    typeof data.author === "object" &&
+    !Array.isArray(data.author)
+      ? (data.author as Record<string, unknown>)
+      : {};
+
   const directCandidates = [
     data.avatarUrl,
+    data.authorAvatarUrl,
     data.avatar,
     data.profileImage,
     data.profileImageUrl,
+    data.profile_image_url,
     data.profilePicture,
     data.profilePictureUrl,
+    data.profile_picture_url,
+    data.publicPictureUrl,
+    data.public_picture_url,
+    data.authorPicture,
+    data.authorPictureUrl,
     data.iconImg,
     data.icon_img,
     data.snoovatarImg,
     data.snoovatar_img,
+
+    author.avatarUrl,
+    author.avatar_url,
+    author.profileImageUrl,
+    author.profile_image_url,
+    author.profilePictureUrl,
+    author.profile_picture_url,
+    author.picture,
+    author.image,
   ];
 
   for (const candidate of directCandidates) {
@@ -124,6 +242,71 @@ function readLeadAvatarUrl(data: Record<string, unknown>) {
   return "";
 }
 
+function readLeadPlatform(
+  data: Record<string, unknown>
+): "reddit" | "linkedin" | "x" | "" {
+  const raw = readLeadString(
+    data.platform ||
+      data.sourcePlatform ||
+      data.channel ||
+      data.source ||
+      data.provider
+  ).toLowerCase();
+
+  const sourceUrl = readLeadString(
+    data.sourceUrl ||
+      data.url ||
+      data.profileUrl ||
+      data.authorProfileUrl
+  ).toLowerCase();
+
+  if (
+    raw === "x" ||
+    raw === "twitter" ||
+    raw.includes("twitter") ||
+    raw.includes("x.com") ||
+    sourceUrl.includes("x.com/") ||
+    sourceUrl.includes("twitter.com/")
+  ) {
+    return "x";
+  }
+
+  if (
+    raw === "linkedin" ||
+    raw.includes("linkedin") ||
+    sourceUrl.includes("linkedin.com/")
+  ) {
+    return "linkedin";
+  }
+
+  if (
+    raw === "reddit" ||
+    raw.includes("reddit") ||
+    sourceUrl.includes("reddit.com/")
+  ) {
+    return "reddit";
+  }
+
+  return "";
+}
+
+function normalizeLeadUsername(value: unknown) {
+  return readLeadString(value)
+    .replace(/^@+/, "")
+    .replace(/^u\//i, "")
+    .trim();
+}
+
+function getXFallbackAvatar(username: string) {
+  const normalized = normalizeLeadUsername(username);
+
+  if (!normalized) return "";
+
+  return `https://unavatar.io/x/${encodeURIComponent(
+    normalized
+  )}?fallback=false`;
+}
+
 function getRedditFallbackAvatar(username: string) {
   let hash = 0;
 
@@ -132,6 +315,28 @@ function getRedditFallbackAvatar(username: string) {
   }
 
   return `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${hash % 8}.png`;
+}
+
+function getCampaignLeadAvatar(lead: CampaignLeadOption) {
+  if (lead.avatarUrl) return lead.avatarUrl;
+
+  if (lead.platform === "x") {
+    return getXFallbackAvatar(lead.redditUsername);
+  }
+
+  return getRedditFallbackAvatar(lead.redditUsername);
+}
+
+function getCampaignLeadHandle(lead: CampaignLeadOption) {
+  if (lead.platform === "x") {
+    return `@${normalizeLeadUsername(lead.redditUsername)}`;
+  }
+
+  if (lead.platform === "reddit") {
+    return `u/${normalizeLeadUsername(lead.redditUsername)}`;
+  }
+
+  return lead.displayName || lead.redditUsername;
 }
 
 function isLeadAvailableForCampaign(lead: CampaignLeadOption) {
@@ -160,13 +365,11 @@ type CreateCampaignModalProps = {
   workspaceReady?: boolean;
 
   /**
-   * Admin-only base selection.
-   * Normal customer/base mode can omit these props and the modal behaves
-   * exactly as before using organisationId + workspaceId from the caller.
+   * Admin-only base selector.
+   * Normal customer mode keeps using organisationId + workspaceId directly.
    */
   allowBaseSelection?: boolean;
   baseOptions?: CampaignBaseOption[];
-  baseOptionsLoading?: boolean;
   initialBaseKey?: string;
 
   ownerUidForReads?: string;
@@ -857,10 +1060,8 @@ export default function CreateCampaignModal({
   organisationId: organisationIdProp = "",
   workspaceId: workspaceIdProp = "",
   workspaceReady: workspaceReadyProp,
-  allowBaseSelection = false,
-  baseOptions = [],
-  baseOptionsLoading = false,
-  initialBaseKey = "",
+  ownerUidForReads: ownerUidForReadsProp = "",
+  workspaceIdForReads: workspaceIdForReadsProp = "",
   role: roleProp = "",
   accessScope: accessScopeProp = "",
   projectReady: projectReadyProp,
@@ -871,7 +1072,6 @@ export default function CreateCampaignModal({
   onCreated,
 }: CreateCampaignModalProps) {
   const router = useRouter();
-  const { enterCustomerBase } = useWorkspace();
 
   const defaultOrganisationId = useMemo(
     () => normalizeWorkspaceId(organisationIdProp),
@@ -883,104 +1083,8 @@ export default function CreateCampaignModal({
     [workspaceIdProp]
   );
 
-  const normalizedBaseOptions = useMemo(
-    () =>
-      baseOptions
-        .map((base) => ({
-          ...base,
-          organisationId: normalizeWorkspaceId(base.organisationId),
-          workspaceId: normalizeWorkspaceId(base.workspaceId),
-          name: String(base.name || "").trim() || "Untitled base",
-        }))
-        .filter((base) => base.organisationId && base.workspaceId),
-    [baseOptions]
-  );
-
-  const defaultBaseKey = useMemo(() => {
-    if (initialBaseKey) return initialBaseKey;
-
-    if (defaultOrganisationId && defaultWorkspaceId) {
-      return `${defaultOrganisationId}:${defaultWorkspaceId}`;
-    }
-
-    return "";
-  }, [defaultOrganisationId, defaultWorkspaceId, initialBaseKey]);
-
-  const [selectedBaseKey, setSelectedBaseKey] = useState(defaultBaseKey);
-
-  useEffect(() => {
-    if (!open) return;
-
-    if (!allowBaseSelection) {
-      setSelectedBaseKey(defaultBaseKey);
-      return;
-    }
-
-    setSelectedBaseKey((current) => {
-      if (
-        current &&
-        normalizedBaseOptions.some(
-          (base) =>
-            `${base.organisationId}:${base.workspaceId}` === current
-        )
-      ) {
-        return current;
-      }
-
-      if (
-        defaultBaseKey &&
-        normalizedBaseOptions.some(
-          (base) =>
-            `${base.organisationId}:${base.workspaceId}` === defaultBaseKey
-        )
-      ) {
-        return defaultBaseKey;
-      }
-
-      return "";
-    });
-  }, [
-    allowBaseSelection,
-    defaultBaseKey,
-    normalizedBaseOptions,
-    open,
-    resetKey,
-  ]);
-
-  const selectedBase = useMemo(
-    () =>
-      normalizedBaseOptions.find(
-        (base) =>
-          `${base.organisationId}:${base.workspaceId}` === selectedBaseKey
-      ) ?? null,
-    [normalizedBaseOptions, selectedBaseKey]
-  );
-
-  const [baseSearch, setBaseSearch] = useState("");
-
-  const filteredBaseOptions = useMemo(() => {
-    const query = baseSearch.trim().toLowerCase();
-
-    if (!query) return normalizedBaseOptions;
-
-    return normalizedBaseOptions.filter((base) =>
-      [base.name, base.email, base.country]
-        .filter(Boolean)
-        .some((value) =>
-          String(value).toLowerCase().includes(query)
-        )
-    );
-  }, [baseSearch, normalizedBaseOptions]);
-
-  const organisationId =
-    allowBaseSelection
-      ? selectedBase?.organisationId || ""
-      : defaultOrganisationId;
-
-  const workspaceId =
-    allowBaseSelection
-      ? selectedBase?.workspaceId || ""
-      : defaultWorkspaceId;
+  const organisationId = defaultOrganisationId;
+  const workspaceId = defaultWorkspaceId;
 
   const role = String(roleProp || "");
   const accessScope = String(accessScopeProp || "workspace");
@@ -1002,7 +1106,9 @@ export default function CreateCampaignModal({
   const [campaignAudienceType] =
     useState<CampaignAudienceType>("targeted");
   const [campaignName, setCampaignName] = useState("");
-  const campaignSource = "Reddit";
+  const [selectedOutreachPlatform, setSelectedOutreachPlatform] =
+    useState<OutreachPlatform>("reddit");
+  const campaignSource = CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform];
   const campaignMedium = "";
   const [campaignContent, setCampaignContent] = useState("");
   const [campaignTerm, setCampaignTerm] = useState("");
@@ -1045,12 +1151,12 @@ export default function CreateCampaignModal({
   const [savingCustomEvent, setSavingCustomEvent] = useState(false);
   const [submittingCampaign, setSubmittingCampaign] = useState(false);
   const [wizardError, setWizardError] = useState("");
-  const [baseMenuOpen, setBaseMenuOpen] = useState(false);
 
   const resetWizard = useCallback(() => {
     setWizardStep("intro");
     setWizardDirection(1);
     setCampaignName("");
+    setSelectedOutreachPlatform("reddit");
     setCampaignContent("");
     setCampaignTerm("");
     setProspects([]);
@@ -1067,8 +1173,6 @@ export default function CreateCampaignModal({
     setSelectedCampaignEvents([]);
     setEventSearch("");
     setWizardError("");
-    setBaseMenuOpen(false);
-    setBaseSearch("");
     setSubmittingCampaign(false);
     setSavingCustomEvent(false);
     setModalHeight("auto");
@@ -1085,9 +1189,9 @@ export default function CreateCampaignModal({
         ? Math.max(300, window.innerHeight - 28)
         : 760;
 
-    // Keep Campaign setup intentionally shorter so the modal starts
-    // scrolling around the Message section instead of growing almost
-    // the full height of the viewport.
+    // Keep Campaign setup intentionally shorter so the content
+    // starts scrolling around the Message section instead of
+    // expanding almost to the full viewport height.
     const detailsMaxHeight =
       typeof window !== "undefined"
         ? Math.max(
@@ -1154,14 +1258,6 @@ export default function CreateCampaignModal({
   }, [open, hasCampaigns, onClose]);
 
 
-  /*
-   * The modal's Prospects, Flows and Messages are always scoped to the
-   * effective organisationId/workspaceId above.
-   *
-   * In admin mode those IDs come from selectedBase. Therefore switching
-   * Bantico -> Snapbook.ai automatically unloads Bantico data and reloads
-   * Snapbook.ai Leads / AutomationFlows / Messages.
-   */
   useEffect(() => {
     if (!open || !organisationId || !workspaceId) {
       setProspects([]);
@@ -1192,24 +1288,56 @@ export default function CreateCampaignModal({
       (snapshot) => {
         const nextProspects = snapshot.docs
           .map((leadDocument) => {
-            const data = leadDocument.data() as Record<string, unknown>;
+            const data =
+              leadDocument.data() as Record<string, unknown>;
+
+            const platform =
+              readLeadPlatform(data);
+
             const redditUsername =
-              readLeadString(data.redditUsername) ||
-              readLeadString(data.username);
+              normalizeLeadUsername(
+                platform === "x"
+                  ? data.xUsername ||
+                      data.twitterUsername ||
+                      data.authorUsername ||
+                      data.username ||
+                      data.handle ||
+                      data.author ||
+                      data.redditUsername
+                  : data.redditUsername ||
+                      data.username ||
+                      data.authorUsername ||
+                      data.xUsername ||
+                      data.twitterUsername
+              );
+
+            const displayName =
+              readLeadString(data.displayName) ||
+              readLeadString(data.name) ||
+              readLeadString(data.fullName) ||
+              (redditUsername
+                ? platform === "x"
+                  ? `@${redditUsername}`
+                  : platform === "reddit"
+                    ? `u/${redditUsername}`
+                    : redditUsername
+                : platform === "x"
+                  ? "X prospect"
+                  : "Prospect");
 
             return {
               id: leadDocument.id,
               redditUsername,
-              displayName:
-                readLeadString(data.displayName) ||
-                (redditUsername ? `u/${redditUsername}` : "Reddit prospect"),
+              displayName,
               avatarUrl: readLeadAvatarUrl(data),
+              platform,
               matchScore: readLeadNumber(data.matchScore),
               whyTheyMatch: readLeadString(data.whyTheyMatch),
               signal: readLeadString(data.signal),
               campaignId: readLeadString(data.campaignId),
               outreachStatus:
-                readLeadString(data.outreachStatus) || "not_started",
+                readLeadString(data.outreachStatus) ||
+                "not_started",
             } satisfies CampaignLeadOption;
           })
           .filter((lead) => Boolean(lead.redditUsername))
@@ -1226,7 +1354,11 @@ export default function CreateCampaignModal({
           setSelectedLeadIds(
             new Set(
               nextProspects
-                .filter(isLeadAvailableForCampaign)
+                .filter(
+                  (lead) =>
+                    lead.platform === selectedOutreachPlatform &&
+                    isLeadAvailableForCampaign(lead)
+                )
                 .map((lead) => lead.id)
             )
           );
@@ -1241,7 +1373,13 @@ export default function CreateCampaignModal({
         );
       }
     );
-  }, [open, resetKey, organisationId, workspaceId]);
+  }, [
+    open,
+    resetKey,
+    organisationId,
+    workspaceId,
+    selectedOutreachPlatform,
+  ]);
 
   useEffect(() => {
     if (!open || !organisationId || !workspaceId) {
@@ -1392,8 +1530,14 @@ export default function CreateCampaignModal({
               legacyOrSeeded: _legacyOrSeeded,
               hasRealCreatedAt: _hasRealCreatedAt,
               ...flow
-            }) =>
-              flow satisfies CampaignFlowOption
+            }): CampaignFlowOption => ({
+              id: flow.id,
+              name: flow.name,
+              status: flow.status,
+              active: flow.active,
+              stepsCount: flow.stepsCount,
+              firstMessageId: flow.firstMessageId,
+            })
           )
           .sort((first, second) => {
             if (first.active !== second.active) {
@@ -1518,6 +1662,7 @@ export default function CreateCampaignModal({
                     body,
                     type,
                     context,
+                    platform: readLeadPlatform(data),
                     active:
                       data.active !== false &&
                       status !== "disabled" &&
@@ -1614,6 +1759,16 @@ export default function CreateCampaignModal({
     [campaignFlows, selectedCampaignFlowId]
   );
 
+  const visibleCampaignMessages = useMemo(
+    () =>
+      campaignMessages.filter(
+        (message) =>
+          !message.platform ||
+          message.platform === selectedOutreachPlatform
+      ),
+    [campaignMessages, selectedOutreachPlatform]
+  );
+
   /*
    * Flow and Message are mutually exclusive campaign choices.
    * A selected Flow owns its own message sequence, so the user
@@ -1621,11 +1776,11 @@ export default function CreateCampaignModal({
    */
   const selectedCampaignMessage = useMemo(
     () =>
-      campaignMessages.find(
+      visibleCampaignMessages.find(
         (message) =>
           message.selectionKey === selectedCampaignMessageId
       ) ?? null,
-    [campaignMessages, selectedCampaignMessageId]
+    [visibleCampaignMessages, selectedCampaignMessageId]
   );
 
   const selectedFlowFirstMessage = useMemo(() => {
@@ -1633,7 +1788,8 @@ export default function CreateCampaignModal({
 
     const flowMessages = campaignMessages.filter(
       (message) =>
-        message.automationFlowId === selectedCampaignFlow.id
+        message.automationFlowId === selectedCampaignFlow.id &&
+        (!message.platform || message.platform === selectedOutreachPlatform)
     );
 
     if (selectedCampaignFlow.firstMessageId) {
@@ -1646,73 +1802,65 @@ export default function CreateCampaignModal({
     }
 
     return flowMessages[0] ?? null;
-  }, [campaignMessages, selectedCampaignFlow]);
-
-  const enterSelectedCustomerBase = () => {
-    if (!selectedBase) {
-      setWizardError("Select a customer base first.");
-      return false;
-    }
-
-    /*
-     * Use the exact same routing/context mechanism as the Customer Bases page:
-     *
-     * 1. enterCustomerBase(...) switches WorkspaceContext to the selected
-     *    customer's Organisation + WorkSpace.
-     * 2. Then navigate to the NORMAL product route.
-     *
-     * This is important because /admin/automation/flow does not exist.
-     * Once a Bantico operator enters a customer base, the app should behave
-     * exactly like that base's normal workspace.
-     */
-    const entered = enterCustomerBase({
-      organisationId: selectedBase.organisationId,
-      workspaceId: selectedBase.workspaceId,
-      companyName: selectedBase.name,
-    });
-
-    if (!entered) {
-      setWizardError(`Could not open ${selectedBase.name}.`);
-      return false;
-    }
-
-    return true;
-  };
+  }, [
+    campaignMessages,
+    selectedCampaignFlow,
+    selectedOutreachPlatform,
+  ]);
 
   const createFlow = () => {
-    if (allowBaseSelection) {
-      if (!enterSelectedCustomerBase()) return;
-
-      router.push("/automation");
-      return;
-    }
-
     router.push("/automation");
   };
 
   const createMessage = () => {
-    if (allowBaseSelection) {
-      if (!enterSelectedCustomerBase()) return;
-
-      router.push("/automation");
-      return;
-    }
-
-    router.push("/automation");
+    router.push("/automation/messages");
   };
 
   const effectiveTargetedLeadsValue = selectedLeadIds.size;
 
+  const selectOutreachPlatform = (platform: OutreachPlatform) => {
+    if (platform === selectedOutreachPlatform) return;
+
+    setSelectedOutreachPlatform(platform);
+    setLeadSearch("");
+    setSelectedCampaignFlowId("");
+    setSelectedCampaignMessageId("");
+    setWizardError("");
+
+    setSelectedLeadIds(
+      new Set(
+        prospects
+          .filter(
+            (lead) =>
+              lead.platform === platform &&
+              isLeadAvailableForCampaign(lead)
+          )
+          .map((lead) => lead.id)
+      )
+    );
+
+    leadSelectionInitializedRef.current = true;
+  };
+
   const selectedProspects = useMemo(
-    () => prospects.filter((lead) => selectedLeadIds.has(lead.id)),
-    [prospects, selectedLeadIds]
+    () =>
+      prospects.filter(
+        (lead) =>
+          lead.platform === selectedOutreachPlatform &&
+          selectedLeadIds.has(lead.id)
+      ),
+    [prospects, selectedLeadIds, selectedOutreachPlatform]
   );
 
   const filteredProspects = useMemo(() => {
     const q = leadSearch.trim().toLowerCase();
-    if (!q) return prospects;
+    const platformProspects = prospects.filter(
+      (lead) => lead.platform === selectedOutreachPlatform
+    );
 
-    return prospects.filter((lead) =>
+    if (!q) return platformProspects;
+
+    return platformProspects.filter((lead) =>
       [
         lead.redditUsername,
         lead.displayName,
@@ -1723,7 +1871,7 @@ export default function CreateCampaignModal({
         .toLowerCase()
         .includes(q)
     );
-  }, [prospects, leadSearch]);
+  }, [prospects, leadSearch, selectedOutreachPlatform]);
 
   const toggleLeadSelection = (lead: CampaignLeadOption) => {
     if (!isLeadAvailableForCampaign(lead)) return;
@@ -1779,14 +1927,12 @@ export default function CreateCampaignModal({
         description: normalizedEventSearch,
       }
     : null;
+
   const canContinueFromIntro = true;
 
   const canContinueFromName = campaignName.trim().length > 0;
 
-  const canContinueFromDetails =
-    (!allowBaseSelection ||
-      (!baseOptionsLoading && Boolean(selectedBase))) &&
-    selectedLeadIds.size > 0;
+  const canContinueFromDetails = selectedLeadIds.size > 0;
 
   const canContinueFromEvents = campaignName.trim().length > 0;
 
@@ -1948,11 +2094,6 @@ export default function CreateCampaignModal({
     }
 
     if (wizardStep === "details") {
-      if (allowBaseSelection && !selectedBase) {
-        setWizardError("Select a customer base for this campaign.");
-        return;
-      }
-
       if (!canContinueFromDetails || !canCreateCampaign) return;
     }
 
@@ -2024,7 +2165,7 @@ export default function CreateCampaignModal({
             campaignTerm.trim() ||
             campaignContent.trim() ||
             campaignMedium.trim() ||
-            "Reddit customer acquisition campaign",
+            `${CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} customer acquisition campaign`,
 
           campaignAudienceType: selectedAudienceType,
           campaignScope: isTargetedCampaign ? "specific_people" : "open",
@@ -2325,6 +2466,7 @@ export default function CreateCampaignModal({
     wizardError,
     campaignAudienceType,
     selectedLeadIds.size,
+    selectedOutreachPlatform,
     filteredProspects.length,
     campaignFlows.length,
     selectedCampaignFlowId,
@@ -2358,6 +2500,7 @@ export default function CreateCampaignModal({
     wizardError,
     campaignAudienceType,
     selectedLeadIds.size,
+    selectedOutreachPlatform,
     filteredProspects.length,
     campaignFlows.length,
     selectedCampaignFlowId,
@@ -2389,7 +2532,7 @@ export default function CreateCampaignModal({
               onClose();
             }
           }}
-          className="fixed inset-0 z-[9999] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
+          className="fixed inset-0 z-[80] flex items-center justify-center overflow-visible bg-white/18 px-3 py-4 backdrop-blur-[3px] sm:px-4"
         >
           <motion.div
             data-open=""
@@ -2444,7 +2587,7 @@ export default function CreateCampaignModal({
                         transition={CONTENT_TRANSITION}
                         className="flex flex-col items-center gap-2.5"
                       >
-                        <div className="h-10 w-12 rounded-full border border-[#FCDDF6] text-brand flex items-center justify-center mx-auto">
+                        <div className="h-10 w-12 rounded-full border border-brand text-brand flex items-center justify-center mx-auto">
                           <AlignHorizontalJustifyStart />
                         </div>
 
@@ -2459,6 +2602,7 @@ export default function CreateCampaignModal({
                           posts, replies, email, DMs, and shared links. Measure
                           what happened after the click.
                         </p>
+
 
                       </motion.div>
                     )}
@@ -2475,9 +2619,7 @@ export default function CreateCampaignModal({
                         className="flex w-full flex-col items-center gap-2.5"
                       >
                         <WizardPill>
-                          {allowBaseSelection && selectedBase
-                            ? `Create for ${selectedBase.name}`
-                            : "Create campaign"}
+                          Create campaign
                         </WizardPill>
 
                         <h2 className="text-xl mt-1 text-center text-zinc-950 leading-tight font-normal text-balance">
@@ -2534,223 +2676,67 @@ export default function CreateCampaignModal({
                               className="flex w-full flex-col items-center gap-2.5"
                             >
                               <WizardPill>
-                                  {allowBaseSelection && selectedBase
-                                    ? `Create for ${selectedBase.name}`
-                                    : "Create campaign"}
-                                </WizardPill>
+                                Create campaign
+                              </WizardPill>
 
                               <h2 className="text-xl text-center text-zinc-950 leading-tight font-medium text-balance">
                                 Campaign setup
                               </h2>
 
                               <p className="text-zinc-600 max-w-xs text-center text-balance">
-                                Choose which Reddit prospects Bantico should
+                                Choose the channel and which {CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} prospects Bantico should
                                 include in this outreach campaign.
                               </p>
 
                               <div className="w-full pt-1">
-                                {allowBaseSelection ? (
-                                  <div className="mb-4">
-                                    <div className="mb-2 flex items-center justify-between gap-3">
-                                      <FieldLabel>Customer base</FieldLabel>
-                                      {selectedBase ? (
-                                        <span className="text-[11px] text-zinc-400">
-                                          {selectedBase.name}
-                                        </span>
-                                      ) : null}
-                                    </div>
-
-                                    <div className="relative">
-                                      {baseOptionsLoading ? (
-                                        <div className="flex h-11 items-center rounded-[12px] border border-zinc-200 bg-white px-3 text-[13px] text-zinc-400 shadow-sm">
-                                          Loading customer bases…
-                                        </div>
-                                      ) : (
-                                        <>
-                                          <div className="rounded-[12px] bg-zinc-100 p-1">
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                setBaseMenuOpen((current) => {
-                                                  const next = !current;
-                                                  if (!next) setBaseSearch("");
-                                                  return next;
-                                                })
-                                              }
-                                              className="flex h-10 w-full items-center justify-between gap-3 rounded-[9px] bg-white px-3 text-left text-[13px] transition hover:bg-zinc-50"
-                                              aria-haspopup="listbox"
-                                              aria-expanded={baseMenuOpen}
-                                            >
-                                            <span className="min-w-0 flex-1">
-                                              {selectedBase ? (
-                                                <>
-                                                  <span className="block truncate font-medium text-zinc-900">
-                                                    {selectedBase.name}
-                                                  </span>
-                                                  {selectedBase.email ? (
-                                                    <span className="block truncate text-[11px] text-zinc-400">
-                                                      {selectedBase.email}
-                                                    </span>
-                                                  ) : null}
-                                                </>
-                                              ) : (
-                                                <span className="text-zinc-400">
-                                                  Select a company…
-                                                </span>
-                                              )}
-                                            </span>
-
-                                            <span
-                                              className={`shrink-0 text-zinc-400 transition-transform ${
-                                                baseMenuOpen ? "rotate-180" : ""
-                                              }`}
-                                            >
-                                              <ChevronDownIcon />
-                                            </span>
-                                            </button>
-                                          </div>
-
-                                          <AnimatePresence>
-                                            {baseMenuOpen ? (
-                                              <motion.div
-                                                initial={{ opacity: 0, height: 0 }}
-                                                animate={{ opacity: 1, height: "auto" }}
-                                                exit={{ opacity: 0, height: 0 }}
-                                                transition={{ duration: 0.16, ease: MENU_EASE }}
-                                                className="mt-2 overflow-hidden"
-                                                role="listbox"
-                                              >
-                                                <div className="rounded-[14px] border border-zinc-200 bg-zinc-50 p-2">
-                                                  <div className="mb-2 rounded-[10px] bg-white">
-                                                    <div className="flex h-10 items-center gap-2 px-3">
-                                                      <svg
-                                                        viewBox="0 0 24 24"
-                                                        width="15"
-                                                        height="15"
-                                                        fill="none"
-                                                        stroke="currentColor"
-                                                        strokeWidth="2"
-                                                        strokeLinecap="round"
-                                                        strokeLinejoin="round"
-                                                        className="shrink-0 text-zinc-400"
-                                                        aria-hidden="true"
-                                                      >
-                                                        <circle cx="11" cy="11" r="8" />
-                                                        <path d="m21 21-4.3-4.3" />
-                                                      </svg>
-
-                                                      <input
-                                                        value={baseSearch}
-                                                        onChange={(event) =>
-                                                          setBaseSearch(event.target.value)
-                                                        }
-                                                        onKeyDown={(event) => {
-                                                          if (event.key === "Escape") {
-                                                            setBaseSearch("");
-                                                            setBaseMenuOpen(false);
-                                                          }
-                                                        }}
-                                                        placeholder="Search companies..."
-                                                        className="min-w-0 flex-1 bg-transparent text-[13px] text-zinc-900 outline-none placeholder:text-zinc-400"
-                                                        autoFocus
-                                                      />
-
-                                                      {baseSearch ? (
-                                                        <button
-                                                          type="button"
-                                                          onClick={() => setBaseSearch("")}
-                                                          className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-700"
-                                                        >
-                                                          Clear
-                                                        </button>
-                                                      ) : null}
-                                                    </div>
-                                                  </div>
-
-                                                  <div
-                                                    className="flex max-h-[220px] flex-col gap-2 overflow-y-auto overscroll-contain pr-0.5"
-                                                    onWheel={(event) => event.stopPropagation()}
-                                                  >
-                                                    {filteredBaseOptions.length > 0 ? (
-                                                      filteredBaseOptions.map((base) => {
-                                                        const key =
-                                                          `${base.organisationId}:${base.workspaceId}`;
-                                                        const selected =
-                                                          selectedBaseKey === key;
-
-                                                        return (
-                                                          <button
-                                                            key={key}
-                                                            type="button"
-                                                            role="option"
-                                                            aria-selected={selected}
-                                                            onClick={() => {
-                                                              setSelectedBaseKey(key);
-                                                              setBaseMenuOpen(false);
-                                                              setBaseSearch("");
-                                                              setWizardError("");
-                                                              setProspects([]);
-                                                              setSelectedLeadIds(new Set());
-                                                              leadSelectionInitializedRef.current = false;
-                                                              setSelectedCampaignFlowId("");
-                                                              setSelectedCampaignMessageId("");
-                                                            }}
-                                                            className={`flex w-full items-center justify-between gap-3 rounded-[12px] border bg-white px-3.5 py-3 text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition ${
-                                                              selected
-                                                                ? "border-zinc-300 ring-1 ring-zinc-200"
-                                                                : "border-zinc-200 hover:border-zinc-300"
-                                                            }`}
-                                                          >
-                                                            <span className="min-w-0 flex-1">
-                                                              <span className="block truncate text-[13px] font-medium text-zinc-900">
-                                                                {base.name}
-                                                              </span>
-                                                              {[base.email, base.country]
-                                                                .filter(Boolean)
-                                                                .length > 0 ? (
-                                                                <span className="mt-1 block truncate text-[11px] text-zinc-400">
-                                                                  {[base.email, base.country]
-                                                                    .filter(Boolean)
-                                                                    .join(" · ")}
-                                                                </span>
-                                                              ) : null}
-                                                            </span>
-
-                                                            {selected ? (
-                                                              <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-medium text-emerald-600">
-                                                                Selected
-                                                              </span>
-                                                            ) : (
-                                                              <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-200" />
-                                                            )}
-                                                          </button>
-                                                        );
-                                                      })
-                                                    ) : (
-                                                      <div className="rounded-[12px] border border-zinc-200 bg-white px-3 py-4 text-center text-[12px] text-zinc-400">
-                                                        {baseSearch
-                                                          ? "No companies match your search."
-                                                          : "No customer bases available."}
-                                                      </div>
-                                                    )}
-                                                  </div>
-                                                </div>
-                                              </motion.div>
-                                            ) : null}
-                                          </AnimatePresence>
-                                        </>
-                                      )}
-                                    </div>
-
-                                    {!baseOptionsLoading &&
-                                    normalizedBaseOptions.length === 0 ? (
-                                      <div className="mt-2 text-left text-[11px] text-red-500">
-                                        No customer bases could be loaded.
-                                      </div>
-                                    ) : null}
+                                <div className="mb-3 flex items-center justify-between gap-3">
+                                  <div className="text-left text-[12px] font-medium text-zinc-500">
+                                    Channel
                                   </div>
-                                ) : null}
 
+                                  <div
+                                    className="relative inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-black/[0.04] p-[2px]"
+                                    role="group"
+                                    aria-label="Outreach channel"
+                                  >
+                                    <span
+                                      className="pointer-events-none absolute left-[2px] top-[2px] h-8 w-8 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.10),0_0_0_1px_rgba(0,0,0,0.04)] transition-transform duration-200"
+                                      style={{
+                                        transform: `translateX(${
+                                          selectedOutreachPlatform === "reddit"
+                                            ? 0
+                                            : selectedOutreachPlatform === "linkedin"
+                                              ? 32
+                                              : 64
+                                        }px)`,
+                                      }}
+                                      aria-hidden="true"
+                                    />
+
+                                    {(
+                                      ["reddit", "linkedin", "x"] as OutreachPlatform[]
+                                    ).map((platform) => (
+                                      <button
+                                        key={platform}
+                                        type="button"
+                                        title={CAMPAIGN_PLATFORM_LABELS[platform]}
+                                        aria-label={`${CAMPAIGN_PLATFORM_LABELS[platform]} outreach`}
+                                        aria-pressed={
+                                          selectedOutreachPlatform === platform
+                                        }
+                                        onClick={() =>
+                                          selectOutreachPlatform(platform)
+                                        }
+                                        className="relative z-10 flex h-8 w-8 items-center justify-center rounded-full"
+                                      >
+                                        <CampaignPlatformLogo
+                                          platform={platform}
+                                          size={16}
+                                        />
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
                                 {campaignAudienceType === "targeted" ? (
                                   <div className="mb-3">
                                     <div className="mb-2 flex items-center justify-between gap-3">
@@ -2787,7 +2773,7 @@ export default function CreateCampaignModal({
                                             </div>
                                           ) : filteredProspects.length === 0 ? (
                                             <div className="px-3.5 py-5 text-center text-[12px] text-zinc-400">
-                                              No prospects found in Leads.
+                                              No {CAMPAIGN_PLATFORM_LABELS[selectedOutreachPlatform]} prospects found in Leads.
                                             </div>
                                           ) : (
                                             filteredProspects.map((lead) => {
@@ -2811,20 +2797,46 @@ export default function CreateCampaignModal({
                                                   }`}
                                                 >
                                                   <img
-                                                    src={
-                                                      lead.avatarUrl ||
-                                                      getRedditFallbackAvatar(
-                                                        lead.redditUsername
-                                                      )
-                                                    }
-                                                    alt={`u/${lead.redditUsername}`}
-                                                    title={`u/${lead.redditUsername}`}
+                                                    src={getCampaignLeadAvatar(
+                                                      lead
+                                                    )}
+                                                    alt={getCampaignLeadHandle(
+                                                      lead
+                                                    )}
+                                                    title={getCampaignLeadHandle(
+                                                      lead
+                                                    )}
                                                     className="h-7 w-7 shrink-0 rounded-full bg-zinc-100 object-cover"
                                                     referrerPolicy="no-referrer"
                                                     loading="lazy"
                                                     decoding="async"
                                                     onError={(event) => {
-                                                      event.currentTarget.src =
+                                                      const image =
+                                                        event.currentTarget;
+
+                                                      image.onerror = null;
+
+                                                      if (
+                                                        lead.platform ===
+                                                        "x"
+                                                      ) {
+                                                        const fallback =
+                                                          getXFallbackAvatar(
+                                                            lead.redditUsername
+                                                          );
+
+                                                        if (
+                                                          fallback &&
+                                                          image.src !==
+                                                            fallback
+                                                        ) {
+                                                          image.src =
+                                                            fallback;
+                                                          return;
+                                                        }
+                                                      }
+
+                                                      image.src =
                                                         getRedditFallbackAvatar(
                                                           lead.redditUsername
                                                         );
@@ -3039,10 +3051,10 @@ export default function CreateCampaignModal({
                                 <div>
                                   <div className="mb-2 flex items-center justify-between gap-3">
                                     <FieldLabel>Message</FieldLabel>
-                                    {campaignMessages.length > 0 ? (
+                                    {visibleCampaignMessages.length > 0 ? (
                                       <span className="text-[11px] text-zinc-400">
-                                        {campaignMessages.length}{" "}
-                                        {campaignMessages.length === 1
+                                        {visibleCampaignMessages.length}{" "}
+                                        {visibleCampaignMessages.length === 1
                                           ? "message"
                                           : "messages"}
                                       </span>
@@ -3059,10 +3071,10 @@ export default function CreateCampaignModal({
                                         <div className="px-3.5 py-4 text-center text-[12px] text-red-500">
                                           {campaignMessagesError}
                                         </div>
-                                      ) : campaignMessages.length > 0 ? (
+                                      ) : visibleCampaignMessages.length > 0 ? (
                                         <>
                                           <div className="max-h-[180px] overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                                            {campaignMessages.map((message) => {
+                                            {visibleCampaignMessages.map((message) => {
                                               const selected =
                                                 selectedCampaignMessageId ===
                                                 message.selectionKey;

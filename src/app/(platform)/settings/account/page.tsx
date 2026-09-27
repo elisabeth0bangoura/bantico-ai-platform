@@ -19,8 +19,10 @@ import {
 } from "firebase/auth";
 
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
   serverTimestamp,
   updateDoc,
   type DocumentReference,
@@ -88,6 +90,36 @@ function cleanId(value: unknown) {
   return raw;
 }
 
+const ADMIN_MODE_KEY = "bantico:adminMode";
+const ADMIN_ORGANISATION_ID_KEY = "bantico:adminOrganisationId";
+const ADMIN_WORKSPACE_ID_KEY = "bantico:adminWorkspaceId";
+
+function isAdminCustomerMode() {
+  if (typeof window === "undefined") {
+    return false;
+  }
+
+  return (
+    window.sessionStorage.getItem(
+      ADMIN_MODE_KEY,
+    ) === "true" &&
+    Boolean(
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_ORGANISATION_ID_KEY,
+        ),
+      ),
+    ) &&
+    Boolean(
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_WORKSPACE_ID_KEY,
+        ),
+      ),
+    )
+  );
+}
+
 function getActiveWorkspaceIds() {
   if (
     typeof window ===
@@ -96,6 +128,28 @@ function getActiveWorkspaceIds() {
     return {
       organisationId: "",
       workspaceId: "",
+    };
+  }
+
+  /*
+   * Internal admin viewing a customer base:
+   * use that selected customer's workspace, never Elisabeth's home workspace.
+   */
+  if (isAdminCustomerMode()) {
+    return {
+      organisationId:
+        cleanId(
+          window.sessionStorage.getItem(
+            ADMIN_ORGANISATION_ID_KEY,
+          ),
+        ),
+
+      workspaceId:
+        cleanId(
+          window.sessionStorage.getItem(
+            ADMIN_WORKSPACE_ID_KEY,
+          ),
+        ),
     };
   }
 
@@ -133,6 +187,169 @@ function getActiveWorkspaceIds() {
           "workspaceId",
         ),
       ),
+  };
+}
+
+function normalizeRole(value: unknown) {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase();
+}
+
+async function resolveProfileTarget({
+  user,
+  organisationId,
+  workspaceId,
+}: {
+  user: User;
+  organisationId: string;
+  workspaceId: string;
+}) {
+  /*
+   * Normal customer mode: show the signed-in user's own profile.
+   */
+  if (!isAdminCustomerMode()) {
+    const ref = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+      "People",
+      user.uid,
+    );
+
+    const snapshot =
+      await getDoc(ref);
+
+    if (!snapshot.exists()) {
+      return null;
+    }
+
+    return {
+      ref,
+      person: snapshot.data(),
+      adminCustomerProfile: false,
+    };
+  }
+
+  /*
+   * Admin customer mode: show the owner of the selected customer base.
+   */
+  const workspaceRef = doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+  );
+
+  const workspaceSnapshot =
+    await getDoc(workspaceRef);
+
+  const workspace =
+    workspaceSnapshot.exists()
+      ? workspaceSnapshot.data()
+      : {};
+
+  const onboarding =
+    workspace.customerOnboarding &&
+    typeof workspace.customerOnboarding ===
+      "object"
+      ? (
+          workspace.customerOnboarding as Record<
+            string,
+            unknown
+          >
+        )
+      : {};
+
+  const ownerUidCandidates =
+    Array.from(
+      new Set(
+        [
+          cleanId(workspace.ownerUid),
+          cleanId(
+            workspace.pendingOwnerUid,
+          ),
+          cleanId(
+            onboarding.invitedUserUid,
+          ),
+          cleanId(
+            onboarding.pendingOwnerUid,
+          ),
+        ].filter(Boolean),
+      ),
+    );
+
+  /*
+   * Prefer the exact owner UID stored on the workspace/onboarding record.
+   */
+  for (
+    const ownerUid of
+    ownerUidCandidates
+  ) {
+    const ref = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+      "People",
+      ownerUid,
+    );
+
+    const snapshot =
+      await getDoc(ref);
+
+    if (snapshot.exists()) {
+      return {
+        ref,
+        person: snapshot.data(),
+        adminCustomerProfile: true,
+      };
+    }
+  }
+
+  /*
+   * Fallback for older customer bases: find the owner inside People.
+   */
+  const peopleSnapshot =
+    await getDocs(
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "People",
+      ),
+    );
+
+  const ownerDocument =
+    peopleSnapshot.docs.find(
+      (personDocument) => {
+        const person =
+          personDocument.data();
+
+        return (
+          person.isOwner === true ||
+          normalizeRole(
+            person.role,
+          ) === "owner"
+        );
+      },
+    );
+
+  if (!ownerDocument) {
+    return null;
+  }
+
+  return {
+    ref: ownerDocument.ref,
+    person:
+      ownerDocument.data(),
+    adminCustomerProfile: true,
   };
 }
 
@@ -361,6 +578,11 @@ export default function ProfileSettingsPage() {
   const [saving, setSaving] =
     useState(false);
 
+  const [
+    editingAdminCustomerProfile,
+    setEditingAdminCustomerProfile,
+  ] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -373,6 +595,9 @@ export default function ProfileSettingsPage() {
 
           if (!user) {
             setPersonRef(null);
+            setEditingAdminCustomerProfile(
+              false,
+            );
             setForm(INITIAL_FORM);
             setSavedForm(
               INITIAL_FORM,
@@ -392,6 +617,9 @@ export default function ProfileSettingsPage() {
             !workspaceId
           ) {
             setPersonRef(null);
+            setEditingAdminCustomerProfile(
+              false,
+            );
             setSaveError(
               "Active workspace could not be resolved.",
             );
@@ -402,43 +630,33 @@ export default function ProfileSettingsPage() {
           setLoading(true);
 
           try {
-            /*
-             * IMPORTANT:
-             * Use the CURRENT signed-in user's People/{uid} document
-             * in the CURRENT workspace. This is the same member record
-             * created during team signup.
-             */
-            const ref =
-              doc(
-                db,
-                "Organisation",
+            const target =
+              await resolveProfileTarget({
+                user,
                 organisationId,
-                "WorkSpace",
                 workspaceId,
-                "People",
-                user.uid,
-              );
-
-            const snapshot =
-              await getDoc(ref);
+              });
 
             if (cancelled) {
               return;
             }
 
-            if (
-              !snapshot.exists()
-            ) {
+            if (!target) {
               setPersonRef(null);
+              setEditingAdminCustomerProfile(
+                isAdminCustomerMode(),
+              );
               setSaveError(
-                "Your workspace profile could not be found.",
+                isAdminCustomerMode()
+                  ? "The customer owner profile could not be found."
+                  : "Your workspace profile could not be found.",
               );
               setLoading(false);
               return;
             }
 
             const person =
-              snapshot.data();
+              target.person;
 
             const nextForm:
               ProfileForm = {
@@ -457,7 +675,11 @@ export default function ProfileSettingsPage() {
               email:
                 String(
                   person.email ||
-                    user.email ||
+                    (
+                      target.adminCustomerProfile
+                        ? ""
+                        : user.email
+                    ) ||
                     "",
                 ).trim(),
 
@@ -474,21 +696,31 @@ export default function ProfileSettingsPage() {
                 ).trim(),
             };
 
-            setPersonRef(ref);
+            setPersonRef(
+              target.ref,
+            );
+            setEditingAdminCustomerProfile(
+              target.adminCustomerProfile,
+            );
             setForm(nextForm);
             setSavedForm(
               nextForm,
             );
           } catch (error) {
             console.error(
-              "Failed to load current profile:",
+              "Failed to load workspace profile:",
               error,
             );
 
             if (!cancelled) {
               setPersonRef(null);
+              setEditingAdminCustomerProfile(
+                isAdminCustomerMode(),
+              );
               setSaveError(
-                "Your profile could not be loaded.",
+                isAdminCustomerMode()
+                  ? "The customer profile could not be loaded."
+                  : "Your profile could not be loaded.",
               );
             }
           } finally {
@@ -586,13 +818,21 @@ export default function ProfileSettingsPage() {
         },
       );
 
-      await updateProfile(
-        currentUser,
-        {
-          displayName:
-            fullName,
-        },
-      );
+      /*
+       * In admin customer mode we are editing the customer's People document,
+       * not the signed-in Bantico admin's Firebase Auth profile.
+       */
+      if (
+        !editingAdminCustomerProfile
+      ) {
+        await updateProfile(
+          currentUser,
+          {
+            displayName:
+              fullName,
+          },
+        );
+      }
 
       const nextForm = {
         ...form,
@@ -628,7 +868,9 @@ export default function ProfileSettingsPage() {
             Settings
           </h1>
           <p className="max-w-sm text-center text-sm text-black/45">
-            Manage your account settings
+            {editingAdminCustomerProfile
+              ? "Manage this customer base owner settings"
+              : "Manage your account settings"}
           </p>
         </div>
 

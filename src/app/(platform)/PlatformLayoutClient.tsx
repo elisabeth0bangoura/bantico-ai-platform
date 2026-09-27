@@ -18,37 +18,6 @@ const DESKTOP_BREAKPOINT = 768;
 const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
-function findDesktopSidebar(): HTMLElement | null {
-  if (typeof document === "undefined") return null;
-
-  // Prefer the real Bantico desktop sidebar marker.
-  const markedSidebar = document.querySelector<HTMLElement>(
-    '[data-bantico-desktop-sidebar="true"]',
-  );
-
-  if (markedSidebar) return markedSidebar;
-
-  // Fallback for older sidebar versions.
-  const sidebars = Array.from(
-    document.querySelectorAll<HTMLElement>("aside"),
-  );
-
-  return (
-    sidebars.find((element) => {
-      const styles = window.getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
-
-      return (
-        styles.position === "fixed" &&
-        styles.display !== "none" &&
-        styles.visibility !== "hidden" &&
-        rect.left <= 1 &&
-        rect.width > 0
-      );
-    }) ?? null
-  );
-}
-
 function PlatformShell({
   children,
 }: {
@@ -120,138 +89,43 @@ function PlatformShell({
 
   useLayoutEffect(() => {
     /**
-     * Settings uses its own dedicated 250px fixed sidebar.
-     * This applies to both /settings/* and /admin/settings/*.
-     * Do not run the normal 48px rail measurement there.
+     * The main platform layout always reserves ONLY the collapsed 48px rail.
+     *
+     * When MainSidebar expands to 13rem (hovered or pinned), it stays fixed
+     * above the page as an overlay. It must never change this margin/width,
+     * otherwise the entire platform jumps sideways.
+     *
+     * Settings is the one exception because it has its own permanent 250px
+     * sidebar and should keep reserving that space.
      */
-    if (isSettingsRoute) {
-      const updateSettingsWidth = () => {
-        setSidebarWidth(
-          window.innerWidth < DESKTOP_BREAKPOINT
-            ? 0
-            : SETTINGS_DESKTOP_SIDEBAR_WIDTH,
-        );
-      };
+    const updateReservedSidebarWidth = () => {
+      if (window.innerWidth < DESKTOP_BREAKPOINT) {
+        setSidebarWidth(0);
+        return;
+      }
 
-      updateSettingsWidth();
-
-      window.addEventListener("resize", updateSettingsWidth, {
-        passive: true,
-      });
-
-      return () => {
-        window.removeEventListener(
-          "resize",
-          updateSettingsWidth,
-        );
-      };
-    }
-
-    let activeSidebar: HTMLElement | null = null;
-    let sidebarResizeObserver: ResizeObserver | null = null;
-    let bodyMutationObserver: MutationObserver | null = null;
-
-    const setMeasuredWidth = (_nextWidth: number) => {
-      /**
-       * Always reserve only the 48px collapsed rail.
-       * The expanded sidebar is a fixed overlay and must never resize/move
-       * the page content.
-       */
-      const safeWidth =
-        window.innerWidth < DESKTOP_BREAKPOINT
-          ? 0
-          : DEFAULT_DESKTOP_SIDEBAR_WIDTH;
-
-      setSidebarWidth((currentWidth) =>
-        currentWidth === safeWidth ? currentWidth : safeWidth,
+      setSidebarWidth(
+        isSettingsRoute
+          ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
+          : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
       );
     };
 
-    const measure = () => {
-      if (window.innerWidth < DESKTOP_BREAKPOINT) {
-        setMeasuredWidth(0);
-        return;
-      }
+    updateReservedSidebarWidth();
 
-      const sidebar = findDesktopSidebar();
-
-      if (!sidebar) {
-        setMeasuredWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
-        return;
-      }
-
-      const rect = sidebar.getBoundingClientRect();
-      setMeasuredWidth(rect.width);
-    };
-
-    const attachToSidebar = () => {
-      const nextSidebar = findDesktopSidebar();
-
-      if (!nextSidebar) {
-        activeSidebar = null;
-        sidebarResizeObserver?.disconnect();
-        sidebarResizeObserver = null;
-        measure();
-        return false;
-      }
-
-      if (
-        activeSidebar === nextSidebar &&
-        sidebarResizeObserver
-      ) {
-        measure();
-        return true;
-      }
-
-      activeSidebar = nextSidebar;
-      sidebarResizeObserver?.disconnect();
-      sidebarResizeObserver = new ResizeObserver(measure);
-      sidebarResizeObserver.observe(nextSidebar);
-      measure();
-
-      return true;
-    };
-
-    attachToSidebar();
-
-    bodyMutationObserver = new MutationObserver(() => {
-      if (!activeSidebar || !activeSidebar.isConnected) {
-        attachToSidebar();
-        return;
-      }
-
-      measure();
-    });
-
-    bodyMutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "style"],
-    });
-
-    const frame = window.requestAnimationFrame(() => {
-      attachToSidebar();
-      measure();
-    });
-
-    const settleTimer = window.setTimeout(() => {
-      attachToSidebar();
-      measure();
-    }, 240);
-
-    window.addEventListener("resize", measure, {
-      passive: true,
-    });
+    window.addEventListener(
+      "resize",
+      updateReservedSidebarWidth,
+      { passive: true },
+    );
 
     return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(settleTimer);
-      window.removeEventListener("resize", measure);
-      sidebarResizeObserver?.disconnect();
-      bodyMutationObserver?.disconnect();
+      window.removeEventListener(
+        "resize",
+        updateReservedSidebarWidth,
+      );
     };
-  }, [pathname, isSettingsRoute]);
+  }, [isSettingsRoute]);
 
   return (
     <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-white text-[#252525]">

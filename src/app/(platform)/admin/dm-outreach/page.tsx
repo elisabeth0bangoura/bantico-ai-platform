@@ -69,7 +69,7 @@ type DashboardLead = {
 type DashboardCampaign = {
   id: string;
   name: string;
-  platform: "reddit" | "linkedin";
+  platform: "reddit" | "linkedin" | "x";
   status: string;
   active: boolean;
   leadsFound: number;
@@ -100,7 +100,7 @@ type DashboardCampaignOutreach = {
   id: string;
   campaignId: string;
   leadId: string;
-  platform: "reddit" | "linkedin" | "";
+  platform: "reddit" | "linkedin" | "x" | "";
   status: string;
   failureCode: string;
   permanent: boolean;
@@ -801,10 +801,12 @@ function toDashboardCampaign(
         raw.source,
     ).toLowerCase();
 
-  const platform: "reddit" | "linkedin" =
+  const platform: "reddit" | "linkedin" | "x" =
     rawPlatform === "linkedin"
       ? "linkedin"
-      : "reddit";
+      : rawPlatform === "x" || rawPlatform === "twitter"
+        ? "x"
+        : "reddit";
 
   return {
     id,
@@ -8345,7 +8347,7 @@ function AdminDmOutreachOverview() {
                   strokeLinecap="round"
                 />
               </svg>
-              Create campaign
+             Create DM-Campaign
             </button>
           </div>
         </header>
@@ -9643,9 +9645,12 @@ function CustomerDmOutreachPage() {
                       platform:
                         rawPlatform === "linkedin"
                           ? "linkedin"
-                          : rawPlatform === "reddit"
-                            ? "reddit"
-                            : campaign.platform,
+                          : rawPlatform === "x" ||
+                              rawPlatform === "twitter"
+                            ? "x"
+                            : rawPlatform === "reddit"
+                              ? "reddit"
+                              : campaign.platform,
                       status,
                       failureCode:
                         cleanDashboardString(
@@ -11716,7 +11721,7 @@ function CustomerDmOutreachPage() {
                     >
                       +
                     </span>
-                    Create campaign
+                     Create campaign
                   </button>
                 </div>
               </div>
@@ -12279,18 +12284,6 @@ function CustomerDmOutreachPage() {
 }
 
 export default function BanticoVisitorsFull() {
-  const {
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  if (
-    isInternalAdmin &&
-    !isAdminCustomerMode
-  ) {
-    return <AdminDmOutreachOverview />;
-  }
-
   return <CustomerDmOutreachPage />;
 }
 

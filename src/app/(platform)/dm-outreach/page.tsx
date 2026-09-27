@@ -27,17 +27,13 @@ import {
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../WorkspaceContext";
 import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
-import Charts from "./Charts";
 
 /**
- * Visitors-style Bantico DM Outreach page.
+ * Bantico DM Outreach dashboard.
  *
- * The chart is NOT hardcoded here anymore.
- * It renders ./Charts, which renders ./VisitorsChartView and uses
- * ./ChartDashboardTooltips for the interactive tooltips.
- *
- * Keep Charts.tsx, VisitorsChartView.tsx, and ChartDashboardTooltips.tsx
- * next to this page.tsx, or update the import paths to match your project.
+ * The old standalone performance line chart has been removed.
+ * DM Outreach now uses the same dashboard layout and compact metric
+ * charts as Post Outreach.
  */
 
 
@@ -73,9 +69,9 @@ type DashboardLead = {
 type DashboardCampaign = {
   id: string;
   name: string;
+  platform: "reddit" | "linkedin" | "x";
   status: string;
   active: boolean;
-  sourcePlatform: string;
   leadsFound: number;
   dmsSent: number;
   alreadyContacted: number;
@@ -92,18 +88,19 @@ type CampaignAudienceProfile = {
   username: string;
   avatarUrl: string | null;
   outreachStatus: string;
+  foundAtMs: number;
   outreachSentAtMs: number;
   everContactedAtMs: number;
   linkedinDoNotResend: boolean;
   linkedinPreviouslyInvited: boolean;
   outreachFailurePermanent: boolean;
-  foundAtMs: number;
 };
 
 type DashboardCampaignOutreach = {
   id: string;
   campaignId: string;
   leadId: string;
+  platform: "reddit" | "linkedin" | "x" | "";
   status: string;
   failureCode: string;
   permanent: boolean;
@@ -215,34 +212,7 @@ function cleanDashboardString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function dashboardNumber(value: unknown) {
-  const number = Number(value);
-  return Number.isFinite(number) && number >= 0 ? number : 0;
-}
-
-/*
- * A LinkedIn connection request + personalized note is a successful first
- * touch in Bantico, so it counts as sent outreach just like a normal DM.
- */
-const DASHBOARD_SENT_OUTREACH_STATUSES =
-  new Set([
-    "connection_requested",
-    "connection_request_sent",
-    "invite_sent",
-    "invitation_sent",
-    "sent",
-    "delivered",
-    "success",
-    "succeeded",
-    "completed",
-    "replied",
-    "interested",
-    "qualified",
-    "meeting",
-    "booked",
-  ]);
-
-function normalizeDashboardOutreachStatus(
+function normalizeCustomerOutreachStatus(
   value: unknown,
 ) {
   return cleanDashboardString(
@@ -252,17 +222,17 @@ function normalizeDashboardOutreachStatus(
     .replace(/[\s-]+/g, "_");
 }
 
-function isDashboardAlreadyContactedStatus(
+function isCustomerAlreadyContactedStatus(
   value: unknown,
   failureCode: unknown = "",
 ) {
   const status =
-    normalizeDashboardOutreachStatus(
+    normalizeCustomerOutreachStatus(
       value,
     );
 
-  const normalizedFailureCode =
-    normalizeDashboardOutreachStatus(
+  const code =
+    normalizeCustomerOutreachStatus(
       failureCode,
     );
 
@@ -270,18 +240,18 @@ function isDashboardAlreadyContactedStatus(
     status === "already_contacted" ||
     status ===
       "skipped_already_contacted" ||
-    normalizedFailureCode ===
+    code ===
       "linkedin_cannot_resend_yet"
   );
 }
 
-function isDashboardCouldNotSendStatus(
+function isCustomerCouldNotSendStatus(
   value: unknown,
   permanent = false,
   failureCode: unknown = "",
 ) {
   if (
-    isDashboardAlreadyContactedStatus(
+    isCustomerAlreadyContactedStatus(
       value,
       failureCode,
     )
@@ -290,7 +260,7 @@ function isDashboardCouldNotSendStatus(
   }
 
   const status =
-    normalizeDashboardOutreachStatus(
+    normalizeCustomerOutreachStatus(
       value,
     );
 
@@ -305,14 +275,30 @@ function isDashboardCouldNotSendStatus(
   );
 }
 
-function isDashboardSentOutreachStatus(
+function isCustomerVisibleOutreachSentStatus(
   value: unknown,
 ) {
-  return DASHBOARD_SENT_OUTREACH_STATUSES.has(
-    normalizeDashboardOutreachStatus(
+  const status =
+    normalizeCustomerOutreachStatus(
       value,
-    ),
-  );
+    );
+
+  return [
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "replied",
+    "interested",
+    "meeting",
+    "booked",
+  ].includes(status);
+}
+
+function dashboardNumber(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : 0;
 }
 
 function dashboardMoneyNumber(value: unknown) {
@@ -667,24 +653,13 @@ function toDashboardLead(
   const username = String(
     raw.redditUsername ||
       raw.username ||
-      raw.linkedinPublicIdentifier ||
-      raw.publicIdentifier ||
-      raw.displayName ||
-      raw.fullName ||
-      raw.name ||
-      [
-        raw.firstName,
-        raw.lastName,
-      ]
-        .filter(Boolean)
-        .join(" ") ||
       "",
   )
     .trim()
     .replace(/^u\//i, "");
 
   const normalizedOutreachStatus =
-    normalizeDashboardOutreachStatus(
+    normalizeCustomerOutreachStatus(
       raw.outreachStatus,
     );
 
@@ -702,7 +677,7 @@ function toDashboardLead(
   const outreachSentAtMs =
     explicitSuccessfulSendAtMs ||
     (
-      isDashboardSentOutreachStatus(
+      isCustomerVisibleOutreachSentStatus(
         normalizedOutreachStatus,
       )
         ? dashboardToMillis(
@@ -723,18 +698,7 @@ function toDashboardLead(
     id,
     redditUsername: username,
     displayName:
-      String(
-        raw.displayName ||
-          raw.fullName ||
-          raw.name ||
-          [
-            raw.firstName,
-            raw.lastName,
-          ]
-            .filter(Boolean)
-            .join(" ") ||
-          username,
-      ).trim() || username,
+      String(raw.displayName || username).trim() || username,
     avatarUrl:
       typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
         ? raw.avatarUrl.trim()
@@ -830,8 +794,23 @@ function toDashboardCampaign(
     status === "running" ||
     status === "live";
 
+  const rawPlatform =
+    cleanDashboardString(
+      raw.sourcePlatform ||
+        raw.platform ||
+        raw.source,
+    ).toLowerCase();
+
+  const platform: "reddit" | "linkedin" | "x" =
+    rawPlatform === "linkedin"
+      ? "linkedin"
+      : rawPlatform === "x" || rawPlatform === "twitter"
+        ? "x"
+        : "reddit";
+
   return {
     id,
+    platform,
     name:
       cleanDashboardString(
         raw.name ||
@@ -840,13 +819,6 @@ function toDashboardCampaign(
       ) || "Untitled campaign",
     status,
     active,
-    sourcePlatform:
-      cleanDashboardString(
-        raw.sourcePlatform ||
-          raw.platform ||
-          raw.source,
-      ).toLowerCase() ||
-      "reddit",
     leadsFound:
       dashboardNumber(
         raw.leadsFound ??
@@ -3446,6 +3418,1224 @@ svg {
   }
 }
 
+
+.post-dashboard {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:78px 28px 0;
+  display:flex;
+  flex-direction:column;
+  gap:34px;
+}
+
+.post-dashboard-header {
+  width:100%;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:24px;
+  padding:0;
+}
+
+.post-dashboard-header h1 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+}
+
+.post-dashboard-header p {
+  margin:4px 0 0;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+}
+
+.post-header-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  flex:0 0 auto;
+}
+
+.post-sync-spinner {
+  width:13px;
+  height:13px;
+  animation:postSyncSpin .8s linear infinite;
+}
+
+@keyframes postSyncSpin {
+  to {
+    transform:rotate(360deg);
+  }
+}
+
+.post-create-button {
+  height:32px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  flex:0 0 auto;
+  padding:0 11px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-4);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  cursor:pointer;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+  transition:
+    background-color .12s ease,
+    border-color .12s ease,
+    box-shadow .12s ease;
+}
+
+.post-create-button:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+  background:#fff;
+}
+
+.post-create-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.18);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+
+.post-create-button span {
+  margin-top:-1px;
+  font-size:17px;
+  line-height:1;
+  font-weight:400;
+}
+
+.post-dashboard-section {
+  width:100%;
+}
+
+.post-summary-row {
+  width:100%;
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.post-summary-copy {
+  display:flex;
+  align-items:center;
+  gap:26px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+}
+
+.post-summary-copy strong {
+  color:var(--fg-4);
+  font-weight:500;
+}
+
+.post-summary-actions {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.post-live-status {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
+}
+
+
+.post-live-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--gray-3);
+}
+
+.post-live-dot.live {
+  background:var(--green-4);
+}
+
+/* Visitors.now-style run / stop switch */
+.acquisition-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.acquisition-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.acquisition-switch-button:hover,
+.acquisition-switch-button.active {
+  color:var(--fg-4);
+}
+
+.acquisition-switch-button:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+.acquisition-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:right .2s ease;
+}
+
+.acquisition-switch-pill.run { right:35px; }
+.acquisition-switch-pill.stop { right:1px; }
+
+.post-section-heading-row {
+  min-height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:14px;
+}
+
+.post-section-heading-row h2 {
+  margin:0;
+  color:var(--fg-4);
+  font-size:19px;
+  line-height:28px;
+  font-weight:500;
+  letter-spacing:-.025em;
+}
+
+.post-period-select {
+  position:relative;
+  flex:0 0 auto;
+}
+
+.post-period-select > button {
+  height:32px;
+  display:flex;
+  align-items:center;
+  gap:7px;
+  padding:0 10px;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  cursor:pointer;
+}
+
+.post-period-select > button:hover {
+  background:#fafafa;
+}
+
+.post-period-menu {
+  position:absolute;
+  z-index:500;
+  top:calc(100% + 6px);
+  right:0;
+  width:170px;
+  padding:5px;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:10px;
+  background:#fff;
+  box-shadow:0 10px 28px rgba(0,0,0,.10);
+}
+
+.post-period-menu button {
+  width:100%;
+  min-height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-period-menu button:hover {
+  background:var(--bg-a1);
+}
+
+.post-period-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+.post-metric-scroll {
+  width:100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+
+.post-metric-scroll::-webkit-scrollbar {
+  display:none;
+}
+
+.post-metric-grid {
+  min-width:max-content;
+  width:100%;
+  display:flex;
+  align-items:stretch;
+  gap:0;
+}
+
+.post-metric-card {
+  width:max(260px,20vw);
+  min-width:260px;
+  height:228px;
+  flex:1 0 260px;
+  display:flex;
+  flex-direction:column;
+  padding:16px 14px 12px;
+  border:1px solid rgba(24,25,37,.105);
+  border-right:0;
+  border-radius:0;
+  background:#fff;
+  box-shadow:none;
+}
+
+.post-metric-card:first-child {
+  border-radius:8px 0 0 8px;
+}
+
+.post-metric-card:last-child {
+  border-right:1px solid rgba(24,25,37,.105);
+  border-radius:0 8px 8px 0;
+}
+
+.post-metric-card-header {
+  display:block;
+}
+
+.post-metric-label {
+  color:var(--fg-3);
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.11em;
+  text-transform:uppercase;
+}
+
+.post-metric-value {
+  margin-top:4px;
+  color:var(--fg-4);
+  font-size:20px;
+  line-height:28px;
+  font-weight:500;
+}
+
+.post-metric-meta {
+  display:none;
+}
+
+.post-metric-chart {
+  position:relative;
+  min-height:0;
+  flex:1;
+  margin-top:12px;
+  overflow:hidden;
+  display:flex;
+  align-items:flex-end;
+}
+
+.post-metric-chart-grid {
+  display:none;
+}
+
+.post-metric-bars {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:flex-end;
+  gap:4px;
+  padding:22px 12px 0;
+}
+
+.post-metric-bar-hitbox {
+  position:relative;
+  height:100%;
+  min-width:10px;
+  flex:1 1 10px;
+  max-width:22px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:3px 3px 0 0;
+  background:transparent;
+  cursor:crosshair;
+  outline:none;
+}
+
+.post-metric-bar-hitbox::before {
+  content:"";
+  position:absolute;
+  inset:0 -2px 0;
+  border-radius:3px;
+  background:transparent;
+  transition:background .12s ease;
+}
+
+.post-metric-bar-hitbox:hover::before,
+.post-metric-bar-hitbox:focus-visible::before {
+  background:rgba(24,25,37,.035);
+}
+
+.post-metric-bar {
+  position:relative;
+  z-index:1;
+  width:100%;
+  min-height:2px;
+  border-radius:1px 1px 0 0;
+  background:#45cf93;
+  opacity:1;
+  transition:
+    height .16s ease,
+    filter .12s ease;
+  pointer-events:none;
+}
+
+.post-metric-bar-hitbox:hover .post-metric-bar,
+.post-metric-bar-hitbox:focus-visible .post-metric-bar,
+.post-metric-bar.active {
+  filter:saturate(1.18) brightness(.93);
+  transform:none;
+}
+
+.post-metric-bar.empty {
+  height:2px !important;
+  min-height:2px;
+  background:#dff7ec;
+  opacity:1;
+}
+
+.post-metric-tooltip {
+  position:absolute;
+  z-index:25;
+  top:4px;
+  transform:translateX(-50%);
+  min-width:118px;
+  max-width:176px;
+  padding:8px 9px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:7px;
+  background:rgba(255,255,255,.97);
+  box-shadow:0 8px 24px rgba(0,0,0,.08);
+  pointer-events:none;
+}
+
+.post-metric-tooltip-time {
+  color:var(--fg-2);
+  font-size:10px;
+  line-height:14px;
+  white-space:nowrap;
+}
+
+.post-metric-tooltip-row {
+  margin-top:5px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  color:var(--fg-4);
+  font-size:11px;
+  line-height:15px;
+  font-weight:500;
+}
+
+.post-metric-tooltip-key {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+
+.post-metric-tooltip-dot {
+  width:8px;
+  height:8px;
+  border-radius:2px;
+  background:#45cf93;
+}
+
+.post-metric-empty {
+  position:absolute;
+  inset:0 0 21px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  color:var(--fg-1);
+  font-size:11px;
+  line-height:16px;
+  pointer-events:none;
+}
+
+.post-metric-axis {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding-top:8px;
+  color:var(--fg-1);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:13px;
+}
+
+@media (max-width:720px) {
+  .post-dashboard {
+    padding-top:78px;
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard-header {
+    flex-direction:column;
+  }
+
+  .post-summary-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-summary-copy {
+    flex-direction:column;
+    align-items:flex-start;
+    gap:4px;
+  }
+
+  .post-summary-actions {
+    width:100%;
+    justify-content:space-between;
+  }
+}
+
+.post-best-card {
+  min-height:260px;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:9px;
+  background:#fff;
+}
+
+.post-best-card.empty {
+  min-height:150px;
+}
+
+.post-best-empty {
+  min-height:260px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  color:var(--fg-2);
+  text-align:center;
+}
+
+.post-best-card.empty .post-best-empty {
+  min-height:150px;
+  padding:24px;
+}
+
+.post-best-empty-icon {
+  width:32px;
+  height:32px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  margin-bottom:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:8px;
+  color:var(--fg-2);
+}
+
+.post-best-empty strong {
+  color:var(--fg-4);
+  font-size:13px;
+  font-weight:500;
+}
+
+.post-best-empty span {
+  max-width:390px;
+  font-size:12px;
+  line-height:1.5;
+}
+
+.post-best-list {
+  width:100%;
+}
+
+.post-best-head,
+.post-best-row {
+  display:grid;
+  grid-template-columns:minmax(0,2fr) minmax(130px,.75fr) 84px 88px 98px;
+  align-items:center;
+  column-gap:18px;
+  min-height:48px;
+  padding:0 18px;
+}
+
+.post-best-head {
+  color:var(--fg-2);
+  font-size:11px;
+  font-weight:500;
+  border-bottom:1px solid var(--bg-a1);
+}
+
+.post-best-row {
+  width:100%;
+  border-bottom:1px solid var(--bg-a1);
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-best-row:last-child {
+  border-bottom:0;
+}
+
+.post-best-row:hover {
+  background:#fafafa;
+}
+
+.post-best-title {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  overflow:hidden;
+  color:var(--fg-4);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-best-title b {
+  width:20px;
+  height:20px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 0 20px;
+  border-radius:5px;
+  background:var(--bg-2);
+  color:var(--fg-2);
+  font-size:10px;
+  font-weight:500;
+}
+
+.post-posts-section {
+  width:100%;
+  max-width:none;
+  margin:0;
+  padding:0 28px 100px;
+}
+
+.post-posts-toolbar {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  margin-bottom:12px;
+}
+
+.post-posts-title {
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+  letter-spacing:-.02em;
+}
+
+.post-posts-count {
+  color:var(--fg-2);
+  font-size:12px;
+  line-height:18px;
+  white-space:nowrap;
+}
+
+.post-posts-tools {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  margin-bottom:18px;
+}
+
+.post-posts-tools .search-wrap {
+  position:relative;
+  width:100%;
+  max-width:288px;
+}
+
+.post-posts-tools .search-input {
+  width:100%;
+  height:32px;
+  max-width:none;
+  padding:0 12px 0 32px;
+  border:0;
+  border-radius:8px;
+  outline:2px solid transparent;
+  background:var(--bg-2);
+  color:var(--fg-4);
+  box-shadow:none;
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  transition:all .15s ease;
+}
+
+.post-posts-tools .search-input::placeholder {
+  color:var(--fg-1);
+}
+
+.post-posts-tools .search-input:focus {
+  outline-color:var(--purple-4);
+  box-shadow:0 0 0 2px var(--purple-2);
+}
+
+.post-posts-controls {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:16px;
+}
+
+.post-status-segment {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+.post-status-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s ease;
+}
+
+.post-status-button:hover,
+.post-status-button.active {
+  color:var(--fg-4);
+}
+
+.post-status-button svg {
+  width:15px;
+  height:15px;
+  stroke-width:1.55;
+}
+
+.post-status-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.post-status-three .post-status-pill.pos-0 { left:1px; }
+.post-status-three .post-status-pill.pos-1 { left:35px; }
+.post-status-three .post-status-pill.pos-2 { left:69px; }
+
+.post-status-two .post-status-pill.pos-0 { left:1px; }
+.post-status-two .post-status-pill.pos-1 { left:35px; }
+
+.post-filter-wrap {
+  position:relative;
+}
+
+.post-filter-button {
+  width:30px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.05);
+  cursor:pointer;
+  transition:all .15s ease;
+}
+
+.post-filter-button:hover,
+.post-filter-button.active {
+  color:var(--fg-4);
+  box-shadow:0px 1px 1px rgba(0,0,0,.12),0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.post-filter-menu {
+  position:absolute;
+  z-index:100;
+  top:calc(100% + 8px);
+  right:0;
+  width:180px;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--background);
+  color:var(--fg-2);
+  box-shadow:var(--shadow-3);
+  animation:periodMenuIn .15s ease both;
+}
+
+.post-filter-menu-group {
+  padding:5px;
+}
+
+.post-filter-menu-label {
+  padding:6px 8px 4px;
+  color:var(--fg-2);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+}
+
+.post-filter-menu-item {
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 8px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-4);
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+
+.post-filter-menu-item:hover {
+  background:var(--bg-a1);
+}
+
+.post-filter-selected-dot {
+  width:8px;
+  height:8px;
+  flex:0 0 auto;
+  border-radius:999px;
+  background:var(--purple-4);
+}
+
+@media (max-width:720px) {
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .post-posts-tools .search-wrap {
+    max-width:none;
+  }
+
+  .post-posts-controls {
+    width:100%;
+    justify-content:flex-start;
+    gap:10px;
+    overflow-x:auto;
+    padding-bottom:2px;
+  }
+}
+
+.post-table {
+  width:100%;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.post-table-head,
+.post-table-row {
+  width:100%;
+  display:grid;
+  grid-template-columns:minmax(0,2.25fr) minmax(115px,.72fr) minmax(110px,.68fr) 78px 84px 128px 32px;
+  align-items:center;
+  column-gap:16px;
+  padding:0 14px;
+}
+
+.post-table-head {
+  min-height:38px;
+  border-bottom:0;
+  background:#fafafa;
+  color:var(--fg-2);
+  font-family:var(--font-mono);
+  font-size:9px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.07em;
+  text-transform:uppercase;
+}
+
+.post-table-head > :nth-last-child(2),
+.post-table-head > :last-child {
+  text-align:right;
+}
+
+.post-table-row {
+  min-height:46px;
+  border-bottom:0;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+  text-align:left;
+  cursor:pointer;
+  outline:none;
+  transition:background-color .12s ease;
+}
+
+.post-table-row:hover,
+.post-table-row:focus-visible {
+  background:#fafafa;
+  outline:none;
+}
+
+.post-table-primary {
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:9px;
+}
+
+.post-platform-icon {
+  width:22px;
+  height:22px;
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:5px;
+  background:var(--bg-a1);
+  color:var(--fg-2);
+}
+
+.post-platform-icon svg {
+  width:14px;
+  height:14px;
+  stroke-width:1.5;
+}
+
+.post-table-title {
+  overflow:hidden;
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community,
+.post-table-time {
+  overflow:hidden;
+  color:var(--fg-2);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.post-table-community {
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-number {
+  color:var(--fg-3);
+  font-size:12px;
+  line-height:18px;
+}
+
+.post-table-time {
+  text-align:right;
+  font-family:var(--font-mono);
+  font-size:10px;
+  line-height:16px;
+}
+
+.post-table .status-pill {
+  height:24px;
+  gap:5px;
+  padding:0 8px 0 5px;
+  border-radius:6px;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+}
+
+.post-table .status-dot {
+  width:7px;
+  height:7px;
+}
+
+.post-table-actions {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  min-width:0;
+}
+
+.post-table-menu-button {
+  width:26px;
+  height:26px;
+  padding:0;
+  border-radius:6px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:
+    background-color .12s ease,
+    color .12s ease;
+}
+
+.post-table-menu-button:hover,
+.post-table-menu-button[aria-expanded="true"] {
+  background:var(--bg-a1);
+  color:var(--fg-4);
+}
+
+.post-table-empty {
+  padding:44px 20px;
+  color:var(--fg-2);
+  text-align:center;
+  font-size:13px;
+  line-height:20px;
+}
+
+@media (max-width:1120px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:22px;
+    padding-right:22px;
+  }
+
+  .post-posts-tools {
+    align-items:flex-start;
+    flex-wrap:wrap;
+  }
+
+  .post-table-head,
+  .post-table-row {
+    grid-template-columns:minmax(0,1.8fr) 120px 110px 96px 32px;
+  }
+
+  .post-table-head > :nth-child(4),
+  .post-table-row > :nth-child(4),
+  .post-table-head > :nth-child(5),
+  .post-table-row > :nth-child(5) {
+    display:none;
+  }
+}
+
+@media (max-width:720px) {
+  .post-dashboard,
+  .post-posts-section {
+    padding-left:16px;
+    padding-right:16px;
+  }
+
+  .post-dashboard {
+    gap:34px;
+  }
+
+  .post-dashboard-header {
+    flex-direction:column;
+  }
+
+  .post-section-heading-row {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+
+  .post-posts-tools {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .post-posts-tools,
+  .post-posts-tools .search-wrap {
+    width:100%;
+    max-width:none;
+  }
+
+  .post-posts-tools .segment {
+    max-width:100%;
+    overflow-x:auto;
+  }
+}
+
+
+/* DM Outreach campaign-table adaptations on top of the Post Outreach UI */
+.dm-campaign-table {
+  overflow-x:auto;
+}
+
+.dm-campaign-table .post-table-head,
+.dm-campaign-table .post-table-row {
+  min-width:1060px;
+  grid-template-columns:
+    minmax(220px,2fr)
+    minmax(110px,.72fr)
+    76px
+    76px
+    108px
+    106px
+    82px
+    88px
+    96px;
+}
+
+.dm-status-pill {
+  width:max-content;
+  min-height:24px;
+  padding:0 8px 0 5px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  text-transform:capitalize;
+}
+
+.dm-status-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--gray-3);
+}
+
+.dm-status-dot.live {
+  background:var(--green-4);
+}
+
+.dm-campaign-search-icon {
+  position:absolute;
+  z-index:2;
+  left:10px;
+  top:50%;
+  width:14px;
+  height:14px;
+  transform:translateY(-50%);
+  color:var(--fg-2);
+  pointer-events:none;
+}
+
+.dm-best-status {
+  color:var(--fg-2);
+  text-transform:capitalize;
+}
+
+@media (max-width:1120px) {
+  .dm-campaign-table .post-table-head,
+  .dm-campaign-table .post-table-row {
+    min-width:1060px;
+    grid-template-columns:
+      minmax(220px,2fr)
+      minmax(110px,.72fr)
+      76px
+      76px
+      108px
+      106px
+      82px
+      88px
+      96px;
+  }
+
+  .dm-campaign-table .post-table-head > *,
+  .dm-campaign-table .post-table-row > * {
+    display:block;
+  }
+}
+
 `;
 
 const Chevron = () => (
@@ -3565,7 +4755,7 @@ function Metrics({
   stats: DashboardStats;
 }) {
   const metrics = [
-    ["Outreach sent", String(stats.dmsSent), "", "green", "positive"],
+    ["DMs sent", String(stats.dmsSent), "", "green", "positive"],
     ["Queued", String(stats.leadsFound), "", "purple", "neutral"],
     ["Follow-ups", String(stats.commentsPosted), "", "gray", "neutral"],
     ["Replies", String(stats.replies), "", "gray", "positive"],
@@ -3617,8 +4807,8 @@ function CampaignAudienceStack({
             person.avatarUrl ||
             `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${index % 8}.png`
           }
-          alt={person.username}
-          title={person.username}
+          alt={`u/${person.username}`}
+          title={`u/${person.username}`}
           referrerPolicy="no-referrer"
           loading="lazy"
           decoding="async"
@@ -3691,79 +4881,52 @@ function ActiveCampaignsCard({
           activeCampaigns
             .slice(0, 3)
             .map((campaign) => {
-              const rawCampaignLeads =
-                audienceByCampaign[
-                  campaign.id
-                ] ||
-                leads
-                  .filter(
-                    (lead) =>
-                      lead.campaignId ===
-                      campaign.id,
-                  )
-                  .map((lead) => ({
-                    id: lead.id,
-                    username:
-                      lead.redditUsername,
-                    avatarUrl:
-                      lead.avatarUrl,
-                    outreachStatus:
-                      lead.outreachStatus,
-                    outreachSentAtMs:
-                      lead.outreachSentAtMs,
-                    everContactedAtMs:
-                      lead.everContactedAtMs,
-                    linkedinDoNotResend:
-                      lead.linkedinDoNotResend,
-                    linkedinPreviouslyInvited:
-                      lead.linkedinPreviouslyInvited,
-                    outreachFailurePermanent:
-                      lead.outreachFailurePermanent,
-                    foundAtMs:
-                      lead.foundAtMs,
-                  }));
-
               const campaignLeads =
-                rawCampaignLeads.map(
-                  (lead) => ({
-                    username:
-                      lead.username,
-                    avatarUrl:
-                      lead.avatarUrl,
-                  }),
-                );
-
-              const canonicalCampaignSent =
-                rawCampaignLeads.filter(
-                  (lead) =>
-                    lead.outreachSentAtMs > 0 ||
-                    isDashboardSentOutreachStatus(
-                      lead.outreachStatus,
-                    ),
-                ).length;
-
-              const campaignSent =
-                Math.max(
-                  canonicalCampaignSent,
-                  campaign.dmsSent,
-                );
-
-              const campaignLeadCount =
-                Math.max(
-                  rawCampaignLeads.length,
-                  campaign.leadsFound,
-                  campaignSent,
-                );
+                (
+                  audienceByCampaign[
+                    campaign.id
+                  ] ||
+                  leads
+                    .filter(
+                      (lead) =>
+                        lead.campaignId ===
+                        campaign.id,
+                    )
+                    .map((lead) => ({
+                      id: lead.id,
+                      username:
+                        lead.redditUsername,
+                      avatarUrl:
+                        lead.avatarUrl,
+                      outreachStatus:
+                        lead.outreachStatus,
+                      outreachSentAtMs:
+                        lead.outreachSentAtMs,
+                      everContactedAtMs:
+                        lead.everContactedAtMs,
+                      linkedinDoNotResend:
+                        lead.linkedinDoNotResend,
+                      linkedinPreviouslyInvited:
+                        lead.linkedinPreviouslyInvited,
+                      outreachFailurePermanent:
+                        lead.outreachFailurePermanent,
+                    }))
+                ).map((lead) => ({
+                  username:
+                    lead.username,
+                  avatarUrl:
+                    lead.avatarUrl,
+                }));
 
               const progress =
-                campaignLeadCount > 0
+                campaign.leadsFound > 0
                   ? Math.max(
                       1,
                       Math.min(
                         100,
                         (
-                          campaignSent /
-                          campaignLeadCount
+                          campaign.dmsSent /
+                          campaign.leadsFound
                         ) * 100,
                       ),
                     )
@@ -3798,22 +4961,12 @@ function ActiveCampaignsCard({
 
 
 
-function OutreachSentCard({
-  value,
-  running,
-}: {
-  value: number;
-  running: boolean;
-}) {
+function OutreachSentCard({ value }: { value: number }) {
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">Outreach sent</div>
-        <span className="visitors-stat-header-badge">
-          {running
-            ? "Live"
-            : "Stopped"}
-        </span>
+        <span className="visitors-stat-header-badge">Live</span>
       </div>
 
       <div className="visitors-revenue-content">
@@ -3836,7 +4989,7 @@ function SentActivityCard({
   return (
     <Card>
       <div className="card-header">
-        <div className="card-title">Automated outreach</div>
+        <div className="card-title">Post outreach</div>
         <Link href="/campaigns" className="mini-action">
           View sent <ArrowRight/>
         </Link>
@@ -3846,14 +4999,12 @@ function SentActivityCard({
         <div className="visitors-sales-row">
           <span className="visitors-sales-value">{postsPublished}</span>
           <span className="visitors-sales-copy">
-            {postsPublished === 1
-              ? "first touch sent"
-              : "first touches sent"}
+            {postsPublished === 1 ? "message sent" : "messages sent"}
           </span>
         </div>
 
         <div className="section-summary">
-          {commentsPosted} automated follow-ups · Next first touch handled automatically
+          {commentsPosted} follow-ups sent · Next outreach handled automatically
         </div>
       </div>
     </Card>
@@ -3863,22 +5014,16 @@ function SentActivityCard({
 function AcquisitionStatusCard({
   activeCampaigns,
   leadDiscoveryRunning,
-  running,
 }: {
   activeCampaigns: number;
   leadDiscoveryRunning: boolean;
-  running: boolean;
 }) {
   return (
     <Card>
       <div className="card-header">
         <div className="card-title">
-          Direct outreach
-          <span className="card-title-muted">
-            {running
-              ? "running"
-              : "stopped"}
-          </span>
+          DM outreach
+          <span className="card-title-muted">running</span>
         </div>
         <span className="visitors-stat-header-badge">Live</span>
       </div>
@@ -3966,7 +5111,7 @@ function ActiveConversationsCard({
         <div className="visitors-sales-row">
           <span className="visitors-sales-value">{replies}</span>
           <span className="visitors-sales-copy">
-            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} {outreachSent === 1 ? "first touch" : "first touches"} sent
+            {replies} {replies === 1 ? "reply" : "replies"} from {outreachSent} outreach {outreachSent === 1 ? "message" : "messages"} sent
           </span>
         </div>
       </div>
@@ -4825,8 +5970,7 @@ function InterestedLeadsCard({
 
             <div className="reddit-profile-main">
               <div className="reddit-profile-name">
-                {lead.displayName ||
-                  lead.redditUsername}
+                u/{lead.redditUsername}
               </div>
               <div className="reddit-profile-meta">
                 {leadMeta(lead)}
@@ -4834,13 +5978,9 @@ function InterestedLeadsCard({
             </div>
 
             <div className="reddit-profile-side">
-              {lead.matchScore > 0 ? (
-                <span className="intent-pill">
-                  {Math.round(
-                    lead.matchScore,
-                  )}% match
-                </span>
-              ) : null}
+              <span className="intent-pill">
+                {Math.round(lead.matchScore)}% match
+              </span>
             </div>
           </Link>
         ))}
@@ -4864,7 +6004,7 @@ function LatestRepliesCard({
       </div>
 
       <div className="section-summary">
-        Latest replies from people contacted through direct outreach.
+        Latest replies from people contacted through DM outreach.
       </div>
 
       <div className="reddit-profile-list">
@@ -4887,7 +6027,7 @@ function LatestRepliesCard({
 
               <div className="reddit-profile-main">
                 <div className="reddit-profile-name">
-                  {reply.username}
+                  u/{reply.username}
                 </div>
                 <div className="reddit-profile-meta">
                   “{reply.copy}”
@@ -4941,20 +6081,24 @@ function DmMetricCard({
   rangeEndMs,
   period,
 }: DmMetricCardProps) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [hoveredIndex, setHoveredIndex] =
+    useState<number | null>(null);
+
   const maxValue = Math.max(...values, 0);
   const hasData = maxValue > 0;
   const bucketCount = Math.max(values.length, 1);
-  const duration = Math.max(1, rangeEndMs - rangeStartMs);
-  const bucketDuration = duration / bucketCount;
+  const duration = Math.max(
+    1,
+    rangeEndMs - rangeStartMs,
+  );
+  const bucketDuration =
+    duration / bucketCount;
 
-  const fallbackIndex = values.findIndex((item) => item > 0);
   const activeIndex =
-    hoveredIndex !== null
+    hoveredIndex !== null &&
+    (values[hoveredIndex] ?? 0) > 0
       ? hoveredIndex
-      : fallbackIndex >= 0
-        ? fallbackIndex
-        : null;
+      : null;
 
   const activeValue =
     activeIndex !== null
@@ -4963,30 +6107,32 @@ function DmMetricCard({
 
   const activeBucketStart =
     activeIndex !== null
-      ? rangeStartMs + activeIndex * bucketDuration
+      ? rangeStartMs +
+        activeIndex *
+          bucketDuration
       : 0;
 
   return (
-    <div className="dm-metric-card">
-      <div className="dm-metric-card-header">
+    <div className="post-metric-card">
+      <div className="post-metric-card-header">
         <div>
-          <div className="dm-metric-label">
+          <div className="post-metric-label">
             {label}
           </div>
 
-          <div className="dm-metric-value">
+          <div className="post-metric-value">
             {value}
           </div>
         </div>
 
-        <div className="dm-metric-meta">
+        <div className="post-metric-meta">
           {period}
         </div>
       </div>
 
-      <div className="dm-mini-chart">
+      <div className="post-metric-chart">
         <div
-          className="dm-mini-chart-grid"
+          className="post-metric-chart-grid"
           aria-hidden="true"
         >
           <span />
@@ -4994,9 +6140,10 @@ function DmMetricCard({
           <span />
         </div>
 
-        {activeIndex !== null && hasData ? (
+        {activeIndex !== null &&
+        hasData ? (
           <div
-            className="dm-chart-tooltip"
+            className="post-metric-tooltip"
             style={{
               left: `${Math.min(
                 88,
@@ -5009,88 +6156,111 @@ function DmMetricCard({
               )}%`,
             }}
           >
-            <div className="dm-chart-tooltip-time">
+            <div className="post-metric-tooltip-time">
               {formatDmMetricTime(
                 activeBucketStart,
                 period,
               )}
             </div>
 
-            <div className="dm-chart-tooltip-row">
-              <span className="dm-chart-tooltip-key">
+            <div className="post-metric-tooltip-row">
+              <span className="post-metric-tooltip-key">
                 <span
-                  className="dm-chart-tooltip-dot"
+                  className="post-metric-tooltip-dot"
                   aria-hidden="true"
                 />
                 {label}
               </span>
-              <span>{activeValue}</span>
+
+              <span>
+                {activeValue}
+              </span>
             </div>
           </div>
         ) : null}
 
         {hasData ? (
-          <div className="dm-mini-bars">
-            {values.map((barValue, index) => {
-              const height = Math.max(
-                8,
-                Math.round(
-                  (barValue / maxValue) * 100,
-                ),
-              );
+          <div className="post-metric-bars">
+            {values.map(
+              (
+                barValue,
+                index,
+              ) => {
+                const height =
+                  Math.max(
+                    8,
+                    Math.round(
+                      (barValue /
+                        maxValue) *
+                        100,
+                    ),
+                  );
 
-              return (
-                <button
-                  key={`${label}-${index}`}
-                  type="button"
-                  className="dm-mini-bar-hitbox"
-                  onMouseEnter={() =>
-                    setHoveredIndex(index)
-                  }
-                  onMouseLeave={() =>
-                    setHoveredIndex(null)
-                  }
-                  onFocus={() =>
-                    setHoveredIndex(index)
-                  }
-                  onBlur={() =>
-                    setHoveredIndex(null)
-                  }
-                  aria-label={`${label}: ${barValue}`}
-                >
-                  <span
-                    className={`dm-mini-bar ${
-                      barValue <= 0
-                        ? "empty"
-                        : ""
-                    } ${
-                      activeIndex === index
-                        ? "active"
-                        : ""
-                    }`}
-                    style={{
-                      height: `${
-                        barValue > 0 ? height : 4
-                      }%`,
-                    }}
-                  />
-                </button>
-              );
-            })}
+                return (
+                  <button
+                    key={`${label}-${index}`}
+                    type="button"
+                    className="post-metric-bar-hitbox"
+                    onMouseEnter={() =>
+                      setHoveredIndex(
+                        index,
+                      )
+                    }
+                    onMouseLeave={() =>
+                      setHoveredIndex(
+                        null,
+                      )
+                    }
+                    onFocus={() =>
+                      setHoveredIndex(
+                        index,
+                      )
+                    }
+                    onBlur={() =>
+                      setHoveredIndex(
+                        null,
+                      )
+                    }
+                    aria-label={`${label}: ${barValue}`}
+                  >
+                    <span
+                      className={`post-metric-bar ${
+                        barValue <= 0
+                          ? "empty"
+                          : ""
+                      } ${
+                        activeIndex ===
+                        index
+                          ? "active"
+                          : ""
+                      }`}
+                      style={{
+                        height: `${
+                          barValue > 0
+                            ? height
+                            : 4
+                        }%`,
+                      }}
+                    />
+                  </button>
+                );
+              },
+            )}
           </div>
         ) : (
-          <div className="dm-no-data">
-            No data for selected period
+          <div className="post-metric-empty">
+            No activity in this period
           </div>
         )}
 
-        <div className="dm-card-axis">
+        <div className="post-metric-axis">
           <span>
             {formatDmMetricTime(
               rangeStartMs,
               period,
             )}
           </span>
+
           <span>
             {formatDmMetricTime(
               rangeEndMs,
@@ -5114,8 +6284,6 @@ type AdminDmOutreachRow = {
   status: string;
   active: boolean;
   sent: number;
-  alreadyContacted: number;
-  couldNotSend: number;
   replies: number;
   interested: number;
   updatedAtMs: number;
@@ -5130,8 +6298,6 @@ type AdminDmOutreachBaseRow = {
   campaignCount: number;
   activeCampaignCount: number;
   sent: number;
-  alreadyContacted: number;
-  couldNotSend: number;
   replies: number;
   interested: number;
   updatedAtMs: number;
@@ -6026,8 +7192,6 @@ const adminDmCss = `
     minmax(105px,.7fr)
     minmax(92px,.6fr)
     64px
-    104px
-    100px
     64px
     78px
     82px
@@ -6155,7 +7319,7 @@ const adminDmCss = `
 
   .admin-dm-table-head,
   .admin-dm-row {
-    min-width:1180px;
+    min-width:980px;
   }
 
   .admin-dm-best-head,
@@ -6360,45 +7524,11 @@ function AdminDmOutreachOverview() {
                 ),
               ]);
 
-            type AdminLeadOutcomeSets = {
-              sent: Set<string>;
-              alreadyContacted: Set<string>;
-              couldNotSend: Set<string>;
-            };
-
-            const workspaceOutcomeByCampaign =
+            const workspaceSentLeadIdsByCampaign =
               new Map<
                 string,
-                AdminLeadOutcomeSets
+                Set<string>
               >();
-
-            const getWorkspaceOutcomeSets = (
-              campaignId: string,
-            ) => {
-              const existing =
-                workspaceOutcomeByCampaign.get(
-                  campaignId,
-                );
-
-              if (existing) {
-                return existing;
-              }
-
-              const created: AdminLeadOutcomeSets = {
-                sent: new Set<string>(),
-                alreadyContacted:
-                  new Set<string>(),
-                couldNotSend:
-                  new Set<string>(),
-              };
-
-              workspaceOutcomeByCampaign.set(
-                campaignId,
-                created,
-              );
-
-              return created;
-            };
 
             workspaceLeadsSnapshot.docs.forEach(
               (leadDocument) => {
@@ -6407,6 +7537,29 @@ function AdminDmOutreachOverview() {
                     string,
                     unknown
                   >;
+
+                const status =
+                  normalizeCustomerOutreachStatus(
+                    data.outreachStatus,
+                  );
+
+                const successful =
+                  dashboardToMillis(
+                    data.outreachSentAt ||
+                      data.sentAt ||
+                      data.lastOutreachAt ||
+                      data.linkedinInviteSentAt ||
+                      data.connectionRequestSentAt ||
+                      data.inviteSentAt ||
+                      data.requestedAt,
+                  ) > 0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    status,
+                  );
+
+                if (!successful) {
+                  return;
+                }
 
                 const campaignId =
                   cleanDashboardString(
@@ -6420,80 +7573,20 @@ function AdminDmOutreachOverview() {
                   return;
                 }
 
-                const status =
-                  normalizeDashboardOutreachStatus(
-                    data.outreachStatus,
-                  );
-
-                const failureCode =
-                  cleanDashboardString(
-                    data.outreachFailureCode ||
-                      data.failureCode,
-                  );
-
-                const actualSendAtMs =
-                  dashboardToMillis(
-                    data.outreachSentAt ||
-                      data.sentAt ||
-                      data.lastOutreachAt ||
-                      data.linkedinInviteSentAt ||
-                      data.connectionRequestSentAt ||
-                      data.inviteSentAt ||
-                      data.requestedAt ||
-                      (
-                        isDashboardSentOutreachStatus(
-                          status,
-                        )
-                          ? data.updatedAt
-                          : null
-                      ),
-                  );
-
-                const outcome =
-                  getWorkspaceOutcomeSets(
+                const ids =
+                  workspaceSentLeadIdsByCampaign.get(
                     campaignId,
-                  );
-
-                if (
-                  actualSendAtMs > 0 ||
-                  isDashboardSentOutreachStatus(
-                    status,
-                  )
-                ) {
-                  outcome.sent.add(
-                    leadDocument.id,
-                  );
-                  return;
-                }
-
-                if (
-                  isDashboardAlreadyContactedStatus(
-                    status,
-                    failureCode,
                   ) ||
-                  data.linkedinPreviouslyInvited ===
-                    true ||
-                  data.linkedinDoNotResend ===
-                    true
-                ) {
-                  outcome.alreadyContacted.add(
-                    leadDocument.id,
-                  );
-                  return;
-                }
+                  new Set<string>();
 
-                if (
-                  isDashboardCouldNotSendStatus(
-                    status,
-                    data.outreachFailurePermanent ===
-                      true,
-                    failureCode,
-                  )
-                ) {
-                  outcome.couldNotSend.add(
-                    leadDocument.id,
-                  );
-                }
+                ids.add(
+                  leadDocument.id,
+                );
+
+                workspaceSentLeadIdsByCampaign.set(
+                  campaignId,
+                  ids,
+                );
               },
             );
 
@@ -6541,24 +7634,12 @@ function AdminDmOutreachOverview() {
                   ),
                 ]);
 
-              const workspaceOutcome =
-                getWorkspaceOutcomeSets(
-                  campaign.id,
-                );
-
               const canonicalSentLeadIds =
                 new Set<string>(
-                  workspaceOutcome.sent,
-                );
-
-              const alreadyContactedLeadIds =
-                new Set<string>(
-                  workspaceOutcome.alreadyContacted,
-                );
-
-              const couldNotSendLeadIds =
-                new Set<string>(
-                  workspaceOutcome.couldNotSend,
+                  workspaceSentLeadIdsByCampaign.get(
+                    campaign.id,
+                  ) ||
+                    [],
                 );
 
               campaignLeadsSnapshot.docs.forEach(
@@ -6569,18 +7650,7 @@ function AdminDmOutreachOverview() {
                       unknown
                     >;
 
-                  const status =
-                    normalizeDashboardOutreachStatus(
-                      data.outreachStatus,
-                    );
-
-                  const failureCode =
-                    cleanDashboardString(
-                      data.outreachFailureCode ||
-                        data.failureCode,
-                    );
-
-                  const actualSendAtMs =
+                  const successful =
                     dashboardToMillis(
                       data.outreachSentAt ||
                         data.sentAt ||
@@ -6588,53 +7658,14 @@ function AdminDmOutreachOverview() {
                         data.linkedinInviteSentAt ||
                         data.connectionRequestSentAt ||
                         data.inviteSentAt ||
-                        data.requestedAt ||
-                        (
-                          isDashboardSentOutreachStatus(
-                            status,
-                          )
-                            ? data.updatedAt
-                            : null
-                        ),
+                        data.requestedAt,
+                    ) > 0 ||
+                    isCustomerVisibleOutreachSentStatus(
+                      data.outreachStatus,
                     );
 
-                  if (
-                    actualSendAtMs > 0 ||
-                    isDashboardSentOutreachStatus(
-                      status,
-                    )
-                  ) {
+                  if (successful) {
                     canonicalSentLeadIds.add(
-                      leadDocument.id,
-                    );
-                    return;
-                  }
-
-                  if (
-                    isDashboardAlreadyContactedStatus(
-                      status,
-                      failureCode,
-                    ) ||
-                    data.linkedinPreviouslyInvited ===
-                      true ||
-                    data.linkedinDoNotResend ===
-                      true
-                  ) {
-                    alreadyContactedLeadIds.add(
-                      leadDocument.id,
-                    );
-                    return;
-                  }
-
-                  if (
-                    isDashboardCouldNotSendStatus(
-                      status,
-                      data.outreachFailurePermanent ===
-                        true,
-                      failureCode,
-                    )
-                  ) {
-                    couldNotSendLeadIds.add(
                       leadDocument.id,
                     );
                   }
@@ -6649,92 +7680,40 @@ function AdminDmOutreachOverview() {
                       unknown
                     >;
 
-                  const leadId =
+                  if (
+                    !isCustomerVisibleOutreachSentStatus(
+                      data.status ||
+                        data.outreachStatus,
+                    )
+                  ) {
+                    return;
+                  }
+
+                  canonicalSentLeadIds.add(
                     cleanDashboardString(
                       data.leadId,
                     ) ||
-                    outreachDocument.id;
-
-                  const status =
-                    normalizeDashboardOutreachStatus(
-                      data.status ||
-                        data.outreachStatus,
-                    );
-
-                  const failureCode =
-                    cleanDashboardString(
-                      data.failureCode,
-                    );
-
-                  if (
-                    isDashboardSentOutreachStatus(
-                      status,
-                    )
-                  ) {
-                    canonicalSentLeadIds.add(
-                      leadId,
-                    );
-                    return;
-                  }
-
-                  if (
-                    isDashboardAlreadyContactedStatus(
-                      status,
-                      failureCode,
-                    )
-                  ) {
-                    alreadyContactedLeadIds.add(
-                      leadId,
-                    );
-                    return;
-                  }
-
-                  if (
-                    isDashboardCouldNotSendStatus(
-                      status,
-                      data.permanent === true ||
-                        data.outreachFailurePermanent ===
-                          true,
-                      failureCode,
-                    )
-                  ) {
-                    couldNotSendLeadIds.add(
-                      leadId,
-                    );
-                  }
-                },
-              );
-
-              // One lead can only count once.
-              canonicalSentLeadIds.forEach(
-                (leadId) => {
-                  alreadyContactedLeadIds.delete(
-                    leadId,
-                  );
-                  couldNotSendLeadIds.delete(
-                    leadId,
+                      outreachDocument.id,
                   );
                 },
               );
 
-              alreadyContactedLeadIds.forEach(
-                (leadId) => {
-                  couldNotSendLeadIds.delete(
-                    leadId,
-                  );
-                },
-              );
+              const hasCanonicalEvidence =
+                campaignLeadsSnapshot.size >
+                  0 ||
+                campaignOutreachSnapshot.size >
+                  0 ||
+                (
+                  workspaceSentLeadIdsByCampaign.get(
+                    campaign.id,
+                  )?.size ||
+                  0
+                ) > 0;
 
-              /*
-               * Critical fix:
-               * canonical audit state must never erase an already-persisted
-               * successful campaign count.
-               */
               const canonicalSent =
-                Math.max(
-                  canonicalSentLeadIds.size,
-                  campaign.dmsSent,
-                );
+                hasCanonicalEvidence
+                  ? canonicalSentLeadIds.size
+                  : campaign.dmsSent;
 
               nextRows.push({
                 id:
@@ -6754,10 +7733,6 @@ function AdminDmOutreachOverview() {
                   campaign.active,
                 sent:
                   canonicalSent,
-                alreadyContacted:
-                  alreadyContactedLeadIds.size,
-                couldNotSend:
-                  couldNotSendLeadIds.size,
                 replies:
                   campaign.replies,
                 interested:
@@ -6765,7 +7740,6 @@ function AdminDmOutreachOverview() {
                 updatedAtMs:
                   campaign.updatedAtMs,
               });
-
             }
           }
         }
@@ -6855,10 +7829,6 @@ function AdminDmOutreachOverview() {
               activeCampaignCount:
                 row.active ? 1 : 0,
               sent: row.sent,
-              alreadyContacted:
-                row.alreadyContacted,
-              couldNotSend:
-                row.couldNotSend,
               replies: row.replies,
               interested:
                 row.interested,
@@ -6876,10 +7846,6 @@ function AdminDmOutreachOverview() {
         current.activeCampaignCount +=
           row.active ? 1 : 0;
         current.sent += row.sent;
-        current.alreadyContacted +=
-          row.alreadyContacted;
-        current.couldNotSend +=
-          row.couldNotSend;
         current.replies += row.replies;
         current.interested +=
           row.interested;
@@ -7361,8 +8327,7 @@ function AdminDmOutreachOverview() {
               onClick={openCampaignModal}
               disabled={
                 !user ||
-                !isInternalAdmin ||
-                adminBaseOptions.length === 0
+                !isInternalAdmin
               }
             >
               <svg
@@ -7382,7 +8347,7 @@ function AdminDmOutreachOverview() {
                   strokeLinecap="round"
                 />
               </svg>
-              Create campaign
+             Create DM-Campaign
             </button>
           </div>
         </header>
@@ -7773,8 +8738,6 @@ function AdminDmOutreachOverview() {
               <span>Campaigns</span>
               <span>Status</span>
               <span>Sent</span>
-              <span>Already contacted</span>
-              <span>Could not send</span>
               <span>Replies</span>
               <span>Interested</span>
               <span>Reply rate</span>
@@ -7853,14 +8816,6 @@ function AdminDmOutreachOverview() {
 
                       <span className="admin-dm-number">
                         {base.sent}
-                      </span>
-
-                      <span className="admin-dm-number">
-                        {base.alreadyContacted}
-                      </span>
-
-                      <span className="admin-dm-number">
-                        {base.couldNotSend}
                       </span>
 
                       <span className="admin-dm-number">
@@ -8036,24 +8991,11 @@ function CustomerDmOutreachPage() {
   } = useWorkspace();
 
   const [period, setPeriod] = useState("Today");
-  const [
-    acquisitionControl,
-    setAcquisitionControl,
-  ] = useState({
-    engineRunning: false,
-    leadDiscovery: false,
-    campaigns: false,
-    directOutreach: false,
-    postOutreach: false,
-    inboxSync: false,
-  });
-  const [
-    acquisitionControlSaving,
-    setAcquisitionControlSaving,
-  ] = useState(false);
+  const [acquisitionRunning, setAcquisitionRunning] = useState(true);
   const [periodOpen, setPeriodOpen] = useState(false);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+  const [campaignSearch, setCampaignSearch] = useState("");
 
   const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
   const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
@@ -8253,88 +9195,6 @@ function CustomerDmOutreachPage() {
       workspaceId
   );
 
-  const acquisitionRunning =
-    acquisitionControl.engineRunning &&
-    acquisitionControl.campaigns &&
-    acquisitionControl.directOutreach;
-
-  /*
-   * The customer DM page reflects the same persistent acquisitionControl
-   * document used by the backend. It is not a local fake Running/Stopped state.
-   */
-  useEffect(() => {
-    if (
-      !workspaceReady ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      setAcquisitionControl({
-        engineRunning: false,
-        leadDiscovery: false,
-        campaigns: false,
-        directOutreach: false,
-        postOutreach: false,
-        inboxSync: false,
-      });
-      return;
-    }
-
-    const workspaceRef =
-      doc(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-      );
-
-    return onSnapshot(
-      workspaceRef,
-      (snapshot) => {
-        const data =
-          snapshot.data() as
-            | Record<string, unknown>
-            | undefined;
-
-        const raw =
-          data?.acquisitionControl &&
-          typeof data.acquisitionControl ===
-            "object" &&
-          !Array.isArray(
-            data.acquisitionControl,
-          )
-            ? data.acquisitionControl as
-                Record<string, unknown>
-            : {};
-
-        setAcquisitionControl({
-          engineRunning:
-            raw.engineRunning === true,
-          leadDiscovery:
-            raw.leadDiscovery === true,
-          campaigns:
-            raw.campaigns === true,
-          directOutreach:
-            raw.directOutreach === true,
-          postOutreach:
-            raw.postOutreach === true,
-          inboxSync:
-            raw.inboxSync === true,
-        });
-      },
-      (error) => {
-        console.error(
-          "[Bantico DM Outreach] Could not read acquisition controls:",
-          error,
-        );
-      },
-    );
-  }, [
-    workspaceReady,
-    organisationId,
-    workspaceId,
-  ]);
-
   /*
    * Never leave one customer's data visible while WorkspaceContext switches
    * to another customer base.
@@ -8378,7 +9238,11 @@ function CustomerDmOutreachPage() {
           workspaceId,
           "Leads",
         ),
-        limit(100),
+        orderBy(
+          "lastFoundAt",
+          "desc",
+        ),
+        limit(50),
       );
 
     return onSnapshot(
@@ -8398,16 +9262,9 @@ function CustomerDmOutreachPage() {
             .filter(
               (lead) =>
                 Boolean(
-                  lead.redditUsername ||
-                    lead.displayName,
-                ),
-            )
-            .sort(
-              (first, second) =>
-                second.foundAtMs -
-                  first.foundAtMs ||
-                second.matchScore -
-                  first.matchScore,
+                  lead.redditUsername,
+                ) &&
+                lead.matchScore >= 80,
             );
 
         setDashboardLeads(
@@ -8568,17 +9425,7 @@ function CustomerDmOutreachPage() {
                       normalizeDashboardRedditUsername(
                         data.redditUsername ||
                           data.username ||
-                          data.linkedinPublicIdentifier ||
-                          data.publicIdentifier ||
-                          data.displayName ||
-                          data.fullName ||
-                          data.name ||
-                          [
-                            data.firstName,
-                            data.lastName,
-                          ]
-                            .filter(Boolean)
-                            .join(" "),
+                          data.displayName,
                       );
 
                     if (!username) {
@@ -8597,11 +9444,20 @@ function CustomerDmOutreachPage() {
                             data.snoovatarImg,
                         ) || null,
                       outreachStatus:
-                        normalizeDashboardOutreachStatus(
+                        normalizeCustomerOutreachStatus(
                           data.outreachStatus,
                         ) ||
                         "not_started",
-
+                      foundAtMs:
+                        dashboardToMillis(
+                          data.lastFoundAt ||
+                            data.foundAt ||
+                            data.discoveredAt ||
+                            data.assignedAt ||
+                            data.addedAt ||
+                            data.createdAt ||
+                            data.updatedAt,
+                        ),
                       outreachSentAtMs:
                         dashboardToMillis(
                           data.outreachSentAt ||
@@ -8612,41 +9468,26 @@ function CustomerDmOutreachPage() {
                             data.inviteSentAt ||
                             data.requestedAt ||
                             (
-                              isDashboardSentOutreachStatus(
+                              isCustomerVisibleOutreachSentStatus(
                                 data.outreachStatus,
                               )
                                 ? data.updatedAt
                                 : null
                             ),
                         ),
-
                       everContactedAtMs:
                         dashboardToMillis(
                           data.everContactedAt,
                         ),
-
                       linkedinDoNotResend:
                         data.linkedinDoNotResend ===
                         true,
-
                       linkedinPreviouslyInvited:
                         data.linkedinPreviouslyInvited ===
                         true,
-
                       outreachFailurePermanent:
                         data.outreachFailurePermanent ===
                         true,
-
-                      foundAtMs:
-                        dashboardToMillis(
-                          data.lastFoundAt ||
-                            data.foundAt ||
-                            data.discoveredAt ||
-                            data.selectedAt ||
-                            data.addedAt ||
-                            data.createdAt ||
-                            data.updatedAt,
-                        ),
                     };
                   })
                   .filter(
@@ -8747,13 +9588,20 @@ function CustomerDmOutreachPage() {
                         >;
 
                     const status =
-                      normalizeDashboardOutreachStatus(
+                      normalizeCustomerOutreachStatus(
                         data.status ||
                           data.outreachStatus,
                       );
 
+                    const rawPlatform =
+                      cleanDashboardString(
+                        data.platform ||
+                          data.sourcePlatform ||
+                          data.source,
+                      ).toLowerCase();
+
                     const successful =
-                      isDashboardSentOutreachStatus(
+                      isCustomerVisibleOutreachSentStatus(
                         status,
                       );
 
@@ -8762,10 +9610,10 @@ function CustomerDmOutreachPage() {
                         ? dashboardToMillis(
                             data.sentAt ||
                               data.outreachSentAt ||
+                              data.requestedAt ||
                               data.linkedinInviteSentAt ||
                               data.connectionRequestSentAt ||
                               data.inviteSentAt ||
-                              data.requestedAt ||
                               data.createdAt ||
                               data.updatedAt,
                           )
@@ -8794,6 +9642,15 @@ function CustomerDmOutreachPage() {
                           data.leadId,
                         ) ||
                         outreachDoc.id,
+                      platform:
+                        rawPlatform === "linkedin"
+                          ? "linkedin"
+                          : rawPlatform === "x" ||
+                              rawPlatform === "twitter"
+                            ? "x"
+                            : rawPlatform === "reddit"
+                              ? "reddit"
+                              : campaign.platform,
                       status,
                       failureCode:
                         cleanDashboardString(
@@ -9402,8 +10259,244 @@ function CustomerDmOutreachPage() {
     }
   };
 
+  const dashboardCampaignsWithVisibleSent =
+    useMemo(
+      () =>
+        dashboardCampaigns.map(
+          (campaign) => {
+            const successfulLeadIds =
+              new Set<string>();
+
+            const alreadyContactedLeadIds =
+              new Set<string>();
+
+            const couldNotSendLeadIds =
+              new Set<string>();
+
+            const canonicalLeadIds =
+              new Set<string>();
+
+            const outreach =
+              dashboardCampaignOutreachByCampaign[
+                campaign.id
+              ] || [];
+
+            outreach.forEach(
+              (item) => {
+                const leadId =
+                  item.leadId ||
+                  item.id;
+
+                canonicalLeadIds.add(
+                  leadId,
+                );
+
+                if (
+                  isCustomerVisibleOutreachSentStatus(
+                    item.status,
+                  ) &&
+                  item.sentAtMs > 0
+                ) {
+                  successfulLeadIds.add(
+                    leadId,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerAlreadyContactedStatus(
+                    item.status,
+                    item.failureCode,
+                  )
+                ) {
+                  alreadyContactedLeadIds.add(
+                    leadId,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    item.status,
+                    item.permanent,
+                    item.failureCode,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
+                    leadId,
+                  );
+                }
+              },
+            );
+
+            const audience =
+              dashboardCampaignAudienceByCampaign[
+                campaign.id
+              ] || [];
+
+            audience.forEach(
+              (lead) => {
+                canonicalLeadIds.add(
+                  lead.id,
+                );
+
+                if (
+                  lead.outreachSentAtMs >
+                    0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    lead.outreachStatus,
+                  )
+                ) {
+                  successfulLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerAlreadyContactedStatus(
+                    lead.outreachStatus,
+                  ) ||
+                  lead.linkedinPreviouslyInvited ||
+                  lead.linkedinDoNotResend
+                ) {
+                  alreadyContactedLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    lead.outreachStatus,
+                    lead.outreachFailurePermanent,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
+                    lead.id,
+                  );
+                }
+              },
+            );
+
+            dashboardLeads.forEach(
+              (lead) => {
+                const belongs =
+                  lead.campaignId ===
+                    campaign.id ||
+                  lead.everContactedCampaignId ===
+                    campaign.id;
+
+                if (!belongs) {
+                  return;
+                }
+
+                canonicalLeadIds.add(
+                  lead.id,
+                );
+
+                if (
+                  lead.outreachSentAtMs >
+                    0 ||
+                  isCustomerVisibleOutreachSentStatus(
+                    lead.outreachStatus,
+                  )
+                ) {
+                  successfulLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerAlreadyContactedStatus(
+                    lead.outreachStatus,
+                  ) ||
+                  lead.linkedinPreviouslyInvited ||
+                  lead.linkedinDoNotResend
+                ) {
+                  alreadyContactedLeadIds.add(
+                    lead.id,
+                  );
+                  return;
+                }
+
+                if (
+                  isCustomerCouldNotSendStatus(
+                    lead.outreachStatus,
+                    lead.outreachFailurePermanent,
+                  )
+                ) {
+                  couldNotSendLeadIds.add(
+                    lead.id,
+                  );
+                }
+              },
+            );
+
+            // One lead belongs to exactly one visible outcome bucket.
+            successfulLeadIds.forEach(
+              (leadId) => {
+                alreadyContactedLeadIds.delete(
+                  leadId,
+                );
+                couldNotSendLeadIds.delete(
+                  leadId,
+                );
+              },
+            );
+
+            alreadyContactedLeadIds.forEach(
+              (leadId) => {
+                couldNotSendLeadIds.delete(
+                  leadId,
+                );
+              },
+            );
+
+            /*
+             * Never let newer failure/no-resend audit records erase an
+             * already-persisted successful campaign send count.
+             */
+            const visibleSent =
+              Math.max(
+                successfulLeadIds.size,
+                campaign.dmsSent,
+              );
+
+            const visibleLeads =
+              canonicalLeadIds.size > 0
+                ? canonicalLeadIds.size
+                : Math.max(
+                    campaign.leadsFound,
+                    visibleSent +
+                      alreadyContactedLeadIds.size +
+                      couldNotSendLeadIds.size,
+                  );
+
+            return {
+              ...campaign,
+              leadsFound:
+                visibleLeads,
+              dmsSent:
+                visibleSent,
+              alreadyContacted:
+                alreadyContactedLeadIds.size,
+              couldNotSend:
+                couldNotSendLeadIds.size,
+            };
+          },
+        ),
+      [
+        dashboardCampaigns,
+        dashboardCampaignAudienceByCampaign,
+        dashboardCampaignOutreachByCampaign,
+        dashboardLeads,
+      ],
+    );
+
   const campaignDmCount =
-    dashboardCampaigns.reduce(
+    dashboardCampaignsWithVisibleSent.reduce(
       (total, campaign) =>
         total +
         campaign.dmsSent,
@@ -9705,7 +10798,7 @@ function CustomerDmOutreachPage() {
           : `outreach:${outreach.campaignId}:${outreach.id}`;
 
       if (
-        isDashboardSentOutreachStatus(
+        isCustomerVisibleOutreachSentStatus(
           outreach.status,
         ) &&
         outreach.sentAtMs
@@ -9725,7 +10818,7 @@ function CustomerDmOutreachPage() {
       }
 
       if (
-        isDashboardAlreadyContactedStatus(
+        isCustomerAlreadyContactedStatus(
           outreach.status,
           outreach.failureCode,
         )
@@ -9746,7 +10839,7 @@ function CustomerDmOutreachPage() {
       }
 
       if (
-        isDashboardCouldNotSendStatus(
+        isCustomerCouldNotSendStatus(
           outreach.status,
           outreach.permanent,
           outreach.failureCode,
@@ -9818,7 +10911,7 @@ function CustomerDmOutreachPage() {
 
       if (
         lead.outreachSentAtMs > 0 ||
-        isDashboardSentOutreachStatus(
+        isCustomerVisibleOutreachSentStatus(
           lead.outreachStatus,
         )
       ) {
@@ -9838,7 +10931,7 @@ function CustomerDmOutreachPage() {
       }
 
       if (
-        isDashboardAlreadyContactedStatus(
+        isCustomerAlreadyContactedStatus(
           lead.outreachStatus,
         ) ||
         lead.linkedinPreviouslyInvited ||
@@ -9861,7 +10954,7 @@ function CustomerDmOutreachPage() {
       }
 
       if (
-        isDashboardCouldNotSendStatus(
+        isCustomerCouldNotSendStatus(
           lead.outreachStatus,
           lead.outreachFailurePermanent,
         )
@@ -9880,7 +10973,7 @@ function CustomerDmOutreachPage() {
       }
     });
 
-  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
+  // Compatibility fallback #3: durable workspace Lead state.
   dashboardLeads.forEach((lead) => {
     const key =
       `lead:${lead.id}`;
@@ -9901,7 +10994,7 @@ function CustomerDmOutreachPage() {
     }
 
     if (
-      isDashboardAlreadyContactedStatus(
+      isCustomerAlreadyContactedStatus(
         lead.outreachStatus,
       ) ||
       lead.linkedinPreviouslyInvited ||
@@ -9924,7 +11017,7 @@ function CustomerDmOutreachPage() {
     }
 
     if (
-      isDashboardCouldNotSendStatus(
+      isCustomerCouldNotSendStatus(
         lead.outreachStatus,
         lead.outreachFailurePermanent,
       )
@@ -9978,165 +11071,131 @@ function CustomerDmOutreachPage() {
     );
 
   /*
-   * Canonical Leads Found source:
-   * Campaigns/{campaignId}/Leads
+   * Canonical lead-count source for the DM Outreach dashboard:
+   * Campaigns/{campaignId}/Leads.
    *
-   * The workspace Leads collection is discovery inventory and can contain
-   * people that were never selected for a DM campaign. The customer-facing
-   * "Leads found" KPI must therefore use the actual campaign audience.
+   * The old dashboard used the workspace-level Leads collection here. That
+   * collection is discovery state and can contain only the newest batch, so a
+   * campaign with 14 assigned leads could incorrectly show "2 Leads found".
+   * Campaign-local Leads are the actual audience for DM outreach. If those
+   * documents have not loaded yet, fall back to the campaign's stored
+   * leadsFound count so the KPI never collapses to the discovery batch size.
    */
-  const workspaceLeadFoundAtByUsername =
-    new Map<string, number>();
-
-  dashboardLeads.forEach((lead) => {
-    const key = lead.redditUsername
-      .trim()
-      .toLowerCase();
-
-    if (key && lead.foundAtMs > 0) {
-      workspaceLeadFoundAtByUsername.set(
-        key,
-        lead.foundAtMs,
-      );
-    }
-  });
-
-  const campaignUpdatedAtById =
-    new Map(
-      dashboardCampaigns.map((campaign) => [
-        campaign.id,
-        campaign.updatedAtMs,
-      ]),
-    );
-
   const canonicalCampaignLeadEventByKey =
     new Map<
       string,
       {
-        id: string;
-        campaignId: string;
-        foundAtMs: number;
+        atMs: number;
+        value: number;
       }
     >();
 
-  Object.entries(
-    dashboardCampaignAudienceByCampaign,
-  ).forEach(
-    ([campaignId, audience]) => {
-      audience.forEach((lead) => {
-        const usernameKey =
-          lead.username
-            .trim()
-            .toLowerCase();
+  dashboardCampaigns.forEach(
+    (campaign) => {
+      const audience =
+        dashboardCampaignAudienceByCampaign[
+          campaign.id
+        ] || [];
 
-        const key =
-          `${campaignId}:${lead.id}`;
+      audience.forEach(
+        (lead) => {
+          canonicalCampaignLeadEventByKey.set(
+            `${campaign.id}:${lead.id}`,
+            {
+              atMs:
+                lead.foundAtMs ||
+                campaign.updatedAtMs ||
+                Date.now(),
+              value: 1,
+            },
+          );
+        },
+      );
 
-        canonicalCampaignLeadEventByKey.set(
-          key,
-          {
-            id: key,
-            campaignId,
-            foundAtMs:
-              lead.foundAtMs ||
-              workspaceLeadFoundAtByUsername.get(
-                usernameKey,
-              ) ||
-              campaignUpdatedAtById.get(
-                campaignId,
-              ) ||
-              0,
-          },
-        );
-      });
-    },
-  );
+      const outreach =
+        dashboardCampaignOutreachByCampaign[
+          campaign.id
+        ] || [];
 
-  Object.entries(
-    dashboardCampaignOutreachByCampaign,
-  ).forEach(
-    ([campaignId, outreachRows]) => {
-      outreachRows.forEach(
-        (outreach) => {
+      outreach.forEach(
+        (item) => {
           const key =
-            `${campaignId}:${outreach.leadId}`;
+            `${campaign.id}:${item.leadId || item.id}`;
 
           if (
-            canonicalCampaignLeadEventByKey.has(
+            !canonicalCampaignLeadEventByKey.has(
               key,
             )
           ) {
-            return;
+            canonicalCampaignLeadEventByKey.set(
+              key,
+              {
+                atMs:
+                  item.updatedAtMs ||
+                  item.sentAtMs ||
+                  campaign.updatedAtMs ||
+                  Date.now(),
+                value: 1,
+              },
+            );
           }
-
-          canonicalCampaignLeadEventByKey.set(
-            key,
-            {
-              id: key,
-              campaignId,
-              foundAtMs:
-                outreach.updatedAtMs ||
-                outreach.sentAtMs ||
-                campaignUpdatedAtById.get(
-                  campaignId,
-                ) ||
-                0,
-            },
-          );
         },
       );
     },
   );
 
-  dashboardLeads.forEach((lead) => {
-    const campaignId =
-      lead.campaignId ||
-      lead.everContactedCampaignId;
+  dashboardLeads.forEach(
+    (lead) => {
+      const campaignId =
+        lead.campaignId ||
+        lead.everContactedCampaignId;
 
-    if (!campaignId) {
-      return;
-    }
+      if (!campaignId) {
+        return;
+      }
 
-    const key =
-      `${campaignId}:${lead.id}`;
+      const key =
+        `${campaignId}:${lead.id}`;
 
-    if (
-      canonicalCampaignLeadEventByKey.has(
-        key,
-      )
-    ) {
-      return;
-    }
+      if (
+        !canonicalCampaignLeadEventByKey.has(
+          key,
+        )
+      ) {
+        canonicalCampaignLeadEventByKey.set(
+          key,
+          {
+            atMs:
+              lead.foundAtMs ||
+              lead.everContactedAtMs ||
+              Date.now(),
+            value: 1,
+          },
+        );
+      }
+    },
+  );
 
-    canonicalCampaignLeadEventByKey.set(
-      key,
-      {
-        id: key,
-        campaignId,
-        foundAtMs:
-          lead.foundAtMs ||
-          lead.everContactedAtMs ||
-          campaignUpdatedAtById.get(
-            campaignId,
-          ) ||
-          0,
-      },
-    );
-  });
-
-  const canonicalCampaignLeadEvents =
-    Array.from(
-      canonicalCampaignLeadEventByKey.values(),
-    );
+  const canonicalLeadEvents =
+    canonicalCampaignLeadEventByKey.size > 0
+      ? Array.from(
+          canonicalCampaignLeadEventByKey.values(),
+        )
+      : dashboardLeads.map(
+          (lead) => ({
+            atMs:
+              lead.foundAtMs,
+            value: 1,
+          }),
+        );
 
   const earliestDashboardEventMs =
     [
-      ...canonicalCampaignLeadEvents.map(
-        (lead) => lead.foundAtMs,
+      ...canonicalLeadEvents.map(
+        (event) => event.atMs,
       ),
       ...dashboardLeads.flatMap(
         (lead) => [
-          lead.foundAtMs,
           lead.outreachSentAtMs,
           lead.lastReplyAtMs,
         ],
@@ -10176,13 +11235,20 @@ function CustomerDmOutreachPage() {
       earliestDashboardEventMs,
     );
 
-  const periodCampaignLeads =
-    canonicalCampaignLeadEvents.filter(
-      (lead) =>
+  const periodLeadEvents =
+    canonicalLeadEvents.filter(
+      (event) =>
         inDashboardPeriod(
-          lead.foundAtMs,
+          event.atMs,
           dashboardPeriodRange,
         ),
+    );
+
+  const periodLeadCount =
+    periodLeadEvents.reduce(
+      (total, event) =>
+        total + event.value,
+      0,
     );
 
   const periodReplies =
@@ -10296,7 +11362,7 @@ function CustomerDmOutreachPage() {
 
   const dashboardStats: DashboardStats = {
     leadsFound:
-      periodCampaignLeads.length,
+      periodLeadCount,
     dmsSent:
       periodDmCount,
     postsPublished: 0,
@@ -10321,210 +11387,6 @@ function CustomerDmOutreachPage() {
         : 0,
   };
 
-  const setCustomerDirectOutreachRunning =
-    async (
-      nextRunning: boolean,
-    ) => {
-      if (
-        !canEdit ||
-        !user ||
-        !organisationId ||
-        !workspaceId ||
-        acquisitionControlSaving
-      ) {
-        return;
-      }
-
-      setAcquisitionControlSaving(
-        true,
-      );
-
-      const workspaceRef =
-        doc(
-          db,
-          "Organisation",
-          organisationId,
-          "WorkSpace",
-          workspaceId,
-        );
-
-      try {
-        /*
-         * Persist the same acquisition gates used by the backend.
-         * Stop also pauses the campaign documents because the LinkedIn
-         * campaign worker itself uses campaign active/status as its send gate.
-         */
-        await setDoc(
-          workspaceRef,
-          {
-            acquisitionControl: nextRunning
-              ? {
-                  engineRunning: true,
-                  leadDiscovery: true,
-                  campaigns: true,
-                  directOutreach: true,
-                  inboxSync: true,
-                  updatedAt:
-                    serverTimestamp(),
-                  updatedBy:
-                    user.uid,
-                }
-              : {
-                  engineRunning:
-                    acquisitionControl
-                      .postOutreach,
-                  leadDiscovery: false,
-                  campaigns: false,
-                  directOutreach: false,
-                  inboxSync: true,
-                  updatedAt:
-                    serverTimestamp(),
-                  updatedBy:
-                    user.uid,
-                },
-            updatedAt:
-              serverTimestamp(),
-          },
-          {
-            merge: true,
-          },
-        );
-
-        const campaignsToChange =
-          dashboardCampaigns.filter(
-            (campaign) =>
-              campaign.status !==
-              "completed",
-          );
-
-        await Promise.all(
-          campaignsToChange.map(
-            (campaign) =>
-              setDoc(
-                doc(
-                  db,
-                  "Organisation",
-                  organisationId,
-                  "WorkSpace",
-                  workspaceId,
-                  "Campaigns",
-                  campaign.id,
-                ),
-                {
-                  status:
-                    nextRunning
-                      ? "active"
-                      : "paused",
-                  active:
-                    nextRunning,
-                  automationEnabled:
-                    nextRunning,
-                  outreachEnabled:
-                    nextRunning,
-                  updatedAt:
-                    serverTimestamp(),
-                },
-                {
-                  merge: true,
-                },
-              ),
-          ),
-        );
-
-        if (!nextRunning) {
-          return;
-        }
-
-        /*
-         * Run one first-touch attempt immediately for existing campaigns.
-         * LinkedIn uses the callable that sends the connection request +
-         * personalized note. Reddit keeps its existing run-now endpoint.
-         */
-        const linkedinCampaigns =
-          campaignsToChange.filter(
-            (campaign) =>
-              campaign.sourcePlatform ===
-              "linkedin",
-          );
-
-        const redditCampaigns =
-          campaignsToChange.filter(
-            (campaign) =>
-              campaign.sourcePlatform ===
-              "reddit",
-          );
-
-        if (
-          linkedinCampaigns.length > 0
-        ) {
-          const functions =
-            getFunctions(
-              auth.app,
-              "europe-west3",
-            );
-
-          const runLinkedInNow =
-            httpsCallable<
-              {
-                organisationId: string;
-                workspaceId: string;
-                campaignId: string;
-              },
-              {
-                sent?: boolean;
-                sentCount?: number;
-                attemptedCount?: number;
-                reason?: string;
-              }
-            >(
-              functions,
-              "runLinkedInCampaignOutreachNow",
-              {
-                timeout:
-                  570_000,
-              },
-            );
-
-          await Promise.allSettled(
-            linkedinCampaigns.map(
-              (campaign) =>
-                runLinkedInNow({
-                  organisationId,
-                  workspaceId,
-                  campaignId:
-                    campaign.id,
-                }),
-            ),
-          );
-        }
-
-        if (
-          redditCampaigns.length > 0
-        ) {
-          await Promise.allSettled(
-            redditCampaigns.map(
-              (campaign) =>
-                callAdminRunRedditCampaignOutreachNow(
-                  user,
-                  organisationId,
-                  workspaceId,
-                  campaign.id,
-                ),
-            ),
-          );
-        }
-      } catch (error) {
-        console.error(
-          "[Bantico DM Outreach] Could not update direct outreach:",
-          error,
-        );
-      } finally {
-        setAcquisitionControlSaving(
-          false,
-        );
-      }
-    };
-
   const openCampaignModal = () => {
     setCampaignModalResetKey((current) => current + 1);
     setCampaignModalOpen(true);
@@ -10541,7 +11403,9 @@ function CustomerDmOutreachPage() {
   ];
 
   const activeCampaignCount =
-    dashboardCampaigns.filter((campaign) => campaign.active).length;
+    dashboardCampaignsWithVisibleSent.filter(
+      (campaign) => campaign.active,
+    ).length;
 
   const periodInterestedReplies =
     periodReplies.filter(
@@ -10612,8 +11476,9 @@ function CustomerDmOutreachPage() {
 
   const leadBuckets =
     buildBuckets(
-      periodCampaignLeads.map((lead) => ({
-        atMs: lead.foundAtMs,
+      periodLeadEvents.map((event) => ({
+        atMs: event.atMs,
+        value: event.value,
       })),
     );
 
@@ -10621,6 +11486,24 @@ function CustomerDmOutreachPage() {
     buildBuckets(
       canonicalCampaignSendTimes.map(
         (atMs) => ({ atMs }),
+      ),
+    );
+
+  const alreadyContactedBuckets =
+    buildBuckets(
+      canonicalAlreadyContactedTimes.map(
+        (atMs) => ({
+          atMs,
+        }),
+      ),
+    );
+
+  const couldNotSendBuckets =
+    buildBuckets(
+      canonicalCouldNotSendTimes.map(
+        (atMs) => ({
+          atMs,
+        }),
       ),
     );
 
@@ -10648,488 +11531,702 @@ function CustomerDmOutreachPage() {
       })),
     );
 
+  const replyRateBuckets =
+    replyBuckets.map(
+      (
+        replyCount,
+        index,
+      ) => {
+        const sentCount =
+          dmBuckets[index] || 0;
+
+        return sentCount > 0
+          ? (replyCount /
+              sentCount) *
+              100
+          : 0;
+      },
+    );
+
   const metricCards = [
     {
-      label: "Leads found",
-      value: String(dashboardStats.leadsFound),
-      values: leadBuckets,
+      label: "LEADS FOUND",
+      value: String(
+        dashboardStats.leadsFound,
+      ),
+      values:
+        leadBuckets,
     },
     {
-      label: "Outreach sent",
-      value: String(dashboardStats.dmsSent),
-      values: dmBuckets,
+      label: "OUTREACH SENT",
+      value: String(
+        dashboardStats.dmsSent,
+      ),
+      values:
+        dmBuckets,
     },
     {
-      label: "Already contacted",
+      label: "ALREADY CONTACTED",
       value: String(
         dashboardStats.alreadyContacted,
       ),
       values:
-        buildBuckets(
-          canonicalAlreadyContactedTimes.map(
-            (atMs) => ({
-              atMs,
-            }),
-          ),
-        ),
+        alreadyContactedBuckets,
     },
     {
-      label: "Could not send",
+      label: "COULD NOT SEND",
       value: String(
         dashboardStats.couldNotSend,
       ),
       values:
-        buildBuckets(
-          canonicalCouldNotSendTimes.map(
-            (atMs) => ({
-              atMs,
-            }),
-          ),
-        ),
+        couldNotSendBuckets,
     },
     {
-      label: "Replies",
-      value: String(dashboardStats.replies),
-      values: replyBuckets,
+      label: "REPLIES",
+      value: String(
+        dashboardStats.replies,
+      ),
+      values:
+        replyBuckets,
     },
     {
-      label: "Interested",
-      value: String(dashboardStats.interested),
-      values: interestedBuckets,
+      label: "INTERESTED",
+      value: String(
+        dashboardStats.interested,
+      ),
+      values:
+        interestedBuckets,
     },
     {
-      label: "Reply rate",
+      label: "REPLY RATE",
       value: `${dashboardStats.replyRate.toFixed(
-        dashboardStats.replyRate % 1 === 0
+        dashboardStats.replyRate %
+          1 ===
+        0
           ? 0
           : 1,
       )}%`,
-      values: replyBuckets,
-    },
-    {
-      label: "Revenue",
-      value: new Intl.NumberFormat(
-        "en-US",
-        {
-          style: "currency",
-          currency:
-            dashboardStats.revenueCurrency ||
-            "USD",
-          maximumFractionDigits: 0,
-        },
-      ).format(
-        dashboardStats.revenue,
-      ),
-      values: revenueBuckets,
+      values:
+        replyRateBuckets,
     },
   ];
+
+  const bestPerformingCampaigns =
+    [...dashboardCampaignsWithVisibleSent]
+      .filter(
+        (campaign) =>
+          campaign.dmsSent > 0 ||
+          campaign.replies > 0 ||
+          campaign.interested >
+            0,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) => {
+          const firstRate =
+            first.dmsSent > 0
+              ? first.replies /
+                first.dmsSent
+              : 0;
+
+          const secondRate =
+            second.dmsSent > 0
+              ? second.replies /
+                second.dmsSent
+              : 0;
+
+          return (
+            second.interested -
+              first.interested ||
+            second.replies -
+              first.replies ||
+            secondRate -
+              firstRate ||
+            second.dmsSent -
+              first.dmsSent
+          );
+        },
+      )
+      .slice(0, 5);
+
+  const normalizedCampaignSearch =
+    campaignSearch
+      .trim()
+      .toLowerCase();
+
+  const visibleCampaigns =
+    dashboardCampaignsWithVisibleSent.filter(
+      (campaign) =>
+        !normalizedCampaignSearch ||
+        campaign.name
+          .toLowerCase()
+          .includes(
+            normalizedCampaignSearch,
+          ) ||
+        campaign.status
+          .toLowerCase()
+          .includes(
+            normalizedCampaignSearch,
+          ),
+    );
+
+  const hasCampaignActivity =
+    dashboardCampaignsWithVisibleSent.some(
+      (campaign) =>
+        campaign.dmsSent > 0 ||
+        campaign.replies > 0 ||
+        campaign.interested >
+          0,
+    );
 
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{__html: visitorsCss}} />
+      <style
+        dangerouslySetInnerHTML={{
+          __html:
+            visitorsCss,
+        }}
+      />
 
       <div className="v-page">
         <div className="v-root">
-          <main className="dm-page-shell">
-            <header className="dm-page-header">
-              <div>
-                <h1 className="dm-page-title">
-                  DM Outreach
-                </h1>
+          <main>
+            <div className="post-dashboard">
+              <div className="post-dashboard-header">
+                <div>
+                  <h1>
+                    DM Outreach
+                  </h1>
+                  <p>
+                    Run Reddit DM campaigns and see what is performing.
+                  </p>
+                </div>
 
-                <p className="dm-page-subtitle">
-                  Monitor LinkedIn and Reddit outreach, conversations, and results.
-                </p>
+                <div className="post-header-actions">
+                  <button
+                    type="button"
+                    className="post-create-button"
+                    onClick={
+                      openCampaignModal
+                    }
+                    disabled={
+                      !canEdit
+                    }
+                  >
+                    <span
+                      aria-hidden="true"
+                    >
+                      +
+                    </span>
+                     Create campaign
+                  </button>
+                </div>
               </div>
 
-              <button
-                type="button"
-                className="dm-create-button"
-                onClick={openCampaignModal}
-                disabled={!canEdit}
-              >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 14 14"
-                  fill="none"
-                  aria-hidden="true"
+              <section className="post-dashboard-section">
+                <div className="post-summary-row">
+                  <div className="post-summary-copy">
+                    <span>
+                      <strong>
+                        {
+                          dashboardStats.dmsSent
+                        }
+                      </strong>{" "}
+                      Outreach sent
+                    </span>
+
+                    <span>
+                      <strong>
+                        {dashboardStats.replyRate.toFixed(
+                          dashboardStats.replyRate %
+                            1 ===
+                          0
+                            ? 0
+                            : 1,
+                        )}
+                        %
+                      </strong>{" "}
+                      Reply rate
+                    </span>
+                  </div>
+
+                  <div className="post-summary-actions">
+                    <div className="post-live-status">
+                      <span
+                        className={`post-live-dot ${
+                          acquisitionRunning
+                            ? "live"
+                            : ""
+                        }`}
+                        aria-hidden="true"
+                      />
+
+                      {acquisitionRunning
+                        ? "Running"
+                        : "Stopped"}
+                    </div>
+
+                    <div
+                      className="acquisition-switch"
+                      role="group"
+                      aria-label="DM outreach control"
+                    >
+                      <span
+                        className={`acquisition-switch-pill ${
+                          acquisitionRunning
+                            ? "run"
+                            : "stop"
+                        }`}
+                        aria-hidden="true"
+                      />
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          acquisitionRunning
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setAcquisitionRunning(
+                            true,
+                          )
+                        }
+                        aria-pressed={
+                          acquisitionRunning
+                        }
+                        aria-label="Run DM outreach"
+                        title="Run DM outreach"
+                      >
+                        <Play
+                          className="h-[14px] w-[14px]"
+                          strokeWidth={
+                            1.8
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`acquisition-switch-button ${
+                          !acquisitionRunning
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setAcquisitionRunning(
+                            false,
+                          )
+                        }
+                        aria-pressed={
+                          !acquisitionRunning
+                        }
+                        aria-label="Stop DM outreach"
+                        title="Stop DM outreach"
+                      >
+                        <Square
+                          className="h-[13px] w-[13px]"
+                          strokeWidth={
+                            1.8
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+
+                    <div className="post-period-select">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPeriodOpen(
+                            (
+                              current,
+                            ) =>
+                              !current,
+                          )
+                        }
+                      >
+                        {period}
+                        <Chevron />
+                      </button>
+
+                      {periodOpen ? (
+                        <div className="post-period-menu">
+                          {periodGroups
+                            .flat()
+                            .map(
+                              (
+                                option,
+                              ) => (
+                                <button
+                                  type="button"
+                                  key={
+                                    option
+                                  }
+                                  className={
+                                    period ===
+                                    option
+                                      ? "selected"
+                                      : ""
+                                  }
+                                  onClick={() => {
+                                    setPeriod(
+                                      option,
+                                    );
+                                    setPeriodOpen(
+                                      false,
+                                    );
+                                  }}
+                                >
+                                  <span>
+                                    {
+                                      option
+                                    }
+                                  </span>
+
+                                  {period ===
+                                  option ? (
+                                    <span className="post-period-dot" />
+                                  ) : null}
+                                </button>
+                              ),
+                            )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="post-metric-scroll">
+                  <div className="post-metric-grid">
+                    {metricCards.map(
+                      (
+                        metric,
+                      ) => (
+                        <DmMetricCard
+                          key={
+                            metric.label
+                          }
+                          label={
+                            metric.label
+                          }
+                          value={
+                            metric.value
+                          }
+                          values={
+                            metric.values
+                          }
+                          rangeStartMs={
+                            bucketStart
+                          }
+                          rangeEndMs={
+                            bucketEnd
+                          }
+                          period={
+                            period
+                          }
+                        />
+                      ),
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              <section className="post-dashboard-section">
+                <div className="post-section-heading-row">
+                  <h2>
+                    Best performing
+                  </h2>
+                </div>
+
+                <div
+                  className={`post-best-card ${
+                    bestPerformingCampaigns.length ===
+                    0
+                      ? "empty"
+                      : ""
+                  }`}
                 >
-                  <path
-                    d="M7 2.5V11.5M2.5 7H11.5"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
+                  {bestPerformingCampaigns.length ===
+                  0 ? (
+                    <div className="post-best-empty">
+                      <div className="post-best-empty-icon">
+                        ↗
+                      </div>
+
+                      <strong>
+                        {hasCampaignActivity
+                          ? "Waiting for more engagement"
+                          : "No campaign activity yet"}
+                      </strong>
+
+                      <span>
+                        {hasCampaignActivity
+                          ? "Performance will appear here as your DM campaigns receive more replies and interested prospects."
+                          : "Start a campaign to begin tracking DM outreach performance."}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="post-best-list">
+                      <div className="post-best-head">
+                        <span>
+                          Campaign
+                        </span>
+                        <span>
+                          Status
+                        </span>
+                        <span>
+                          Sent
+                        </span>
+                        <span>
+                          Replies
+                        </span>
+                        <span>
+                          Interested
+                        </span>
+                      </div>
+
+                      {bestPerformingCampaigns.map(
+                        (
+                          campaign,
+                          index,
+                        ) => (
+                          <Link
+                            href="/campaigns"
+                            key={
+                              campaign.id
+                            }
+                            className="post-best-row"
+                          >
+                            <span className="post-best-title">
+                              <b>
+                                {index +
+                                  1}
+                              </b>
+                              {
+                                campaign.name
+                              }
+                            </span>
+
+                            <span className="dm-best-status">
+                              {campaign.active
+                                ? "Running"
+                                : campaign.status}
+                            </span>
+
+                            <span>
+                              {
+                                campaign.dmsSent
+                              }
+                            </span>
+
+                            <span>
+                              {
+                                campaign.replies
+                              }
+                            </span>
+
+                            <span>
+                              {
+                                campaign.interested
+                              }
+                            </span>
+                          </Link>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            <section className="post-posts-section">
+              <div className="post-posts-toolbar">
+                <h2 className="post-posts-title">
+                  Campaigns
+                </h2>
+
+                <span className="post-posts-count">
+                  {
+                    visibleCampaigns.length
+                  }{" "}
+                  {visibleCampaigns.length ===
+                  1
+                    ? "campaign"
+                    : "campaigns"}
+                </span>
+              </div>
+
+              <div className="post-posts-tools">
+                <div className="search-wrap">
+                  <Search
+                    className="dm-campaign-search-icon"
+                    aria-hidden="true"
                   />
-                </svg>
-                New campaign
-              </button>
-            </header>
 
-            <section>
-              <div className="dm-summary-row">
-                <div className="dm-summary-copy">
+                  <input
+                    className="search-input"
+                    value={
+                      campaignSearch
+                    }
+                    onChange={(
+                      event,
+                    ) =>
+                      setCampaignSearch(
+                        event.target
+                          .value,
+                      )
+                    }
+                    placeholder=""
+                    aria-label="Search campaigns"
+                  />
+                </div>
+              </div>
+
+              <div className="post-table dm-campaign-table">
+                <div className="post-table-head">
                   <span>
-                    <strong>
-                      {dashboardStats.dmsSent}
-                    </strong>{" "}
-                    Outreach sent
+                    Campaign
                   </span>
-
                   <span>
-                    <strong>
-                      {dashboardStats.replyRate.toFixed(
-                        dashboardStats.replyRate % 1 === 0
-                          ? 0
-                          : 1,
-                      )}%
-                    </strong>{" "}
+                    Status
+                  </span>
+                  <span>
+                    Leads
+                  </span>
+                  <span>
+                    Sent
+                  </span>
+                  <span>
+                    Already contacted
+                  </span>
+                  <span>
+                    Could not send
+                  </span>
+                  <span>
+                    Replies
+                  </span>
+                  <span>
+                    Interested
+                  </span>
+                  <span>
                     Reply rate
                   </span>
                 </div>
 
-                <div className="dm-summary-actions">
-                  <div className="dm-running-status">
-                    <span
-                      className={`dm-running-dot ${
-                        acquisitionRunning
-                          ? "live"
-                          : ""
-                      }`}
-                    />
-                    {acquisitionRunning
-                      ? "Running"
-                      : "Stopped"}
+                {dashboardCampaignsLoading ? (
+                  <div className="post-table-empty">
+                    Loading campaigns…
                   </div>
-
-                  <div
-                    className="acquisition-switch"
-                    role="group"
-                    aria-label="DM outreach control"
-                  >
-                    <span
-                      className={`acquisition-switch-pill ${
-                        acquisitionRunning
-                          ? "run"
-                          : "stop"
-                      }`}
-                      aria-hidden="true"
-                    />
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        void setCustomerDirectOutreachRunning(
-                          true,
-                        )
-                      }
-                      disabled={
-                        acquisitionRunning ||
-                        acquisitionControlSaving
-                      }
-                      aria-pressed={
-                        acquisitionRunning
-                      }
-                      aria-label="Run DM outreach"
-                      title="Run DM outreach"
-                    >
-                      <Play
-                        className="h-[14px] w-[14px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`acquisition-switch-button ${
-                        !acquisitionRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        void setCustomerDirectOutreachRunning(
-                          false,
-                        )
-                      }
-                      disabled={
-                        !acquisitionRunning ||
-                        acquisitionControlSaving
-                      }
-                      aria-pressed={
-                        !acquisitionRunning
-                      }
-                      aria-label="Stop DM outreach"
-                      title="Stop DM outreach"
-                    >
-                      <Square
-                        className="h-[13px] w-[13px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </div>
-
-                  <div
-                    className="dm-period-wrap"
-                    onBlur={(event) => {
-                      if (
-                        !event.currentTarget.contains(
-                          event.relatedTarget as
-                            | Node
-                            | null,
-                        )
-                      ) {
-                        setPeriodOpen(false);
-                      }
-                    }}
-                  >
-                    <button
-                      className="dm-period-button"
-                      type="button"
-                      aria-haspopup="menu"
-                      aria-expanded={periodOpen}
-                      onClick={() =>
-                        setPeriodOpen(
-                          (open) => !open,
-                        )
-                      }
-                    >
-                      {period} <Chevron />
-                    </button>
-
-                    {periodOpen ? (
-                      <div
-                        className="period-menu"
-                        role="menu"
-                        aria-label="Period"
-                      >
-                        {periodGroups.map(
-                          (
-                            group,
-                            groupIndex,
-                          ) => (
-                            <React.Fragment
-                              key={groupIndex}
-                            >
-                              <div
-                                className="period-menu-group"
-                                role="group"
-                              >
-                                {groupIndex ===
-                                0 ? (
-                                  <div className="period-menu-label">
-                                    Period
-                                  </div>
-                                ) : null}
-
-                                {group.map(
-                                  (option) => (
-                                    <button
-                                      key={
-                                        option
-                                      }
-                                      type="button"
-                                      className="period-menu-item"
-                                      role="menuitem"
-                                      onClick={() => {
-                                        setPeriod(
-                                          option,
-                                        );
-                                        setPeriodOpen(
-                                          false,
-                                        );
-                                      }}
-                                    >
-                                      <span className="period-menu-item-inner">
-                                        <span>
-                                          {
-                                            option
-                                          }
-                                        </span>
-
-                                        {period ===
-                                        option ? (
-                                          <span
-                                            className="period-menu-selected-dot"
-                                            aria-hidden="true"
-                                          />
-                                        ) : null}
-                                      </span>
-                                    </button>
-                                  ),
-                                )}
-                              </div>
-
-                              {groupIndex <
-                              periodGroups.length -
-                                1 ? (
-                                <div
-                                  className="period-menu-separator"
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                            </React.Fragment>
-                          ),
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-
-              <div className="dm-metrics-scroll">
-                <div className="dm-metrics-row">
-                  {metricCards.map(
-                    (metric) => (
-                      <DmMetricCard
-                        key={metric.label}
-                        label={metric.label}
-                        value={metric.value}
-                        values={metric.values}
-                        rangeStartMs={bucketStart}
-                        rangeEndMs={bucketEnd}
-                        period={period}
-                      />
-                    ),
-                  )}
-                </div>
-              </div>
-            </section>
-
-            <section className="dm-performance-section">
-              <div className="dm-section-heading">
-                <h2>Performance</h2>
-                <span>{period}</span>
-              </div>
-
-              <div className="dm-chart-frame">
-                <Charts
-                  key={period}
-                  timeline="today"
-                  rangeStartMs={
-                    dashboardPeriodRange.start
-                  }
-                  rangeEndMs={
-                    dashboardPeriodRange.end
-                  }
-                  rangeLabel={period}
-                  organisationId={
-                    organisationId
-                  }
-                  workspaceId={
-                    workspaceId
-                  }
-                />
-              </div>
-            </section>
-
-            <section className="dm-reports-section">
-              <div className="dm-section-heading">
-                <h2>Reports</h2>
-                <span>
-                  {activeCampaignCount}{" "}
-                  {activeCampaignCount === 1
-                    ? "campaign running"
-                    : "campaigns running"}
-                </span>
-              </div>
-
-              <div className="dm-reports-scroll">
-                <div className="dm-reports-row">
-                  <ActiveCampaignsCard
-                    campaigns={
-                      dashboardCampaigns
-                    }
-                    leads={dashboardLeads}
-                    audienceByCampaign={
-                      dashboardCampaignAudienceByCampaign
-                    }
-                    loading={
-                      dashboardCampaignsLoading
-                    }
-                    error={
+                ) : dashboardCampaignsError ? (
+                  <div className="post-table-empty">
+                    {
                       dashboardCampaignsError
                     }
-                  />
+                  </div>
+                ) : visibleCampaigns.length ===
+                  0 ? (
+                  <div className="post-table-empty">
+                    No campaigns found.
+                  </div>
+                ) : (
+                  visibleCampaigns.map(
+                    (
+                      campaign,
+                    ) => {
+                      const campaignReplyRate =
+                        campaign.dmsSent >
+                        0
+                          ? (campaign.replies /
+                              campaign.dmsSent) *
+                            100
+                          : 0;
 
-                  <AcquisitionStatusCard
-                    activeCampaigns={
-                      activeCampaignCount
-                    }
-                    leadDiscoveryRunning={
-                      dashboardLeadDiscoveryRunning
-                    }
-                    running={
-                      acquisitionRunning
-                    }
-                  />
+                      return (
+                        <Link
+                          href="/campaigns"
+                          key={
+                            campaign.id
+                          }
+                          className="post-table-row"
+                        >
+                          <span className="post-table-title">
+                            {
+                              campaign.name
+                            }
+                          </span>
 
-                  <SentActivityCard
-                    postsPublished={
-                      dashboardStats.dmsSent
-                    }
-                    commentsPosted={0}
-                  />
+                          <span>
+                            <span className="dm-status-pill">
+                              <span
+                                className={`dm-status-dot ${
+                                  campaign.active
+                                    ? "live"
+                                    : ""
+                                }`}
+                                aria-hidden="true"
+                              />
+                              {campaign.active
+                                ? "Running"
+                                : campaign.status}
+                            </span>
+                          </span>
 
-                  <OutreachSentCard
-                    value={
-                      dashboardStats.dmsSent
-                    }
-                    running={
-                      acquisitionRunning
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.leadsFound
+                            }
+                          </span>
 
-                  <ActiveConversationsCard
-                    replies={
-                      dashboardStats.replies
-                    }
-                    outreachSent={
-                      dashboardStats.dmsSent
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.dmsSent
+                            }
+                          </span>
 
-                  <PerformanceStatCard
-                    title="Queue"
-                    value={String(
-                      canonicalCampaignLeadEvents.length,
-                    )}
-                    detail="Prospects currently in direct-outreach campaigns"
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.alreadyContacted
+                            }
+                          </span>
 
-                  <InterestedLeadsCard
-                    leads={dashboardLeads}
-                    loading={
-                      dashboardLeadsLoading
-                    }
-                    running={
-                      dashboardLeadDiscoveryRunning
-                    }
-                    error={
-                      dashboardLeadsError
-                    }
-                    status={
-                      dashboardLeadsStatus
-                    }
-                    canRun={
-                      leadDiscoveryReady
-                    }
-                    onRun={
-                      runLeadDiscovery
-                    }
-                  />
+                          <span className="post-table-number">
+                            {
+                              campaign.couldNotSend
+                            }
+                          </span>
 
-                  <LatestRepliesCard
-                    replies={dashboardReplies}
-                  />
-                </div>
+                          <span className="post-table-number">
+                            {
+                              campaign.replies
+                            }
+                          </span>
+
+                          <span className="post-table-number">
+                            {
+                              campaign.interested
+                            }
+                          </span>
+
+                          <span className="post-table-number">
+                            {campaignReplyRate.toFixed(
+                              campaignReplyRate %
+                                1 ===
+                              0
+                                ? 0
+                                : 1,
+                            )}
+                            %
+                          </span>
+                        </Link>
+                      );
+                    },
+                  )
+                )}
               </div>
             </section>
           </main>
@@ -11138,43 +12235,55 @@ function CustomerDmOutreachPage() {
 
       <CreateCampaignModal
         key={`dashboard-create-campaign-${campaignModalResetKey}`}
-        open={campaignModalOpen}
-        hasCampaigns={
-          dashboardCampaigns.length > 0
+        open={
+          campaignModalOpen
         }
-        canEdit={canEdit}
-        user={user}
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        role={role}
-        workspaceReady={workspaceReady}
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
+        hasCampaigns={
+          dashboardCampaigns.length >
+          0
+        }
+        canEdit={
+          canEdit
+        }
+        user={
+          user
+        }
+        organisationId={
+          organisationId
+        }
+        workspaceId={
+          workspaceId
+        }
+        role={
+          role
+        }
+        workspaceReady={
+          workspaceReady
+        }
+        resetKey={
+          campaignModalResetKey
+        }
+        onClose={
+          closeCampaignModal
+        }
         onCreated={() => {
-          setCampaignModalOpen(false);
+          setCampaignModalOpen(
+            false,
+          );
           setCampaignModalResetKey(
-            (current) => current + 1,
+            (
+              current,
+            ) =>
+              current +
+              1,
           );
         }}
       />
-     </>
+    </>
   );
 }
 
-
 export default function BanticoVisitorsFull() {
-  const {
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  if (
-    isInternalAdmin &&
-    !isAdminCustomerMode
-  ) {
-    return <AdminDmOutreachOverview />;
-  }
-
   return <CustomerDmOutreachPage />;
 }
 

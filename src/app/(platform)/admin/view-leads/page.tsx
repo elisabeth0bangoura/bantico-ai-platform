@@ -3,7 +3,7 @@
 
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
   collection,
@@ -20,7 +20,7 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { Play, Square, User as UserIcon } from "lucide-react";
+import { Layers3, Play, Square, User as UserIcon, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../../WorkspaceContext";
 
@@ -246,7 +246,7 @@ const SYNC_REDDIT_CHATS_URL =
 const LEADS_SYNC_INTERVAL_MS = 30_000;
 
 type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
-type LeadSource = "all" | "reddit" | "linkedin";
+type LeadSource = "all" | "reddit" | "linkedin" | "x";
 type LeadSort = "latest" | "oldest";
 
 const css = `
@@ -573,9 +573,10 @@ img {
   width:34px;
 }
 
-.lead-source-segment.segment-three .segment-pill.pos-0 { left:1px; }
-.lead-source-segment.segment-three .segment-pill.pos-1 { left:37px; }
-.lead-source-segment.segment-three .segment-pill.pos-2 { left:73px; }
+.lead-source-segment.segment-four .segment-pill.pos-0 { left:1px; }
+.lead-source-segment.segment-four .segment-pill.pos-1 { left:37px; }
+.lead-source-segment.segment-four .segment-pill.pos-2 { left:73px; }
+.lead-source-segment.segment-four .segment-pill.pos-3 { left:109px; }
 
 .lead-source-icon {
   width:16px;
@@ -757,7 +758,7 @@ img {
     minmax(150px,1fr)
     110px
     64px
-    86px;
+    170px;
   align-items:center;
   gap:16px;
   background:#fafafa;
@@ -779,11 +780,50 @@ img {
   display:flex;
   align-items:center;
   justify-content:flex-end;
+  gap:6px;
+}
+
+.lead-request-button {
+  height:26px;
+  padding:0 9px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:6px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:11px;
+  line-height:16px;
+  font-weight:500;
+  cursor:pointer;
+  transition:background .12s ease,border-color .12s ease,color .12s ease,opacity .12s ease;
+  white-space:nowrap;
+}
+
+.lead-request-button:hover {
+  background:#fafafa;
+  border-color:rgba(24,25,37,.16);
+  color:var(--fg-4);
+}
+
+.lead-request-button:focus-visible {
+  outline:2px solid rgba(145,141,246,.32);
+  outline-offset:1px;
+}
+
+.lead-request-button:disabled {
+  cursor:not-allowed;
+  opacity:.5;
 }
 
 .lead-exclude-button {
+  width:26px;
   height:26px;
-  padding:0 9px;
+  padding:0;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
   border:1px solid rgba(24,25,37,.10);
   border-radius:6px;
   background:#fff;
@@ -880,7 +920,7 @@ img {
     minmax(150px,1fr)
     110px
     64px
-    86px;
+    170px;
   align-items:center;
   gap:16px;
   overflow:hidden;
@@ -1177,7 +1217,7 @@ img {
 .leads-supabase-shell {
   width:100%;
   min-width:0;
-  padding:58px 28px 120px;
+  padding:58px 12px 120px;
   display:flex;
   flex-direction:column;
   gap:42px;
@@ -1319,6 +1359,13 @@ img {
 .leads-discovery-error {
   margin-top:10px;
   color:#c84a4a;
+  font-size:11px;
+  line-height:16px;
+}
+
+.leads-request-notice {
+  margin-top:10px;
+  color:var(--fg-3);
   font-size:11px;
   line-height:16px;
 }
@@ -2188,6 +2235,43 @@ function normalizeRedditUrl(value: string) {
   return cleaned;
 }
 
+function normalizeXUsername(value: string) {
+  return String(value || "")
+    .trim()
+    .replace(/^@+/, "")
+    .replace(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i, "")
+    .split(/[/?#]/)[0]
+    .trim();
+}
+
+function getXAvatarFallback(username: string) {
+  const normalized = normalizeXUsername(username);
+
+  if (!normalized) return "";
+
+  return `https://unavatar.io/x/${encodeURIComponent(normalized)}?fallback=false`;
+}
+
+function normalizeXUrl(value: string) {
+  const cleaned = String(value || "").trim();
+
+  if (!cleaned) return "";
+
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned.replace(/^http:\/\//i, "https://");
+  }
+
+  if (/^(?:www\.)?(?:x|twitter)\.com\//i.test(cleaned)) {
+    return `https://${cleaned.replace(/^www\./i, "")}`;
+  }
+
+  if (cleaned.startsWith("@")) {
+    return `https://x.com/${encodeURIComponent(normalizeXUsername(cleaned))}`;
+  }
+
+  return cleaned;
+}
+
 function normalizeAvatarUrl(value: string) {
   const cleaned = value
     .replaceAll("&amp;", "&")
@@ -2336,6 +2420,20 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     readString(data.outreachStatus).toLowerCase();
 
   if (
+    outreachStatus === "already_contacted" ||
+    outreachStatus === "skipped_already_contacted"
+  ) {
+    return "Already contacted";
+  }
+
+  if (
+    outreachStatus === "already_pending" ||
+    outreachStatus === "connection_pending"
+  ) {
+    return "Request sent";
+  }
+
+  if (
     outreachStatus.includes("meeting") ||
     outreachStatus.includes("booked")
   ) {
@@ -2396,9 +2494,33 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     outreachStatus === "failed" ||
     outreachStatus === "send_blocked" ||
     outreachStatus === "send_unknown" ||
-    outreachStatus === "rate_limited"
+    outreachStatus === "rate_limited" ||
+    outreachStatus === "connection_request_failed" ||
+    outreachStatus === "missing_linkedin_provider_id"
   ) {
     return "Failed";
+  }
+
+  /*
+   * Legacy LinkedIn records can contain real contact history while still
+   * carrying outreachStatus = "not_started". Use the persisted evidence so
+   * the Prospects page never presents a previously contacted person as fresh.
+   */
+  if (data.linkedinInviteSentAt) {
+    return "Request sent";
+  }
+
+  if (
+    data.linkedinPreviouslyInvited === true ||
+    data.linkedinDoNotResend === true ||
+    Boolean(data.outreachSentAt) ||
+    Boolean(data.everContactedAt) ||
+    Boolean(data.lastOutgoingMessageAt) ||
+    Boolean(readString(data.unipileChatId)) ||
+    Boolean(readString(data.unipileMessageId)) ||
+    Boolean(readString(data.linkedinConversationId))
+  ) {
+    return "Already contacted";
   }
 
   return "Not sent";
@@ -2420,6 +2542,7 @@ function mapLeadEvidence(value: unknown): LeadEvidence[] {
       {
         sourceType:
           readString(data.sourceType) ||
+          readString(data.type) ||
           undefined,
         subreddit:
           readString(data.subreddit) ||
@@ -2465,6 +2588,7 @@ function mapRedditLeadDocument(
   ).toLowerCase();
 
   const isLinkedIn = platform === "linkedin";
+  const isX = platform === "x";
   const isImported =
     platform === "imported" ||
     data.imported === true;
@@ -2490,12 +2614,20 @@ function mapRedditLeadDocument(
         readString(data.companyName) ||
         readString(data.emailAddress) ||
         "Imported prospect"
-      : normalizeRedditUsername(
-          readString(data.redditUsername) ||
-            readString(data.username) ||
-            rawDisplayName ||
-            "Unknown Reddit user",
-        );
+      : isX
+        ? normalizeXUsername(
+            readString(data.xUsername) ||
+              readString(data.twitterUsername) ||
+              readString(data.username) ||
+              rawDisplayName ||
+              "Unknown X user",
+          )
+        : normalizeRedditUsername(
+            readString(data.redditUsername) ||
+              readString(data.username) ||
+              rawDisplayName ||
+              "Unknown Reddit user",
+          );
 
   const evidence = mapLeadEvidence(data.evidence);
   const bestEvidence =
@@ -2509,6 +2641,13 @@ function mapRedditLeadDocument(
     readString(data.linkedinProfileUrl) ||
     readString(data.linkedin_profile_url) ||
     (isLinkedIn ? readString(data.profileUrl) : "");
+
+  const xProfileUrl = normalizeXUrl(
+    readString(data.xProfileUrl) ||
+      readString(data.twitterProfileUrl) ||
+      readString(data.authorProfileUrl) ||
+      (isX ? readString(data.profileUrl) : ""),
+  );
 
   const redditProfileUrl = normalizeRedditUrl(
     readString(data.profileUrl) ||
@@ -2525,20 +2664,29 @@ function mapRedditLeadDocument(
     avatarUrl:
       normalizeAvatarUrl(
         readString(data.avatarUrl) ||
+          readString(data.authorAvatarUrl) ||
           readString(data.publicPictureUrl) ||
           readString(data.public_picture_url) ||
           readString(data.profilePictureUrl),
       ) ||
-      extractStoredAvatarUrl(data),
+      extractStoredAvatarUrl(data) ||
+      (isX
+        ? getXAvatarFallback(username)
+        : undefined),
     profileUrl:
       isLinkedIn
         ? linkedinProfileUrl || undefined
         : isImported
           ? readString(data.website) || undefined
-          : redditProfileUrl ||
-            (username
-              ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
-              : undefined),
+          : isX
+            ? xProfileUrl ||
+              (username
+                ? `https://x.com/${encodeURIComponent(username)}`
+                : undefined)
+            : redditProfileUrl ||
+              (username
+                ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
+                : undefined),
     platform,
     headline:
       readString(data.headline) ||
@@ -2661,10 +2809,12 @@ function mapRedditLeadDocument(
     buyingSignal:
       bestEvidence?.buyingSignal ||
       readString(data.buyingSignal) ||
+      readString(data.matchedBuyingSignal) ||
       undefined,
     sourceText:
       bestEvidence?.text ||
       readString(data.sourceText) ||
+      readString(data.sourcePostText) ||
       undefined,
     sourceTitle:
       bestEvidence?.title ||
@@ -2675,13 +2825,20 @@ function mapRedditLeadDocument(
       bestEvidence?.url ||
       (isLinkedIn
         ? linkedinProfileUrl || undefined
-        : normalizeRedditUrl(
-            readString(data.sourceUrl) ||
-              readString(data.postUrl) ||
-              readString(data.redditUrl) ||
-              readString(data.permalink) ||
-              readString(data.url),
-          ) || undefined),
+        : isX
+          ? normalizeXUrl(
+              readString(data.sourcePostUrl) ||
+                readString(data.sourceUrl) ||
+                readString(data.postUrl) ||
+                readString(data.url),
+            ) || undefined
+          : normalizeRedditUrl(
+              readString(data.sourceUrl) ||
+                readString(data.postUrl) ||
+                readString(data.redditUrl) ||
+                readString(data.permalink) ||
+                readString(data.url),
+            ) || undefined),
     sourceSubreddit:
       bestEvidence?.subreddit ||
       readString(data.subreddit) ||
@@ -3051,6 +3208,13 @@ function displayStage(stage: LeadStage) {
   }
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
+  if (
+    normalized === "already contacted" ||
+    normalized === "already_contacted" ||
+    normalized === "skipped_already_contacted"
+  ) {
+    return "Already contacted";
+  }
   if (normalized === "excluded") return "Excluded";
   if (normalized === "failed") return "Failed";
   if (
@@ -3079,7 +3243,9 @@ function outreachLifecycleRank(stage: LeadStage) {
     normalized === "request_sent" ||
     normalized === "connection requested" ||
     normalized === "connection_requested" ||
-    normalized === "requested"
+    normalized === "requested" ||
+    normalized === "already contacted" ||
+    normalized === "already_contacted"
   ) {
     return 3;
   }
@@ -3143,26 +3309,6 @@ const FilterIcon = () => (
   </svg>
 );
 
-const PeopleIcon = ({ size = 16 }: { size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 16 16" fill="none">
-    <path
-      d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-    <path
-      d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-    />
-    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor" />
-    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor" />
-  </svg>
-);
-
 const SendIcon = () => (
   <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
     <path
@@ -3192,64 +3338,73 @@ const ReplyIcon = () => (
     />
   </svg>
 );
-const InterestedIcon = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <path
-      d="M6.70312 1.42297C7.41906.707 8.57997.707 9.2959 1.42297L10.1133 2.23938C10.2696 2.39548 10.4813 2.48352 10.7021 2.48352H11.6836C12.6959 2.48376 13.5165 3.30421 13.5166 4.31653V5.29797C13.5167 5.51888 13.6045 5.73063 13.7607 5.88684L14.5771 6.70325C15.2931 7.41914 15.293 8.58001 14.5771 9.29602L13.7607 10.1134C13.6045 10.2697 13.5166 10.4813 13.5166 10.7023V11.6837C13.5164 12.6959 12.6958 13.5165 11.6836 13.5167H10.7021C10.4812 13.5167 10.2696 13.6046 10.1133 13.7609L9.2959 14.5773C8.57996 15.2931 7.41904 15.2932 6.70312 14.5773L5.88672 13.7609C5.73051 13.6046 5.51875 13.5168 5.29785 13.5167H4.31641C3.30406 13.5167 2.48363 12.696 2.4834 11.6837V10.7023C2.4834 10.4813 2.39536 10.2696 2.23926 10.1134L1.42285 9.29602C.706892 8.58002.706892 7.41918 1.42285 6.70325L2.23926 5.88684C2.39538 5.73064 2.48332 5.51882 2.4834 5.29797V4.31653C2.48346 3.30409 3.30396 2.48356 4.31641 2.48352H5.29785C5.5187 2.48344 5.73052 2.39552 5.88672 2.23938L6.70312 1.42297Z"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinejoin="round"
-    />
-    <path
-      d="M5.5 8L7.1875 9.75L10.5 5.75"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-  </svg>
-);
-
-
-const MeetingIcon = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <rect x="2" y="3.5" width="12" height="10.5" rx="2" stroke="currentColor" strokeWidth="1.5" />
-    <path d="M5 1.5V5M11 1.5V5M2 7H14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-  </svg>
-);
-
-const RedditIcon = () => (
- <img src={"/52053.png"} />
-);
-
 const REDDIT_BRANDFETCH_ICON =
   "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
 
-const RedditListIcon = () => (
-  <img
+const LINKEDIN_BRANDFETCH_ICON =
+  "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
+
+const X_BRANDFETCH_ICON =
+  "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
+
+function PlatformBrandLogo({
+  src,
+  alt,
+  size = 15,
+}: {
+  src: string;
+  alt: string;
+  size?: number;
+}) {
+  return (
+    <img
+      src={src}
+      alt={alt}
+      aria-hidden="true"
+      width={size}
+      height={size}
+      style={{
+        width: size,
+        height: size,
+        objectFit: "contain",
+        display: "block",
+        borderRadius: 999,
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+
+const RedditIcon = () => (
+  <PlatformBrandLogo
     src={REDDIT_BRANDFETCH_ICON}
-    alt=""
-    aria-hidden="true"
-    width={15}
-    height={15}
-    style={{
-      width: 15,
-      height: 15,
-      objectFit: "contain",
-      display: "block",
-    }}
+    alt="Reddit"
+    size={15}
   />
 );
 
-
+const RedditListIcon = () => (
+  <PlatformBrandLogo
+    src={REDDIT_BRANDFETCH_ICON}
+    alt="Reddit"
+    size={15}
+  />
+);
 
 const LinkedInIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path
-      d="M3.19 5.39H.53V14h2.66V5.39ZM1.86 1A1.54 1.54 0 1 0 1.86 4.08 1.54 1.54 0 0 0 1.86 1ZM14.47 9.07c0-2.59-1.38-3.79-3.23-3.79-1.49 0-2.15.82-2.52 1.39V5.39H6.06V14h2.66V9.74c0-1.12.21-2.2 1.6-2.2 1.37 0 1.39 1.28 1.39 2.27V14h2.66V9.07Z"
-      fill="currentColor"
-    />
-  </svg>
+  <PlatformBrandLogo
+    src={LINKEDIN_BRANDFETCH_ICON}
+    alt="LinkedIn"
+    size={14}
+  />
+);
+
+const XBrandIcon = () => (
+  <PlatformBrandLogo
+    src={X_BRANDFETCH_ICON}
+    alt="X"
+    size={14}
+  />
 );
 
 
@@ -3265,12 +3420,13 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
   }, [lead.avatarUrl]);
 
   const isLinkedIn = lead.platform === "linkedin";
+  const isX = lead.platform === "x";
   const isImported =
     lead.platform === "imported" ||
     lead.imported === true;
 
   if (
-    (isLinkedIn || isImported) &&
+    (isLinkedIn || isX || isImported) &&
     (!lead.avatarUrl || failed)
   ) {
     return (
@@ -3299,13 +3455,13 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
       className="lead-avatar"
       src={src}
       alt={
-        isLinkedIn || isImported
-          ? lead.displayName || lead.username
+        isLinkedIn || isX || isImported
+          ? lead.displayName || (isX ? `@${lead.username}` : lead.username)
           : `u/${lead.username}`
       }
       title={
-        isLinkedIn || isImported
-          ? lead.displayName || lead.username
+        isLinkedIn || isX || isImported
+          ? lead.displayName || (isX ? `@${lead.username}` : lead.username)
           : `u/${lead.username}`
       }
       referrerPolicy="no-referrer"
@@ -3320,14 +3476,19 @@ function LeadRow({
   lead,
   onOpen,
   onExclude,
+  onSendRequest,
   excluding,
+  requesting,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
   onExclude: (lead: RedditLead) => void;
+  onSendRequest: (lead: RedditLead) => void;
   excluding: boolean;
+  requesting: boolean;
 }) {
   const isLinkedIn = lead.platform === "linkedin";
+  const isX = lead.platform === "x";
   const isImported =
     lead.platform === "imported" ||
     lead.imported === true;
@@ -3335,7 +3496,53 @@ function LeadRow({
   const leadLabel =
     isLinkedIn || isImported
       ? lead.displayName || lead.username
-      : `u/${lead.username}`;
+      : isX
+        ? lead.displayName || `@${lead.username}`
+        : `u/${lead.username}`;
+
+  const normalizedOutreachStatus =
+    readString(lead.outreachStatus).toLowerCase();
+
+  const displayedStage =
+    displayStage(lead.stage);
+
+  const requestAlreadySent =
+    [
+      "connection_requested",
+      "connection_request_sent",
+      "invite_sent",
+      "invitation_sent",
+      "connection_pending",
+      "requested",
+      "request_sent",
+      "already_pending",
+    ].includes(normalizedOutreachStatus) ||
+    displayedStage === "Request sent";
+
+  const alreadyContacted =
+    [
+      "already_contacted",
+      "skipped_already_contacted",
+      "sent",
+      "message_sent",
+      "dm_sent",
+      "replied",
+      "interested",
+      "qualified",
+      "meeting",
+      "booked",
+    ].includes(normalizedOutreachStatus) ||
+    [
+      "Already contacted",
+      "Sent",
+      "Replied",
+      "Interested",
+      "Meeting",
+    ].includes(displayedStage);
+
+  const requestUnavailable =
+    requestAlreadySent ||
+    alreadyContacted;
 
   return (
     <div
@@ -3359,10 +3566,11 @@ function LeadRow({
 
           <div className="lead-name-wrap">
             <h2 className="lead-name">{leadLabel}</h2>
-            {(isLinkedIn || isImported) &&
+            {(isLinkedIn || isX || isImported) &&
             (lead.jobTitle ||
               lead.companyName ||
               lead.headline ||
+              lead.location ||
               lead.address ||
               lead.emailAddress) ? (
               <div className="lead-subline">
@@ -3377,11 +3585,17 @@ function LeadRow({
                       ]
                         .filter(Boolean)
                         .join(" · ")
-                  : lead.jobTitle || lead.companyName
-                    ? [lead.jobTitle, lead.companyName]
-                        .filter(Boolean)
-                        .join(" · ")
-                    : lead.headline}
+                  : isX
+                    ? lead.headline ||
+                      lead.location ||
+                      (lead.username
+                        ? `@${lead.username}`
+                        : "X prospect")
+                    : lead.jobTitle || lead.companyName
+                      ? [lead.jobTitle, lead.companyName]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : lead.headline}
               </div>
             ) : null}
           </div>
@@ -3392,6 +3606,8 @@ function LeadRow({
             <span className={isLinkedIn ? "linkedin-mark" : "reddit-mark"}>
               {isLinkedIn ? (
                 <LinkedInIcon />
+              ) : isX ? (
+                <XBrandIcon />
               ) : isImported ? (
                 <span
                   style={{
@@ -3408,9 +3624,11 @@ function LeadRow({
             <span>
               {isLinkedIn
                 ? "LinkedIn"
-                : isImported
-                  ? "Imported"
-                  : "Reddit"}
+                : isX
+                  ? "X"
+                  : isImported
+                    ? "Imported"
+                    : "Reddit"}
             </span>
           </span>
         </div>
@@ -3424,6 +3642,41 @@ function LeadRow({
         </span>
 
         <div className="lead-actions">
+          {isLinkedIn ? (
+            <button
+              type="button"
+              className="lead-request-button"
+              disabled={
+                requesting ||
+                requestUnavailable ||
+                excluding
+              }
+              onClick={(event) => {
+                event.stopPropagation();
+                onSendRequest(lead);
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+              aria-label={`Send LinkedIn request to ${leadLabel}`}
+              title={
+                alreadyContacted
+                  ? "This lead was already contacted"
+                  : requestAlreadySent
+                    ? "LinkedIn request sent"
+                    : requesting
+                      ? "Sending LinkedIn request…"
+                      : "Send LinkedIn request"
+              }
+            >
+              {alreadyContacted
+                ? "Contacted"
+                : requestAlreadySent
+                  ? "Request sent"
+                  : requesting
+                    ? "Sending…"
+                    : "Send request"}
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="lead-exclude-button"
@@ -3434,9 +3687,9 @@ function LeadRow({
             }}
             onKeyDown={(event) => event.stopPropagation()}
             aria-label={`Exclude ${leadLabel} from outreach`}
-            title="Exclude from outreach"
+            title={excluding ? "Excluding…" : "Exclude from outreach"}
           >
-            {excluding ? "Excluding…" : "Exclude"}
+            <X size={14} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -3449,13 +3702,17 @@ function LeadSection({
   leads,
   onOpen,
   onExclude,
+  onSendRequest,
   excludingLeadId,
+  requestingLeadId,
 }: {
   title: string;
   leads: RedditLead[];
   onOpen: (lead: RedditLead) => void;
   onExclude: (lead: RedditLead) => void;
+  onSendRequest: (lead: RedditLead) => void;
   excludingLeadId: string;
+  requestingLeadId: string;
 }) {
   if (!leads.length) return null;
 
@@ -3471,7 +3728,9 @@ function LeadSection({
           lead={lead}
           onOpen={onOpen}
           onExclude={onExclude}
+          onSendRequest={onSendRequest}
           excluding={excludingLeadId === lead.id}
+          requesting={requestingLeadId === lead.id}
         />
       ))}
     </section>
@@ -3658,22 +3917,6 @@ function LeadMetricChart({
   );
 }
 
-
-type AdminLeadBaseRow = {
-  id: string;
-  organisationId: string;
-  workspaceId: string;
-  companyName: string;
-  running: boolean;
-  total: number;
-  notSent: number;
-  sent: number;
-  replies: number;
-  interested: number;
-  meetings: number;
-  lastFoundAtMs: number;
-};
-
 type FindLeadsAutomaticallyResponse = {
   skipped?: boolean;
   reason?: string;
@@ -3683,93 +3926,8 @@ type FindLeadsAutomaticallyResponse = {
   creditsCharged?: number;
 };
 
-function adminLeadCompanyName(
-  workspaceData: Record<string, unknown>,
-  organisationData: Record<string, unknown>,
-  workspaceId: string,
-) {
-  return (
-    readString(workspaceData.companyName) ||
-    readString(workspaceData.businessName) ||
-    readString(workspaceData.name) ||
-    readString(organisationData.companyName) ||
-    readString(organisationData.businessName) ||
-    readString(organisationData.name) ||
-    workspaceId
-  );
-}
 
-function adminLeadAge(timestampMs: number) {
-  if (!timestampMs) return "—";
 
-  const diff = Math.max(0, Date.now() - timestampMs);
-  const minutes = Math.floor(diff / 60_000);
-
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d`;
-
-  return `${Math.floor(days / 30)}mo`;
-}
-
-function summarizeAdminLeadDocuments(
-  documents: QueryDocumentSnapshot<DocumentData>[],
-) {
-  const leads = documents
-    .map(mapRedditLeadDocument)
-    .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded);
-
-  const sent = leads.filter(
-    (lead) =>
-      lead.outreachSentAtMs > 0 ||
-      outreachLifecycleRank(lead.stage) >=
-        outreachLifecycleRank("Sent"),
-  ).length;
-
-  const replies = leads.filter(
-    (lead) =>
-      outreachLifecycleRank(lead.stage) >=
-      outreachLifecycleRank("Replied"),
-  ).length;
-
-  const interested = leads.filter(
-    (lead) =>
-      outreachLifecycleRank(lead.stage) >=
-      outreachLifecycleRank("Qualified"),
-  ).length;
-
-  const meetings = leads.filter(
-    (lead) =>
-      outreachLifecycleRank(lead.stage) >=
-      outreachLifecycleRank("Meeting"),
-  ).length;
-
-  const lastFoundAtMs = Math.max(
-    0,
-    ...leads.map(
-      (lead) =>
-        lead.foundAtMs ||
-        lead.createdAtMs ||
-        lead.lastActivityAt ||
-        0,
-    ),
-  );
-
-  return {
-    total: leads.length,
-    notSent: Math.max(0, leads.length - sent),
-    sent,
-    replies,
-    interested,
-    meetings,
-    lastFoundAtMs,
-  };
-}
 
 function leadDiscoveryErrorMessage(
   reason: string,
@@ -3806,6 +3964,25 @@ type SetLeadDiscoveryEnabledResponse = {
     stage?: string;
   };
 };
+
+function isExpectedLeadDiscoveryStoppedMessage(
+  value: unknown,
+) {
+  const message = String(value || "")
+    .trim()
+    .toLowerCase();
+
+  return (
+    message.includes(
+      "lead discovery is stopped for this customer base",
+    ) ||
+    message.includes(
+      "bantico lead discovery is stopped for this customer base",
+    ) ||
+    message.includes("acquisition_stopped") ||
+    message.includes("stop_requested")
+  );
+}
 
 function getLeadDiscoveryCallableErrorMessage(
   error: unknown,
@@ -4007,6 +4184,70 @@ async function setAdminLeadDiscoveryEnabled({
 }
 
 
+type SendLinkedInConnectionRequestsResponse = {
+  success?: boolean;
+  requestedLeadCount?: number;
+  sentCount?: number;
+  alreadyPendingCount?: number;
+  skippedCount?: number;
+  failedCount?: number;
+  stoppedByLimit?: boolean;
+  message?: string;
+  results?: Array<{
+    leadId?: string;
+    status?: string;
+    error?: string;
+  }>;
+};
+
+async function sendLinkedInConnectionRequestsFromProspects({
+  organisationId,
+  workspaceId,
+  leadIds,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  leadIds?: string[];
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  const functions = getFunctions(
+    auth.app,
+    "europe-west3",
+  );
+
+  const sendLinkedInConnectionRequests =
+    httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+        leadIds?: string[];
+      },
+      SendLinkedInConnectionRequestsResponse
+    >(
+      functions,
+      "sendLinkedInConnectionRequests",
+      {
+        timeout: 330_000,
+      },
+    );
+
+  const response =
+    await sendLinkedInConnectionRequests({
+      organisationId,
+      workspaceId,
+      ...(leadIds && leadIds.length > 0
+        ? { leadIds }
+        : {}),
+    });
+
+  return response.data || {};
+}
+
 type DiscoverLinkedInLeadsResponse = {
   success?: boolean;
   resultCount?: number;
@@ -4076,6 +4317,93 @@ async function runLinkedInLeadDiscovery({
 
   if (response.data?.success === false) {
     throw new Error("LinkedIn lead discovery failed.");
+  }
+
+  return response.data || {};
+}
+
+type DiscoverXLeadsResponse = {
+  success?: boolean;
+  source?: string;
+  provider?: string;
+  discoveryRunId?: string;
+  resultCount?: number;
+  newResultCount?: number;
+  requestedNewResultCount?: number;
+  existingLeadCountAtStart?: number;
+  existingCandidatesSkipped?: number;
+  raceDuplicatesSkipped?: number;
+  totalLeadCountAfterRun?: number;
+  rawResultCount?: number;
+  qualifiedAuthorCount?: number;
+  failedSearchCount?: number;
+};
+
+async function runXLeadDiscovery({
+  organisationId,
+  workspaceId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  const functions = getFunctions(
+    auth.app,
+    "europe-west3",
+  );
+
+  const startXLeadDiscovery = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+    },
+    {
+      success?: boolean;
+      running?: boolean;
+    }
+  >(
+    functions,
+    "startXLeadDiscovery",
+    {
+      timeout: 30_000,
+    },
+  );
+
+  const discoverXLeads = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      maxSearches?: number;
+      maxResults?: number;
+    },
+    DiscoverXLeadsResponse
+  >(
+    functions,
+    "discoverXLeads",
+    {
+      timeout: 310_000,
+    },
+  );
+
+  await startXLeadDiscovery({
+    organisationId,
+    workspaceId,
+  });
+
+  const response = await discoverXLeads({
+    organisationId,
+    workspaceId,
+    maxSearches: 16,
+    maxResults: 30,
+  });
+
+  if (response.data?.success === false) {
+    throw new Error("X lead discovery failed.");
   }
 
   return response.data || {};
@@ -4359,6 +4687,12 @@ function isUnavailableLeadDiscoveryChannelError(
     "reddit is not connected",
     "reddit account is not connected",
     "reddit_not_connected",
+    "x is not connected",
+    "x account is not connected",
+    "twitter is not connected",
+    "twitter account is not connected",
+    "connect x in settings",
+    "connect x",
     "integration is disabled",
     "integration not connected",
   ].some((candidate) =>
@@ -4366,1352 +4700,6 @@ function isUnavailableLeadDiscoveryChannelError(
   );
 }
 
-
-const adminLeadsCss = `
-.admin-leads-page {
-  width:100%;
-  min-height:100dvh;
-  padding:58px 28px 96px;
-  background:#fff;
-  color:#181925;
-}
-
-.admin-leads-header {
-  display:flex;
-  align-items:flex-start;
-  justify-content:space-between;
-  gap:24px;
-}
-
-.admin-leads-title {
-  margin:0;
-  color:#181925;
-  font-size:30px;
-  line-height:38px;
-  font-weight:500;
-  letter-spacing:-.04em;
-}
-
-.admin-leads-subtitle {
-  margin:4px 0 0;
-  color:#999;
-  font-size:14px;
-  line-height:20px;
-}
-
-.admin-leads-summary {
-  margin-top:44px;
-  display:flex;
-  align-items:center;
-  flex-wrap:wrap;
-  gap:26px;
-  color:#666;
-  font-size:14px;
-  line-height:20px;
-}
-
-.admin-leads-summary strong {
-  color:#181925;
-  font-weight:500;
-}
-
-.admin-leads-cards {
-  margin-top:22px;
-  display:grid;
-  grid-template-columns:repeat(6,minmax(0,1fr));
-  gap:8px;
-}
-
-.admin-leads-card {
-  min-height:100px;
-  padding:14px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-leads-card-label {
-  color:#999;
-  font-family:var(--font-mono,SF Mono,Menlo,monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-leads-card-value {
-  margin-top:18px;
-  color:#181925;
-  font-size:20px;
-  line-height:26px;
-  font-weight:500;
-}
-
-.admin-leads-section {
-  margin-top:38px;
-}
-
-.admin-leads-section-heading {
-  display:flex;
-  align-items:flex-end;
-  justify-content:space-between;
-  gap:20px;
-}
-
-.admin-leads-section-title {
-  margin:0;
-  color:#181925;
-  font-size:15px;
-  line-height:22px;
-  font-weight:500;
-}
-
-.admin-leads-section-copy {
-  margin:2px 0 0;
-  color:#999;
-  font-size:12px;
-  line-height:18px;
-}
-
-.admin-leads-count {
-  color:#999;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-leads-toolbar {
-  margin-top:16px;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:16px;
-}
-
-.admin-leads-search {
-  width:260px;
-  height:32px;
-  padding:0 10px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:7px;
-  outline:none;
-  background:#fff;
-  color:#181925;
-  font-size:12px;
-  line-height:18px;
-}
-
-.admin-leads-search::placeholder {
-  color:#b3b3b3;
-}
-
-.admin-leads-search:focus {
-  border-color:rgba(24,25,37,.20);
-}
-
-.admin-leads-global {
-  display:flex;
-  align-items:center;
-  gap:10px;
-}
-
-.admin-leads-global-label {
-  color:#999;
-  font-size:11px;
-  line-height:16px;
-  white-space:nowrap;
-}
-
-.admin-leads-switch {
-  position:relative;
-  display:inline-flex;
-  height:32px;
-  align-items:stretch;
-  justify-content:center;
-  gap:2px;
-  padding:1px;
-  border-radius:999px;
-  background:rgba(0,0,0,.03);
-  width:max-content;
-}
-
-.admin-leads-switch-button {
-  position:relative;
-  z-index:2;
-  width:32px;
-  height:30px;
-  padding:0;
-  border-radius:999px;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  background:transparent;
-  color:#999;
-  cursor:pointer;
-  transition:color .15s;
-}
-
-.admin-leads-switch-button:hover,
-.admin-leads-switch-button.active {
-  color:#181925;
-}
-
-.admin-leads-switch-button:disabled {
-  cursor:default;
-  opacity:.45;
-}
-
-.admin-leads-switch-pill {
-  position:absolute;
-  z-index:1;
-  top:1px;
-  width:32px;
-  height:30px;
-  border-radius:999px;
-  background:#fff;
-  box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
-  transition:left .2s ease,right .2s ease;
-}
-
-.admin-leads-switch-pill.run {
-  right:35px;
-}
-
-.admin-leads-switch-pill.stop {
-  right:1px;
-}
-
-.admin-leads-error {
-  margin-top:10px;
-  color:#c84a4a;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-leads-table {
-  margin-top:16px;
-  width:100%;
-  overflow:hidden;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:8px;
-  background:#fff;
-}
-
-.admin-leads-table-head,
-.admin-leads-row {
-  display:grid;
-  grid-template-columns:minmax(210px,1.4fr) 104px 76px 76px 76px 82px 86px 90px 90px;
-  align-items:center;
-  gap:14px;
-  padding:0 13px;
-}
-
-.admin-leads-table-head {
-  min-height:36px;
-  border-bottom:1px solid rgba(24,25,37,.08);
-  background:#fafafa;
-  color:#999;
-  font-family:var(--font-mono,SF Mono,Menlo,monospace);
-  font-size:9px;
-  line-height:14px;
-  font-weight:600;
-  letter-spacing:.07em;
-  text-transform:uppercase;
-}
-
-.admin-leads-row {
-  min-height:46px;
-  border-bottom:1px solid rgba(24,25,37,.06);
-  outline:none;
-  background:#fff;
-  color:#666;
-  font-size:12px;
-  line-height:18px;
-  cursor:pointer;
-  transition:background .12s ease;
-}
-
-.admin-leads-row:last-child {
-  border-bottom:0;
-}
-
-.admin-leads-row:hover {
-  background:#fafafa;
-}
-
-.admin-leads-name {
-  min-width:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-  color:#181925;
-  font-weight:500;
-}
-
-.admin-leads-status {
-  width:max-content;
-  min-height:22px;
-  padding:0 7px;
-  display:inline-flex;
-  align-items:center;
-  gap:5px;
-  border:1px solid rgba(24,25,37,.10);
-  border-radius:6px;
-  background:#fff;
-  color:#666;
-  font-size:11px;
-  line-height:16px;
-}
-
-.admin-leads-status-dot {
-  width:6px;
-  height:6px;
-  border-radius:999px;
-  background:#b3b3b3;
-}
-
-.admin-leads-status-dot.live {
-  background:#33c758;
-}
-
-.admin-leads-status-dot.scanning {
-  background:#ffa600;
-}
-
-.admin-leads-number {
-  color:#181925;
-  font-variant-numeric:tabular-nums;
-}
-
-.admin-leads-muted {
-  color:#666;
-}
-
-.admin-leads-empty {
-  padding:44px 20px;
-  color:#999;
-  font-size:13px;
-  line-height:20px;
-  text-align:center;
-}
-
-@media (max-width:1100px) {
-  .admin-leads-cards {
-    grid-template-columns:repeat(3,minmax(0,1fr));
-  }
-
-  .admin-leads-table {
-    overflow-x:auto;
-  }
-
-  .admin-leads-table-head,
-  .admin-leads-row {
-    min-width:1050px;
-  }
-}
-
-@media (max-width:767px) {
-  .admin-leads-page {
-    padding-inline:16px;
-  }
-
-  .admin-leads-cards {
-    grid-template-columns:repeat(2,minmax(0,1fr));
-  }
-
-  .admin-leads-toolbar {
-    align-items:flex-start;
-    flex-direction:column;
-  }
-
-  .admin-leads-search {
-    width:100%;
-  }
-
-  .admin-leads-global {
-    width:100%;
-    justify-content:flex-end;
-  }
-}
-`;
-
-function AdminLeadsOverview() {
-  const router = useRouter();
-
-  const {
-    isInternalAdmin,
-    enterCustomerBase,
-  } = useWorkspace();
-
-  const [bases, setBases] =
-    useState<AdminLeadBaseRow[]>([]);
-  const [loading, setLoading] =
-    useState(true);
-  const [error, setError] =
-    useState("");
-  const [query, setQuery] =
-    useState("");
-  const [savingId, setSavingId] =
-    useState("");
-  const [
-    generatingIds,
-    setGeneratingIds,
-  ] = useState<Set<string>>(
-    () => new Set(),
-  );
-
-  const loadBaseMetrics = async (
-    organisationId: string,
-    workspaceId: string,
-  ) => {
-    const leadsSnapshot = await getDocs(
-      collection(
-        db,
-        "Organisation",
-        organisationId,
-        "WorkSpace",
-        workspaceId,
-        "Leads",
-      ),
-    );
-
-    return summarizeAdminLeadDocuments(
-      leadsSnapshot.docs,
-    );
-  };
-
-  const refreshBaseMetrics = async (
-    baseId: string,
-    organisationId: string,
-    workspaceId: string,
-  ) => {
-    try {
-      const metrics =
-        await loadBaseMetrics(
-          organisationId,
-          workspaceId,
-        );
-
-      setBases((current) =>
-        current.map((base) =>
-          base.id === baseId
-            ? {
-                ...base,
-                ...metrics,
-              }
-            : base,
-        ),
-      );
-    } catch (refreshError) {
-      console.error(
-        "[Bantico Admin Leads] Could not refresh base lead metrics:",
-        refreshError,
-      );
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!isInternalAdmin) {
-      setBases([]);
-      setLoading(false);
-      return;
-    }
-
-    const loadAllBases = async () => {
-      setLoading(true);
-      setError("");
-
-      try {
-        const organisations =
-          await getDocs(
-            collection(
-              db,
-              "Organisation",
-            ),
-          );
-
-        const nextBases:
-          AdminLeadBaseRow[] = [];
-
-        for (
-          const organisationDocument of
-            organisations.docs
-        ) {
-          const organisationId =
-            organisationDocument.id;
-
-          const organisationData =
-            organisationDocument.data() as Record<
-              string,
-              unknown
-            >;
-
-          const workspaces =
-            await getDocs(
-              collection(
-                db,
-                "Organisation",
-                organisationId,
-                "WorkSpace",
-              ),
-            );
-
-          for (
-            const workspaceDocument of
-              workspaces.docs
-          ) {
-            const workspaceId =
-              workspaceDocument.id;
-
-            const workspaceData =
-              workspaceDocument.data() as Record<
-                string,
-                unknown
-              >;
-
-            const metrics =
-              await loadBaseMetrics(
-                organisationId,
-                workspaceId,
-              );
-
-            nextBases.push({
-              id:
-                `${organisationId}:${workspaceId}`,
-              organisationId,
-              workspaceId,
-              companyName:
-                adminLeadCompanyName(
-                  workspaceData,
-                  organisationData,
-                  workspaceId,
-                ),
-              running:
-                workspaceData.leadDiscoveryEnabled ===
-                true,
-              ...metrics,
-            });
-          }
-        }
-
-        nextBases.sort(
-          (first, second) =>
-            second.lastFoundAtMs -
-              first.lastFoundAtMs ||
-            first.companyName.localeCompare(
-              second.companyName,
-            ),
-        );
-
-        if (!cancelled) {
-          setBases(nextBases);
-        }
-      } catch (loadError) {
-        console.error(
-          "[Bantico Admin Leads] Could not load all customer bases:",
-          loadError,
-        );
-
-        if (!cancelled) {
-          setBases([]);
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Could not load Leads.",
-          );
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      }
-    };
-
-    void loadAllBases();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isInternalAdmin]);
-
-  const visibleBases = useMemo(() => {
-    const normalized =
-      query.trim().toLowerCase();
-
-    if (!normalized) {
-      return bases;
-    }
-
-    return bases.filter((base) =>
-      base.companyName
-        .toLowerCase()
-        .includes(normalized),
-    );
-  }, [bases, query]);
-
-  const totals = useMemo(() => {
-    return bases.reduce(
-      (summary, base) => {
-        summary.total += base.total;
-        summary.notSent += base.notSent;
-        summary.sent += base.sent;
-        summary.replies += base.replies;
-        summary.interested +=
-          base.interested;
-
-        if (base.running) {
-          summary.activeBases += 1;
-        }
-
-        return summary;
-      },
-      {
-        activeBases: 0,
-        total: 0,
-        notSent: 0,
-        sent: 0,
-        replies: 0,
-        interested: 0,
-      },
-    );
-  }, [bases]);
-
-  const allRunning =
-    bases.length > 0 &&
-    bases.every(
-      (base) => base.running,
-    );
-
-  const startGenerationForBase =
-    async (
-      base: AdminLeadBaseRow,
-    ) => {
-      setGeneratingIds(
-        (current) => {
-          const next =
-            new Set(current);
-          next.add(base.id);
-          return next;
-        },
-      );
-
-      try {
-        await setAdminLeadDiscoveryEnabled({
-          organisationId:
-            base.organisationId,
-          workspaceId:
-            base.workspaceId,
-          enabled:
-            true,
-          runNow:
-            true,
-        });
-
-        setBases((current) =>
-          current.map(
-            (candidate) =>
-              candidate.id ===
-              base.id
-                ? {
-                    ...candidate,
-                    running:
-                      true,
-                  }
-                : candidate,
-          ),
-        );
-
-        await refreshBaseMetrics(
-          base.id,
-          base.organisationId,
-          base.workspaceId,
-        );
-      } catch (
-        generationError
-      ) {
-        console.warn(
-          `[Bantico Admin Leads] Lead generation failed for ${base.companyName}:`,
-          generationError,
-        );
-
-        setBases((current) =>
-          current.map(
-            (candidate) =>
-              candidate.id ===
-              base.id
-                ? {
-                    ...candidate,
-                    running:
-                      false,
-                  }
-                : candidate,
-          ),
-        );
-
-        setError(
-          generationError instanceof
-          Error
-            ? `${base.companyName}: ${generationError.message}`
-            : `Could not generate leads for ${base.companyName}.`,
-        );
-      } finally {
-        setGeneratingIds(
-          (current) => {
-            const next =
-              new Set(current);
-            next.delete(base.id);
-            return next;
-          },
-        );
-      }
-    };
-
-  const setBaseRunning = async (
-    event:
-      React.MouseEvent<HTMLButtonElement>,
-    base: AdminLeadBaseRow,
-    nextRunning: boolean,
-  ) => {
-    event.preventDefault();
-    event.stopPropagation();
-
-    if (
-      savingId === base.id ||
-      generatingIds.has(
-        base.id,
-      ) ||
-      base.running ===
-        nextRunning
-    ) {
-      return;
-    }
-
-    setSavingId(base.id);
-    setError("");
-
-    try {
-      if (nextRunning) {
-        await startGenerationForBase(
-          base,
-        );
-      } else {
-        await setAdminLeadDiscoveryEnabled({
-          organisationId:
-            base.organisationId,
-          workspaceId:
-            base.workspaceId,
-          enabled:
-            false,
-          runNow:
-            false,
-        });
-
-        setBases((current) =>
-          current.map(
-            (candidate) =>
-              candidate.id ===
-              base.id
-                ? {
-                    ...candidate,
-                    running:
-                      false,
-                  }
-                : candidate,
-          ),
-        );
-      }
-    } catch (saveError) {
-      console.warn(
-        "[Bantico Admin Leads] Could not update lead discovery:",
-        saveError,
-      );
-
-      setError(
-        saveError instanceof Error
-          ? `${base.companyName}: ${saveError.message}`
-          : "Could not update lead discovery.",
-      );
-    } finally {
-      setSavingId("");
-    }
-  };
-
-  const setAllRunning = async (
-    event:
-      React.MouseEvent<HTMLButtonElement>,
-    nextRunning: boolean,
-  ) => {
-    event.preventDefault();
-    event.stopPropagation();
-
-    if (
-      savingId ||
-      bases.length === 0
-    ) {
-      return;
-    }
-
-    setSavingId("__all__");
-    setError("");
-
-    if (nextRunning) {
-      setGeneratingIds(
-        new Set(
-          bases.map(
-            (base) => base.id,
-          ),
-        ),
-      );
-    }
-
-    const results =
-      await Promise.allSettled(
-        bases.map(
-          async (base) => {
-            await setAdminLeadDiscoveryEnabled({
-              organisationId:
-                base.organisationId,
-              workspaceId:
-                base.workspaceId,
-              enabled:
-                nextRunning,
-              runNow:
-                nextRunning,
-            });
-
-            if (nextRunning) {
-              await refreshBaseMetrics(
-                base.id,
-                base.organisationId,
-                base.workspaceId,
-              );
-            }
-
-            return base.id;
-          },
-        ),
-      );
-
-    const successfulIds =
-      new Set<string>();
-
-    const failures: string[] =
-      [];
-
-    results.forEach(
-      (result, index) => {
-        if (
-          result.status ===
-          "fulfilled"
-        ) {
-          successfulIds.add(
-            result.value,
-          );
-          return;
-        }
-
-        const base =
-          bases[index];
-
-        failures.push(
-          `${
-            base?.companyName ||
-            "Customer base"
-          }: ${
-            result.reason instanceof
-            Error
-              ? result.reason.message
-              : "Lead discovery failed."
-          }`,
-        );
-      },
-    );
-
-    setBases((current) =>
-      current.map((base) =>
-        successfulIds.has(
-          base.id,
-        )
-          ? {
-              ...base,
-              running:
-                nextRunning,
-            }
-          : nextRunning
-            ? {
-                ...base,
-                running:
-                  false,
-              }
-            : base,
-      ),
-    );
-
-    if (
-      failures.length > 0
-    ) {
-      setError(
-        failures.join(" · "),
-      );
-    }
-
-    if (nextRunning) {
-      setGeneratingIds(
-        new Set(),
-      );
-    }
-
-    setSavingId("");
-  };
-
-  const openBase = (
-    base: AdminLeadBaseRow,
-  ) => {
-    const entered =
-      enterCustomerBase({
-        organisationId:
-          base.organisationId,
-        workspaceId:
-          base.workspaceId,
-        companyName:
-          base.companyName,
-      });
-
-    if (!entered) {
-      return;
-    }
-
-    router.push("/view-leads");
-  };
-
-  return (
-    <>
-      <style
-        dangerouslySetInnerHTML={{
-          __html: adminLeadsCss,
-        }}
-      />
-
-      <main className="admin-leads-page">
-        <header className="admin-leads-header">
-          <div>
-            <h1 className="admin-leads-title">
-              Leads
-            </h1>
-
-            <p className="admin-leads-subtitle">
-              Monitor and run Reddit lead discovery across all customer bases.
-            </p>
-          </div>
-        </header>
-
-        <div className="admin-leads-summary">
-          <span>
-            <strong>
-              {totals.activeBases}
-            </strong>{" "}
-            active discoveries
-          </span>
-
-          <span>
-            <strong>
-              {totals.total}
-            </strong>{" "}
-            total leads
-          </span>
-
-          <span>
-            <strong>
-              {totals.sent}
-            </strong>{" "}
-            contacted
-          </span>
-
-          <span>
-            <strong>
-              {totals.replies}
-            </strong>{" "}
-            replies
-          </span>
-
-          <span>
-            <strong>
-              {totals.interested}
-            </strong>{" "}
-            interested
-          </span>
-        </div>
-
-        <section className="admin-leads-cards">
-          {[
-            {
-              label:
-                "Active discoveries",
-              value:
-                totals.activeBases,
-            },
-            {
-              label:
-                "Total leads",
-              value:
-                totals.total,
-            },
-            {
-              label:
-                "Not sent",
-              value:
-                totals.notSent,
-            },
-            {
-              label:
-                "DMs sent",
-              value:
-                totals.sent,
-            },
-            {
-              label:
-                "Replies",
-              value:
-                totals.replies,
-            },
-            {
-              label:
-                "Interested",
-              value:
-                totals.interested,
-            },
-          ].map((card) => (
-            <div
-              className="admin-leads-card"
-              key={card.label}
-            >
-              <div className="admin-leads-card-label">
-                {card.label}
-              </div>
-
-              <div className="admin-leads-card-value">
-                {card.value}
-              </div>
-            </div>
-          ))}
-        </section>
-
-        <section className="admin-leads-section">
-          <div className="admin-leads-section-heading">
-            <div>
-              <h2 className="admin-leads-section-title">
-                Lead discovery
-              </h2>
-
-              <p className="admin-leads-section-copy">
-                Leads and discovery controls grouped by customer base.
-              </p>
-            </div>
-
-            <span className="admin-leads-count">
-              {visibleBases.length}{" "}
-              {visibleBases.length === 1
-                ? "base"
-                : "bases"}
-            </span>
-          </div>
-
-          <div className="admin-leads-toolbar">
-            <input
-              className="admin-leads-search"
-              value={query}
-              onChange={(event) =>
-                setQuery(
-                  event.target.value,
-                )
-              }
-              placeholder="Search customer base"
-              aria-label="Search customer base"
-            />
-
-            <div className="admin-leads-global">
-              <span className="admin-leads-global-label">
-                All companies
-              </span>
-
-              <div
-                className="admin-leads-switch"
-                role="group"
-                aria-label="All company lead discovery control"
-              >
-                <span
-                  className={`admin-leads-switch-pill ${
-                    allRunning
-                      ? "run"
-                      : "stop"
-                  }`}
-                  aria-hidden="true"
-                />
-
-                <button
-                  type="button"
-                  className={`admin-leads-switch-button ${
-                    allRunning
-                      ? "active"
-                      : ""
-                  }`}
-                  disabled={
-                    savingId ===
-                    "__all__"
-                  }
-                  onClick={(event) =>
-                    void setAllRunning(
-                      event,
-                      true,
-                    )
-                  }
-                  aria-pressed={
-                    allRunning
-                  }
-                  aria-label="Start lead discovery for all companies"
-                  title="Start lead discovery for all companies"
-                >
-                  <Play
-                    className="h-[14px] w-[14px]"
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
-
-                <button
-                  type="button"
-                  className={`admin-leads-switch-button ${
-                    !allRunning
-                      ? "active"
-                      : ""
-                  }`}
-                  disabled={
-                    savingId ===
-                    "__all__"
-                  }
-                  onClick={(event) =>
-                    void setAllRunning(
-                      event,
-                      false,
-                    )
-                  }
-                  aria-pressed={
-                    !allRunning
-                  }
-                  aria-label="Stop lead discovery for all companies"
-                  title="Stop lead discovery for all companies"
-                >
-                  <Square
-                    className="h-[13px] w-[13px]"
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {error ? (
-            <div className="admin-leads-error">
-              {error}
-            </div>
-          ) : null}
-
-          <div className="admin-leads-table">
-            <div className="admin-leads-table-head">
-              <span>Base</span>
-              <span>Status</span>
-              <span>Leads</span>
-              <span>Not sent</span>
-              <span>Sent</span>
-              <span>Replies</span>
-              <span>Interested</span>
-              <span>Last found</span>
-              <span>Control</span>
-            </div>
-
-            {loading ? (
-              <div className="admin-leads-empty">
-                Loading lead discovery…
-              </div>
-            ) : visibleBases.length ===
-              0 ? (
-              <div className="admin-leads-empty">
-                No customer bases found.
-              </div>
-            ) : (
-              visibleBases.map(
-                (base) => {
-                  const generating =
-                    generatingIds.has(
-                      base.id,
-                    );
-
-                  return (
-                    <div
-                      className="admin-leads-row"
-                      key={base.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() =>
-                        openBase(base)
-                      }
-                      onKeyDown={(event) => {
-                        if (
-                          event.key ===
-                            "Enter" ||
-                          event.key === " "
-                        ) {
-                          event.preventDefault();
-                          openBase(base);
-                        }
-                      }}
-                    >
-                      <span className="admin-leads-name">
-                        {base.companyName}
-                      </span>
-
-                      <span className="admin-leads-status">
-                        <span
-                          className={`admin-leads-status-dot ${
-                            generating
-                              ? "scanning"
-                              : base.running
-                                ? "live"
-                                : ""
-                          }`}
-                          aria-hidden="true"
-                        />
-
-                        {generating
-                          ? "Scanning"
-                          : base.running
-                            ? "Running"
-                            : "Stopped"}
-                      </span>
-
-                      <span className="admin-leads-number">
-                        {base.total}
-                      </span>
-
-                      <span className="admin-leads-number">
-                        {base.notSent}
-                      </span>
-
-                      <span className="admin-leads-number">
-                        {base.sent}
-                      </span>
-
-                      <span className="admin-leads-number">
-                        {base.replies}
-                      </span>
-
-                      <span className="admin-leads-number">
-                        {base.interested}
-                      </span>
-
-                      <span className="admin-leads-muted">
-                        {adminLeadAge(
-                          base.lastFoundAtMs,
-                        )}
-                      </span>
-
-                      <div
-                        className="admin-leads-switch"
-                        role="group"
-                        aria-label={`${base.companyName} lead discovery control`}
-                        onClick={(event) =>
-                          event.stopPropagation()
-                        }
-                      >
-                        <span
-                          className={`admin-leads-switch-pill ${
-                            base.running
-                              ? "run"
-                              : "stop"
-                          }`}
-                          aria-hidden="true"
-                        />
-
-                        <button
-                          type="button"
-                          className={`admin-leads-switch-button ${
-                            base.running
-                              ? "active"
-                              : ""
-                          }`}
-                          disabled={
-                            savingId ===
-                              base.id ||
-                            savingId ===
-                              "__all__"
-                          }
-                          onClick={(event) =>
-                            void setBaseRunning(
-                              event,
-                              base,
-                              true,
-                            )
-                          }
-                          aria-pressed={
-                            base.running
-                          }
-                          aria-label={`Start lead discovery for ${base.companyName}`}
-                          title={`Start lead discovery for ${base.companyName}`}
-                        >
-                          <Play
-                            className="h-[14px] w-[14px]"
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                          />
-                        </button>
-
-                        <button
-                          type="button"
-                          className={`admin-leads-switch-button ${
-                            !base.running
-                              ? "active"
-                              : ""
-                          }`}
-                          disabled={
-                            savingId ===
-                              base.id ||
-                            savingId ===
-                              "__all__"
-                          }
-                          onClick={(event) =>
-                            void setBaseRunning(
-                              event,
-                              base,
-                              false,
-                            )
-                          }
-                          aria-pressed={
-                            !base.running
-                          }
-                          aria-label={`Stop lead discovery for ${base.companyName}`}
-                          title={`Stop lead discovery for ${base.companyName}`}
-                        >
-                          <Square
-                            className="h-[13px] w-[13px]"
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                          />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                },
-              )
-            )}
-          </div>
-        </section>
-      </main>
-    </>
-  );
-}
 
 function CustomerLeadsPage() {
   const searchParams = useSearchParams();
@@ -5766,6 +4754,14 @@ function CustomerLeadsPage() {
   const [excludingLeadId, setExcludingLeadId] =
     useState("");
   const [excludeLeadError, setExcludeLeadError] =
+    useState("");
+  const [requestingLeadId, setRequestingLeadId] =
+    useState("");
+  const [sendingAllLinkedInRequests, setSendingAllLinkedInRequests] =
+    useState(false);
+  const [linkedinRequestError, setLinkedinRequestError] =
+    useState("");
+  const [linkedinRequestNotice, setLinkedinRequestNotice] =
     useState("");
 
   const [importOpen, setImportOpen] =
@@ -6703,20 +5699,19 @@ function CustomerLeadsPage() {
 
   const firstSegmentPosition =
     view === "sent"
-      ? 1
+      ? 0
       : view === "replied"
-        ? 2
-        : 0;
-
-  const secondSegmentPosition =
-    view === "meeting" ? 1 : 0;
+        ? 1
+        : -1;
 
   const sourceSegmentPosition =
-    leadSource === "reddit"
-      ? 1
-      : leadSource === "linkedin"
-        ? 2
-        : 0;
+    leadSource === "all"
+      ? 0
+      : leadSource === "reddit"
+        ? 1
+        : leadSource === "linkedin"
+          ? 2
+          : 3;
 
   const leadsSent = sourceScopedLeads.filter(
     (lead) =>
@@ -7578,7 +6573,13 @@ function CustomerLeadsPage() {
     }
 
     const confirmed = window.confirm(
-      `Exclude ${lead.platform === "linkedin" ? lead.displayName || lead.username : `u/${lead.username}`} from this customer base? They will be removed from the lead list and marked so outreach should not contact them.`,
+      `Exclude ${
+        lead.platform === "linkedin"
+          ? lead.displayName || lead.username
+          : lead.platform === "x"
+            ? lead.displayName || `@${lead.username}`
+            : `u/${lead.username}`
+      } from this customer base? They will be removed from the lead list and marked so outreach should not contact them.`,
     );
 
     if (!confirmed) {
@@ -7623,6 +6624,128 @@ function CustomerLeadsPage() {
     }
   };
 
+  const sendRequestToLead = async (lead: RedditLead) => {
+    if (
+      !workspaceContext ||
+      requestingLeadId ||
+      sendingAllLinkedInRequests ||
+      lead.platform !== "linkedin"
+    ) {
+      return;
+    }
+
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("");
+    setRequestingLeadId(lead.id);
+
+    try {
+      const result =
+        await sendLinkedInConnectionRequestsFromProspects({
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+          leadIds: [lead.id],
+        });
+
+      if ((result.failedCount || 0) > 0) {
+        const firstError =
+          result.results?.find((item) => item.error)?.error;
+
+        throw new Error(
+          firstError ||
+          "Could not send this LinkedIn request.",
+        );
+      }
+
+      if ((result.sentCount || 0) > 0) {
+        setLinkedinRequestNotice("LinkedIn request sent.");
+      } else if ((result.alreadyPendingCount || 0) > 0) {
+        setLinkedinRequestNotice("This LinkedIn request was already pending.");
+      } else {
+        setLinkedinRequestNotice(
+          result.message ||
+          "No LinkedIn request was sent.",
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Could not send LinkedIn request:",
+        error,
+      );
+
+      setLinkedinRequestError(
+        error instanceof Error
+          ? error.message
+          : "Could not send this LinkedIn request.",
+      );
+    } finally {
+      setRequestingLeadId("");
+    }
+  };
+
+  const sendRequestsToAllLinkedInLeads = async () => {
+    if (
+      !workspaceContext ||
+      sendingAllLinkedInRequests ||
+      requestingLeadId
+    ) {
+      return;
+    }
+
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("");
+    setSendingAllLinkedInRequests(true);
+
+    try {
+      const result =
+        await sendLinkedInConnectionRequestsFromProspects({
+          organisationId:
+            workspaceContext.organisationId,
+          workspaceId:
+            workspaceContext.workspaceId,
+        });
+
+      const sent = result.sentCount || 0;
+      const alreadyPending =
+        result.alreadyPendingCount || 0;
+      const failed = result.failedCount || 0;
+      const skipped = result.skippedCount || 0;
+
+      const parts = [
+        `${sent} request${sent === 1 ? "" : "s"} sent`,
+      ];
+
+      if (alreadyPending > 0) {
+        parts.push(`${alreadyPending} already pending`);
+      }
+      if (skipped > 0) {
+        parts.push(`${skipped} skipped`);
+      }
+      if (failed > 0) {
+        parts.push(`${failed} failed`);
+      }
+      if (result.stoppedByLimit) {
+        parts.push("LinkedIn limit reached");
+      }
+
+      setLinkedinRequestNotice(`${parts.join(" · ")}.`);
+    } catch (error) {
+      console.error(
+        "[Bantico Leads] Could not send LinkedIn requests:",
+        error,
+      );
+
+      setLinkedinRequestError(
+        error instanceof Error
+          ? error.message
+          : "Could not send LinkedIn requests.",
+      );
+    } finally {
+      setSendingAllLinkedInRequests(false);
+    }
+  };
+
   const setCustomerLeadDiscoveryRunning =
     async (
       nextRunning: boolean,
@@ -7644,20 +6767,84 @@ function CustomerLeadsPage() {
         leadSource === "all" ||
         leadSource === "linkedin";
 
+      const shouldUseX =
+        leadSource === "all" ||
+        leadSource === "x";
+
       if (!nextRunning) {
         setLeadDiscoveryRunning(false);
         setLeadDiscoverySaving(true);
 
         try {
+          const stopTasks: Promise<unknown>[] = [];
+
           if (shouldUseReddit) {
-            await setAdminLeadDiscoveryEnabled({
-              organisationId:
-                workspaceContext.organisationId,
-              workspaceId:
-                workspaceContext.workspaceId,
-              enabled: false,
-              runNow: false,
-            });
+            stopTasks.push(
+              setAdminLeadDiscoveryEnabled({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+                enabled: false,
+                runNow: false,
+              }),
+            );
+          }
+
+          if (shouldUseX) {
+            const functions = getFunctions(
+              auth.app,
+              "europe-west3",
+            );
+
+            const stopXLeadDiscovery = httpsCallable<
+              {
+                organisationId: string;
+                workspaceId: string;
+              },
+              {
+                success?: boolean;
+                running?: boolean;
+              }
+            >(
+              functions,
+              "stopXLeadDiscovery",
+              {
+                timeout: 30_000,
+              },
+            );
+
+            stopTasks.push(
+              stopXLeadDiscovery({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+              }),
+            );
+          }
+
+          if (stopTasks.length > 0) {
+            const stopResults =
+              await Promise.allSettled(stopTasks);
+
+            const realStopFailure =
+              stopResults.find(
+                (result) =>
+                  result.status === "rejected" &&
+                  !isExpectedLeadDiscoveryStoppedMessage(
+                    result.reason instanceof Error
+                      ? result.reason.message
+                      : result.reason,
+                  ),
+              );
+
+            if (
+              realStopFailure &&
+              realStopFailure.status === "rejected"
+            ) {
+              throw realStopFailure.reason;
+            }
           }
         } catch (error) {
           console.error(
@@ -7686,9 +6873,13 @@ function CustomerLeadsPage() {
         | DiscoverLinkedInLeadsResponse
         | null = null;
 
+      let xResult:
+        | DiscoverXLeadsResponse
+        | null = null;
+
       try {
         const tasks: Array<{
-          source: "reddit" | "linkedin";
+          source: "reddit" | "linkedin" | "x";
           promise: Promise<unknown>;
         }> = [];
 
@@ -7712,6 +6903,19 @@ function CustomerLeadsPage() {
             source: "linkedin",
             promise:
               runLinkedInLeadDiscovery({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+              }),
+          });
+        }
+
+        if (shouldUseX) {
+          tasks.push({
+            source: "x",
+            promise:
+              runXLeadDiscovery({
                 organisationId:
                   workspaceContext.organisationId,
                 workspaceId:
@@ -7748,6 +6952,12 @@ function CustomerLeadsPage() {
               ) as DiscoverLinkedInLeadsResponse;
             }
 
+            if (source === "x") {
+              xResult = (
+                result.value || {}
+              ) as DiscoverXLeadsResponse;
+            }
+
             continue;
           }
 
@@ -7759,6 +6969,18 @@ function CustomerLeadsPage() {
                   reason ||
                     "Lead discovery failed.",
                 );
+
+          if (
+            isExpectedLeadDiscoveryStoppedMessage(
+              message,
+            )
+          ) {
+            console.debug(
+              `[Bantico Leads] ${source} discovery is idle/stopped; not showing an error banner.`,
+              message,
+            );
+            continue;
+          }
 
           if (
             leadSource === "all" &&
@@ -7791,14 +7013,14 @@ function CustomerLeadsPage() {
         }
 
         /*
-         * The LinkedIn callable persists leads in:
+         * LinkedIn and X discovery both persist people in:
          * Organisation/{org}/WorkSpace/{workspace}/Leads.
-         * Pull that collection immediately after the callable resolves so the UI
-         * cannot stay empty just because the onSnapshot listener has not fired yet.
+         * Refresh immediately after the callables resolve so a successful run
+         * cannot leave the Prospects table visually stale.
          */
         if (
-          shouldUseLinkedIn &&
-          linkedInResult
+          (shouldUseLinkedIn && linkedInResult) ||
+          (shouldUseX && xResult)
         ) {
           try {
             const freshLeads =
@@ -7810,59 +7032,97 @@ function CustomerLeadsPage() {
               freshLeads,
             );
 
-            const linkedInLeads =
-              freshLeads.filter(
-                (lead) =>
-                  (
-                    lead.platform ||
-                    ""
-                  ).toLowerCase() ===
-                  "linkedin",
-              );
-
             if (
-              leadSource ===
-              "linkedin"
+              shouldUseLinkedIn &&
+              linkedInResult
             ) {
-              setLeadSource(
-                "linkedin",
-              );
+              const linkedInLeads =
+                freshLeads.filter(
+                  (lead) =>
+                    (
+                      lead.platform ||
+                      ""
+                    ).toLowerCase() ===
+                    "linkedin",
+                );
+
+              const reportedCount =
+                Number(
+                  linkedInResult.resultCount ??
+                    linkedInResult.broadLinkedInLeadCount ??
+                    0,
+                );
+
+              if (
+                reportedCount > 0 &&
+                linkedInLeads.length ===
+                  0
+              ) {
+                errors.push(
+                  `LinkedIn discovery reported ${reportedCount} lead${reportedCount === 1 ? "" : "s"}, but no LinkedIn documents were found in this workspace Leads collection.`,
+                );
+              } else if (
+                leadSource === "linkedin" &&
+                reportedCount === 0 &&
+                linkedInLeads.length ===
+                  0
+              ) {
+                errors.push(
+                  "LinkedIn discovery completed but returned 0 leads for this workspace Knowledge.",
+                );
+              }
             }
 
-            const reportedCount =
-              Number(
-                linkedInResult.resultCount ??
-                  linkedInResult.broadLinkedInLeadCount ??
-                  0,
-              );
-
             if (
-              reportedCount > 0 &&
-              linkedInLeads.length ===
-                0
+              shouldUseX &&
+              xResult
             ) {
-              errors.push(
-                `LinkedIn discovery reported ${reportedCount} lead${reportedCount === 1 ? "" : "s"}, but no LinkedIn documents were found in this workspace Leads collection.`,
-              );
-            } else if (
-              reportedCount === 0 &&
-              linkedInLeads.length ===
-                0
-            ) {
-              errors.push(
-                "LinkedIn discovery completed but returned 0 leads for this workspace Knowledge.",
-              );
+              const xLeads =
+                freshLeads.filter(
+                  (lead) =>
+                    (
+                      lead.platform ||
+                      ""
+                    ).toLowerCase() ===
+                    "x",
+                );
+
+              const reportedCount =
+                Number(
+                  xResult.resultCount ??
+                    xResult.newResultCount ??
+                    0,
+                );
+
+              if (
+                reportedCount > 0 &&
+                xLeads.length ===
+                  0
+              ) {
+                errors.push(
+                  `X discovery reported ${reportedCount} lead${reportedCount === 1 ? "" : "s"}, but no X documents were found in this workspace Leads collection.`,
+                );
+              } else if (
+                leadSource === "x" &&
+                reportedCount === 0 &&
+                xLeads.length ===
+                  0
+              ) {
+                errors.push(
+                  "X discovery completed but returned 0 qualified people for this workspace Knowledge.",
+                );
+              }
             }
           } catch (refreshError) {
             console.error(
-              "[Bantico Leads] LinkedIn finished, but refreshing Leads failed:",
+              "[Bantico Leads] Discovery finished, but refreshing Leads failed:",
               refreshError,
             );
 
             errors.push(
               refreshError instanceof Error
-                ? `LinkedIn ran, but Bantico could not refresh the Leads list: ${refreshError.message}`
-                : "LinkedIn ran, but Bantico could not refresh the Leads list.",
+                ? `Discovery ran, but Bantico could not refresh the Leads list: ${refreshError.message}`
+                : "Discovery ran, but Bantico could not refresh the Leads list.",
             );
           }
         }
@@ -7876,10 +7136,20 @@ function CustomerLeadsPage() {
         setLeadDiscoverySaving(false);
       }
 
-      if (errors.length) {
-        setLeadDiscoveryError(
-          errors.join(" "),
+      const visibleErrors =
+        errors.filter(
+          (message) =>
+            !isExpectedLeadDiscoveryStoppedMessage(
+              message,
+            ),
         );
+
+      if (visibleErrors.length) {
+        setLeadDiscoveryError(
+          visibleErrors.join(" "),
+        );
+      } else {
+        setLeadDiscoveryError("");
       }
     };
 
@@ -7917,77 +7187,53 @@ function CustomerLeadsPage() {
                 </h1>
 
                 <p className="leads-supabase-subtitle">
-                  People Bantico found or imported, and their outreach progress.
+                  People Bantico found or imported.
                 </p>
               </div>
 
-              <div className="leads-header-actions">
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  disabled={!enrichedLeads.length}
-                  onClick={exportProspects}
-                >
-                  Export
-                </button>
-
-                <button
-                  type="button"
-                  className="leads-action-button import"
-                  disabled={!workspaceContext}
-                  onClick={() => {
-                    setImportError("");
-                    setImportOpen(true);
-                  }}
-                >
-                  Import
-                </button>
-              </div>
+            
             </header>
 
-            <section>
-              <div className="leads-summary-row">
-                <div className="leads-summary-copy">
-                  <span>
-                    <strong>
-                      {sourceScopedLeads.length}
-                    </strong>{" "}
-                    Total leads
-                  </span>
+            {linkedinRequestError ? (
+              <div className="leads-discovery-error">
+                {linkedinRequestError}
+              </div>
+            ) : linkedinRequestNotice ? (
+              <div className="leads-request-notice">
+                {linkedinRequestNotice}
+              </div>
+            ) : null}
 
-                  <span>
-                    <strong>
-                      {leadReplyRate}%
-                    </strong>{" "}
-                    Reply rate
-                  </span>
-                </div>
+            {leadDiscoveryError ? (
+              <div className="leads-discovery-error">
+                {leadDiscoveryError}
+              </div>
+            ) : null}
 
-                <div className="leads-summary-actions">
-                  <div className="leads-sync-status">
-                    <span
-                      className={`leads-sync-dot ${
-                        leadDiscoverySaving &&
-                        leadDiscoveryRunning
-                          ? "live"
-                          : ""
-                      }`}
-                      aria-hidden="true"
-                    />
-                    {leadDiscoverySaving &&
-                    leadDiscoveryRunning
-                      ? leadSource === "all"
-                        ? "Running all…"
-                        : leadSource === "linkedin"
-                          ? "Running LinkedIn…"
-                          : "Running Reddit…"
-                      : "Ready"}
-                  </div>
+            <section className="leads-list-panel">
+              <div
+                className="leads-section-heading"
+                style={{ justifyContent: "flex-end" }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                  }}
+                >
+                  <span>
+                    {filteredLeads.length}{" "}
+                    {filteredLeads.length ===
+                    1
+                      ? "person"
+                      : "people"}
+                  </span>
 
                   <div
                     className="leads-discovery-switch"
                     role="group"
-                    aria-label="Lead discovery control"
+                    aria-label="Lead discovery"
                   >
                     <span
                       className={`leads-discovery-switch-pill ${
@@ -8018,7 +7264,7 @@ function CustomerLeadsPage() {
                         leadDiscoveryRunning
                       }
                       aria-label="Run lead discovery"
-                      title="Find leads now"
+                      title="Run lead discovery"
                     >
                       <Play
                         className="h-[14px] w-[14px]"
@@ -8046,8 +7292,8 @@ function CustomerLeadsPage() {
                       aria-pressed={
                         !leadDiscoveryRunning
                       }
-                      aria-label="Reset lead discovery state"
-                      title="Reset lead discovery state"
+                      aria-label="Stop lead discovery"
+                      title="Stop lead discovery"
                     >
                       <Square
                         className="h-[13px] w-[13px]"
@@ -8059,77 +7305,6 @@ function CustomerLeadsPage() {
                 </div>
               </div>
 
-              {leadDiscoveryError ? (
-                <div className="leads-discovery-error">
-                  {leadDiscoveryError}
-                </div>
-              ) : null}
-
-              <div className="leads-metrics-scroll">
-                <div className="leads-metrics-row">
-                  {leadMetricCards.map(
-                    (metric) => (
-                      <div
-                        className="leads-metric-card"
-                        key={
-                          metric.label
-                        }
-                      >
-                        <div className="leads-metric-label">
-                          {metric.label}
-                        </div>
-
-                        <div className="leads-metric-value">
-                          {metric.value}
-                        </div>
-
-                        <div className="leads-mini-chart">
-                          <LeadMetricChart
-                            values={
-                              metric.values
-                            }
-                            labels={
-                              leadMetricLabels
-                            }
-                            seriesLabel={
-                              metric.label
-                            }
-                          />
-                        </div>
-
-                        <div className="leads-card-axis">
-                          <span>
-                            {formatLeadAxis(
-                              leadBucketStart,
-                            )}
-                          </span>
-
-                          <span>
-                            {formatLeadAxis(
-                              leadBucketEnd,
-                            )}
-                          </span>
-                        </div>
-                      </div>
-                    ),
-                  )}
-                </div>
-              </div>
-            </section>
-
-            <section className="leads-list-panel">
-              <div className="leads-section-heading">
-                <h2>Leads</h2>
-
-                <span>
-                  {filteredLeads.length}{" "}
-                  {filteredLeads.length ===
-                  1
-                    ? "person"
-                    : "people"}
-                </span>
-              </div>
-
               <div className="controls-shell">
                 <div className="controls-row">
                   <div className="desktop-search">
@@ -8138,7 +7313,7 @@ function CustomerLeadsPage() {
 
                   <div className="controls-right">
                     <div
-                      className="segment segment-three lead-source-segment"
+                      className="segment segment-four lead-source-segment"
                       role="group"
                       aria-label="Lead source"
                     >
@@ -8149,15 +7324,20 @@ function CustomerLeadsPage() {
 
                       <button
                         type="button"
-                        title="All sources"
-                        aria-label="All sources"
+                        title="All"
+                        aria-label="All lead sources"
                         className={`segment-button ${leadSource === "all" ? "active" : ""}`}
                         disabled={leadDiscoverySaving}
-                        onClick={() => setLeadSource("all")}
+                        onClick={() => {
+                          setLeadSource("all");
+                          setView("all");
+                        }}
                       >
-                        <span className="lead-source-icon">
-                          <PeopleIcon />
-                        </span>
+                        <Layers3
+                          size={15}
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
                       </button>
 
                       <button
@@ -8185,51 +7365,39 @@ function CustomerLeadsPage() {
                           <LinkedInIcon />
                         </span>
                       </button>
-                    </div>
-
-                    <div className="segment segment-three">
-                      <span
-                        className={`segment-pill pos-${firstSegmentPosition}`}
-                      />
 
                       <button
                         type="button"
-                        title="All leads"
-                        aria-label="All leads"
-                        className={`segment-button ${
-                          view ===
-                            "all" ||
-                          view ===
-                            "interested" ||
-                          view ===
-                            "meeting"
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() =>
-                          setView(
-                            "all",
-                          )
-                        }
+                        title="X"
+                        aria-label="X leads only"
+                        className={`segment-button ${leadSource === "x" ? "active" : ""}`}
+                        disabled={leadDiscoverySaving}
+                        onClick={() => setLeadSource("x")}
                       >
-                        <PeopleIcon />
+                        <span className="lead-source-icon">
+                          <XBrandIcon />
+                        </span>
                       </button>
+                    </div>
+
+                    <div className="segment segment-two">
+                      {firstSegmentPosition >= 0 ? (
+                        <span
+                          className={`segment-pill pos-${firstSegmentPosition}`}
+                          aria-hidden="true"
+                        />
+                      ) : null}
 
                       <button
                         type="button"
                         title="DMs sent"
                         aria-label="DMs sent"
                         className={`segment-button ${
-                          view ===
-                          "sent"
+                          view === "sent"
                             ? "active"
                             : ""
                         }`}
-                        onClick={() =>
-                          setView(
-                            "sent",
-                          )
-                        }
+                        onClick={() => setView("sent")}
                       >
                         <SendIcon />
                       </button>
@@ -8239,62 +7407,13 @@ function CustomerLeadsPage() {
                         title="Replied"
                         aria-label="Replied"
                         className={`segment-button ${
-                          view ===
-                          "replied"
+                          view === "replied"
                             ? "active"
                             : ""
                         }`}
-                        onClick={() =>
-                          setView(
-                            "replied",
-                          )
-                        }
+                        onClick={() => setView("replied")}
                       >
                         <ReplyIcon />
-                      </button>
-                    </div>
-
-                    <div className="segment segment-two">
-                      <span
-                        className={`segment-pill pos-${secondSegmentPosition}`}
-                      />
-
-                      <button
-                        type="button"
-                        title="Interested"
-                        aria-label="Interested"
-                        className={`segment-button ${
-                          view ===
-                          "interested"
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() =>
-                          setView(
-                            "interested",
-                          )
-                        }
-                      >
-                        <InterestedIcon />
-                      </button>
-
-                      <button
-                        type="button"
-                        title="Meeting"
-                        aria-label="Meeting"
-                        className={`segment-button ${
-                          view ===
-                          "meeting"
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() =>
-                          setView(
-                            "meeting",
-                          )
-                        }
-                      >
-                        <MeetingIcon />
                       </button>
                     </div>
 
@@ -8387,6 +7506,9 @@ function CustomerLeadsPage() {
                             {[
                               "All stages",
                               "Not sent",
+                              "Request sent",
+                              "Already contacted",
+                              "Failed",
                               "Replied",
                               "Interested",
                               "Meeting",
@@ -8463,7 +7585,11 @@ function CustomerLeadsPage() {
                   onExclude={(lead) =>
                     void excludeLeadFromOutreach(lead)
                   }
+                  onSendRequest={(lead) =>
+                    void sendRequestToLead(lead)
+                  }
                   excludingLeadId={excludingLeadId}
+                  requestingLeadId={requestingLeadId}
                 />
 
                 <LeadSection
@@ -8477,7 +7603,11 @@ function CustomerLeadsPage() {
                   onExclude={(lead) =>
                     void excludeLeadFromOutreach(lead)
                   }
+                  onSendRequest={(lead) =>
+                    void sendRequestToLead(lead)
+                  }
                   excludingLeadId={excludingLeadId}
+                  requestingLeadId={requestingLeadId}
                 />
 
                 {filteredLeads.length ===
@@ -8756,18 +7886,6 @@ function CustomerLeadsPage() {
 
 
 export default function LeadsPage() {
-  const {
-    isInternalAdmin,
-    isAdminCustomerMode,
-  } = useWorkspace();
-
-  if (
-    isInternalAdmin &&
-    !isAdminCustomerMode
-  ) {
-    return <AdminLeadsOverview />;
-  }
-
   return <CustomerLeadsPage />;
 }
 

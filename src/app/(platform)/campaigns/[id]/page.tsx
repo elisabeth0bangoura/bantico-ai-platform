@@ -1420,8 +1420,7 @@ function leadHasDurableContactHistory(
     Number(
       lead.lastOutgoingMessageAtMs || 0,
     ) > 0 ||
-    lead.linkedinPreviouslyInvited ===
-      true ||
+    lead.linkedinPreviouslyInvited === true ||
     isSuccessfulFirstTouchStatus(
       lead.outreachStatus,
     )
@@ -1499,7 +1498,8 @@ function deriveLeadStage(data: DocumentData): LeadStage {
 
   if (
     outreachStatus === "skipped" ||
-    outreachStatus === "could_not_send" ||
+    outreachStatus ===
+      "could_not_send" ||
     (
       outreachStatus ===
         "connection_request_failed" &&
@@ -1510,11 +1510,6 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Could not send";
   }
 
-  /*
-   * Provider/transport failures are technical states, not customer-facing
-   * lifecycle stages. Keep the real outreachStatus for backend debugging but
-   * do not mislabel them as a successful send.
-   */
   if (
     outreachStatus === "failed" ||
     outreachStatus ===
@@ -1660,42 +1655,21 @@ function mapRedditLeadDocument(
         data.public_identifier,
       ) || undefined,
     firstName:
-      readString(
-        data.firstName ||
-        data.first_name,
-      ) || undefined,
+      readString(data.firstName || data.first_name) || undefined,
     lastName:
-      readString(
-        data.lastName ||
-        data.last_name,
-      ) || undefined,
+      readString(data.lastName || data.last_name) || undefined,
     headline:
-      readString(
-        data.headline ||
-        data.occupation,
-      ) || undefined,
+      readString(data.headline || data.occupation) || undefined,
     location:
       readString(data.location) || undefined,
     summary:
-      readString(
-        data.summary ||
-        data.about,
-      ) || undefined,
+      readString(data.summary || data.about) || undefined,
     about:
-      readString(
-        data.about ||
-        data.summary,
-      ) || undefined,
+      readString(data.about || data.summary) || undefined,
     jobTitle:
-      readString(
-        data.jobTitle ||
-        data.job_title,
-      ) || undefined,
+      readString(data.jobTitle || data.job_title) || undefined,
     companyName:
-      readString(
-        data.companyName ||
-        data.company_name,
-      ) || undefined,
+      readString(data.companyName || data.company_name) || undefined,
     currentRole:
       data.currentRole &&
       typeof data.currentRole === "object" &&
@@ -2183,7 +2157,8 @@ function displayStage(stage: LeadStage) {
 
   if (
     normalized === "skipped" ||
-    normalized === "could not send"
+    normalized ===
+      "could not send"
   ) {
     return "Could not send";
   }
@@ -2575,7 +2550,7 @@ export default function CampaignLeadsPage() {
   const params = useParams<{ id: string | string[] }>();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const pathname = usePathname() || "/campaigns";
+  const pathname = usePathname() || "/admin/campaigns";
 
   const {
     user: currentUser,
@@ -3747,23 +3722,23 @@ export default function CampaignLeadsPage() {
             (chat) => {
               if (
                 chat.leadId &&
-                chat.leadId !== lead.id
+                chat.leadId !== auditMergedLead.id
               ) {
                 return false;
               }
 
               if (
                 chat.campaignId &&
-                lead.campaignId &&
+                auditMergedLead.campaignId &&
                 chat.campaignId !==
-                  lead.campaignId
+                  auditMergedLead.campaignId
               ) {
                 return false;
               }
 
               return (
                 chat.leadId ===
-                  lead.id ||
+                  auditMergedLead.id ||
                 chat.username.toLowerCase() ===
                   auditMergedLead.username.toLowerCase()
               );
@@ -3803,7 +3778,7 @@ export default function CampaignLeadsPage() {
           auditMergedLead,
           auditMergedLead.platform === "reddit"
             ? relationshipStages[
-                lead.username.toLowerCase()
+                auditMergedLead.username.toLowerCase()
               ]
             : undefined,
           matchingChat,

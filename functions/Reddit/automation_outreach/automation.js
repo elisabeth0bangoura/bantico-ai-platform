@@ -69,16 +69,6 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
 
-/*
- * Reddit monthly acquisition autopilot.
- * Queue exhaustion is NOT campaign completion. The same campaign stays active
- * for its original 30-day window and asks discovery for a refill.
- */
-const REDDIT_AUTOPILOT_DURATION_DAYS = 30;
-const REDDIT_AUTOPILOT_DURATION_MS =
-  REDDIT_AUTOPILOT_DURATION_DAYS * 24 * 60 * 60 * 1000;
-const REDDIT_REFILL_RETRY_MS = 5 * 60 * 1000;
-
 
 function sleep(milliseconds) {
   return new Promise((resolve) => {
@@ -2576,17 +2566,55 @@ async function completeCampaignForOutreach({
   campaignRef,
   reason = "no_remaining_sendable_leads",
 }) {
+  /*
+   * A Reddit campaign is a fixed selected list.
+   * When Campaigns/{campaignId}/Leads is finished, stop permanently.
+   * Also clear legacy monthly-autopilot/refill metadata from older campaigns.
+   */
   await campaignRef.set(
     {
       status: "completed",
       active: false,
       automationEnabled: false,
       outreachEnabled: false,
+      autopilot: false,
       completionReason: reason,
       completedAt:
         FieldValue.serverTimestamp(),
       updatedAt:
         FieldValue.serverTimestamp(),
+
+      nextOutreachAt:
+        FieldValue.delete(),
+      nextOutreachAtMs:
+        FieldValue.delete(),
+
+      durationDays:
+        FieldValue.delete(),
+      acquisitionDurationDays:
+        FieldValue.delete(),
+      autopilotStartedAt:
+        FieldValue.delete(),
+      autopilotStartedAtMs:
+        FieldValue.delete(),
+      autopilotEndsAt:
+        FieldValue.delete(),
+      autopilotEndsAtMs:
+        FieldValue.delete(),
+
+      needsRefill: false,
+      refillInProgress: false,
+      refillReason:
+        FieldValue.delete(),
+      refillRequestedAt:
+        FieldValue.delete(),
+      refillRequestedAtMs:
+        FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        FieldValue.delete(),
+      refillQueueSnapshot:
+        FieldValue.delete(),
+
       outreachPauseReason:
         FieldValue.delete(),
       outreachPauseDetails:
@@ -2768,12 +2796,6 @@ async function reactivateRetryablePausedCampaign(
 }
 
 
-function isRedditAutopilotCampaign(
-  campaignData
-) {
-  return campaignData?.autopilot !== false;
-}
-
 function isRedditCampaignMetadata(
   campaignData
 ) {
@@ -2788,197 +2810,84 @@ function isRedditCampaignMetadata(
   return !platform || platform === "reddit";
 }
 
-function resolveRedditAutopilotWindow(
-  campaignData,
-  nowMs = Date.now()
-) {
-  const rawDurationDays =
-    Number(
-      campaignData?.durationDays ||
-      campaignData?.acquisitionDurationDays ||
-      REDDIT_AUTOPILOT_DURATION_DAYS
-    );
-
-  const durationDays =
-    Math.max(
-      1,
-      Math.min(
-        31,
-        Number.isFinite(rawDurationDays)
-          ? Math.floor(rawDurationDays)
-          : REDDIT_AUTOPILOT_DURATION_DAYS
-      )
-    );
-
-  const startMs =
-    Math.max(
-      0,
-      Number(campaignData?.autopilotStartedAtMs) ||
-      getTimestampMillis(campaignData?.autopilotStartedAt) ||
-      getTimestampMillis(campaignData?.startedAt) ||
-      getTimestampMillis(campaignData?.createdAt) ||
-      nowMs
-    );
-
-  const endMs =
-    Math.max(
-      0,
-      Number(campaignData?.autopilotEndsAtMs) ||
-      getTimestampMillis(campaignData?.autopilotEndsAt) ||
-      (
-        startMs +
-        durationDays * 24 * 60 * 60 * 1000
-      )
-    );
-
-  return {
-    durationDays,
-    startMs,
-    endMs,
-    expired:
-      endMs > 0 && nowMs >= endMs,
-  };
-}
-
-async function ensureRedditAutopilotWindow({
+async function normalizeRedditSelectedListCampaign({
   campaignRef,
   campaignData,
 }) {
-  if (!isRedditAutopilotCampaign(campaignData)) {
-    return {
-      autopilot: false,
-      expired: false,
-      durationDays: 0,
-      startMs: 0,
-      endMs: 0,
-    };
-  }
-
-  const window =
-    resolveRedditAutopilotWindow(
-      campaignData
-    );
-
-  const patch = {
-    source: "Reddit",
-    sourcePlatform: "reddit",
-    autopilot: true,
-    durationDays:
-      window.durationDays,
-    autopilotStartedAtMs:
-      window.startMs,
-    autopilotEndsAtMs:
-      window.endMs,
-    automatedMessagesPerLead: 1,
-    autoFollowUpsEnabled: false,
-    manualFollowUps: true,
-    updatedAt:
-      FieldValue.serverTimestamp(),
-  };
-
-  if (!window.expired) {
-    patch.status = "active";
-    patch.active = true;
-    patch.automationEnabled = true;
-    patch.outreachEnabled = true;
-    patch.completionReason =
-      FieldValue.delete();
-    patch.completedAt =
-      FieldValue.delete();
-  }
-
+  /*
+   * Migration guard for old Reddit campaigns.
+   * New behavior: fixed selected audience, no monthly window, no refill.
+   */
   await campaignRef.set(
-    patch,
+    {
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      autopilot: false,
+
+      durationDays:
+        FieldValue.delete(),
+      acquisitionDurationDays:
+        FieldValue.delete(),
+      autopilotStartedAt:
+        FieldValue.delete(),
+      autopilotStartedAtMs:
+        FieldValue.delete(),
+      autopilotEndsAt:
+        FieldValue.delete(),
+      autopilotEndsAtMs:
+        FieldValue.delete(),
+
+      needsRefill: false,
+      refillInProgress: false,
+      refillReason:
+        FieldValue.delete(),
+      refillRequestedAt:
+        FieldValue.delete(),
+      refillRequestedAtMs:
+        FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        FieldValue.delete(),
+      refillQueueSnapshot:
+        FieldValue.delete(),
+
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
     { merge: true }
   );
 
   Object.assign(
     campaignData,
     {
-      autopilot: true,
-      durationDays:
-        window.durationDays,
-      autopilotStartedAtMs:
-        window.startMs,
-      autopilotEndsAtMs:
-        window.endMs,
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      autopilot: false,
+      needsRefill: false,
+      refillInProgress: false,
       automatedMessagesPerLead: 1,
       autoFollowUpsEnabled: false,
       manualFollowUps: true,
-      sourcePlatform: "reddit",
     }
   );
 
-  if (window.expired) {
-    await completeCampaignForOutreach({
-      campaignRef,
-      reason:
-        "autopilot_window_ended",
-    });
+  for (const key of [
+    "durationDays",
+    "acquisitionDurationDays",
+    "autopilotStartedAt",
+    "autopilotStartedAtMs",
+    "autopilotEndsAt",
+    "autopilotEndsAtMs",
+    "refillReason",
+    "refillRequestedAt",
+    "refillRequestedAtMs",
+    "nextRefillEligibleAtMs",
+    "refillQueueSnapshot",
+  ]) {
+    delete campaignData[key];
   }
-
-  return {
-    autopilot: true,
-    ...window,
-  };
-}
-
-async function requestCampaignRefill({
-  campaignRef,
-  progress,
-  reason = "queue_exhausted",
-}) {
-  const nowMs = Date.now();
-
-  await campaignRef.set(
-    {
-      source: "Reddit",
-      sourcePlatform: "reddit",
-      status: "active",
-      active: true,
-      automationEnabled: true,
-      outreachEnabled: true,
-      autopilot: true,
-      automatedMessagesPerLead: 1,
-      autoFollowUpsEnabled: false,
-      manualFollowUps: true,
-      needsRefill: true,
-      refillReason: reason,
-      refillRequestedAt:
-        FieldValue.serverTimestamp(),
-      refillRequestedAtMs:
-        nowMs,
-      nextRefillEligibleAtMs:
-        nowMs,
-      nextOutreachAtMs:
-        nowMs + REDDIT_REFILL_RETRY_MS,
-      refillQueueSnapshot: {
-        total:
-          Number(progress?.total || 0),
-        pending:
-          Number(progress?.pending || 0),
-        inProgress:
-          Number(progress?.inProgress || 0),
-        terminal:
-          Number(progress?.terminal || 0),
-        blocked:
-          Number(progress?.blocked || 0),
-      },
-      completionReason:
-        FieldValue.delete(),
-      completedAt:
-        FieldValue.delete(),
-      outreachPauseReason:
-        FieldValue.delete(),
-      outreachPauseDetails:
-        FieldValue.delete(),
-      outreachPausedAt:
-        FieldValue.delete(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
 }
 
 function campaignQueueIsExhausted(
@@ -2993,26 +2902,19 @@ function campaignQueueIsExhausted(
 
 async function handleExhaustedCampaignQueue({
   campaignRef,
-  campaignData,
   progress,
 }) {
-  if (isRedditAutopilotCampaign(campaignData)) {
-    await requestCampaignRefill({
-      campaignRef,
-      progress,
-      reason:
-        "no_remaining_sendable_leads",
-    });
-
-    return {
-      completed: false,
-      needsRefill: true,
-      reason: "refill_requested",
-    };
-  }
-
+  /*
+   * No refill and no campaign-duration window.
+   * Campaigns/{campaignId}/Leads is the exact prospect list selected in the
+   * campaign modal. Exhausting that list means the campaign is finished.
+   */
   await completeCampaignForOutreach({
     campaignRef,
+    reason:
+      Number(progress?.total || 0) > 0
+        ? "selected_campaign_leads_finished"
+        : "no_selected_campaign_leads",
   });
 
   return {
@@ -3020,112 +2922,6 @@ async function handleExhaustedCampaignQueue({
     needsRefill: false,
     reason: "campaign_completed",
   };
-}
-
-async function repairPrematurelyCompletedRedditCampaigns(
-  workspaceRef
-) {
-  let snapshot;
-
-  try {
-    snapshot =
-      await workspaceRef
-        .collection("Campaigns")
-        .where(
-          "completionReason",
-          "==",
-          "no_remaining_sendable_leads"
-        )
-        .limit(10)
-        .get();
-  } catch (error) {
-    logger.warn(
-      "Could not scan prematurely completed Reddit campaigns",
-      {
-        workspacePath:
-          workspaceRef.path,
-        error:
-          getErrorMessage(error),
-      }
-    );
-    return;
-  }
-
-  for (const campaignDocument of snapshot.docs) {
-    const data =
-      campaignDocument.data() || {};
-
-    if (!isRedditCampaignMetadata(data)) {
-      continue;
-    }
-
-    const oneLead =
-      await campaignDocument.ref
-        .collection("Leads")
-        .limit(1)
-        .get();
-
-    const looksReddit =
-      oneLead.empty ||
-      oneLead.docs.some((document) => {
-        const lead = document.data() || {};
-        return (
-          readString(lead.platform).toLowerCase() === "reddit" ||
-          Boolean(
-            readString(
-              lead.redditUsername ||
-              lead.username
-            )
-          )
-        );
-      });
-
-    if (!looksReddit) {
-      continue;
-    }
-
-    const window =
-      resolveRedditAutopilotWindow(data);
-
-    if (window.expired) {
-      continue;
-    }
-
-    await campaignDocument.ref.set(
-      {
-        source: "Reddit",
-        sourcePlatform: "reddit",
-        autopilot: true,
-        durationDays:
-          window.durationDays,
-        autopilotStartedAtMs:
-          window.startMs,
-        autopilotEndsAtMs:
-          window.endMs,
-        automatedMessagesPerLead: 1,
-        autoFollowUpsEnabled: false,
-        manualFollowUps: true,
-        status: "active",
-        active: true,
-        automationEnabled: true,
-        outreachEnabled: true,
-        needsRefill: true,
-        refillReason:
-          "repair_premature_completion",
-        refillRequestedAt:
-          FieldValue.serverTimestamp(),
-        refillRequestedAtMs:
-          Date.now(),
-        completionReason:
-          FieldValue.delete(),
-        completedAt:
-          FieldValue.delete(),
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-  }
 }
 
 async function loadRunnableCampaigns(
@@ -3425,73 +3221,29 @@ async function loadCampaignLeadCandidates(
   campaignRef
 ) {
   /*
-   * SOURCE OF TRUTH:
+   * STRICT SOURCE OF TRUTH:
    *
    * /Organisation/{organisationId}
    *   /WorkSpace/{workspaceId}
    *     /Campaigns/{campaignId}
    *       /Leads/{leadId}
    *
-   * Every campaign-local Lead is inspected. We intentionally do NOT slice
-   * selectedLeadIds and do NOT limit this collection to the first 50 docs.
-   * A campaign therefore cannot be marked complete while later list members
-   * still have outreachStatus="not_started".
+   * These are the prospects selected when the campaign was created.
+   * Never fall back to WorkSpace/Leads and never append newly discovered leads.
    */
   const campaignLeadsSnapshot =
     await campaignRef
       .collection("Leads")
       .get();
 
-  if (!campaignLeadsSnapshot.empty) {
-    return campaignLeadsSnapshot.docs
-      .filter((document) =>
-        isCampaignLeadEligibleForOutreach(
-          document.data() || {}
-        )
-      )
-      .map((document) => ({
-        ref: document.ref,
-        score:
-          Number(
-            (document.data() || {})
-              .matchScore
-          ) || 0,
-      }))
-      .sort(
-        (first, second) =>
-          second.score - first.score
-      )
-      .map(
-        (candidate) =>
-          candidate.ref
-      );
-  }
-
-  /*
-   * Legacy fallback only for old campaigns that pre-date Campaigns/{id}/Leads.
-   * New campaigns never use this path.
-   */
-  const workspaceSnapshot =
-    await workspaceRef
-      .collection("Leads")
-      .where(
-        "campaignId",
-        "==",
-        campaignRef.id
-      )
-      .get();
-
-  return workspaceSnapshot.docs
+  return campaignLeadsSnapshot.docs
     .filter((document) =>
-      isLeadEligibleForFirstOutreach(
+      isCampaignLeadEligibleForOutreach(
         document.data() || {}
       )
     )
     .map((document) => ({
-      ref:
-        campaignRef
-          .collection("Leads")
-          .doc(document.id),
+      ref: document.ref,
       score:
         Number(
           (document.data() || {})
@@ -4558,10 +4310,6 @@ async function processWorkspaceRedditCampaignOutreach({
     };
   }
 
-  await repairPrematurelyCompletedRedditCampaigns(
-    workspaceRef
-  );
-
   const campaigns =
     await loadRunnableCampaigns(
       workspaceRef,
@@ -4596,25 +4344,10 @@ async function processWorkspaceRedditCampaignOutreach({
 
     const campaignData =
       campaignDocument.data() || {};
-
-    const autopilotWindow =
-      await ensureRedditAutopilotWindow({
-        campaignRef,
-        campaignData,
-      });
-
-    if (autopilotWindow.expired) {
-      completedCount += 1;
-      results.push({
-        sent: false,
-        completed: true,
-        reason:
-          "autopilot_window_ended",
-        campaignId:
-          campaignRef.id,
-      });
-      continue;
-    }
+    await normalizeRedditSelectedListCampaign({
+      campaignRef,
+      campaignData,
+    });
 
     /*
      * Campaign-local Leads are the source of truth for first outreach.
@@ -6855,6 +6588,13 @@ const runRedditCampaignOutreachNow =
         readString(
           data.campaignId
         );
+
+      if (!requestedCampaignId) {
+        throw new HttpsError(
+          "invalid-argument",
+          "campaignId is required. Reddit outreach only runs for the prospect list selected in the campaign modal."
+        );
+      }
 
       return processWorkspaceRedditCampaignOutreach({
         context,

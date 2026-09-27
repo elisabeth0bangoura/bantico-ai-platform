@@ -31,7 +31,7 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../WorkspaceContext";
-import CreateCampaignModal, { type CampaignBaseOption } from "./CreateCampaignModal";
+import CreateCampaignModal from "./CreateCampaignModal";
 
 type CampaignStatus = "active" | "paused" | "completed";
 
@@ -3616,27 +3616,7 @@ function CampaignPerformanceTop({
           </p>
         </div>
 
-        <button
-          type="button"
-          className="sb-campaign-create-button"
-          onClick={onStartCampaign}
-        >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 14 14"
-            fill="none"
-            aria-hidden="true"
-          >
-            <path
-              d="M7 2.5V11.5M2.5 7H11.5"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          New campaign
-        </button>
+     
       </div>
 
       <div className="sb-campaign-summary-row">
@@ -4441,10 +4421,6 @@ export default function CampaignsPage() {
     useRef<HTMLDivElement | null>(null);
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
-  const [adminBaseOptions, setAdminBaseOptions] =
-    useState<CampaignBaseOption[]>([]);
-  const [adminBaseOptionsLoading, setAdminBaseOptionsLoading] =
-    useState(false);
   const [redditProfiles, setRedditProfiles] = useState<RedditProfile[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [payments, setPayments] =
@@ -4479,114 +4455,6 @@ export default function CampaignsPage() {
     Record<string, CampaignChatActivity>
   >({});
 
-  useEffect(() => {
-    if (!currentUser) {
-      setAdminBaseOptions([]);
-      setAdminBaseOptionsLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-
-    const cleanText = (value: unknown) =>
-      typeof value === "string" ? value.trim() : "";
-
-    const loadCustomerBases = async () => {
-      setAdminBaseOptionsLoading(true);
-
-      try {
-        /*
-         * Admin campaign creation needs every customer base, not only the
-         * workspace currently active in WorkspaceContext.
-         *
-         * We read Organisations first and then each Organisation/WorkSpace
-         * collection. This uses the same canonical Firestore structure as the
-         * rest of Bantico:
-         * Organisation/{organisationId}/WorkSpace/{workspaceId}
-         */
-        const organisationSnapshot = await getDocs(
-          collection(db, "Organisation"),
-        );
-
-        const grouped = await Promise.all(
-          organisationSnapshot.docs.map(async (organisationDocument) => {
-            const organisationData =
-              organisationDocument.data() as Record<string, unknown>;
-
-            const workspacesSnapshot = await getDocs(
-              collection(
-                db,
-                "Organisation",
-                organisationDocument.id,
-                "WorkSpace",
-              ),
-            );
-
-            return workspacesSnapshot.docs.map((workspaceDocument) => {
-              const workspaceData =
-                workspaceDocument.data() as Record<string, unknown>;
-
-              const name =
-                cleanText(workspaceData.companyName) ||
-                cleanText(workspaceData.businessName) ||
-                cleanText(workspaceData.name) ||
-                cleanText(organisationData.companyName) ||
-                cleanText(organisationData.businessName) ||
-                cleanText(organisationData.name) ||
-                "Untitled base";
-
-              const email =
-                cleanText(workspaceData.customerEmail) ||
-                cleanText(workspaceData.ownerEmail) ||
-                cleanText(workspaceData.email) ||
-                cleanText(organisationData.customerEmail) ||
-                cleanText(organisationData.ownerEmail) ||
-                cleanText(organisationData.email);
-
-              const country =
-                cleanText(workspaceData.country) ||
-                cleanText(organisationData.country);
-
-              return {
-                organisationId: organisationDocument.id,
-                workspaceId: workspaceDocument.id,
-                name,
-                email: email || undefined,
-                country: country || undefined,
-              } satisfies CampaignBaseOption;
-            });
-          }),
-        );
-
-        if (cancelled) return;
-
-        const bases = grouped
-          .flat()
-          .sort((a, b) => a.name.localeCompare(b.name));
-
-        setAdminBaseOptions(bases);
-      } catch (error) {
-        console.error(
-          "[Bantico Admin Campaigns] Could not load customer bases:",
-          error,
-        );
-
-        if (!cancelled) {
-          setAdminBaseOptions([]);
-        }
-      } finally {
-        if (!cancelled) {
-          setAdminBaseOptionsLoading(false);
-        }
-      }
-    };
-
-    void loadCustomerBases();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [currentUser?.uid]);
 
   useEffect(() => {
     if (!campaignFilterMenuOpen) return;
@@ -5266,14 +5134,13 @@ export default function CampaignsPage() {
   /*
    * Canonical campaign metrics.
    *
-   * We intentionally merge THREE sources:
-   * 1) Campaign/Leads: current queue.
-   * 2) Workspace/Leads: durable contact history that survives campaign delete.
-   * 3) Campaign/Outreach: provider/audit history for the campaign.
+   * Merge:
+   * 1) Campaign/Leads current queue
+   * 2) WorkSpace/Leads durable contact history
+   * 3) Campaign/Outreach provider/audit history
    *
-   * This prevents the UI from dropping back to 0 after the autopilot campaign
-   * is stopped/recreated while the workspace still correctly remembers who was
-   * already contacted.
+   * This keeps counts stable when the same autopilot is stopped/restarted or
+   * when a campaign document was recreated.
    */
   useEffect(() => {
     if (
@@ -5335,7 +5202,6 @@ export default function CampaignsPage() {
               const terminalLeadIds =
                 new Set<string>();
 
-              // Current campaign queue.
               snapshot.docs.forEach(
                 (document) => {
                   const leadId =
@@ -5403,7 +5269,6 @@ export default function CampaignsPage() {
                 },
               );
 
-              // Durable workspace history related to this persistent campaign.
               Object.values(
                 workspaceLeadContactById,
               ).forEach(
@@ -5437,7 +5302,6 @@ export default function CampaignsPage() {
                 },
               );
 
-              // Campaign audit history.
               outreach?.auditedLeadIds.forEach(
                 (leadId) =>
                   allLeadIds.add(
@@ -5470,11 +5334,6 @@ export default function CampaignsPage() {
               const sent =
                 contactedLeadIds.size;
 
-              /*
-               * An autopilot campaign is persistent for the monthly run.
-               * Finishing the CURRENT batch must not make the frontend mark the
-               * campaign completed. The backend refills it.
-               */
               const complete =
                 !campaign.autopilot &&
                 total > 0 &&
@@ -6248,10 +6107,7 @@ export default function CampaignsPage() {
         user={currentUser}
         organisationId={workspaceContext?.organisationId ?? ""}
         workspaceId={workspaceContext?.workspaceId ?? ""}
-        workspaceReady={workspaceReady && !adminBaseOptionsLoading}
-        allowBaseSelection
-        baseOptions={adminBaseOptions}
-        initialBaseKey=""
+        workspaceReady={workspaceReady}
         resetKey={campaignModalResetKey}
         onClose={closeCampaignModal}
         onCreated={() => {

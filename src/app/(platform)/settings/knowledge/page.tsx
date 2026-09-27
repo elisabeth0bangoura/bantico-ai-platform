@@ -37,6 +37,10 @@ const WORKSPACE_ID_STORAGE_KEYS = [
   "workspaceId",
 ] as const;
 
+const ADMIN_MODE_KEY = "bantico:adminMode";
+const ADMIN_ORGANISATION_ID_KEY = "bantico:adminOrganisationId";
+const ADMIN_WORKSPACE_ID_KEY = "bantico:adminWorkspaceId";
+
 const KNOWLEDGE_FUNCTION_REGION = "europe-west1";
 
 function getKnowledgeAnalyzerUrl() {
@@ -72,6 +76,51 @@ function cleanId(value: unknown) {
   }
 
   return id;
+}
+
+function readAdminCustomerWorkspaceContext(): WorkspaceContext | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  try {
+    const adminMode =
+      window.sessionStorage.getItem(
+        ADMIN_MODE_KEY,
+      ) === "true";
+
+    if (!adminMode) {
+      return null;
+    }
+
+    const organisationId =
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_ORGANISATION_ID_KEY,
+        ),
+      );
+
+    const workspaceId =
+      cleanId(
+        window.sessionStorage.getItem(
+          ADMIN_WORKSPACE_ID_KEY,
+        ),
+      );
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return null;
+    }
+
+    return {
+      organisationId,
+      workspaceId,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function readStoredWorkspaceContext(): WorkspaceContext {
@@ -201,11 +250,15 @@ function contextFromPeoplePath(
 async function resolveWorkspaceContext(
   user: User,
 ): Promise<WorkspaceContext | null> {
+  const adminCustomerContext =
+    readAdminCustomerWorkspaceContext();
+
   const stored =
     readStoredWorkspaceContext();
 
   async function verify(
     context: WorkspaceContext,
+    persist = true,
   ) {
     if (
       !context.organisationId ||
@@ -230,11 +283,29 @@ async function resolveWorkspaceContext(
         return null;
       }
 
-      persistWorkspaceContext(context);
+      /*
+       * Do not overwrite the admin's own normal workspace while she is
+       * operating inside a selected customer base.
+       */
+      if (persist) {
+        persistWorkspaceContext(context);
+      }
+
       return context;
     } catch {
       return null;
     }
+  }
+
+  /*
+   * Admin customer mode always wins, so Analyze sends the selected
+   * customer's organisationId/workspaceId to the Firebase function.
+   */
+  if (adminCustomerContext) {
+    return await verify(
+      adminCustomerContext,
+      false,
+    );
   }
 
   const storedContext =

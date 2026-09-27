@@ -15,15 +15,11 @@ const {
   isAcquisitionAllowed,
 } = require("./AcquisitionRuntime");
 const {
-  buildLinkedInOpener,
-} = require("./LinkedInOpener");
-const {
   discoverLinkedInLeadsForWorkspace,
 } = require("../LinkedIn/LinkedInLeadDiscovery");
 const {
   resolveConnectedLinkedInAccount,
   resolveRequestedWorkspaceContext,
-  processWorkspaceLinkedInCampaignOutreach,
 } = require("../LinkedIn/runLinkedInCampaignOutreach");
 
 if (!getApps().length) initializeApp();
@@ -39,6 +35,22 @@ const LINKEDIN_CAMPAIGN_ID = "autopilot_linkedin_dm";
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function hasSavedFrontendCampaignMessaging(campaignData = {}) {
+  const source = clean(campaignData.messagingSource).toLowerCase();
+  const connectionRequestMessage = clean(
+    campaignData.connectionRequestMessage,
+  );
+  const postAcceptanceMessage = clean(
+    campaignData.postAcceptanceMessage,
+  );
+
+  return Boolean(
+    campaignData.messagingConfigured === true &&
+    source === "frontend" &&
+    (connectionRequestMessage || postAcceptanceMessage)
+  );
 }
 
 function timestampMillis(value) {
@@ -210,21 +222,40 @@ async function ensureLinkedInCampaign(ids, state) {
       ? existingSnapshot.data() || {}
       : {};
 
+  const messagingReady =
+    hasSavedFrontendCampaignMessaging(existingData);
+
+  /*
+   * Creating/preparing the LinkedIn campaign must NEVER start it.
+   * The GTM operator saves messaging first, then explicitly presses Play.
+   */
   const payload = {
     name: "Bantico LinkedIn Autopilot",
     source: "LinkedIn",
     sourcePlatform: "linkedin",
     platform: "linkedin",
-    status: "active",
-    active: true,
-    automationEnabled: true,
-    outreachEnabled: true,
+    status: messagingReady
+      ? (clean(existingData.status) || "ready")
+      : "waiting_for_messaging",
+    active: messagingReady
+      ? existingData.active === true
+      : false,
+    automationEnabled: messagingReady
+      ? existingData.automationEnabled === true
+      : false,
+    outreachEnabled: messagingReady
+      ? existingData.outreachEnabled === true
+      : false,
     selectionMode: "message",
     autopilot: true,
+    requiresFrontendMessagingConfig: true,
     acquisitionRunId: clean(state.autopilot.runId),
     automatedMessagesPerLead: 1,
     manualFollowUps: true,
     autoFollowUpsEnabled: false,
+    waitingForCampaignMessaging: !messagingReady,
+    requiresOperatorStart:
+      existingData.requiresOperatorStart !== false,
     completedAt: FieldValue.delete(),
     completionReason: FieldValue.delete(),
     updatedAt: FieldValue.serverTimestamp(),
@@ -236,6 +267,13 @@ async function ensureLinkedInCampaign(ids, state) {
   ) {
     payload.createdAt =
       FieldValue.serverTimestamp();
+  }
+
+  if (typeof existingData.messagingConfigured !== "boolean") {
+    payload.messagingConfigured = false;
+    payload.messagingSource = "";
+    payload.connectionRequestMessage = "";
+    payload.postAcceptanceMessage = "";
   }
 
   await ref.set(
@@ -277,8 +315,6 @@ async function queueLinkedInLeads(ids, state, campaignRef) {
       if (existingIds.has(leadSnapshot.id)) continue;
 
       const leadData = leadSnapshot.data() || {};
-      const message = clean(leadData.outreachMessage || leadData.openerDraft) ||
-        buildLinkedInOpener({ workspaceData: state.workspaceData, leadData });
 
       const campaignLeadRef = campaignRef.collection("Leads").doc(leadSnapshot.id);
 
@@ -287,10 +323,8 @@ async function queueLinkedInLeads(ids, state, campaignRef) {
         campaignId: campaignRef.id,
         sourceLeadId: leadSnapshot.id,
         outreachStatus: "not_started",
-        outreachMessage: message,
-        openerDraft: message,
         autopilotQueuedAtMs: Date.now(),
-        automatedOpenerOnly: true,
+        requiresFrontendCampaignMessaging: true,
         automatedMessagesPerLead: 1,
         autoFollowUpsEnabled: false,
         requiresHumanFollowUp: true,
@@ -300,9 +334,7 @@ async function queueLinkedInLeads(ids, state, campaignRef) {
 
       batch.set(leadSnapshot.ref, {
         campaignId: campaignRef.id,
-        outreachMessage: message,
-        openerDraft: message,
-        automatedOpenerOnly: true,
+        requiresFrontendCampaignMessaging: true,
         automatedMessagesPerLead: 1,
         autoFollowUpsEnabled: false,
         requiresHumanFollowUp: true,
@@ -490,6 +522,88 @@ async function processLinkedInDm(ids, state) {
     }, { merge: true });
 
   const campaignRef = await ensureLinkedInCampaign(ids, state);
+  const campaignSnapshot = await campaignRef.get();
+  const campaignData = campaignSnapshot.exists
+    ? campaignSnapshot.data() || {}
+    : {};
+
+  if (!hasSavedFrontendCampaignMessaging(campaignData)) {
+    /*
+     * Hard backend gate: an old/stale control flag must never let a LinkedIn
+     * campaign run before a GTM operator has saved tailored messaging.
+     */
+    await campaignRef.set(
+      {
+        status: "waiting_for_messaging",
+        active: false,
+        automationEnabled: false,
+        outreachEnabled: false,
+        waitingForCampaignMessaging: true,
+        requiresFrontendMessagingConfig: true,
+        messagingGateBlockedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    await workspaceRef(ids.organisationId, ids.workspaceId).set(
+      {
+        acquisitionControl: {
+          campaigns: false,
+          directOutreach: false,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    await writeAutopilotPatch(ids, {
+      linkedinDmStatus: "waiting_for_campaign_messaging",
+      linkedinCampaignId: campaignRef.id,
+      linkedinLastPreparedAt: FieldValue.serverTimestamp(),
+    });
+
+    return {
+      skipped: true,
+      reason: "campaign_messaging_required",
+      campaignId: campaignRef.id,
+    };
+  }
+
+  if (campaignData.requiresOperatorStart === true) {
+    await campaignRef.set(
+      {
+        status: "ready",
+        active: false,
+        automationEnabled: false,
+        outreachEnabled: false,
+        waitingForCampaignMessaging: false,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    return {
+      skipped: true,
+      reason: "operator_start_required",
+      campaignId: campaignRef.id,
+    };
+  }
+
+  // Play was explicit and messaging is ready: only now activate the campaign.
+  await campaignRef.set(
+    {
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      waitingForCampaignMessaging: false,
+      messagingGateBlockedAt: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
 
   // 1) Always queue the customer's EXISTING eligible LinkedIn leads first.
   // 2) If this campaign still has untouched leads, DO NOT discover more yet.
@@ -735,6 +849,68 @@ const runAcquisitionAutopilotNow = onCall(
         : {};
 
     /*
+     * Preflight BEFORE turning on any LinkedIn acquisition controls.
+     * If messaging has not been saved from the frontend, Play is rejected and
+     * the campaign remains stopped. This is the server-side enforcement for
+     * clients that bypass the frontend guard.
+     */
+    const preflightState =
+      await readAcquisitionState({
+        organisationId,
+        workspaceId,
+      });
+
+    const preflightCampaignRef =
+      await ensureLinkedInCampaign(
+        { organisationId, workspaceId },
+        preflightState,
+      );
+
+    const preflightCampaignSnapshot =
+      await preflightCampaignRef.get();
+
+    const preflightCampaignData =
+      preflightCampaignSnapshot.exists
+        ? preflightCampaignSnapshot.data() || {}
+        : {};
+
+    if (!hasSavedFrontendCampaignMessaging(preflightCampaignData)) {
+      await preflightCampaignRef.set(
+        {
+          status: "waiting_for_messaging",
+          active: false,
+          automationEnabled: false,
+          outreachEnabled: false,
+          waitingForCampaignMessaging: true,
+          requiresFrontendMessagingConfig: true,
+          messagingGateBlockedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      throw new HttpsError(
+        "failed-precondition",
+        "Campaign messaging must be saved before LinkedIn outreach can start.",
+        {
+          reason: "campaign_messaging_required",
+          campaignId: preflightCampaignRef.id,
+        },
+      );
+    }
+
+    await preflightCampaignRef.set(
+      {
+        requiresOperatorStart: false,
+        operatorStartedAt: FieldValue.serverTimestamp(),
+        operatorStartedBy: request.auth.uid,
+        waitingForCampaignMessaging: false,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    /*
      * Direct Outreach was started explicitly from the dashboard.
      * The LinkedIn campaign sender also checks the canonical lowercase
      * integrations/linkedin automation settings. Keep those settings in sync
@@ -872,29 +1048,37 @@ const runAcquisitionAutopilotNow = onCall(
       );
 
     if (campaignId) {
-      const apiKey =
-        UNIPILE_API_KEY.value();
+      const campaignSnapshot =
+        await ref
+          .collection("Campaigns")
+          .doc(campaignId)
+          .get();
 
-      if (!apiKey) {
-        throw new HttpsError(
-          "failed-precondition",
-          "The UNIPILE_API_KEY Firebase secret is missing.",
-        );
-      }
+      const campaignData =
+        campaignSnapshot.exists
+          ? campaignSnapshot.data() || {}
+          : {};
 
-      outreach =
-        await processWorkspaceLinkedInCampaignOutreach({
-          context,
-          apiKey,
-          campaignId,
-          actorUid:
-            request.auth.uid,
+      const messagingReady =
+        hasSavedFrontendCampaignMessaging(campaignData);
 
-          // Clicking Direct outreach is an explicit manual run.
-          // Attempt the first untouched campaign lead immediately.
-          forceImmediate:
-            true,
-        });
+      outreach = {
+        sent: false,
+        sentCount: 0,
+        attemptedCount: 0,
+        reason: messagingReady
+          ? "campaign_messaging_ready"
+          : "campaign_messaging_required",
+      };
+
+      await campaignSnapshot.ref.set(
+        {
+          waitingForCampaignMessaging: !messagingReady,
+          requiresFrontendMessagingConfig: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
     }
 
     return {

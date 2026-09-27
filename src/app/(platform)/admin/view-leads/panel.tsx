@@ -164,6 +164,14 @@ function RedditMark() {
   );
 }
 
+function XMark() {
+  return (
+    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-black text-[9px] font-[700] leading-none text-white">
+      X
+    </span>
+  );
+}
+
 function ArrowIcon() {
   return (
     <svg
@@ -237,6 +245,9 @@ export default function LeadDecisionPanel({
   const isLinkedIn =
     cleanText(lead?.platform).toLowerCase() === "linkedin";
 
+  const isX =
+    cleanText(lead?.platform).toLowerCase() === "x";
+
   const isImported =
     cleanText(lead?.platform).toLowerCase() === "imported" ||
     lead?.imported === true;
@@ -244,7 +255,7 @@ export default function LeadDecisionPanel({
   const displayName = useMemo(() => {
     if (!lead) return "";
 
-    if (isLinkedIn || isImported) {
+    if (isLinkedIn || isX || isImported) {
       return (
         cleanText(lead.displayName) ||
         [cleanText(lead.firstName), cleanText(lead.lastName)]
@@ -254,13 +265,15 @@ export default function LeadDecisionPanel({
         cleanText(lead.username) ||
         (isImported
           ? "Imported prospect"
-          : "LinkedIn prospect")
+          : isX
+            ? "X prospect"
+            : "LinkedIn prospect")
       );
     }
 
     const username = cleanText(lead.username).replace(/^u\//i, "");
     return username ? `u/${username}` : "Reddit user";
-  }, [lead, isLinkedIn, isImported]);
+  }, [lead, isLinkedIn, isX, isImported]);
 
   if (!open || !lead) return null;
 
@@ -342,7 +355,7 @@ export default function LeadDecisionPanel({
                   className="h-[54px] w-[54px] shrink-0 rounded-full border border-black/[0.06] object-cover"
                   referrerPolicy="no-referrer"
                 />
-              ) : isLinkedIn ? (
+              ) : isLinkedIn || isX ? (
                 <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
                   <UserIcon
                     className="h-5 w-5"
@@ -364,6 +377,8 @@ export default function LeadDecisionPanel({
 
                   {isLinkedIn ? (
                     <LinkedInMark />
+                  ) : isX ? (
+                    <XMark />
                   ) : isImported ? (
                     <span className="inline-flex h-[15px] items-center justify-center rounded-[3px] border border-black/[0.10] bg-white px-1 text-[8px] font-[700] leading-none text-black/45">
                       IMP
@@ -373,7 +388,7 @@ export default function LeadDecisionPanel({
                   )}
                 </div>
 
-                {isLinkedIn && (lead.headline || roleLine) ? (
+                {(isLinkedIn || isX) && (lead.headline || roleLine) ? (
                   <p className="mt-[3px] line-clamp-2 text-[12px] leading-[17px] text-black/50">
                     {lead.headline || roleLine}
                   </p>
@@ -397,9 +412,11 @@ export default function LeadDecisionPanel({
                   <ArrowIcon />
                   {isLinkedIn
                     ? "Open LinkedIn"
-                    : isImported
-                      ? "Open website"
-                      : "Open profile"}
+                    : isX
+                      ? "Open X"
+                      : isImported
+                        ? "Open website"
+                        : "Open profile"}
                 </a>
               ) : null}
 
@@ -411,13 +428,17 @@ export default function LeadDecisionPanel({
                   className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
                 >
                   <ArrowIcon />
-                  {isLinkedIn ? "Open source" : "Open post"}
+                  {isLinkedIn
+                    ? "Open source"
+                    : isX
+                      ? "Open X post"
+                      : "Open post"}
                 </a>
               ) : null}
             </div>
           </section>
 
-          {isLinkedIn && (lead.location || roleLine) ? (
+          {(isLinkedIn || isX) && (lead.location || roleLine) ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
               {roleLine ? (
                 <div className="text-[12px] leading-[19px] text-black/55">
@@ -617,7 +638,7 @@ export default function LeadDecisionPanel({
             </DetailSection>
           ) : null}
 
-          {isLinkedIn && about ? (
+          {(isLinkedIn || isX) && about ? (
             <DetailSection title="About">
               <p className="m-0 whitespace-pre-line">{about}</p>
             </DetailSection>

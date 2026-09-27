@@ -70,7 +70,15 @@ const MESSAGE_HISTORY_FALLBACK_REFRESH_MS = 60 * 60 * 1000;
  * Applies across campaigns using the same connected Reddit account.
  */
 const REDDIT_OUTBOUND_DAILY_LIMIT = 48;
-const REDDIT_OUTREACH_SCHEDULE = "every 30 minutes";
+
+/*
+ * Wake frequently so deployments / temporary provider errors do not cost a
+ * full 30-minute slot. Each active campaign stores nextOutreachAtMs after a
+ * successful send, so scheduled sends remain at least 30 minutes apart.
+ */
+const REDDIT_OUTREACH_SCHEDULE = "*/5 * * * *";
+const REDDIT_SUCCESS_SEND_INTERVAL_MS = 30 * 60 * 1000;
+
 const OUTREACH_CANDIDATE_SCAN_LIMIT = 50;
 const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 
@@ -79,10 +87,10 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
  *
  * Send at most ONE successful new Reddit DM per invocation.
  *
- * - Campaign creation calls runRedditCampaignOutreachNow immediately, so
- *   prospect #1 is contacted right away.
- * - The scheduler runs every 30 minutes, so prospect #2, #3, ... are contacted
- *   one per scheduled run.
+ * - Pressing RUN creates a fresh selected-list campaign and immediately attempts
+ *   prospect #1. There is no initial 30-minute wait.
+ * - The scheduler wakes every 5 minutes, but nextOutreachAtMs keeps later
+ *   successful sends at least 30 minutes apart.
  * - The 48/day value above remains the hard account-level ceiling.
  */
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
@@ -96,22 +104,6 @@ const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
  */
 const REDDIT_FIRST_TOUCH_MODEL = "gpt-5-mini";
 const REDDIT_FIRST_TOUCH_MAX_CHARS = 220;
-
-/*
- * Reddit monthly acquisition autopilot.
- * Queue exhaustion is NOT campaign completion. The same campaign stays active
- * for its original 30-day window and asks discovery for a refill.
- */
-const REDDIT_AUTOPILOT_DURATION_DAYS = 30;
-const REDDIT_AUTOPILOT_DURATION_MS =
-  REDDIT_AUTOPILOT_DURATION_DAYS * 24 * 60 * 60 * 1000;
-const REDDIT_REFILL_RETRY_MS = 5 * 60 * 1000;
-
-// One durable Reddit direct-outreach campaign per workspace.
-// The sender creates/reopens this automatically when Direct outreach is running
-// but the workspace has no active Reddit campaign yet.
-const REDDIT_AUTOPILOT_CAMPAIGN_ID = "autopilot_reddit_dm";
-const REDDIT_AUTOPILOT_BOOTSTRAP_LEAD_LIMIT = 500;
 
 
 function sleep(milliseconds) {
@@ -3731,17 +3723,55 @@ async function completeCampaignForOutreach({
   campaignRef,
   reason = "no_remaining_sendable_leads",
 }) {
+  /*
+   * A Reddit campaign is a fixed selected list.
+   * When Campaigns/{campaignId}/Leads is finished, stop permanently.
+   * Also clear legacy monthly-autopilot/refill metadata from older campaigns.
+   */
   await campaignRef.set(
     {
       status: "completed",
       active: false,
       automationEnabled: false,
       outreachEnabled: false,
+      autopilot: false,
       completionReason: reason,
       completedAt:
         FieldValue.serverTimestamp(),
       updatedAt:
         FieldValue.serverTimestamp(),
+
+      nextOutreachAt:
+        FieldValue.delete(),
+      nextOutreachAtMs:
+        FieldValue.delete(),
+
+      durationDays:
+        FieldValue.delete(),
+      acquisitionDurationDays:
+        FieldValue.delete(),
+      autopilotStartedAt:
+        FieldValue.delete(),
+      autopilotStartedAtMs:
+        FieldValue.delete(),
+      autopilotEndsAt:
+        FieldValue.delete(),
+      autopilotEndsAtMs:
+        FieldValue.delete(),
+
+      needsRefill: false,
+      refillInProgress: false,
+      refillReason:
+        FieldValue.delete(),
+      refillRequestedAt:
+        FieldValue.delete(),
+      refillRequestedAtMs:
+        FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        FieldValue.delete(),
+      refillQueueSnapshot:
+        FieldValue.delete(),
+
       outreachPauseReason:
         FieldValue.delete(),
       outreachPauseDetails:
@@ -3753,12 +3783,6 @@ async function completeCampaignForOutreach({
   );
 }
 
-
-function isRedditAutopilotCampaign(
-  campaignData
-) {
-  return campaignData?.autopilot !== false;
-}
 
 function isRedditCampaignMetadata(
   campaignData
@@ -3774,197 +3798,84 @@ function isRedditCampaignMetadata(
   return !platform || platform === "reddit";
 }
 
-function resolveRedditAutopilotWindow(
-  campaignData,
-  nowMs = Date.now()
-) {
-  const rawDurationDays =
-    Number(
-      campaignData?.durationDays ||
-      campaignData?.acquisitionDurationDays ||
-      REDDIT_AUTOPILOT_DURATION_DAYS
-    );
-
-  const durationDays =
-    Math.max(
-      1,
-      Math.min(
-        31,
-        Number.isFinite(rawDurationDays)
-          ? Math.floor(rawDurationDays)
-          : REDDIT_AUTOPILOT_DURATION_DAYS
-      )
-    );
-
-  const startMs =
-    Math.max(
-      0,
-      Number(campaignData?.autopilotStartedAtMs) ||
-      getTimestampMillis(campaignData?.autopilotStartedAt) ||
-      getTimestampMillis(campaignData?.startedAt) ||
-      getTimestampMillis(campaignData?.createdAt) ||
-      nowMs
-    );
-
-  const endMs =
-    Math.max(
-      0,
-      Number(campaignData?.autopilotEndsAtMs) ||
-      getTimestampMillis(campaignData?.autopilotEndsAt) ||
-      (
-        startMs +
-        durationDays * 24 * 60 * 60 * 1000
-      )
-    );
-
-  return {
-    durationDays,
-    startMs,
-    endMs,
-    expired:
-      endMs > 0 && nowMs >= endMs,
-  };
-}
-
-async function ensureRedditAutopilotWindow({
+async function normalizeRedditSelectedListCampaign({
   campaignRef,
   campaignData,
 }) {
-  if (!isRedditAutopilotCampaign(campaignData)) {
-    return {
-      autopilot: false,
-      expired: false,
-      durationDays: 0,
-      startMs: 0,
-      endMs: 0,
-    };
-  }
-
-  const window =
-    resolveRedditAutopilotWindow(
-      campaignData
-    );
-
-  const patch = {
-    source: "Reddit",
-    sourcePlatform: "reddit",
-    autopilot: true,
-    durationDays:
-      window.durationDays,
-    autopilotStartedAtMs:
-      window.startMs,
-    autopilotEndsAtMs:
-      window.endMs,
-    automatedMessagesPerLead: 1,
-    autoFollowUpsEnabled: false,
-    manualFollowUps: true,
-    updatedAt:
-      FieldValue.serverTimestamp(),
-  };
-
-  if (!window.expired) {
-    patch.status = "active";
-    patch.active = true;
-    patch.automationEnabled = true;
-    patch.outreachEnabled = true;
-    patch.completionReason =
-      FieldValue.delete();
-    patch.completedAt =
-      FieldValue.delete();
-  }
-
+  /*
+   * Migration guard for old Reddit campaigns.
+   * New behavior: fixed selected audience, no monthly window, no refill.
+   */
   await campaignRef.set(
-    patch,
+    {
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      autopilot: false,
+
+      durationDays:
+        FieldValue.delete(),
+      acquisitionDurationDays:
+        FieldValue.delete(),
+      autopilotStartedAt:
+        FieldValue.delete(),
+      autopilotStartedAtMs:
+        FieldValue.delete(),
+      autopilotEndsAt:
+        FieldValue.delete(),
+      autopilotEndsAtMs:
+        FieldValue.delete(),
+
+      needsRefill: false,
+      refillInProgress: false,
+      refillReason:
+        FieldValue.delete(),
+      refillRequestedAt:
+        FieldValue.delete(),
+      refillRequestedAtMs:
+        FieldValue.delete(),
+      nextRefillEligibleAtMs:
+        FieldValue.delete(),
+      refillQueueSnapshot:
+        FieldValue.delete(),
+
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      updatedAt:
+        FieldValue.serverTimestamp(),
+    },
     { merge: true }
   );
 
   Object.assign(
     campaignData,
     {
-      autopilot: true,
-      durationDays:
-        window.durationDays,
-      autopilotStartedAtMs:
-        window.startMs,
-      autopilotEndsAtMs:
-        window.endMs,
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      autopilot: false,
+      needsRefill: false,
+      refillInProgress: false,
       automatedMessagesPerLead: 1,
       autoFollowUpsEnabled: false,
       manualFollowUps: true,
-      sourcePlatform: "reddit",
     }
   );
 
-  if (window.expired) {
-    await completeCampaignForOutreach({
-      campaignRef,
-      reason:
-        "autopilot_window_ended",
-    });
+  for (const key of [
+    "durationDays",
+    "acquisitionDurationDays",
+    "autopilotStartedAt",
+    "autopilotStartedAtMs",
+    "autopilotEndsAt",
+    "autopilotEndsAtMs",
+    "refillReason",
+    "refillRequestedAt",
+    "refillRequestedAtMs",
+    "nextRefillEligibleAtMs",
+    "refillQueueSnapshot",
+  ]) {
+    delete campaignData[key];
   }
-
-  return {
-    autopilot: true,
-    ...window,
-  };
-}
-
-async function requestCampaignRefill({
-  campaignRef,
-  progress,
-  reason = "queue_exhausted",
-}) {
-  const nowMs = Date.now();
-
-  await campaignRef.set(
-    {
-      source: "Reddit",
-      sourcePlatform: "reddit",
-      status: "active",
-      active: true,
-      automationEnabled: true,
-      outreachEnabled: true,
-      autopilot: true,
-      automatedMessagesPerLead: 1,
-      autoFollowUpsEnabled: false,
-      manualFollowUps: true,
-      needsRefill: true,
-      refillReason: reason,
-      refillRequestedAt:
-        FieldValue.serverTimestamp(),
-      refillRequestedAtMs:
-        nowMs,
-      nextRefillEligibleAtMs:
-        nowMs,
-      nextOutreachAtMs:
-        nowMs + REDDIT_REFILL_RETRY_MS,
-      refillQueueSnapshot: {
-        total:
-          Number(progress?.total || 0),
-        pending:
-          Number(progress?.pending || 0),
-        inProgress:
-          Number(progress?.inProgress || 0),
-        terminal:
-          Number(progress?.terminal || 0),
-        blocked:
-          Number(progress?.blocked || 0),
-      },
-      completionReason:
-        FieldValue.delete(),
-      completedAt:
-        FieldValue.delete(),
-      outreachPauseReason:
-        FieldValue.delete(),
-      outreachPauseDetails:
-        FieldValue.delete(),
-      outreachPausedAt:
-        FieldValue.delete(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
 }
 
 function campaignQueueIsExhausted(
@@ -3979,26 +3890,19 @@ function campaignQueueIsExhausted(
 
 async function handleExhaustedCampaignQueue({
   campaignRef,
-  campaignData,
   progress,
 }) {
-  if (isRedditAutopilotCampaign(campaignData)) {
-    await requestCampaignRefill({
-      campaignRef,
-      progress,
-      reason:
-        "no_remaining_sendable_leads",
-    });
-
-    return {
-      completed: false,
-      needsRefill: true,
-      reason: "refill_requested",
-    };
-  }
-
+  /*
+   * No refill and no campaign-duration window.
+   * Campaigns/{campaignId}/Leads is the exact prospect list selected in the
+   * campaign modal. Exhausting that list means the campaign is finished.
+   */
   await completeCampaignForOutreach({
     campaignRef,
+    reason:
+      Number(progress?.total || 0) > 0
+        ? "selected_campaign_leads_finished"
+        : "no_selected_campaign_leads",
   });
 
   return {
@@ -4006,112 +3910,6 @@ async function handleExhaustedCampaignQueue({
     needsRefill: false,
     reason: "campaign_completed",
   };
-}
-
-async function repairPrematurelyCompletedRedditCampaigns(
-  workspaceRef
-) {
-  let snapshot;
-
-  try {
-    snapshot =
-      await workspaceRef
-        .collection("Campaigns")
-        .where(
-          "completionReason",
-          "==",
-          "no_remaining_sendable_leads"
-        )
-        .limit(10)
-        .get();
-  } catch (error) {
-    logger.warn(
-      "Could not scan prematurely completed Reddit campaigns",
-      {
-        workspacePath:
-          workspaceRef.path,
-        error:
-          getErrorMessage(error),
-      }
-    );
-    return;
-  }
-
-  for (const campaignDocument of snapshot.docs) {
-    const data =
-      campaignDocument.data() || {};
-
-    if (!isRedditCampaignMetadata(data)) {
-      continue;
-    }
-
-    const oneLead =
-      await campaignDocument.ref
-        .collection("Leads")
-        .limit(1)
-        .get();
-
-    const looksReddit =
-      oneLead.empty ||
-      oneLead.docs.some((document) => {
-        const lead = document.data() || {};
-        return (
-          readString(lead.platform).toLowerCase() === "reddit" ||
-          Boolean(
-            readString(
-              lead.redditUsername ||
-              lead.username
-            )
-          )
-        );
-      });
-
-    if (!looksReddit) {
-      continue;
-    }
-
-    const window =
-      resolveRedditAutopilotWindow(data);
-
-    if (window.expired) {
-      continue;
-    }
-
-    await campaignDocument.ref.set(
-      {
-        source: "Reddit",
-        sourcePlatform: "reddit",
-        autopilot: true,
-        durationDays:
-          window.durationDays,
-        autopilotStartedAtMs:
-          window.startMs,
-        autopilotEndsAtMs:
-          window.endMs,
-        automatedMessagesPerLead: 1,
-        autoFollowUpsEnabled: false,
-        manualFollowUps: true,
-        status: "active",
-        active: true,
-        automationEnabled: true,
-        outreachEnabled: true,
-        needsRefill: true,
-        refillReason:
-          "repair_premature_completion",
-        refillRequestedAt:
-          FieldValue.serverTimestamp(),
-        refillRequestedAtMs:
-          Date.now(),
-        completionReason:
-          FieldValue.delete(),
-        completedAt:
-          FieldValue.delete(),
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-  }
 }
 
 async function loadRunnableCampaigns(
@@ -4202,394 +4000,6 @@ function isLeadEligibleForFirstOutreach(data) {
     !outreachStatus ||
     outreachStatus === "not_started"
   );
-}
-
-function isWorkspaceRedditLeadEligibleForAutopilot(
-  data,
-  campaignId = REDDIT_AUTOPILOT_CAMPAIGN_ID
-) {
-  const platform =
-    readString(
-      data?.platform ||
-      data?.sourcePlatform ||
-      data?.source
-    ).toLowerCase();
-
-  const redditUsername =
-    normalizeRedditUsernameForOutreach(
-      data?.redditUsername ||
-      data?.username
-    );
-
-  const status =
-    readString(
-      data?.status
-    ).toLowerCase();
-
-  if (
-    data?.excluded === true ||
-    data?.excludedFromOutreach === true ||
-    status === "excluded" ||
-    status === "do_not_contact"
-  ) {
-    return false;
-  }
-
-  if (
-    platform &&
-    platform !== "reddit"
-  ) {
-    return false;
-  }
-
-  if (!redditUsername) {
-    return false;
-  }
-
-  /*
-   * An old campaignId is NOT proof that a prospect was contacted.
-   * Untouched prospects from completed/legacy campaigns may be safely moved
-   * into the durable Reddit autopilot campaign. Permanent duplicate protection
-   * is enforced below by isLeadEligibleForFirstOutreach().
-   */
-
-  return isLeadEligibleForFirstOutreach(
-    data
-  );
-}
-
-async function queueExistingWorkspaceRedditLeads({
-  workspaceRef,
-  campaignRef,
-}) {
-  const snapshot =
-    await workspaceRef
-      .collection("Leads")
-      .limit(
-        REDDIT_AUTOPILOT_BOOTSTRAP_LEAD_LIMIT
-      )
-      .get();
-
-  const candidates =
-    snapshot.docs
-      .filter((document) =>
-        isWorkspaceRedditLeadEligibleForAutopilot(
-          document.data() || {},
-          campaignRef.id
-        )
-      )
-      .sort((first, second) =>
-        Number((second.data() || {}).matchScore || 0) -
-        Number((first.data() || {}).matchScore || 0)
-      );
-
-  if (!candidates.length) {
-    return {
-      queued: 0,
-      totalCampaignLeads: 0,
-    };
-  }
-
-  const writer = db.bulkWriter();
-  let queued = 0;
-
-  writer.onWriteError(
-    (error) =>
-      error.failedAttempts < 2
-  );
-
-  for (const leadDocument of candidates) {
-    const leadData =
-      leadDocument.data() || {};
-
-    const campaignLeadRef =
-      campaignRef
-        .collection("Leads")
-        .doc(leadDocument.id);
-
-    writer.set(
-      campaignLeadRef,
-      {
-        ...leadData,
-        campaignId:
-          campaignRef.id,
-        sourceLeadId:
-          leadDocument.id,
-        platform: "reddit",
-        sourcePlatform: "reddit",
-        outreachStatus: "not_started",
-        autopilotQueuedAt:
-          FieldValue.serverTimestamp(),
-        automatedOpenerOnly: true,
-        automatedMessagesPerLead: 1,
-        autoFollowUpsEnabled: false,
-        manualFollowUps: true,
-        requiresHumanFollowUp: true,
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    writer.set(
-      leadDocument.ref,
-      {
-        campaignId:
-          campaignRef.id,
-        platform: "reddit",
-        sourcePlatform: "reddit",
-        automatedOpenerOnly: true,
-        automatedMessagesPerLead: 1,
-        autoFollowUpsEnabled: false,
-        manualFollowUps: true,
-        requiresHumanFollowUp: true,
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    queued += 1;
-  }
-
-  await writer.close();
-
-  const campaignLeadsSnapshot =
-    await campaignRef
-      .collection("Leads")
-      .get();
-
-  return {
-    queued,
-    totalCampaignLeads:
-      campaignLeadsSnapshot.size,
-  };
-}
-
-function resolveWorkspaceAutopilotStartMs(
-  workspaceData,
-  existingCampaignData
-) {
-  const workspaceAutopilot =
-    readPlainObject(
-      workspaceData?.acquisitionAutopilot
-    );
-
-  const existingWindow =
-    resolveRedditAutopilotWindow(
-      existingCampaignData || {}
-    );
-
-  const workspaceStartMs =
-    Math.max(
-      0,
-      Number(workspaceAutopilot.startedAtMs) ||
-      getTimestampMillis(workspaceAutopilot.startedAt)
-    );
-
-  const workspaceEndMs =
-    Math.max(
-      0,
-      Number(workspaceAutopilot.endsAtMs) ||
-      getTimestampMillis(workspaceAutopilot.endsAt)
-    );
-
-  const nowMs = Date.now();
-
-  // Reuse a still-live workspace acquisition window when one exists.
-  if (
-    workspaceStartMs > 0 &&
-    workspaceEndMs > nowMs
-  ) {
-    return {
-      startMs: workspaceStartMs,
-      endMs: workspaceEndMs,
-    };
-  }
-
-  // Reuse a still-live Reddit autopilot window if this deterministic campaign
-  // already existed and was merely paused/stopped.
-  if (
-    existingCampaignData &&
-    existingWindow.endMs > nowMs
-  ) {
-    return {
-      startMs: existingWindow.startMs,
-      endMs: existingWindow.endMs,
-    };
-  }
-
-  return {
-    startMs: nowMs,
-    endMs:
-      nowMs + REDDIT_AUTOPILOT_DURATION_MS,
-  };
-}
-
-async function ensureRedditDirectOutreachAutopilotCampaign({
-  workspaceRef,
-  workspaceData,
-}) {
-  const campaignRef =
-    workspaceRef
-      .collection("Campaigns")
-      .doc(
-        REDDIT_AUTOPILOT_CAMPAIGN_ID
-      );
-
-  const existingSnapshot =
-    await campaignRef.get();
-
-  const existingCampaignData =
-    existingSnapshot.exists
-      ? existingSnapshot.data() || {}
-      : {};
-
-  const window =
-    resolveWorkspaceAutopilotStartMs(
-      workspaceData,
-      existingSnapshot.exists
-        ? existingCampaignData
-        : null
-    );
-
-  const createPayload =
-    existingSnapshot.exists
-      ? {}
-      : {
-          createdAt:
-            FieldValue.serverTimestamp(),
-          sent: 0,
-          dmsSent: 0,
-          replies: 0,
-          interested: 0,
-          positiveReplies: 0,
-          meetings: 0,
-        };
-
-  await campaignRef.set(
-    {
-      ...createPayload,
-      id:
-        campaignRef.id,
-      campaignId:
-        campaignRef.id,
-      name:
-        "Bantico Reddit Autopilot",
-      description:
-        "Automatic first-touch Reddit outreach from qualified workspace leads.",
-      source: "Reddit",
-      sourcePlatform: "reddit",
-      platform: "reddit",
-      channel: "reddit",
-      campaignType: "outreach",
-      campaignMode:
-        "reddit_customer_acquisition",
-      selectionMode: "message",
-      status: "active",
-      active: true,
-      automationEnabled: true,
-      outreachEnabled: true,
-      autopilot: true,
-      durationDays:
-        REDDIT_AUTOPILOT_DURATION_DAYS,
-      autopilotStartedAtMs:
-        window.startMs,
-      autopilotEndsAtMs:
-        window.endMs,
-      startedAt:
-        existingCampaignData.startedAt ||
-        FieldValue.serverTimestamp(),
-      automatedOpenerOnly: true,
-      automatedMessagesPerLead: 1,
-      autoFollowUpsEnabled: false,
-      manualFollowUps: true,
-      needsRefill: false,
-      refillInProgress: false,
-      completionReason:
-        FieldValue.delete(),
-      completedAt:
-        FieldValue.delete(),
-      outreachPauseReason:
-        FieldValue.delete(),
-      outreachPauseDetails:
-        FieldValue.delete(),
-      outreachPausedAt:
-        FieldValue.delete(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  const queueResult =
-    await queueExistingWorkspaceRedditLeads({
-      workspaceRef,
-      campaignRef,
-    });
-
-  const needsRefill =
-    queueResult.totalCampaignLeads === 0;
-
-  await campaignRef.set(
-    {
-      targetedLeads:
-        queueResult.totalCampaignLeads,
-      leadsFound:
-        queueResult.totalCampaignLeads,
-      leads:
-        queueResult.totalCampaignLeads,
-      needsRefill,
-      refillReason:
-        needsRefill
-          ? "autopilot_bootstrap_empty"
-          : FieldValue.delete(),
-      refillRequestedAt:
-        needsRefill
-          ? FieldValue.serverTimestamp()
-          : FieldValue.delete(),
-      refillRequestedAtMs:
-        needsRefill
-          ? Date.now()
-          : FieldValue.delete(),
-      nextRefillEligibleAtMs:
-        needsRefill
-          ? Date.now()
-          : FieldValue.delete(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  const snapshot =
-    await campaignRef.get();
-
-  logger.info(
-    "Ensured Reddit direct-outreach autopilot campaign",
-    {
-      workspacePath:
-        workspaceRef.path,
-      campaignId:
-        campaignRef.id,
-      queuedExistingLeads:
-        queueResult.queued,
-      totalCampaignLeads:
-        queueResult.totalCampaignLeads,
-      needsRefill,
-    }
-  );
-
-  return {
-    campaignRef,
-    campaignDocument:
-      snapshot,
-    queuedExistingLeads:
-      queueResult.queued,
-    totalCampaignLeads:
-      queueResult.totalCampaignLeads,
-    needsRefill,
-  };
 }
 
 function getSelectedCampaignLeadIds(campaignData) {
@@ -4726,73 +4136,29 @@ async function loadCampaignLeadCandidates(
   campaignRef
 ) {
   /*
-   * SOURCE OF TRUTH:
+   * STRICT SOURCE OF TRUTH:
    *
    * /Organisation/{organisationId}
    *   /WorkSpace/{workspaceId}
    *     /Campaigns/{campaignId}
    *       /Leads/{leadId}
    *
-   * Every campaign-local Lead is inspected. We intentionally do NOT slice
-   * selectedLeadIds and do NOT limit this collection to the first 50 docs.
-   * A campaign therefore cannot be marked complete while later list members
-   * still have outreachStatus="not_started".
+   * These are the prospects selected when the campaign was created.
+   * Never fall back to WorkSpace/Leads and never append newly discovered leads.
    */
   const campaignLeadsSnapshot =
     await campaignRef
       .collection("Leads")
       .get();
 
-  if (!campaignLeadsSnapshot.empty) {
-    return campaignLeadsSnapshot.docs
-      .filter((document) =>
-        isCampaignLeadEligibleForOutreach(
-          document.data() || {}
-        )
-      )
-      .map((document) => ({
-        ref: document.ref,
-        score:
-          Number(
-            (document.data() || {})
-              .matchScore
-          ) || 0,
-      }))
-      .sort(
-        (first, second) =>
-          second.score - first.score
-      )
-      .map(
-        (candidate) =>
-          candidate.ref
-      );
-  }
-
-  /*
-   * Legacy fallback only for old campaigns that pre-date Campaigns/{id}/Leads.
-   * New campaigns never use this path.
-   */
-  const workspaceSnapshot =
-    await workspaceRef
-      .collection("Leads")
-      .where(
-        "campaignId",
-        "==",
-        campaignRef.id
-      )
-      .get();
-
-  return workspaceSnapshot.docs
+  return campaignLeadsSnapshot.docs
     .filter((document) =>
-      isLeadEligibleForFirstOutreach(
+      isCampaignLeadEligibleForOutreach(
         document.data() || {}
       )
     )
     .map((document) => ({
-      ref:
-        campaignRef
-          .collection("Leads")
-          .doc(document.id),
+      ref: document.ref,
       score:
         Number(
           (document.data() || {})
@@ -5405,6 +4771,9 @@ async function markOutreachSuccess({
         FieldValue.increment(1),
       lastOutreachAt:
         FieldValue.serverTimestamp(),
+      nextOutreachAtMs:
+        Date.now() +
+        REDDIT_SUCCESS_SEND_INTERVAL_MS,
       updatedAt:
         FieldValue.serverTimestamp(),
     },
@@ -5783,6 +5152,7 @@ async function processWorkspaceRedditCampaignOutreach({
   apiKey,
   openAiApiKey,
   campaignId = "",
+  ignoreCampaignDelay = false,
 }) {
   const {
     workspaceRef,
@@ -5848,42 +5218,11 @@ async function processWorkspaceRedditCampaignOutreach({
     };
   }
 
-  await repairPrematurelyCompletedRedditCampaigns(
-    workspaceRef
-  );
-
   let campaigns =
     await loadRunnableCampaigns(
       workspaceRef,
       campaignId
     );
-
-  let bootstrap = null;
-
-  /*
-   * Direct Outreach is an autonomous system. A customer should not need to
-   * manually create a Campaign before pressing Play. If the workspace has no
-   * active Reddit campaign, create/reopen the durable Reddit autopilot campaign
-   * and immediately queue the untouched Reddit Leads already in the workspace.
-   *
-   * This is the missing bridge that previously produced:
-   * Running + 57 prospects + 0 active campaigns + 0 sent.
-   */
-  if (
-    campaigns.length === 0 &&
-    !campaignId
-  ) {
-    bootstrap =
-      await ensureRedditDirectOutreachAutopilotCampaign({
-        workspaceRef,
-        workspaceData,
-      });
-
-    campaigns =
-      await loadRunnableCampaigns(
-        workspaceRef
-      );
-  }
 
   if (campaigns.length === 0) {
     return {
@@ -5892,15 +5231,12 @@ async function processWorkspaceRedditCampaignOutreach({
       reason:
         campaignId
           ? "campaign_not_active"
-          : "autopilot_campaign_bootstrap_failed",
+          : "no_active_reddit_campaign",
       campaignId:
-        campaignId ||
-        bootstrap?.campaignRef?.id ||
-        undefined,
+        campaignId || undefined,
       organisationId,
       workspaceId,
       accountId,
-      bootstrap,
       results: [],
     };
   }
@@ -5917,24 +5253,34 @@ async function processWorkspaceRedditCampaignOutreach({
     const campaignData =
       campaignDocument.data() || {};
 
-    const autopilotWindow =
-      await ensureRedditAutopilotWindow({
-        campaignRef,
-        campaignData,
-      });
+    const nextOutreachAtMs =
+      Math.max(
+        0,
+        Number(
+          campaignData.nextOutreachAtMs
+        ) || 0
+      );
 
-    if (autopilotWindow.expired) {
-      completedCount += 1;
+    if (
+      !ignoreCampaignDelay &&
+      nextOutreachAtMs > Date.now()
+    ) {
       results.push({
         sent: false,
-        completed: true,
+        skipped: true,
         reason:
-          "autopilot_window_ended",
+          "campaign_send_interval_not_reached",
+        retryAfterMs:
+          nextOutreachAtMs - Date.now(),
         campaignId:
           campaignRef.id,
       });
       continue;
     }
+    await normalizeRedditSelectedListCampaign({
+      campaignRef,
+      campaignData,
+    });
 
     const automationSelection =
       await validateCampaignAutomationSelection({
@@ -5970,30 +5316,6 @@ async function processWorkspaceRedditCampaignOutreach({
         campaignRef
       );
 
-    /*
-     * A durable autopilot campaign may already exist but have zero local Leads
-     * (for example after migration from older campaigns). Before asking the
-     * refill worker to wait for another scheduler tick, immediately pull any
-     * untouched workspace Reddit prospects into this campaign.
-     */
-    if (
-      isRedditAutopilotCampaign(campaignData) &&
-      Number(progress?.pending || 0) === 0 &&
-      Number(progress?.inProgress || 0) === 0
-    ) {
-      const existingQueue =
-        await queueExistingWorkspaceRedditLeads({
-          workspaceRef,
-          campaignRef,
-        });
-
-      if (existingQueue.queued > 0) {
-        progress =
-          await loadCampaignLeadProgress(
-            campaignRef
-          );
-      }
-    }
 
     const candidates =
       await loadCampaignLeadCandidates(
@@ -6443,96 +5765,566 @@ const runRedditCampaignOutreach =
   onSchedule(
     {
       region: "europe-west1",
+
+      /*
+       * Wake every five minutes, but DO NOT scan every Organisation and every
+       * WorkSpace. The old global workspace scan could spend most/all of the
+       * invocation walking unrelated customer bases before it reached the
+       * campaign that was actually due.
+       */
       schedule:
         REDDIT_OUTREACH_SCHEDULE,
-      timeoutSeconds: 540,
+
+      timeZone:
+        "Etc/UTC",
+
+      timeoutSeconds: 240,
       memory: "512MiB",
       maxInstances: 1,
+
       secrets: [
         ZERNIO_API_KEY,
         OPENAI_API_KEY,
       ],
     },
+
     async () => {
-      const apiKey =
-        ZERNIO_API_KEY.value();
+      const schedulerStateRef =
+        db
+          .collection("SystemState")
+          .doc("redditOutreachScheduler");
 
-      const openAiApiKey =
-        OPENAI_API_KEY.value();
+      const startedAtMs =
+        Date.now();
 
-      if (!apiKey) {
-        throw new Error(
-          "The ZERNIO_API_KEY Firebase secret is missing."
-        );
-      }
-
-      const contexts =
-        await loadAllConnectedRedditWorkspaceContexts();
-
-      const results = [];
-
-      /*
-       * Process workspace/account contexts sequentially.
-       * Each workspace run can now advance all currently eligible campaign
-       * Leads while the existing transaction, duplicate protection, pause
-       * handling, and daily account ceiling remain authoritative.
-       */
-      for (const context of contexts) {
-        try {
-          results.push(
-            await processWorkspaceRedditCampaignOutreach({
-              context,
-              apiKey,
-              openAiApiKey,
-            })
-          );
-        } catch (error) {
-          logger.error(
-            "Scheduled Reddit campaign outreach failed for workspace",
-            {
-              organisationId:
-                context.organisationId,
-              workspaceId:
-                context.workspaceId,
-              accountId:
-                context.accountId,
-              error:
-                getErrorMessage(error),
-            }
-          );
-
-          results.push({
-            sent: false,
-            organisationId:
-              context.organisationId,
-            workspaceId:
-              context.workspaceId,
-            accountId:
-              context.accountId,
-            error:
-              getErrorMessage(error),
-          });
-        }
-      }
-
-      logger.info(
-        "Finished Bantico scheduled Reddit campaign outreach",
+      await schedulerStateRef.set(
         {
-          workspaceCount:
-            contexts.length,
-          sentCount:
-            results.reduce(
-              (total, result) =>
-                total +
-                (
-                  Number(result.sentCount) ||
-                  (result.sent ? 1 : 0)
-                ),
-              0
-            ),
-          results,
-        }
+          status: "running",
+          schedule:
+            REDDIT_OUTREACH_SCHEDULE,
+          strategy:
+            "active_due_campaigns",
+          lastStartedAt:
+            FieldValue.serverTimestamp(),
+          lastStartedAtMs:
+            startedAtMs,
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true }
       );
+
+      try {
+        const apiKey =
+          ZERNIO_API_KEY.value();
+
+        const openAiApiKey =
+          OPENAI_API_KEY.value();
+
+        if (!apiKey) {
+          throw new Error(
+            "The ZERNIO_API_KEY Firebase secret is missing."
+          );
+        }
+
+        /*
+         * Read ACTIVE campaigns directly.
+         *
+         * This is intentionally a collection-group query instead of:
+         *   Organisation -> every WorkSpace -> every Campaign
+         *
+         * It makes the scheduled continuation proportional to active outreach,
+         * not proportional to the size of the entire Bantico database.
+         *
+         * Single-field status equality queries are supported by Firestore's
+         * normal field indexes; no nextOutreachAtMs inequality is used here.
+         */
+        const activeCampaignSnapshot =
+          await db
+            .collectionGroup("Campaigns")
+            .where(
+              "status",
+              "==",
+              "active"
+            )
+            .limit(250)
+            .get();
+
+        const nowMs =
+          Date.now();
+
+        /*
+         * One campaign per workspace/account per scheduler tick.
+         * If old data contains more than one active Reddit campaign in the same
+         * workspace, choose the oldest due campaign first instead of sending
+         * multiple first-touch DMs in one invocation.
+         */
+        const dueByWorkspace =
+          new Map();
+
+        let activeRedditCampaignCount = 0;
+        let waitingCampaignCount = 0;
+
+        for (
+          const campaignDocument
+          of activeCampaignSnapshot.docs
+        ) {
+          const campaignData =
+            campaignDocument.data() || {};
+
+          if (
+            !isCampaignRunnable(
+              campaignData
+            )
+          ) {
+            continue;
+          }
+
+          activeRedditCampaignCount += 1;
+
+          const nextOutreachAtMs =
+            Math.max(
+              0,
+              Number(
+                campaignData.nextOutreachAtMs
+              ) || 0
+            );
+
+          if (
+            nextOutreachAtMs > nowMs
+          ) {
+            waitingCampaignCount += 1;
+            continue;
+          }
+
+          const workspaceRef =
+            campaignDocument.ref
+              .parent
+              .parent;
+
+          if (
+            !workspaceRef ||
+            workspaceRef.parent?.id !==
+              "WorkSpace"
+          ) {
+            logger.warn(
+              "Skipping active Reddit campaign outside a WorkSpace",
+              {
+                campaignPath:
+                  campaignDocument.ref.path,
+              }
+            );
+            continue;
+          }
+
+          const key =
+            workspaceRef.path;
+
+          const current =
+            dueByWorkspace.get(key);
+
+          const lastOutreachAtMs =
+            getTimestampMillis(
+              campaignData.lastOutreachAt
+            );
+
+          const candidate = {
+            campaignDocument,
+            workspaceRef,
+            campaignData,
+            nextOutreachAtMs,
+            lastOutreachAtMs,
+          };
+
+          if (!current) {
+            dueByWorkspace.set(
+              key,
+              candidate
+            );
+            continue;
+          }
+
+          /*
+           * Prefer the campaign that has waited longest.
+           * Missing nextOutreachAtMs counts as immediately due.
+           */
+          const currentDue =
+            Number(
+              current.nextOutreachAtMs
+            ) || 0;
+
+          const candidateDue =
+            Number(
+              candidate.nextOutreachAtMs
+            ) || 0;
+
+          if (
+            candidateDue <
+              currentDue ||
+            (
+              candidateDue ===
+                currentDue &&
+              candidate.lastOutreachAtMs <
+                current.lastOutreachAtMs
+            )
+          ) {
+            dueByWorkspace.set(
+              key,
+              candidate
+            );
+          }
+        }
+
+        const dueCampaigns =
+          Array.from(
+            dueByWorkspace.values()
+          );
+
+        const results = [];
+
+        /*
+         * Small bounded concurrency. Each workspace still processes only one
+         * exact campaign, and the sender itself still sends max one successful
+         * DM per invocation.
+         */
+        const concurrency = 4;
+
+        for (
+          let index = 0;
+          index < dueCampaigns.length;
+          index += concurrency
+        ) {
+          const group =
+            dueCampaigns.slice(
+              index,
+              index + concurrency
+            );
+
+          const groupResults =
+            await Promise.all(
+              group.map(
+                async (item) => {
+                  const {
+                    campaignDocument,
+                    workspaceRef,
+                  } = item;
+
+                  let result;
+
+                  try {
+                    const [
+                      workspaceSnapshot,
+                    ] =
+                      await Promise.all([
+                        workspaceRef.get(),
+                      ]);
+
+                    if (
+                      !workspaceSnapshot.exists
+                    ) {
+                      return {
+                        sent: false,
+                        sentCount: 0,
+                        reason:
+                          "workspace_not_found",
+                        campaignId:
+                          campaignDocument.id,
+                        workspacePath:
+                          workspaceRef.path,
+                      };
+                    }
+
+                    const organisationRef =
+                      workspaceRef
+                        .parent
+                        .parent;
+
+                    if (!organisationRef) {
+                      return {
+                        sent: false,
+                        sentCount: 0,
+                        reason:
+                          "organisation_not_found",
+                        campaignId:
+                          campaignDocument.id,
+                        workspacePath:
+                          workspaceRef.path,
+                      };
+                    }
+
+                    const context =
+                      getWorkspaceRedditContext({
+                        organisationRef,
+                        workspaceSnapshot,
+                      });
+
+                    if (!context) {
+                      return {
+                        sent: false,
+                        sentCount: 0,
+                        reason:
+                          "reddit_workspace_not_connected",
+                        campaignId:
+                          campaignDocument.id,
+                        workspacePath:
+                          workspaceRef.path,
+                      };
+                    }
+
+                    result =
+                      await processWorkspaceRedditCampaignOutreach({
+                        context,
+                        apiKey,
+                        openAiApiKey,
+
+                        /*
+                         * Target the exact due campaign. This avoids loading and
+                         * sorting every campaign in the workspace again.
+                         */
+                        campaignId:
+                          campaignDocument.id,
+
+                        ignoreCampaignDelay:
+                          false,
+                      });
+
+                    /*
+                     * Persist exactly what happened on THIS workspace. This is
+                     * the authoritative diagnostic for scheduled continuation.
+                     */
+                    await workspaceRef.set(
+                      {
+                        redditOutreachScheduler: {
+                          lastCheckedAt:
+                            FieldValue.serverTimestamp(),
+                          lastCheckedAtMs:
+                            Date.now(),
+                          lastReason:
+                            readString(
+                              result?.reason
+                            ) ||
+                            (
+                              result?.sent
+                                ? "sent"
+                                : "completed"
+                            ),
+                          lastSent:
+                            result?.sent === true,
+                          lastSentCount:
+                            Number(
+                              result?.sentCount
+                            ) || 0,
+                          lastCampaignId:
+                            campaignDocument.id,
+                          lastError:
+                            readString(
+                              result?.error
+                            ) || null,
+                        },
+                      },
+                      { merge: true }
+                    );
+                  } catch (error) {
+                    result = {
+                      sent: false,
+                      sentCount: 0,
+                      reason:
+                        "scheduled_workspace_error",
+                      campaignId:
+                        campaignDocument.id,
+                      workspacePath:
+                        workspaceRef.path,
+                      error:
+                        getErrorMessage(error),
+                    };
+
+                    logger.error(
+                      "Scheduled Reddit campaign outreach failed for due campaign",
+                      result
+                    );
+
+                    try {
+                      await workspaceRef.set(
+                        {
+                          redditOutreachScheduler: {
+                            lastCheckedAt:
+                              FieldValue.serverTimestamp(),
+                            lastCheckedAtMs:
+                              Date.now(),
+                            lastReason:
+                              "scheduled_workspace_error",
+                            lastSent:
+                              false,
+                            lastSentCount:
+                              0,
+                            lastCampaignId:
+                              campaignDocument.id,
+                            lastError:
+                              getErrorMessage(
+                                error
+                              ).slice(
+                                0,
+                                2000
+                              ),
+                          },
+                        },
+                        { merge: true }
+                      );
+                    } catch (
+                      heartbeatError
+                    ) {
+                      logger.warn(
+                        "Could not write Reddit scheduler error heartbeat",
+                        {
+                          workspacePath:
+                            workspaceRef.path,
+                          error:
+                            getErrorMessage(
+                              heartbeatError
+                            ),
+                        }
+                      );
+                    }
+                  }
+
+                  return result;
+                }
+              )
+            );
+
+          results.push(
+            ...groupResults
+          );
+        }
+
+        const sentCount =
+          results.reduce(
+            (total, result) =>
+              total +
+              (
+                Number(
+                  result?.sentCount
+                ) ||
+                (result?.sent ? 1 : 0)
+              ),
+            0
+          );
+
+        const finishedAtMs =
+          Date.now();
+
+        await schedulerStateRef.set(
+          {
+            status: "completed",
+            schedule:
+              REDDIT_OUTREACH_SCHEDULE,
+            strategy:
+              "active_due_campaigns",
+            lastFinishedAt:
+              FieldValue.serverTimestamp(),
+            lastFinishedAtMs:
+              finishedAtMs,
+            lastDurationMs:
+              finishedAtMs -
+              startedAtMs,
+
+            activeCampaignDocumentsScanned:
+              activeCampaignSnapshot.size,
+
+            activeRedditCampaignCount,
+            waitingCampaignCount,
+
+            dueWorkspaceCount:
+              dueCampaigns.length,
+
+            processedWorkspaceCount:
+              results.length,
+
+            sentCount,
+
+            results:
+              results
+                .slice(0, 100)
+                .map(
+                  (result) => ({
+                    organisationId:
+                      readString(
+                        result?.organisationId
+                      ) || null,
+                    workspaceId:
+                      readString(
+                        result?.workspaceId
+                      ) || null,
+                    campaignId:
+                      readString(
+                        result?.campaignId
+                      ) || null,
+                    workspacePath:
+                      readString(
+                        result?.workspacePath
+                      ) || null,
+                    sent:
+                      result?.sent === true,
+                    sentCount:
+                      Number(
+                        result?.sentCount
+                      ) || 0,
+                    reason:
+                      readString(
+                        result?.reason
+                      ) || null,
+                    error:
+                      readString(
+                        result?.error
+                      ) || null,
+                  })
+                ),
+
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        logger.info(
+          "Finished Bantico scheduled Reddit campaign outreach",
+          {
+            strategy:
+              "active_due_campaigns",
+            schedule:
+              REDDIT_OUTREACH_SCHEDULE,
+            activeCampaignDocumentsScanned:
+              activeCampaignSnapshot.size,
+            activeRedditCampaignCount,
+            waitingCampaignCount,
+            dueWorkspaceCount:
+              dueCampaigns.length,
+            processedWorkspaceCount:
+              results.length,
+            sentCount,
+            results,
+          }
+        );
+      } catch (error) {
+        await schedulerStateRef.set(
+          {
+            status: "failed",
+            strategy:
+              "active_due_campaigns",
+            lastFailedAt:
+              FieldValue.serverTimestamp(),
+            lastFailedAtMs:
+              Date.now(),
+            lastError:
+              getErrorMessage(error),
+            updatedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        throw error;
+      }
     }
   );
 
@@ -6610,12 +6402,24 @@ const runRedditCampaignOutreachNow =
           data.campaignId
         );
 
+      if (!requestedCampaignId) {
+        throw new HttpsError(
+          "invalid-argument",
+          "campaignId is required. Reddit outreach only runs for the prospect list selected in the campaign modal."
+        );
+      }
+
       return processWorkspaceRedditCampaignOutreach({
         context,
         apiKey,
         openAiApiKey,
         campaignId:
           requestedCampaignId,
+
+        // First selected prospect is attempted immediately.
+        // Scheduled runs continue this same fixed campaign list.
+        ignoreCampaignDelay:
+          true,
       });
     }
   );

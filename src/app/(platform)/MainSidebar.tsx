@@ -1207,15 +1207,6 @@ function DesktopSidebar() {
       },
 
 
-           
-      {
-        label: "Opportunities",
-        href: route("/opportunities"),
-        icon: Newspaper,
-        description: "Find people already showing buying intent for what you sell.",
-      },
-      
-
         
       {
         label: "Connections",

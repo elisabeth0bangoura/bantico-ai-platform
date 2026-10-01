@@ -20,7 +20,7 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { Layers3, Play, Square, User as UserIcon, X } from "lucide-react";
+import { Layers3, Play, RefreshCw, Square, User as UserIcon, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../../WorkspaceContext";
 
@@ -2501,6 +2501,13 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Failed";
   }
 
+  if (
+    (data.linkedinRequestQueued === true || data.redditDmQueued === true) &&
+    (outreachStatus === "" || outreachStatus === "not_started")
+  ) {
+    return "Queued";
+  }
+
   /*
    * Legacy LinkedIn records can contain real contact history while still
    * carrying outreachStatus = "not_started". Use the persisted evidence so
@@ -3921,6 +3928,7 @@ type FindLeadsAutomaticallyResponse = {
   skipped?: boolean;
   reason?: string;
   resultCount?: number;
+  existingLeadCountBeforeRun?: number;
   leads?: unknown[];
   aiCreditsBypassed?: boolean;
   creditsCharged?: number;
@@ -3948,7 +3956,19 @@ function leadDiscoveryErrorMessage(
     return "The customer workspace could not be found.";
   }
 
-  return "Lead discovery was skipped.";
+  if (reason === "lead_discovery_stopped") {
+    return "Reddit lead discovery is switched off for this base. Turn it on in Integrations > Reddit (Discover leads).";
+  }
+
+  if (reason === "reddit_automation_disabled") {
+    return "Reddit automation is disabled in Integrations for this base.";
+  }
+
+  if (reason === "reddit_account_missing") {
+    return "No Reddit account is connected for this base.";
+  }
+
+  return `Reddit lead discovery was skipped${reason ? ` (${reason})` : ""}.`;
 }
 
 type SetLeadDiscoveryEnabledResponse = {
@@ -4262,6 +4282,63 @@ type DiscoverLinkedInLeadsResponse = {
   keyPeopleFound?: number;
 };
 
+async function setLinkedInAcquisitionEngine({
+  organisationId,
+  workspaceId,
+  running,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  running: boolean;
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  /*
+   * Keep this control frontend-only.
+   *
+   * LinkedIn discovery already reads acquisitionControl.engineRunning from the
+   * workspace document before it starts. Writing that state here avoids
+   * depending on separate start/stop callable functions just to operate the
+   * Run button.
+   */
+  const workspaceReference = getWorkspaceRef({
+    organisationId,
+    workspaceId,
+  });
+
+  if (running) {
+    await updateDoc(workspaceReference, {
+      "acquisitionControl.engineRunning": true,
+      "acquisitionControl.stopRequested": false,
+      "acquisitionControl.leadDiscovery": true,
+      "acquisitionControl.startedAt": serverTimestamp(),
+      "acquisitionControl.stoppedAt": null,
+      "acquisitionControl.updatedAt": serverTimestamp(),
+    });
+
+    return {
+      success: true,
+      running: true,
+    };
+  }
+
+  await updateDoc(workspaceReference, {
+    "acquisitionControl.engineRunning": false,
+    "acquisitionControl.stopRequested": true,
+    "acquisitionControl.stoppedAt": serverTimestamp(),
+    "acquisitionControl.updatedAt": serverTimestamp(),
+  });
+
+  return {
+    success: true,
+    running: false,
+  };
+}
+
 async function runLinkedInLeadDiscovery({
   organisationId,
   workspaceId,
@@ -4299,6 +4376,14 @@ async function runLinkedInLeadDiscovery({
       timeout: 310_000,
     },
   );
+
+  // LinkedIn discovery refuses to run while acquisitionControl.engineRunning
+  // is false. Start the persistent engine first, then run an immediate batch.
+  await setLinkedInAcquisitionEngine({
+    organisationId,
+    workspaceId,
+    running: true,
+  });
 
   const response = await discoverLinkedInLeads({
     organisationId,
@@ -4751,6 +4836,8 @@ function CustomerLeadsPage() {
     useState(false);
   const [leadDiscoveryError, setLeadDiscoveryError] =
     useState("");
+  const [leadDiscoveryNotice, setLeadDiscoveryNotice] =
+    useState("");
   const [excludingLeadId, setExcludingLeadId] =
     useState("");
   const [excludeLeadError, setExcludeLeadError] =
@@ -4837,6 +4924,7 @@ function CustomerLeadsPage() {
     setLeadDiscoveryRunning(false);
     setLeadDiscoverySaving(false);
     setLeadDiscoveryError("");
+    setLeadDiscoveryNotice("");
     setExcludingLeadId("");
     setExcludeLeadError("");
     setImportOpen(false);
@@ -4844,6 +4932,38 @@ function CustomerLeadsPage() {
     setImportFileName("");
     setImportError("");
   }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceContext) return;
+
+    // Keep the Run/Stop control in sync with the persistent acquisition engine.
+    // Without this, a page refresh always reset the UI to "stopped" even when
+    // the backend scheduler was still running.
+    return onSnapshot(
+      getWorkspaceRef(workspaceContext),
+      (snapshot) => {
+        const data = snapshot.data() || {};
+        const control =
+          data.acquisitionControl &&
+          typeof data.acquisitionControl === "object"
+            ? data.acquisitionControl as { engineRunning?: boolean }
+            : {};
+
+        setLeadDiscoveryRunning(
+          control.engineRunning === true,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Leads] Could not sync acquisition state:",
+          error,
+        );
+      },
+    );
+  }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
 
   useEffect(() => {
     if (!workspaceContext) return;
@@ -5566,6 +5686,347 @@ function CustomerLeadsPage() {
         (lead.platform || "reddit").toLowerCase() === leadSource,
     );
   }, [enrichedLeads, leadSource]);
+
+  // Ask the backend to write each not-yet-contacted lead's message (LinkedIn
+  // step 2, Reddit / X first DM) from this customer's own template/Knowledge.
+  // Runs when the workspace opens AND whenever leads without a message appear
+  // (e.g. after a Run found new people). Throttled to once per 20s.
+  const leadsMissingMessageCount = useMemo(
+    () =>
+      redditLeads.filter((lead) => {
+        const platform = (lead.platform || "reddit").toLowerCase();
+        if (lead.imported || platform === "imported") return false;
+        if (lead.outreachMessage) return false;
+        const status = (lead.outreachStatus || "").toLowerCase();
+        return !status || status === "not_started" || status === "found";
+      }).length,
+    [redditLeads],
+  );
+
+  const lastMessageRefreshRef = useRef<{ key: string; atMs: number }>({
+    key: "",
+    atMs: 0,
+  });
+
+  const [messageRefreshError, setMessageRefreshError] = useState("");
+
+  // "Regenerate all messages": rewrites the first message of every lead that
+  // hasn't been contacted yet. Reddit leads go to the Reddit writer (same
+  // rules as the sender), LinkedIn / X leads to the LinkedIn writer.
+  const [regeneratingAll, setRegeneratingAll] = useState(false);
+
+  // Daily outreach autopilot (Acquisition/DailyOutreachAutopilot.js).
+  type AutopilotPlatformState = {
+    status?: string;
+    statusDetail?: string;
+    nextEligibleAtMs?: number;
+    lastCycleFinishedAtMs?: number;
+  };
+
+  type OutreachAutopilotState = {
+    enabled?: boolean;
+    emergencyStopped?: boolean;
+    emergencyStoppedAtMs?: number;
+    startedAtMs?: number;
+    endsAtMs?: number;
+    finishReason?: string;
+    platforms?: Record<string, AutopilotPlatformState>;
+  };
+
+  const [outreachAutopilot, setOutreachAutopilot] =
+    useState<OutreachAutopilotState>({});
+
+  // Last result of the Reddit DM sender for this workspace (why a queue waits).
+  const [redditSenderState, setRedditSenderState] = useState<{
+    lastCheckedAtMs?: number;
+    lastReason?: string;
+    lastError?: string | null;
+    lastSent?: boolean;
+  }>({});
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [autopilotError, setAutopilotError] = useState("");
+
+  useEffect(() => {
+    setOutreachAutopilot({});
+    if (!workspaceContext) return;
+
+    return onSnapshot(
+      getWorkspaceRef(workspaceContext),
+      (snapshot) => {
+        const value = snapshot.data()?.outreachAutopilot;
+        setOutreachAutopilot(
+          value && typeof value === "object" ? (value as OutreachAutopilotState) : {},
+        );
+
+        const sender = snapshot.data()?.redditOutreachScheduler;
+        setRedditSenderState(sender && typeof sender === "object" ? sender : {});
+      },
+      () => setOutreachAutopilot({}),
+    );
+  }, [workspaceContext]);
+
+  const autopilotOn = outreachAutopilot.enabled === true;
+
+  const autopilotDay =
+    autopilotOn && outreachAutopilot.startedAtMs
+      ? Math.min(
+          30,
+          Math.floor((Date.now() - outreachAutopilot.startedAtMs) / 86_400_000) + 1,
+        )
+      : 0;
+
+  const autopilotStatusLine = (() => {
+    const platforms = outreachAutopilot.platforms || {};
+    const label: Record<string, string> = {
+      running: "finding leads and queueing now",
+      sending: "sending today's queue",
+      waiting_for_queue: "waiting for the current queue to finish",
+      waiting_for_next_day: "done for today",
+      not_connected: "not connected, skipped",
+      error: "last run failed, retrying in a few hours",
+      due: "starting soon",
+      off: "off",
+      stopped: "stopped",
+    };
+
+    return ["reddit", "linkedin"]
+      .filter((key) => platforms[key]?.status)
+      .map((key) => {
+        const name = key === "reddit" ? "Reddit" : "LinkedIn";
+        const state = platforms[key] || {};
+        const text = label[state.status || ""] || state.status;
+        return `${name}: ${text}`;
+      })
+      .join(" · ");
+  })();
+
+  const callAutopilot = async (
+    name: "setOutreachAutopilot" | "emergencyStopOutreach",
+    payload: Record<string, unknown>,
+  ) => {
+    if (!workspaceContext) return null;
+
+    const callable = httpsCallable<Record<string, unknown>, Record<string, unknown>>(
+      getFunctions(auth.app, "europe-west3"),
+      name,
+      { timeout: 130_000 },
+    );
+
+    const { data } = await callable({
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+      ...payload,
+    });
+
+    return data;
+  };
+
+  const toggleAutopilot = async () => {
+    if (autopilotBusy) return;
+    setAutopilotBusy(true);
+    setAutopilotError("");
+
+    try {
+      await callAutopilot("setOutreachAutopilot", { enabled: !autopilotOn });
+    } catch (error) {
+      setAutopilotError(error instanceof Error ? error.message : "Could not change the autopilot.");
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const stopAllOutreach = async () => {
+    if (autopilotBusy) return;
+
+    const confirmed = window.confirm(
+      "Stop ALL outreach for this customer?\n\nThe autopilot turns off, every running campaign is paused and every queue is emptied on Reddit and LinkedIn. Nothing else is sent until you press Start autopilot again.",
+    );
+    if (!confirmed) return;
+
+    setAutopilotBusy(true);
+    setAutopilotError("");
+
+    try {
+      const result = await callAutopilot("emergencyStopOutreach", {});
+      const errors = Array.isArray(result?.errors) ? (result?.errors as string[]) : [];
+      if (errors.length) {
+        setAutopilotError(`Stopped, but some parts reported errors: ${errors.join(" · ")}`);
+      }
+    } catch (error) {
+      setAutopilotError(error instanceof Error ? error.message : "Could not stop outreach.");
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+  const [regenerateAllNotice, setRegenerateAllNotice] = useState("");
+
+  const regenerateAllMessages = async () => {
+    if (!workspaceContext || regeneratingAll) return;
+
+    const pending = redditLeads.filter((lead) => {
+      const platform = (lead.platform || "reddit").toLowerCase();
+      if (lead.imported || platform === "imported") return false;
+      if (lead.excluded) return false;
+      const status = (lead.outreachStatus || "").toLowerCase();
+      return !status || status === "not_started" || status === "found";
+    });
+
+    const redditIds = pending
+      .filter((lead) => (lead.platform || "reddit").toLowerCase() === "reddit")
+      .map((lead) => lead.id);
+
+    const otherIds = pending
+      .filter((lead) => (lead.platform || "reddit").toLowerCase() !== "reddit")
+      .map((lead) => lead.id);
+
+    const total = redditIds.length + otherIds.length;
+
+    if (!total) {
+      setRegenerateAllNotice("No uncontacted leads to rewrite.");
+      return;
+    }
+
+    const chunk = (ids: string[], size: number) =>
+      Array.from({ length: Math.ceil(ids.length / size) }, (_, index) =>
+        ids.slice(index * size, index * size + size),
+      );
+
+    const workspaceArgs = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    const redditCall = httpsCallable<
+      { organisationId: string; workspaceId: string; leadIds: string[]; force: boolean },
+      { updated?: number; warnings?: string[] }
+    >(getFunctions(auth.app, "europe-west1"), "refreshRedditLeadOutreachMessages", {
+      timeout: 310_000,
+    });
+
+    const otherCall = httpsCallable<
+      { organisationId: string; workspaceId: string; leadIds: string[]; force: boolean },
+      { updated?: number; warnings?: string[] }
+    >(getFunctions(auth.app, "europe-west3"), "refreshLeadOutreachMessages", {
+      timeout: 130_000,
+    });
+
+    setRegeneratingAll(true);
+    setMessageRefreshError("");
+
+    let done = 0;
+    const warnings: string[] = [];
+    setRegenerateAllNotice(`Rewriting messages… 0/${total}`);
+
+    try {
+      for (const ids of chunk(redditIds, 25)) {
+        const { data } = await redditCall({ ...workspaceArgs, leadIds: ids, force: true });
+        if (Array.isArray(data?.warnings)) warnings.push(...data.warnings);
+        done += ids.length;
+        setRegenerateAllNotice(`Rewriting messages… ${done}/${total}`);
+      }
+
+      for (const ids of chunk(otherIds, 50)) {
+        const { data } = await otherCall({ ...workspaceArgs, leadIds: ids, force: true });
+        if (Array.isArray(data?.warnings)) warnings.push(...data.warnings);
+        done += ids.length;
+        setRegenerateAllNotice(`Rewriting messages… ${done}/${total}`);
+      }
+
+      setRegenerateAllNotice(`Rewrote messages for ${total} lead${total === 1 ? "" : "s"}.`);
+
+      if (warnings.length) {
+        setMessageRefreshError(
+          `Some messages couldn't be written: ${Array.from(new Set(warnings)).slice(0, 3).join(" · ")}`,
+        );
+      }
+    } catch (error) {
+      setRegenerateAllNotice("");
+      setMessageRefreshError(
+        `Stopped after ${done}/${total}: ${
+          error instanceof Error ? error.message : "unknown error"
+        }`,
+      );
+    } finally {
+      setRegeneratingAll(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!workspaceContext) return;
+
+    const key = `${workspaceContext.organisationId}/${workspaceContext.workspaceId}`;
+    const last = lastMessageRefreshRef.current;
+    const firstForWorkspace = last.key !== key;
+
+    if (!firstForWorkspace && leadsMissingMessageCount === 0) return;
+
+    const waitMs = firstForWorkspace
+      ? 0
+      : Math.max(0, 20_000 - (Date.now() - last.atMs));
+
+    const timer = window.setTimeout(() => {
+      lastMessageRefreshRef.current = { key, atMs: Date.now() };
+
+      const refreshLeadOutreachMessages = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        { updated?: number; topicsSaved?: number; warnings?: string[] }
+      >(
+        getFunctions(auth.app, "europe-west3"),
+        "refreshLeadOutreachMessages",
+        { timeout: 130_000 },
+      );
+
+      const workspaceArgs = {
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      };
+
+      // LinkedIn / X messages.
+      const linkedInAndX = refreshLeadOutreachMessages(workspaceArgs)
+        .then(({ data }) => (Array.isArray(data?.warnings) ? data.warnings : []));
+
+      // Reddit openers come from the Reddit backend (same rules as the
+      // sender). It writes up to 25 per call, so keep going while some remain.
+      const refreshRedditLeadOutreachMessages = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        { updated?: number; remaining?: number; warnings?: string[] }
+      >(
+        getFunctions(auth.app, "europe-west1"),
+        "refreshRedditLeadOutreachMessages",
+        { timeout: 310_000 },
+      );
+
+      const reddit = (async () => {
+        const redditWarnings: string[] = [];
+        for (let round = 0; round < 4; round += 1) {
+          const { data } = await refreshRedditLeadOutreachMessages(workspaceArgs);
+          if (Array.isArray(data?.warnings)) redditWarnings.push(...data.warnings);
+          if (!data?.remaining || !data?.updated) break;
+        }
+        return redditWarnings;
+      })();
+
+      Promise.all([linkedInAndX, reddit])
+        .then((results) => {
+          const warnings = results.flat();
+          setMessageRefreshError(
+            warnings.length
+              ? `Messages were written, but some couldn't be personalised: ${warnings.join(" · ")}`
+              : "",
+          );
+        })
+        .catch((error) => {
+          console.warn("[Bantico Leads] Could not refresh lead messages:", error);
+          setMessageRefreshError(
+            `Messages could not be generated: ${
+              error instanceof Error ? error.message : "unknown error"
+            }`,
+          );
+        });
+    }, waitMs);
+
+    return () => window.clearTimeout(timer);
+  }, [workspaceContext, leadsMissingMessageCount]);
 
   const selectedLead = useMemo(
     () =>
@@ -6624,6 +7085,74 @@ function CustomerLeadsPage() {
     }
   };
 
+  // Reddit / X leads that fail the (new) quality rules: low score, the AI's
+  // own reason says they don't match, or they're promoting their own thing.
+  const weakLeads = useMemo(() => {
+    const selfPromo =
+      /\b(?:i|we)\s+(?:built|made|created|launched|released|developed|shipped)\b|\b(?:sharing|introducing|announcing|presenting|happy to announce)\b|\b(?:test build|beta build|early access|open beta|beta testers?|looking for (?:beta )?testers|feedback and bug reports|download (?:it|the app|here|link)|apk|product hunt|for hire|hire me|my services|dm me)\b|\bv\d+\.\d+/i;
+    const saysNoMatch =
+      /\b(?:does not|doesn't|do not|don't|no evidence|not (?:asking|looking|seeking|related|relevant))\b/i;
+
+    return redditLeads.filter((lead) => {
+      const platform = (lead.platform || "reddit").toLowerCase();
+      if (platform !== "reddit" && platform !== "x") return false;
+      if (lead.excluded) return false;
+      if (displayStage(lead.stage) !== "Not sent") return false;
+
+      const postText = `${lead.sourceTitle || ""} ${lead.sourceText || ""}`;
+
+      return (
+        (lead.matchScore || 0) < 60 ||
+        saysNoMatch.test(lead.whyTheyMatch || "") ||
+        selfPromo.test(postText)
+      );
+    });
+  }, [redditLeads]);
+
+  const [removingWeakLeads, setRemovingWeakLeads] = useState(false);
+
+  const removeWeakLeads = async () => {
+    if (!workspaceContext || removingWeakLeads || !weakLeads.length) return;
+
+    const confirmed = window.confirm(
+      `Remove ${weakLeads.length} weak lead${weakLeads.length === 1 ? "" : "s"}?\n\nThese are Reddit/X people with a match score under 60, where Bantico's own reason says they don't match, or who are promoting their own product. They'll be excluded so nobody DMs them.`,
+    );
+    if (!confirmed) return;
+
+    setRemovingWeakLeads(true);
+    setExcludeLeadError("");
+
+    try {
+      const workspaceReference = getWorkspaceRef(workspaceContext);
+
+      for (let index = 0; index < weakLeads.length; index += 400) {
+        const batch = writeBatch(db);
+        weakLeads.slice(index, index + 400).forEach((lead) => {
+          batch.update(doc(workspaceReference, "Leads", lead.id), {
+            excluded: true,
+            excludedFromOutreach: true,
+            outreachStatus: "excluded",
+            excludedAt: serverTimestamp(),
+            excludedBy: currentUserId || null,
+            excludedReason: "weak_match_cleanup",
+          });
+        });
+        await batch.commit();
+      }
+
+      setSelectedLeadId(null);
+      setLinkedinRequestNotice(
+        `Removed ${weakLeads.length} weak lead${weakLeads.length === 1 ? "" : "s"}.`,
+      );
+    } catch (error) {
+      setExcludeLeadError(
+        error instanceof Error ? error.message : "Could not remove weak leads.",
+      );
+    } finally {
+      setRemovingWeakLeads(false);
+    }
+  };
+
   const sendRequestToLead = async (lead: RedditLead) => {
     if (
       !workspaceContext ||
@@ -6684,6 +7213,149 @@ function CustomerLeadsPage() {
     }
   };
 
+  // LinkedIn leads in the current (filtered) list that haven't been sent a
+  // request or contacted yet.
+  const linkedInLeadsReadyForRequest = useMemo(
+    () =>
+      filteredLeads.filter(
+        (lead) =>
+          (lead.platform || "").toLowerCase() === "linkedin" &&
+          !lead.excluded &&
+          displayStage(lead.stage) === "Not sent",
+      ),
+    [filteredLeads],
+  );
+
+  const queuedLinkedInLeadCount = useMemo(
+    () =>
+      enrichedLeads.filter(
+        (lead) =>
+          (lead.platform || "").toLowerCase() === "linkedin" &&
+          displayStage(lead.stage) === "Queued",
+      ).length,
+    [enrichedLeads],
+  );
+
+  // Reddit DM queue ("Send DM to all"): same rhythm as LinkedIn requests.
+  const redditLeadsReadyForDm = useMemo(
+    () =>
+      filteredLeads.filter(
+        (lead) =>
+          (lead.platform || "reddit").toLowerCase() === "reddit" &&
+          !lead.excluded &&
+          displayStage(lead.stage) === "Not sent",
+      ),
+    [filteredLeads],
+  );
+
+  const queuedRedditDmCount = useMemo(
+    () =>
+      enrichedLeads.filter(
+        (lead) =>
+          (lead.platform || "reddit").toLowerCase() === "reddit" &&
+          displayStage(lead.stage) === "Queued",
+      ).length,
+    [enrichedLeads],
+  );
+
+  const [sendingAllRedditDms, setSendingAllRedditDms] = useState(false);
+
+  const sendDmToAllRedditLeads = async () => {
+    if (!workspaceContext || sendingAllRedditDms) return;
+
+    const leadIds = redditLeadsReadyForDm.map((lead) => lead.id);
+
+    if (!leadIds.length) {
+      setLinkedinRequestNotice("Everyone on Reddit in this list was already messaged.");
+      return;
+    }
+
+    const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
+
+    const confirmed = window.confirm(
+      `Send a Reddit DM to ${leadIds.length} ${leadIds.length === 1 ? "person" : "people"}?\n\nThe first one goes out now, then one every ~30 minutes (about ${hours}h in total, max 48 per day). Each person gets the message shown in their panel. This runs in the background, so you can close the page.`,
+    );
+    if (!confirmed) return;
+
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("");
+    setSendingAllRedditDms(true);
+
+    try {
+      const queueRedditDirectMessages = httpsCallable<
+        { organisationId: string; workspaceId: string; leadIds: string[] },
+        {
+          queuedCount?: number;
+          sentNow?: number;
+          remainingCount?: number;
+          firstError?: string | null;
+          message?: string;
+        }
+      >(
+        getFunctions(auth.app, "europe-west1"),
+        "queueRedditDirectMessages",
+        { timeout: 130_000 },
+      );
+
+      const { data } = await queueRedditDirectMessages({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        leadIds,
+      });
+
+      if (data?.message) {
+        setLinkedinRequestNotice(data.message);
+      } else if (data?.sentNow) {
+        setLinkedinRequestNotice(
+          `First DM sent. ${data.remainingCount || 0} more will go out one every ~30 minutes.`,
+        );
+      } else {
+        setLinkedinRequestNotice(
+          `Queued ${data?.queuedCount || 0}. The first DM couldn't go out right now${data?.firstError ? ` (${data.firstError})` : ""}; the queue retries in a few minutes.`,
+        );
+      }
+    } catch (error) {
+      console.error("[Bantico Leads] Could not queue Reddit DMs:", error);
+      setLinkedinRequestError(
+        error instanceof Error ? error.message : "Could not queue Reddit DMs.",
+      );
+    } finally {
+      setSendingAllRedditDms(false);
+    }
+  };
+
+  const cancelRedditDmQueueClick = async () => {
+    if (!workspaceContext || sendingAllRedditDms) return;
+
+    if (!window.confirm("Stop sending the queued Reddit DMs? DMs already sent stay sent.")) {
+      return;
+    }
+
+    setSendingAllRedditDms(true);
+
+    try {
+      const cancelQueue = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        { cancelledCount?: number }
+      >(getFunctions(auth.app, "europe-west1"), "cancelRedditDmQueue");
+
+      const { data } = await cancelQueue({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      });
+
+      setLinkedinRequestNotice(
+        `Stopped. ${data?.cancelledCount || 0} queued DMs were cancelled.`,
+      );
+    } catch (error) {
+      setLinkedinRequestError(
+        error instanceof Error ? error.message : "Could not stop the DM queue.",
+      );
+    } finally {
+      setSendingAllRedditDms(false);
+    }
+  };
+
   const sendRequestsToAllLinkedInLeads = async () => {
     if (
       !workspaceContext ||
@@ -6693,53 +7365,107 @@ function CustomerLeadsPage() {
       return;
     }
 
+    const leadIds = linkedInLeadsReadyForRequest.map((lead) => lead.id);
+
+    if (!leadIds.length) {
+      setLinkedinRequestNotice(
+        "Everyone in this list already has a request or was contacted.",
+      );
+      return;
+    }
+
+    const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
+
+    const confirmed = window.confirm(
+      `Send a LinkedIn connection request to ${leadIds.length} ${leadIds.length === 1 ? "person" : "people"}?\n\nThe first one goes out now, then one every ~30 minutes (about ${hours}h in total). This runs in the background, so you can close the page. Requests have no note; the prepared message is only sent after they accept.`,
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
     setLinkedinRequestError("");
     setLinkedinRequestNotice("");
     setSendingAllLinkedInRequests(true);
 
     try {
-      const result =
-        await sendLinkedInConnectionRequestsFromProspects({
-          organisationId:
-            workspaceContext.organisationId,
-          workspaceId:
-            workspaceContext.workspaceId,
-        });
+      const queueLinkedInConnectionRequests = httpsCallable<
+        { organisationId: string; workspaceId: string; leadIds: string[] },
+        {
+          queuedCount?: number;
+          sentNow?: number;
+          remainingCount?: number;
+          stoppedByLimit?: boolean;
+          message?: string;
+        }
+      >(
+        getFunctions(auth.app, "europe-west3"),
+        "queueLinkedInConnectionRequests",
+        { timeout: 130_000 },
+      );
 
-      const sent = result.sentCount || 0;
-      const alreadyPending =
-        result.alreadyPendingCount || 0;
-      const failed = result.failedCount || 0;
-      const skipped = result.skippedCount || 0;
+      const { data } = await queueLinkedInConnectionRequests({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        leadIds,
+      });
 
-      const parts = [
-        `${sent} request${sent === 1 ? "" : "s"} sent`,
-      ];
-
-      if (alreadyPending > 0) {
-        parts.push(`${alreadyPending} already pending`);
+      if (data?.message) {
+        setLinkedinRequestNotice(data.message);
+      } else if (data?.stoppedByLimit) {
+        setLinkedinRequestNotice(
+          `LinkedIn's invite limit is reached. ${data.remainingCount || 0} requests are queued and will continue automatically in about a day.`,
+        );
+      } else {
+        setLinkedinRequestNotice(
+          `${data?.sentNow ? "First request sent." : "Queued."} ${data?.remainingCount || 0} more will go out one every ~30 minutes.`,
+        );
       }
-      if (skipped > 0) {
-        parts.push(`${skipped} skipped`);
-      }
-      if (failed > 0) {
-        parts.push(`${failed} failed`);
-      }
-      if (result.stoppedByLimit) {
-        parts.push("LinkedIn limit reached");
-      }
-
-      setLinkedinRequestNotice(`${parts.join(" · ")}.`);
     } catch (error) {
       console.error(
-        "[Bantico Leads] Could not send LinkedIn requests:",
+        "[Bantico Leads] Could not queue LinkedIn requests:",
         error,
       );
 
       setLinkedinRequestError(
         error instanceof Error
           ? error.message
-          : "Could not send LinkedIn requests.",
+          : "Could not queue LinkedIn requests.",
+      );
+    } finally {
+      setSendingAllLinkedInRequests(false);
+    }
+  };
+
+  const cancelLinkedInRequestQueue = async () => {
+    if (!workspaceContext || sendingAllLinkedInRequests) return;
+
+    if (!window.confirm("Stop sending the queued LinkedIn requests? Requests already sent stay sent.")) {
+      return;
+    }
+
+    setSendingAllLinkedInRequests(true);
+
+    try {
+      const cancelQueue = httpsCallable<
+        { organisationId: string; workspaceId: string },
+        { cancelledCount?: number }
+      >(
+        getFunctions(auth.app, "europe-west3"),
+        "cancelLinkedInConnectionRequestQueue",
+      );
+
+      const { data } = await cancelQueue({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+      });
+
+      setLinkedinRequestNotice(
+        `Stopped. ${data?.cancelledCount || 0} queued requests were cancelled.`,
+      );
+    } catch (error) {
+      setLinkedinRequestError(
+        error instanceof Error ? error.message : "Could not stop the queue.",
       );
     } finally {
       setSendingAllLinkedInRequests(false);
@@ -6752,7 +7478,8 @@ function CustomerLeadsPage() {
     ) => {
       if (
         !workspaceContext ||
-        leadDiscoverySaving
+        // A run can be stopped while it's in progress; everything else waits.
+        (leadDiscoverySaving && (nextRunning || !leadDiscoveryRunning))
       ) {
         return;
       }
@@ -6787,6 +7514,18 @@ function CustomerLeadsPage() {
                   workspaceContext.workspaceId,
                 enabled: false,
                 runNow: false,
+              }),
+            );
+          }
+
+          if (shouldUseLinkedIn) {
+            stopTasks.push(
+              setLinkedInAcquisitionEngine({
+                organisationId:
+                  workspaceContext.organisationId,
+                workspaceId:
+                  workspaceContext.workspaceId,
+                running: false,
               }),
             );
           }
@@ -6877,6 +7616,12 @@ function CustomerLeadsPage() {
         | DiscoverXLeadsResponse
         | null = null;
 
+      let redditResult:
+        | SetLeadDiscoveryEnabledResponse
+        | null = null;
+
+      setLeadDiscoveryNotice("");
+
       try {
         const tasks: Array<{
           source: "reddit" | "linkedin" | "x";
@@ -6958,17 +7703,29 @@ function CustomerLeadsPage() {
               ) as DiscoverXLeadsResponse;
             }
 
+            if (source === "reddit") {
+              redditResult = (
+                result.value || {}
+              ) as SetLeadDiscoveryEnabledResponse;
+            }
+
             continue;
           }
 
           const reason = result.reason;
-          const message =
+          const rawMessage =
             reason instanceof Error
               ? reason.message
               : String(
                   reason ||
                     "Lead discovery failed.",
                 );
+
+          const message =
+            source === "linkedin" &&
+            rawMessage.trim().toLowerCase() === "internal"
+              ? "LinkedIn discovery could not complete. Please try again."
+              : rawMessage;
 
           if (
             isExpectedLeadDiscoveryStoppedMessage(
@@ -7127,11 +7884,88 @@ function CustomerLeadsPage() {
           }
         }
       } finally {
-        /*
-         * This page's Run action is a one-shot discovery call.
-         * Do NOT automatically disable Reddit here: that was turning the
-         * persistent lead-discovery setting off after every successful run.
-         */
+        // Run is a one-shot: once this discovery batch is done, switch every
+        // channel that was started back to Stop so nothing keeps running in
+        // the background.
+        const stopAfterRunTasks: Promise<unknown>[] = [];
+
+        if (shouldUseReddit) {
+          stopAfterRunTasks.push(
+            setAdminLeadDiscoveryEnabled({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+              enabled: false,
+              runNow: false,
+            }),
+          );
+        }
+
+        if (shouldUseLinkedIn) {
+          stopAfterRunTasks.push(
+            setLinkedInAcquisitionEngine({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+              running: false,
+            }),
+          );
+        }
+
+        if (shouldUseX) {
+          const stopXLeadDiscovery = httpsCallable<
+            {
+              organisationId: string;
+              workspaceId: string;
+            },
+            {
+              success?: boolean;
+              running?: boolean;
+            }
+          >(
+            getFunctions(
+              auth.app,
+              "europe-west3",
+            ),
+            "stopXLeadDiscovery",
+            {
+              timeout: 30_000,
+            },
+          );
+
+          stopAfterRunTasks.push(
+            stopXLeadDiscovery({
+              organisationId:
+                workspaceContext.organisationId,
+              workspaceId:
+                workspaceContext.workspaceId,
+            }),
+          );
+        }
+
+        const stopAfterRunResults =
+          await Promise.allSettled(
+            stopAfterRunTasks,
+          );
+
+        stopAfterRunResults.forEach((result) => {
+          if (
+            result.status === "rejected" &&
+            !isExpectedLeadDiscoveryStoppedMessage(
+              result.reason instanceof Error
+                ? result.reason.message
+                : result.reason,
+            )
+          ) {
+            console.warn(
+              "[Bantico Leads] Could not switch discovery back to Stop after the run:",
+              result.reason,
+            );
+          }
+        });
+
         setLeadDiscoveryRunning(false);
         setLeadDiscoverySaving(false);
       }
@@ -7151,6 +7985,40 @@ function CustomerLeadsPage() {
       } else {
         setLeadDiscoveryError("");
       }
+
+      // Always say what the run did, so "it switched back" is never a mystery.
+      const summary: string[] = [];
+
+      if (shouldUseReddit && redditResult) {
+        const count = Number(redditResult.runResult?.resultCount ?? 0);
+        summary.push(
+          count > 0
+            ? `Reddit: ${count} new lead${count === 1 ? "" : "s"}`
+            : "Reddit: no new leads this run (everyone found was already in your list or didn't match well enough)",
+        );
+      }
+
+      if (shouldUseLinkedIn && linkedInResult) {
+        const count = Number(
+          (linkedInResult as DiscoverLinkedInLeadsResponse).resultCount ?? 0,
+        );
+        summary.push(
+          `LinkedIn: ${count} new lead${count === 1 ? "" : "s"}`,
+        );
+      }
+
+      if (shouldUseX && xResult) {
+        const count = Number(
+          (xResult as DiscoverXLeadsResponse).resultCount ??
+            (xResult as DiscoverXLeadsResponse).newResultCount ??
+            0,
+        );
+        summary.push(`X: ${count} new lead${count === 1 ? "" : "s"}`);
+      }
+
+      setLeadDiscoveryNotice(
+        summary.length ? `Run finished. ${summary.join(" · ")}.` : "",
+      );
     };
 
   const searchInput = (
@@ -7191,8 +8059,96 @@ function CustomerLeadsPage() {
                 </p>
               </div>
 
-            
+              <div className="leads-header-actions">
+                <button
+                  type="button"
+                  className={`leads-action-button ${autopilotOn ? "export" : "import"}`}
+                  onClick={() => void toggleAutopilot()}
+                  disabled={autopilotBusy || !workspaceContext}
+                  title={
+                    autopilotOn
+                      ? "Pause the daily run. Queues that are already sending keep going."
+                      : "Every day: find new leads, write messages and queue them on every connected platform, for 30 days."
+                  }
+                >
+                  {autopilotOn ? (
+                    <Square size={12} strokeWidth={2} />
+                  ) : (
+                    <Play size={13} strokeWidth={2} />
+                  )}
+                  {autopilotOn ? `Autopilot · day ${autopilotDay}/30 · Pause` : "Start autopilot · 30 days"}
+                </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => void stopAllOutreach()}
+                  disabled={autopilotBusy || !workspaceContext}
+                  style={{ color: "#c84a4a", borderColor: "rgba(200,74,74,.35)" }}
+                  title="Emergency stop: pause every campaign and empty every queue on all platforms"
+                >
+                  <X size={14} strokeWidth={2} />
+                  Stop all outreach
+                </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => void regenerateAllMessages()}
+                  disabled={regeneratingAll || !workspaceContext}
+                  title="Rewrite the first message for every lead that hasn't been contacted yet"
+                >
+                  <RefreshCw
+                    size={14}
+                    strokeWidth={1.8}
+                    className={regeneratingAll ? "animate-spin" : undefined}
+                  />
+                  {regeneratingAll ? "Rewriting…" : "Regenerate all messages"}
+                </button>
+              </div>
             </header>
+
+            {outreachAutopilot.emergencyStopped ? (
+              <div className="leads-discovery-error">
+                All outreach stopped
+                {outreachAutopilot.emergencyStoppedAtMs
+                  ? ` at ${new Date(outreachAutopilot.emergencyStoppedAtMs).toLocaleString()}`
+                  : ""}
+                . Nothing is sent until you press Start autopilot again.
+              </div>
+            ) : autopilotOn && autopilotStatusLine ? (
+              <div className="leads-request-notice">
+                Autopilot: {autopilotStatusLine}
+                {outreachAutopilot.platforms?.reddit?.status === "waiting_for_queue" &&
+                redditSenderState.lastCheckedAtMs ? (
+                  <div style={{ marginTop: 4, color: redditSenderState.lastSent ? undefined : "#b7791f" }}>
+                    Reddit sender, last try{" "}
+                    {Math.max(0, Math.round((Date.now() - redditSenderState.lastCheckedAtMs) / 60000))} min ago:{" "}
+                    {redditSenderState.lastSent
+                      ? "sent"
+                      : `${redditSenderState.lastReason || "nothing sent"}${
+                          redditSenderState.lastError
+                            ? ` (${String(redditSenderState.lastError).slice(0, 160)})`
+                            : ""
+                        }`}
+                  </div>
+                ) : null}
+              </div>
+            ) : !autopilotOn && outreachAutopilot.finishReason === "30_days_finished" ? (
+              <div className="leads-request-notice">
+                Autopilot finished its 30 days. Already-queued people keep receiving messages.
+              </div>
+            ) : null}
+
+            {autopilotError ? (
+              <div className="leads-discovery-error">{autopilotError}</div>
+            ) : null}
+
+            {regenerateAllNotice ? (
+              <div className="leads-request-notice">
+                {regenerateAllNotice}
+              </div>
+            ) : null}
 
             {linkedinRequestError ? (
               <div className="leads-discovery-error">
@@ -7210,6 +8166,18 @@ function CustomerLeadsPage() {
               </div>
             ) : null}
 
+            {leadDiscoveryNotice && !leadDiscoveryError ? (
+              <div className="leads-request-notice">
+                {leadDiscoveryNotice}
+              </div>
+            ) : null}
+
+            {messageRefreshError ? (
+              <div className="leads-discovery-error">
+                {messageRefreshError}
+              </div>
+            ) : null}
+
             <section className="leads-list-panel">
               <div
                 className="leads-section-heading"
@@ -7222,6 +8190,12 @@ function CustomerLeadsPage() {
                     gap: 12,
                   }}
                 >
+                  {leadDiscoveryRunning && leadDiscoverySaving ? (
+                    <span style={{ color: "#33c758", fontWeight: 500 }}>
+                      Finding leads… (can take a few minutes)
+                    </span>
+                  ) : null}
+
                   <span>
                     {filteredLeads.length}{" "}
                     {filteredLeads.length ===
@@ -7229,6 +8203,82 @@ function CustomerLeadsPage() {
                       ? "person"
                       : "people"}
                   </span>
+
+                  <button
+                    type="button"
+                    className="lead-request-button"
+                    style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                    disabled={
+                      !workspaceContext ||
+                      sendingAllLinkedInRequests ||
+                      Boolean(requestingLeadId) ||
+                      linkedInLeadsReadyForRequest.length === 0
+                    }
+                    onClick={() => void sendRequestsToAllLinkedInLeads()}
+                    title="Send a LinkedIn connection request to everyone in this list who hasn't been contacted yet"
+                  >
+                    {sendingAllLinkedInRequests
+                      ? "Working…"
+                      : `Send request to all (${linkedInLeadsReadyForRequest.length})`}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="lead-request-button"
+                    style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                    disabled={
+                      !workspaceContext ||
+                      sendingAllRedditDms ||
+                      redditLeadsReadyForDm.length === 0
+                    }
+                    onClick={() => void sendDmToAllRedditLeads()}
+                    title="DM everyone on Reddit in this list who hasn't been messaged yet: first now, then one every ~30 minutes"
+                  >
+                    {sendingAllRedditDms
+                      ? "Working…"
+                      : `Send DM to all (${redditLeadsReadyForDm.length})`}
+                  </button>
+
+                  {queuedRedditDmCount > 0 ? (
+                    <button
+                      type="button"
+                      className="lead-request-button"
+                      style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                      disabled={sendingAllRedditDms}
+                      onClick={() => void cancelRedditDmQueueClick()}
+                      title="Stop sending the queued Reddit DMs"
+                    >
+                      {queuedRedditDmCount} DMs queued · Stop
+                    </button>
+                  ) : null}
+
+                  {weakLeads.length > 0 ? (
+                    <button
+                      type="button"
+                      className="lead-request-button"
+                      style={{ height: 32, padding: "0 12px", fontSize: 12, color: "#c84a4a" }}
+                      disabled={removingWeakLeads}
+                      onClick={() => void removeWeakLeads()}
+                      title="Exclude Reddit/X leads that don't match well"
+                    >
+                      {removingWeakLeads
+                        ? "Removing…"
+                        : `Remove weak leads (${weakLeads.length})`}
+                    </button>
+                  ) : null}
+
+                  {queuedLinkedInLeadCount > 0 ? (
+                    <button
+                      type="button"
+                      className="lead-request-button"
+                      style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                      disabled={sendingAllLinkedInRequests}
+                      onClick={() => void cancelLinkedInRequestQueue()}
+                      title="Stop sending the queued requests"
+                    >
+                      {queuedLinkedInLeadCount} queued · Stop
+                    </button>
+                  ) : null}
 
                   <div
                     className="leads-discovery-switch"
@@ -7281,8 +8331,8 @@ function CustomerLeadsPage() {
                           : ""
                       }`}
                       disabled={
-                        leadDiscoverySaving ||
-                        !workspaceContext
+                        !workspaceContext ||
+                        (leadDiscoverySaving && !leadDiscoveryRunning)
                       }
                       onClick={() =>
                         void setCustomerLeadDiscoveryRunning(
@@ -7888,4 +8938,3 @@ function CustomerLeadsPage() {
 export default function LeadsPage() {
   return <CustomerLeadsPage />;
 }
-

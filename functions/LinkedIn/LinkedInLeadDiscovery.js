@@ -21,6 +21,9 @@ const db = getFirestore();
 const REGION = "europe-west3";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
+// Used once per workspace to write that customer's LinkedIn message template.
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+const MESSAGE_TEMPLATE_MODEL = "gpt-5.4-mini";
 
 // Bantico internal admin workspace. The owner of this workspace is allowed
 // to operate customer workspaces from Admin mode.
@@ -31,8 +34,49 @@ const DEFAULT_MAX_SEARCHES = 16;
 // Number of NEW qualified LinkedIn leads to add per discovery run.
 const DEFAULT_MAX_RESULTS = 30;
 const DEFAULT_SEARCH_PAGES = 5;
-const MAX_RAW_RESULT_MULTIPLIER = 12;
-const MAX_ENRICHMENT_MULTIPLIER = 6;
+// Max candidates collected + enriched per run = maxResults * this (min 40).
+const MAX_ENRICHMENT_MULTIPLIER = 4;
+
+const QUALIFICATION_VERSION = "knowledge-segment-current-role-v6-strict-roles";
+
+// Discovery must finish before the 300s callable timeout so partial results,
+// cursors and stats are always saved.
+const RUN_TIME_BUDGET_MS = 240_000;
+
+// People rejected by the quality gate are skipped for this long, as long as
+// the targeting (roles / targets / countries) hasn't changed.
+const REJECT_TTL_MS = 60 * 24 * 60 * 60 * 1000;
+
+// When a search query has genuinely been paged through, rest it for this long
+// before starting it over from page 1.
+const SEARCH_EXHAUSTED_REST_MS = 24 * 60 * 60 * 1000;
+
+// Only treat a query as used up after reading at least this many pages in
+// total. A query that returns one short page (LinkedIn throttling / search
+// limit) is retried from page 1 on the next run instead of being parked.
+const SEARCH_EXHAUSTED_MIN_PAGES = 3;
+
+// Stop enriching after this many profile lookups fail in a row
+// (usually LinkedIn's profile-view limit on the connected account).
+const MAX_CONSECUTIVE_PROFILE_FAILURES = 5;
+
+// LinkedIn geo ids. Used before the Unipile location lookup because that
+// lookup silently fails for some countries.
+const KNOWN_LINKEDIN_GEO_IDS = {
+  "united arab emirates": "104305776",
+  "uae": "104305776",
+  "saudi arabia": "100459316",
+  "united states": "103644278",
+  "united states of america": "103644278",
+  "usa": "103644278",
+  "us": "103644278",
+  "united kingdom": "101165590",
+  "uk": "101165590",
+  "germany": "101282230",
+  "canada": "101174742",
+  "france": "105015875",
+  "india": "102713980",
+};
 
 // Continuous acquisition automation. The queue is refilled before it drops
 // below one full day of LinkedIn first-touch outreach.
@@ -41,6 +85,11 @@ const AUTOMATION_DISCOVERY_BATCH = 50;
 const AUTOMATION_WORKSPACE_SCAN_LIMIT = 100;
 const AUTOMATION_DISCOVERY_WORKSPACES_PER_RUN = 4;
 const AUTOMATION_DISCOVERY_LEASE_MS = 10 * 60 * 1000;
+
+// Keep bulk/manual connection-request runs intentionally small. A single-row
+// "Send request" still sends exactly one request.
+const LINKEDIN_CONNECTION_REQUEST_BATCH = 20;
+const LINKEDIN_CONNECTION_REQUEST_SCAN_LIMIT = 200;
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -54,6 +103,13 @@ function unique(values) {
         .filter(Boolean),
     ),
   );
+}
+
+function shortHash(value, length = 16) {
+  return createHash("sha1")
+    .update(String(value))
+    .digest("hex")
+    .slice(0, length);
 }
 
 function asStringArray(value) {
@@ -257,14 +313,28 @@ async function resolveLinkedInDiscoveryAccount(
   targetWorkspaceIds,
   { forceWorkspaceAccount = false } = {},
 ) {
+  // Always prefer the customer's own connected LinkedIn account: searches
+  // and connection requests then come from the customer (e.g. their CEO),
+  // and LinkedIn's search limits are spread across customers instead of all
+  // hitting one Bantico admin account. The admin account is only a fallback
+  // in Admin mode when the customer hasn't connected LinkedIn.
+  const targetIntegrationSnapshot =
+    await linkedinIntegrationRef(targetWorkspaceIds).get();
+
+  const targetIntegration = targetIntegrationSnapshot.exists
+    ? targetIntegrationSnapshot.data() || {}
+    : {};
+
+  const customerAccountConnected =
+    Boolean(clean(targetIntegration.accountId)) &&
+    targetIntegration.connected !== false;
+
   const usingAdminAccount =
     !forceWorkspaceAccount &&
+    !customerAccountConnected &&
     Boolean(uid) &&
     await isInternalAdmin(uid);
 
-  // In Bantico Admin mode, always search through the LinkedIn account
-  // connected to the internal admin workspace. Leads are still saved into
-  // the selected customer's workspace and use that customer's Knowledge.
   const connectionWorkspaceIds = usingAdminAccount
     ? internalAdminWorkspaceIds()
     : targetWorkspaceIds;
@@ -300,6 +370,10 @@ function leadsCollectionRef(ids) {
 
 function discoveryRunsCollectionRef(ids) {
   return workspaceRef(ids).collection("LeadDiscoveryRuns");
+}
+
+function rejectedCollectionRef(ids) {
+  return workspaceRef(ids).collection("LinkedInRejected");
 }
 
 async function isInternalAdmin(uid) {
@@ -433,11 +507,13 @@ function normalizeBusinessProfile(workspaceData = {}) {
       ...asStringArray(raw.targetingKeywords),
     ]),
 
+    // Only explicit target countries restrict LinkedIn discovery. The
+    // workspace `country` is where the customer is based, not who they sell
+    // to, so it is intentionally NOT used here (empty = worldwide).
     countries: unique([
       ...asStringArray(raw.countries),
       ...asStringArray(raw.targetCountries),
       ...asStringArray(raw.locations),
-      ...asStringArray(workspaceData.country),
     ]),
 
     decisionMakers: unique([
@@ -473,6 +549,38 @@ function hasUsefulKnowledge(profile) {
 }
 
 const ROLE_PATTERNS = [
+  // Specific leadership titles first: ROLE_PATTERNS.find() takes the first
+  // match, so these must win over the broad "director" / "manager" patterns.
+  {
+    key: "managing_director",
+    labels: ["managing director"],
+    test: /\bmanaging director\b/i,
+  },
+  {
+    key: "clinical_director",
+    labels: [
+      "medical director",
+      "clinic director",
+      "clinical director",
+      "hospital director",
+    ],
+    test: /\b(medical|clinic|clinical|hospital)\s+director\b|\bdirector of (the )?(clinic|hospital)\b/i,
+  },
+  {
+    key: "general_manager",
+    labels: ["general manager"],
+    test: /\bgeneral manager\b/i,
+  },
+  {
+    key: "practice_manager",
+    labels: ["practice manager", "clinic manager", "hospital manager"],
+    test: /\b(practice|clinic|hospital)\s+manager\b/i,
+  },
+  {
+    key: "chief_vet",
+    labels: ["chief veterinarian", "head veterinarian", "lead veterinarian"],
+    test: /\b(chief|head|lead|senior)\s+(veterinarian|vet|veterinary surgeon)\b/i,
+  },
   {
     key: "owner",
     labels: [
@@ -564,7 +672,6 @@ const ROLE_PATTERNS = [
       "centre director",
       "executive director",
       "program director",
-      "medical director",
     ],
     test:
       /\b(director|school director|preschool director|center director|centre director|executive director|program director|medical director)\b/i,
@@ -573,16 +680,29 @@ const ROLE_PATTERNS = [
     key: "manager",
     labels: [
       "manager",
-      "practice manager",
-      "general manager",
     ],
     test:
-      /\b(manager|practice manager|general manager)\b/i,
+      /\b(manager)\b/i,
   },
 ];
 
+// Staff titles that are never the buyer, even when the headline also says
+// "manager" or "lead" (e.g. "Sales Manager", "Head Veterinary Technician").
+const NON_DECISION_MAKER_TITLES =
+  /\b(technician|nurse|assistant|receptionist|intern|student|trainee|sales|marketing|account manager|business development|representative|rep|recruiter|team lead|volunteer|groomer|kennel)\b/i;
+
+// Unless the same headline also shows they own or run the business.
+const DECISION_MAKER_OVERRIDE_TITLES =
+  /\b(owner|co-owner|founder|co-founder|cofounder|ceo|managing director|medical director|clinic director|clinical director|hospital director|proprietor|managing partner)\b/i;
+
 const ORGANISATION_TARGET_WORDS =
   /\b(company|companies|business|businesses|clinic|clinics|practice|practices|agency|agencies|firm|firms|shop|shops|studio|studios|hospital|hospitals|office|offices|restaurant|restaurants|salon|salons|startup|startups|smb|smbs|enterprise|enterprises|organization|organisations|organizations)\b/i;
+
+const HEALTHCARE_TARGET_WORDS =
+  /\b(clinic|clinics|practice|practices|hospital|hospitals|veterinar\w*|vets?|dental|dentists?|medical|physio\w*|pharmac\w*|healthcare)\b/i;
+
+const VETERINARY_TARGET_WORDS =
+  /\b(veterinar\w*|vets?|animal hospital|pet clinic)\b/i;
 
 const GENERIC_TARGET_WORDS = new Set([
   "people",
@@ -597,6 +717,34 @@ const GENERIC_TARGET_WORDS = new Set([
   "organizations",
   "organisations",
 ]);
+
+// Words that describe *any* organisation. When a target also has a more
+// specific word (e.g. "veterinary"), these alone must not qualify a company,
+// otherwise every human hospital / dental clinic passes.
+const GENERIC_ORGANISATION_TOKENS = new Set([
+  "clinic",
+  "practice",
+  "hospital",
+  "center",
+  "centre",
+  "company",
+  "business",
+  "office",
+  "group",
+  "service",
+  "agency",
+  "firm",
+  "shop",
+  "studio",
+  "organization",
+  "organisation",
+]);
+
+// Role words removed from target phrases before building search keywords,
+// so "Veterinary clinic owners" + "owner" doesn't become
+// "Veterinary clinic owners owner".
+const TARGET_ROLE_WORDS =
+  /\b(owners?|founders?|co-?founders?|ceos?|directors?|managers?|partners?|operators?|who\b.*|that\b.*)/gi;
 
 function isEducationTarget(profile) {
   const customerText = [
@@ -626,7 +774,7 @@ function roleLabelsFromKnowledge(profile) {
   );
 
   if (explicit.length) {
-    return explicit.slice(0, 10);
+    return explicit.slice(0, 12);
   }
 
   const customerText = [
@@ -673,23 +821,47 @@ function roleLabelsFromKnowledge(profile) {
     }
   }
 
-  if (discovered.length) {
-    return unique(discovered).slice(0, 10);
-  }
-
   const looksLikeOrganisationTarget =
     ORGANISATION_TARGET_WORDS.test(customerText);
 
-  if (looksLikeOrganisationTarget) {
-    return [
-      "owner",
-      "founder",
-      "CEO",
-      "director",
-    ];
+  if (!discovered.length && looksLikeOrganisationTarget) {
+    discovered.push("owner", "founder", "CEO", "director");
   }
 
-  return [];
+  if (!discovered.length) {
+    return [];
+  }
+
+  // Owner-operated businesses rarely title themselves only "Owner". The
+  // people running them also use Managing Director / General Manager, and in
+  // healthcare Medical / Clinic Director or Practice Manager.
+  if (
+    discovered.includes("owner") ||
+    discovered.includes("founder")
+  ) {
+    discovered.push(
+      "managing director",
+      "general manager",
+    );
+
+    if (HEALTHCARE_TARGET_WORDS.test(customerText)) {
+      discovered.push(
+        "medical director",
+        "clinic director",
+        "hospital director",
+        "practice manager",
+      );
+    }
+  }
+
+  if (VETERINARY_TARGET_WORDS.test(customerText)) {
+    discovered.push(
+      "chief veterinarian",
+      "head veterinarian",
+    );
+  }
+
+  return unique(discovered).slice(0, 12);
 }
 
 function simplifyTargetPhrase(value) {
@@ -710,6 +882,17 @@ function simplifyTargetPhrase(value) {
   }
 
   return phrase;
+}
+
+function cleanTargetForSearch(value) {
+  return simplifyTargetPhrase(value)
+    .replace(TARGET_ROLE_WORDS, " ")
+    .toLowerCase()
+    .split(/\s+/)
+    .map((word) => singularizeSearchWord(word))
+    .filter(Boolean)
+    .join(" ")
+    .trim();
 }
 
 function targetPhrasesFromKnowledge(profile) {
@@ -736,16 +919,18 @@ function targetPhrasesFromKnowledge(profile) {
 
   for (const item of raw) {
     const phrase =
-      simplifyTargetPhrase(item);
+      cleanTargetForSearch(item);
 
     if (!phrase) continue;
 
-    const lower =
-      phrase.toLowerCase();
-
     if (
-      GENERIC_TARGET_WORDS.has(lower)
+      GENERIC_TARGET_WORDS.has(phrase)
     ) {
+      continue;
+    }
+
+    // Broad industry buckets like "healthcare & wellness" pull everyone.
+    if (phrase.includes("&")) {
       continue;
     }
 
@@ -794,10 +979,6 @@ function educationSearchesFromKnowledge(profile) {
 
   const searches = [];
 
-  // Respect the actual customer segments in Knowledge instead of collapsing
-  // all education organisations into the generic keyword "school". When
-  // preschool is explicitly listed, search that segment first so it cannot be
-  // crowded out by broad K-12 results.
   if (explicitlyTargetsPreschool) {
     searches.push(
       "preschool director",
@@ -855,16 +1036,16 @@ function buildSearchStrategy(profile) {
     targets.length &&
     roles.length
   ) {
-    // Search the most buyer-like role/target combinations first instead of
-    // pairing two arrays by index and accidentally missing the best roles.
-    for (const role of roles.slice(0, 6)) {
+    // Bare target searches first (largest pools, filtered by location), then
+    // role x target combinations. No bare role searches like "owner": without
+    // a target they return random people worldwide.
+    searches.push(...targets);
+
+    for (const role of roles.slice(0, 8)) {
       for (const target of targets.slice(0, 3)) {
         searches.push(`${target} ${role}`);
       }
     }
-
-    searches.push(...roles);
-    searches.push(...targets);
   } else if (targets.length) {
     searches.push(...targets);
   } else if (roles.length) {
@@ -1032,8 +1213,21 @@ function headlineMatchesTarget(headline, targets) {
     const words =
       tokenizeTarget(target);
 
+    const specificWords =
+      words.filter(
+        (word) =>
+          !GENERIC_ORGANISATION_TOKENS.has(
+            singularizeSearchWord(word),
+          ),
+      );
+
+    const wordsToCheck =
+      specificWords.length
+        ? specificWords
+        : words;
+
     if (
-      words.some((word) => {
+      wordsToCheck.some((word) => {
         const singular =
           singularizeSearchWord(word);
 
@@ -1115,6 +1309,39 @@ const US_STATE_ABBREVIATIONS = new Set([
   "sd","tn","tx","ut","vt","va","wa","wv","wi","wy","dc",
 ]);
 
+// City / emirate names people use instead of the country name.
+const COUNTRY_LOCATION_ALIASES = {
+  "united arab emirates": [
+    "uae",
+    "dubai",
+    "abu dhabi",
+    "sharjah",
+    "ajman",
+    "ras al khaimah",
+    "fujairah",
+    "umm al quwain",
+    "al ain",
+  ],
+  "saudi arabia": [
+    "ksa",
+    "riyadh",
+    "jeddah",
+    "dammam",
+    "khobar",
+    "mecca",
+    "makkah",
+    "medina",
+  ],
+  "qatar": ["doha"],
+  "united kingdom": [
+    "uk",
+    "england",
+    "scotland",
+    "wales",
+    "london",
+  ],
+};
+
 function normalizeLocationText(value) {
   return clean(value)
     .toLowerCase()
@@ -1178,8 +1405,15 @@ function locationMatchesCountries(location, countries) {
       );
     }
 
-    return value.includes(
-      normalizedCountry,
+    if (value.includes(normalizedCountry)) {
+      return true;
+    }
+
+    const aliases =
+      COUNTRY_LOCATION_ALIASES[normalizedCountry] || [];
+
+    return aliases.some((alias) =>
+      new RegExp(`\\b${alias}\\b`, "i").test(value),
     );
   });
 }
@@ -1352,25 +1586,25 @@ function calculateMatch({
       ? companyData
       : {};
 
-  // IMPORTANT: role qualification is based on the CURRENT role/headline only.
-  // We intentionally do not scan the About/summary text because a person can
-  // mention an old "principal" or "director" role there and become a false lead.
+  // Role qualification is based on the CURRENT role/headline only.
   const roleText =
     currentRoleQualificationText(
       item,
       safeProfileData,
     );
 
+  const staffOnlyTitle =
+    NON_DECISION_MAKER_TITLES.test(roleText) &&
+    !DECISION_MAKER_OVERRIDE_TITLES.test(roleText);
+
   const roleMatch =
+    !staffOnlyTitle &&
     headlineHasRole(
       roleText,
       strategy.roles,
     );
 
   // Target qualification is based on the CURRENT employer/company context.
-  // For education buyers we use a stricter organisation gate so "education"
-  // employees, university staff, consultants, teachers, etc. do not pass just
-  // because their profile contains the word "school".
   const companyText =
     currentCompanyQualificationText(
       item,
@@ -1418,8 +1652,6 @@ function calculateMatch({
   if (roleMatch) score += 40;
   if (countryMatch) score += 5;
 
-  // If Knowledge explicitly includes preschool/childcare, rank those exact
-  // organisations above broad K-12 school results while keeping both valid.
   if (
     strategy.preschoolTarget &&
     targetSegment === "preschool"
@@ -1470,6 +1702,7 @@ function calculateMatch({
     countryMatch,
     roleText,
     companyText,
+    actualLocation,
     targetSegment,
     whyTheyMatch:
       reasons.join(" "),
@@ -1518,8 +1751,20 @@ async function resolveLocationIds(
   countries,
 ) {
   const ids = [];
+  const failures = [];
 
   for (const country of countries.slice(0, 3)) {
+    const normalizedCountry =
+      normalizeLocationText(country);
+
+    const knownId =
+      KNOWN_LINKEDIN_GEO_IDS[normalizedCountry];
+
+    if (knownId) {
+      ids.push(knownId);
+      continue;
+    }
+
     const query = new URLSearchParams({
       account_id: accountId,
       type: "LOCATION",
@@ -1539,6 +1784,7 @@ async function resolveLocationIds(
         response.status,
         body,
       );
+      failures.push(`${country}: HTTP ${response.status}`);
       continue;
     }
 
@@ -1548,45 +1794,25 @@ async function resolveLocationIds(
         ? body
         : [];
 
-    const normalizedCountry =
-      normalizeLocationText(country);
+    const labelOf = (item) =>
+      normalizeLocationText(
+        item.title ||
+        item.name ||
+        item.text ||
+        item.label,
+      );
 
     const best =
-      items.find((item) => {
-        const label =
-          normalizeLocationText(
-            item.title ||
-            item.name ||
-            item.text ||
-            item.label,
-          );
-
-        if (
-          normalizedCountry === "united states" ||
-          normalizedCountry === "united states of america" ||
-          normalizedCountry === "usa" ||
-          normalizedCountry === "us"
-        ) {
-          return (
-            label === "united states" ||
-            label === "united states of america" ||
-            label === "usa"
-          );
-        }
-
-        return (
-          label === normalizedCountry ||
-          label.includes(
-            normalizedCountry,
-          )
-        );
-      });
+      items.find((item) => labelOf(item) === normalizedCountry) ||
+      items.find((item) => labelOf(item).startsWith(normalizedCountry));
 
     if (!best) {
       console.warn(
         "No exact LinkedIn country parameter found",
         country,
+        items.map(labelOf).slice(0, 5),
       );
+      failures.push(`${country}: no match`);
       continue;
     }
 
@@ -1599,11 +1825,14 @@ async function resolveLocationIds(
       typeof id === "string" ||
       typeof id === "number"
     ) {
-      ids.push(id);
+      ids.push(String(id));
     }
   }
 
-  return Array.from(new Set(ids));
+  return {
+    ids: Array.from(new Set(ids)),
+    failures,
+  };
 }
 
 async function searchClassicPeople({
@@ -1651,9 +1880,21 @@ async function searchClassicPeople({
 
     throw new HttpsError(
       "unavailable",
-      "LinkedIn search failed.",
+      `LinkedIn search failed (${result.response.status}): ${unipileRequestErrorText(result.body, result.response.status)}`,
     );
   }
+
+  const paging =
+    result.body?.paging &&
+    typeof result.body.paging === "object"
+      ? result.body.paging
+      : {};
+
+  const total = Number(
+    paging.total_count ??
+    paging.total ??
+    result.body?.total_count,
+  );
 
   return {
     items: Array.isArray(result.body?.items)
@@ -1661,19 +1902,26 @@ async function searchClassicPeople({
       : [],
     cursor: clean(
       result.body?.cursor ||
-      result.body?.next_cursor,
+      result.body?.next_cursor ||
+      paging.cursor,
     ),
+    total: Number.isFinite(total) ? total : null,
   };
 }
 
+// Resumable: starts from `startCursor` and returns the cursor for the next
+// run, so repeated runs go deeper instead of re-reading pages 1-5 forever.
 async function searchClassicPeoplePages({
   accountId,
   keywords,
   locationIds,
+  startCursor = "",
   maxPages = DEFAULT_SEARCH_PAGES,
 }) {
   const items = [];
-  let cursor = "";
+  let cursor = startCursor;
+  let pages = 0;
+  let total = null;
 
   for (
     let page = 0;
@@ -1688,16 +1936,27 @@ async function searchClassicPeoplePages({
         cursor,
       });
 
+    pages += 1;
     items.push(...result.items);
 
-    if (!result.cursor) {
-      break;
+    if (total === null && result.total !== null) {
+      total = result.total;
     }
 
     cursor = result.cursor;
+
+    if (!cursor || !result.items.length) {
+      cursor = result.items.length ? cursor : "";
+      break;
+    }
   }
 
-  return items;
+  return {
+    items,
+    nextCursor: cursor,
+    pages,
+    total,
+  };
 }
 
 
@@ -1750,15 +2009,15 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
     clean(item.id) ||
     clean(item.provider_id);
 
-  if (!identifier) return null;
+  if (!identifier) {
+    return { profile: null, status: 0, error: "missing_identifier" };
+  }
 
   const query = new URLSearchParams({
     account_id: accountId,
     notify: "false",
   });
 
-  // Preview sections give Bantico enough context for qualification and the
-  // lead details drawer without requesting every full LinkedIn section.
   query.append("linkedin_sections", "*_preview");
 
   try {
@@ -1772,17 +2031,25 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
         identifier,
         response.status,
       );
-      return null;
+      return {
+        profile: null,
+        status: response.status,
+        error: unipileRequestErrorText(body, response.status),
+      };
     }
 
-    return body;
+    return { profile: body, status: response.status, error: "" };
   } catch (error) {
     console.warn(
       "Unipile LinkedIn profile enrichment error",
       identifier,
       error instanceof Error ? error.message : error,
     );
-    return null;
+    return {
+      profile: null,
+      status: 0,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -2046,7 +2313,7 @@ function normalizedLeadFromItem({
       match.whyTheyMatch ||
       "Matched the workspace LinkedIn targeting.",
     qualificationVersion:
-      "knowledge-segment-current-role-v3",
+      QUALIFICATION_VERSION,
     qualityGatePassed: true,
 
     matchedSearchQuery: searchQuery,
@@ -2123,6 +2390,1223 @@ async function saveLead(ids, leadId, leadData) {
   };
 }
 
+function searchCursorKey(searchQuery, locationIds) {
+  return shortHash(
+    `${clean(searchQuery).toLowerCase()}|${locationIds.slice().sort().join(",")}`,
+  );
+}
+
+function strategyKeyFor(strategy, profile) {
+  return shortHash(
+    JSON.stringify({
+      v: QUALIFICATION_VERSION,
+      roles: strategy.roles.map((role) => role.toLowerCase()).sort(),
+      targets: strategy.targets.map((target) => target.toLowerCase()).sort(),
+      countries: profile.countries.map((country) => country.toLowerCase()).sort(),
+      education: strategy.educationTarget,
+    }),
+  );
+}
+
+async function loadRejectedIds(ids, strategyKey) {
+  try {
+    const snapshot = await rejectedCollectionRef(ids)
+      .where("rejectedAtMs", ">", Date.now() - REJECT_TTL_MS)
+      .get();
+
+    return new Set(
+      snapshot.docs
+        .filter((document) =>
+          clean(document.data()?.strategyKey) === strategyKey,
+        )
+        .map((document) => document.id),
+    );
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Discovery] could not load rejected candidates",
+      error instanceof Error ? error.message : error,
+    );
+    return new Set();
+  }
+}
+
+function diagnoseEmptyRun({ stats, rawCandidateCount, locationFilterApplied, countries }) {
+  if (stats.profileLookupsBlocked) {
+    return {
+      reason: "profile_lookups_blocked",
+      message:
+        `LinkedIn stopped returning profiles for the connected account (${stats.lastProfileError || "no details"}). This is usually LinkedIn's profile-view limit. Try again later or connect another LinkedIn account.`,
+    };
+  }
+
+  if (stats.exhaustedAllSearches) {
+    return {
+      reason: "searches_exhausted",
+      message:
+        "Every LinkedIn search for this Knowledge has been fully used up. Add more countries, decision-maker roles or target customers in Knowledge to find new people.",
+    };
+  }
+
+  if (
+    stats.searchesRun >= 3 &&
+    stats.totalSearchItems <= stats.searchesRun * 2
+  ) {
+    return {
+      reason: "search_results_empty",
+      message:
+        `LinkedIn returned only ${stats.totalSearchItems} people across ${stats.searchesRun} searches${locationFilterApplied ? "" : " (without a location filter)"}. The connected LinkedIn account has most likely hit LinkedIn's monthly search limit. Upgrade that account to Premium / Sales Navigator or connect another account.`,
+    };
+  }
+
+  if (rawCandidateCount > 0 && stats.enriched > 0) {
+    return {
+      reason: "all_rejected",
+      message:
+        `LinkedIn found ${stats.enriched} new people but none passed the filter (wrong role: ${stats.rejected_role}, wrong company: ${stats.rejected_target}, outside ${countries.join(", ") || "target countries"}: ${stats.rejected_country}). Check the decision-maker roles and countries in Knowledge.`,
+    };
+  }
+
+  if (rawCandidateCount === 0 && stats.existingSkipped + stats.rejectedSkipped > 0) {
+    return {
+      reason: "only_known_people",
+      message:
+        `All ${stats.existingSkipped + stats.rejectedSkipped} people LinkedIn returned were already in Leads or already rejected. Run again to go deeper into the results, or widen Knowledge.`,
+    };
+  }
+
+  if (stats.stoppedByTimeBudget) {
+    return {
+      reason: "time_budget",
+      message:
+        "LinkedIn discovery ran out of time before finding new leads. Run again — it continues where it stopped.",
+    };
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// LinkedIn follow-up message (step 2)
+//
+// Outreach is two steps: (1) connection request without a note, (2) this
+// message, sent only after the lead accepts. The text is built per workspace
+// so every customer gets their own message:
+//   workspace.linkedinOutreach.messageTemplate                 (decision makers)
+//   workspace.linkedinOutreach.messageTemplateNonDecisionMaker (everyone else, optional)
+// Placeholders: {{firstName}}, {{companyName}}, {{offering}}.
+// Without a template, a founder-voice default is built from Knowledge.
+// ---------------------------------------------------------------------------
+
+const FOLLOW_UP_DECISION_MAKER_TITLES =
+  /\b(owner|co-owner|founder|co-founder|cofounder|ceo|proprietor|president|managing director|medical director|clinic director|clinical director|hospital director|executive director|general manager|practice manager|clinic manager|managing partner|partner|principal|head of school)\b/i;
+
+const FOLLOW_UP_ALREADY_SENT_STATUSES = new Set([
+  "sent",
+  "message_sent",
+  "dm_sent",
+  "replied",
+  "interested",
+  "qualified",
+  "meeting",
+  "booked",
+  "excluded",
+]);
+
+function linkedInFollowUpAlreadySent(data = {}) {
+  const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
+
+  return (
+    FOLLOW_UP_ALREADY_SENT_STATUSES.has(status) ||
+    Boolean(data.linkedinFollowUpSentAt) ||
+    Boolean(data.lastOutgoingMessageAt) ||
+    Boolean(clean(data.unipileMessageId))
+  );
+}
+
+function followUpFirstName(lead = {}) {
+  const first = clean(lead.firstName).replace(/^(dr\.?|prof\.?)$/i, "");
+  const fromDisplay = clean(lead.displayName)
+    .replace(/^(dr\.?|prof\.?)\s+/i, "")
+    .split(/\s+/)[0];
+  const name = first || fromDisplay || "";
+
+  if (!name || /prospect/i.test(name)) return "";
+
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+function followUpCompanyName(lead = {}) {
+  const raw =
+    clean(lead.companyName) ||
+    clean(lead.facilityName) ||
+    clean(lead.sourceFacilityName);
+
+  // "Polish Vets - Independent Veterinary Practice" -> "Polish Vets"
+  const cleaned = raw
+    .split(/\s+[-–—|·•]\s+|\s*[|·•]\s*/)[0]
+    .replace(/\s*\((.*?)\)\s*/g, " ")
+    .replace(/\b(ltd|llc|inc|gmbh|l\.l\.c|fz[-\s]?llc|fze|co)\.?$/i, "")
+    .replace(/[,\s]+$/g, "")
+    .trim();
+
+  return cleaned && cleaned.length <= 40 ? cleaned : "";
+}
+
+function firstSentence(value, maxLength = 220) {
+  const text = clean(value).replace(/\s+/g, " ");
+  if (!text) return "";
+
+  const sentence = (text.match(/^.*?[.!?](\s|$)/) || [text])[0].trim();
+  if (sentence.length <= maxLength) {
+    return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+  }
+
+  return `${sentence.slice(0, maxLength).replace(/\s+\S*$/, "")}.`;
+}
+
+function fillMessageTemplate(template, vars) {
+  return template
+    .replace(/\{\{\s*(\w+)\s*\}\}/g, (_, key) => vars[key] ?? "")
+    .replace(/,\s*([.!?])/g, "$1") // "Thanks for connecting, ." -> "Thanks for connecting."
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+function linkedInOutreachConfig(workspaceData = {}) {
+  const raw =
+    workspaceData.linkedinOutreach &&
+    typeof workspaceData.linkedinOutreach === "object"
+      ? workspaceData.linkedinOutreach
+      : {};
+
+  return {
+    messageTemplate: clean(raw.messageTemplate),
+    messageTemplateNonDecisionMaker: clean(raw.messageTemplateNonDecisionMaker),
+    // How the company should be named in messages, e.g. "smoll AI".
+    companyName: clean(raw.companyName),
+  };
+}
+
+function buildLinkedInFollowUpMessage(workspaceData = {}, lead = {}) {
+  const config = linkedInOutreachConfig(workspaceData);
+  const profile = normalizeBusinessProfile(workspaceData);
+
+  const firstName = followUpFirstName(lead);
+  const company = followUpCompanyName(lead);
+  const website =
+    workspaceData.linkedinOutreach &&
+    typeof workspaceData.linkedinOutreach === "object" &&
+    workspaceData.linkedinOutreach.websiteSnapshot &&
+    typeof workspaceData.linkedinOutreach.websiteSnapshot === "object"
+      ? workspaceData.linkedinOutreach.websiteSnapshot
+      : {};
+
+  const offering =
+    config.companyName ||
+    clean(profile.offering) ||
+    clean(website.siteName) ||
+    "our company";
+
+  const roleText = [clean(lead.jobTitle), clean(lead.headline)]
+    .filter(Boolean)
+    .join(" ");
+
+  const isDecisionMaker = FOLLOW_UP_DECISION_MAKER_TITLES.test(roleText);
+
+  const template =
+    (!isDecisionMaker && config.messageTemplateNonDecisionMaker) ||
+    config.messageTemplate;
+
+  if (template) {
+    return fillMessageTemplate(template, {
+      firstName,
+      companyName: company || "your team",
+      offering,
+    });
+  }
+
+  const greeting = firstName
+    ? `Thanks for connecting, ${firstName}.`
+    : "Thanks for connecting.";
+
+  const pitch = firstSentence(profile.description || website.description)
+    .replace(/^[^.!?]{1,60}?\s+(is|are)\s+/i, "It's ");
+
+  return [
+    greeting,
+    `I'm the founder of ${offering}.${pitch ? ` ${pitch}` : ""}`,
+    isDecisionMaker
+      ? "If it sounds relevant, happy to send over a short overview."
+      : "If it sounds relevant for your team, happy to send over a short overview.",
+  ].join("\n\n");
+}
+
+const WEBSITE_SNAPSHOT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function decodeHtmlEntities(value) {
+  return String(value || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .trim();
+}
+
+function readMetaTag(html, key) {
+  const patterns = [
+    new RegExp(`<meta[^>]+(?:name|property)=["']${key}["'][^>]*content=["']([^"']+)["']`, "i"),
+    new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]*(?:name|property)=["']${key}["']`, "i"),
+  ];
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+    if (match) return decodeHtmlEntities(match[1]);
+  }
+
+  return "";
+}
+
+// Reads the customer's own website so the LinkedIn message can say what the
+// company does even when Knowledge has no description. Cached on the
+// workspace (linkedinOutreach.websiteSnapshot) for 7 days.
+async function ensureWebsiteSnapshot(ids, workspaceData = {}) {
+  const profile = normalizeBusinessProfile(workspaceData);
+  const rawUrl = clean(profile.websiteUrl);
+
+  if (!rawUrl) return workspaceData;
+
+  const outreach =
+    workspaceData.linkedinOutreach &&
+    typeof workspaceData.linkedinOutreach === "object"
+      ? workspaceData.linkedinOutreach
+      : {};
+
+  const cached =
+    outreach.websiteSnapshot && typeof outreach.websiteSnapshot === "object"
+      ? outreach.websiteSnapshot
+      : null;
+
+  if (
+    cached &&
+    cached.url === rawUrl &&
+    Date.now() - Number(cached.fetchedAtMs || 0) < WEBSITE_SNAPSHOT_TTL_MS
+  ) {
+    return workspaceData;
+  }
+
+  const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  let snapshot = { url: rawUrl, fetchedAtMs: Date.now(), siteName: "", description: "" };
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { "user-agent": "Mozilla/5.0 (compatible; BanticoBot/1.0)" },
+    });
+    clearTimeout(timer);
+
+    if (response.ok) {
+      const html = (await response.text()).slice(0, 300_000);
+      const title = decodeHtmlEntities((html.match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1]);
+
+      snapshot = {
+        ...snapshot,
+        siteName:
+          readMetaTag(html, "og:site_name") ||
+          clean(title.split(/\s+[|–—-]\s+/)[0]),
+        description:
+          readMetaTag(html, "description") ||
+          readMetaTag(html, "og:description"),
+      };
+    }
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Outreach] website snapshot failed",
+      url,
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  await workspaceRef(ids)
+    .set({ linkedinOutreach: { websiteSnapshot: snapshot } }, { merge: true })
+    .catch(() => {});
+
+  return {
+    ...workspaceData,
+    linkedinOutreach: { ...outreach, websiteSnapshot: snapshot },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Per-workspace message template, written once by AI from the customer's own
+// website + Knowledge. Saved on the workspace as linkedinOutreach.messageTemplate
+// with messageTemplateSource = "ai". A template written by hand (no source or
+// any other source) is never overwritten.
+// ---------------------------------------------------------------------------
+
+const MESSAGE_TEMPLATE_EXAMPLE =
+  "Hi {{firstName}}, thanks for connecting! I run smoll, we build software that helps vet clinics turn more enquiries into bookings. How does {{companyName}} handle new client enquiries at the moment?";
+
+function messageTemplateKnowledgeKey(workspaceData = {}) {
+  const profile = normalizeBusinessProfile(workspaceData);
+  const website =
+    workspaceData.linkedinOutreach?.websiteSnapshot || {};
+
+  return shortHash(
+    JSON.stringify({
+      v: 2,
+      o: profile.offering,
+      d: profile.description,
+      t: profile.targetCustomers,
+      p: profile.customerProblems,
+      w: website.description || "",
+      n: clean(workspaceData.linkedinOutreach?.companyName),
+    }),
+  );
+}
+
+function isUsableMessageTemplate(template) {
+  const text = clean(template);
+  const words = text.split(/\s+/).filter(Boolean).length;
+
+  return (
+    text.includes("{{firstName}}") &&
+    text.length >= 60 &&
+    text.length <= 400 &&
+    words <= 60 &&
+    !/[—–]/.test(text) &&
+    !/\b(never show|lose|losing|lost|miss(ing)?|fail(ing)?|struggl\w*|waste\w*)\b/i.test(text) &&
+    !/\b(leverage|synergy|revolutioniz|cutting-edge|game-changer|streamline|unlock)\w*/i.test(text)
+  );
+}
+
+async function writeMessageTemplateWithAI(workspaceData = {}) {
+  const profile = normalizeBusinessProfile(workspaceData);
+  const config = linkedInOutreachConfig(workspaceData);
+  const website = workspaceData.linkedinOutreach?.websiteSnapshot || {};
+
+  const companyName =
+    config.companyName ||
+    clean(profile.offering) ||
+    clean(website.siteName);
+
+  const context = {
+    companyName,
+    description: profile.description,
+    websiteDescription: website.description || "",
+    targetCustomers: profile.targetCustomers.slice(0, 6),
+    problemsTheySolve: profile.customerProblems.slice(0, 6),
+    industry: profile.industry,
+    websiteUrl: profile.websiteUrl,
+  };
+
+  const instructions = [
+    "You write the first LinkedIn message a founder sends right after someone accepts their connection request.",
+    "It must sound like a real person typing quickly on their phone, not like marketing or AI.",
+    "",
+    "Format, one short paragraph, max 40 words:",
+    "1. \"Hi {{firstName}}, thanks for connecting!\"",
+    "2. \"I run <company>, we <plain words for what they do> for <who they sell to>.\" Use simple everyday words (e.g. \"we build software for vet clinics\", \"we help dental practices fill empty chairs\").",
+    "3. One short, friendly, curious question about how they currently handle the thing the company helps with, with {{companyName}} as the subject (e.g. \"How does {{companyName}} handle new client enquiries at the moment?\" or \"How are tour bookings working for {{companyName}} right now?\").",
+    "   The question must be warm and neutral. Never imply they are failing, losing, struggling or doing something wrong.",
+    "",
+    "Rules:",
+    "- Keep the placeholders {{firstName}} and {{companyName}} exactly as written.",
+    "- The question must make sense if {{companyName}} is replaced by \"your team\".",
+    "- No buzzwords (infrastructure, platform, AI-powered, solution, streamline, leverage, workflows).",
+    "- No em dashes, no emojis, no links, no call or meeting request, no \"overview\".",
+    "- No negative or pushy words in the question (lose, losing, never, miss, missing, fail, struggle, problem, pain, waste).",
+    "- Only one exclamation mark (after connecting).",
+    "- Use the company name exactly as given.",
+    "",
+    `Example for a vet clinic software company: ${MESSAGE_TEMPLATE_EXAMPLE}`,
+    "",
+    'Reply with JSON only: {"template": "..."}',
+  ].join("\n");
+
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model: MESSAGE_TEMPLATE_MODEL,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: JSON.stringify(context) },
+      ],
+    }),
+  });
+
+  const body = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(
+      `OpenAI ${response.status}: ${body?.error?.message || "request failed"}`,
+    );
+  }
+
+  let template = "";
+
+  try {
+    template = clean(
+      JSON.parse(body?.choices?.[0]?.message?.content || "{}").template,
+    );
+  } catch {
+    template = "";
+  }
+
+  return isUsableMessageTemplate(template) ? template : "";
+}
+
+// Makes sure the workspace has a message template. Hand-written templates are
+// kept. AI templates are rewritten only when the customer's Knowledge/website
+// changes.
+async function ensureWorkspaceMessageTemplate(ids, workspaceData = {}) {
+  const outreach =
+    workspaceData.linkedinOutreach &&
+    typeof workspaceData.linkedinOutreach === "object"
+      ? workspaceData.linkedinOutreach
+      : {};
+
+  const existing = clean(outreach.messageTemplate);
+  const isAiTemplate = clean(outreach.messageTemplateSource) === "ai";
+
+  // Hand-written template: always wins.
+  if (existing && !isAiTemplate) {
+    return workspaceData;
+  }
+
+  const knowledgeKey = messageTemplateKnowledgeKey(workspaceData);
+
+  if (existing && outreach.messageTemplateKnowledgeKey === knowledgeKey) {
+    return workspaceData;
+  }
+
+  const template = await writeMessageTemplateWithAI(workspaceData);
+
+  if (!template) {
+    console.warn(
+      "[LinkedIn Outreach] AI template was not usable; keeping fallback",
+      ids,
+    );
+    return workspaceData;
+  }
+
+  const fields = {
+    messageTemplate: template,
+    messageTemplateSource: "ai",
+    messageTemplateKnowledgeKey: knowledgeKey,
+    messageTemplateGeneratedAtMs: Date.now(),
+  };
+
+  await workspaceRef(ids).set(
+    { linkedinOutreach: fields },
+    { merge: true },
+  );
+
+  return {
+    ...workspaceData,
+    linkedinOutreach: { ...outreach, ...fields },
+  };
+}
+
+function linkedInMessageVersionKey(workspaceData = {}) {
+  const config = linkedInOutreachConfig(workspaceData);
+  const profile = normalizeBusinessProfile(workspaceData);
+
+  return shortHash(
+    JSON.stringify({
+      v: 1,
+      t: config.messageTemplate,
+      n: config.messageTemplateNonDecisionMaker,
+      c: config.companyName,
+      closing: 3,
+      w:
+        workspaceData.linkedinOutreach?.websiteSnapshot?.description || "",
+      o: profile.offering,
+      d: firstSentence(profile.description),
+    }),
+  );
+}
+
+function followUpMessageFields(workspaceData, lead) {
+  return {
+    outreachMessage: buildLinkedInFollowUpMessage(workspaceData, lead),
+    outreachMessageVersion: linkedInMessageVersionKey(workspaceData),
+    outreachMessageSource: "workspace_follow_up_v1",
+    outreachSequence: "connection_request_then_message",
+  };
+}
+
+// Regenerate step-2 messages on existing LinkedIn leads that haven't been
+// messaged yet (e.g. after the customer's template or Knowledge changed).
+async function refreshPendingLinkedInFollowUpMessages(ids, workspaceData, leadDocs) {
+  const version = linkedInMessageVersionKey(workspaceData);
+  const updates = [];
+
+  for (const document of leadDocs) {
+    const data = document.data() || {};
+    const source = clean(data.platform || data.source).toLowerCase();
+
+    if (source !== "linkedin" || linkedInFollowUpAlreadySent(data)) {
+      continue;
+    }
+
+    const fields = followUpMessageFields(workspaceData, data);
+
+    if (
+      data.outreachMessage === fields.outreachMessage &&
+      data.outreachMessageVersion === version
+    ) {
+      continue;
+    }
+
+    updates.push({ ref: document.ref, fields });
+  }
+
+  for (let index = 0; index < updates.length; index += 400) {
+    const batch = db.batch();
+
+    updates.slice(index, index + 400).forEach(({ ref, fields }) => {
+      batch.set(
+        ref,
+        {
+          ...fields,
+          outreachMessageGeneratedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    });
+
+    await batch.commit();
+  }
+
+  return updates.length;
+}
+
+// ---------------------------------------------------------------------------
+// Reddit / X first-contact DM (no connection step on these platforms).
+// Same idea as LinkedIn: one template per workspace, written once by AI from
+// the customer's website + Knowledge, stored at
+//   workspace.<platform>Outreach.messageTemplate
+// Placeholders: {{username}}, {{firstName}}, {{subreddit}}, {{postTitle}}.
+// A hand-written template (messageTemplateSource !== "ai") always wins.
+// ---------------------------------------------------------------------------
+
+// Reddit is NOT handled here anymore. Reddit first-touch openers are written
+// per lead by refreshRedditLeadOutreachMessages in
+// Reddit/redditOutreach/runCampaignOutreach.js, with the same rules and
+// safety check the Reddit sender uses, so preview === what gets sent.
+const DM_PLATFORMS = ["x"];
+
+const DM_TEMPLATE_EXAMPLES = {
+  reddit:
+    "Hey {{username}}, saw your post in r/{{subreddit}} about {{postTopic}}. I run smoll, we build software that helps vet clinics turn more enquiries into bookings. How are you handling new client enquiries at the moment?",
+  x:
+    "Hey {{firstName}}, saw your post about {{postTopic}}. I run smoll, we build software that helps vet clinics turn more enquiries into bookings. How are you handling new client enquiries at the moment?",
+};
+
+const POST_TOPIC_BATCH_SIZE = 20;
+const POST_TOPIC_MAX_PER_REFRESH = 60;
+
+function leadPlatform(data = {}) {
+  const platform = clean(data.platform || data.source).toLowerCase();
+  if (platform) return platform;
+  if (data.imported === true) return "imported";
+  return "reddit";
+}
+
+function dmOutreachField(platform) {
+  return `${platform}Outreach`;
+}
+
+function dmOutreachConfig(workspaceData = {}, platform) {
+  const raw =
+    workspaceData[dmOutreachField(platform)] &&
+    typeof workspaceData[dmOutreachField(platform)] === "object"
+      ? workspaceData[dmOutreachField(platform)]
+      : {};
+
+  return {
+    messageTemplate: clean(raw.messageTemplate),
+    messageTemplateSource: clean(raw.messageTemplateSource),
+    messageTemplateKnowledgeKey: clean(raw.messageTemplateKnowledgeKey),
+  };
+}
+
+function dmLeadUsername(lead = {}, platform) {
+  const raw =
+    platform === "x"
+      ? clean(lead.xUsername || lead.twitterUsername || lead.username)
+      : clean(lead.redditUsername || lead.username);
+
+  const name = raw.replace(/^u\//i, "").replace(/^@/, "");
+  if (!name || /^unknown/i.test(name)) return "";
+  return platform === "x" ? `@${name}` : `u/${name}`;
+}
+
+function dmLeadFirstName(lead = {}, platform) {
+  const display = clean(lead.displayName || lead.authorDisplayName);
+  const first = display.split(/\s+/)[0] || "";
+  // Only use a real-looking first name, otherwise fall back to the handle.
+  if (/^[A-Za-zÀ-ž'-]{2,20}$/.test(first)) {
+    return first.charAt(0).toUpperCase() + first.slice(1);
+  }
+  return dmLeadUsername(lead, platform) || "there";
+}
+
+function dmLeadEvidence(lead = {}) {
+  const evidence = Array.isArray(lead.evidence) ? lead.evidence : [];
+  const best = evidence.find((item) => item && typeof item === "object") || {};
+
+  const subreddit = clean(
+    best.subreddit || lead.subreddit || lead.sourceSubreddit,
+  ).replace(/^r\//i, "");
+
+  let postTitle = clean(
+    best.title || lead.sourceTitle || lead.sourcePostTitle,
+  );
+  if (postTitle.length > 70) postTitle = "";
+
+  return { subreddit, postTitle };
+}
+
+function fillDmTemplate(template, vars) {
+  return template
+    .replace(/\{\{\s*(\w+)\s*\}\}/g, (_, key) => vars[key] ?? "")
+    // Clean up phrases left empty by a missing placeholder.
+    .replace(/\s+in r\/(?=[\s.,!?])/g, "")
+    .replace(/\s+about ""/g, "")
+    .replace(/\s+about(?=\s*[.,!?])/g, "")
+    .replace(/\s+([.,!?])/g, "$1")
+    .replace(/,\s*([.!?])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+function buildDmMessage(workspaceData = {}, lead = {}, platform) {
+  const config = dmOutreachConfig(workspaceData, platform);
+  const profile = normalizeBusinessProfile(workspaceData);
+  const website = workspaceData.linkedinOutreach?.websiteSnapshot || {};
+  const offering =
+    clean(workspaceData.linkedinOutreach?.companyName) ||
+    clean(profile.offering) ||
+    clean(website.siteName) ||
+    "our company";
+
+  const { subreddit, postTitle } = dmLeadEvidence(lead);
+  const postTopic = clean(lead.outreachPostTopic);
+
+  const vars = {
+    username: dmLeadUsername(lead, platform) || "there",
+    firstName: dmLeadFirstName(lead, platform),
+    subreddit,
+    postTitle,
+    postTopic,
+    offering,
+  };
+
+  if (config.messageTemplate) {
+    let filled = fillDmTemplate(config.messageTemplate, vars);
+
+    // Older templates have no {{postTopic}} slot: add the topic right after
+    // "saw your post (in r/...)" so every DM still references their post.
+    if (postTopic && !/\{\{\s*postTopic\s*\}\}/.test(config.messageTemplate)) {
+      filled = filled.replace(
+        /(saw your (?:post|comment)(?: in r\/[A-Za-z0-9_]+)?)(?=[.,!?])/i,
+        `$1 about ${postTopic}`,
+      );
+    }
+
+    return filled;
+  }
+
+  const escapedOffering = offering.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pitch = firstSentence(profile.description || website.description)
+    .replace(/^[^.!?]{1,60}?\s+(is|are)\s+/i, "it's ")
+    // "Get Nexus brings ..." -> "it brings ..."
+    .replace(new RegExp(`^${escapedOffering}\\s+`, "i"), "it ");
+
+  const about = postTopic ? ` about ${postTopic}` : "";
+  const opener =
+    platform === "reddit" && subreddit
+      ? `Hey ${vars.username}, saw your post in r/${subreddit}${about}.`
+      : `Hey ${vars.firstName}, saw your post${about}.`;
+
+  return [
+    opener,
+    `I run ${offering}${pitch ? `, ${pitch.replace(/\.$/, "")}` : ""}.`,
+    "Happy to share how it works if it's useful.",
+  ].join(" ");
+}
+
+function dmTemplateKnowledgeKey(workspaceData = {}, platform) {
+  return `${platform}:v2:${messageTemplateKnowledgeKey(workspaceData)}`;
+}
+
+// One short phrase per lead about what they actually posted, written by AI in
+// batches (20 leads per call) and saved on the lead as outreachPostTopic.
+function dmLeadPostText(lead = {}) {
+  const evidence = Array.isArray(lead.evidence) ? lead.evidence : [];
+  const best = evidence.find((item) => item && typeof item === "object") || {};
+  const title = clean(best.title || lead.sourceTitle || lead.sourcePostTitle);
+  const text = clean(best.text || lead.sourceText || lead.sourcePostText);
+  return `${title}\n${text}`.trim().slice(0, 900);
+}
+
+async function writePostTopicsWithAI(workspaceData, leads) {
+  const profile = normalizeBusinessProfile(workspaceData);
+
+  const instructions = [
+    "For each post, write what the author posted about as a short lowercase phrase that completes the sentence \"saw your post about ...\".",
+    "3 to 8 words. Neutral and friendly. Use their situation, not our product.",
+    "Never imply they are failing or doing something wrong. No quotes, no emojis, no em dashes.",
+    `Context only (do not mention it): we sell ${clean(profile.offering) || "a product"} to ${profile.targetCustomers.slice(0, 3).join(", ") || "businesses"}.`,
+    'Reply with JSON only: {"topics": [{"id": "...", "topic": "..."}]}',
+  ].join("\n");
+
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model: MESSAGE_TEMPLATE_MODEL,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: instructions },
+        {
+          role: "user",
+          content: JSON.stringify(
+            leads.map(({ text }, index) => ({ id: String(index + 1), post: text })),
+          ),
+        },
+      ],
+    }),
+  });
+
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(`OpenAI ${response.status}: ${body?.error?.message || "request failed"}`);
+  }
+
+  let parsed = [];
+  try {
+    parsed = JSON.parse(body?.choices?.[0]?.message?.content || "{}").topics || [];
+  } catch {
+    parsed = [];
+  }
+
+  const topics = new Map();
+  const answered = new Set();
+  for (const item of Array.isArray(parsed) ? parsed : []) {
+    const lead = leads[Number(clean(String(item?.id ?? ""))) - 1];
+    if (!lead) continue;
+    answered.add(lead.id);
+    const topic = clean(item?.topic)
+      .replace(/^["'“”]+|["'“”.]+$/g, "")
+      .replace(/[—–]/g, ",")
+      .toLowerCase();
+    const words = topic.split(/\s+/).filter(Boolean).length;
+    if (
+      words >= 2 &&
+      words <= 10 &&
+      !/\b(never|lose|losing|fail(ing)?|struggl\w*|waste\w*)\b/.test(topic)
+    ) {
+      topics.set(lead.id, topic);
+    }
+  }
+  return { topics, answered };
+}
+
+async function ensureLeadPostTopics(workspaceData, leadDocs, warnings = []) {
+  const pending = leadDocs
+    .map((document) => ({ document, lead: document.data() || {} }))
+    .filter(({ lead }) => {
+      const platform = leadPlatform(lead);
+      return (
+        DM_PLATFORMS.includes(platform) &&
+        !clean(lead.outreachPostTopic) &&
+        (lead.outreachPostTopicChecked !== true || lead.outreachPostTopicVersion !== 2) &&
+        !dmAlreadySent(lead)
+      );
+    })
+    .map(({ document, lead }) => ({
+      document,
+      id: document.id,
+      text: dmLeadPostText(lead),
+    }))
+    .filter((item) => item.text.length >= 20)
+    .slice(0, POST_TOPIC_MAX_PER_REFRESH);
+
+  const found = new Map();
+
+  for (let index = 0; index < pending.length; index += POST_TOPIC_BATCH_SIZE) {
+    const chunk = pending.slice(index, index + POST_TOPIC_BATCH_SIZE);
+    let topics = new Map();
+    let answered = new Set();
+
+    try {
+      ({ topics, answered } = await writePostTopicsWithAI(workspaceData, chunk));
+    } catch (error) {
+      console.warn("[Lead messages] post topics failed", error instanceof Error ? error.message : error);
+      warnings.push(`post topics: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+
+    const batch = db.batch();
+    let writes = 0;
+    chunk.forEach(({ document, id }) => {
+      const topic = topics.get(id) || "";
+      if (topic) found.set(id, topic);
+      // Only mark as checked when the AI actually answered for this lead;
+      // otherwise try again next time.
+      if (!topic && !answered.has(id)) return;
+      writes += 1;
+      batch.set(
+        document.ref,
+        {
+          outreachPostTopic: topic || null,
+          outreachPostTopicChecked: true,
+          outreachPostTopicVersion: 2,
+        },
+        { merge: true },
+      );
+    });
+    if (writes) await batch.commit();
+
+    if (!topics.size) {
+      warnings.push("post topics: the AI returned no usable topics for a batch");
+    }
+  }
+
+  return found;
+}
+
+async function writeDmTemplateWithAI(workspaceData = {}, platform) {
+  const profile = normalizeBusinessProfile(workspaceData);
+  const website = workspaceData.linkedinOutreach?.websiteSnapshot || {};
+  const companyName =
+    clean(workspaceData.linkedinOutreach?.companyName) ||
+    clean(profile.offering) ||
+    clean(website.siteName);
+
+  const context = {
+    platform,
+    companyName,
+    description: profile.description,
+    websiteDescription: website.description || "",
+    targetCustomers: profile.targetCustomers.slice(0, 6),
+    problemsTheySolve: profile.customerProblems.slice(0, 6),
+  };
+
+  const placeholders =
+    platform === "reddit"
+      ? "{{username}} (their Reddit handle like u/name), {{subreddit}} (without r/) and {{postTopic}} (a short lowercase phrase describing what they posted about, e.g. \"juggling too many smart home apps\")"
+      : "{{firstName}} (their first name or @handle) and {{postTopic}} (a short lowercase phrase describing what they posted about)";
+
+  const instructions = [
+    `You write the first direct message a founder sends to someone on ${platform === "reddit" ? "Reddit" : "X"} after seeing their post.`,
+    "It must sound like a real person typing quickly, not like marketing or AI.",
+    "",
+    "Format, one short paragraph, max 40 words:",
+    platform === "reddit"
+      ? '1. "Hey {{username}}, saw your post in r/{{subreddit}} about {{postTopic}}."'
+      : '1. "Hey {{firstName}}, saw your post about {{postTopic}}."',
+    '2. "I run <company>, we <plain words for what they do> for <who they sell to>."',
+    "3. One short, friendly, curious question about how they currently handle the thing the company helps with.",
+    "   Warm and neutral. Never imply they are failing, losing, struggling or doing something wrong.",
+    "",
+    "Rules:",
+    `- Use only these placeholders, exactly as written: ${placeholders}.`,
+    "- No buzzwords (infrastructure, platform, AI-powered, solution, streamline, leverage, workflows).",
+    "- No em dashes, no emojis, no links, no call or meeting request.",
+    "- No negative or pushy words (lose, losing, never, miss, fail, struggle, problem, pain, waste).",
+    "- Use the company name exactly as given.",
+    "",
+    `Example for a vet clinic software company: ${DM_TEMPLATE_EXAMPLES[platform]}`,
+    "",
+    'Reply with JSON only: {"template": "..."}',
+  ].join("\n");
+
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model: MESSAGE_TEMPLATE_MODEL,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: JSON.stringify(context) },
+      ],
+    }),
+  });
+
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(`OpenAI ${response.status}: ${body?.error?.message || "request failed"}`);
+  }
+
+  let template = "";
+  try {
+    template = clean(JSON.parse(body?.choices?.[0]?.message?.content || "{}").template);
+  } catch {
+    template = "";
+  }
+
+  const requiredPlaceholder = platform === "reddit" ? "{{username}}" : "{{firstName}}";
+  const usable =
+    template.includes(requiredPlaceholder) &&
+    template.length >= 60 &&
+    template.length <= 400 &&
+    !/[—–]/.test(template) &&
+    !/\b(never|lose|losing|lost|miss(ing)?|fail(ing)?|struggl\w*|waste\w*)\b/i.test(template) &&
+    !/\b(leverage|synergy|revolutioniz|cutting-edge|game-changer|streamline|unlock)\w*/i.test(template);
+
+  return usable ? template : "";
+}
+
+async function ensureDmTemplate(ids, workspaceData = {}, platform) {
+  const config = dmOutreachConfig(workspaceData, platform);
+
+  // Hand-written template always wins.
+  if (config.messageTemplate && config.messageTemplateSource !== "ai") {
+    return workspaceData;
+  }
+
+  const knowledgeKey = dmTemplateKnowledgeKey(workspaceData, platform);
+  if (config.messageTemplate && config.messageTemplateKnowledgeKey === knowledgeKey) {
+    return workspaceData;
+  }
+
+  const template = await writeDmTemplateWithAI(workspaceData, platform);
+  if (!template) {
+    throw new Error("AI wrote a template that didn't pass the checks; keeping the current one");
+  }
+
+  const fields = {
+    messageTemplate: template,
+    messageTemplateSource: "ai",
+    messageTemplateKnowledgeKey: knowledgeKey,
+    messageTemplateGeneratedAtMs: Date.now(),
+  };
+
+  await workspaceRef(ids).set({ [dmOutreachField(platform)]: fields }, { merge: true });
+
+  return {
+    ...workspaceData,
+    [dmOutreachField(platform)]: {
+      ...(workspaceData[dmOutreachField(platform)] || {}),
+      ...fields,
+    },
+  };
+}
+
+function dmMessageVersion(workspaceData, platform) {
+  const config = dmOutreachConfig(workspaceData, platform);
+  return shortHash(
+    JSON.stringify({
+      v: 2,
+      p: platform,
+      t: config.messageTemplate,
+      k: messageTemplateKnowledgeKey(workspaceData),
+    }),
+  );
+}
+
+function dmAlreadySent(data = {}) {
+  const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
+  return (
+    FOLLOW_UP_ALREADY_SENT_STATUSES.has(status) ||
+    ["dm_sent", "message_sent", "sent", "delivered", "success", "completed"].includes(status) ||
+    Boolean(data.outreachSentAt) ||
+    Boolean(data.lastOutgoingMessageAt)
+  );
+}
+
+// Writes the right message onto every not-yet-contacted lead of a workspace,
+// for every platform. LinkedIn = step-2 message after acceptance,
+// Reddit / X = first DM.
+async function refreshAllLeadMessages(ids, workspaceData, leadDocs, warnings = []) {
+  const platformsPresent = new Set(
+    leadDocs.map((document) => leadPlatform(document.data() || {})),
+  );
+
+  let data = workspaceData;
+
+  try {
+    data = await ensureWebsiteSnapshot(ids, data);
+  } catch (error) {
+    console.warn("[Lead messages] website check failed", error instanceof Error ? error.message : error);
+  }
+
+  if (platformsPresent.has("linkedin")) {
+    try {
+      data = await ensureWorkspaceMessageTemplate(ids, data);
+    } catch (error) {
+      console.warn("[Lead messages] LinkedIn template failed", error instanceof Error ? error.message : error);
+    }
+  }
+
+  for (const platform of DM_PLATFORMS) {
+    if (!platformsPresent.has(platform)) continue;
+    try {
+      data = await ensureDmTemplate(ids, data, platform);
+    } catch (error) {
+      console.warn(`[Lead messages] ${platform} template failed`, error instanceof Error ? error.message : error);
+      warnings.push(`${platform} template: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  let freshTopics = new Map();
+  if (DM_PLATFORMS.some((platform) => platformsPresent.has(platform))) {
+    try {
+      freshTopics = await ensureLeadPostTopics(data, leadDocs, warnings);
+    } catch (error) {
+      console.warn("[Lead messages] post topics failed", error instanceof Error ? error.message : error);
+      warnings.push(`post topics: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const updates = [];
+
+  for (const document of leadDocs) {
+    const lead = freshTopics.has(document.id)
+      ? { ...(document.data() || {}), outreachPostTopic: freshTopics.get(document.id) }
+      : document.data() || {};
+    const platform = leadPlatform(lead);
+
+    if (platform === "linkedin") {
+      if (linkedInFollowUpAlreadySent(lead)) continue;
+      const fields = followUpMessageFields(data, lead);
+      if (
+        lead.outreachMessage === fields.outreachMessage &&
+        lead.outreachMessageVersion === fields.outreachMessageVersion
+      ) {
+        continue;
+      }
+      updates.push({ ref: document.ref, fields });
+      continue;
+    }
+
+    if (!DM_PLATFORMS.includes(platform)) continue;
+    if (dmAlreadySent(lead)) continue;
+
+    const outreachMessage = buildDmMessage(data, lead, platform);
+    const version = dmMessageVersion(data, platform);
+
+    if (
+      lead.outreachMessage === outreachMessage &&
+      lead.outreachMessageVersion === version
+    ) {
+      continue;
+    }
+
+    updates.push({
+      ref: document.ref,
+      fields: {
+        outreachMessage,
+        outreachMessageVersion: version,
+        outreachMessageSource: `workspace_${platform}_dm_v1`,
+        outreachSequence: "direct_message",
+      },
+    });
+  }
+
+  for (let index = 0; index < updates.length; index += 400) {
+    const batch = db.batch();
+    updates.slice(index, index + 400).forEach(({ ref, fields }) => {
+      batch.set(
+        ref,
+        { ...fields, outreachMessageGeneratedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+    });
+    await batch.commit();
+  }
+
+  return updates.length;
+}
+
+// Called by the Leads page when it opens a workspace. Cheap: only leads whose
+// message is missing or outdated are written.
+exports.refreshLeadOutreachMessages = onCall(
+  {
+    region: REGION,
+    secrets: [OPENAI_API_KEY],
+    timeoutSeconds: 120,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
+
+    // Optional: regenerate only these leads (the panel's Regenerate button).
+    const requestedLeadIds = unique(asStringArray(request.data?.leadIds)).slice(0, 50);
+    const force = request.data?.force === true;
+
+    let leadDocs;
+
+    if (requestedLeadIds.length) {
+      const snapshots = await Promise.all(
+        requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
+      );
+      leadDocs = snapshots.filter((snapshot) => snapshot.exists);
+
+      if (force) {
+        // Clear the saved post topic + message so both are written fresh.
+        await Promise.all(
+          leadDocs.map((snapshot) =>
+            snapshot.ref.set(
+              {
+                outreachPostTopic: null,
+                outreachPostTopicChecked: false,
+                outreachMessageVersion: null,
+              },
+              { merge: true },
+            ),
+          ),
+        );
+        leadDocs = await Promise.all(leadDocs.map((snapshot) => snapshot.ref.get()));
+      }
+    } else {
+      leadDocs = (await leadsCollectionRef(ids).get()).docs;
+    }
+
+    const warnings = [];
+    const updated = await refreshAllLeadMessages(
+      ids,
+      workspaceSnapshot.data() || {},
+      leadDocs,
+      warnings,
+    );
+
+    const leadsSnapshot = { docs: leadDocs };
+
+    const topicsSaved = leadsSnapshot.docs.filter(
+      (document) => clean(document.data()?.outreachPostTopic),
+    ).length;
+
+    return {
+      success: true,
+      updated,
+      topicsSaved,
+      warnings: unique(warnings).slice(0, 5),
+    };
+  },
+);
+
 async function runLinkedInLeadDiscoveryInternal({
   uid,
   ids,
@@ -2130,521 +3614,804 @@ async function runLinkedInLeadDiscoveryInternal({
   maxSearches: requestedMaxSearches = DEFAULT_MAX_SEARCHES,
   maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS,
   forceWorkspaceAccount = false,
+  throwOnEmpty = true,
 }) {
-    const workspaceSnapshot =
-      suppliedWorkspaceSnapshot ||
-      await workspaceRef(ids).get();
+  const startedAtMs = Date.now();
+  const outOfTime = () =>
+    Date.now() - startedAtMs > RUN_TIME_BUDGET_MS;
 
-    if (!workspaceSnapshot.exists) {
-      throw new HttpsError(
-        "not-found",
-        "Workspace not found.",
-      );
-    }
+  const workspaceSnapshot =
+    suppliedWorkspaceSnapshot ||
+    await workspaceRef(ids).get();
 
-    const workspaceData =
-      workspaceSnapshot.data() || {};
+  if (!workspaceSnapshot.exists) {
+    throw new HttpsError(
+      "not-found",
+      "Workspace not found.",
+    );
+  }
 
-    await assertLeadDiscoveryRunning(ids);
+  let workspaceData =
+    workspaceSnapshot.data() || {};
 
-    const profile =
-      normalizeBusinessProfile(
+  await assertLeadDiscoveryRunning(ids);
+
+  const profile =
+    normalizeBusinessProfile(
+      workspaceData,
+    );
+
+  if (!hasUsefulKnowledge(profile)) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Add your business and ideal customer information in Settings > Knowledge first.",
+    );
+  }
+
+  const {
+    accountId,
+    usingAdminAccount,
+    connectionWorkspaceIds,
+  } = await resolveLinkedInDiscoveryAccount(
+    uid,
+    ids,
+    { forceWorkspaceAccount },
+  );
+
+  const strategy =
+    buildSearchStrategy(profile);
+
+  if (!strategy.searches.length) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Bantico could not build a LinkedIn search from the saved Knowledge.",
+    );
+  }
+
+  const maxSearches =
+    clampInteger(
+      requestedMaxSearches,
+      DEFAULT_MAX_SEARCHES,
+      1,
+      24,
+    );
+
+  const maxResults =
+    clampInteger(
+      requestedMaxResults,
+      DEFAULT_MAX_RESULTS,
+      1,
+      50,
+    );
+
+  const selectedSearches =
+    strategy.searches.slice(
+      0,
+      maxSearches,
+    );
+
+  const strategyKey =
+    strategyKeyFor(strategy, profile);
+
+  const existingLeadsSnapshot =
+    await leadsCollectionRef(ids).get();
+
+  const existingLeadIds = new Set(
+    existingLeadsSnapshot.docs.map(
+      (document) => document.id,
+    ),
+  );
+
+  const existingLeadCountAtStart =
+    existingLeadIds.size;
+
+  let followUpMessagesRefreshed = 0;
+
+  try {
+    workspaceData = await ensureWebsiteSnapshot(ids, workspaceData);
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Discovery] website check failed",
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  try {
+    workspaceData = await ensureWorkspaceMessageTemplate(ids, workspaceData);
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Discovery] AI message template failed; using fallback",
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  try {
+    followUpMessagesRefreshed =
+      await refreshPendingLinkedInFollowUpMessages(
+        ids,
         workspaceData,
+        existingLeadsSnapshot.docs,
       );
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Discovery] could not refresh follow-up messages",
+      error instanceof Error ? error.message : error,
+    );
+  }
 
-    if (!hasUsefulKnowledge(profile)) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Add your business and ideal customer information in Settings > Knowledge first.",
-      );
-    }
+  const rejectedIds =
+    await loadRejectedIds(ids, strategyKey);
 
+  const cursorState =
+    workspaceData.linkedinDiscovery &&
+    typeof workspaceData.linkedinDiscovery === "object" &&
+    workspaceData.linkedinDiscovery.cursors &&
+    typeof workspaceData.linkedinDiscovery.cursors === "object"
+      ? workspaceData.linkedinDiscovery.cursors
+      : {};
+
+  const runRef =
+    discoveryRunsCollectionRef(ids).doc();
+
+  await runRef.set({
+    source: "linkedin",
+    provider: "unipile",
+    status: "running",
+    createdAt:
+      FieldValue.serverTimestamp(),
+    updatedAt:
+      FieldValue.serverTimestamp(),
+    createdByUid: uid,
+
+    linkedInConnectionScope:
+      usingAdminAccount ? "admin" : "workspace",
+    linkedInConnectionOrganisationId:
+      connectionWorkspaceIds.organisationId,
+    linkedInConnectionWorkspaceId:
+      connectionWorkspaceIds.workspaceId,
+
+    searchSignals: selectedSearches,
+    targetCustomers:
+      profile.targetCustomers,
+    targetDetails:
+      profile.targetDetails,
+    searchTargets:
+      strategy.targets,
+    countries: profile.countries,
+    countryFilterRequired:
+      profile.countries.length > 0,
+    decisionMakerRoles:
+      strategy.roles,
+    qualificationVersion:
+      QUALIFICATION_VERSION,
+    strategyKey,
+    requestedNewResultCount:
+      maxResults,
+    existingLeadCountAtStart,
+    rejectedCandidatesKnown:
+      rejectedIds.size,
+
+    rawResultCount: 0,
+    resultCount: 0,
+    existingCandidatesSkipped: 0,
+  });
+
+  const stats = {
+    searchesRun: 0,
+    searchesResting: 0,
+    totalSearchItems: 0,
+    existingSkipped: 0,
+    rejectedSkipped: 0,
+    enriched: 0,
+    profileFailed: 0,
+    lastProfileError: "",
+    profileLookupsBlocked: false,
+    rejected_role: 0,
+    rejected_target: 0,
+    rejected_country: 0,
+    stoppedByTimeBudget: false,
+    exhaustedAllSearches: false,
+    searchStats: [],
+    rejectedSamples: [],
+  };
+
+  let result = null;
+
+  try {
     const {
+      ids: locationIds,
+      failures: locationLookupFailures,
+    } = await resolveLocationIds(
       accountId,
-      usingAdminAccount,
-      connectionWorkspaceIds,
-    } = await resolveLinkedInDiscoveryAccount(
-      uid,
-      ids,
-      { forceWorkspaceAccount },
+      profile.countries,
     );
 
-    const strategy =
-      buildSearchStrategy(profile);
+    const locationFilterApplied =
+      locationIds.length > 0;
 
-    if (!strategy.searches.length) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Bantico could not build a LinkedIn search from the saved Knowledge.",
-      );
-    }
+    const rawResults = [];
+    const seenRaw = new Set();
+    let raceDuplicatesSkipped = 0;
 
-    const maxSearches =
-      clampInteger(
-        requestedMaxSearches,
-        DEFAULT_MAX_SEARCHES,
-        1,
-        24,
+    const candidateLimit =
+      Math.max(
+        maxResults * MAX_ENRICHMENT_MULTIPLIER,
+        40,
       );
 
-    const maxResults =
-      clampInteger(
-        requestedMaxResults,
-        DEFAULT_MAX_RESULTS,
-        1,
-        50,
+    const cursorUpdates = {};
+
+    // If every query is resting, don't return an empty run: start them all
+    // over from page 1 instead.
+    const allQueriesResting = selectedSearches.every((searchQuery) => {
+      const saved = cursorState[searchCursorKey(searchQuery, locationIds)];
+      return (
+        saved &&
+        saved.exhausted === true &&
+        Date.now() - Number(saved.exhaustedAtMs || 0) < SEARCH_EXHAUSTED_REST_MS
       );
-
-    const selectedSearches =
-      strategy.searches.slice(
-        0,
-        maxSearches,
-      );
-
-    // Discovery is cumulative. A run should add up to `maxResults` NEW people,
-    // not keep re-processing the same first 30 LinkedIn profiles forever.
-    // The Leads page itself has no 30-person cap; this set lets discovery skip
-    // documents already saved in this workspace before spending enrichment calls.
-    const existingLeadsSnapshot =
-      await leadsCollectionRef(ids).get();
-
-    const existingLeadIds = new Set(
-      existingLeadsSnapshot.docs.map(
-        (document) => document.id,
-      ),
-    );
-
-    const existingLeadCountAtStart =
-      existingLeadIds.size;
-
-    const runRef =
-      discoveryRunsCollectionRef(ids).doc();
-
-    await runRef.set({
-      source: "linkedin",
-      provider: "unipile",
-      status: "running",
-      createdAt:
-        FieldValue.serverTimestamp(),
-      updatedAt:
-        FieldValue.serverTimestamp(),
-      createdByUid: uid,
-
-      // Keep discovery attribution clear: Admin mode can search LinkedIn
-      // through Bantico's connected admin account while saving leads into
-      // this customer's workspace.
-      linkedInConnectionScope:
-        usingAdminAccount ? "admin" : "workspace",
-      linkedInConnectionOrganisationId:
-        connectionWorkspaceIds.organisationId,
-      linkedInConnectionWorkspaceId:
-        connectionWorkspaceIds.workspaceId,
-
-      searchSignals: selectedSearches,
-      targetCustomers:
-        profile.targetCustomers,
-      targetDetails:
-        profile.targetDetails,
-      countries: profile.countries,
-      countryFilterRequired:
-        profile.countries.length > 0,
-      decisionMakerRoles:
-        strategy.roles,
-      qualificationVersion:
-        "knowledge-segment-current-role-v4-cumulative",
-      requestedNewResultCount:
-        maxResults,
-      existingLeadCountAtStart,
-
-      rawResultCount: 0,
-      resultCount: 0,
-      existingCandidatesSkipped: 0,
     });
 
-    try {
-      const locationIds =
-        await resolveLocationIds(
-          accountId,
-          profile.countries,
-        );
+    for (const searchQuery of selectedSearches) {
+      await assertLeadDiscoveryRunning(ids);
 
-      const locationFilterApplied =
-        locationIds.length > 0;
-
-      const rawResults = [];
-      const seenRaw = new Set();
-      let existingCandidatesSkipped = 0;
-      let raceDuplicatesSkipped = 0;
-
-      const rawResultLimit =
-        Math.max(
-          maxResults * MAX_RAW_RESULT_MULTIPLIER,
-          50,
-        );
-
-      for (const searchQuery of selectedSearches) {
-        await assertLeadDiscoveryRunning(ids);
-
-        if (
-          rawResults.length >=
-          rawResultLimit
-        ) {
-          break;
-        }
-
-        const searchItems =
-          await searchClassicPeoplePages({
-            accountId,
-            keywords: searchQuery,
-            locationIds,
-            maxPages:
-              DEFAULT_SEARCH_PAGES,
-          });
-
-        for (const item of searchItems) {
-          const key =
-            clean(item.id) ||
-            clean(item.profile_url) ||
-            clean(
-              item.public_profile_url,
-            ) ||
-            `${clean(item.name)}|${clean(item.headline)}`;
-
-          if (!key || seenRaw.has(key)) {
-            continue;
-          }
-
-          seenRaw.add(key);
-
-          const leadId =
-            linkedinLeadId(item);
-
-          if (existingLeadIds.has(leadId)) {
-            existingCandidatesSkipped += 1;
-            continue;
-          }
-
-          const rawMatch =
-            calculateMatch({
-              item,
-              strategy,
-              profile,
-              countries:
-                profile.countries,
-              locationFilterApplied,
-            });
-
-          rawResults.push({
-            item,
-            searchQuery,
-            rawMatch,
-          });
-
-          if (
-            rawResults.length >=
-            rawResultLimit
-          ) {
-            break;
-          }
-        }
+      if (rawResults.length >= candidateLimit) {
+        break;
       }
 
-      // Do NOT reject candidates before profile enrichment.
-      // LinkedIn Classic search results are sparse and often do not include the
-      // current company/current_positions. The previous code applied the strict
-      // target gate here, which discarded valid principals/directors before we
-      // ever loaded their actual profile.
-      rawResults.sort(
-        (a, b) =>
-          b.rawMatch.score -
-          a.rawMatch.score,
-      );
+      if (outOfTime()) {
+        stats.stoppedByTimeBudget = true;
+        break;
+      }
 
-      const enrichmentLimit =
-        Math.min(
-          rawResults.length,
-          Math.max(
-            maxResults *
-              MAX_ENRICHMENT_MULTIPLIER,
-            40,
-          ),
+      const cursorKey =
+        searchCursorKey(searchQuery, locationIds);
+
+      const savedCursor =
+        cursorState[cursorKey] &&
+        typeof cursorState[cursorKey] === "object"
+          ? cursorState[cursorKey]
+          : {};
+
+      if (
+        !allQueriesResting &&
+        savedCursor.exhausted === true &&
+        Date.now() - Number(savedCursor.exhaustedAtMs || 0) <
+          SEARCH_EXHAUSTED_REST_MS
+      ) {
+        stats.searchesResting += 1;
+        continue;
+      }
+
+      const startCursor = allQueriesResting
+        ? ""
+        : clean(savedCursor.cursor);
+      const pagesReadBefore = allQueriesResting
+        ? 0
+        : Number(savedCursor.pagesRead || 0);
+      let page;
+
+      try {
+        page = await searchClassicPeoplePages({
+          accountId,
+          keywords: searchQuery,
+          locationIds,
+          startCursor,
+        });
+      } catch (error) {
+        if (!startCursor) throw error;
+
+        // Saved cursor expired — start this query over from page 1.
+        console.warn(
+          "[LinkedIn Discovery] saved cursor failed, restarting query",
+          searchQuery,
+          error instanceof Error ? error.message : error,
         );
 
-      const candidates =
-        rawResults.slice(
-          0,
-          enrichmentLimit,
-        );
+        page = await searchClassicPeoplePages({
+          accountId,
+          keywords: searchQuery,
+          locationIds,
+        });
+      }
 
-      const saved = [];
-      const companyCache = new Map();
+      stats.searchesRun += 1;
+      stats.totalSearchItems += page.items.length;
 
-      for (const candidate of candidates) {
-        await assertLeadDiscoveryRunning(ids);
+      stats.searchStats.push({
+        query: searchQuery,
+        items: page.items.length,
+        pages: page.pages,
+        total: page.total,
+        resumed: Boolean(startCursor),
+      });
 
-        if (saved.length >= maxResults) {
-          break;
-        }
+      const pagesRead = pagesReadBefore + page.pages;
 
-        const leadId =
-          linkedinLeadId(
-            candidate.item,
-          );
+      cursorUpdates[cursorKey] = page.nextCursor
+        ? {
+            query: searchQuery,
+            cursor: page.nextCursor,
+            pagesRead,
+            exhausted: false,
+            updatedAtMs: Date.now(),
+          }
+        : pagesRead >= SEARCH_EXHAUSTED_MIN_PAGES
+          ? {
+              query: searchQuery,
+              cursor: "",
+              pagesRead: 0,
+              exhausted: true,
+              exhaustedAtMs: Date.now(),
+              updatedAtMs: Date.now(),
+            }
+          : {
+              // Short result (likely throttled): retry from page 1 next run.
+              query: searchQuery,
+              cursor: "",
+              pagesRead: 0,
+              exhausted: false,
+              updatedAtMs: Date.now(),
+            };
 
-        // This is normally already filtered above. Keep the guard here too so
-        // a lead added while the run is in progress never consumes a new-lead slot.
-        if (existingLeadIds.has(leadId)) {
-          existingCandidatesSkipped += 1;
+      for (const item of page.items) {
+        const key =
+          clean(item.id) ||
+          clean(item.profile_url) ||
+          clean(
+            item.public_profile_url,
+          ) ||
+          `${clean(item.name)}|${clean(item.headline)}`;
+
+        if (!key || seenRaw.has(key)) {
           continue;
         }
 
-        const linkedInProfile =
-          await retrieveClassicLinkedInProfile(
-            accountId,
-            candidate.item,
-          );
+        seenRaw.add(key);
 
-        const companyIdentifier =
-          currentCompanyIdentifier(
-            candidate.item,
-            linkedInProfile &&
-              typeof linkedInProfile === "object"
-              ? linkedInProfile
-              : {},
-          );
+        const leadId =
+          linkedinLeadId(item);
 
-        let linkedInCompany = null;
-
-        if (companyIdentifier) {
-          if (
-            companyCache.has(
-              companyIdentifier,
-            )
-          ) {
-            linkedInCompany =
-              companyCache.get(
-                companyIdentifier,
-              );
-          } else {
-            linkedInCompany =
-              await retrieveClassicLinkedInCompany(
-                accountId,
-                companyIdentifier,
-              );
-
-            companyCache.set(
-              companyIdentifier,
-              linkedInCompany,
-            );
-          }
+        if (existingLeadIds.has(leadId)) {
+          stats.existingSkipped += 1;
+          continue;
         }
 
-        const finalMatch =
+        if (rejectedIds.has(leadId)) {
+          stats.rejectedSkipped += 1;
+          continue;
+        }
+
+        const rawMatch =
           calculateMatch({
-            item: candidate.item,
+            item,
             strategy,
             profile,
             countries:
               profile.countries,
             locationFilterApplied,
-            profileData:
-              linkedInProfile &&
-              typeof linkedInProfile === "object"
-                ? linkedInProfile
-                : null,
-            companyData:
-              linkedInCompany &&
-              typeof linkedInCompany === "object"
-                ? linkedInCompany
-                : null,
           });
 
-        // Strict quality gate: the person must currently be a relevant
-        // decision-maker, work at the target organisation type, and match the
-        // workspace country when one is configured.
-        if (
-          strategy.roles.length &&
-          !finalMatch.roleMatch
-        ) {
-          continue;
-        }
-
-        if (
-          strategy.targets.length &&
-          !finalMatch.targetMatch
-        ) {
-          continue;
-        }
-
-        if (
-          profile.countries.length &&
-          !finalMatch.countryMatch
-        ) {
-          continue;
-        }
-
-        const leadData =
-          normalizedLeadFromItem({
-            item: candidate.item,
-            profile:
-              linkedInProfile,
-            companyProfile:
-              linkedInCompany,
-            match: finalMatch,
-            searchQuery:
-              candidate.searchQuery,
-            discoveryRunId:
-              runRef.id,
-          });
-
-        const writeResult =
-          await saveLead(
-            ids,
-            leadId,
-            leadData,
-          );
-
-        // `maxResults` means NEW leads. If another request created this same
-        // document between our initial snapshot and this write, do not count it
-        // toward the 30-new-leads target.
-        if (!writeResult.created) {
-          existingLeadIds.add(leadId);
-          raceDuplicatesSkipped += 1;
-          continue;
-        }
-
-        existingLeadIds.add(leadId);
-
-        saved.push({
-          id: leadId,
-          created: true,
-          displayName:
-            leadData.displayName,
-          headline:
-            leadData.headline,
-          location:
-            leadData.location,
-          linkedinProfileUrl:
-            leadData.linkedinProfileUrl,
-          avatarUrl:
-            leadData.avatarUrl,
-          jobTitle:
-            leadData.jobTitle,
-          companyName:
-            leadData.companyName,
-          companyIndustry:
-            leadData.companyIndustry,
-          targetSegment:
-            leadData.targetSegment,
-          summary:
-            leadData.summary,
-          matchScore:
-            leadData.matchScore,
-          whyTheyMatch:
-            leadData.whyTheyMatch,
-          searchQuery:
-            candidate.searchQuery,
+        rawResults.push({
+          item,
+          leadId,
+          searchQuery,
+          rawMatch,
         });
       }
+    }
 
-      await runRef.set(
+    stats.exhaustedAllSearches =
+      stats.searchesRun === 0 &&
+      stats.searchesResting > 0;
+
+    // Persist cursors right away so the next run continues deeper even if
+    // this run times out during enrichment.
+    if (Object.keys(cursorUpdates).length) {
+      await workspaceRef(ids).set(
         {
-          status: "completed",
-          rawResultCount:
-            rawResults.length,
-          // resultCount is intentionally NEW leads created in this run.
-          resultCount:
-            saved.length,
-          newResultCount:
-            saved.length,
-          existingCandidatesSkipped,
-          raceDuplicatesSkipped,
-          totalLeadCountAfterRun:
-            existingLeadIds.size,
-          locationIds,
-          locationFilterApplied,
-          countries:
-            profile.countries,
-          completedAt:
-            FieldValue.serverTimestamp(),
-          updatedAt:
-            FieldValue.serverTimestamp(),
+          linkedinDiscovery: {
+            cursors: cursorUpdates,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
         },
-        {
-          merge: true,
-        },
+        { merge: true },
+      );
+    }
+
+    rawResults.sort(
+      (a, b) =>
+        b.rawMatch.score -
+        a.rawMatch.score,
+    );
+
+    const candidates =
+      rawResults.slice(
+        0,
+        candidateLimit,
       );
 
-      return {
-        success: true,
-        source: "linkedin",
-        discoveryRunId:
-          runRef.id,
+    const saved = [];
+    const companyCache = new Map();
+    let consecutiveProfileFailures = 0;
 
-        knowledge: {
-          offering:
-            profile.offering,
-          targetCustomers:
-            profile.targetCustomers,
-          targetDetails:
-            profile.targetDetails,
+    for (const candidate of candidates) {
+      await assertLeadDiscoveryRunning(ids);
+
+      if (saved.length >= maxResults) {
+        break;
+      }
+
+      if (outOfTime()) {
+        stats.stoppedByTimeBudget = true;
+        break;
+      }
+
+      const { leadId } = candidate;
+
+      if (existingLeadIds.has(leadId)) {
+        stats.existingSkipped += 1;
+        continue;
+      }
+
+      const profileResult =
+        await retrieveClassicLinkedInProfile(
+          accountId,
+          candidate.item,
+        );
+
+      const linkedInProfile =
+        profileResult.profile;
+
+      // A failed lookup is NOT a rejection: don't blacklist, just skip.
+      if (!linkedInProfile) {
+        stats.profileFailed += 1;
+        stats.lastProfileError =
+          `${profileResult.status || "error"}: ${profileResult.error || "unknown"}`.slice(0, 300);
+        consecutiveProfileFailures += 1;
+
+        if (
+          consecutiveProfileFailures >=
+          MAX_CONSECUTIVE_PROFILE_FAILURES
+        ) {
+          stats.profileLookupsBlocked = true;
+          break;
+        }
+
+        continue;
+      }
+
+      consecutiveProfileFailures = 0;
+      stats.enriched += 1;
+
+      const companyIdentifier =
+        currentCompanyIdentifier(
+          candidate.item,
+          linkedInProfile,
+        );
+
+      let linkedInCompany = null;
+
+      if (companyIdentifier) {
+        if (
+          companyCache.has(
+            companyIdentifier,
+          )
+        ) {
+          linkedInCompany =
+            companyCache.get(
+              companyIdentifier,
+            );
+        } else {
+          linkedInCompany =
+            await retrieveClassicLinkedInCompany(
+              accountId,
+              companyIdentifier,
+            );
+
+          companyCache.set(
+            companyIdentifier,
+            linkedInCompany,
+          );
+        }
+      }
+
+      const finalMatch =
+        calculateMatch({
+          item: candidate.item,
+          strategy,
+          profile,
           countries:
             profile.countries,
-          decisionMakerRoles:
-            strategy.roles,
-        },
+          locationFilterApplied,
+          profileData:
+            linkedInProfile,
+          companyData:
+            linkedInCompany &&
+            typeof linkedInCompany === "object"
+              ? linkedInCompany
+              : null,
+        });
 
-        searches:
-          selectedSearches,
+      // Strict quality gate: current decision-maker role, target
+      // organisation type, and workspace country when configured.
+      const rejectReason =
+        strategy.roles.length && !finalMatch.roleMatch
+          ? "role"
+          : strategy.targets.length && !finalMatch.targetMatch
+            ? "target"
+            : profile.countries.length && !finalMatch.countryMatch
+              ? "country"
+              : "";
 
+      if (rejectReason) {
+        stats[`rejected_${rejectReason}`] += 1;
+
+        const sample = {
+          name:
+            clean(
+              candidate.item.name ||
+              [linkedInProfile.first_name, linkedInProfile.last_name]
+                .filter(Boolean)
+                .join(" "),
+            ) || null,
+          reason: rejectReason,
+          searchQuery: candidate.searchQuery,
+          roleText:
+            clean(finalMatch.roleText).slice(0, 200) || null,
+          companyText:
+            clean(finalMatch.companyText).slice(0, 200) || null,
+          location:
+            clean(finalMatch.actualLocation) || null,
+        };
+
+        if (stats.rejectedSamples.length < 15) {
+          stats.rejectedSamples.push(sample);
+        }
+
+        await rejectedCollectionRef(ids)
+          .doc(leadId)
+          .set({
+            source: "linkedin",
+            ...sample,
+            strategyKey,
+            discoveryRunId: runRef.id,
+            rejectedAtMs: Date.now(),
+            rejectedAt: FieldValue.serverTimestamp(),
+          })
+          .catch((error) => {
+            console.warn(
+              "[LinkedIn Discovery] could not save rejected candidate",
+              error instanceof Error ? error.message : error,
+            );
+          });
+
+        continue;
+      }
+
+      const leadData =
+        normalizedLeadFromItem({
+          item: candidate.item,
+          profile:
+            linkedInProfile,
+          companyProfile:
+            linkedInCompany,
+          match: finalMatch,
+          searchQuery:
+            candidate.searchQuery,
+          discoveryRunId:
+            runRef.id,
+        });
+
+      Object.assign(
+        leadData,
+        followUpMessageFields(workspaceData, leadData),
+        { outreachMessageGeneratedAt: FieldValue.serverTimestamp() },
+      );
+
+      const writeResult =
+        await saveLead(
+          ids,
+          leadId,
+          leadData,
+        );
+
+      if (!writeResult.created) {
+        existingLeadIds.add(leadId);
+        raceDuplicatesSkipped += 1;
+        continue;
+      }
+
+      existingLeadIds.add(leadId);
+
+      saved.push({
+        id: leadId,
+        created: true,
+        displayName:
+          leadData.displayName,
+        headline:
+          leadData.headline,
+        location:
+          leadData.location,
+        linkedinProfileUrl:
+          leadData.linkedinProfileUrl,
+        avatarUrl:
+          leadData.avatarUrl,
+        jobTitle:
+          leadData.jobTitle,
+        companyName:
+          leadData.companyName,
+        companyIndustry:
+          leadData.companyIndustry,
+        targetSegment:
+          leadData.targetSegment,
+        summary:
+          leadData.summary,
+        matchScore:
+          leadData.matchScore,
+        whyTheyMatch:
+          leadData.whyTheyMatch,
+        searchQuery:
+          candidate.searchQuery,
+      });
+    }
+
+    const diagnosis =
+      saved.length === 0
+        ? diagnoseEmptyRun({
+            stats,
+            rawCandidateCount: rawResults.length,
+            locationFilterApplied,
+            countries: profile.countries,
+          })
+        : null;
+
+    await runRef.set(
+      {
+        status: "completed",
         rawResultCount:
           rawResults.length,
-
-        // Number of NEW Firestore lead documents created in this run.
         resultCount:
           saved.length,
         newResultCount:
           saved.length,
-        requestedNewResultCount:
-          maxResults,
-        existingLeadCountAtStart,
-        existingCandidatesSkipped,
+        existingCandidatesSkipped:
+          stats.existingSkipped,
         raceDuplicatesSkipped,
         totalLeadCountAfterRun:
           existingLeadIds.size,
+        locationIds,
+        locationFilterApplied,
+        locationLookupFailures,
+        countries:
+          profile.countries,
+        stats,
+        diagnosis:
+          diagnosis?.message || null,
+        diagnosisReason:
+          diagnosis?.reason || null,
+        followUpMessagesRefreshed,
+        durationMs:
+          Date.now() - startedAtMs,
+        completedAt:
+          FieldValue.serverTimestamp(),
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      {
+        merge: true,
+      },
+    );
 
-        leads: saved,
-      };
-    } catch (error) {
-      console.error(
-        "discoverLinkedInLeads failed",
-        error,
-      );
+    result = {
+      success: true,
+      source: "linkedin",
+      discoveryRunId:
+        runRef.id,
 
-      await runRef.set(
-        {
-          status: "failed",
-          error:
-            error instanceof Error
-              ? error.message
-              : "Unknown error",
-          updatedAt:
-            FieldValue.serverTimestamp(),
-        },
-        {
-          merge: true,
-        },
-      );
+      knowledge: {
+        offering:
+          profile.offering,
+        targetCustomers:
+          profile.targetCustomers,
+        targetDetails:
+          profile.targetDetails,
+        countries:
+          profile.countries,
+        decisionMakerRoles:
+          strategy.roles,
+      },
 
-      if (error instanceof HttpsError) {
-        throw error;
-      }
+      searches:
+        selectedSearches,
 
-      throw new HttpsError(
-        "internal",
-        "Bantico could not discover LinkedIn leads.",
-      );
+      rawResultCount:
+        rawResults.length,
+
+      resultCount:
+        saved.length,
+      newResultCount:
+        saved.length,
+      requestedNewResultCount:
+        maxResults,
+      existingLeadCountAtStart,
+      existingCandidatesSkipped:
+        stats.existingSkipped,
+      raceDuplicatesSkipped,
+      totalLeadCountAfterRun:
+        existingLeadIds.size,
+
+      stats: {
+        searchesRun: stats.searchesRun,
+        totalSearchItems: stats.totalSearchItems,
+        enriched: stats.enriched,
+        profileFailed: stats.profileFailed,
+        rejectedSkipped: stats.rejectedSkipped,
+        rejected_role: stats.rejected_role,
+        rejected_target: stats.rejected_target,
+        rejected_country: stats.rejected_country,
+        stoppedByTimeBudget: stats.stoppedByTimeBudget,
+        profileLookupsBlocked: stats.profileLookupsBlocked,
+      },
+      diagnosis:
+        diagnosis?.message || null,
+      diagnosisReason:
+        diagnosis?.reason || null,
+
+      leads: saved,
+    };
+  } catch (error) {
+    console.error(
+      "discoverLinkedInLeads failed",
+      error,
+    );
+
+    await runRef.set(
+      {
+        status: "failed",
+        error:
+          error instanceof Error
+            ? error.message
+            : "Unknown error",
+        stats,
+        durationMs:
+          Date.now() - startedAtMs,
+        updatedAt:
+          FieldValue.serverTimestamp(),
+      },
+      {
+        merge: true,
+      },
+    );
+
+    if (error instanceof HttpsError) {
+      throw error;
     }
+
+    throw new HttpsError(
+      "internal",
+      `Bantico could not discover LinkedIn leads: ${error instanceof Error ? error.message : "unknown error"}`,
+    );
+  }
+
+  // Surface the reason in the Leads page error banner instead of silently
+  // returning 0. The run doc is already saved as completed above.
+  if (
+    throwOnEmpty &&
+    result.newResultCount === 0 &&
+    result.diagnosis
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      result.diagnosis,
+      {
+        reason: result.diagnosisReason,
+        discoveryRunId: result.discoveryRunId,
+      },
+    );
+  }
+
+  return result;
 }
 
 function workspaceIdsFromDocument(document) {
@@ -2733,6 +4500,8 @@ async function finishAutomaticDiscoveryLease(ids, result = {}) {
       Number(result.added || 0),
     "acquisitionAutomation.linkedinDiscoveryLastError":
       result.error || null,
+    "acquisitionAutomation.linkedinDiscoveryLastDiagnosis":
+      result.diagnosis || null,
     "acquisitionAutomation.updatedAt": FieldValue.serverTimestamp(),
   });
 }
@@ -2823,10 +4592,842 @@ async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot 
   return { started: true };
 }
 
-exports.discoverLinkedInLeads = onCall(
+function normalizeLinkedInOutreachStatus(value) {
+  return clean(value).toLowerCase().replace(/\s+/g, "_");
+}
+
+function linkedInRequestStateFromLead(data = {}) {
+  const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
+
+  if (
+    [
+      "connection_requested",
+      "connection_request_sent",
+      "invite_sent",
+      "invitation_sent",
+      "connection_pending",
+      "requested",
+      "request_sent",
+      "already_pending",
+    ].includes(status) ||
+    data.linkedinInviteSentAt ||
+    data.linkedinPreviouslyInvited === true ||
+    data.linkedinDoNotResend === true
+  ) {
+    return "pending";
+  }
+
+  if (
+    [
+      "already_contacted",
+      "skipped_already_contacted",
+      "sent",
+      "message_sent",
+      "dm_sent",
+      "replied",
+      "interested",
+      "qualified",
+      "meeting",
+      "booked",
+    ].includes(status) ||
+    data.outreachSentAt ||
+    data.everContactedAt ||
+    data.lastOutgoingMessageAt ||
+    clean(data.unipileChatId) ||
+    clean(data.unipileMessageId) ||
+    clean(data.linkedinConversationId)
+  ) {
+    return "contacted";
+  }
+
+  return "fresh";
+}
+
+function linkedinPublicIdentifierFromLead(data = {}) {
+  return (
+    clean(data.linkedinPublicIdentifier) ||
+    clean(data.public_identifier) ||
+    linkedinPublicIdentifierFromUrl(
+      data.linkedinProfileUrl ||
+      data.linkedin_profile_url ||
+      data.profileUrl ||
+      data.profile_url,
+    )
+  );
+}
+
+async function resolveLinkedInProviderIdForLead(accountId, data = {}) {
+  const storedProviderId =
+    clean(data.linkedinId) ||
+    clean(data.providerId) ||
+    clean(data.provider_id);
+
+  if (/^ACo[A-Za-z0-9_-]+$/i.test(storedProviderId)) {
+    return storedProviderId;
+  }
+
+  const publicIdentifier = linkedinPublicIdentifierFromLead(data);
+
+  if (publicIdentifier) {
+    const query = new URLSearchParams({
+      account_id: accountId,
+      notify: "false",
+    });
+
+    try {
+      const { response, body } = await unipile(
+        `/api/v1/users/${encodeURIComponent(publicIdentifier)}?${query.toString()}`,
+      );
+
+      if (response.ok && body && typeof body === "object") {
+        const providerId = clean(body.provider_id);
+        if (providerId) return providerId;
+      }
+    } catch (error) {
+      console.warn(
+        "[LinkedIn Request] provider id lookup failed",
+        publicIdentifier,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  return storedProviderId;
+}
+
+function unipileRequestErrorText(body, status) {
+  if (typeof body === "string") {
+    return clean(body) || `LinkedIn request failed (${status}).`;
+  }
+
+  if (body && typeof body === "object") {
+    const direct =
+      clean(body.message) ||
+      clean(body.detail) ||
+      clean(body.title) ||
+      clean(body.error_description) ||
+      clean(body.error?.message) ||
+      clean(body.error?.detail) ||
+      clean(body.error?.type) ||
+      clean(body.type);
+
+    if (direct) return direct;
+  }
+
+  return `LinkedIn request failed (${status}).`;
+}
+
+function classifyLinkedInInviteFailure(response, body) {
+  const text = `${unipileRequestErrorText(body, response.status)} ${JSON.stringify(body || {})}`
+    .toLowerCase();
+
+  if (
+    response.status === 429 ||
+    /rate.?limit|too many|weekly.*limit|invitation.*limit|limit.*invitation/.test(text)
+  ) {
+    return "rate_limited";
+  }
+
+  if (
+    /already.*(pending|invited|invitation|request)|invitation.*already.*sent|request.*already.*sent/.test(text)
+  ) {
+    return "already_pending";
+  }
+
+  if (
+    /already.*(connected|relation|contact)|already_in_relation|already a connection/.test(text)
+  ) {
+    return "already_contacted";
+  }
+
+  return "failed";
+}
+
+async function loadLinkedInRequestDocuments(ids, requestedLeadIds) {
+  if (requestedLeadIds.length) {
+    const snapshots = await Promise.all(
+      requestedLeadIds.map((leadId) =>
+        leadsCollectionRef(ids).doc(leadId).get(),
+      ),
+    );
+
+    return snapshots.filter((snapshot) => snapshot.exists);
+  }
+
+  const snapshot = await leadsCollectionRef(ids)
+    .limit(LINKEDIN_CONNECTION_REQUEST_SCAN_LIMIT)
+    .get();
+
+  return snapshot.docs;
+}
+
+// Sends connection requests (no note) for the given lead ids, one after
+// another. Used by the "Send request" button, and by the request queue.
+async function runConnectionRequestsInternal({
+  uid,
+  ids,
+  requestedLeadIds: rawLeadIds = [],
+}) {
+    const requestedLeadIds = unique(
+      asStringArray(rawLeadIds),
+    ).slice(0, 50);
+
+    const {
+      accountId,
+      connectionWorkspaceIds,
+    } = await resolveLinkedInDiscoveryAccount(
+      uid,
+      ids,
+      { forceWorkspaceAccount: false },
+    );
+
+    await requireLinkedInAutomationCapability(
+      connectionWorkspaceIds.organisationId,
+      connectionWorkspaceIds.workspaceId,
+      "connectionOutreach",
+    );
+
+    const documents = await loadLinkedInRequestDocuments(
+      ids,
+      requestedLeadIds,
+    );
+
+    const linkedinDocuments = documents.filter((document) => {
+      const data = document.data() || {};
+      const source = clean(data.platform || data.source).toLowerCase();
+      return (
+        source === "linkedin" &&
+        data.excluded !== true &&
+        data.excludedFromOutreach !== true &&
+        data.doNotContact !== true &&
+        data.blocked !== true
+      );
+    });
+
+    const selectedDocuments = requestedLeadIds.length
+      ? linkedinDocuments
+      : linkedinDocuments
+          .filter((document) =>
+            linkedInRequestStateFromLead(document.data() || {}) === "fresh",
+          )
+          .slice(0, LINKEDIN_CONNECTION_REQUEST_BATCH);
+
+    const stoppedByLimit =
+      !requestedLeadIds.length &&
+      linkedinDocuments.filter((document) =>
+        linkedInRequestStateFromLead(document.data() || {}) === "fresh",
+      ).length > selectedDocuments.length;
+
+    let sentCount = 0;
+    let alreadyPendingCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    let rateLimited = false;
+    const results = [];
+
+    for (const document of selectedDocuments) {
+      const leadId = document.id;
+      const data = document.data() || {};
+      const state = linkedInRequestStateFromLead(data);
+
+      if (state === "pending") {
+        alreadyPendingCount += 1;
+        results.push({ leadId, status: "already_pending" });
+        continue;
+      }
+
+      if (state === "contacted") {
+        skippedCount += 1;
+        results.push({ leadId, status: "already_contacted" });
+        continue;
+      }
+
+      const providerId = await resolveLinkedInProviderIdForLead(
+        accountId,
+        data,
+      );
+
+      if (!providerId) {
+        failedCount += 1;
+        const error = "This lead is missing a LinkedIn provider id.";
+
+        await document.ref.set(
+          {
+            outreachStatus: "missing_linkedin_provider_id",
+            linkedinRequestError: error,
+            linkedinRequestFailedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({
+          leadId,
+          status: "missing_linkedin_provider_id",
+          error,
+        });
+        continue;
+      }
+
+      await document.ref.set(
+        {
+          outreachStatus: "request_sending",
+          linkedinRequestAttemptAt: FieldValue.serverTimestamp(),
+          linkedinRequestAttemptAtMs: Date.now(),
+          linkedinRequestError: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      let response;
+      let body;
+
+      try {
+        const result = await unipile(
+          "/api/v1/users/invite",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              provider_id: providerId,
+              account_id: accountId,
+            }),
+          },
+        );
+
+        response = result.response;
+        body = result.body;
+      } catch (error) {
+        const message =
+          error instanceof Error
+            ? error.message
+            : "LinkedIn request failed.";
+
+        failedCount += 1;
+
+        await document.ref.set(
+          {
+            outreachStatus: "connection_request_failed",
+            linkedinRequestError: message,
+            linkedinRequestFailedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({
+          leadId,
+          status: "failed",
+          error: message,
+        });
+        continue;
+      }
+
+      if (response.ok) {
+        sentCount += 1;
+
+        const invitationId =
+          body && typeof body === "object"
+            ? clean(
+                body.id ||
+                body.invitation_id ||
+                body.request_id,
+              )
+            : "";
+
+        await document.ref.set(
+          {
+            outreachStatus: "connection_request_sent",
+            linkedinRequestQueued: false,
+            linkedinInviteSentAt: FieldValue.serverTimestamp(),
+            outreachSentAt: FieldValue.serverTimestamp(),
+            everContactedAt: FieldValue.serverTimestamp(),
+            linkedinPreviouslyInvited: true,
+            linkedinDoNotResend: true,
+            linkedinProviderId: providerId,
+            ...(invitationId
+              ? { linkedinInvitationId: invitationId }
+              : {}),
+            linkedinRequestError: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({
+          leadId,
+          status: "sent",
+        });
+        continue;
+      }
+
+      const failureKind = classifyLinkedInInviteFailure(response, body);
+      const error = unipileRequestErrorText(body, response.status);
+
+      if (failureKind === "already_pending") {
+        alreadyPendingCount += 1;
+
+        await document.ref.set(
+          {
+            outreachStatus: "already_pending",
+            linkedinPreviouslyInvited: true,
+            linkedinDoNotResend: true,
+            linkedinRequestError: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({ leadId, status: "already_pending" });
+        continue;
+      }
+
+      if (failureKind === "already_contacted") {
+        skippedCount += 1;
+
+        await document.ref.set(
+          {
+            outreachStatus: "already_contacted",
+            linkedinDoNotResend: true,
+            linkedinRequestError: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({ leadId, status: "already_contacted" });
+        continue;
+      }
+
+      failedCount += 1;
+
+      if (failureKind === "rate_limited") {
+        rateLimited = true;
+      }
+
+      await document.ref.set(
+        {
+          outreachStatus:
+            failureKind === "rate_limited"
+              ? "rate_limited"
+              : "connection_request_failed",
+          linkedinRequestError: error,
+          linkedinRequestFailedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      results.push({
+        leadId,
+        status: failureKind,
+        error,
+      });
+
+      if (rateLimited) break;
+    }
+
+    return {
+      success: failedCount === 0,
+      requestedLeadCount:
+        requestedLeadIds.length || selectedDocuments.length,
+      sentCount,
+      alreadyPendingCount,
+      skippedCount,
+      failedCount,
+      stoppedByLimit: stoppedByLimit || rateLimited,
+      message:
+        sentCount > 0
+          ? `${sentCount} LinkedIn connection request${sentCount === 1 ? "" : "s"} sent.`
+          : alreadyPendingCount > 0
+            ? "The LinkedIn connection request is already pending."
+            : failedCount > 0
+              ? "LinkedIn could not send the connection request."
+              : "No LinkedIn connection request was sent.",
+      results,
+    };
+}
+
+exports.sendLinkedInConnectionRequests = onCall(
   {
     region: REGION,
     secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 300,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    return runConnectionRequestsInternal({
+      uid,
+      ids,
+      requestedLeadIds: request.data?.leadIds,
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Drip queue: "Send request to all" sends the first request immediately and
+// the rest one by one, spaced ~30 minutes apart (with a little jitter so it
+// doesn't look robotic). Runs in the backend, so the browser can be closed.
+// Queue docs live in the top-level LinkedInRequestQueue collection, one per
+// workspace.
+// ---------------------------------------------------------------------------
+
+const REQUEST_QUEUE_INTERVAL_MS = 30 * 60 * 1000;
+const REQUEST_QUEUE_JITTER_MS = 4 * 60 * 1000;
+const REQUEST_QUEUE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
+
+function requestQueueRef(ids) {
+  return db
+    .collection("LinkedInRequestQueue")
+    .doc(`${ids.organisationId}_${ids.workspaceId}`);
+}
+
+function nextQueueTimeMs() {
+  return (
+    Date.now() +
+    REQUEST_QUEUE_INTERVAL_MS +
+    Math.floor(Math.random() * REQUEST_QUEUE_JITTER_MS)
+  );
+}
+
+async function markLeadsQueued(ids, leadIds, queued) {
+  for (let index = 0; index < leadIds.length; index += 400) {
+    const batch = db.batch();
+
+    leadIds.slice(index, index + 400).forEach((leadId) => {
+      batch.set(
+        leadsCollectionRef(ids).doc(leadId),
+        {
+          linkedinRequestQueued: queued,
+          ...(queued
+            ? { linkedinRequestQueuedAt: FieldValue.serverTimestamp() }
+            : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    });
+
+    await batch.commit();
+  }
+}
+
+// Sends the next queued request for one workspace and reschedules the rest.
+async function processRequestQueueEntry(queueSnapshot) {
+  const queue = queueSnapshot.data() || {};
+  const ids = {
+    organisationId: clean(queue.organisationId),
+    workspaceId: clean(queue.workspaceId),
+  };
+  const remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
+
+  if (!ids.organisationId || !ids.workspaceId || !remaining.length) {
+    await queueSnapshot.ref.delete();
+    return { sent: 0, done: true };
+  }
+
+  // "Stop all outreach" was pressed after this queue was created: drop it.
+  const workspaceSnapshotForStop = await workspaceRef(ids).get();
+  const outreachAutopilot =
+    (workspaceSnapshotForStop.data() || {}).outreachAutopilot || {};
+  const queueCreatedAtMs =
+    typeof queue.createdAt?.toMillis === "function"
+      ? queue.createdAt.toMillis()
+      : 0;
+
+  if (
+    outreachAutopilot.emergencyStopped === true &&
+    queueCreatedAtMs <= Number(outreachAutopilot.emergencyStoppedAtMs || Date.now())
+  ) {
+    await cancelLinkedInRequestQueueInternal(ids);
+    return { sent: 0, done: true, emergencyStopped: true };
+  }
+
+  // Take leads off the front until one actually gets a request (skips people
+  // who were excluded, contacted or invited in the meantime).
+  let result = null;
+  const attempted = [];
+
+  while (remaining.length) {
+    const leadId = remaining.shift();
+    attempted.push(leadId);
+
+    result = await runConnectionRequestsInternal({
+      uid: clean(queue.createdByUid),
+      ids,
+      requestedLeadIds: [leadId],
+    });
+
+    if ((result.sentCount || 0) > 0 || result.stoppedByLimit) {
+      break;
+    }
+  }
+
+  await markLeadsQueued(ids, attempted, false);
+
+  const sent = result?.sentCount || 0;
+
+  if (result?.stoppedByLimit) {
+    // LinkedIn said "limit reached": put the lead back and wait a day.
+    const lastLeadId = attempted[attempted.length - 1];
+    if (!sent && lastLeadId) {
+      remaining.unshift(lastLeadId);
+      await markLeadsQueued(ids, [lastLeadId], true);
+    }
+  }
+
+  if (!remaining.length) {
+    await queueSnapshot.ref.delete();
+    return { sent, done: true };
+  }
+
+  await queueSnapshot.ref.set(
+    {
+      leadIds: remaining,
+      nextAtMs: result?.stoppedByLimit
+        ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
+        : nextQueueTimeMs(),
+      pausedForLimit: Boolean(result?.stoppedByLimit),
+      sentCount: FieldValue.increment(sent),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  return { sent, done: false, stoppedByLimit: Boolean(result?.stoppedByLimit) };
+}
+
+// Core of "Send request to all". Used by the Leads page button AND by the
+// daily outreach autopilot, so both queue exactly the same way.
+async function queueLinkedInRequestsInternal({
+  uid,
+  ids,
+  leadIds = [],
+}) {
+  const requestedLeadIds = unique(
+    asStringArray(leadIds),
+  ).slice(0, 1000);
+
+  if (!requestedLeadIds.length) {
+    throw new HttpsError("invalid-argument", "No leads selected.");
+  }
+
+  // Fail fast (before queueing anything) if LinkedIn isn't set up.
+  const { connectionWorkspaceIds } = await resolveLinkedInDiscoveryAccount(
+    uid,
+    ids,
+    { forceWorkspaceAccount: false },
+  );
+
+  await requireLinkedInAutomationCapability(
+    connectionWorkspaceIds.organisationId,
+    connectionWorkspaceIds.workspaceId,
+    "connectionOutreach",
+  );
+
+  // Only fresh LinkedIn leads, in the order the user sees them.
+  const snapshots = await Promise.all(
+    requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
+  );
+
+  const freshLeadIds = snapshots
+    .filter((snapshot) => {
+      if (!snapshot.exists) return false;
+      const data = snapshot.data() || {};
+      const source = clean(data.platform || data.source).toLowerCase();
+      return (
+        source === "linkedin" &&
+        data.excluded !== true &&
+        data.excludedFromOutreach !== true &&
+        data.doNotContact !== true &&
+        data.blocked !== true &&
+        linkedInRequestStateFromLead(data) === "fresh"
+      );
+    })
+    .map((snapshot) => snapshot.id);
+
+  const queueRef = requestQueueRef(ids);
+  const existing = await queueRef.get();
+  const alreadyQueued = new Set(
+    existing.exists && Array.isArray(existing.data()?.leadIds)
+      ? existing.data().leadIds
+      : [],
+  );
+
+  const newLeadIds = freshLeadIds.filter((leadId) => !alreadyQueued.has(leadId));
+  const allQueued = [...alreadyQueued, ...newLeadIds];
+
+  if (!allQueued.length) {
+    return {
+      success: true,
+      queuedCount: 0,
+      sentNow: 0,
+      message: "Everyone selected already has a request or was contacted.",
+    };
+  }
+
+  await markLeadsQueued(ids, newLeadIds, true);
+
+  await queueRef.set(
+    {
+      organisationId: ids.organisationId,
+      workspaceId: ids.workspaceId,
+      leadIds: allQueued,
+      createdByUid: uid,
+      intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,
+      // First one goes out right now (below); if a queue already existed,
+      // keep its schedule.
+      nextAtMs: existing.exists
+        ? Number(existing.data()?.nextAtMs || Date.now())
+        : Date.now(),
+      pausedForLimit: false,
+      createdAt: existing.exists
+        ? existing.data()?.createdAt || FieldValue.serverTimestamp()
+        : FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  let sentNow = 0;
+  let stoppedByLimit = false;
+
+  if (!existing.exists) {
+    const first = await processRequestQueueEntry(await queueRef.get());
+    sentNow = first.sent;
+    stoppedByLimit = Boolean(first.stoppedByLimit);
+  }
+
+  const after = await queueRef.get();
+  const remainingCount = after.exists
+    ? (after.data()?.leadIds || []).length
+    : 0;
+
+  return {
+    success: true,
+    queuedCount: newLeadIds.length,
+    sentNow,
+    remainingCount,
+    intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,
+    nextAtMs: after.exists ? Number(after.data()?.nextAtMs || 0) : null,
+    stoppedByLimit,
+  };
+}
+
+exports.queueLinkedInConnectionRequests = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 120,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    return queueLinkedInRequestsInternal({
+      uid,
+      ids,
+      leadIds: request.data?.leadIds,
+    });
+  },
+);
+
+async function cancelLinkedInRequestQueueInternal(ids) {
+  const queueRef = requestQueueRef(ids);
+  const snapshot = await queueRef.get();
+  const leadIds =
+    snapshot.exists && Array.isArray(snapshot.data()?.leadIds)
+      ? snapshot.data().leadIds
+      : [];
+
+  await markLeadsQueued(ids, leadIds, false);
+  if (snapshot.exists) await queueRef.delete();
+
+  return { success: true, cancelledCount: leadIds.length };
+}
+
+// The daily autopilot waits while people are still waiting in this queue.
+async function getLinkedInQueueStatus(ids) {
+  const snapshot = await requestQueueRef(ids).get();
+  const data = snapshot.exists ? snapshot.data() || {} : {};
+  const remaining = Array.isArray(data.leadIds) ? data.leadIds.length : 0;
+
+  return {
+    busy: remaining > 0,
+    remaining,
+    nextAtMs: Number(data.nextAtMs || 0),
+    pausedForLimit: data.pausedForLimit === true,
+  };
+}
+
+exports.cancelLinkedInConnectionRequestQueue = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 60,
+    memory: "256MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    return cancelLinkedInRequestQueueInternal(ids);
+  },
+);
+
+// Every 5 minutes: send the next due request for each workspace queue.
+exports.processLinkedInConnectionRequestQueue = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/5 * * * *",
+    timeZone: "UTC",
+    timeoutSeconds: 300,
+    memory: "512MiB",
+    maxInstances: 1,
+    secrets: [UNIPILE_API_KEY],
+  },
+  async () => {
+    const due = await db
+      .collection("LinkedInRequestQueue")
+      .where("nextAtMs", "<=", Date.now())
+      .limit(25)
+      .get();
+
+    for (const queueSnapshot of due.docs) {
+      try {
+        await processRequestQueueEntry(queueSnapshot);
+      } catch (error) {
+        console.error("[LinkedIn Request Queue] entry failed", {
+          queueId: queueSnapshot.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+
+        // Don't hammer a failing workspace every 5 minutes.
+        await queueSnapshot.ref
+          .set(
+            {
+              nextAtMs: nextQueueTimeMs(),
+              lastError: error instanceof Error ? error.message : String(error),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          )
+          .catch(() => {});
+      }
+    }
+  },
+);
+
+exports.discoverLinkedInLeads = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY],
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -2842,12 +5443,13 @@ exports.discoverLinkedInLeads = onCall(
       maxSearches: request.data?.maxSearches,
       maxResults: request.data?.maxResults,
       forceWorkspaceAccount: false,
+      throwOnEmpty: true,
     });
   },
 );
 
-// Master start switch. There is intentionally no 30-day end date here:
-// once started, the acquisition engine remains on until Stop is clicked.
+// Master start switch. Once started, the acquisition engine remains on until
+// Stop is clicked.
 exports.startLinkedInAcquisitionEngine = onCall(
   {
     region: REGION,
@@ -2894,7 +5496,6 @@ exports.stopLinkedInAcquisitionEngine = onCall(
 );
 
 // Finish setup -> start automatically when the selected LinkedIn channel is ready.
-// This also handles the case where setup finished first and LinkedIn was connected later.
 exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
   {
     region: REGION,
@@ -2927,9 +5528,6 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
     const isRunning = afterControl.engineRunning === true;
 
     try {
-      // Existing frontend Stop buttons may only flip engineRunning=false.
-      // Treat a true -> false transition as an explicit user stop so the
-      // onboarding auto-start trigger never immediately turns it back on.
       if (wasRunning && !isRunning) {
         if (afterControl.stopRequested !== true) {
           await workspaceRef(ids).update({
@@ -2941,8 +5539,6 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
         return;
       }
 
-      // Likewise, an existing Start button that only flips engineRunning=true
-      // should clear a previous stopRequested marker.
       if (!wasRunning && isRunning) {
         if (afterControl.stopRequested === true) {
           await workspaceRef(ids).update({
@@ -2999,7 +5595,6 @@ exports.autoStartLinkedInAcquisitionFromLinkedInReady = onDocumentWritten(
 );
 
 // Keeps the prospect queue full while the master engine is running.
-// It does not depend on an open browser or an admin manually pressing Run now.
 exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
   {
     region: REGION,
@@ -3008,7 +5603,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [UNIPILE_API_KEY],
+    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY],
   },
   async () => {
     let snapshot;
@@ -3089,17 +5684,22 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         claimed = await claimAutomaticDiscoveryLease(ids);
         if (!claimed) continue;
 
+        // Re-read so the latest saved search cursors are used.
+        const freshSnapshot = await workspaceRef(ids).get();
+
         const result = await runLinkedInLeadDiscoveryInternal({
           uid: "scheduler",
           ids,
-          workspaceSnapshot: document,
+          workspaceSnapshot: freshSnapshot.exists ? freshSnapshot : document,
           maxSearches: DEFAULT_MAX_SEARCHES,
           maxResults: AUTOMATION_DISCOVERY_BATCH,
           forceWorkspaceAccount: true,
+          throwOnEmpty: false,
         });
 
         await finishAutomaticDiscoveryLease(ids, {
           added: result?.newResultCount || result?.resultCount || 0,
+          diagnosis: result?.diagnosis || null,
         });
 
         claimed = false;
@@ -3109,6 +5709,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
           workspaceId: ids.workspaceId,
           readyBefore: ready,
           added: result?.newResultCount || 0,
+          diagnosis: result?.diagnosisReason || null,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -3125,3 +5726,13 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     }
   },
 );
+// Shared with Acquisition/DailyOutreachAutopilot.js (not a Cloud Function).
+exports.linkedInAutopilotInternals = {
+  runLinkedInLeadDiscoveryInternal,
+  refreshAllLeadMessages,
+  queueLinkedInRequestsInternal,
+  cancelLinkedInRequestQueueInternal,
+  getLinkedInQueueStatus,
+  linkedInRequestStateFromLead,
+  checkWorkspaceAccess,
+};

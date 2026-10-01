@@ -63,10 +63,16 @@ type OfferingState = {
   analyzed: boolean;
 };
 
+type BillingType = "subscription" | "one_time";
+
 type BillingDraft = {
+  billingType: BillingType;
   stripeCustomerId: string;
   stripeSubscriptionId: string;
   priceId: string;
+  stripePaymentId: string;
+  amountPaid: string;
+  currency: string;
 };
 
 type CustomerConnectionState = {
@@ -207,9 +213,13 @@ function emptyOffering(): OfferingState {
 
 function emptyBilling(): BillingDraft {
   return {
+    billingType: "subscription",
     stripeCustomerId: "",
     stripeSubscriptionId: "",
     priceId: "",
+    stripePaymentId: "",
+    amountPaid: "",
+    currency: "USD",
   };
 }
 
@@ -329,11 +339,22 @@ function hasAnyBillingValue(billing: BillingDraft) {
   return Boolean(
     billing.stripeCustomerId.trim() ||
     billing.stripeSubscriptionId.trim() ||
-    billing.priceId.trim(),
+    billing.priceId.trim() ||
+    billing.stripePaymentId.trim() ||
+    billing.amountPaid.trim(),
   );
 }
 
 function hasCompleteBilling(billing: BillingDraft) {
+  if (billing.billingType === "one_time") {
+    const amount = Number(billing.amountPaid);
+    return Boolean(
+      billing.stripePaymentId.trim() &&
+      Number.isFinite(amount) &&
+      amount > 0,
+    );
+  }
+
   return Boolean(
     billing.stripeCustomerId.trim() &&
     billing.stripeSubscriptionId.trim() &&
@@ -412,9 +433,9 @@ export default function CreateCustomerBasePanel({
           "Choose the acquisition channels for this customer. Bantico will use this plan for a 30-day autopilot run once the required accounts are ready.",
       },
       billing: {
-        title: "Connect the paid Stripe subscription",
+        title: "Connect customer billing",
         description:
-          "Paste only the Stripe IDs. Bantico will rebuild the Firebase billing state and clean up stale onboarding flags automatically.",
+          "Add either a recurring Stripe subscription or a one-time / guest payment. Bantico will rebuild the Firebase billing state and clean up stale onboarding flags automatically.",
       },
       review: {
         title: editBase ? "Review changes" : "Review customer setup",
@@ -504,6 +525,18 @@ export default function CreateCustomerBasePanel({
 
         const existingBilling =
           readRecord(workspaceData.billing);
+
+        const existingBillingType: BillingType =
+          cleanString(existingBilling.billingType) === "one_time" ||
+          cleanString(existingBilling.paymentType) === "one_time" ||
+          cleanString(existingBilling.interval) === "one_time" ||
+          Boolean(
+            cleanString(existingBilling.stripePaymentId) ||
+            cleanString(existingBilling.stripePaymentIntentId) ||
+            cleanString(existingBilling.stripeChargeId),
+          )
+            ? "one_time"
+            : "subscription";
 
         const workspaceAcquisition =
           readRecord(workspaceData.acquisitionPlan);
@@ -704,12 +737,24 @@ export default function CreateCustomerBasePanel({
               existingRedditPosting.enabled === true,
           },
           billing: {
+            billingType: existingBillingType,
             stripeCustomerId:
               cleanString(existingBilling.stripeCustomerId),
             stripeSubscriptionId:
               cleanString(existingBilling.stripeSubscriptionId),
             priceId:
               cleanString(existingBilling.priceId),
+            stripePaymentId:
+              cleanString(existingBilling.stripePaymentId) ||
+              cleanString(existingBilling.stripePaymentIntentId) ||
+              cleanString(existingBilling.stripeChargeId),
+            amountPaid:
+              existingBilling.amountPaid !== undefined &&
+              existingBilling.amountPaid !== null
+                ? String(existingBilling.amountPaid)
+                : "",
+            currency:
+              cleanString(existingBilling.currency).toUpperCase() || "USD",
           },
         };
 
@@ -909,6 +954,35 @@ export default function CreateCustomerBasePanel({
 
       case "billing": {
         if (!hasAnyBillingValue(draft.billing)) {
+          return true;
+        }
+
+        if (draft.billing.billingType === "one_time") {
+          const stripeCustomerId = draft.billing.stripeCustomerId.trim();
+          const stripePaymentId = draft.billing.stripePaymentId.trim();
+          const amountPaid = Number(draft.billing.amountPaid);
+          const currency = draft.billing.currency.trim().toUpperCase();
+
+          if (stripeCustomerId && !stripeCustomerId.startsWith("cus_")) {
+            setError("Stripe customer ID must start with cus_.");
+            return false;
+          }
+
+          if (!stripePaymentId || !/^(pi_|ch_)/.test(stripePaymentId)) {
+            setError("Stripe payment / charge ID must start with pi_ or ch_.");
+            return false;
+          }
+
+          if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
+            setError("Enter the amount paid for this one-time payment.");
+            return false;
+          }
+
+          if (!/^[A-Z]{3}$/.test(currency)) {
+            setError("Currency must be a 3-letter code such as USD.");
+            return false;
+          }
+
           return true;
         }
 
@@ -1685,26 +1759,64 @@ export default function CreateCustomerBasePanel({
     } as Record<string, unknown>;
 
     const nextBilling = billingConfigured
-      ? {
-          ...connectionState.existingBilling,
-          accessAllowed: true,
-          status: "active",
-          interval:
-            cleanString(connectionState.existingBilling.interval) ||
-            "month",
-          stripeCustomerId:
-            draft.billing.stripeCustomerId.trim(),
-          stripeSubscriptionId:
-            draft.billing.stripeSubscriptionId.trim(),
-          priceId: draft.billing.priceId.trim(),
-          userId: billingUserId || null,
-          cancelAt: null,
-          cancelAtPeriodEnd: false,
-          canceledAt: null,
-          cancellationScheduled: false,
-          endedAt: null,
-          updatedAt: serverTimestamp(),
-        }
+      ? draft.billing.billingType === "one_time"
+        ? {
+            ...connectionState.existingBilling,
+            billingType: "one_time",
+            paymentType: "one_time",
+            accessAllowed: true,
+            status: "active",
+            interval: "one_time",
+            stripeCustomerId: draft.billing.stripeCustomerId.trim(),
+            stripeSubscriptionId: "",
+            priceId: "",
+            stripePaymentId: draft.billing.stripePaymentId.trim(),
+            stripePaymentIntentId: draft.billing.stripePaymentId
+              .trim()
+              .startsWith("pi_")
+              ? draft.billing.stripePaymentId.trim()
+              : "",
+            stripeChargeId: draft.billing.stripePaymentId
+              .trim()
+              .startsWith("ch_")
+              ? draft.billing.stripePaymentId.trim()
+              : "",
+            amountPaid: Number(draft.billing.amountPaid),
+            currency: draft.billing.currency.trim().toLowerCase(),
+            userId: billingUserId || null,
+            cancelAt: null,
+            cancelAtPeriodEnd: false,
+            canceledAt: null,
+            cancellationScheduled: false,
+            endedAt: null,
+            updatedAt: serverTimestamp(),
+          }
+        : {
+            ...connectionState.existingBilling,
+            billingType: "subscription",
+            paymentType: "subscription",
+            accessAllowed: true,
+            status: "active",
+            interval:
+              cleanString(connectionState.existingBilling.interval) === "one_time"
+                ? "month"
+                : cleanString(connectionState.existingBilling.interval) || "month",
+            stripeCustomerId: draft.billing.stripeCustomerId.trim(),
+            stripeSubscriptionId: draft.billing.stripeSubscriptionId.trim(),
+            priceId: draft.billing.priceId.trim(),
+            stripePaymentId: "",
+            stripePaymentIntentId: "",
+            stripeChargeId: "",
+            amountPaid: null,
+            currency: null,
+            userId: billingUserId || null,
+            cancelAt: null,
+            cancelAtPeriodEnd: false,
+            canceledAt: null,
+            cancellationScheduled: false,
+            endedAt: null,
+            updatedAt: serverTimestamp(),
+          }
       : null;
 
     setCreating(true);
@@ -2782,66 +2894,164 @@ function BillingStep({
     connectionState.ownerUid ||
     connectionState.invitedUserUid ||
     cleanString(connectionState.existingBilling.userId);
+  const isOneTime = draft.billing.billingType === "one_time";
 
   return (
     <div className="flex flex-col gap-6">
+      <div className="rounded-[10px] border border-[#E8E8EA] bg-[#FAFAFA] p-1">
+        <div className="grid grid-cols-2 gap-1">
+          <button
+            type="button"
+            onClick={() => patchBilling({ billingType: "subscription" })}
+            className={`h-9 rounded-[7px] px-3 text-[12px] font-[560] transition ${
+              !isOneTime
+                ? "bg-white text-[#2C2D31] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.05)]"
+                : "text-[#85868B] hover:text-[#55565B]"
+            }`}
+          >
+            Subscription
+          </button>
+          <button
+            type="button"
+            onClick={() => patchBilling({ billingType: "one_time" })}
+            className={`h-9 rounded-[7px] px-3 text-[12px] font-[560] transition ${
+              isOneTime
+                ? "bg-white text-[#2C2D31] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.05)]"
+                : "text-[#85868B] hover:text-[#55565B]"
+            }`}
+          >
+            One-time payment
+          </button>
+        </div>
+      </div>
+
       <div className="rounded-[10px] border border-[#DDDDF0] bg-[#F8F8FF] p-4">
         <p className="text-[12.5px] font-[600] text-[#3D3B78]">
-          Only paste the three Stripe IDs
+          {isOneTime
+            ? "Use this for guest payments and non-subscribers"
+            : "Paste the three Stripe subscription IDs"}
         </p>
         <p className="mt-1 text-[11.5px] leading-[18px] text-[#74729A]">
-          Bantico will save the Stripe billing now. If the customer has already
-          claimed the workspace, their Firebase user ID is attached automatically;
-          otherwise it can be attached after they claim.
+          {isOneTime
+            ? "No subscription or price ID is required. Add the Stripe payment / charge ID and the amount paid. A Stripe customer ID is optional for guest payments."
+            : "Bantico will save the recurring Stripe billing now. If the customer has already claimed the workspace, their Firebase user ID is attached automatically; otherwise it can be attached after they claim."}
         </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-5">
-        <label>
-          <FieldLabel>Stripe customer ID</FieldLabel>
-          <input
-            className={`${inputClass} font-mono`}
-            value={draft.billing.stripeCustomerId}
-            onChange={(event) =>
-              patchBilling({
-                stripeCustomerId: event.target.value,
-              })
-            }
-            placeholder="cus_..."
-            autoComplete="off"
-          />
-        </label>
+      {isOneTime ? (
+        <div className="grid grid-cols-1 gap-5">
+          <label>
+            <FieldLabel>Stripe customer ID (optional)</FieldLabel>
+            <input
+              className={`${inputClass} font-mono`}
+              value={draft.billing.stripeCustomerId}
+              onChange={(event) =>
+                patchBilling({
+                  stripeCustomerId: event.target.value,
+                })
+              }
+              placeholder="cus_..."
+              autoComplete="off"
+            />
+          </label>
 
-        <label>
-          <FieldLabel>Stripe subscription ID</FieldLabel>
-          <input
-            className={`${inputClass} font-mono`}
-            value={draft.billing.stripeSubscriptionId}
-            onChange={(event) =>
-              patchBilling({
-                stripeSubscriptionId: event.target.value,
-              })
-            }
-            placeholder="sub_..."
-            autoComplete="off"
-          />
-        </label>
+          <label>
+            <FieldLabel>Stripe payment / charge ID</FieldLabel>
+            <input
+              className={`${inputClass} font-mono`}
+              value={draft.billing.stripePaymentId}
+              onChange={(event) =>
+                patchBilling({
+                  stripePaymentId: event.target.value,
+                })
+              }
+              placeholder="pi_... or ch_..."
+              autoComplete="off"
+            />
+          </label>
 
-        <label>
-          <FieldLabel>Stripe price ID</FieldLabel>
-          <input
-            className={`${inputClass} font-mono`}
-            value={draft.billing.priceId}
-            onChange={(event) =>
-              patchBilling({
-                priceId: event.target.value,
-              })
-            }
-            placeholder="price_..."
-            autoComplete="off"
-          />
-        </label>
-      </div>
+          <div className="grid grid-cols-[1fr_150px] gap-3 max-sm:grid-cols-1">
+            <label>
+              <FieldLabel>Amount paid</FieldLabel>
+              <input
+                className={inputClass}
+                value={draft.billing.amountPaid}
+                onChange={(event) =>
+                  patchBilling({
+                    amountPaid: event.target.value,
+                  })
+                }
+                inputMode="decimal"
+                placeholder="49"
+                autoComplete="off"
+              />
+            </label>
+
+            <label>
+              <FieldLabel>Currency</FieldLabel>
+              <input
+                className={`${inputClass} uppercase`}
+                value={draft.billing.currency}
+                onChange={(event) =>
+                  patchBilling({
+                    currency: event.target.value.toUpperCase(),
+                  })
+                }
+                maxLength={3}
+                placeholder="USD"
+                autoComplete="off"
+              />
+            </label>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-5">
+          <label>
+            <FieldLabel>Stripe customer ID</FieldLabel>
+            <input
+              className={`${inputClass} font-mono`}
+              value={draft.billing.stripeCustomerId}
+              onChange={(event) =>
+                patchBilling({
+                  stripeCustomerId: event.target.value,
+                })
+              }
+              placeholder="cus_..."
+              autoComplete="off"
+            />
+          </label>
+
+          <label>
+            <FieldLabel>Stripe subscription ID</FieldLabel>
+            <input
+              className={`${inputClass} font-mono`}
+              value={draft.billing.stripeSubscriptionId}
+              onChange={(event) =>
+                patchBilling({
+                  stripeSubscriptionId: event.target.value,
+                })
+              }
+              placeholder="sub_..."
+              autoComplete="off"
+            />
+          </label>
+
+          <label>
+            <FieldLabel>Stripe price ID</FieldLabel>
+            <input
+              className={`${inputClass} font-mono`}
+              value={draft.billing.priceId}
+              onChange={(event) =>
+                patchBilling({
+                  priceId: event.target.value,
+                })
+              }
+              placeholder="price_..."
+              autoComplete="off"
+            />
+          </label>
+        </div>
+      )}
 
       <div className="rounded-[10px] border border-[#E8E8EA] bg-[#FAFAFA] p-4">
         <p className="text-[11px] font-[650] uppercase tracking-[0.07em] text-[#A0A1A6]">
@@ -2849,9 +3059,17 @@ function BillingStep({
         </p>
         <div className="mt-3 flex flex-col gap-2">
           <StatusRow
-            label="Stripe billing"
+            label={isOneTime ? "Stripe payment" : "Stripe billing"}
             done={billingConfigured}
-            copy={billingConfigured ? "Ready" : "Add Stripe IDs"}
+            copy={
+              billingConfigured
+                ? isOneTime
+                  ? "Payment recorded"
+                  : "Ready"
+                : isOneTime
+                  ? "Add payment details"
+                  : "Add Stripe IDs"
+            }
           />
           <StatusRow
             label="Firebase user"
@@ -2899,10 +3117,9 @@ function BillingStep({
       </div>
 
       <div className="rounded-[9px] border border-[#ECECEE] bg-white px-3.5 py-3 text-[11.5px] leading-[18px] text-[#85868B]">
-        No manual inputs are needed for accessAllowed, billing status, interval,
-        Firebase user ID, customerAccessStatus, awaitingOwnerClaim,
-        awaitingRedditConnection, or workspace status. Those are derived from
-        the customer&apos;s existing Bantico state.
+        {isOneTime
+          ? "One-time customers are treated as paid customers without creating a fake Stripe subscription. Bantico stores the payment reference, amount and currency and can grant access exactly like a subscription customer."
+          : "No manual inputs are needed for accessAllowed, billing status, interval, Firebase user ID, customerAccessStatus, awaitingOwnerClaim, awaitingRedditConnection, or workspace status. Those are derived from the customer's existing Bantico state."}
       </div>
     </div>
   );
@@ -2949,13 +3166,40 @@ function ReviewStep({
         {editing && hasAnyBillingValue(draft.billing) ? (
           <>
             <SummaryCard
-              label="Stripe customer"
-              value={draft.billing.stripeCustomerId}
+              label="Billing type"
+              value={
+                draft.billing.billingType === "one_time"
+                  ? "One-time payment"
+                  : "Subscription"
+              }
             />
-            <SummaryCard
-              label="Stripe subscription"
-              value={draft.billing.stripeSubscriptionId}
-            />
+            {draft.billing.stripeCustomerId ? (
+              <SummaryCard
+                label="Stripe customer"
+                value={draft.billing.stripeCustomerId}
+              />
+            ) : null}
+            {draft.billing.billingType === "one_time" ? (
+              <>
+                <SummaryCard
+                  label="Stripe payment"
+                  value={draft.billing.stripePaymentId}
+                />
+                <SummaryCard
+                  label="Amount paid"
+                  value={
+                    draft.billing.amountPaid
+                      ? `${draft.billing.amountPaid} ${draft.billing.currency || "USD"}`
+                      : ""
+                  }
+                />
+              </>
+            ) : (
+              <SummaryCard
+                label="Stripe subscription"
+                value={draft.billing.stripeSubscriptionId}
+              />
+            )}
           </>
         ) : null}
       </div>

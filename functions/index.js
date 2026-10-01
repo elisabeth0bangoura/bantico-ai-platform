@@ -1,10 +1,6 @@
 "use strict";
 
-
-
 // index.js
-
-
 
 // Authentication / onboarding
 
@@ -14,15 +10,11 @@ const {
 
 } = require("./Onboarding/requestEmailCode");
 
-
-
 const {
 
   getAuthToken,
 
 } = require("./Onboarding/getAuthToken");
-
-
 
 const {
 
@@ -30,15 +22,11 @@ const {
 
 } = require("./Login/requestLogInEmailCode");
 
-
-
 const {
 
   getLoginAuthToken,
 
 } = require("./Login/getLoginAuthToken");
-
-
 
 const {
 
@@ -46,15 +34,11 @@ const {
 
 } = require("./Onboarding/sendTeamInviteEmail");
 
-
-
 const {
 
   acceptTeamInvite,
 
 } = require("./Onboarding/acceptTeamInvite");
-
-
 
 // Website / Offering AI Agent
 
@@ -63,8 +47,6 @@ const {
   analyzeOfferingWebsite,
 
 } = require("./Reddit/Relationship/website_Offering");
-
-
 
 // Reddit / Zernio OAuth connection
 
@@ -78,8 +60,6 @@ const {
 
 } = require("./Onboarding/zernioRedditConnect");
 
-
-
 // Reddit comments
 
 const {
@@ -87,8 +67,6 @@ const {
   syncRedditCommentsFromZernio,
 
 } = require("./Reddit/inbox/comments");
-
-
 
 // Reddit notifications
 
@@ -108,8 +86,6 @@ const {
 
 } = require("./Reddit/notifications/zernioRedditNotifications");
 
-
-
 // Bantico lead discovery
 
 const {
@@ -126,8 +102,6 @@ const {
 
 } = require("./Reddit/search/searchRedditPosts");
 
-
-
 // Reddit tracked-search scheduler
 
 const {
@@ -135,8 +109,6 @@ const {
   refreshTrackedRedditSearchesHourly,
 
 } = require("./Reddit/find-opportunity/trackedSearchesHourly");
-
-
 
 // Stripe
 
@@ -146,8 +118,6 @@ const {
 
 } = require("./Integrations/stripe/connectStripe");
 
-
-
 const {
 
   syncStripeHttp,
@@ -156,15 +126,11 @@ const {
 
 } = require("./Integrations/stripe/syncStripe");
 
-
-
 const {
 
   createStripeSubscription,
 
 } = require("./Integrations/stripe/stripeCreateSubscription");
-
-
 
 const {
 
@@ -172,15 +138,11 @@ const {
 
 } = require("./Billing/createStripePortalSession");
 
-
-
 const {
 
   stripeBillingWebhook,
 
 } = require("./Billing/stripeWebhook");
-
-
 
 const {
 
@@ -188,15 +150,11 @@ const {
 
 } = require("./Billing/stripeWebhookTest");
 
-
-
 const {
 
   createStripeSandboxPortalSession,
 
 } = require("./Billing/createStripeSandboxPortalSession");
-
-
 
 // Dodo
 
@@ -206,8 +164,6 @@ const {
 
 } = require("./Integrations/dodo/connectDodo");
 
-
-
 const {
 
   syncDodoHttp,
@@ -215,8 +171,6 @@ const {
   syncDodoScheduled,
 
 } = require("./Integrations/dodo/syncDodo");
-
-
 
 // Polar
 
@@ -226,8 +180,6 @@ const {
 
 } = require("./Integrations/polar/connectPolar");
 
-
-
 const {
 
   syncPolarHttp,
@@ -235,8 +187,6 @@ const {
   syncPolarScheduled,
 
 } = require("./Integrations/polar/syncPolar");
-
-
 
 // Gmail OAuth onboarding
 
@@ -252,8 +202,6 @@ const {
 
 } = require("./Onboarding/gmailOAuth");
 
-
-
 // Gmail
 
 const {
@@ -264,23 +212,17 @@ const {
 
 } = require("./Integrations/gmail/connectGmail");
 
-
-
 const {
 
   composeFollowUpEmail,
 
 } = require("./Integrations/gmail/ai/composeFollowUpEmail");
 
-
-
 const {
 
   sendGmail,
 
 } = require("./Integrations/gmail/ai/Sendgmail");
-
-
 
 // Slack
 
@@ -289,8 +231,6 @@ const {
   connectSlackV2,
 
 } = require("./Integrations/slack/connectSlack");
-
-
 
 const {
 
@@ -302,8 +242,6 @@ const {
 
 } = require("./Integrations/slack/sendSlackLeadActivityNotification");
 
-
-
 // Lifecycle emails
 
 const {
@@ -314,15 +252,11 @@ const {
 
 } = require("./Emails/activationCheckInEmail");
 
-
-
 const {
 
   sendWelcomeEmail,
 
 } = require("./Emails/welcomeEmail");
-
-
 
 const {
 
@@ -332,15 +266,11 @@ const {
 
 } = require("./Emails/atRiskEmail");
 
-
-
 const {
 
   checkNeedsAttentionEmails,
 
 } = require("./Emails/needsAttentionEmail");
-
-
 
 const {
 
@@ -350,8 +280,6 @@ const {
 
 } = require("./Emails/inactiveEmail");
 
-
-
 // Overview
 
 const {
@@ -359,8 +287,6 @@ const {
   generateOverviewVisibility,
 
 } = require("./Overview/generateOverviewVisibility");
-
-
 
 // Reddit inbox + campaign outreach
 
@@ -372,9 +298,13 @@ const {
 
   runRedditCampaignOutreachNow,
 
+  queueRedditDirectMessages,
+
+  cancelRedditDmQueue,
+
+  refreshRedditLeadOutreachMessages,
+
 } = require("./Reddit/redditOutreach/runCampaignOutreach");
-
-
 
 // Reddit Automation
 
@@ -386,8 +316,6 @@ const {
 
 } = require("./Reddit/automation_outreach/automation");
 
-
-
 // Bantico monthly acquisition autopilot
 
 const {
@@ -398,7 +326,17 @@ const {
 
 } = require("./Acquisition/AcquisitionAutopilot");
 
+// Daily outreach autopilot + emergency stop
 
+const {
+
+  runDailyOutreachAutopilot,
+
+  setOutreachAutopilot,
+
+  emergencyStopOutreach,
+
+} = require("./Acquisition/Dailyoutreachautopilot");
 
 // Reddit Post Outreach community discovery
 
@@ -410,8 +348,6 @@ const {
 
 } = require("./Reddit/post-outreach/communities");
 
-
-
 // Reddit Post Outreach drafts
 
 const {
@@ -421,8 +357,6 @@ const {
   savePostOutreachDraft,
 
 } = require("./Reddit/post-outreach/posts");
-
-
 
 // Reddit Post Outreach scheduling
 
@@ -438,8 +372,6 @@ const {
 
 } = require("./Reddit/post-outreach/scheduling");
 
-
-
 // Invite customer to their base
 
 const {
@@ -449,8 +381,6 @@ const {
   claimCustomerBaseInvite,
 
 } = require("./Onboarding/customerBaseInvites");
-
-
 
 // LinkedIn account connection
 
@@ -466,19 +396,33 @@ const {
 
 } = require("./LinkedIn/LinkedInAccountConnection");
 
-
-
 // LinkedIn lead discovery
 
 const {
 
   discoverLinkedInLeads,
 
+  startLinkedInAcquisitionEngine,
+
+  stopLinkedInAcquisitionEngine,
+
   runLinkedInLeadDiscoveryAutopilot,
 
+  autoStartLinkedInAcquisitionFromWorkspaceSetup,
+
+  autoStartLinkedInAcquisitionFromLinkedInReady,
+
+  sendLinkedInConnectionRequests,
+
+  queueLinkedInConnectionRequests,
+
+  cancelLinkedInConnectionRequestQueue,
+
+  processLinkedInConnectionRequestQueue,
+
+  refreshLeadOutreachMessages,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
-
-
 
 // LinkedIn send message
 
@@ -494,8 +438,6 @@ const {
 
 } = require("./LinkedIn/LinkedinSendMessage");
 
-
-
 // LinkedIn inbox
 
 const {
@@ -503,8 +445,6 @@ const {
   syncLinkedInInbox,
 
 } = require("./LinkedIn/LinkedInInboxSync");
-
-
 
 // Company knowledge
 
@@ -514,8 +454,6 @@ const {
 
 } = require("./company_knowledge/knowledgeWebsiteAnalyzer");
 
-
-
 // LinkedIn DM campaign outreach
 
 const {
@@ -524,15 +462,13 @@ const {
 
   saveLinkedInCampaignMessage,
 
-  sendLinkedInConnectionRequests,
+  // sendLinkedInConnectionRequests now comes from LinkedInLeadDiscovery (duplicate name)
 
   runLinkedInCampaignOutreach,
 
   runLinkedInCampaignOutreachNow,
 
 } = require("./LinkedIn/runLinkedInCampaignOutreach");
-
-
 
 // LinkedIn connection request status + manual first message
 
@@ -545,8 +481,6 @@ const {
   sendLinkedInLeadMessage,
 
 } = require("./LinkedIn/LinkedInConnectionStatusSync");
-
-
 
 // LinkedIn Post Automation
 
@@ -562,8 +496,6 @@ const {
 
 } = require("./LinkedIn/LinkedInPostAutomation");
 
-
-
 // IntegrationAutomationSettings
 
 const {
@@ -575,8 +507,6 @@ const {
   isIntegrationAutomationAllowed,
 
 } = require("./Integrations/IntegrationAutomationSettings");
-
-
 
 // Content generation
 
@@ -596,10 +526,6 @@ const {
 
 } = require("./ContentGeneration/WebsiteCampaignGenerator");
 
-
-
-
-
 //  Opportunity Feed Discovery of all Platform
 
 const {
@@ -609,14 +535,6 @@ const {
   runOpportunityDiscoveryAutopilot,
 
 } = require("./OpportunityFeedDiscovery");
-
-
-
-
-
-
-
-
 
 // Connect X account
 
@@ -628,19 +546,7 @@ const {
 
   disconnectMyZernioX,
 
-
-
 } = require("./X/ConnectAccount");
-
-
-
-
-
-
-
-
-
-
 
 // discover X Leads
 
@@ -652,11 +558,7 @@ startXLeadDiscovery,
 
 stopXLeadDiscovery,
 
-
-
 } = require("./X/XLeadDiscovery");
-
-
 
 // X / Zernio DM campaign outreach
 
@@ -668,19 +570,37 @@ const {
 
 } = require("./X/runXCampaignOutreach");
 
+// SearchXAudiance
 
+const {
 
+  searchXBrandAudience,
 
+  resolveXBrandAccount,
 
+} = require("./X/SearchXAudiance");
 
+// SearchSocialAudience
 
+const {
 
+  searchSocialAudience,
+
+} = require("./X/SearchSocialAudience");
 
 // Exports
 
 module.exports = {
 
+// SearchSocialAudience
 
+  searchSocialAudience,
+
+// SearchXAudiance
+
+  searchXBrandAudience,
+
+  resolveXBrandAccount,
 
 // discover X Leads
 
@@ -690,15 +610,11 @@ startXLeadDiscovery,
 
 stopXLeadDiscovery,
 
-
-
 // X / Zernio DM campaign outreach
 
 runXCampaignOutreach,
 
 runXCampaignOutreachNow,
-
-
 
 // Connect X account
 
@@ -708,19 +624,11 @@ runXCampaignOutreachNow,
 
   disconnectMyZernioX,
 
-
-
-
-
 //  Opportunity Feed Discovery of all Platform
-
-
 
     discoverOpportunities,
 
   runOpportunityDiscoveryAutopilot,
-
-
 
 // Content generation
 
@@ -734,8 +642,6 @@ runXCampaignOutreachNow,
 
   generateWebsiteCampaignImage,
 
-
-
 // Integration automation settings
 
   getIntegrationAutomationSettings,
@@ -744,15 +650,19 @@ runXCampaignOutreachNow,
 
   isIntegrationAutomationAllowed,
 
-
-
 // Bantico monthly acquisition autopilot
 
   runAcquisitionAutopilot,
 
   runAcquisitionAutopilotNow,
 
+// Daily outreach autopilot + emergency stop
 
+  runDailyOutreachAutopilot,
+
+  setOutreachAutopilot,
+
+  emergencyStopOutreach,
 
 // LinkedIn Post Automation
 
@@ -763,8 +673,6 @@ runXCampaignOutreachNow,
   publishLinkedInPostNow,
 
   runLinkedInScheduledPosts,
-
-
 
 // LinkedIn campaign messaging + outreach
 
@@ -778,8 +686,6 @@ runXCampaignOutreachNow,
 
   runLinkedInCampaignOutreachNow,
 
-
-
 // LinkedIn connection request status + manual first message
 
   syncLinkedInConnectionStatuses,
@@ -788,19 +694,13 @@ runXCampaignOutreachNow,
 
   sendLinkedInLeadMessage,
 
-
-
 // Company Knowledge
 
   analyzeKnowledgeWebsite,
 
-
-
 // LinkedIn Inbox
 
   syncLinkedInInbox,
-
-
 
 // LinkedIn Send message (manual/callable only; no autonomous opener worker)
 
@@ -812,15 +712,27 @@ runXCampaignOutreachNow,
 
   sendLinkedInMessage,
 
-
-
 // LinkedIn Discover + continuous queue-refill worker
 
   discoverLinkedInLeads,
 
   runLinkedInLeadDiscoveryAutopilot,
 
+  startLinkedInAcquisitionEngine,
 
+  stopLinkedInAcquisitionEngine,
+
+  autoStartLinkedInAcquisitionFromWorkspaceSetup,
+
+  autoStartLinkedInAcquisitionFromLinkedInReady,
+
+  queueLinkedInConnectionRequests,
+
+  cancelLinkedInConnectionRequestQueue,
+
+  processLinkedInConnectionRequestQueue,
+
+  refreshLeadOutreachMessages,
 
 // LinkedIn account
 
@@ -832,21 +744,15 @@ runXCampaignOutreachNow,
 
   linkedinAccountConnectionWebhook,
 
-
-
 // Invite customer to their base
 
   sendCustomerBaseInviteEmail,
 
   claimCustomerBaseInvite,
 
-
-
 // Reddit community discovery
 
   findPostOutreachCommunities,
-
-
 
 // Reddit Post Outreach
 
@@ -862,8 +768,6 @@ runXCampaignOutreachNow,
 
   retryRateLimitedPostOutreachPosts,
 
-
-
 // Reddit inbox / campaign outreach
 
   syncRedditChatsFromZernio,
@@ -872,7 +776,11 @@ runXCampaignOutreachNow,
 
   runRedditCampaignOutreachNow,
 
+  queueRedditDirectMessages,
 
+  cancelRedditDmQueue,
+
+  refreshRedditLeadOutreachMessages,
 
 // Reddit Automation
 
@@ -880,13 +788,9 @@ runXCampaignOutreachNow,
 
   automationOutreach_runAutomationFlowsNow,
 
-
-
 // Reddit tracked-search scheduler
 
   refreshTrackedRedditSearchesHourly,
-
-
 
 // Bantico
 
@@ -902,8 +806,6 @@ runXCampaignOutreachNow,
 
   enrichRedditProfiles,
 
-
-
 // Reddit connection
 
   startZernioRedditConnect,
@@ -912,13 +814,9 @@ runXCampaignOutreachNow,
 
   disconnectMyZernioReddit,
 
-
-
 // Reddit inbox / comments
 
   syncRedditCommentsFromZernio,
-
-
 
 // Reddit notifications
 
@@ -934,8 +832,6 @@ runXCampaignOutreachNow,
 
   refreshMyLinkedInNotifications,
 
-
-
 // Authentication
 
   requestEmailCode,
@@ -946,15 +842,11 @@ runXCampaignOutreachNow,
 
   getLoginAuthToken,
 
-
-
 // Onboarding
 
   sendTeamInviteEmail,
 
   acceptTeamInvite,
-
-
 
 // Lifecycle emails
 
@@ -974,13 +866,9 @@ runXCampaignOutreachNow,
 
   getInactiveMixpanelProfiles,
 
-
-
 // Overview
 
   generateOverviewVisibility,
-
-
 
 // Stripe
 
@@ -1000,8 +888,6 @@ runXCampaignOutreachNow,
 
   createStripeSandboxPortalSession,
 
-
-
 // Dodo
 
   connectDodo,
@@ -1010,8 +896,6 @@ runXCampaignOutreachNow,
 
   syncDodoScheduled,
 
-
-
 // Polar
 
   connectPolar,
@@ -1019,8 +903,6 @@ runXCampaignOutreachNow,
   syncPolarHttp,
 
   syncPolarScheduled,
-
-
 
 // Gmail OAuth onboarding
 
@@ -1032,8 +914,6 @@ runXCampaignOutreachNow,
 
   disconnectGmail,
 
-
-
 // Gmail
 
   connectGmail,
@@ -1043,8 +923,6 @@ runXCampaignOutreachNow,
   composeFollowUpEmail,
 
   sendGmail,
-
-
 
 // Slack
 

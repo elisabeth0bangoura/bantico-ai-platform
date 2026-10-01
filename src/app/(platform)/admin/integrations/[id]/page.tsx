@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 
-import { auth, functions } from "@/lib/firebaseClient";
+import { auth, db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
 
 type PlatformId = "reddit" | "linkedin" | "x";
@@ -774,6 +775,44 @@ function getPlatformFromParam(value: string | string[] | undefined): PlatformCon
   return null;
 }
 
+// The backend (lead discovery, connection requests, messaging) reads the
+// automation switches from this Firestore doc, NOT from the browser.
+function integrationDocRef(
+  organisationId: string,
+  workspaceId: string,
+  platform: PlatformId,
+  collectionName: "integrations" | "Integrations" = "integrations",
+) {
+  return doc(
+    db,
+    "Organisation",
+    organisationId,
+    "WorkSpace",
+    workspaceId,
+    collectionName,
+    platform,
+  );
+}
+
+// Some older workspaces store the connection under "Integrations" (capital I),
+// e.g. Reddit. Always write to the doc that already holds the connection, so
+// we never create a second, half-empty integration doc.
+async function resolveIntegrationDoc(
+  organisationId: string,
+  workspaceId: string,
+  platform: PlatformId,
+) {
+  const lower = integrationDocRef(organisationId, workspaceId, platform, "integrations");
+  const lowerSnap = await getDoc(lower).catch(() => null);
+  if (lowerSnap?.exists()) return { ref: lower, snap: lowerSnap };
+
+  const upper = integrationDocRef(organisationId, workspaceId, platform, "Integrations");
+  const upperSnap = await getDoc(upper).catch(() => null);
+  if (upperSnap?.exists()) return { ref: upper, snap: upperSnap };
+
+  return { ref: lower, snap: null };
+}
+
 function storageKey(
   organisationId: string,
   workspaceId: string,
@@ -801,6 +840,10 @@ export default function IntegrationDetailPage() {
   const [error, setError] = useState("");
   const [platformEnabled, setPlatformEnabled] = useState(false);
   const [capabilities, setCapabilities] = useState<Record<string, boolean>>({});
+  // Only save to Firestore after the saved settings were loaded, so the empty
+  // initial state never overwrites them.
+  const settingsLoadedRef = useRef(false);
+  const settingsDocRef = useRef<ReturnType<typeof integrationDocRef> | null>(null);
 
   const connectionAvailable = config?.connectionAvailable !== false;
 
@@ -881,11 +924,40 @@ export default function IntegrationDetailPage() {
             : "",
         );
 
+        settingsLoadedRef.current = false;
+
+        const resolved = await resolveIntegrationDoc(
+          organisationId,
+          workspaceId,
+          activeConfig.id,
+        );
+        const savedSnapshot = resolved.snap;
+        settingsDocRef.current = resolved.snap ? resolved.ref : null;
+
+        if (cancelled) return;
+
+        const saved = savedSnapshot?.exists() ? savedSnapshot.data() : null;
+
         const stored = window.localStorage.getItem(
           storageKey(organisationId, workspaceId, activeConfig.id),
         );
 
-        if (stored) {
+        if (
+          saved &&
+          (typeof saved.automationEnabled === "boolean" ||
+            (saved.automationCapabilities &&
+              typeof saved.automationCapabilities === "object"))
+        ) {
+          setPlatformEnabled(
+            isConnected ? saved.automationEnabled === true : false,
+          );
+          setCapabilities(
+            saved.automationCapabilities &&
+              typeof saved.automationCapabilities === "object"
+              ? (saved.automationCapabilities as Record<string, boolean>)
+              : {},
+          );
+        } else if (stored) {
           try {
             const parsed = JSON.parse(stored) as {
               platformEnabled?: boolean;
@@ -901,6 +973,8 @@ export default function IntegrationDetailPage() {
         } else {
           setPlatformEnabled(isConnected);
         }
+
+        settingsLoadedRef.current = true;
       } catch (err) {
         if (!cancelled) {
           setConnected(false);
@@ -932,7 +1006,15 @@ export default function IntegrationDetailPage() {
   ]);
 
   useEffect(() => {
-    if (!config || !organisationId || !workspaceId || checking) return;
+    if (
+      !config ||
+      !organisationId ||
+      !workspaceId ||
+      checking ||
+      !settingsLoadedRef.current
+    ) {
+      return;
+    }
 
     window.localStorage.setItem(
       storageKey(organisationId, workspaceId, config.id),
@@ -941,6 +1023,28 @@ export default function IntegrationDetailPage() {
         capabilities,
       }),
     );
+
+    // Persist where the backend reads it: the existing integration doc.
+    // Never create a new one (no doc = not connected, nothing to automate).
+    if (!settingsDocRef.current) {
+      return;
+    }
+
+    void setDoc(
+      settingsDocRef.current,
+      {
+        automationEnabled: platformEnabled,
+        automationCapabilities: capabilities,
+        automationUpdatedAt: serverTimestamp(),
+        automationUpdatedBy: auth.currentUser?.uid || null,
+      },
+      { merge: true },
+    ).catch((saveError) => {
+      console.error("[Integrations] Could not save automation settings:", saveError);
+      setError(
+        "Could not save these settings. Bantico's automation will not see the change.",
+      );
+    });
   }, [
     capabilities,
     checking,

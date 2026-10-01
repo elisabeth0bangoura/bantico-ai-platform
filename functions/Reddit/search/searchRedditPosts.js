@@ -135,7 +135,11 @@ const REDDIT_AUTOPILOT_DURATION_MS =
 // top up the queue. Country/topic/business-context hard gates still apply.
 const AUTOMATIC_LEAD_MIN_SCORE = 60;
 const AUTOMATIC_LEAD_TOP_UP_MIN_SCORE = 40;
-const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = 40;
+// Leads below this are never saved. 40-59 "top-up" leads were mostly people
+// who don't need the product (e.g. someone sharing their own app), and
+// DMing them gets Reddit accounts reported / banned.
+const AUTOMATIC_LEAD_SAVE_MIN_SCORE = 60;
+const AUTOMATIC_LEAD_FALLBACK_MIN_SCORE = AUTOMATIC_LEAD_SAVE_MIN_SCORE;
 
 const AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY = 4;
 
@@ -4878,6 +4882,20 @@ function postIsPrimarilySelfPromotional(
     ) ||
     /\bi can help (?:you|with)\b/.test(
       combined,
+    ) ||
+    // Product launches / "check out my app" posts: the author is selling or
+    // sharing their own thing, not looking for a solution.
+    /\b(?:i|we)\s+(?:built|made|created|launched|released|developed|shipped|just launched|just released)\b/.test(
+      combined,
+    ) ||
+    /\b(?:sharing|introducing|announcing|presenting)\s+(?:my|our|v?\d|version|the first|a new)\b/.test(
+      combined,
+    ) ||
+    /\b(?:test build|beta build|early access|open beta|beta testers?|looking for (?:beta )?testers|looking for feedback on my|feedback and bug reports|download (?:it|the app|here|link)|apk\b|app store link|product hunt)\b/.test(
+      combined,
+    ) ||
+    /\bv\d+\.\d+(?:\.\d+)?\b/.test(
+      title,
     )
   );
 }
@@ -9127,6 +9145,35 @@ function aggregateRankedEvidenceIntoLeads({
     const item
     of rankedItems
   ) {
+    // Never turn someone promoting their own product/service into a lead.
+    if (
+      item &&
+      postIsPrimarilySelfPromotional({
+        title:
+          item.contentType === "comment"
+            ? ""
+            : item.title,
+        selftext:
+          item.selftext,
+      })
+    ) {
+      continue;
+    }
+
+    // Reject items whose own AI reason says they don't match.
+    if (
+      item &&
+      /\b(?:does not|doesn't|do not|don't|no evidence|not (?:asking|looking|seeking|related|relevant))\b/i.test(
+        cleanString(
+          item.relevanceReason ||
+          item.reason ||
+          item.whyTheyMatch,
+        ),
+      )
+    ) {
+      continue;
+    }
+
     // HARD AUTOMATIC LEAD GATE:
     // Retrieval is broad and post-first. Every saved prospect must still pass
     // real-world business, topic, and configured-country validation. We prefer
@@ -9417,7 +9464,7 @@ function aggregateRankedEvidenceIntoLeads({
     rankedLeads.filter(
       (lead) =>
         lead.matchScore >=
-          AUTOMATIC_LEAD_TOP_UP_MIN_SCORE &&
+          AUTOMATIC_LEAD_SAVE_MIN_SCORE &&
         lead.matchScore <
           AUTOMATIC_LEAD_MIN_SCORE,
     );
@@ -13355,6 +13402,7 @@ module.exports = {
 
   // Server-side helper exported for composition/testing.
   runAutomaticLeadDiscovery,
+  setRedditLeadDiscoveryAutomationState,
 
   // Persistent Start / Stop control used by Bantico admin + customer workspace UI
   setLeadDiscoveryEnabled,

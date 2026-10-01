@@ -96,6 +96,17 @@ const OUTREACH_LEASE_MS = 10 * 60 * 1000;
 const REDDIT_OUTREACH_MAX_SENDS_PER_RUN = 1;
 
 /*
+ * Failure handling (keeps a stuck lead or a provider rate limit from freezing
+ * a queue for hours):
+ * - a lead that fails retryably goes to the back of the line
+ * - after MAX_RETRYABLE_ATTEMPTS it is skipped
+ * - after a 429 the whole campaign waits RATE_LIMIT_BACKOFF_MS instead of
+ *   hammering Zernio every 5 minutes
+ */
+const MAX_RETRYABLE_ATTEMPTS = 4;
+const RATE_LIMIT_BACKOFF_MS = 20 * 60 * 1000;
+
+/*
  * First-touch copy is generated per Lead from the selected customer's saved
  * business profile + the actual Reddit evidence that caused the match.
  *
@@ -171,9 +182,15 @@ function buildRedditFirstTouchBusinessContext({
   leadData,
 }) {
   const profile =
-    readPlainObject(
-      workspaceData?.businessProfile
-    );
+    {
+      // Analyzed Knowledge (workspace.offering) first, saved profile on top.
+      ...readPlainObject(
+        workspaceData?.offering
+      ),
+      ...readPlainObject(
+        workspaceData?.businessProfile
+      ),
+    };
 
   const leadContext =
     readPlainObject(
@@ -189,6 +206,7 @@ function buildRedditFirstTouchBusinessContext({
     businessName:
       readString(
         profile.businessName ||
+        profile.name ||
         workspaceData?.businessName ||
         workspaceData?.companyName ||
         workspaceData?.name ||
@@ -291,6 +309,17 @@ function buildRedditFirstTouchBusinessContext({
 function normalizeGeneratedRedditMessage(value) {
   const message =
     readString(value)
+      /*
+       * "Hey u/_Avocado_17," is the #1 bot tell in a Reddit DM.
+       * Turn any u/handle greeting into a plain greeting and drop other
+       * u/handle mentions entirely.
+       */
+      .replace(
+        /^(hey|hi|hello|yo)\s+\/?u\/[A-Za-z0-9_-]+\s*[,!.]?/i,
+        (_match, greeting) =>
+          `${greeting.charAt(0).toUpperCase()}${greeting.slice(1).toLowerCase()},`
+      )
+      .replace(/(^|\s)\/?u\/[A-Za-z0-9_-]+/g, "$1")
       .replace(/[—–]/g, ",")
       .replace(/\s*,\s*,+/g, ", ")
       .replace(/\s+([,.;!?])/g, "$1")
@@ -302,12 +331,77 @@ function normalizeGeneratedRedditMessage(value) {
     return "";
   }
 
-  return message
-    .slice(
-      0,
-      REDDIT_FIRST_TOUCH_MAX_CHARS
+  /*
+   * Never slice mid-sentence: a truncated question reads broken. Messages
+   * over the limit are rejected by validateRedditFirstTouchMessage instead.
+   */
+  return message;
+}
+
+/*
+ * Single gate for EVERY first-touch Reddit DM, whether it was prepared in the
+ * Leads panel or generated here at send time. Returns a reason string when the
+ * message must not be sent, or "" when it is safe.
+ */
+function validateRedditFirstTouchMessage({
+  message,
+  business,
+  redditUsername,
+}) {
+  const text =
+    readString(message);
+
+  if (!text) {
+    return "empty_message";
+  }
+
+  if (text.length > REDDIT_FIRST_TOUCH_MAX_CHARS) {
+    return "message_too_long";
+  }
+
+  if (/{{\s*[a-zA-Z0-9_.-]+\s*}}/.test(text)) {
+    return "unresolved_template_variable";
+  }
+
+  if (
+    generatedMessageContainsUnexpectedLink({
+      message: text,
+      campaignGuidance:
+        business?.campaignMessageGuidance,
+    })
+  ) {
+    return "contains_link";
+  }
+
+  if (
+    generatedMessageViolatesOpenerOnlyRule({
+      message: text,
+      business,
+    })
+  ) {
+    return "pitch_or_product_intro";
+  }
+
+  const username =
+    readString(redditUsername).toLowerCase();
+
+  if (
+    username.length >= 3 &&
+    text.toLowerCase().includes(username)
+  ) {
+    return "contains_reddit_username";
+  }
+
+  // Generic templated openers that read as automated.
+  if (
+    /^\s*(?:hey|hi|hello)?[,!\s]*(?:i\s+)?(?:saw|noticed|came across|read)\s+your\s+(?:post|comment)\b/i.test(
+      text
     )
-    .trim();
+  ) {
+    return "generic_saw_your_post_opener";
+  }
+
+  return "";
 }
 
 function generatedMessageContainsUnexpectedLink({
@@ -509,6 +603,10 @@ async function generateRedditFirstTouchMessage({
         "Do not mention a subreddit unless it is necessary to make the question understandable.",
         "Do not say you saw or read their post or comment unless that wording is necessary and the source evidence is actually supplied. Prefer simply asking the question.",
         "Do not use the Reddit username as if it were the person's real name.",
+        "Never write the Reddit username or any u/handle anywhere in the message. Greet with just Hey, or no greeting at all.",
+        "Anchor the question in ONE concrete detail the person actually wrote in sourceText (their situation, what went wrong, what they are trying to do), restated in your own casual words. Never copy the post title verbatim and never paste their lowercase phrasing back at them.",
+        "Write like a peer who has been in a similar spot, not like a researcher or a salesperson. Casual, lowercase-friendly Reddit tone is fine, but use correct capitalization for proper nouns and acronyms such as SaaS, AI, MVP.",
+        "Never start with I saw your post, I noticed your post, I came across, or I read your post.",
         "Never include a link in this opener.",
         "Never use em dashes or en dashes. Do not use the characters — or – anywhere. Use normal punctuation.",
         "Do not invent a fact about the person, their company, their product, their setup, their job, their intent, or their problem.",
@@ -535,26 +633,17 @@ async function generateRedditFirstTouchMessage({
     );
   }
 
-  if (
-    generatedMessageContainsUnexpectedLink({
-      message,
-      campaignGuidance:
-        business.campaignMessageGuidance,
-    })
-  ) {
-    throw new Error(
-      "OpenAI generated a first-touch link. Reddit openers may not contain links."
-    );
-  }
-
-  if (
-    generatedMessageViolatesOpenerOnlyRule({
+  const rejection =
+    validateRedditFirstTouchMessage({
       message,
       business,
-    })
-  ) {
+      redditUsername:
+        leadEvidence.redditUsername,
+    });
+
+  if (rejection) {
     throw new Error(
-      "OpenAI generated a pitch/product introduction instead of an opener-only Reddit message."
+      `OpenAI generated an unsafe Reddit first-touch message (${rejection}).`
     );
   }
 
@@ -4164,9 +4253,21 @@ async function loadCampaignLeadCandidates(
           (document.data() || {})
             .matchScore
         ) || 0,
+      attempts:
+        Number(
+          (document.data() || {})
+            .outreachAttemptCount
+        ) || 0,
+      lastAttemptAtMs:
+        Number(
+          (document.data() || {})
+            .outreachLastAttemptAtMs
+        ) || 0,
     }))
     .sort(
       (first, second) =>
+        first.attempts - second.attempts ||
+        first.lastAttemptAtMs - second.lastAttemptAtMs ||
         second.score - first.score
     )
     .map(
@@ -4569,6 +4670,8 @@ async function markOutreachSuccess({
       FieldValue.serverTimestamp(),
     everContactedCampaignId:
       campaignRef.id,
+    redditDmQueued:
+      FieldValue.delete(),
     outreachLeaseId:
       FieldValue.delete(),
     outreachLeaseExpiresAtMs:
@@ -4800,8 +4903,39 @@ async function markOutreachFailure({
   const errorMessage =
     getErrorMessage(error).slice(0, 2000);
 
+  /*
+   * Retryable failures (rate limit, message could not be written) put the
+   * lead at the back of the line. After MAX_RETRYABLE_ATTEMPTS the lead is
+   * skipped so ONE bad lead can never block the whole queue forever.
+   */
+  const retryable =
+    status === "not_started" ||
+    status === "rate_limited";
+
+  const previousSnapshot =
+    retryable
+      ? await campaignLeadRef.get()
+      : null;
+
+  const attemptCount =
+    (Number(
+      (previousSnapshot?.data() || {}).outreachAttemptCount
+    ) || 0) + 1;
+
+  const giveUp =
+    retryable &&
+    attemptCount >= MAX_RETRYABLE_ATTEMPTS;
+
   const payload = {
-    outreachStatus: status,
+    outreachStatus: giveUp ? "skipped" : status,
+    outreachAttemptCount: attemptCount,
+    outreachLastAttemptAtMs: Date.now(),
+    ...(giveUp
+      ? {
+          outreachSkipReason:
+            `Gave up after ${attemptCount} attempts (${status}).`,
+        }
+      : {}),
     outreachError: errorMessage,
     outreachFailedAt:
       FieldValue.serverTimestamp(),
@@ -4986,11 +5120,85 @@ async function processCampaignOutreachCandidate({
     };
   }
 
+  if (
+    claimed.mainLeadData?.excluded === true ||
+    claimed.mainLeadData?.excludedFromOutreach === true
+  ) {
+    await markOutreachFailure({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef:
+        claimed.mainLeadRef,
+      usageRef:
+        claimed.usageRef,
+      error:
+        new Error("Lead was excluded before its DM was sent."),
+      status: "skipped",
+      pauseCampaign: false,
+    });
+
+    return {
+      sent: false,
+      skipped: true,
+      reason: "lead_excluded",
+    };
+  }
+
+  /*
+   * The message shown in the Leads panel (lead.outreachMessage, generated per
+   * workspace by refreshLeadOutreachMessages) is preferred, but it must pass
+   * the same opener-only gate as the AI path. A prepared message that pitches,
+   * names the product, uses the u/handle, or links out is NOT sent; the
+   * per-lead AI opener is used instead. markOutreachSuccess writes the text
+   * that was actually sent back to lead.outreachMessage.
+   */
+  const preparedMessage =
+    normalizeGeneratedRedditMessage(
+      claimed.mainLeadData?.outreachMessage
+    );
+
   let messageResult;
 
   try {
+    const preparedRejection =
+      preparedMessage
+        ? validateRedditFirstTouchMessage({
+            message: preparedMessage,
+            business:
+              buildRedditFirstTouchBusinessContext({
+                workspaceData,
+                campaignData,
+                leadData,
+              }),
+            redditUsername,
+          })
+        : "no_prepared_message";
+
+    if (preparedMessage && preparedRejection) {
+      logger.warn(
+        "Prepared Reddit outreach message rejected; regenerating opener",
+        {
+          campaignId:
+            campaignRef.id,
+          leadId:
+            campaignLeadRef.id,
+          reason:
+            preparedRejection,
+        }
+      );
+    }
+
     messageResult =
-      await resolveRedditFirstTouchMessage({
+      !preparedRejection
+        ? {
+            message: preparedMessage,
+            source:
+              readString(claimed.mainLeadData?.outreachMessageSource) ||
+              "lead_outreach_message",
+            model: null,
+            evidenceUsed: [],
+          }
+        : await resolveRedditFirstTouchMessage({
         openAiApiKey,
         workspaceData,
         campaignData,
@@ -5127,6 +5335,22 @@ async function processCampaignOutreachCandidate({
         classification.pauseCampaign,
     });
 
+    if (classification.leadStatus === "rate_limited") {
+      await campaignRef.set(
+        {
+          nextOutreachAtMs:
+            Date.now() + RATE_LIMIT_BACKOFF_MS,
+          lastRateLimitedAtMs:
+            Date.now(),
+          lastRateLimitError:
+            getErrorMessage(error).slice(0, 500),
+          updatedAt:
+            FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
     return {
       sent: false,
       failed: true,
@@ -5145,6 +5369,24 @@ async function processCampaignOutreachCandidate({
         getErrorMessage(error),
     };
   }
+}
+
+/*
+ * Set by "Stop all outreach" (Acquisition/DailyOutreachAutopilot.js).
+ * Returns 0 when no emergency stop is active.
+ */
+async function getEmergencyStoppedAtMs(workspaceRef) {
+  const snapshot =
+    await workspaceRef.get();
+
+  const autopilot =
+    readPlainObject(
+      (snapshot.data() || {}).outreachAutopilot
+    );
+
+  return autopilot.emergencyStopped === true
+    ? Number(autopilot.emergencyStoppedAtMs) || Date.now()
+    : 0;
 }
 
 async function processWorkspaceRedditCampaignOutreach({
@@ -5168,10 +5410,32 @@ async function processWorkspaceRedditCampaignOutreach({
       workspaceId,
     });
 
+  /*
+   * A "Send DM to all" queue is an explicit user action. It keeps running in
+   * the background even after the lead-discovery Run toggle switches back to
+   * Stop; only its own Stop button (cancelRedditDmQueue) ends it.
+   */
+  let isDmQueueCampaign = false;
+
+  if (campaignId) {
+    const requestedCampaign =
+      await workspaceRef
+        .collection("Campaigns")
+        .doc(campaignId)
+        .get();
+
+    isDmQueueCampaign =
+      requestedCampaign.exists &&
+      (requestedCampaign.data() || {}).dmQueue === true;
+  }
+
   if (
+    !isDmQueueCampaign &&
+    (
     !automationSettings.platformEnabled ||
     automationSettings.capabilities
       .dmOutreach !== true
+    )
   ) {
     return {
       sent: false,
@@ -5198,9 +5462,12 @@ async function processWorkspaceRedditCampaignOutreach({
     );
 
   if (
-    !runtimeControl.engineRunning ||
-    !runtimeControl.campaigns ||
-    !runtimeControl.directOutreach
+    !isDmQueueCampaign &&
+    (
+      !runtimeControl.engineRunning ||
+      !runtimeControl.campaigns ||
+      !runtimeControl.directOutreach
+    )
   ) {
     return {
       sent: false,
@@ -5223,6 +5490,23 @@ async function processWorkspaceRedditCampaignOutreach({
       workspaceRef,
       campaignId
     );
+
+  /*
+   * Emergency stop ("Stop all outreach"): never send from a campaign that
+   * existed when the brake was pulled, even if a send was already underway.
+   * Campaigns started explicitly afterwards are allowed.
+   */
+  const emergencyStoppedAtMs =
+    await getEmergencyStoppedAtMs(workspaceRef);
+
+  if (emergencyStoppedAtMs > 0) {
+    campaigns =
+      campaigns.filter((campaignDocument) =>
+        getTimestampMillis(
+          (campaignDocument.data() || {}).createdAt
+        ) > emergencyStoppedAtMs
+      );
+  }
 
   if (campaigns.length === 0) {
     return {
@@ -5558,6 +5842,8 @@ async function processWorkspaceRedditCampaignOutreach({
           reason:
             result.status ||
             "provider_retry_later",
+          error:
+            readString(result.error) || null,
           campaignId:
             campaignId ||
             campaignRef.id,
@@ -5649,6 +5935,10 @@ async function processWorkspaceRedditCampaignOutreach({
       completedCount > 0
         ? "campaign_completed"
         : "no_sendable_lead",
+    error:
+      readString(
+        (results.find((item) => item?.error) || {}).error
+      ) || null,
     campaignId:
       campaignId || undefined,
     organisationId,
@@ -7096,8 +7386,740 @@ const syncRedditChatsFromZernio =
     }
   );
 
+/*
+ * "Send DM to all" (Leads page).
+ *
+ * Puts every fresh Reddit lead of the workspace into one fixed-list campaign
+ * flagged dmQueue:true. The first DM goes out immediately; the existing
+ * 5-minute scheduler (runRedditCampaignOutreach) then sends one more every
+ * ~30 minutes, respecting the 48/day account ceiling. Each DM is the lead's
+ * own outreachMessage (the text in the Leads panel).
+ */
+function isRedditLeadForDmQueue(leadData) {
+  const platform =
+    readString(
+      leadData?.platform ||
+      leadData?.sourcePlatform ||
+      leadData?.source
+    ).toLowerCase();
+
+  if (platform && platform !== "reddit") {
+    return false;
+  }
+
+  return Boolean(
+    normalizeRedditUsernameForOutreach(
+      leadData?.redditUsername ||
+      leadData?.username
+    )
+  );
+}
+
+async function findActiveDmQueueCampaign(workspaceRef) {
+  const snapshot =
+    await workspaceRef
+      .collection("Campaigns")
+      .where("dmQueue", "==", true)
+      .limit(20)
+      .get();
+
+  return (
+    snapshot.docs.find((document) =>
+      isCampaignRunnable(document.data() || {})
+    ) || null
+  );
+}
+
+async function resolveDmQueueContext(request) {
+  if (!request.auth) {
+    throw new HttpsError(
+      "unauthenticated",
+      "You must be signed in."
+    );
+  }
+
+  const data =
+    request.data && typeof request.data === "object"
+      ? request.data
+      : {};
+
+  const allowInternalAdmin =
+    await isInternalBanticoAdmin(request.auth);
+
+  const context =
+    await resolveWorkspaceRedditContext({
+      uid: request.auth.uid,
+      organisationId:
+        readString(data.organisationId || data.organizationId),
+      workspaceId:
+        readString(data.workspaceId || data.workSpaceId),
+      allowInternalAdmin,
+    });
+
+  return { data, context };
+}
+
+/*
+ * Core of "Send DM to all". Used by the Leads page button AND by the daily
+ * outreach autopilot, so both queue exactly the same way.
+ */
+async function queueRedditDmsForWorkspace({
+  context,
+  uid = "",
+  leadIds = [],
+  apiKey,
+  openAiApiKey,
+  createdByAutopilot = false,
+}) {
+  const data = { leadIds };
+
+  const { workspaceRef } = context;
+
+  const requestedIds =
+    new Set(
+      (Array.isArray(data.leadIds) ? data.leadIds : [])
+        .map((value) => readString(value))
+        .filter(Boolean)
+    );
+
+  const existingCampaign =
+    await findActiveDmQueueCampaign(workspaceRef);
+
+  const leadsSnapshot =
+    await workspaceRef.collection("Leads").get();
+
+  const freshLeads =
+    leadsSnapshot.docs.filter((document) => {
+      const leadData = document.data() || {};
+
+      if (requestedIds.size && !requestedIds.has(document.id)) return false;
+      if (!isRedditLeadForDmQueue(leadData)) return false;
+      if (leadData.excluded === true || leadData.excludedFromOutreach === true) return false;
+      if (!isLeadEligibleForFirstOutreach(leadData)) return false;
+
+      // Already waiting in the running queue.
+      if (
+        existingCampaign &&
+        leadData.redditDmQueued === true &&
+        readString(leadData.redditDmCampaignId) === existingCampaign.id
+      ) {
+        return false;
+      }
+
+      return true;
+    });
+
+  if (!freshLeads.length) {
+    return {
+      queuedCount: 0,
+      sentNow: 0,
+      remainingCount: 0,
+      message: existingCampaign
+        ? "Everyone is already queued or contacted. The queue keeps sending one DM every ~30 minutes."
+        : "No Reddit leads left to DM. Everyone was already contacted or excluded.",
+    };
+  }
+
+  const campaignRef =
+    existingCampaign
+      ? existingCampaign.ref
+      : workspaceRef.collection("Campaigns").doc();
+
+  if (!existingCampaign) {
+    const now = new Date();
+
+    await campaignRef.set({
+      name:
+        `Send DM to all · ${now.toISOString().slice(0, 10)}`,
+      source: "Reddit",
+      sourcePlatform: "reddit",
+      platform: "reddit",
+      dmQueue: true,
+      selectionMode: "message",
+      status: "active",
+      active: true,
+      automationEnabled: true,
+      outreachEnabled: true,
+      autopilot: false,
+      automatedMessagesPerLead: 1,
+      autoFollowUpsEnabled: false,
+      manualFollowUps: true,
+      selectedLeadIds: [],
+      sent: 0,
+      dmsSent: 0,
+      createdBy: uid || null,
+      createdByAutopilot: createdByAutopilot === true,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+
+  for (let index = 0; index < freshLeads.length; index += 200) {
+    const batch = db.batch();
+    const group = freshLeads.slice(index, index + 200);
+
+    for (const document of group) {
+      const leadData = document.data() || {};
+
+      batch.set(
+        campaignRef.collection("Leads").doc(document.id),
+        {
+          ...leadData,
+          campaignId: campaignRef.id,
+          outreachStatus: "not_started",
+          queuedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      batch.set(
+        document.ref,
+        {
+          redditDmQueued: true,
+          redditDmCampaignId: campaignRef.id,
+          redditDmQueuedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    batch.set(
+      campaignRef,
+      {
+        selectedLeadIds:
+          FieldValue.arrayUnion(...group.map((document) => document.id)),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    await batch.commit();
+  }
+
+  // A queue that's already running keeps its 30-minute rhythm.
+  if (existingCampaign) {
+    return {
+      queuedCount: freshLeads.length,
+      sentNow: 0,
+      remainingCount: freshLeads.length,
+      campaignId: campaignRef.id,
+      message:
+        `Added ${freshLeads.length} to the running queue. One DM goes out every ~30 minutes.`,
+    };
+  }
+
+  let firstResult = null;
+  let firstError = "";
+
+  try {
+    firstResult =
+      await processWorkspaceRedditCampaignOutreach({
+        context,
+        apiKey,
+        openAiApiKey,
+        campaignId: campaignRef.id,
+        ignoreCampaignDelay: true,
+      });
+  } catch (error) {
+    firstError = getErrorMessage(error);
+    logger.error("First queued Reddit DM failed", {
+      campaignPath: campaignRef.path,
+      error: firstError,
+    });
+  }
+
+  const sentNow = Number(firstResult?.sentCount) || 0;
+
+  if (!sentNow && !firstError) {
+    const failed =
+      (firstResult?.results || []).find((item) => item?.error);
+    firstError =
+      readString(failed?.error) ||
+      (firstResult?.reason === "daily_limit_reached"
+        ? "Daily Reddit DM limit reached. The queue continues tomorrow."
+        : "");
+  }
+
+  return {
+    queuedCount: freshLeads.length,
+    sentNow,
+    remainingCount: Math.max(0, freshLeads.length - sentNow),
+    campaignId: campaignRef.id,
+    firstError: firstError || null,
+  };
+}
+
+const queueRedditDirectMessages =
+  onCall(
+    {
+      region: "europe-west1",
+      timeoutSeconds: 120,
+      memory: "512MiB",
+      maxInstances: 3,
+      secrets: [
+        ZERNIO_API_KEY,
+        OPENAI_API_KEY,
+      ],
+    },
+    async (request) => {
+      const { data, context } =
+        await resolveDmQueueContext(request);
+
+      const apiKey = ZERNIO_API_KEY.value();
+
+      if (!apiKey) {
+        throw new HttpsError(
+          "failed-precondition",
+          "The ZERNIO_API_KEY Firebase secret is missing."
+        );
+      }
+
+      return queueRedditDmsForWorkspace({
+        context,
+        uid: request.auth.uid,
+        leadIds: data.leadIds,
+        apiKey,
+        openAiApiKey: OPENAI_API_KEY.value(),
+      });
+    }
+  );
+
+/*
+ * Stops Reddit DM sending for one workspace.
+ * - default: only "Send DM to all" queues (the Leads page Stop button)
+ * - allRedditCampaigns: every running Reddit campaign (emergency stop)
+ */
+async function cancelRedditOutreachForWorkspace({
+  workspaceRef,
+  allRedditCampaigns = false,
+  reason = "cancelled_by_user",
+  details = "Stopped from the Leads page.",
+}) {
+  const campaigns =
+    allRedditCampaigns
+      ? await workspaceRef
+          .collection("Campaigns")
+          .where("status", "==", "active")
+          .limit(100)
+          .get()
+      : await workspaceRef
+          .collection("Campaigns")
+          .where("dmQueue", "==", true)
+          .limit(20)
+          .get();
+
+  let pausedCampaignCount = 0;
+
+  for (const campaignDocument of campaigns.docs) {
+    if (!isCampaignRunnable(campaignDocument.data() || {})) continue;
+
+    await pauseCampaignForOutreach({
+      campaignRef: campaignDocument.ref,
+      reason,
+      details,
+    });
+
+    pausedCampaignCount += 1;
+  }
+
+  let cancelledCount = 0;
+
+  const queuedLeads =
+    await workspaceRef
+      .collection("Leads")
+      .where("redditDmQueued", "==", true)
+      .get();
+
+  for (let index = 0; index < queuedLeads.docs.length; index += 400) {
+    const batch = db.batch();
+
+    for (const document of queuedLeads.docs.slice(index, index + 400)) {
+      const status =
+        readString((document.data() || {}).outreachStatus).toLowerCase();
+
+      if (status && status !== "not_started" && status !== "rate_limited") {
+        batch.set(document.ref, { redditDmQueued: FieldValue.delete() }, { merge: true });
+        continue;
+      }
+
+      cancelledCount += 1;
+      batch.set(
+        document.ref,
+        {
+          redditDmQueued: FieldValue.delete(),
+          redditDmCampaignId: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    await batch.commit();
+  }
+
+  return { cancelledCount, pausedCampaignCount };
+}
+
+/*
+ * True while this workspace still has a Reddit campaign sending DMs
+ * (people waiting in a queue). The daily autopilot waits for this to finish.
+ */
+async function getRedditQueueStatus(workspaceRef) {
+  const snapshot =
+    await workspaceRef
+      .collection("Campaigns")
+      .where("status", "==", "active")
+      .limit(50)
+      .get();
+
+  const running =
+    snapshot.docs.filter((document) =>
+      isCampaignRunnable(document.data() || {})
+    );
+
+  const lastOutreachAtMs =
+    running.reduce(
+      (latest, document) =>
+        Math.max(
+          latest,
+          getTimestampMillis((document.data() || {}).lastOutreachAt),
+          getTimestampMillis((document.data() || {}).createdAt)
+        ),
+      0
+    );
+
+  return {
+    busy: running.length > 0,
+    runningCampaignIds: running.map((document) => document.id),
+    lastActivityAtMs: lastOutreachAtMs,
+  };
+}
+
+const cancelRedditDmQueue =
+  onCall(
+    {
+      region: "europe-west1",
+      timeoutSeconds: 60,
+      memory: "256MiB",
+      maxInstances: 3,
+    },
+    async (request) => {
+      const { context } =
+        await resolveDmQueueContext(request);
+
+      const { cancelledCount } =
+        await cancelRedditOutreachForWorkspace({
+          workspaceRef: context.workspaceRef,
+        });
+
+      return { cancelledCount };
+    }
+  );
+
+/*
+ * Reddit Leads panel preview.
+ *
+ * Writes lead.outreachMessage for Reddit leads using the SAME generator and
+ * the SAME safety check as the sender above, so the panel shows exactly what
+ * will be sent. LinkedIn/X messages are written in LinkedInLeadDiscovery.js;
+ * Reddit is handled only here.
+ */
+const REDDIT_PREVIEW_SOURCE = "reddit_opener_ai";
+const REDDIT_PREVIEW_VERSION = "reddit-opener-v1";
+const REDDIT_PREVIEW_MAX_PER_CALL = 25;
+const REDDIT_PREVIEW_CONCURRENCY = 5;
+
+function redditPreviewNeedsRewrite({
+  leadData,
+  business,
+}) {
+  const message =
+    readString(leadData?.outreachMessage);
+
+  if (!message) return true;
+
+  if (
+    readString(leadData?.outreachMessageVersion) !==
+    REDDIT_PREVIEW_VERSION
+  ) {
+    return true;
+  }
+
+  return Boolean(
+    validateRedditFirstTouchMessage({
+      message,
+      business,
+      redditUsername:
+        normalizeRedditUsernameForOutreach(
+          leadData?.redditUsername ||
+          leadData?.username
+        ),
+    })
+  );
+}
+
+/*
+ * Writes lead.outreachMessage (the panel preview) for Reddit leads with the
+ * same generator + safety check the sender uses. Shared by the Leads page and
+ * the daily outreach autopilot.
+ */
+async function writeRedditOpenersForWorkspace({
+  workspaceRef,
+  openAiApiKey,
+  leadIds = [],
+  force: forceRequested = false,
+}) {
+  const data = { leadIds, force: forceRequested };
+
+  const workspaceSnapshot =
+    await workspaceRef.get();
+
+  const workspaceData =
+    workspaceSnapshot.data() || {};
+
+  const requestedIds =
+    normalizeStringList(data.leadIds)
+      .slice(0, REDDIT_PREVIEW_MAX_PER_CALL);
+
+  const force =
+    data.force === true;
+
+  const leadDocs =
+    requestedIds.length
+      ? (
+          await Promise.all(
+            requestedIds.map((leadId) =>
+              workspaceRef
+                .collection("Leads")
+                .doc(leadId)
+                .get()
+            )
+          )
+        ).filter((snapshot) => snapshot.exists)
+      : (
+          await workspaceRef
+            .collection("Leads")
+            .get()
+        ).docs;
+
+  const candidates =
+    leadDocs.filter((document) => {
+      const leadData =
+        document.data() || {};
+
+      if (!isRedditLeadForDmQueue(leadData)) return false;
+      if (!isLeadEligibleForFirstOutreach(leadData)) return false;
+      if (force && requestedIds.length) return true;
+
+      return redditPreviewNeedsRewrite({
+        leadData,
+        business:
+          buildRedditFirstTouchBusinessContext({
+            workspaceData,
+            campaignData: {},
+            leadData,
+          }),
+      });
+    });
+
+  const batchToWrite =
+    candidates.slice(
+      0,
+      REDDIT_PREVIEW_MAX_PER_CALL
+    );
+
+  const warnings = [];
+  let updated = 0;
+
+  for (
+    let index = 0;
+    index < batchToWrite.length;
+    index += REDDIT_PREVIEW_CONCURRENCY
+  ) {
+    const group =
+      batchToWrite.slice(
+        index,
+        index + REDDIT_PREVIEW_CONCURRENCY
+      );
+
+    await Promise.all(
+      group.map(async (document) => {
+        const leadData =
+          document.data() || {};
+
+        let result = null;
+        let lastError = null;
+
+        // The safety check rejects some AI drafts; one retry usually fixes it.
+        for (let attempt = 0; attempt < 2 && !result; attempt += 1) {
+          try {
+            result =
+              await generateRedditFirstTouchMessage({
+                openAiApiKey,
+                workspaceData,
+                campaignData: {},
+                leadData,
+              });
+          } catch (error) {
+            lastError = error;
+          }
+        }
+
+        if (!result) {
+          warnings.push(
+            getErrorMessage(lastError)
+          );
+
+          // Never leave a pitch in the panel: clear an unsafe old message.
+          await document.ref.set(
+            {
+              outreachMessage: FieldValue.delete(),
+              outreachMessageVersion: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          return;
+        }
+
+        await document.ref.set(
+          {
+            outreachMessage:
+              result.message,
+            outreachMessageSource:
+              REDDIT_PREVIEW_SOURCE,
+            outreachMessageVersion:
+              REDDIT_PREVIEW_VERSION,
+            outreachMessageModel:
+              result.model,
+            outreachMessageEvidenceUsed:
+              result.evidenceUsed,
+            outreachSequence:
+              "direct_message",
+            outreachMessageGeneratedAt:
+              FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        updated += 1;
+      })
+    );
+  }
+
+  return {
+    success: true,
+    updated,
+    remaining:
+      Math.max(
+        0,
+        candidates.length -
+          batchToWrite.length
+      ),
+    warnings:
+      Array.from(new Set(warnings)).slice(0, 5),
+  };
+}
+
+const refreshRedditLeadOutreachMessages =
+  onCall(
+    {
+      region: "europe-west1",
+      timeoutSeconds: 300,
+      memory: "512MiB",
+      maxInstances: 5,
+      secrets: [
+        OPENAI_API_KEY,
+      ],
+    },
+    async (request) => {
+      if (!request.auth) {
+        throw new HttpsError(
+          "unauthenticated",
+          "You must be signed in."
+        );
+      }
+
+      const data =
+        readPlainObject(request.data);
+
+      const organisationId =
+        readString(
+          data.organisationId ||
+          data.organizationId
+        );
+
+      const workspaceId =
+        readString(
+          data.workspaceId ||
+          data.workSpaceId
+        );
+
+      if (!organisationId || !workspaceId) {
+        throw new HttpsError(
+          "invalid-argument",
+          "organisationId and workspaceId are required."
+        );
+      }
+
+      const organisationRef =
+        db
+          .collection("Organisation")
+          .doc(organisationId);
+
+      const workspaceRef =
+        organisationRef
+          .collection("WorkSpace")
+          .doc(workspaceId);
+
+      // Message previews don't need Reddit connected, only workspace access.
+      await validateWorkspaceAccess({
+        uid: request.auth.uid,
+        context: {
+          organisationRef,
+          workspaceRef,
+        },
+        allowInternalAdmin:
+          await isInternalBanticoAdmin(
+            request.auth
+          ),
+      });
+
+      const openAiApiKey =
+        OPENAI_API_KEY.value();
+
+      if (!openAiApiKey) {
+        throw new HttpsError(
+          "failed-precondition",
+          "The OPENAI_API_KEY Firebase secret is missing."
+        );
+      }
+
+      return writeRedditOpenersForWorkspace({
+        workspaceRef,
+        openAiApiKey,
+        leadIds: data.leadIds,
+        force: data.force === true,
+      });
+    }
+  );
+
 module.exports = {
+  // Shared with Acquisition/DailyOutreachAutopilot.js (not Cloud Functions).
+  redditAutopilotInternals: {
+    queueRedditDmsForWorkspace,
+    cancelRedditOutreachForWorkspace,
+    getRedditQueueStatus,
+    writeRedditOpenersForWorkspace,
+    getWorkspaceRedditContext,
+    isInternalBanticoAdmin,
+  },
+  refreshRedditLeadOutreachMessages,
   syncRedditChatsFromZernio,
   runRedditCampaignOutreach,
   runRedditCampaignOutreachNow,
+  queueRedditDirectMessages,
+  cancelRedditDmQueue,
 };

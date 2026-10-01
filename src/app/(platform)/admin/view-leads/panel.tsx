@@ -1,7 +1,12 @@
 "use client";
 
-import React, { useMemo } from "react";
-import { MapPin, User as UserIcon, X } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
+import { doc, onSnapshot } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
+
+import { auth, db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 
 type LinkedInKeyPerson = {
   leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
@@ -101,51 +106,31 @@ function initials(name: string) {
 }
 
 
-function buildLinkedInOpenerPreview(lead: LeadLike) {
-  const firstName =
-    cleanText(lead.firstName) ||
-    cleanText(lead.displayName).split(/\s+/)[0] ||
-    "there";
+type LinkedInStepState = {
+  requestSent: boolean;
+  accepted: boolean;
+  messageSent: boolean;
+};
 
-  const jobTitle = cleanText(lead.jobTitle);
-  const companyName =
-    cleanText(lead.companyName) ||
-    cleanText(lead.sourceFacilityName) ||
-    cleanText(lead.facilityName);
+function linkedInStepState(lead: LeadLike): LinkedInStepState {
+  const status = cleanText(lead.outreachStatus).toLowerCase();
+  const stage = cleanText(lead.stage).toLowerCase();
 
-  const context = `${jobTitle} ${companyName}`.toLowerCase();
+  const messageSent =
+    ["sent", "message_sent", "dm_sent", "replied", "interested", "qualified", "meeting", "booked"].includes(status) ||
+    ["sent", "replied", "qualified", "interested", "meeting"].includes(stage);
 
-  if (/admissions?|enrollment|enrolment/.test(context)) {
-    const roleContext = jobTitle
-      ? `you handle ${jobTitle.toLowerCase()}${companyName ? ` at ${companyName}` : ""}`
-      : companyName
-        ? `you’re with ${companyName}`
-        : "you work in admissions";
+  const accepted =
+    messageSent ||
+    /accepted|connected|connection_accepted|ready_to_message/.test(status);
 
-    return `Hi ${firstName}, noticed ${roleContext}. Quick question: how are you currently scheduling prospective-family tours?`;
-  }
+  const requestSent =
+    accepted ||
+    /request|invite|invitation|pending|requested/.test(status) ||
+    stage === "request sent" ||
+    stage === "already contacted";
 
-  if (/preschool|pre-school|childcare|child care|daycare|day care|montessori|early childhood|early learning|nursery/.test(context)) {
-    const roleContext = jobTitle && companyName
-      ? `you’re the ${jobTitle} at ${companyName}`
-      : companyName
-        ? `you’re with ${companyName}`
-        : jobTitle
-          ? `you’re a ${jobTitle}`
-          : "you work with a preschool";
-
-    return `Hi ${firstName}, saw ${roleContext}. Quick question: how are you currently handling prospective-family tour bookings?`;
-  }
-
-  if (jobTitle && companyName) {
-    return `Hi ${firstName}, saw you’re the ${jobTitle} at ${companyName}. Quick question: how are you currently handling school tour bookings?`;
-  }
-
-  if (companyName) {
-    return `Hi ${firstName}, came across ${companyName}. Quick question: how are you currently handling prospective-family tour bookings?`;
-  }
-
-  return `Hi ${firstName}, quick question: how are you currently handling prospective-family tour bookings?`;
+  return { requestSent, accepted, messageSent };
 }
 
 function LinkedInMark() {
@@ -252,6 +237,72 @@ export default function LeadDecisionPanel({
     cleanText(lead?.platform).toLowerCase() === "imported" ||
     lead?.imported === true;
 
+  const { organisationId, workspaceId } = useWorkspace();
+
+  // Read this lead's message live from Firestore, so a freshly generated
+  // message shows up immediately (the list itself only refreshes every 30s).
+  const [liveMessage, setLiveMessage] = useState<string | null>(null);
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenerateError, setRegenerateError] = useState("");
+
+  const leadId = lead?.id || "";
+
+  useEffect(() => {
+    setLiveMessage(null);
+    setRegenerateError("");
+
+    if (!open || !leadId || !organisationId || !workspaceId) return;
+
+    return onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
+      (snapshot) => {
+        const value = snapshot.data()?.outreachMessage;
+        setLiveMessage(typeof value === "string" ? value.trim() : "");
+      },
+      () => setLiveMessage(null),
+    );
+  }, [open, leadId, organisationId, workspaceId]);
+
+  const regenerateMessage = async () => {
+    if (!leadId || !organisationId || !workspaceId || regenerating) return;
+
+    setRegenerating(true);
+    setRegenerateError("");
+
+    try {
+      const isRedditLead =
+        !isLinkedIn && !isX && !isImported;
+
+      // Reddit openers are written by the Reddit backend (same rules as the
+      // sender). LinkedIn / X stay on the LinkedIn message writer.
+      const refresh = httpsCallable<
+        { organisationId: string; workspaceId: string; leadIds: string[]; force: boolean },
+        { warnings?: string[] }
+      >(
+        getFunctions(auth.app, isRedditLead ? "europe-west1" : "europe-west3"),
+        isRedditLead ? "refreshRedditLeadOutreachMessages" : "refreshLeadOutreachMessages",
+        { timeout: 130_000 },
+      );
+
+      const { data } = await refresh({
+        organisationId,
+        workspaceId,
+        leadIds: [leadId],
+        force: true,
+      });
+
+      if (data?.warnings?.length) {
+        setRegenerateError(data.warnings.join(" · "));
+      }
+    } catch (error) {
+      setRegenerateError(
+        error instanceof Error ? error.message : "Could not regenerate the message.",
+      );
+    } finally {
+      setRegenerating(false);
+    }
+  };
+
   const displayName = useMemo(() => {
     if (!lead) return "";
 
@@ -295,13 +346,50 @@ export default function LeadDecisionPanel({
       .join(" at ") ||
     cleanText(lead.headline);
 
-  const linkedInMessagePreview = isLinkedIn
-    ? (
-        cleanText(lead.outreachMessage)
-          .replace(/\s*[—–]\s*/g, ", ") ||
-        buildLinkedInOpenerPreview(lead)
-      )
-    : "";
+  const linkedInSteps = isLinkedIn
+    ? linkedInStepState(lead)
+    : { requestSent: false, accepted: false, messageSent: false };
+
+  // Step-2 text is generated per customer in the backend (workspace template
+  // or Knowledge) and stored on the lead as outreachMessage.
+  const currentMessage =
+    liveMessage !== null ? liveMessage : cleanText(lead.outreachMessage);
+
+  const linkedInMessagePreview = isLinkedIn ? currentMessage : "";
+
+  const dmPreview = !isLinkedIn && !isImported ? currentMessage : "";
+
+  const regenerateControls = (
+    <div className="mt-2 flex items-center justify-between gap-3">
+      <button
+        type="button"
+        onClick={() => void regenerateMessage()}
+        disabled={regenerating}
+        className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border border-black/[0.10] bg-white px-2.5 text-[11px] font-[500] text-black/60 transition hover:bg-black/[0.025] disabled:opacity-50"
+      >
+        <RefreshCw
+          className={`h-[12px] w-[12px] ${regenerating ? "animate-spin" : ""}`}
+          strokeWidth={1.7}
+        />
+        {regenerating ? "Writing…" : "Regenerate"}
+      </button>
+      {regenerateError ? (
+        <span className="min-w-0 truncate text-[10px] text-[#c84a4a]" title={regenerateError}>
+          {regenerateError}
+        </span>
+      ) : null}
+    </div>
+  );
+
+  const dmSent = (() => {
+    const status = cleanText(lead.outreachStatus).toLowerCase();
+    const stage = cleanText(lead.stage).toLowerCase();
+    return (
+      (!/^not[_ ]/.test(status) &&
+        /sent|delivered|success|completed|replied|interested|qualified|meeting|booked/.test(status)) ||
+      ["sent", "replied", "qualified", "interested", "meeting"].includes(stage)
+    );
+  })();
 
   const experience = Array.isArray(lead.workExperience)
     ? lead.workExperience
@@ -486,37 +574,144 @@ export default function LeadDecisionPanel({
 
           {isLinkedIn ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
-                    Message preview
-                  </h3>
-                  <p className="mt-1 text-[11px] leading-[16px] text-black/40">
-                    First-touch opener only · replies and follow-ups stay manual
-                  </p>
-                </div>
-
-                <span className="inline-flex shrink-0 items-center rounded-full border border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] px-2 py-1 text-[10px] font-[600] text-[#0A66C2]">
-                  Not sent yet
-                </span>
+              <div>
+                <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                  Outreach
+                </h3>
+                <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                  Connection request first · the message only goes out after they accept
+                </p>
               </div>
 
               <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
-                <div className="mb-2 flex items-center gap-2">
-                  <LinkedInMark />
-                  <span className="text-[10px] font-[600] uppercase tracking-[0.08em] text-black/32">
-                    From connected LinkedIn account
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-black/[0.06] text-[10px] font-[700] text-black/55">
+                      1
+                    </span>
+                    <span className="text-[12px] font-[600] text-black/72">
+                      Connection request
+                    </span>
+                  </div>
+
+                  <span
+                    className={[
+                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      linkedInSteps.accepted
+                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
+                        : linkedInSteps.requestSent
+                          ? "border-[#b7791f]/20 bg-[#b7791f]/[0.08] text-[#b7791f]"
+                          : "border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] text-[#0A66C2]",
+                    ].join(" ")}
+                  >
+                    {linkedInSteps.accepted
+                      ? "Accepted"
+                      : linkedInSteps.requestSent
+                        ? "Pending"
+                        : cleanText(lead.stage).toLowerCase() === "queued"
+                          ? "Queued"
+                          : "Not sent yet"}
                   </span>
                 </div>
 
-                <div className="rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
-                  {linkedInMessagePreview}
+                <p className="mt-2 text-[11px] leading-[16px] text-black/45">
+                  Sent without a note from the connected LinkedIn account.
+                </p>
+              </div>
+
+              <div className="mt-2 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+                <div className="mb-2 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-black/[0.06] text-[10px] font-[700] text-black/55">
+                      2
+                    </span>
+                    <span className="text-[12px] font-[600] text-black/72">
+                      Message after they accept
+                    </span>
+                  </div>
+
+                  <span
+                    className={[
+                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      linkedInSteps.messageSent
+                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
+                        : linkedInSteps.accepted
+                          ? "border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] text-[#0A66C2]"
+                          : "border-black/[0.10] bg-white text-black/40",
+                    ].join(" ")}
+                  >
+                    {linkedInSteps.messageSent
+                      ? "Sent"
+                      : linkedInSteps.accepted
+                        ? "Ready to send"
+                        : "Waits for acceptance"}
+                  </span>
+                </div>
+
+                <div className="whitespace-pre-line rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  {linkedInMessagePreview || (
+                    <span className="text-black/40">
+                      No message yet. Click Regenerate.
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
                   <span>1 message maximum for this lead</span>
                   <span>{linkedInMessagePreview.length} characters</span>
                 </div>
+
+                {!linkedInSteps.messageSent ? regenerateControls : null}
+              </div>
+            </section>
+          ) : null}
+
+          {!isLinkedIn && !isImported ? (
+            <section className="mt-5 border-t border-black/[0.06] pt-5">
+              <div>
+                <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                  Outreach
+                </h3>
+                <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                  Direct message on {isX ? "X" : "Reddit"} · no connection request needed
+                </p>
+              </div>
+
+              <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+                <div className="mb-2 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    {isX ? <XMark /> : <RedditMark />}
+                    <span className="text-[12px] font-[600] text-black/72">
+                      First message
+                    </span>
+                  </div>
+
+                  <span
+                    className={[
+                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      dmSent
+                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
+                        : "border-black/[0.10] bg-white text-black/40",
+                    ].join(" ")}
+                  >
+                    {dmSent ? "Sent" : "Not sent yet"}
+                  </span>
+                </div>
+
+                <div className="whitespace-pre-line rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  {dmPreview || (
+                    <span className="text-black/40">
+                      No message yet. Click Regenerate.
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
+                  <span>1 message maximum for this lead</span>
+                  <span>{dmPreview.length} characters</span>
+                </div>
+
+                {!dmSent ? regenerateControls : null}
               </div>
             </section>
           ) : null}
@@ -750,7 +945,7 @@ export default function LeadDecisionPanel({
             </DetailSection>
           ) : null}
 
-          {!isLinkedIn ? (
+          {isImported ? (
             <DetailSection title="Outreach message">
               <p className="m-0 whitespace-pre-line">
                 {lead.outreachMessage || "No outreach message stored yet."}

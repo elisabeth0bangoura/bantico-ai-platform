@@ -8,11 +8,12 @@
  *
  *   1. If people are still waiting in that platform's send queue, WAIT.
  *      Nothing already running is touched.
- *   2. Once the queue is empty and ~24h have passed since the last cycle:
- *        find new leads  ->  write messages  ->  queue them
+ *   2. As soon as the queue is empty (the last campaign finished):
+ *        find new leads  ->  write messages  ->  queue them in a NEW campaign
  *      using exactly the same code as the Leads page buttons
  *      (Run / Regenerate / Send DM to all / Send request to all).
- *   3. Sending keeps its existing pacing (one every ~30 minutes).
+ *      If nobody new is found, search again in ~2h instead of waiting a day.
+ *   3. Sending keeps its existing pacing (one every ~30 minutes, 48/day cap).
  *
  * Runs for 30 days from Start, then switches itself off. Queues that are
  * already filled keep sending until they are empty.
@@ -57,12 +58,34 @@ const AUTOPILOT_SCHEDULE = "*/15 * * * *";
 const DURATION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// "Every 24 hours", with an hour of slack so the start time doesn't drift
-// later every day because of the 15-minute scheduler.
-const CYCLE_INTERVAL_MS = 23 * 60 * 60 * 1000;
+/*
+ * Continuous refill (was: one cycle every 23h).
+ *
+ * As soon as a platform's queue is empty (the previous campaign finished),
+ * the next cycle starts: find new leads -> write messages -> new campaign.
+ * The queue itself is what spaces cycles out: while a campaign is still
+ * sending (or the 48/day account cap is reached) the platform counts as
+ * busy and no new cycle starts.
+ *
+ * MIN_CYCLE_GAP_MS only stops discovery from re-running back-to-back when a
+ * cycle finds just one or two people. 30 min = the DM pacing, so a small
+ * batch never slows sending down: one DM every ~30 min either way.
+ */
+const MIN_CYCLE_GAP_MS = 30 * 60 * 1000;
+
+// A cycle that found nobody new is retried after this.
+const NO_NEW_LEADS_RETRY_MS = 45 * 60 * 1000;
+
+/*
+ * Reddit refill-ahead: start the next search while this many people (or
+ * fewer) are still waiting, so the queue never runs dry and the account's
+ * daily DM target (28/day, set in runCampaignOutreach.js) is actually used.
+ * New leads are added to the running campaign and keep its pacing.
+ */
+const REDDIT_REFILL_WHEN_PENDING_AT_MOST = 2;
 
 // A cycle that failed and queued nobody is retried sooner.
-const FAILED_CYCLE_RETRY_MS = 3 * 60 * 60 * 1000;
+const FAILED_CYCLE_RETRY_MS = 60 * 60 * 1000;
 
 // One discovery cycle can take ~5 minutes. Only start another one in the same
 // invocation if the previous ones were quick.
@@ -107,16 +130,30 @@ function decidePlatformAction({
   platformEnabled,
   connected,
   busy,
+  dailyLimitReached = false,
   nowMs,
   nextEligibleAtMs,
 }) {
   if (!platformEnabled) return { action: "skip", status: "off" };
   if (!connected) return { action: "skip", status: "not_connected" };
+  if (dailyLimitReached) return { action: "wait", status: "daily_limit_reached" };
   if (busy) return { action: "wait", status: "waiting_for_queue" };
   if (nextEligibleAtMs && nowMs < nextEligibleAtMs) {
-    return { action: "wait", status: "waiting_for_next_day" };
+    return { action: "wait", status: "waiting_for_next_cycle" };
   }
   return { action: "run", status: "due" };
+}
+
+/*
+ * Workspaces that ran under the old "once per 23h" rule still have a
+ * nextEligibleAtMs ~a day out. Clamp it to the new rules so they refill as
+ * soon as their queue is empty, without a manual DB edit.
+ */
+function effectiveNextEligibleAtMs(platformState = {}) {
+  const stored = Number(platformState.nextEligibleAtMs || 0);
+  const lastFinished = Number(platformState.lastCycleFinishedAtMs || 0);
+  if (!stored || !lastFinished) return stored;
+  return Math.min(stored, lastFinished + NO_NEW_LEADS_RETRY_MS);
 }
 
 async function writeLog(ids, entry) {
@@ -174,16 +211,31 @@ async function readPlatformState(ids, workspaceData, platform) {
     const connected = isRedditConnected(workspaceData);
     if (!connected) return { connected, busy: false };
 
-    const queue = await reddit.getRedditQueueStatus(workspaceDocRef(ids));
+    const workspaceRef = workspaceDocRef(ids);
+    const [queue, usage] = await Promise.all([
+      reddit.getRedditQueueStatus(workspaceRef),
+      reddit.getRedditDailyUsage({
+        workspaceRef,
+        accountId: clean(workspaceData.redditAccountId),
+      }),
+    ]);
+
+    // Already enough people queued for what's left of today's DM budget?
+    const enoughQueued =
+      queue.pendingCount >=
+      Math.max(1, Math.min(REDDIT_REFILL_WHEN_PENDING_AT_MOST + 1, usage.remaining));
+
     return {
       connected,
-      busy: queue.busy,
+      busy: queue.busy && enoughQueued,
+      dailyLimitReached: usage.remaining === 0,
+      usage,
       stalled:
         queue.busy &&
         queue.lastActivityAtMs > 0 &&
         Date.now() - queue.lastActivityAtMs > STALLED_QUEUE_MS,
       detail: queue.busy
-        ? `${queue.runningCampaignIds.length} Reddit queue still sending`
+        ? `${queue.pendingCount} waiting in the Reddit queue`
         : "",
     };
   }
@@ -210,6 +262,20 @@ async function stillAllowedToQueue(ids) {
   const snapshot = await workspaceDocRef(ids).get();
   const autopilot = readAutopilot(snapshot.data() || {});
   return autopilot.enabled === true && autopilot.emergencyStopped !== true;
+}
+
+// Reddit DMs share one Zernio quota with lead discovery. While DMs are being
+// rate limited, the autopilot does not start Reddit discovery anywhere.
+const DM_PRIORITY_WINDOW_MS = 30 * 60 * 1000;
+
+async function redditDmsNeedTheQuota() {
+  try {
+    const snapshot = await db.collection("SystemState").doc("redditDmPriority").get();
+    const lastRateLimitedAtMs = Number((snapshot.data() || {}).lastRateLimitedAtMs || 0);
+    return Date.now() - lastRateLimitedAtMs < DM_PRIORITY_WINDOW_MS;
+  } catch {
+    return false;
+  }
 }
 
 async function runRedditCycle(ids, actorUid) {
@@ -453,19 +519,31 @@ async function runCycle(ids, platform, actorUid) {
   }
 
   const failedWithNothingQueued = Boolean(fatalError) && result.queued === 0;
+  const finishedAtMs = Date.now();
+
+  /*
+   * When can the next cycle start?
+   * - queued people: right after this new campaign is empty (busy check
+   *   holds it until then), but never sooner than MIN_CYCLE_GAP_MS
+   * - nobody new found: try again in NO_NEW_LEADS_RETRY_MS, not tomorrow
+   * - crashed: FAILED_CYCLE_RETRY_MS
+   */
+  const nextEligibleAtMs = failedWithNothingQueued
+    ? finishedAtMs + FAILED_CYCLE_RETRY_MS
+    : result.queued > 0
+      ? startedAtMs + MIN_CYCLE_GAP_MS
+      : finishedAtMs + NO_NEW_LEADS_RETRY_MS;
 
   await patchPlatform(ids, platform, {
     leaseUntilMs: 0,
-    status: failedWithNothingQueued ? "error" : result.queued > 0 ? "sending" : "waiting_for_next_day",
+    status: failedWithNothingQueued ? "error" : result.queued > 0 ? "sending" : "waiting_for_new_leads",
     statusDetail: failedWithNothingQueued
       ? fatalError
       : result.queued > 0
-        ? `Queued ${result.queued} (${result.newLeads} new leads found)`
-        : `No new people to contact (${result.newLeads} new leads found)`,
-    lastCycleFinishedAtMs: Date.now(),
-    nextEligibleAtMs: failedWithNothingQueued
-      ? Date.now() + FAILED_CYCLE_RETRY_MS
-      : startedAtMs + CYCLE_INTERVAL_MS,
+        ? `Queued ${result.queued} (${result.newLeads} new leads found). Next batch starts when this one is sent.`
+        : `No new people to contact (${result.newLeads} new leads found). Searching again at ${new Date(nextEligibleAtMs).toISOString()}`,
+    lastCycleFinishedAtMs: finishedAtMs,
+    nextEligibleAtMs,
     lastResult: {
       ...result,
       warnings: (result.warnings || []).slice(0, 5),
@@ -561,19 +639,23 @@ const runDailyOutreachAutopilot = onSchedule(
           if (Number(platformState.leaseUntilMs || 0) > Date.now()) continue;
 
           const state = await readPlatformState(ids, data, platform);
+          const nextEligibleAtMs = effectiveNextEligibleAtMs(platformState);
           const decision = decidePlatformAction({
             platformEnabled: enabledPlatforms[platform] !== false,
             connected: state.connected,
             busy: state.busy,
+            dailyLimitReached: state.dailyLimitReached === true,
             nowMs: Date.now(),
-            nextEligibleAtMs: Number(platformState.nextEligibleAtMs || 0),
+            nextEligibleAtMs,
           });
 
           const statusDetail =
-            decision.status === "waiting_for_queue"
+            decision.status === "daily_limit_reached"
+              ? `${state.usage?.sentCount ?? 0}/${state.usage?.dailyLimit ?? 0} sent today, continues after ${new Date(Number(state.usage?.resetsAtMs || 0)).toISOString()}`
+              : decision.status === "waiting_for_queue"
               ? `${state.detail}${state.stalled ? " (no progress for a while, check it)" : ""}`
-              : decision.status === "waiting_for_next_day"
-                ? `Next run after ${new Date(Number(platformState.nextEligibleAtMs)).toISOString()}`
+              : decision.status === "waiting_for_next_cycle"
+                ? `Next batch after ${new Date(nextEligibleAtMs).toISOString()}`
                 : decision.status === "not_connected"
                   ? `Customer's ${platform === "reddit" ? "Reddit" : "LinkedIn"} account is not connected`
                   : "";
@@ -586,12 +668,41 @@ const runDailyOutreachAutopilot = onSchedule(
             await patchPlatform(ids, platform, { status: decision.status, statusDetail });
           }
 
+          // Today's DM count for the Leads page ("12/28 sent today").
+          if (
+            state.usage &&
+            (Number(platformState.sentToday) !== state.usage.sentCount ||
+              platformState.sentTodayDayKey !== state.usage.dayKey)
+          ) {
+            await patchPlatform(ids, platform, {
+              sentToday: state.usage.sentCount,
+              sentTodayDayKey: state.usage.dayKey,
+              dailyLimit: state.usage.dailyLimit,
+              dailyLimitResetsAtMs: state.usage.resetsAtMs,
+            });
+          }
+
+          if (
+            decision.action === "run" &&
+            platform === "reddit" &&
+            (await redditDmsNeedTheQuota())
+          ) {
+            const waitDetail = "Reddit API is busy, queued DMs go first";
+            if (platformState.statusDetail !== waitDetail) {
+              await patchPlatform(ids, platform, {
+                status: "waiting_for_queue",
+                statusDetail: waitDetail,
+              });
+            }
+            continue;
+          }
+
           if (decision.action === "run") {
             due.push({
               ids,
               platform,
               actorUid: clean(autopilot.startedByUid) || clean(data.ownerUid),
-              overdueSinceMs: Number(platformState.nextEligibleAtMs || 0),
+              overdueSinceMs: nextEligibleAtMs,
             });
           }
         }

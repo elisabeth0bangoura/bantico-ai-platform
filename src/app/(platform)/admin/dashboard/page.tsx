@@ -1,7 +1,7 @@
 "use client";
 
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Building2, CheckCircle2, Copy, Globe2, Play, Square } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
@@ -10,7 +10,11 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
 } from "firebase/firestore";
@@ -64,13 +68,54 @@ type DashboardLead = {
 type DashboardLinkedInLead = {
   id: string;
   name: string;
+  avatarUrl: string | null;
+  profileUrl: string;
+  linkedinProviderId: string;
+  publicIdentifier: string;
+  matchScore: number;
+  outreachStatus: string;
   foundAtMs: number;
   requestSentAtMs: number;
   messageSentAtMs: number;
   replyAtMs: number;
+  hasOutreachEvidence: boolean;
   interested: boolean;
   meeting: boolean;
   excluded: boolean;
+};
+
+type DashboardXLead = {
+  id: string;
+  username: string;
+  name: string;
+  matchScore: number;
+  outreachStatus: string;
+  foundAtMs: number;
+  sentAtMs: number;
+  failedAtMs: number;
+  error: string;
+  excluded: boolean;
+};
+
+type DashboardXDiscoveryRun = {
+  id: string;
+  status: string;
+  createdAtMs: number;
+  completedAtMs: number;
+  updatedAtMs: number;
+  resultCount: number;
+  rawResultCount: number;
+  error: string;
+};
+
+type DashboardXIntegrationState = {
+  connected: boolean;
+  connectionStatus: string;
+  username: string;
+  oauthStartedAtMs: number;
+  connectedAtMs: number;
+  disconnectedAtMs: number;
+  updatedAtMs: number;
 };
 
 type DashboardCampaign = {
@@ -107,6 +152,7 @@ type DashboardCampaignOutreach = {
   leadId: string;
   status: string;
   sentAtMs: number;
+  error: string;
 };
 
 type DashboardStats = {
@@ -141,6 +187,33 @@ type DashboardPostOutreachPost = {
   updatedAtMs: number;
   upvotes: number | null;
   comments: number | null;
+};
+
+type DashboardLiveLogRow = {
+  id: string;
+  atMs: number;
+  status: string;
+  method: string;
+  pathname: string;
+  message: string;
+  organisationId?: string;
+  workspaceId?: string;
+  customerBaseName?: string;
+  severity?: "info" | "warning" | "error";
+};
+
+type DashboardLinkedInInboxMessage = {
+  id: string;
+  chatId: string;
+  participantName: string;
+  avatarUrl: string | null;
+  participantProviderId: string;
+  publicIdentifier: string;
+  campaignId: string;
+  leadId: string;
+  text: string;
+  direction: "incoming" | "outgoing";
+  atMs: number;
 };
 
 type DashboardSectionId =
@@ -290,6 +363,12 @@ type FindLeadsAutomaticallyResponse = {
 
 function cleanDashboardString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function isNonNull<T>(
+  value: T | null | undefined,
+): value is T {
+  return value !== null && value !== undefined;
 }
 
 function countryCodeForFlag(country: string) {
@@ -778,39 +857,144 @@ const LINKEDIN_MESSAGE_STATUSES = new Set([
 ]);
 
 function isDashboardLinkedInLead(raw: Record<string, unknown>) {
-  const platform = cleanDashboardString(raw.platform || raw.source).toLowerCase();
-  return platform === "linkedin";
+  const platform =
+    cleanDashboardString(
+      raw.platform ||
+        raw.source,
+    ).toLowerCase();
+
+  const linkedinProviderId =
+    cleanDashboardString(
+      raw.linkedinId ||
+        raw.linkedinProviderId ||
+        raw.providerId ||
+        raw.provider_id,
+    );
+
+  return (
+    platform === "linkedin" ||
+    Boolean(linkedinProviderId) ||
+    Boolean(
+      cleanDashboardString(
+        raw.linkedinProfileUrl,
+      ),
+    )
+  );
 }
 
 function toDashboardLinkedInLead(
   id: string,
   raw: Record<string, unknown>,
 ): DashboardLinkedInLead {
-  const status = cleanDashboardString(raw.outreachStatus).toLowerCase();
-  const stage = cleanDashboardString(raw.stage || raw.lastReplyStatus).toLowerCase();
+  const outreachStatus =
+    cleanDashboardString(
+      raw.outreachStatus,
+    ).toLowerCase();
 
-  const foundAtMs = dashboardToMillis(
-    raw.createdAt || raw.foundAt || raw.discoveredAt || raw.lastFoundAt,
+  const stage =
+    cleanDashboardString(
+      raw.stage ||
+        raw.lastReplyStatus,
+    ).toLowerCase();
+
+  const linkedinProviderId =
+    cleanDashboardString(
+      raw.linkedinId ||
+        raw.linkedinProviderId ||
+        raw.providerId ||
+        raw.provider_id,
+    );
+
+  const publicIdentifier =
+    cleanDashboardString(
+      raw.linkedinPublicIdentifier ||
+        raw.publicIdentifier ||
+        raw.linkedinUsername,
+    );
+
+  const profileUrl =
+    cleanDashboardString(
+      raw.linkedinProfileUrl ||
+        raw.profileUrl,
+    ) ||
+    (
+      publicIdentifier
+        ? `https://www.linkedin.com/in/${encodeURIComponent(
+            publicIdentifier,
+          )}`
+        : ""
+    );
+
+  const foundAtMs =
+    dashboardToMillis(
+      raw.createdAt ||
+        raw.foundAt ||
+        raw.discoveredAt ||
+        raw.lastFoundAt,
+    );
+
+  /*
+   * Keep this aligned with Connections -> Status.
+   * These fields are what prove Bantico actually reached out to the lead.
+   */
+  const requestSentAtMs =
+    dashboardToMillis(
+      raw.linkedinInviteSentAt ||
+        raw.manualConnectionRequestSentAt ||
+        raw.outreachSentAt ||
+        raw.lastConnectionCheckAt,
+    );
+
+  const requestEvidence = Boolean(
+    requestSentAtMs ||
+      raw.manualConnectionRequest === true ||
+      raw.linkedinInviteAlreadyExisted === true ||
+      [
+        "connection_requested",
+        "connection_request_sent",
+        "invite_sent",
+        "invitation_sent",
+        "connection_pending",
+        "request_sent",
+        "requested",
+        "connected",
+        "accepted",
+        "message_sent",
+        "dm_sent",
+        "sent",
+        "replied",
+        "interested",
+        "qualified",
+        "meeting",
+        "booked",
+      ].includes(
+        outreachStatus,
+      ),
   );
 
   const messageSentAtMs =
     dashboardToMillis(
-      raw.linkedinFollowUpSentAt ||
+      raw.linkedinFirstMessageSentAt ||
+        raw.postAcceptanceMessageSentAt ||
         raw.lastOutgoingMessageAt ||
+        raw.outreachSentAt ||
         raw.messageSentAt,
     ) ||
-    (LINKEDIN_MESSAGE_STATUSES.has(status)
-      ? dashboardToMillis(raw.updatedAt) || foundAtMs
-      : 0);
-
-  const requestSentAtMs =
-    dashboardToMillis(raw.linkedinInviteSentAt) ||
-    (LINKEDIN_REQUEST_STATUSES.has(status) || messageSentAtMs
-      ? dashboardToMillis(raw.outreachSentAt || raw.updatedAt) || foundAtMs
-      : 0);
+    (
+      LINKEDIN_MESSAGE_STATUSES.has(
+        outreachStatus,
+      )
+        ? dashboardToMillis(
+            raw.updatedAt,
+          ) ||
+          foundAtMs
+        : 0
+    );
 
   const repliedByStatus =
-    /repl|interested|qualified|positive|meeting|booked/.test(`${status} ${stage}`);
+    /repl|interested|qualified|positive|meeting|booked/.test(
+      `${outreachStatus} ${stage}`,
+    );
 
   const replyAtMs =
     dashboardToMillis(
@@ -819,21 +1003,174 @@ function toDashboardLinkedInLead(
         raw.latestReplyAt ||
         raw.repliedAt,
     ) ||
-    (repliedByStatus ? dashboardToMillis(raw.updatedAt) || foundAtMs : 0);
+    (
+      repliedByStatus
+        ? dashboardToMillis(
+            raw.updatedAt,
+          ) ||
+          foundAtMs
+        : 0
+    );
 
   return {
     id,
-    name: cleanDashboardString(raw.displayName) || "LinkedIn prospect",
+    name:
+      cleanDashboardString(
+        raw.displayName ||
+          raw.fullName ||
+          raw.name ||
+          raw.username,
+      ) ||
+      publicIdentifier ||
+      "LinkedIn prospect",
+    avatarUrl:
+      cleanDashboardString(
+        raw.avatarUrl ||
+          raw.profilePictureUrl ||
+          raw.profile_picture_url ||
+          raw.publicPictureUrl ||
+          raw.profilePicture ||
+          raw.participantPicture ||
+          raw.profileImage ||
+          raw.pictureUrl ||
+          raw.photoUrl,
+      ) || null,
+    profileUrl,
+    linkedinProviderId,
+    publicIdentifier,
+    matchScore:
+      dashboardNumber(
+        raw.matchScore,
+      ),
+    outreachStatus:
+      outreachStatus ||
+      "not_started",
     foundAtMs,
     requestSentAtMs,
     messageSentAtMs,
     replyAtMs,
-    interested: /interested|qualified|positive|meeting|booked/.test(`${status} ${stage}`),
-    meeting: /meeting|booked/.test(`${status} ${stage}`),
+    hasOutreachEvidence:
+      requestEvidence,
+    interested:
+      /interested|qualified|positive|meeting|booked/.test(
+        `${outreachStatus} ${stage}`,
+      ),
+    meeting:
+      /meeting|booked/.test(
+        `${outreachStatus} ${stage}`,
+      ),
+    excluded:
+      raw.excluded === true ||
+      raw.excludedFromOutreach ===
+        true ||
+      outreachStatus ===
+        "excluded",
+  };
+}
+
+function isDashboardXLead(
+  raw: Record<string, unknown>,
+) {
+  const platform =
+    cleanDashboardString(
+      raw.platform ||
+        raw.source ||
+        raw.sourcePlatform ||
+        raw.channel,
+    )
+      .toLowerCase();
+
+  return (
+    platform === "x" ||
+    platform === "twitter" ||
+    Boolean(
+      cleanDashboardString(
+        raw.xUsername ||
+          raw.twitterUsername ||
+          raw.xProfileUrl ||
+          raw.twitterProfileUrl,
+      ),
+    )
+  );
+}
+
+function toDashboardXLead(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardXLead {
+  const username =
+    cleanDashboardString(
+      raw.xUsername ||
+        raw.twitterUsername ||
+        raw.username ||
+        raw.handle,
+    ).replace(/^@+/, "");
+
+  const status =
+    cleanDashboardString(
+      raw.outreachStatus ||
+        raw.status,
+    )
+      .toLowerCase() ||
+    "not_started";
+
+  const foundAtMs =
+    dashboardToMillis(
+      raw.foundAt ||
+        raw.discoveredAt ||
+        raw.lastFoundAt ||
+        raw.createdAt ||
+        raw.updatedAt,
+    );
+
+  const sentAtMs =
+    dashboardToMillis(
+      raw.outreachSentAt ||
+        raw.sentAt ||
+        raw.lastOutreachAt,
+    );
+
+  const failedAtMs =
+    dashboardToMillis(
+      raw.outreachFailedAt ||
+        raw.failedAt ||
+        raw.lastFailureAt,
+    );
+
+  return {
+    id,
+    username,
+    name:
+      cleanDashboardString(
+        raw.displayName,
+      ) ||
+      (
+        username
+          ? `@${username}`
+          : "X prospect"
+      ),
+    matchScore:
+      dashboardNumber(
+        raw.matchScore ||
+          raw.relevanceScore,
+      ),
+    outreachStatus:
+      status,
+    foundAtMs,
+    sentAtMs,
+    failedAtMs,
+    error:
+      cleanDashboardString(
+        raw.outreachError ||
+          raw.xLastOutreachError ||
+          raw.lastError,
+      ),
     excluded:
       raw.excluded === true ||
       raw.excludedFromOutreach === true ||
-      status === "excluded",
+      raw.isExcluded === true ||
+      status === "excluded" ||
+      status === "do_not_contact",
   };
 }
 
@@ -5343,9 +5680,9 @@ svg {
 
 .bantico-db-shell {
   width: 100%;
-  max-width: 1600px;
-  margin: 0 auto;
-  padding: 0 40px;
+  max-width: none;
+  margin: 0;
+  padding: 0 28px;
 }
 
 .bantico-db-hero {
@@ -5358,7 +5695,7 @@ svg {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 32px;
-  align-items: center;
+  align-items: start;
 }
 
 .bantico-db-project {
@@ -5474,6 +5811,346 @@ svg {
   font-weight: 450;
 }
 .bantico-db-summary-value.muted { color: #8f8f8f; }
+
+
+/* Supabase-style customer activity log */
+.bantico-db-logs {
+  width: 100%;
+  height: 500px;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #dfdfdf;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.bantico-db-log-scroll {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0,0,0,.16) transparent;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0,0,0,.14);
+  border-radius: 999px;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.bantico-db-log-table {
+  width: 100%;
+  min-width: 1030px;
+  border-collapse: collapse;
+  border-spacing: 0;
+  table-layout: fixed;
+  caption-side: bottom;
+  color: #262626;
+  font-size: 12px;
+}
+
+.bantico-db-log-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f7f7f7;
+}
+
+.bantico-db-log-table th {
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid #e5e5e5;
+  color: #737373;
+  background: #f7f7f7;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  line-height: 36px;
+  font-weight: 400;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: relative;
+}
+
+.bantico-db-log-table th:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 1px;
+  height: 100%;
+  background: rgba(229,229,229,.65);
+}
+
+.bantico-db-log-level-column {
+  width: 42px;
+  min-width: 42px;
+  padding-left: 14px !important;
+  padding-right: 12px !important;
+}
+
+.bantico-db-log-date-column {
+  width: 140px;
+  padding-left: 12px !important;
+}
+
+.bantico-db-log-customer-column {
+  width: 170px;
+  min-width: 170px;
+}
+
+.bantico-db-log-type-column {
+  width: 32px;
+}
+
+.bantico-db-log-status-column {
+  width: 70px;
+}
+
+.bantico-db-log-method-column {
+  width: 64px;
+}
+
+.bantico-db-log-path-column {
+  width: 250px;
+}
+
+.bantico-db-log-message-column {
+  width: auto;
+}
+
+.bantico-db-log-row {
+  height: 30px;
+  border-bottom: 1px solid #ededed;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.bantico-db-log-row:last-child {
+  border-bottom: 0;
+}
+
+.bantico-db-log-row:hover {
+  background: #f6f6f6;
+}
+
+.bantico-db-log-row--warning {
+  background: rgba(245, 158, 11, .045);
+}
+
+.bantico-db-log-row--warning:hover {
+  background: rgba(245, 158, 11, .085);
+}
+
+.bantico-db-log-row--warning .bantico-db-log-dot {
+  background: #f59e0b;
+}
+
+.bantico-db-log-row--warning .bantico-db-log-message-cell {
+  color: #9a5b08 !important;
+}
+
+.bantico-db-log-row--error {
+  background: rgba(220, 38, 38, .045);
+}
+
+.bantico-db-log-row--error:hover {
+  background: rgba(220, 38, 38, .085);
+}
+
+.bantico-db-log-row--error .bantico-db-log-dot {
+  background: #dc2626;
+}
+
+.bantico-db-log-row--error .bantico-db-log-message-cell {
+  color: #b42318 !important;
+}
+
+.bantico-db-log-status--warning {
+  color: #c46a08 !important;
+  font-weight: 600;
+}
+
+.bantico-db-log-status--error {
+  color: #c81e1e !important;
+  font-weight: 600;
+}
+
+.bantico-db-log-table td {
+  height: 30px;
+  padding: 4px 8px;
+  color: #292929;
+  font-size: 12px;
+  line-height: 20px;
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bantico-db-log-level-cell {
+  width: 42px;
+  min-width: 42px;
+  padding-left: 14px !important;
+  padding-right: 12px !important;
+}
+
+.bantico-db-log-level-control {
+  width: 16px;
+  height: 16px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bantico-db-log-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #b8b8b8;
+  transition: opacity 120ms ease;
+}
+
+.bantico-db-log-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 16px;
+  height: 16px;
+  border: 1px solid #cfcfcf;
+  border-radius: 3px;
+  background: rgba(255,255,255,.8);
+  opacity: 0;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-dot {
+  opacity: 0;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-checkbox {
+  opacity: 1;
+}
+
+.bantico-db-log-date-cell {
+  width: 140px;
+  padding-left: 12px !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-date {
+  display: inline-block;
+  border-bottom: 1px solid transparent;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-date {
+  border-bottom-style: dashed;
+  border-bottom-color: #8c8c8c;
+}
+
+.bantico-db-log-customer-cell {
+  width: 170px;
+  min-width: 170px;
+  color: #262626 !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-weight: 500;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-customer-name {
+  display: inline-block;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  color: #1f1f1f;
+  font-weight: 600;
+}
+
+.bantico-db-log-message-customer {
+  color: #343434;
+  font-weight: 600;
+}
+
+.bantico-db-log-message-separator {
+  color: #a3a3a3;
+}
+
+.bantico-db-log-type-cell {
+  width: 32px;
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+}
+
+.bantico-db-log-type-icon {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  color: #9a9a9a;
+}
+
+.bantico-db-log-status-cell {
+  width: 70px;
+}
+
+.bantico-db-log-status {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  color: #262626;
+}
+
+.bantico-db-log-method-cell,
+.bantico-db-log-path-cell,
+.bantico-db-log-message-cell {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-method-cell {
+  width: 64px;
+  color: #8a8a8a !important;
+}
+
+.bantico-db-log-path-cell {
+  width: 250px;
+  color: #343434 !important;
+}
+
+.bantico-db-log-message-cell {
+  color: #777 !important;
+}
+
+.bantico-db-log-empty-row {
+  height: 72px;
+}
+
+.bantico-db-log-empty-row td {
+  padding: 24px 14px;
+  color: #9a9a9a !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  text-align: center;
+}
+
+@media (max-width: 1050px) {
+  .bantico-db-logs {
+    height: 430px;
+  }
+}
+
+@media (max-width: 680px) {
+  .bantico-db-logs {
+    height: 380px;
+  }
+}
 
 .bantico-db-canvas {
   width: 100%;
@@ -5780,7 +6457,7 @@ svg {
 .bantico-db-reports p { margin: 7px 0 14px; color:#777; font-size:12px; }
 
 @media (max-width: 1180px) {
-  .bantico-db-shell { padding-left: 24px; padding-right: 24px; }
+  .bantico-db-shell { padding-left: 20px; padding-right: 20px; }
   .bantico-db-hero-grid { grid-template-columns: 1fr; }
   .bantico-db-canvas { height: 430px; }
 }
@@ -5795,6 +6472,285 @@ svg {
   .bantico-db-lower { padding-bottom: 72px; }
   .bantico-db-section-head { align-items: flex-start; }
   .bantico-db-section-heading { gap: 12px; flex-wrap: wrap; }
+}
+
+
+/* Admin dashboard — Supabase-style metrics + replied people */
+.sb-admin-dashboard-section {
+  width: 100%;
+  min-width: 0;
+}
+
+.sb-admin-overview-head {
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.sb-admin-overview-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.sb-admin-overview-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  color: #667085;
+  font-size: 13px;
+}
+
+.sb-admin-overview-stat strong {
+  color: #181925;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sb-admin-period-control {
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 7px;
+  background: #fff;
+  color: #344054;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+  font-size: 12px;
+  outline: none;
+}
+
+.sb-admin-period-control:hover,
+.sb-admin-period-control:focus {
+  border-color: rgba(24,25,37,.18);
+}
+
+.sb-admin-response-grid {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(300px, .9fr);
+  gap: 12px;
+}
+
+.sb-admin-panel {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-admin-panel-head {
+  min-height: 42px;
+  padding: 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-admin-panel-title {
+  color: #181925;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sb-admin-light-button {
+  min-height: 28px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 7px;
+  background: #fff;
+  color: #475467;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.sb-admin-light-button:hover {
+  background: #fafafa;
+  border-color: rgba(24,25,37,.18);
+}
+
+.sb-admin-conversation-head,
+.sb-admin-conversation-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) minmax(220px, 1.5fr) 100px;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 13px;
+}
+
+.sb-admin-conversation-head {
+  color: #98a2b3;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sb-admin-conversation-row {
+  min-height: 43px;
+  border-top: 1px solid rgba(24,25,37,.07);
+  color: #344054;
+  font-size: 12px;
+}
+
+.sb-admin-conversation-person {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.sb-admin-avatar {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  object-fit: cover;
+  border: 1px solid rgba(24,25,37,.08);
+  background: #f5f5f5;
+}
+
+.sb-admin-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #667085;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.sb-admin-conversation-name,
+.sb-admin-conversation-signal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-admin-conversation-name {
+  color: #181925;
+  font-weight: 500;
+}
+
+.sb-admin-stage {
+  justify-self: end;
+  width: fit-content;
+  min-height: 20px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d9dee7;
+  border-radius: 999px;
+  background: #fff;
+  color: #475467;
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.sb-admin-stage.interested,
+.sb-admin-stage.meeting {
+  border-color: #bfe8d2;
+  background: #f3fbf7;
+  color: #18794e;
+}
+
+.sb-admin-empty-row {
+  padding: 30px 13px;
+  color: #98a2b3;
+  font-size: 12px;
+}
+
+.sb-admin-health {
+  padding: 13px;
+}
+
+.sb-admin-health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.sb-admin-health-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #475467;
+  font-size: 12px;
+}
+
+.sb-admin-health-check {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #dfe3e8;
+  border-radius: 4px;
+  background: #fff;
+  color: #3ecf8e;
+  font-size: 10px;
+}
+
+.sb-admin-health-check.warn {
+  border-color: #ead7ad;
+  background: #fffaf0;
+  color: #946200;
+}
+
+@media (max-width: 1040px) {
+  .sb-admin-response-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .sb-admin-overview-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-admin-conversation-head,
+  .sb-admin-conversation-row {
+    grid-template-columns: 1fr;
+  }
+
+  .sb-admin-stage {
+    justify-self: start;
+  }
+}
+
+
+/* Admin dashboard full-width layout */
+.bantico-db,
+.bantico-db > .bantico-db-shell,
+.bantico-db .bantico-db-shell {
+  width: 100% !important;
+  max-width: none !important;
+}
+
+.bantico-db .bantico-db-shell {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  box-sizing: border-box;
+}
+
+@media (min-width: 1181px) {
+  .bantico-db .bantico-db-shell {
+    padding-left: 28px !important;
+    padding-right: 28px !important;
+  }
 }
 
 `;
@@ -6014,6 +6970,363 @@ function formatSupabaseMetricBucketDate(value: number) {
   } catch {
     return "—";
   }
+}
+
+function formatDashboardLogDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(value));
+
+    const pick = (type: string) =>
+      parts.find((part) => part.type === type)?.value || "";
+
+    return `${pick("day")} ${pick("month")} ${pick("year")} ${pick("hour")}:${pick("minute")}:${pick("second")}`;
+  } catch {
+    return "—";
+  }
+}
+
+function dashboardLogStatusCode(
+  value: unknown,
+  hasError = false,
+) {
+  const status =
+    cleanDashboardString(value)
+      .toLowerCase()
+      .replace(/\s+/g, "_");
+
+  // Operational warnings stay orange rather than being turned into generic
+  // red 500s just because the backend also attached an error/detail string.
+  if (
+    status.includes("rate_limit") ||
+    status === "429"
+  ) {
+    return "429";
+  }
+
+  if (
+    status.includes("blocked") ||
+    status.includes("forbidden") ||
+    status.includes("connection_required")
+  ) {
+    return "403";
+  }
+
+  if (
+    status.includes("unauth") ||
+    status.includes("expired_session")
+  ) {
+    return "401";
+  }
+
+  if (
+    status.includes("paused") ||
+    status.includes("stopped") ||
+    status.includes("cancel") ||
+    status.includes("skipped")
+  ) {
+    return "409";
+  }
+
+  if (
+    hasError ||
+    status.includes("failed") ||
+    status.includes("error") ||
+    status.includes("send_unknown")
+  ) {
+    return "500";
+  }
+
+  if (
+    status.includes("queued") ||
+    status.includes("scheduled") ||
+    status.includes("running") ||
+    status.includes("sending") ||
+    status.includes("pending") ||
+    status.includes("waiting") ||
+    status.includes("started") ||
+    status === "due"
+  ) {
+    return "202";
+  }
+
+  return "200";
+}
+
+function trimDashboardLogText(
+  value: unknown,
+  max = 180,
+) {
+  const text =
+    cleanDashboardString(value)
+      .replace(/\s+/g, " ");
+
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+
+function dashboardWorkspaceContextFromPath(
+  path: string,
+) {
+  const parts =
+    String(path || "")
+      .split("/")
+      .filter(Boolean);
+
+  const workspaceIndex =
+    parts.indexOf("WorkSpace");
+
+  if (
+    workspaceIndex < 1 ||
+    !parts[workspaceIndex + 1]
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  return {
+    organisationId:
+      parts[workspaceIndex - 1] || "",
+    workspaceId:
+      parts[workspaceIndex + 1] || "",
+  };
+}
+
+function dashboardWorkspaceKey(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return `${organisationId}:${workspaceId}`;
+}
+
+function dashboardCustomerBaseNameFromWorkspace(
+  raw: Record<string, unknown>,
+  workspaceId: string,
+) {
+  const businessProfile =
+    raw.businessProfile &&
+    typeof raw.businessProfile === "object" &&
+    !Array.isArray(raw.businessProfile)
+      ? raw.businessProfile as Record<string, unknown>
+      : {};
+
+  return (
+    cleanDashboardString(raw.companyName) ||
+    cleanDashboardString(raw.businessName) ||
+    cleanDashboardString(raw.name) ||
+    cleanDashboardString(businessProfile.companyName) ||
+    cleanDashboardString(businessProfile.businessName) ||
+    cleanDashboardString(businessProfile.name) ||
+    (
+      workspaceId
+        ? `Workspace ${workspaceId.slice(0, 8)}`
+        : "Unknown customer base"
+    )
+  );
+}
+
+function dashboardPlatformLabel(
+  value: unknown,
+) {
+  const platform =
+    cleanDashboardString(value)
+      .toLowerCase();
+
+  if (
+    platform === "linkedin" ||
+    platform.includes("linkedin")
+  ) {
+    return "LinkedIn";
+  }
+
+  if (
+    platform === "x" ||
+    platform === "twitter" ||
+    platform.includes("twitter")
+  ) {
+    return "X";
+  }
+
+  if (
+    platform === "reddit" ||
+    platform.includes("reddit")
+  ) {
+    return "Reddit";
+  }
+
+  return "Acquisition";
+}
+
+function dashboardPlatformSlug(
+  value: unknown,
+) {
+  const label =
+    dashboardPlatformLabel(value);
+
+  if (label === "LinkedIn") return "linkedin";
+  if (label === "X") return "x";
+  if (label === "Reddit") return "reddit";
+  return "acquisition";
+}
+
+function dashboardLogSeverity(
+  log: DashboardLiveLogRow,
+): "info" | "warning" | "error" {
+  if (log.severity) return log.severity;
+
+  const status =
+    Number(log.status) || 0;
+
+  const text =
+    `${log.pathname} ${log.message}`
+      .toLowerCase();
+
+  if (
+    status >= 500 ||
+    /\b(failed|fatal|exception|send unknown|internal error)\b/.test(text)
+  ) {
+    return "error";
+  }
+
+  if (
+    status >= 400 ||
+    /\b(rate limit|blocked|forbidden|paused|stopped|warning|skipped|not allowed|connection required)\b/.test(text)
+  ) {
+    return "warning";
+  }
+
+  return "info";
+}
+
+function dashboardLogTimestamp(
+  raw: Record<string, unknown>,
+  ...fields: string[]
+) {
+  for (const field of fields) {
+    const ms =
+      dashboardToMillis(
+        raw[field],
+      ) ||
+      dashboardNumber(
+        raw[field],
+      );
+
+    if (ms > 0) return ms;
+  }
+
+  return 0;
+}
+
+function toDashboardAutopilotLog(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardLiveLogRow | null {
+  const atMs =
+    dashboardToMillis(
+      raw.at ||
+        raw.createdAt ||
+        raw.updatedAt,
+    ) ||
+    dashboardNumber(raw.atMs);
+
+  if (!atMs) return null;
+
+  const platform =
+    cleanDashboardString(raw.platform)
+      .toLowerCase() ||
+    "all";
+
+  const event =
+    cleanDashboardString(raw.event)
+      .toLowerCase() ||
+    "activity";
+
+  const error =
+    cleanDashboardString(raw.error);
+
+  const platformPath =
+    platform === "all"
+      ? "acquisition"
+      : platform;
+
+  let pathname =
+    `/${platformPath}/autopilot`;
+
+  let method = "POST";
+  let message =
+    `${platform === "all" ? "Acquisition" : platform === "linkedin" ? "LinkedIn" : "Reddit"} autopilot: ${event.replace(/_/g, " ")}`;
+
+  if (event === "cycle_started") {
+    message =
+      `${platform === "linkedin" ? "LinkedIn" : "Reddit"} cycle started · finding leads, writing messages and queueing`;
+  } else if (
+    event === "cycle_finished" ||
+    event === "cycle_failed"
+  ) {
+    const newLeads =
+      dashboardNumber(raw.newLeads);
+    const messagesWritten =
+      dashboardNumber(raw.messagesWritten);
+    const queued =
+      dashboardNumber(raw.queued);
+    const sentNow =
+      dashboardNumber(raw.sentNow);
+
+    message = [
+      `${platform === "linkedin" ? "LinkedIn" : "Reddit"} cycle ${event === "cycle_failed" ? "failed" : "finished"}`,
+      `${newLeads} new leads`,
+      `${messagesWritten} messages`,
+      `${queued} queued`,
+      `${sentNow} sent now`,
+    ].join(" | ");
+  } else if (event === "autopilot_started") {
+    pathname = "/acquisition/autopilot/start";
+    message =
+      `Customer acquisition autopilot started${raw.durationDays ? ` | ${dashboardNumber(raw.durationDays)} days` : ""}`;
+  } else if (event === "autopilot_paused") {
+    pathname = "/acquisition/autopilot/pause";
+    message = "Customer acquisition autopilot paused";
+  } else if (event === "autopilot_finished") {
+    pathname = "/acquisition/autopilot/finish";
+    message =
+      trimDashboardLogText(
+        raw.detail ||
+          "Customer acquisition autopilot finished",
+      );
+  } else if (event === "emergency_stop") {
+    pathname = "/acquisition/outreach/stop";
+    message = "Emergency stop applied to customer outreach";
+  }
+
+  if (error) {
+    message =
+      `${message} | ${trimDashboardLogText(error, 120)}`;
+  }
+
+  return {
+    id: `autopilot:${id}`,
+    atMs,
+    status:
+      dashboardLogStatusCode(
+        event,
+        Boolean(error),
+      ),
+    method,
+    pathname,
+    message,
+  };
 }
 
 function SupabaseMetricCard({
@@ -7723,6 +9036,24 @@ export default function BanticoVisitorsFull() {
   const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
   const [dashboardLinkedInLeads, setDashboardLinkedInLeads] =
     useState<DashboardLinkedInLead[]>([]);
+  const [dashboardXLeads, setDashboardXLeads] =
+    useState<DashboardXLead[]>([]);
+  const [
+    dashboardXDiscoveryRuns,
+    setDashboardXDiscoveryRuns,
+  ] = useState<DashboardXDiscoveryRun[]>([]);
+  const [
+    dashboardXIntegration,
+    setDashboardXIntegration,
+  ] = useState<DashboardXIntegrationState>({
+    connected: false,
+    connectionStatus: "",
+    username: "",
+    oauthStartedAtMs: 0,
+    connectedAtMs: 0,
+    disconnectedAtMs: 0,
+    updatedAtMs: 0,
+  });
   const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
   const [dashboardLeadsError, setDashboardLeadsError] = useState("");
   const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
@@ -7756,6 +9087,58 @@ export default function BanticoVisitorsFull() {
   ] = useState<
     DashboardPostOutreachPost[]
   >([]);
+
+  const [
+    dashboardLinkedInPosts,
+    setDashboardLinkedInPosts,
+  ] = useState<
+    DashboardPostOutreachPost[]
+  >([]);
+
+  const [
+    dashboardBackendLogs,
+    setDashboardBackendLogs,
+  ] = useState<
+    DashboardLiveLogRow[]
+  >([]);
+
+  const [
+    dashboardLinkedInInboxMessages,
+    setDashboardLinkedInInboxMessages,
+  ] = useState<
+    DashboardLinkedInInboxMessage[]
+  >([]);
+
+  /*
+   * Internal admin log feed.
+   *
+   * Unlike the customer-specific cards on the left, this feed intentionally
+   * spans every customer WorkSpace so an operator can see which company/base
+   * produced each backend event.
+   */
+  const [
+    adminWorkspaceNames,
+    setAdminWorkspaceNames,
+  ] = useState<
+    Record<string, string>
+  >({});
+
+  const [
+    adminGlobalLogSources,
+    setAdminGlobalLogSources,
+  ] = useState<
+    Record<string, DashboardLiveLogRow[]>
+  >({});
+
+  const [
+    adminGlobalLogsLoading,
+    setAdminGlobalLogsLoading,
+  ] = useState(false);
+
+  const [
+    adminGlobalLogsError,
+    setAdminGlobalLogsError,
+  ] = useState("");
 
   const [
     dashboardChatActivity,
@@ -9220,6 +10603,8 @@ export default function BanticoVisitorsFull() {
       !workspaceId
     ) {
       setDashboardLeads([]);
+      setDashboardLinkedInLeads([]);
+      setDashboardXLeads([]);
       setDashboardLeadsLoading(false);
       return;
     }
@@ -9242,14 +10627,20 @@ export default function BanticoVisitorsFull() {
       (snapshot) => {
         const leads =
           snapshot.docs
-            // LinkedIn leads are counted separately (dashboardLinkedInLeads),
-            // so imported LinkedIn leads with a username aren't counted twice.
-            .filter(
-              (leadDoc) =>
-                !isDashboardLinkedInLead(
-                  leadDoc.data() as Record<string, unknown>,
-                ),
-            )
+            // LinkedIn and X leads are handled separately so they never
+            // get mislabeled as Reddit activity in the customer log.
+            .filter((leadDoc) => {
+              const raw =
+                leadDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              return (
+                !isDashboardLinkedInLead(raw) &&
+                !isDashboardXLead(raw)
+              );
+            })
             .map((leadDoc) =>
               toDashboardLead(
                 leadDoc.id,
@@ -9290,6 +10681,28 @@ export default function BanticoVisitorsFull() {
             )
             .filter((lead) => !lead.excluded),
         );
+        setDashboardXLeads(
+          snapshot.docs
+            .filter((leadDoc) =>
+              isDashboardXLead(
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .map((leadDoc) =>
+              toDashboardXLead(
+                leadDoc.id,
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .filter((lead) => !lead.excluded)
+            .sort(
+              (first, second) =>
+                second.matchScore -
+                  first.matchScore ||
+                second.foundAtMs -
+                  first.foundAtMs,
+            ),
+        );
         setDashboardLeadsLoading(
           false,
         );
@@ -9305,6 +10718,7 @@ export default function BanticoVisitorsFull() {
 
         setDashboardLeads([]);
         setDashboardLinkedInLeads([]);
+        setDashboardXLeads([]);
         setDashboardLeadsLoading(
           false,
         );
@@ -9618,6 +11032,9 @@ export default function BanticoVisitorsFull() {
                           data.outreachSentAtMs ||
                           data.deliveredAt ||
                           data.completedAt ||
+                          data.failedAt ||
+                          data.outreachFailedAt ||
+                          data.lastErrorAt ||
                           data.createdAt ||
                           data.updatedAt,
                       );
@@ -9636,17 +11053,18 @@ export default function BanticoVisitorsFull() {
                         outreachDoc.id,
                       status,
                       sentAtMs,
+                      error:
+                        cleanDashboardString(
+                          data.error ||
+                            data.outreachError ||
+                            data.lastError ||
+                            data.failureReason,
+                        ),
                     };
                   })
                   .filter(
                     (item) =>
-                      item.sentAtMs > 0 &&
-                      (
-                        !item.status ||
-                        isDashboardSentOutreachStatus(
-                          item.status,
-                        )
-                      ),
+                      item.sentAtMs > 0,
                   );
 
               setDashboardCampaignOutreachByCampaign(
@@ -9788,6 +11206,1827 @@ export default function BanticoVisitorsFull() {
   }, [
     workspaceReady,
     user,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardXDiscoveryRuns([]);
+      return;
+    }
+
+    const runsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "LeadDiscoveryRuns",
+      );
+
+    return onSnapshot(
+      runsRef,
+      (snapshot) => {
+        const runs =
+          snapshot.docs
+            .map((runDoc) => {
+              const raw =
+                runDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const source =
+                cleanDashboardString(
+                  raw.source ||
+                    raw.platform,
+                ).toLowerCase();
+
+              if (
+                source !== "x" &&
+                source !== "twitter"
+              ) {
+                return null;
+              }
+
+              return {
+                id:
+                  runDoc.id,
+                status:
+                  cleanDashboardString(
+                    raw.status,
+                  ).toLowerCase() ||
+                  "running",
+                createdAtMs:
+                  dashboardToMillis(
+                    raw.createdAt,
+                  ),
+                completedAtMs:
+                  dashboardToMillis(
+                    raw.completedAt,
+                  ),
+                updatedAtMs:
+                  dashboardToMillis(
+                    raw.updatedAt,
+                  ),
+                resultCount:
+                  dashboardNumber(
+                    raw.newResultCount ||
+                      raw.resultCount,
+                  ),
+                rawResultCount:
+                  dashboardNumber(
+                    raw.rawResultCount,
+                  ),
+                error:
+                  cleanDashboardString(
+                    raw.error,
+                  ),
+              } satisfies DashboardXDiscoveryRun;
+            })
+            .filter(isNonNull)
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.completedAtMs,
+                  second.updatedAtMs,
+                  second.createdAtMs,
+                ) -
+                Math.max(
+                  first.completedAtMs,
+                  first.updatedAtMs,
+                  first.createdAtMs,
+                ),
+            )
+            .slice(0, 25);
+
+        setDashboardXDiscoveryRuns(
+          runs,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load X LeadDiscoveryRuns:",
+          error,
+        );
+        setDashboardXDiscoveryRuns([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardXIntegration({
+        connected: false,
+        connectionStatus: "",
+        username: "",
+        oauthStartedAtMs: 0,
+        connectedAtMs: 0,
+        disconnectedAtMs: 0,
+        updatedAtMs: 0,
+      });
+      return;
+    }
+
+    const integrationRef =
+      doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Integrations",
+        "x",
+      );
+
+    return onSnapshot(
+      integrationRef,
+      (snapshot) => {
+        const raw =
+          snapshot.exists()
+            ? snapshot.data() as Record<
+                string,
+                unknown
+              >
+            : {};
+
+        setDashboardXIntegration({
+          connected:
+            raw.connected === true,
+          connectionStatus:
+            cleanDashboardString(
+              raw.connectionStatus,
+            ).toLowerCase(),
+          username:
+            cleanDashboardString(
+              raw.xUsername ||
+                raw.username,
+            ).replace(/^@+/, ""),
+          oauthStartedAtMs:
+            dashboardToMillis(
+              raw.oauthStartedAt,
+            ),
+          connectedAtMs:
+            dashboardToMillis(
+              raw.connectedAt,
+            ),
+          disconnectedAtMs:
+            dashboardToMillis(
+              raw.disconnectedAt,
+            ),
+          updatedAtMs:
+            dashboardToMillis(
+              raw.updatedAt,
+            ),
+        });
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load X integration:",
+          error,
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!isInternalAdmin) {
+      setAdminWorkspaceNames({});
+      setAdminGlobalLogSources({});
+      setAdminGlobalLogsLoading(false);
+      setAdminGlobalLogsError("");
+      return;
+    }
+
+    let cancelled = false;
+    let refreshInFlight = false;
+
+    const loadAllCustomerLogs =
+      async () => {
+        if (
+          cancelled ||
+          refreshInFlight
+        ) {
+          return;
+        }
+
+        refreshInFlight = true;
+
+        setAdminGlobalLogsLoading(
+          true,
+        );
+
+        setAdminGlobalLogsError("");
+
+        try {
+          const organisations =
+            await getDocs(
+              collection(
+                db,
+                "Organisation",
+              ),
+            );
+
+          const names:
+            Record<string, string> = {};
+
+          const allRows:
+            DashboardLiveLogRow[] = [];
+
+          const pushRow = (
+            row:
+              DashboardLiveLogRow,
+          ) => {
+            if (
+              !row.atMs ||
+              !Number.isFinite(
+                row.atMs,
+              )
+            ) {
+              return;
+            }
+
+            allRows.push(
+              row,
+            );
+          };
+
+          for (
+            const organisationDocument of
+              organisations.docs
+          ) {
+            if (cancelled) return;
+
+            const organisationIdForLog =
+              organisationDocument.id;
+
+            const organisationData =
+              organisationDocument.data() as Record<
+                string,
+                unknown
+              >;
+
+            let workspaces;
+
+            try {
+              workspaces =
+                await getDocs(
+                  collection(
+                    db,
+                    "Organisation",
+                    organisationIdForLog,
+                    "WorkSpace",
+                  ),
+                );
+            } catch (error) {
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : String(error);
+
+              pushRow({
+                id:
+                  `admin:${organisationIdForLog}:workspace-list-error`,
+                atMs:
+                  Date.now(),
+                status:
+                  "500",
+                method:
+                  "GET",
+                pathname:
+                  "/admin/customer-bases",
+                message:
+                  `Could not load customer workspaces | ${trimDashboardLogText(message, 160)}`,
+                organisationId:
+                  organisationIdForLog,
+                workspaceId:
+                  "",
+                customerBaseName:
+                  cleanDashboardString(
+                    organisationData.companyName ||
+                      organisationData.businessName ||
+                      organisationData.name,
+                  ) ||
+                  "Organisation",
+                severity:
+                  "error",
+              });
+
+              continue;
+            }
+
+            for (
+              const workspaceDocument of
+                workspaces.docs
+            ) {
+              if (cancelled) return;
+
+              const workspaceIdForLog =
+                workspaceDocument.id;
+
+              const workspaceData =
+                workspaceDocument.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const workspaceKey =
+                dashboardWorkspaceKey(
+                  organisationIdForLog,
+                  workspaceIdForLog,
+                );
+
+              const customerBaseName =
+                cleanDashboardString(
+                  workspaceData.companyName,
+                ) ||
+                cleanDashboardString(
+                  workspaceData.businessName,
+                ) ||
+                cleanDashboardString(
+                  workspaceData.name,
+                ) ||
+                cleanDashboardString(
+                  organisationData.companyName,
+                ) ||
+                cleanDashboardString(
+                  organisationData.businessName,
+                ) ||
+                cleanDashboardString(
+                  organisationData.name,
+                ) ||
+                `Workspace ${workspaceIdForLog.slice(0, 8)}`;
+
+              names[
+                workspaceKey
+              ] =
+                customerBaseName;
+
+              const baseFields = {
+                organisationId:
+                  organisationIdForLog,
+                workspaceId:
+                  workspaceIdForLog,
+                customerBaseName,
+              };
+
+              /*
+               * Reddit scheduler heartbeat lives directly on the workspace.
+               * This gives us the reason a customer did/didn't send even when
+               * Campaign/Outreach has no new success record.
+               */
+              const scheduler =
+                workspaceData.redditOutreachScheduler &&
+                typeof workspaceData.redditOutreachScheduler ===
+                  "object" &&
+                !Array.isArray(
+                  workspaceData.redditOutreachScheduler,
+                )
+                  ? workspaceData.redditOutreachScheduler as Record<
+                      string,
+                      unknown
+                    >
+                  : {};
+
+              const schedulerAtMs =
+                dashboardLogTimestamp(
+                  scheduler,
+                  "lastCheckedAt",
+                  "lastCheckedAtMs",
+                );
+
+              if (schedulerAtMs) {
+                const reason =
+                  cleanDashboardString(
+                    scheduler.lastReason,
+                  ).toLowerCase() ||
+                  (
+                    scheduler.lastSent ===
+                      true
+                      ? "sent"
+                      : "checked"
+                  );
+
+                const schedulerError =
+                  cleanDashboardString(
+                    scheduler.lastError,
+                  );
+
+                const hardError =
+                  Boolean(
+                    schedulerError,
+                  ) ||
+                  /failed|error|send_unknown/i.test(
+                    reason,
+                  );
+
+                const warning =
+                  !hardError &&
+                  /daily_limit|rate_limit|blocked|paused|stopped|not_connected|connection_required|skipped|quota/i.test(
+                    reason,
+                  );
+
+                const sentCount =
+                  dashboardNumber(
+                    scheduler.lastSentCount,
+                  );
+
+                pushRow({
+                  id:
+                    `admin:${workspaceKey}:reddit-scheduler:${schedulerAtMs}`,
+                  atMs:
+                    schedulerAtMs,
+                  status:
+                    hardError
+                      ? "500"
+                      : /daily_limit|rate_limit|quota/i.test(
+                            reason,
+                          )
+                        ? "429"
+                        : warning
+                          ? "409"
+                          : scheduler.lastSent ===
+                              true
+                            ? "200"
+                            : "202",
+                  method:
+                    "RUN",
+                  pathname:
+                    "/reddit/outreach/scheduler",
+                  message:
+                    [
+                      `Reddit scheduler ${reason.replace(/_/g, " ")}`,
+                      sentCount > 0
+                        ? `${sentCount} sent`
+                        : "",
+                      cleanDashboardString(
+                        scheduler.lastCampaignId,
+                      )
+                        ? `campaign ${cleanDashboardString(scheduler.lastCampaignId).slice(0, 12)}`
+                        : "",
+                      schedulerError
+                        ? trimDashboardLogText(
+                            schedulerError,
+                            140,
+                          )
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" | "),
+                  ...baseFields,
+                  severity:
+                    hardError
+                      ? "error"
+                      : warning
+                        ? "warning"
+                        : "info",
+                });
+              }
+
+              const safeGetDocs =
+                async (
+                  label: string,
+                  collectionRef:
+                    ReturnType<
+                      typeof collection
+                    >,
+                ) => {
+                  try {
+                    return await getDocs(
+                      collectionRef,
+                    );
+                  } catch (error) {
+                    const message =
+                      error instanceof Error
+                        ? error.message
+                        : String(error);
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:read-error:${label}`,
+                      atMs:
+                        Date.now(),
+                      status:
+                        "500",
+                      method:
+                        "GET",
+                      pathname:
+                        `/admin/logs/${label}`,
+                      message:
+                        `Could not read ${label} | ${trimDashboardLogText(message, 160)}`,
+                      ...baseFields,
+                      severity:
+                        "error",
+                    });
+
+                    return null;
+                  }
+                };
+
+              const [
+                autopilotSnapshot,
+                discoverySnapshot,
+                campaignSnapshot,
+                redditPostsSnapshot,
+                linkedInPostsSnapshot,
+                leadsSnapshot,
+              ] =
+                await Promise.all([
+                  safeGetDocs(
+                    "OutreachAutopilotLog",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "OutreachAutopilotLog",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "LeadDiscoveryRuns",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "LeadDiscoveryRuns",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "Campaigns",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "Campaigns",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "PostOutreachPosts",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "PostOutreachPosts",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "LinkedInPosts",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "LinkedInPosts",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "Leads",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "Leads",
+                    ),
+                  ),
+                ]);
+
+              /*
+               * Daily outreach audit log.
+               */
+              autopilotSnapshot?.docs.forEach(
+                (logDoc) => {
+                  const row =
+                    toDashboardAutopilotLog(
+                      logDoc.id,
+                      logDoc.data() as Record<
+                        string,
+                        unknown
+                      >,
+                    );
+
+                  if (!row) return;
+
+                  pushRow({
+                    ...row,
+                    id:
+                      `admin:${workspaceKey}:${row.id}`,
+                    ...baseFields,
+                  });
+                },
+              );
+
+              /*
+               * Actual discovery runs.
+               */
+              discoverySnapshot?.docs.forEach(
+                (runDoc) => {
+                  const raw =
+                    runDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const rawPlatform =
+                    cleanDashboardString(
+                      raw.platform ||
+                        raw.source ||
+                        raw.type,
+                    ).toLowerCase();
+
+                  const platform =
+                    rawPlatform.includes(
+                      "linkedin",
+                    )
+                      ? "linkedin"
+                      : rawPlatform.includes(
+                            "reddit",
+                          )
+                        ? "reddit"
+                        : (
+                            rawPlatform ===
+                              "x" ||
+                            rawPlatform.includes(
+                              "twitter",
+                            )
+                          )
+                          ? "x"
+                          : "";
+
+                  if (!platform) {
+                    return;
+                  }
+
+                  const status =
+                    cleanDashboardString(
+                      raw.status,
+                    ).toLowerCase() ||
+                    "completed";
+
+                  const error =
+                    cleanDashboardString(
+                      raw.error ||
+                        raw.lastError,
+                    );
+
+                  const atMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "completedAt",
+                      "failedAt",
+                      "updatedAt",
+                      "createdAt",
+                    );
+
+                  if (!atMs) return;
+
+                  const resultCount =
+                    dashboardNumber(
+                      raw.newResultCount ||
+                        raw.resultCount ||
+                        raw.totalStoredLeadCount,
+                    );
+
+                  const rawCount =
+                    dashboardNumber(
+                      raw.rawResultCount ||
+                        raw.rawPostCount ||
+                        raw.totalEvidenceCount ||
+                        raw.rankedEvidenceCount,
+                    );
+
+                  const providerErrors =
+                    Array.isArray(
+                      raw.providerErrors,
+                    )
+                      ? raw.providerErrors
+                          .map((item) =>
+                            cleanDashboardString(
+                              item,
+                            ),
+                          )
+                          .filter(Boolean)
+                      : [];
+
+                  const failedSearchCount =
+                    dashboardNumber(
+                      raw.failedSearchCount,
+                    );
+
+                  const warningDetail =
+                    providerErrors[0] ||
+                    (
+                      failedSearchCount > 0
+                        ? `${failedSearchCount} provider searches failed`
+                        : ""
+                    );
+
+                  const hardError =
+                    status ===
+                      "failed" ||
+                    Boolean(error);
+
+                  const warning =
+                    !hardError &&
+                    Boolean(
+                      warningDetail,
+                    );
+
+                  pushRow({
+                    id:
+                      `admin:${workspaceKey}:discovery:${runDoc.id}:${status}`,
+                    atMs,
+                    status:
+                      hardError
+                        ? "500"
+                        : warning
+                          ? "409"
+                          : dashboardLogStatusCode(
+                              status,
+                            ),
+                    method:
+                      "POST",
+                    pathname:
+                      `/${platform}/lead-discovery`,
+                    message:
+                      hardError
+                        ? `${dashboardPlatformLabel(platform)} lead discovery failed${error ? ` | ${trimDashboardLogText(error, 140)}` : ""}`
+                        : status ===
+                            "running"
+                          ? `${dashboardPlatformLabel(platform)} lead discovery running`
+                          : `${dashboardPlatformLabel(platform)} lead discovery ${status.replace(/_/g, " ")} | ${resultCount} qualified prospects${rawCount ? ` | ${rawCount} raw results` : ""}${warningDetail ? ` | ${trimDashboardLogText(warningDetail, 120)}` : ""}`,
+                    ...baseFields,
+                    severity:
+                      hardError
+                        ? "error"
+                        : warning
+                          ? "warning"
+                          : "info",
+                  });
+                },
+              );
+
+              /*
+               * Leads are also a real source of provider/outreach failures.
+               * We intentionally only log meaningful outreach state here
+               * (sent / failed / blocked / rate limited) so the feed doesn't
+               * become 100 rows of "lead found".
+               */
+              leadsSnapshot?.docs.forEach(
+                (leadDoc) => {
+                  const raw =
+                    leadDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const platform =
+                    dashboardPlatformSlug(
+                      raw.platform ||
+                        raw.source ||
+                        raw.sourcePlatform ||
+                        (
+                          raw.redditUsername ||
+                          raw.subreddit
+                            ? "reddit"
+                            : ""
+                        ),
+                    );
+
+                  if (
+                    ![
+                      "reddit",
+                      "linkedin",
+                      "x",
+                    ].includes(
+                      platform,
+                    )
+                  ) {
+                    return;
+                  }
+
+                  const status =
+                    cleanDashboardString(
+                      raw.outreachStatus,
+                    ).toLowerCase();
+
+                  const error =
+                    cleanDashboardString(
+                      raw.outreachError ||
+                        raw.xLastOutreachError ||
+                        raw.lastError,
+                    );
+
+                  const sentAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "outreachSentAt",
+                      "linkedinInviteSentAt",
+                      "linkedinFollowUpSentAt",
+                      "messageSentAt",
+                      "sentAt",
+                      "lastOutreachAt",
+                    );
+
+                  const failedAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "outreachFailedAt",
+                      "failedAt",
+                      "lastFailureAt",
+                    );
+
+                  const username =
+                    cleanDashboardString(
+                      raw.redditUsername ||
+                        raw.xUsername ||
+                        raw.twitterUsername ||
+                        raw.displayName ||
+                        raw.username,
+                    );
+
+                  if (
+                    sentAtMs &&
+                    isDashboardSentOutreachStatus(
+                      status,
+                    )
+                  ) {
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:lead-sent:${leadDoc.id}:${sentAtMs}`,
+                      atMs:
+                        sentAtMs,
+                      status:
+                        "200",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/outreach`,
+                      message:
+                        (() => {
+                          const normalizedUsername =
+                            platform === "reddit"
+                              ? (
+                                  username.toLowerCase().startsWith("u/")
+                                    ? username.slice(2)
+                                    : username
+                                )
+                              : platform === "x"
+                                ? (
+                                    username.startsWith("@")
+                                      ? username.slice(1)
+                                      : username
+                                  )
+                                : username;
+
+                          return `${dashboardPlatformLabel(platform)} first-touch sent${normalizedUsername ? ` | ${platform === "reddit" ? `u/${normalizedUsername}` : platform === "x" ? `@${normalizedUsername}` : normalizedUsername}` : ""}`;
+                        })(),
+                      ...baseFields,
+                      severity:
+                        "info",
+                    });
+                  }
+
+                  const looksFailed =
+                    /failed|error|send_unknown/i.test(
+                      status,
+                    );
+
+                  const looksWarning =
+                    /rate_limited|blocked|forbidden|connection_required|not_allowed|dm_not_allowed|quota|skipped/i.test(
+                      status,
+                    );
+
+                  if (
+                    failedAtMs ||
+                    error ||
+                    looksFailed ||
+                    looksWarning
+                  ) {
+                    const atMs =
+                      failedAtMs ||
+                      dashboardLogTimestamp(
+                        raw,
+                        "updatedAt",
+                        "createdAt",
+                      );
+
+                    if (!atMs) return;
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:lead-error:${leadDoc.id}:${status}:${atMs}`,
+                      atMs,
+                      status:
+                        looksFailed ||
+                        (
+                          Boolean(error) &&
+                          !looksWarning
+                        )
+                          ? "500"
+                          : /rate_limit|quota/i.test(
+                                status,
+                              )
+                            ? "429"
+                            : "409",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/outreach`,
+                      message:
+                        [
+                          `${dashboardPlatformLabel(platform)} outreach ${status.replace(/_/g, " ") || "error"}`,
+                          username,
+                          error
+                            ? trimDashboardLogText(
+                                error,
+                                140,
+                              )
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" | "),
+                      ...baseFields,
+                      severity:
+                        looksFailed ||
+                        (
+                          Boolean(error) &&
+                          !looksWarning
+                        )
+                          ? "error"
+                          : "warning",
+                    });
+                  }
+                },
+              );
+
+              /*
+               * Campaigns + Campaign/Outreach.
+               */
+              if (campaignSnapshot) {
+                for (
+                  const campaignDoc of
+                    campaignSnapshot.docs
+                ) {
+                  const raw =
+                    campaignDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const platform =
+                    dashboardPlatformSlug(
+                      raw.sourcePlatform ||
+                        raw.platform ||
+                        raw.source,
+                    );
+
+                  const name =
+                    cleanDashboardString(
+                      raw.name ||
+                        raw.campaignName ||
+                        raw.title,
+                    ) ||
+                    `${dashboardPlatformLabel(platform)} campaign`;
+
+                  const createdAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "createdAt",
+                    );
+
+                  const updatedAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "lastActivityAt",
+                      "updatedAt",
+                      "createdAt",
+                    );
+
+                  const campaignStatus =
+                    cleanDashboardString(
+                      raw.status,
+                    ).toLowerCase() ||
+                    "active";
+
+                  const campaignError =
+                    cleanDashboardString(
+                      raw.lastOutreachError ||
+                        raw.outreachPauseDetails ||
+                        raw.lastError,
+                    );
+
+                  /*
+                   * Campaign state is useful even when createdAt wasn't stored
+                   * on an older campaign. updatedAt is still a real timestamp.
+                   */
+                  const campaignAtMs =
+                    createdAtMs ||
+                    updatedAtMs;
+
+                  if (campaignAtMs) {
+                    const hardError =
+                      Boolean(
+                        campaignError,
+                      ) ||
+                      campaignStatus ===
+                        "failed";
+
+                    const warning =
+                      !hardError &&
+                      /paused|stopped|cancel/i.test(
+                        campaignStatus,
+                      );
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:campaign:${campaignDoc.id}:${campaignStatus}:${campaignAtMs}`,
+                      atMs:
+                        campaignAtMs,
+                      status:
+                        hardError
+                          ? "500"
+                          : warning
+                            ? "409"
+                            : campaignStatus ===
+                                "active"
+                              ? "202"
+                              : "200",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/campaign`,
+                      message:
+                        [
+                          `${name} ${campaignStatus}`,
+                          dashboardNumber(
+                            raw.leadsFound ??
+                              raw.leads,
+                          ) > 0
+                            ? `${dashboardNumber(raw.leadsFound ?? raw.leads)} prospects`
+                            : "",
+                          dashboardNumber(
+                            raw.dmsSent ??
+                              raw.sent,
+                          ) > 0
+                            ? `${dashboardNumber(raw.dmsSent ?? raw.sent)} sent`
+                            : "",
+                          campaignError
+                            ? trimDashboardLogText(
+                                campaignError,
+                                140,
+                              )
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" | "),
+                      ...baseFields,
+                      severity:
+                        hardError
+                          ? "error"
+                          : warning
+                            ? "warning"
+                            : "info",
+                    });
+                  }
+
+                  const outreachSnapshot =
+                    await safeGetDocs(
+                      `Campaigns/${campaignDoc.id}/Outreach`,
+                      collection(
+                        campaignDoc.ref,
+                        "Outreach",
+                      ),
+                    );
+
+                  outreachSnapshot?.docs.forEach(
+                    (outreachDoc) => {
+                      const outreachRaw =
+                        outreachDoc.data() as Record<
+                          string,
+                          unknown
+                        >;
+
+                      const outreachPlatform =
+                        dashboardPlatformSlug(
+                          outreachRaw.platform ||
+                            outreachRaw.sourcePlatform ||
+                            outreachRaw.source ||
+                            platform,
+                        );
+
+                      const rawStatus =
+                        cleanDashboardString(
+                          outreachRaw.status,
+                        ).toLowerCase() ||
+                        "updated";
+
+                      const outreachError =
+                        cleanDashboardString(
+                          outreachRaw.error ||
+                            outreachRaw.outreachError ||
+                            outreachRaw.failureReason ||
+                            outreachRaw.failureCode,
+                        );
+
+                      const atMs =
+                        dashboardLogTimestamp(
+                          outreachRaw,
+                          "sentAt",
+                          "requestedAt",
+                          "failedAt",
+                          "skippedAt",
+                          "updatedAt",
+                          "createdAt",
+                        );
+
+                      if (!atMs) return;
+
+                      const person =
+                        cleanDashboardString(
+                          outreachRaw.participantUsername ||
+                            outreachRaw.xUsername ||
+                            outreachRaw.redditUsername ||
+                            outreachRaw.linkedinPublicIdentifier ||
+                            outreachRaw.participantName ||
+                            outreachRaw.leadId,
+                        );
+
+                      const hardError =
+                        /failed|send_unknown|error/i.test(
+                          rawStatus,
+                        );
+
+                      const warning =
+                        !hardError &&
+                        (
+                          Boolean(
+                            outreachError,
+                          ) ||
+                          /rate_limited|blocked|forbidden|connection_required|skipped|not_allowed|dm_not_allowed|quota/i.test(
+                            rawStatus,
+                          )
+                        );
+
+                      let action =
+                        `${dashboardPlatformLabel(outreachPlatform)} outreach ${rawStatus.replace(/_/g, " ")}`;
+
+                      if (
+                        rawStatus ===
+                          "connection_requested"
+                      ) {
+                        action =
+                          "LinkedIn connection request sent";
+                      } else if (
+                        [
+                          "sent",
+                          "message_sent",
+                          "dm_sent",
+                        ].includes(
+                          rawStatus,
+                        )
+                      ) {
+                        action =
+                          `${dashboardPlatformLabel(outreachPlatform)} first-touch sent`;
+                      }
+
+                      pushRow({
+                        id:
+                          `admin:${workspaceKey}:outreach:${campaignDoc.id}:${outreachDoc.id}:${rawStatus}:${atMs}`,
+                        atMs,
+                        status:
+                          hardError
+                            ? "500"
+                            : /rate_limit|quota/i.test(
+                                  rawStatus,
+                                )
+                              ? "429"
+                              : warning
+                                ? "409"
+                                : dashboardLogStatusCode(
+                                    rawStatus,
+                                    Boolean(
+                                      outreachError,
+                                    ),
+                                  ),
+                        method:
+                          "POST",
+                        pathname:
+                          `/${outreachPlatform}/outreach`,
+                        message:
+                          [
+                            action,
+                            person,
+                            outreachError
+                              ? trimDashboardLogText(
+                                  outreachError,
+                                  140,
+                                )
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" | "),
+                        ...baseFields,
+                        severity:
+                          hardError
+                            ? "error"
+                            : warning
+                              ? "warning"
+                              : "info",
+                      });
+                    },
+                  );
+                }
+              }
+
+              const addPostRows = (
+                snapshot:
+                  typeof redditPostsSnapshot,
+                platform:
+                  "reddit" |
+                  "linkedin",
+              ) => {
+                snapshot?.docs.forEach(
+                  (postDoc) => {
+                    const raw =
+                      postDoc.data() as Record<
+                        string,
+                        unknown
+                      >;
+
+                    const status =
+                      cleanDashboardString(
+                        raw.status,
+                      ).toLowerCase() ||
+                      "updated";
+
+                    const error =
+                      cleanDashboardString(
+                        raw.lastError ||
+                          raw.error,
+                      );
+
+                    const atMs =
+                      dashboardLogTimestamp(
+                        raw,
+                        "publishedAt",
+                        "lastErrorAt",
+                        "scheduledFor",
+                        "updatedAt",
+                        "createdAt",
+                      );
+
+                    if (!atMs) return;
+
+                    const hardError =
+                      Boolean(error) ||
+                      status ===
+                        "failed";
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:post:${platform}:${postDoc.id}:${status}:${atMs}`,
+                      atMs,
+                      status:
+                        hardError
+                          ? "500"
+                          : dashboardLogStatusCode(
+                              status,
+                            ),
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/posts`,
+                      message:
+                        `${dashboardPlatformLabel(platform)} post ${status.replace(/_/g, " ")}${error ? ` | ${trimDashboardLogText(error, 140)}` : ""}`,
+                      ...baseFields,
+                      severity:
+                        hardError
+                          ? "error"
+                          : "info",
+                    });
+                  },
+                );
+              };
+
+              addPostRows(
+                redditPostsSnapshot,
+                "reddit",
+              );
+
+              addPostRows(
+                linkedInPostsSnapshot,
+                "linkedin",
+              );
+            }
+          }
+
+          if (cancelled) return;
+
+          /*
+           * Dedupe the same real-world event mirrored in Lead + Outreach.
+           */
+          const deduped =
+            new Map<
+              string,
+              DashboardLiveLogRow
+            >();
+
+          allRows
+            .sort(
+              (first, second) =>
+                second.atMs -
+                first.atMs,
+            )
+            .forEach(
+              (row) => {
+                const key = [
+                  row.organisationId ||
+                    "",
+                  row.workspaceId ||
+                    "",
+                  Math.floor(
+                    row.atMs /
+                      1000,
+                  ),
+                  row.pathname,
+                  row.message
+                    .toLowerCase()
+                    .replace(
+                      /\s+/g,
+                      " ",
+                    )
+                    .trim(),
+                ].join("|");
+
+                if (!deduped.has(key)) {
+                  deduped.set(
+                    key,
+                    row,
+                  );
+                }
+              },
+            );
+
+          const nextRows =
+            Array.from(
+              deduped.values(),
+            )
+              .sort(
+                (first, second) =>
+                  second.atMs -
+                  first.atMs,
+              )
+              .slice(
+                0,
+                300,
+              );
+
+          setAdminWorkspaceNames(
+            names,
+          );
+
+          setAdminGlobalLogSources({
+            allCustomerActivity:
+              nextRows,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : String(error);
+
+          console.error(
+            "[Bantico Dashboard] Could not load all-customer logs:",
+            error,
+          );
+
+          if (!cancelled) {
+            setAdminGlobalLogsError(
+              message ||
+                "Could not load customer logs.",
+            );
+          }
+        } finally {
+          refreshInFlight = false;
+
+          if (!cancelled) {
+            setAdminGlobalLogsLoading(
+              false,
+            );
+          }
+        }
+      };
+
+    void loadAllCustomerLogs();
+
+    /*
+     * This is an operator dashboard, so keep it fresh without requiring a page
+     * reload. 30 seconds avoids turning nine customer bases into a high-volume
+     * Firestore polling loop.
+     */
+    const refreshTimer =
+      window.setInterval(
+        () => {
+          void loadAllCustomerLogs();
+        },
+        30_000,
+      );
+
+    return () => {
+      cancelled = true;
+
+      window.clearInterval(
+        refreshTimer,
+      );
+    };
+  }, [
+    isInternalAdmin,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardBackendLogs([]);
+      return;
+    }
+
+    const logQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "OutreachAutopilotLog",
+        ),
+        orderBy("atMs", "desc"),
+        limit(100),
+      );
+
+    return onSnapshot(
+      logQuery,
+      (snapshot) => {
+        setDashboardBackendLogs(
+          snapshot.docs
+            .map((logDoc) =>
+              toDashboardAutopilotLog(
+                logDoc.id,
+                logDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .filter(isNonNull),
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load OutreachAutopilotLog:",
+          error,
+        );
+        setDashboardBackendLogs([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLinkedInPosts([]);
+      return;
+    }
+
+    const postsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "LinkedInPosts",
+      );
+
+    return onSnapshot(
+      postsRef,
+      (snapshot) => {
+        const posts =
+          snapshot.docs
+            .map((postDoc) => ({
+              ...toDashboardPostOutreachPost(
+                postDoc.id,
+                postDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+              platform: "linkedin",
+            }))
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.publishedAtMs,
+                  second.scheduledForMs,
+                  second.updatedAtMs,
+                ) -
+                Math.max(
+                  first.publishedAtMs,
+                  first.scheduledForMs,
+                  first.updatedAtMs,
+                ),
+            );
+
+        setDashboardLinkedInPosts(posts);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load LinkedInPosts:",
+          error,
+        );
+        setDashboardLinkedInPosts([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLinkedInInboxMessages([]);
+      return;
+    }
+
+    const chatsQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "linkedinChats",
+        ),
+        orderBy("lastMessageAt", "desc"),
+        limit(20),
+      );
+
+    const messageUnsubscribes =
+      new Map<string, () => void>();
+
+    const latestByChat =
+      new Map<
+        string,
+        DashboardLinkedInInboxMessage[]
+      >();
+
+    const publish =
+      () => {
+        setDashboardLinkedInInboxMessages(
+          Array.from(
+            latestByChat.values(),
+          )
+            .flat()
+            .sort(
+              (first, second) =>
+                second.atMs -
+                first.atMs,
+            )
+            .slice(0, 100),
+        );
+      };
+
+    const clearMessages =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+        messageUnsubscribes.clear();
+        latestByChat.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsQuery,
+        (snapshot) => {
+          clearMessages();
+
+          snapshot.docs.forEach(
+            (chatDoc) => {
+              const chatData =
+                chatDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const participantName =
+                cleanDashboardString(
+                  chatData.participantName ||
+                    chatData.displayName ||
+                    chatData.publicIdentifier,
+                ) ||
+                "LinkedIn prospect";
+
+              const participantAvatarUrl =
+                cleanDashboardString(
+                  chatData.participantPicture ||
+                    chatData.participantAvatar ||
+                    chatData.avatarUrl ||
+                    chatData.profilePicture ||
+                    chatData.profilePictureUrl ||
+                    chatData.publicPictureUrl ||
+                    chatData.profileImage ||
+                    chatData.pictureUrl ||
+                    chatData.photoUrl,
+                ) || null;
+
+              const participantProviderId =
+                cleanDashboardString(
+                  chatData.participantId ||
+                    chatData.linkedinProviderId ||
+                    chatData.providerId ||
+                    chatData.provider_id,
+                );
+
+              const publicIdentifier =
+                cleanDashboardString(
+                  chatData.publicIdentifier ||
+                    chatData.linkedinPublicIdentifier ||
+                    chatData.linkedinUsername,
+                );
+
+              const chatCampaignId =
+                cleanDashboardString(
+                  chatData.campaignId,
+                );
+
+              const chatLeadId =
+                cleanDashboardString(
+                  chatData.leadId,
+                );
+
+              const messagesQuery =
+                query(
+                  collection(
+                    chatDoc.ref,
+                    "messages",
+                  ),
+                  orderBy(
+                    "sentAtMs",
+                    "desc",
+                  ),
+                  limit(20),
+                );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  messagesQuery,
+                  (messagesSnapshot) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (messageDoc) => {
+                            const data =
+                              messageDoc.data() as Record<
+                                string,
+                                unknown
+                              >;
+
+                            const atMs =
+                              dashboardToMillis(
+                                data.sentAt ||
+                                  data.timestamp ||
+                                  data.createdAt,
+                              ) ||
+                              dashboardNumber(
+                                data.sentAtMs,
+                              );
+
+                            if (!atMs) {
+                              return null;
+                            }
+
+                            return {
+                              id:
+                                messageDoc.id,
+                              chatId:
+                                chatDoc.id,
+                              participantName,
+                              avatarUrl:
+                                participantAvatarUrl,
+                              participantProviderId,
+                              publicIdentifier,
+                              campaignId:
+                                cleanDashboardString(
+                                  data.campaignId,
+                                ) ||
+                                chatCampaignId,
+                              leadId:
+                                cleanDashboardString(
+                                  data.leadId,
+                                ) ||
+                                chatLeadId,
+                              text:
+                                trimDashboardLogText(
+                                  data.message ||
+                                    data.text ||
+                                    data.body ||
+                                    data.content,
+                                  140,
+                                ),
+                              direction:
+                                dashboardMessageDirection(
+                                  data,
+                                ),
+                              atMs,
+                            };
+                          },
+                        )
+                        .filter(isNonNull);
+
+                    latestByChat.set(
+                      chatDoc.id,
+                      messages,
+                    );
+                    publish();
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Dashboard] Could not load LinkedIn messages for ${chatDoc.id}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDoc.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          publish();
+        },
+        (error) => {
+          console.error(
+            "[Bantico Dashboard] Could not load linkedinChats:",
+            error,
+          );
+          setDashboardLinkedInInboxMessages([]);
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessages();
+    };
+  }, [
+    workspaceReady,
     organisationId,
     workspaceId,
   ]);
@@ -11919,9 +15158,9 @@ export default function BanticoVisitorsFull() {
       0,
     );
 
-  // LinkedIn leads that live in the workspace Leads collection (discovery,
-  // imports, connection requests from the Leads page). Leads that are also
-  // in a LinkedIn campaign audience are already counted above.
+  // LinkedIn leads that live in the selected workspace Leads collection.
+  // Campaign audience leads are already represented by the canonical campaign
+  // events above, so keep them out of the extra workspace-lead totals.
   const linkedInCampaignAudienceIds = new Set(
     Object.entries(dashboardCampaignAudienceByCampaign)
       .filter(([campaignId]) =>
@@ -11953,35 +15192,131 @@ export default function BanticoVisitorsFull() {
     inPeriod(lead.messageSentAtMs),
   ).length;
 
-  const periodLinkedInReplies = workspaceLinkedInLeads.filter((lead) =>
-    inPeriod(lead.replyAtMs),
-  ).length;
-
-  const periodLinkedInInterested = workspaceLinkedInLeads.filter(
-    (lead) => lead.interested && inPeriod(lead.replyAtMs || lead.foundAtMs),
-  ).length;
-
   const totalProspectsContacted =
     periodProspectsContacted + periodLinkedInContacted;
 
-  const totalReplies =
-    periodUniqueResponses + periodLinkedInReplies;
+  /*
+   * Replies shown in the selected customer base must come from people Bantico
+   * actually contacted. Connections -> Status uses WorkSpace/Leads as the
+   * source of truth, so the admin dashboard uses the same source.
+   *
+   * This intentionally does not require Campaigns/{campaignId}/Leads because
+   * LinkedIn outreach leads can live directly under WorkSpace/Leads.
+   */
+  const outreachedLinkedInLeads = dashboardLinkedInLeads.filter(
+    (lead) => lead.hasOutreachEvidence && !lead.excluded,
+  );
+
+  const linkedInOutreachLeadById = new Map(
+    outreachedLinkedInLeads.map((lead) => [lead.id, lead]),
+  );
+
+  const linkedInOutreachLeadByProviderId = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.linkedinProviderId))
+      .map((lead) => [lead.linkedinProviderId, lead]),
+  );
+
+  const linkedInOutreachLeadByPublicIdentifier = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.publicIdentifier))
+      .map((lead) => [lead.publicIdentifier.trim().toLowerCase(), lead]),
+  );
+
+  const linkedInOutreachLeadByName = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.name))
+      .map((lead) => [lead.name.trim().toLowerCase(), lead]),
+  );
+
+  const findLinkedInOutreachLeadForMessage = (
+    message: DashboardLinkedInInboxMessage,
+  ): DashboardLinkedInLead | null => {
+    if (message.leadId && linkedInOutreachLeadById.has(message.leadId)) {
+      return linkedInOutreachLeadById.get(message.leadId) || null;
+    }
+
+    if (
+      message.participantProviderId &&
+      linkedInOutreachLeadByProviderId.has(message.participantProviderId)
+    ) {
+      return (
+        linkedInOutreachLeadByProviderId.get(message.participantProviderId) ||
+        null
+      );
+    }
+
+    const publicIdentifierKey = message.publicIdentifier.trim().toLowerCase();
+    if (
+      publicIdentifierKey &&
+      linkedInOutreachLeadByPublicIdentifier.has(publicIdentifierKey)
+    ) {
+      return (
+        linkedInOutreachLeadByPublicIdentifier.get(publicIdentifierKey) || null
+      );
+    }
+
+    // Compatibility fallback for older synced chats without provider IDs.
+    // It is still safe because we only match against Leads with outreach evidence.
+    const nameKey = message.participantName.trim().toLowerCase();
+    if (nameKey && linkedInOutreachLeadByName.has(nameKey)) {
+      return linkedInOutreachLeadByName.get(nameKey) || null;
+    }
+
+    return null;
+  };
+
+  const periodRedditCampaignReplies = periodReplies;
+
+  const periodLinkedInInboxReplyByLead = new Map<
+    string,
+    {
+      message: DashboardLinkedInInboxMessage;
+      lead: DashboardLinkedInLead;
+    }
+  >();
+
+  dashboardLinkedInInboxMessages
+    .filter(
+      (message) =>
+        message.direction === "incoming" &&
+        inDashboardPeriod(message.atMs, dashboardPeriodRange),
+    )
+    .forEach((message) => {
+      const lead = findLinkedInOutreachLeadForMessage(message);
+      if (!lead) return;
+
+      const current = periodLinkedInInboxReplyByLead.get(lead.id);
+      if (!current || message.atMs > current.message.atMs) {
+        periodLinkedInInboxReplyByLead.set(lead.id, { message, lead });
+      }
+    });
+
+  const periodLinkedInCampaignReplies = Array.from(
+    periodLinkedInInboxReplyByLead.values(),
+  );
+
+  const actualPeriodReplyEvents: SupabaseMetricEvent[] = [
+    ...periodRedditCampaignReplies.map((reply) => ({ atMs: reply.atMs })),
+    ...periodLinkedInCampaignReplies.map(({ message }) => ({
+      atMs: message.atMs,
+    })),
+  ].filter((event) => event.atMs > 0);
+
+  const actualPeriodLinkedInInterested = periodLinkedInCampaignReplies.filter(
+    ({ lead }) => lead.interested,
+  ).length;
+
+  const totalReplies = actualPeriodReplyEvents.length;
 
   const dashboardStats: DashboardStats = {
-    leadsFound:
-      periodLeadCount + periodLinkedInFound,
-    prospectsContacted:
-      totalProspectsContacted,
-    dmsSent:
-      periodDmCount + periodLinkedInMessages,
-    postsPublished:
-      periodPublishedPosts.length,
-    commentsPosted:
-      periodPostComments,
-    replies:
-      totalReplies,
-    interested:
-      periodInterestedUsers.size + periodLinkedInInterested,
+    leadsFound: periodLeadCount + periodLinkedInFound,
+    prospectsContacted: totalProspectsContacted,
+    dmsSent: periodDmCount + periodLinkedInMessages,
+    postsPublished: periodPublishedPosts.length,
+    commentsPosted: periodPostComments,
+    replies: totalReplies,
+    interested: periodInterestedUsers.size + actualPeriodLinkedInInterested,
     responseRate:
       totalProspectsContacted > 0
         ? (totalReplies / totalProspectsContacted) * 100
@@ -12430,132 +15765,965 @@ export default function BanticoVisitorsFull() {
         ? "Ready"
         : "Waiting";
 
-  const banticoDepartments = [
-    {
-      name: "Maya",
-      department: "Research",
-      description: "Finds and qualifies new prospects",
-      metric: `${dashboardStats.leadsFound.toLocaleString()} prospects found`,
-      status: anyAcquisitionRunning ? "Working" : "Ready",
-      initial: "M",
-      x: 90,
-      y: 105,
-    },
-    {
-      name: "Alex",
-      department: "Campaigns",
-      description: "Builds targeting and prepares campaign messaging",
-      metric: `${runningCampaignCount.toLocaleString()} campaigns running`,
-      status: pendingApprovalCount > 0 ? "Needs approval" : engineStatus,
-      initial: "A",
-      x: 420,
-      y: 72,
-    },
-    {
-      name: "Sophie",
-      department: "Outreach",
-      description: "Runs approved outreach across your channels",
-      metric: `${dashboardStats.prospectsContacted.toLocaleString()} contacted`,
-      status: anyAcquisitionRunning ? "Working" : "Ready",
-      initial: "S",
-      x: 760,
-      y: 130,
-    },
-    {
-      name: "Noah",
-      department: "Inbox",
-      description: "Watches replies and surfaces interested prospects",
-      metric: `${dashboardStats.replies.toLocaleString()} replies`,
-      status: "Monitoring",
-      initial: "N",
-      x: 175,
-      y: 520,
-    },
-    {
-      name: "Iris",
-      department: "Performance",
-      description: "Tracks results and keeps you updated",
-      metric: `${dashboardStats.replyRate.toFixed(1)}% reply rate`,
-      status: "Monitoring",
-      initial: "I",
-      x: 690,
-      y: 520,
-    },
-  ];
+  const dashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const rows: DashboardLiveLogRow[] = [
+        ...dashboardBackendLogs,
+      ];
 
-  const canvasRef = useRef<HTMLElement | null>(null);
-  const canvasDragRef = useRef({
-    active: false,
-    startX: 0,
-    startY: 0,
-    scrollLeft: 0,
-    scrollTop: 0,
-  });
-  const [canvasDragging, setCanvasDragging] = useState(false);
+      const push = (
+        row: DashboardLiveLogRow,
+      ) => {
+        if (!row.atMs) return;
+        rows.push(row);
+      };
 
-  const centerCanvas = () => {
-    const element = canvasRef.current;
-    if (!element) return;
-    element.scrollTo({
-      left: Math.max(0, (element.scrollWidth - element.clientWidth) / 2),
-      top: Math.max(0, (element.scrollHeight - element.clientHeight) / 2),
-      behavior: "smooth",
+      dashboardLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `reddit:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/reddit/lead-discovery",
+              message:
+                `Qualified prospect found | u/${lead.redditUsername}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.outreachSentAtMs) {
+            push({
+              id:
+                `reddit:lead-sent:${lead.id}`,
+              atMs:
+                lead.outreachSentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/reddit/outreach",
+              message:
+                `Reddit first-touch sent | u/${lead.redditUsername}`,
+            });
+          }
+
+          if (lead.lastReplyAtMs) {
+            push({
+              id:
+                `reddit:reply:${lead.id}`,
+              atMs:
+                lead.lastReplyAtMs,
+              status:
+                "200",
+              method:
+                "SYNC",
+              pathname:
+                "/reddit/inbox",
+              message:
+                `Reply received | u/${lead.redditUsername}${lead.lastReplyText ? ` | ${trimDashboardLogText(lead.lastReplyText, 100)}` : ""}`,
+            });
+          }
+        },
+      );
+
+      dashboardLinkedInLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `linkedin:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/linkedin/lead-discovery",
+              message:
+                `Qualified prospect found | ${lead.name}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.requestSentAtMs) {
+            push({
+              id:
+                `linkedin:request:${lead.id}`,
+              atMs:
+                lead.requestSentAtMs,
+              status:
+                dashboardLogStatusCode(
+                  lead.outreachStatus ||
+                    "connection_requested",
+                ),
+              method:
+                "POST",
+              pathname:
+                "/linkedin/outreach/connection-request",
+              message:
+                `LinkedIn connection request sent | ${lead.name}`,
+            });
+          }
+
+          if (
+            lead.messageSentAtMs &&
+            lead.messageSentAtMs !==
+              lead.requestSentAtMs
+          ) {
+            push({
+              id:
+                `linkedin:message:${lead.id}`,
+              atMs:
+                lead.messageSentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/linkedin/outreach/message",
+              message:
+                `LinkedIn message sent | ${lead.name}`,
+            });
+          }
+
+          if (lead.replyAtMs) {
+            push({
+              id:
+                `linkedin:reply:${lead.id}`,
+              atMs:
+                lead.replyAtMs,
+              status:
+                "200",
+              method:
+                "SYNC",
+              pathname:
+                "/linkedin/inbox",
+              message:
+                `LinkedIn reply received | ${lead.name}`,
+            });
+          }
+        },
+      );
+
+      dashboardXLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `x:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                `Qualified X prospect found | ${lead.username ? `@${lead.username}` : lead.name}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.sentAtMs) {
+            push({
+              id:
+                `x:outreach-sent:${lead.id}`,
+              atMs:
+                lead.sentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/x/outreach",
+              message:
+                `X DM sent | ${lead.username ? `@${lead.username}` : lead.name}`,
+            });
+          }
+
+          if (lead.failedAtMs) {
+            push({
+              id:
+                `x:outreach-failed:${lead.id}:${lead.outreachStatus}`,
+              atMs:
+                lead.failedAtMs,
+              status:
+                dashboardLogStatusCode(
+                  lead.outreachStatus,
+                  true,
+                ),
+              method:
+                "POST",
+              pathname:
+                "/x/outreach",
+              message:
+                [
+                  `X DM ${lead.outreachStatus.replace(/_/g, " ") || "failed"}`,
+                  lead.username
+                    ? `@${lead.username}`
+                    : lead.name,
+                  lead.error
+                    ? trimDashboardLogText(
+                        lead.error,
+                        100,
+                      )
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | "),
+            });
+          }
+        },
+      );
+
+      dashboardXDiscoveryRuns.forEach(
+        (run) => {
+          const atMs =
+            run.completedAtMs ||
+            run.updatedAtMs ||
+            run.createdAtMs;
+
+          if (!atMs) return;
+
+          if (run.status === "running") {
+            push({
+              id:
+                `x:discovery-run:${run.id}:running`,
+              atMs,
+              status:
+                "202",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                "X lead discovery running",
+            });
+            return;
+          }
+
+          if (run.status === "failed") {
+            push({
+              id:
+                `x:discovery-run:${run.id}:failed`,
+              atMs,
+              status:
+                "500",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                `X lead discovery failed${run.error ? ` | ${trimDashboardLogText(run.error, 120)}` : ""}`,
+            });
+            return;
+          }
+
+          push({
+            id:
+              `x:discovery-run:${run.id}:${run.status}`,
+            atMs,
+            status:
+              dashboardLogStatusCode(
+                run.status,
+              ),
+            method:
+              "POST",
+            pathname:
+              "/x/lead-discovery",
+            message:
+              `X lead discovery ${run.status.replace(/_/g, " ")} | ${run.resultCount} qualified prospects${run.rawResultCount ? ` | ${run.rawResultCount} raw results` : ""}`,
+          });
+        },
+      );
+
+      if (
+        dashboardXIntegration.oauthStartedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:oauth-started",
+          atMs:
+            dashboardXIntegration.oauthStartedAtMs,
+          status:
+            "202",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/connect",
+          message:
+            "X account connection started",
+        });
+      }
+
+      if (
+        dashboardXIntegration.connectedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:connected",
+          atMs:
+            dashboardXIntegration.connectedAtMs,
+          status:
+            "200",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/connect",
+          message:
+            `X account connected${dashboardXIntegration.username ? ` | @${dashboardXIntegration.username}` : ""}`,
+        });
+      }
+
+      if (
+        dashboardXIntegration.disconnectedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:disconnected",
+          atMs:
+            dashboardXIntegration.disconnectedAtMs,
+          status:
+            "200",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/disconnect",
+          message:
+            "X account disconnected",
+        });
+      }
+
+      const campaignById =
+        new Map(
+          dashboardCampaigns.map(
+            (campaign) => [
+              campaign.id,
+              campaign,
+            ] as const,
+          ),
+        );
+
+      Object.values(
+        dashboardCampaignAudienceByCampaign,
+      )
+        .flat()
+        .forEach(
+          (lead) => {
+            const campaign =
+              dashboardCampaigns.find(
+                (item) =>
+                  item.id ===
+                  lead.campaignId,
+              );
+
+            const platform =
+              campaign?.sourcePlatform ||
+              "reddit";
+
+            if (lead.foundAtMs) {
+              push({
+                id:
+                  `campaign-audience:found:${lead.campaignId}:${lead.id}`,
+                atMs:
+                  lead.foundAtMs,
+                status:
+                  "200",
+                method:
+                  "POST",
+                pathname:
+                  `/${platform}/lead-discovery`,
+                message:
+                  `Campaign prospect found${lead.username ? ` | ${lead.username}` : ""}`,
+              });
+            }
+
+            if (lead.outreachSentAtMs) {
+              push({
+                id:
+                  `campaign-audience:sent:${lead.campaignId}:${lead.id}`,
+                atMs:
+                  lead.outreachSentAtMs,
+                status:
+                  "200",
+                method:
+                  "POST",
+                pathname:
+                  `/${platform}/outreach`,
+                message:
+                  `${dashboardPlatformLabel(platform)} first-touch sent${lead.username ? ` | ${lead.username}` : ""}`,
+              });
+            }
+          },
+        );
+
+      dashboardCampaigns.forEach(
+        (campaign) => {
+          if (campaign.createdAtMs) {
+            push({
+              id:
+                `campaign:create:${campaign.id}`,
+              atMs:
+                campaign.createdAtMs,
+              status:
+                "201",
+              method:
+                "POST",
+              pathname:
+                "/campaigns/create",
+              message:
+                `${campaign.name} created | ${campaign.sourcePlatform || "acquisition"}`,
+            });
+          }
+
+          if (
+            campaign.updatedAtMs &&
+            campaign.updatedAtMs >
+              campaign.createdAtMs +
+                1000 &&
+            [
+              "completed",
+              "paused",
+              "failed",
+              "cancelled",
+              "canceled",
+            ].includes(
+              campaign.status,
+            )
+          ) {
+            push({
+              id:
+                `campaign:status:${campaign.id}:${campaign.status}`,
+              atMs:
+                campaign.updatedAtMs,
+              status:
+                dashboardLogStatusCode(
+                  campaign.status,
+                ),
+              method:
+                "POST",
+              pathname:
+                `/campaigns/${campaign.id}`,
+              message:
+                `${campaign.name} ${campaign.status}`,
+            });
+          }
+        },
+      );
+
+      Object.values(
+        dashboardCampaignOutreachByCampaign,
+      )
+        .flat()
+        .forEach(
+          (outreach) => {
+            const campaign =
+              campaignById.get(
+                outreach.campaignId,
+              );
+
+            const platform =
+              campaign?.sourcePlatform ||
+              "outreach";
+
+            const status =
+              outreach.status ||
+              "sent";
+
+            push({
+              id:
+                `campaign:outreach:${outreach.campaignId}:${outreach.id}:${status}`,
+              atMs:
+                outreach.sentAtMs,
+              status:
+                dashboardLogStatusCode(
+                  status,
+                  Boolean(outreach.error),
+                ),
+              method:
+                "POST",
+              pathname:
+                `/${platform}/outreach`,
+              message:
+                [
+                  `${platform === "linkedin" ? "LinkedIn" : platform === "reddit" ? "Reddit" : platform === "x" || platform === "twitter" ? "X" : "Customer"} outreach ${status.replace(/_/g, " ")}`,
+                  outreach.leadId
+                    ? `lead ${outreach.leadId.slice(0, 12)}`
+                    : "",
+                  outreach.error
+                    ? trimDashboardLogText(
+                        outreach.error,
+                        100,
+                      )
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | "),
+            });
+          },
+        );
+
+      Object.values(
+        dashboardChatActivity,
+      ).forEach(
+        (chat) => {
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                "incoming",
+            )
+            .forEach(
+              (message) => {
+                push({
+                  id:
+                    `reddit:chat:${chat.chatId}:${message.id}`,
+                  atMs:
+                    message.atMs,
+                  status:
+                    "200",
+                  method:
+                    "SYNC",
+                  pathname:
+                    "/reddit/inbox",
+                  message:
+                    `Reddit reply received | u/${chat.username}${message.text ? ` | ${trimDashboardLogText(message.text, 100)}` : ""}`,
+                });
+              },
+            );
+        },
+      );
+
+      dashboardLinkedInInboxMessages.forEach(
+        (message) => {
+          push({
+            id:
+              `linkedin:chat:${message.chatId}:${message.id}`,
+            atMs:
+              message.atMs,
+            status:
+              "200",
+            method:
+              "SYNC",
+            pathname:
+              "/linkedin/inbox",
+            message:
+              `${message.direction === "incoming" ? "LinkedIn reply received" : "LinkedIn message synced"} | ${message.participantName}${message.text ? ` | ${trimDashboardLogText(message.text, 100)}` : ""}`,
+          });
+        },
+      );
+
+      const addPostRows = (
+        posts:
+          DashboardPostOutreachPost[],
+        forcedPlatform = "",
+      ) => {
+        posts.forEach(
+          (post) => {
+            const platform =
+              forcedPlatform ||
+              post.platform ||
+              "reddit";
+
+            const status =
+              post.status ||
+              "draft";
+
+            const atMs =
+              post.publishedAtMs ||
+              (
+                status ===
+                  "scheduled"
+                  ? post.scheduledForMs
+                  : 0
+              ) ||
+              post.updatedAtMs;
+
+            if (!atMs) return;
+
+            push({
+              id:
+                `${platform}:post:${post.id}:${status}`,
+              atMs,
+              status:
+                dashboardLogStatusCode(
+                  status,
+                ),
+              method:
+                "POST",
+              pathname:
+                `/${platform}/posts`,
+              message:
+                `${platform === "linkedin" ? "LinkedIn" : "Reddit"} post ${status.replace(/_/g, " ")}`,
+            });
+          },
+        );
+      };
+
+      addPostRows(
+        dashboardPostOutreachPosts,
+        "reddit",
+      );
+
+      addPostRows(
+        dashboardLinkedInPosts,
+        "linkedin",
+      );
+
+      /*
+       * A few backend paths can surface the same real-world event through both
+       * a canonical audit record and a synced inbox/Lead mirror. Keep the
+       * newest/highest-fidelity copy and suppress near-identical duplicates.
+       */
+      const deduped =
+        new Map<
+          string,
+          DashboardLiveLogRow
+        >();
+
+      rows
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .forEach(
+          (row) => {
+            const roundedSecond =
+              Math.floor(
+                row.atMs / 1000,
+              );
+
+            const normalizedMessage =
+              row.message
+                .toLowerCase()
+                .replace(
+                  /[a-f0-9]{12,}/g,
+                  "",
+                )
+                .replace(
+                  /\s+/g,
+                  " ",
+                )
+                .trim();
+
+            const key = [
+              roundedSecond,
+              row.pathname,
+              normalizedMessage,
+            ].join("|");
+
+            if (!deduped.has(key)) {
+              deduped.set(
+                key,
+                row,
+              );
+            }
+          },
+        );
+
+      return Array.from(
+        deduped.values(),
+      )
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .slice(0, 100);
+    }, [
+      dashboardBackendLogs,
+      dashboardLeads,
+      dashboardLinkedInLeads,
+      dashboardXLeads,
+      dashboardXDiscoveryRuns,
+      dashboardXIntegration,
+      dashboardCampaigns,
+      dashboardCampaignAudienceByCampaign,
+      dashboardCampaignOutreachByCampaign,
+      dashboardChatActivity,
+      dashboardLinkedInInboxMessages,
+      dashboardPostOutreachPosts,
+      dashboardLinkedInPosts,
+    ]);
+
+  const adminDashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const rows =
+        Object.values(
+          adminGlobalLogSources,
+        )
+          .flat()
+          .map(
+            (row) => {
+              const key =
+                dashboardWorkspaceKey(
+                  row.organisationId ||
+                    "",
+                  row.workspaceId ||
+                    "",
+                );
+
+              return {
+                ...row,
+                customerBaseName:
+                  adminWorkspaceNames[
+                    key
+                  ] ||
+                  (
+                    row.workspaceId
+                      ? `Workspace ${row.workspaceId.slice(0, 8)}`
+                      : "Unknown customer base"
+                  ),
+              };
+            },
+          )
+          .filter(
+            (row) =>
+              row.atMs > 0,
+          )
+          .sort(
+            (first, second) =>
+              second.atMs -
+              first.atMs,
+          );
+
+      /*
+       * Several canonical structures intentionally shadow the same provider
+       * event (for example a campaign send and the inbox sync). Dedupe only
+       * near-identical rows from the SAME customer base.
+       */
+      const deduped =
+        new Map<
+          string,
+          DashboardLiveLogRow
+        >();
+
+      rows.forEach(
+        (row) => {
+          const key = [
+            row.organisationId ||
+              "",
+            row.workspaceId ||
+              "",
+            Math.floor(
+              row.atMs /
+                1000,
+            ),
+            row.pathname,
+            row.message
+              .toLowerCase()
+              .replace(
+                /\s+/g,
+                " ",
+              )
+              .trim(),
+          ].join("|");
+
+          if (!deduped.has(key)) {
+            deduped.set(
+              key,
+              row,
+            );
+          }
+        },
+      );
+
+      return Array.from(
+        deduped.values(),
+      )
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .slice(
+          0,
+          250,
+        );
+    }, [
+      adminGlobalLogSources,
+      adminWorkspaceNames,
+    ]);
+
+  /*
+   * Internal admin = ALL customer bases.
+   * Normal customer/member = only the currently opened WorkSpace.
+   */
+  const visibleDashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const currentWorkspaceRows =
+        dashboardLogRows.map(
+          (row) => ({
+            ...row,
+            organisationId,
+            workspaceId,
+            customerBaseName:
+              companySpace.name ||
+              (
+                workspaceId
+                  ? `Workspace ${workspaceId.slice(0, 8)}`
+                  : "Customer base"
+              ),
+          }),
+        );
+
+      if (isInternalAdmin) {
+        if (
+          adminDashboardLogRows.length >
+          0
+        ) {
+          return adminDashboardLogRows;
+        }
+
+        if (
+          adminGlobalLogsError
+        ) {
+          return [
+            {
+              id:
+                "admin-global-log-load-error",
+              atMs:
+                Date.now(),
+              status:
+                "500",
+              method:
+                "GET",
+              pathname:
+                "/admin/customer-logs",
+              message:
+                `Could not load all customer logs | ${trimDashboardLogText(adminGlobalLogsError, 180)}`,
+              customerBaseName:
+                "Bantico Admin",
+              severity:
+                "error",
+            },
+            ...currentWorkspaceRows,
+          ];
+        }
+
+        return currentWorkspaceRows;
+      }
+
+      return currentWorkspaceRows;
+    }, [
+      isInternalAdmin,
+      adminDashboardLogRows,
+      adminGlobalLogsError,
+      dashboardLogRows,
+      organisationId,
+      workspaceId,
+      companySpace.name,
+    ]);
+
+  const adminProspectMetricEvents: SupabaseMetricEvent[] = [
+    ...(periodCampaignLeads.length > 0 ? periodCampaignLeads : periodLeads).map(
+      (lead) => ({ atMs: lead.foundAtMs }),
+    ),
+    ...workspaceLinkedInLeads
+      .filter((lead) => inPeriod(lead.foundAtMs))
+      .map((lead) => ({ atMs: lead.foundAtMs })),
+  ].filter((event) => event.atMs > 0);
+
+  const adminContactedMetricEvents: SupabaseMetricEvent[] = [
+    ...periodContactedProspectEvents,
+    ...workspaceLinkedInLeads
+      .map((lead) => ({
+        atMs: lead.messageSentAtMs || lead.requestSentAtMs,
+      }))
+      .filter((event) => inPeriod(event.atMs)),
+  ].filter((event) => event.atMs > 0);
+
+  const adminReplyMetricEvents: SupabaseMetricEvent[] = actualPeriodReplyEvents;
+
+  const adminInterestedMetricEvents: SupabaseMetricEvent[] = [
+    ...periodReplies
+      .filter(
+        (reply) => reply.status === "Interested" || reply.status === "Meeting",
+      )
+      .map((reply) => ({ atMs: reply.atMs })),
+    ...periodLinkedInCampaignReplies
+      .filter(({ lead }) => lead.interested)
+      .map(({ message, lead }) => ({
+        atMs: message.atMs || lead.replyAtMs || lead.foundAtMs,
+      })),
+  ].filter((event) => event.atMs > 0);
+
+  const adminCampaignMetricEvents: SupabaseMetricEvent[] = dashboardCampaigns
+    .map((campaign) => ({
+      atMs:
+        campaign.startedAtMs ||
+        campaign.createdAtMs ||
+        campaign.updatedAtMs ||
+        campaign.lastOutreachAtMs,
+    }))
+    .filter((event) => event.atMs > 0);
+
+  const latestLinkedInOutreachReplyByLead = new Map<
+    string,
+    {
+      message: DashboardLinkedInInboxMessage;
+      lead: DashboardLinkedInLead;
+    }
+  >();
+
+  dashboardLinkedInInboxMessages
+    .filter((message) => message.direction === "incoming")
+    .forEach((message) => {
+      const lead = findLinkedInOutreachLeadForMessage(message);
+      if (!lead) return;
+
+      const current = latestLinkedInOutreachReplyByLead.get(lead.id);
+      if (!current || message.atMs > current.message.atMs) {
+        latestLinkedInOutreachReplyByLead.set(lead.id, { message, lead });
+      }
     });
-  };
 
-  const showAllCanvas = () => {
-    const element = canvasRef.current;
-    if (!element) return;
-    element.scrollTo({ left: 0, top: 0, behavior: "smooth" });
-  };
+  const adminLatestConversations = [
+    ...dashboardReplies.map((reply) => ({
+      id: `reddit:${reply.id}`,
+      name: `u/${reply.username}`,
+      avatarUrl: reply.avatarUrl,
+      signal: trimDashboardLogText(reply.copy, 90),
+      stage: reply.status,
+      atMs: reply.atMs,
+      platform: "Reddit",
+    })),
+    ...Array.from(latestLinkedInOutreachReplyByLead.values()).map(
+      ({ message, lead }) => ({
+        id: `linkedin:${lead.id}:${message.id}`,
+        name: lead.name || message.participantName || "LinkedIn prospect",
+        avatarUrl: lead.avatarUrl || message.avatarUrl || null,
+        signal: trimDashboardLogText(message.text, 90),
+        stage: /interested|qualified|positive|meeting|booked/.test(
+          lead.outreachStatus,
+        )
+          ? lead.meeting
+            ? "Meeting"
+            : "Interested"
+          : "Replied",
+        atMs: message.atMs,
+        platform: "LinkedIn",
+      }),
+    ),
+  ]
+    .sort((first, second) => second.atMs - first.atMs)
+    .slice(0, 6);
 
-  useEffect(() => {
-    const id = window.requestAnimationFrame(() => centerCanvas());
-    return () => window.cancelAnimationFrame(id);
-  }, [workspaceId]);
 
-  const activityCards = [
-    {
-      name: "Prospects",
-      value: dashboardStats.leadsFound,
-      secondaryLabel: "qualified",
-      secondaryValue: dashboardStats.leadsFound,
-      accent: "green",
-      barHeight: Math.max(16, Math.min(78, dashboardStats.leadsFound)),
-    },
-    {
-      name: "Contacted",
-      value: dashboardStats.prospectsContacted,
-      secondaryLabel: "sent",
-      secondaryValue: dashboardStats.dmsSent,
-      accent: "green",
-      barHeight: Math.max(16, Math.min(78, dashboardStats.prospectsContacted)),
-    },
-    {
-      name: "Replies",
-      value: dashboardStats.replies,
-      secondaryLabel: "reply rate",
-      secondaryValue: `${Math.round(dashboardStats.replyRate || 0)}%`,
-      accent: dashboardStats.replies > 0 ? "green" : "amber",
-      barHeight: Math.max(12, Math.min(78, dashboardStats.replies * 12)),
-    },
-    {
-      name: "Interested",
-      value: dashboardStats.interested,
-      secondaryLabel: "positive",
-      secondaryValue: dashboardStats.interested,
-      accent: dashboardStats.interested > 0 ? "green" : "amber",
-      barHeight: Math.max(12, Math.min(78, dashboardStats.interested * 16)),
-    },
-    {
-      name: "Campaigns",
-      value: dashboardCampaigns.length,
-      secondaryLabel: "running",
-      secondaryValue: runningCampaignCount,
-      accent: runningCampaignCount > 0 ? "green" : "amber",
-      barHeight: Math.max(16, Math.min(78, dashboardCampaigns.length * 18)),
-    },
-  ];
 
   return (
     <>
@@ -12668,168 +16836,329 @@ export default function BanticoVisitorsFull() {
               </section>
 
               <section
-                ref={canvasRef}
-                className={`bantico-db-canvas${canvasDragging ? " dragging" : ""}`}
-                aria-label="Bantico acquisition canvas"
-                onPointerDown={(event) => {
-                  if ((event.target as HTMLElement).closest("button, .bantico-db-node, .bantico-db-agent-node")) return;
-                  const element = canvasRef.current;
-                  if (!element) return;
-                  canvasDragRef.current = {
-                    active: true,
-                    startX: event.clientX,
-                    startY: event.clientY,
-                    scrollLeft: element.scrollLeft,
-                    scrollTop: element.scrollTop,
-                  };
-                  setCanvasDragging(true);
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                }}
-                onPointerMove={(event) => {
-                  const drag = canvasDragRef.current;
-                  const element = canvasRef.current;
-                  if (!drag.active || !element) return;
-                  element.scrollLeft = drag.scrollLeft - (event.clientX - drag.startX);
-                  element.scrollTop = drag.scrollTop - (event.clientY - drag.startY);
-                }}
-                onPointerUp={(event) => {
-                  canvasDragRef.current.active = false;
-                  setCanvasDragging(false);
-                  if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-                    event.currentTarget.releasePointerCapture(event.pointerId);
-                  }
-                }}
-                onPointerCancel={() => {
-                  canvasDragRef.current.active = false;
-                  setCanvasDragging(false);
-                }}
+                className="bantico-db-logs"
+                aria-label="Customer activity logs"
               >
-                <div className="bantico-db-canvas-actions">
-                  <button type="button" className="bantico-db-canvas-action" onClick={centerCanvas} aria-label="Center canvas" title="Center canvas">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="16" y="16" width="6" height="6" rx="1" /><rect x="2" y="16" width="6" height="6" rx="1" /><rect x="9" y="2" width="6" height="6" rx="1" /><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8" />
-                    </svg>
-                  </button>
-                  <button type="button" className="bantico-db-canvas-action" onClick={showAllCanvas} aria-label="Show full canvas" title="Show full canvas">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <circle cx="12" cy="12" r="10" /><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20" />
-                    </svg>
-                  </button>
-                </div>
+                <div className="bantico-db-log-scroll">
+                  <table className="bantico-db-log-table">
+                    <thead>
+                      <tr>
+                        <th className="bantico-db-log-level-column" aria-label="Level" />
+                        <th className="bantico-db-log-customer-column">Customer base</th>
+                        <th className="bantico-db-log-date-column">Date</th>
+                        <th className="bantico-db-log-type-column" aria-label="Log type" />
+                        <th className="bantico-db-log-status-column">Status</th>
+                        <th className="bantico-db-log-method-column">Method</th>
+                        <th className="bantico-db-log-path-column">Pathname</th>
+                        <th className="bantico-db-log-message-column">Event message</th>
+                      </tr>
+                    </thead>
 
-                <div className="bantico-db-canvas-stage">
-                  <svg className="bantico-db-canvas-links" viewBox="0 0 1120 760" aria-hidden="true">
-                    <path d="M560 315 C 500 250, 360 210, 225 213" />
-                    <path d="M560 315 C 560 250, 555 215, 555 180" />
-                    <path d="M560 315 C 655 255, 760 230, 895 238" />
-                    <path d="M520 423 C 435 470, 355 505, 310 520" />
-                    <path d="M605 423 C 675 470, 745 500, 825 520" />
-                  </svg>
+                    <tbody>
+                      {visibleDashboardLogRows.length ? (
+                        visibleDashboardLogRows.map((log, index) => {
+                          const severity =
+                            dashboardLogSeverity(
+                              log,
+                            );
 
-                  {banticoDepartments.map((agent) => (
-                    <div
-                      key={agent.name}
-                      className="bantico-db-agent-node"
-                      style={{ left: agent.x, top: agent.y }}
-                    >
-                      <div className="bantico-db-agent-head">
-                        <div className="bantico-db-agent-person">
-                          <div className="bantico-db-agent-avatar">{agent.initial}</div>
-                          <div>
-                            <div className="bantico-db-agent-name">{agent.name} <span>· {agent.department}</span></div>
-                            <div className="bantico-db-agent-desc">{agent.description}</div>
-                          </div>
-                        </div>
-                        <div className="bantico-db-agent-status">{agent.status}</div>
-                      </div>
-                      <div className="bantico-db-agent-metric">{agent.metric}</div>
-                    </div>
-                  ))}
+                          return (
+                          <tr
+                            key={`${log.id}-${index}`}
+                            className={`bantico-db-log-row bantico-db-log-row--${severity}`}
+                          >
+                            <td className="bantico-db-log-level-cell">
+                              <div className="bantico-db-log-level-control">
+                                <span className="bantico-db-log-dot" />
+                                <span className="bantico-db-log-checkbox" aria-hidden="true" />
+                              </div>
+                            </td>
 
-                  <div className="bantico-db-node-wrap">
-                    <div className="bantico-db-node">
-                      <div className="bantico-db-node-main">
-                        <div className="bantico-db-node-left">
-                          <div className="bantico-db-node-icon">B</div>
-                          <div className="bantico-db-node-copy">
-                            <div className="bantico-db-node-title">Customer acquisition</div>
-                            <div className="bantico-db-node-line">{channelsDisplay}</div>
-                            <div className="bantico-db-node-line secondary">Bantico team · 5 departments</div>
-                          </div>
-                        </div>
-                        <div className="bantico-db-node-state">{engineStatus}</div>
-                      </div>
-                      <div className="bantico-db-node-foot">
-                        <span>Found <em>{dashboardStats.leadsFound.toLocaleString()}</em></span>
-                        <span>Contacted <em>{dashboardStats.prospectsContacted.toLocaleString()}</em></span>
-                        <span>Replies <em>{dashboardStats.replies.toLocaleString()}</em></span>
-                      </div>
-                    </div>
-                  </div>
+                            <td
+                              className="bantico-db-log-customer-cell"
+                              title={log.customerBaseName || "Unknown customer base"}
+                            >
+                              <span className="bantico-db-log-customer-name">
+                                {log.customerBaseName || "Unknown customer base"}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-date-cell">
+                              <span className="bantico-db-log-date">
+                                {formatDashboardLogDate(log.atMs)}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-type-cell">
+                              <span
+                                className="bantico-db-log-type-icon"
+                                role="img"
+                                aria-label="backend activity"
+                              >
+                                <svg
+                                  xmlns="http://www.w3.org/2000/svg"
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.5"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+                                  <path d="m3.3 7 8.7 5 8.7-5" />
+                                  <path d="M12 22V12" />
+                                </svg>
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-status-cell">
+                              <span className={`bantico-db-log-status bantico-db-log-status--${severity}`}>
+                                {log.status}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-method-cell">
+                              {log.method}
+                            </td>
+
+                            <td
+                              className="bantico-db-log-path-cell"
+                              title={log.pathname}
+                            >
+                              {log.pathname}
+                            </td>
+
+                            <td
+                              className="bantico-db-log-message-cell"
+                              title={log.message}
+                            >
+                              {log.message}
+                            </td>
+                          </tr>
+                          );
+                        })
+                      ) : (
+                        <tr className="bantico-db-log-empty-row">
+                          <td colSpan={8}>
+                            {isInternalAdmin && adminGlobalLogsLoading
+                              ? "Loading customer activity…"
+                              : "No customer activity yet."}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               </section>
             </div>
           </div>
 
           <div className="bantico-db-shell bantico-db-lower">
-            <section className="bantico-db-section">
-              <div className="bantico-db-section-head">
-                <div className="bantico-db-section-heading">
-                  <span><strong>{dashboardStats.prospectsContacted.toLocaleString()}</strong> &nbsp;Outreach activity</span>
-                  <span><strong>{dashboardStats.replyRate.toFixed(1)}%</strong> &nbsp;Reply rate</span>
+            <section className="sb-admin-dashboard-section">
+              <div className="sb-admin-overview-head">
+                <div className="sb-admin-overview-stats">
+                  <span className="sb-admin-overview-stat">
+                    <strong>{dashboardStats.prospectsContacted.toLocaleString()}</strong>
+                    <span>Outreach activity</span>
+                  </span>
+                  <span className="sb-admin-overview-stat">
+                    <strong>{dashboardStats.replyRate.toFixed(1)}%</strong>
+                    <span>Reply rate</span>
+                  </span>
                 </div>
-                <button type="button" className="bantico-db-tiny-button">All time</button>
+
+                <select
+                  className="sb-admin-period-control"
+                  value={period}
+                  onChange={(event) => setPeriod(event.target.value)}
+                  aria-label="Dashboard period"
+                >
+                  {periodGroups.flat().map((periodOption) => (
+                    <option key={periodOption} value={periodOption}>
+                      {periodOption}
+                    </option>
+                  ))}
+                </select>
               </div>
 
-              <div className="bantico-db-activity-grid">
-                {activityCards.map((card) => (
-                  <div className="bantico-db-activity-card" key={card.name}>
-                    <div className="bantico-db-activity-card-head">
-                      <div>
-                        <div className="bantico-db-activity-card-name">{card.name}</div>
-                        <div className="bantico-db-activity-card-value">{typeof card.value === "number" ? card.value.toLocaleString() : card.value}</div>
-                      </div>
-                      <div className={`bantico-db-activity-card-meta ${card.accent === "green" ? "green" : ""}`}>
-                        {card.secondaryLabel}&nbsp;&nbsp;{typeof card.secondaryValue === "number" ? card.secondaryValue.toLocaleString() : card.secondaryValue}
-                      </div>
-                    </div>
-                    <div className="bantico-db-mini-chart">
-                      <div className="bantico-db-mini-chart-bar" style={{ height: `${card.barHeight}%` }} />
-                    </div>
-                    <div className="bantico-db-chart-axis"><span>Campaign start</span><span>Now</span></div>
+              <div className="sb-metric-strip">
+                <SupabaseMetricCard
+                  label="Prospects"
+                  value={dashboardStats.leadsFound.toLocaleString()}
+                  events={adminProspectMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`qualified ${dashboardStats.leadsFound.toLocaleString()}`}
+                  tooltipLabel="prospects"
+                />
+
+                <SupabaseMetricCard
+                  label="Contacted"
+                  value={dashboardStats.prospectsContacted.toLocaleString()}
+                  events={adminContactedMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`sent ${dashboardStats.prospectsContacted.toLocaleString()}`}
+                  tooltipLabel="contacted"
+                />
+
+                <SupabaseMetricCard
+                  label="Replies"
+                  value={dashboardStats.replies.toLocaleString()}
+                  events={adminReplyMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`reply rate ${dashboardStats.replyRate.toFixed(1)}%`}
+                  tooltipLabel="replies"
+                />
+
+                <SupabaseMetricCard
+                  label="Interested"
+                  value={dashboardStats.interested.toLocaleString()}
+                  events={adminInterestedMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`positive ${dashboardStats.interested.toLocaleString()}`}
+                  tooltipLabel="interested"
+                />
+
+                <SupabaseMetricCard
+                  label="Campaigns"
+                  value={dashboardCampaigns.length.toLocaleString()}
+                  events={adminCampaignMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`running ${runningCampaignCount.toLocaleString()}`}
+                  tooltipLabel="campaigns"
+                />
+              </div>
+
+              <div className="sb-admin-response-grid">
+                <section className="sb-admin-panel">
+                  <div className="sb-admin-panel-head">
+                    <span className="sb-admin-panel-title">Latest replies</span>
+                    <Link href="/connections" className="sb-admin-light-button">
+                      View all
+                    </Link>
                   </div>
-                ))}
-              </div>
-            </section>
 
-            <section className="bantico-db-section">
-              <div className="bantico-db-section-head">
-                <div className="bantico-db-section-title">
-                  {pendingApprovalCount > 0 || dashboardStats.interested > 0 ? "Bantico needs your attention" : "Bantico found no issues"}
-                </div>
-                <Link href={pendingApprovalCount > 0 ? "/campaigns" : "/inbox"} className="bantico-db-tiny-button">
-                  Ask Bantico
-                </Link>
-              </div>
-              <div className="bantico-db-empty-block">
-                {pendingApprovalCount > 0 ? (
-                  <>
-                    <strong>{pendingApprovalCount} {pendingApprovalCount === 1 ? "campaign needs" : "campaigns need"} message approval</strong>
-                    <p>Choose the message you want Bantico to send from your account.</p>
-                    <Link href="/campaigns" className="bantico-db-tiny-button" style={{ marginTop: 14 }}>Review messages</Link>
-                  </>
-                ) : dashboardStats.interested > 0 ? (
-                  <>
-                    <strong>{dashboardStats.interested} interested {dashboardStats.interested === 1 ? "prospect" : "prospects"}</strong>
-                    <p>There are positive replies waiting for you.</p>
-                    <Link href="/inbox" className="bantico-db-tiny-button" style={{ marginTop: 14 }}>Open inbox</Link>
-                  </>
-                ) : (
-                  <>
-                    <strong>No campaign issues or actions needed</strong>
-                    <p>Bantico is continuing to find prospects, run approved outreach and monitor replies.</p>
-                  </>
-                )}
+                  <div className="sb-admin-conversation-head">
+                    <span>Prospect</span>
+                    <span>Reply</span>
+                    <span>Stage</span>
+                  </div>
+
+                  {adminLatestConversations.length > 0 ? (
+                    adminLatestConversations.map((conversation) => {
+                      const normalizedStage = String(
+                        conversation.stage || "Replied",
+                      ).toLowerCase();
+                      const stageClass = normalizedStage.includes("meeting")
+                        ? "meeting"
+                        : normalizedStage.includes("interest")
+                          ? "interested"
+                          : "replied";
+
+                      return (
+                        <div
+                          className="sb-admin-conversation-row"
+                          key={conversation.id}
+                        >
+                          <div className="sb-admin-conversation-person">
+                            {conversation.avatarUrl ? (
+                              <img
+                                className="sb-admin-avatar"
+                                src={conversation.avatarUrl}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                decoding="async"
+                              />
+                            ) : (
+                              <span
+                                className="sb-admin-avatar sb-admin-avatar-fallback"
+                                aria-hidden="true"
+                              >
+                                {conversation.name
+                                  .replace(/^u\//i, "")
+                                  .trim()
+                                  .charAt(0)
+                                  .toUpperCase() || "?"}
+                              </span>
+                            )}
+                            <span className="sb-admin-conversation-name">
+                              {conversation.name}
+                            </span>
+                          </div>
+
+                          <span
+                            className="sb-admin-conversation-signal"
+                            title={conversation.signal}
+                          >
+                            {conversation.signal}
+                          </span>
+
+                          <span className={`sb-admin-stage ${stageClass}`}>
+                            {String(conversation.stage || "Replied")}
+                          </span>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="sb-admin-empty-row">
+                      No Bantico-attributed replies for this customer base yet.
+                    </div>
+                  )}
+                </section>
+
+                <aside className="sb-admin-panel">
+                  <div className="sb-admin-panel-head">
+                    <span className="sb-admin-panel-title">
+                      {pendingApprovalCount > 0 || dashboardStats.interested > 0
+                        ? "Bantico needs your attention"
+                        : "Bantico found no issues"}
+                    </span>
+                    <Link
+                      href={pendingApprovalCount > 0 ? "/campaigns" : "/inbox"}
+                      className="sb-admin-light-button"
+                    >
+                      Ask Bantico
+                    </Link>
+                  </div>
+
+                  <div className="sb-admin-health">
+                    <div className="sb-admin-health-list">
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.leadsFound.toLocaleString()} prospects found in this period
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.prospectsContacted.toLocaleString()} prospects contacted
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.replies.toLocaleString()} campaign {dashboardStats.replies === 1 ? "reply" : "replies"}
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span
+                          className={`sb-admin-health-check ${pendingApprovalCount > 0 ? "warn" : ""}`}
+                        >
+                          {pendingApprovalCount > 0 ? "!" : "✓"}
+                        </span>
+                        <span>
+                          {pendingApprovalCount > 0
+                            ? `${pendingApprovalCount} ${pendingApprovalCount === 1 ? "campaign needs" : "campaigns need"} message approval`
+                            : "No message approvals waiting"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </aside>
               </div>
             </section>
 

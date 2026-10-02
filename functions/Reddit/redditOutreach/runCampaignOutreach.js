@@ -76,8 +76,8 @@ const REDDIT_OUTBOUND_DAILY_LIMIT = 48;
  * full 30-minute slot. Each active campaign stores nextOutreachAtMs after a
  * successful send, so scheduled sends remain at least 30 minutes apart.
  */
-const REDDIT_OUTREACH_SCHEDULE = "*/5 * * * *";
-const REDDIT_SUCCESS_SEND_INTERVAL_MS = 30 * 60 * 1000;
+const REDDIT_OUTREACH_SCHEDULE = "*/2 * * * *";
+const REDDIT_SUCCESS_SEND_INTERVAL_MS = 25 * 60 * 1000;
 
 const OUTREACH_CANDIDATE_SCAN_LIMIT = 50;
 const OUTREACH_LEASE_MS = 10 * 60 * 1000;
@@ -5336,10 +5336,40 @@ async function processCampaignOutreachCandidate({
     });
 
     if (classification.leadStatus === "rate_limited") {
+      /*
+       * Zernio says exactly when the quota resets ("Quota resets in 280s").
+       * Retry right after that instead of a fixed long wait, and tell the rest
+       * of Bantico (autopilot lead discovery) to leave the quota to DMs.
+       */
+      const resetMatch =
+        getErrorMessage(error).match(/resets?\s+in\s+(\d+)\s*s/i);
+
+      const retryInMs =
+        resetMatch
+          ? Math.min(
+              RATE_LIMIT_BACKOFF_MS,
+              Math.max(60 * 1000, Number(resetMatch[1]) * 1000 + 15 * 1000)
+            )
+          : 5 * 60 * 1000;
+
+      await db
+        .collection("SystemState")
+        .doc("redditDmPriority")
+        .set(
+          {
+            lastRateLimitedAtMs: Date.now(),
+            retryAtMs: Date.now() + retryInMs,
+            lastError: getErrorMessage(error).slice(0, 300),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+
       await campaignRef.set(
         {
           nextOutreachAtMs:
-            Date.now() + RATE_LIMIT_BACKOFF_MS,
+            Date.now() + retryInMs,
           lastRateLimitedAtMs:
             Date.now(),
           lastRateLimitError:
@@ -6118,27 +6148,62 @@ const runRedditCampaignOutreach =
         }
 
         /*
-         * Read ACTIVE campaigns directly.
+         * Find ACTIVE campaigns per connected Reddit workspace.
          *
-         * This is intentionally a collection-group query instead of:
-         *   Organisation -> every WorkSpace -> every Campaign
-         *
-         * It makes the scheduled continuation proportional to active outreach,
-         * not proportional to the size of the entire Bantico database.
-         *
-         * Single-field status equality queries are supported by Firestore's
-         * normal field indexes; no nextOutreachAtMs inequality is used here.
+         * This used to be one database-wide collectionGroup("Campaigns")
+         * query (limit 250). That query needs a collection-group index and
+         * gets crowded out by old "active" LinkedIn/X campaigns, so queued
+         * Reddit DMs after the first one were never sent. A plain query
+         * inside each workspace always works and the customer count is small.
          */
-        const activeCampaignSnapshot =
-          await db
-            .collectionGroup("Campaigns")
-            .where(
-              "status",
-              "==",
-              "active"
-            )
-            .limit(250)
-            .get();
+        const activeCampaignDocs = [];
+
+        const organisationsSnapshot =
+          await db.collection("Organisation").get();
+
+        for (const organisationDocument of organisationsSnapshot.docs) {
+          const workspacesSnapshot =
+            await organisationDocument.ref
+              .collection("WorkSpace")
+              .get();
+
+          for (const workspaceDocument of workspacesSnapshot.docs) {
+            const workspaceDataForScan =
+              workspaceDocument.data() || {};
+
+            if (
+              workspaceDataForScan.redditConnected !== true ||
+              !readString(workspaceDataForScan.redditAccountId)
+            ) {
+              continue;
+            }
+
+            try {
+              const campaignsSnapshot =
+                await workspaceDocument.ref
+                  .collection("Campaigns")
+                  .where("status", "==", "active")
+                  .get();
+
+              activeCampaignDocs.push(...campaignsSnapshot.docs);
+            } catch (scanError) {
+              logger.error(
+                "Could not load active Reddit campaigns for workspace",
+                {
+                  workspacePath:
+                    workspaceDocument.ref.path,
+                  error:
+                    getErrorMessage(scanError),
+                }
+              );
+            }
+          }
+        }
+
+        const activeCampaignSnapshot = {
+          docs: activeCampaignDocs,
+          size: activeCampaignDocs.length,
+        };
 
         const nowMs =
           Date.now();

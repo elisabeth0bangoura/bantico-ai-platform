@@ -4830,6 +4830,11 @@ function CustomerLeadsPage() {
     useState<string | null>(null);
   const [campaignNames, setCampaignNames] =
     useState<Record<string, string>>({});
+  // Live state of the running Reddit DM queue, for the autopilot countdown.
+  const [redditQueueInfo, setRedditQueueInfo] = useState<{
+    running: boolean;
+    nextDmAtMs: number;
+  }>({ running: false, nextDmAtMs: 0 });
   const [leadDiscoveryRunning, setLeadDiscoveryRunning] =
     useState(false);
   const [leadDiscoverySaving, setLeadDiscoverySaving] =
@@ -5346,6 +5351,27 @@ function CustomerLeadsPage() {
         });
 
         setCampaignNames(names);
+
+        // Running Reddit DM queue (if any): when does its next DM go out?
+        let running = false;
+        let nextDmAtMs = 0;
+        snapshot.docs.forEach((campaignDocument) => {
+          const data = campaignDocument.data();
+          const platform = readString(
+            data.sourcePlatform || data.platform || data.source,
+          ).toLowerCase();
+          if (
+            readString(data.status).toLowerCase() !== "active" ||
+            data.active === false ||
+            (platform && platform !== "reddit")
+          ) {
+            return;
+          }
+          running = true;
+          const next = Number(data.nextOutreachAtMs || 0);
+          if (next && (!nextDmAtMs || next < nextDmAtMs)) nextDmAtMs = next;
+        });
+        setRedditQueueInfo({ running, nextDmAtMs });
       },
       (error) => {
         console.error(
@@ -5775,27 +5801,97 @@ function CustomerLeadsPage() {
         )
       : 0;
 
+  // Re-render every 30s so the "next batch in X min" countdown stays live.
+  const [autopilotNowMs, setAutopilotNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!autopilotOn) return;
+    const id = window.setInterval(() => setAutopilotNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [autopilotOn]);
+
   const autopilotStatusLine = (() => {
     const platforms = outreachAutopilot.platforms || {};
-    const label: Record<string, string> = {
-      running: "finding leads and queueing now",
-      sending: "sending today's queue",
-      waiting_for_queue: "waiting for the current queue to finish",
-      waiting_for_next_day: "done for today",
-      not_connected: "not connected, skipped",
-      error: "last run failed, retrying in a few hours",
-      due: "starting soon",
-      off: "off",
-      stopped: "stopped",
+    const nowMs = autopilotNowMs;
+
+    // Same clamp as the backend (effectiveNextEligibleAtMs): an old 23h wait
+    // never counts for more than 2h after the last cycle finished.
+    const NO_NEW_LEADS_RETRY_MS = 2 * 60 * 60 * 1000;
+    const nextEligible = (state: AutopilotPlatformState) => {
+      const stored = Number(state.nextEligibleAtMs || 0);
+      const finished = Number(state.lastCycleFinishedAtMs || 0);
+      if (!stored || !finished) return stored;
+      return Math.min(stored, finished + NO_NEW_LEADS_RETRY_MS);
+    };
+
+    // The autopilot wakes at :00 / :15 / :30 / :45, so anything due starts
+    // at the next quarter hour, not the exact millisecond it becomes due.
+    const nextTickAt = (fromMs: number) => {
+      const quarter = 15 * 60 * 1000;
+      return Math.ceil(fromMs / quarter) * quarter;
+    };
+
+    const inText = (atMs: number) => {
+      const minutes = Math.max(0, Math.ceil((atMs - nowMs) / 60_000));
+      if (minutes <= 1) return "in about a minute";
+      if (minutes < 60) return `in ${minutes} min`;
+      const hours = Math.floor(minutes / 60);
+      const rest = minutes % 60;
+      return `in ${hours}h${rest ? ` ${rest} min` : ""}`;
+    };
+
+    const clock = (atMs: number) =>
+      new Date(atMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    const describe = (state: AutopilotPlatformState, key: string) => {
+      const status = state.status || "";
+      const dueAt = nextEligible(state);
+      const startsAt = nextTickAt(Math.max(nowMs, dueAt || 0));
+      const nextBatch = `next search for new leads ${inText(startsAt)} (${clock(startsAt)})`;
+
+      // Reddit only: the campaign list is live, so trust it over a status
+      // the backend writes at most every 15 minutes.
+      if (key === "reddit" && (status === "sending" || status === "waiting_for_queue")) {
+        if (redditQueueInfo.running) {
+          const nextDm = redditQueueInfo.nextDmAtMs;
+          return nextDm && nextDm > nowMs
+            ? `sending, next DM ${inText(nextDm)} (${clock(nextDm)})`
+            : "sending, next DM within a few minutes";
+        }
+        // Queue already empty: the batch is done, a new search is next.
+        return `batch done, ${nextBatch}`;
+      }
+
+      switch (status) {
+        case "running":
+          return "finding new leads and queueing now";
+        case "sending":
+        case "waiting_for_queue":
+          return "sending current batch, next search starts when it's done";
+        case "waiting_for_next_cycle":
+        case "waiting_for_next_day": // old backend value
+          return nextBatch;
+        case "waiting_for_new_leads":
+          return `no new people found, searching again ${inText(startsAt)} (${clock(startsAt)})`;
+        case "due":
+          return `starting ${inText(nextTickAt(nowMs))}`;
+        case "error":
+          return `last run failed, retrying ${inText(startsAt)} (${clock(startsAt)})`;
+        case "not_connected":
+          return "not connected, skipped";
+        case "off":
+          return "off";
+        case "stopped":
+          return "stopped";
+        default:
+          return status;
+      }
     };
 
     return ["reddit", "linkedin"]
       .filter((key) => platforms[key]?.status)
       .map((key) => {
         const name = key === "reddit" ? "Reddit" : "LinkedIn";
-        const state = platforms[key] || {};
-        const text = label[state.status || ""] || state.status;
-        return `${name}: ${text}`;
+        return `${name}: ${describe(platforms[key] || {}, key)}`;
       })
       .join(" · ");
   })();
